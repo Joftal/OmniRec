@@ -1,4 +1,5 @@
 import { layerHandlesKey } from "../../lib/keyboard";
+import { activateFocusTrap } from "../../lib/focusTrap";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
@@ -310,6 +311,7 @@ export default function RoomRecordingsPage({
   const hasLoadedRef = useRef(false);
   const [showSkeleton, setShowSkeleton] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [groupLoading, setGroupLoading] = useState<string | null>(null);
 
   // —— 共用状态 ——
@@ -390,7 +392,12 @@ export default function RoomRecordingsPage({
   const playSeqRef = useRef(0);
   const desiredPlayRef = useRef<{ id: string; variant: PlaybackVariant } | null>(null);
 
-  // 剧院是覆盖层，打开后把焦点收进来；否则空格会命中背后的卡片按钮，把剧院关掉。
+  // 剧院是覆盖层，打开后把焦点收进来并启用焦点陷阱；否则空格或 Tab 会落到背景页面。
+  const theaterOpen = Boolean(playing);
+  useEffect(() => {
+    if (!theaterOpen || !theaterRef.current) return;
+    return activateFocusTrap(theaterRef.current);
+  }, [theaterOpen]);
   useEffect(() => {
     if (!playingItemId) return;
     // 切片段/切版本时焦点已经在剧院里，不要再抢走按钮焦点。
@@ -580,12 +587,12 @@ export default function RoomRecordingsPage({
         return false;
       } finally {
         if (seq === loadSeq.current) {
-          if (!silent) {
-            setLoading(false);
-            if (!hasLoadedRef.current) {
-              hasLoadedRef.current = true;
-              setHasLoaded(true);
-            }
+          // 无论本次是否为静默请求，作为最后一次请求结束时都收口 loading，
+          // 避免后台静默刷新抢占手动刷新后导致 loading 永久卡在 true。
+          setLoading(false);
+          if (!silent && !hasLoadedRef.current) {
+            hasLoadedRef.current = true;
+            setHasLoaded(true);
           }
           setLoadingMore(false);
         }
@@ -1113,7 +1120,17 @@ export default function RoomRecordingsPage({
   }, [hostId, burnDialogOpen]);
 
   const refreshView = async () => {
-    if (await loadFiles(0, { silent: true, keepDepth: true })) notify.success(t("media.refreshed"));
+    if (refreshing || loading) return;
+    setRefreshing(true);
+    try {
+      // 手动刷新必须非静默：让按钮进入 loading 并在失败时提示错误；
+      // hasLoaded 为 true 时网格不会被骨架屏替换，同时保留分页与分组展开态。
+      if (await loadFiles(0, { silent: false, keepDepth: true })) {
+        notify.success(t("media.refreshed"));
+      }
+    } finally {
+      setRefreshing(false);
+    }
   };
 
   const openBurn = (item: MediaItem) => {
@@ -1437,9 +1454,9 @@ export default function RoomRecordingsPage({
           <Button
             size="lg"
             variant="secondary"
-            loading={loading}
+            loading={loading || refreshing}
             loadingLabel={t("media.refreshing")}
-            disabled={loading}
+            disabled={loading || refreshing}
             onClick={() => void refreshView()}
           >
             {t("common.refresh")}
@@ -1738,9 +1755,14 @@ export default function RoomRecordingsPage({
         )
       }
 
-      {!loading && items.length > 0 && loadedRows < total ? (
+      {!(loading && !hasLoaded) && items.length > 0 && loadedRows < total ? (
         <div className="flex justify-center pb-2">
-          <Button size="sm" variant="secondary" disabled={loadingMore} onClick={() => void loadFiles(loadedRows)}>
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={loadingMore || loading || refreshing}
+            onClick={() => void loadFiles(loadedRows)}
+          >
             {loadingMore ? t("common.loading") : t("media.loadMore")}
           </Button>
         </div>

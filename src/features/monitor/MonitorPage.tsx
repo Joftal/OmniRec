@@ -1199,10 +1199,11 @@ export default function MonitorPage({
     const lastFailed =
       !isRecording &&
       (lastStatus === "failed" || lastStatus === "aborted" || lastStatus === "interrupted");
-    const failureLabel =
-      room.lastSessionReason === "disk_full"
-        ? t("monitor.reason.disk_full")
-        : t("monitor.status." + (lastStatus ?? ""), { defaultValue: lastStatus ?? "" });
+    const isDiskFailure =
+      room.lastSessionReason === "disk_full" || room.lastSessionReason === "disk_lost";
+    const failureLabel = isDiskFailure
+      ? t("monitor.reason." + room.lastSessionReason)
+      : t("monitor.status." + (lastStatus ?? ""), { defaultValue: lastStatus ?? "" });
     const failureTitle = [
       t("monitor.lastResult"),
       t("monitor.status." + (lastStatus ?? ""), { defaultValue: lastStatus ?? "" }),
@@ -1256,7 +1257,7 @@ export default function MonitorPage({
             t("monitor.statusRecording")
           ) : lastFailed ? (
             <span title={failureTitle}>
-              <StatusBadge tone={room.lastSessionReason === "disk_full" ? "warn" : "rec"} size="sm">
+              <StatusBadge tone={isDiskFailure ? "warn" : "rec"} size="sm">
                 {failureLabel}
               </StatusBadge>
             </span>
@@ -1465,7 +1466,7 @@ export default function MonitorPage({
           }}
           className="absolute inset-0 animate-fade-in bg-black/35 backdrop-blur-[2px]"
         />
-        <aside className="relative flex h-full w-[min(440px,94vw)] animate-sheet flex-col border-l border-line bg-surface shadow-2xl">
+        <aside className="relative flex h-full w-[min(440px,94vw)] animate-sheet flex-col border-l border-line bg-surface shadow-pop">
           <div className="flex items-start justify-between gap-3 border-b border-line px-5 py-4">
             <div className="min-w-0">
               <h2 className="text-strong font-semibold text-ink">{t("monitor.detailSettings")}</h2>

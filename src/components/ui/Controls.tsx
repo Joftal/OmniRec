@@ -49,14 +49,16 @@ export function Button({
   className,
 }: ButtonProps) {
   const keepLabel = Boolean(loading && loadingLabel);
+  const blocked = Boolean(loading || ariaDisabled);
   return (
     <ArcButton
       type={type}
       title={title}
-      onClick={loading || ariaDisabled ? undefined : onClick}
+      onClick={blocked ? (event) => event.preventDefault() : onClick}
       onBlur={onBlur}
-      disabled={disabled}
-      aria-disabled={loading || ariaDisabled || undefined}
+      disabled={Boolean(disabled || loading)}
+      aria-busy={loading || undefined}
+      aria-disabled={blocked || undefined}
       loading={loading && !keepLabel}
       variant={BUTTON_VARIANT[variant]}
       size={size}

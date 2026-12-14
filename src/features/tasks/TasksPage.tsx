@@ -467,7 +467,7 @@ function RunCard({
   const clip = run.tasks.map((item) => clipText(t, item)).find(Boolean) ?? null;
   const cancelTask = canCancel(run);
   return (
-    <article className="rounded-panel border border-line bg-surface p-3.5 shadow-resting">
+    <article className="rounded-panel border border-line bg-surface p-3.5 shadow-card">
       <div className="flex items-start gap-3">
         <Avatar room={run.room} />
         <div className="min-w-0 flex-1">
@@ -713,8 +713,9 @@ function DetailDrawer({
   // 运行中的 Run 可能在加载更早页的同时从底部追加新事件，单看高度会把视口带偏。
   const timelineAnchor = useRef<{ id: number; top: number; offset: number } | null>(null);
   const resultEvents = useMemo(() => resultTimeline(run), [run]);
-  // 只对“已结束且确实没有事件”的 Run 回退，加载中/加载失败时保持原提示。
+  // 只对“已结束且确实没有事件”的 Run 回退，运行中或加载中/加载失败时保持原提示。
   const usingResultEvents =
+    !ACTIVE_RUN_STATES.has(run.state) &&
     events.length === 0 &&
     !eventsLoading &&
     !eventsError &&
@@ -764,7 +765,7 @@ function DetailDrawer({
         onClick={onClose}
         className="absolute inset-0 animate-fade-in bg-black/35 backdrop-blur-[2px]"
       />
-      <aside className="relative flex h-full w-[min(460px,94vw)] animate-sheet flex-col border-l border-line bg-surface shadow-2xl">
+      <aside className="relative flex h-full w-[min(460px,94vw)] animate-sheet flex-col border-l border-line bg-surface shadow-pop">
         <div className="flex items-start justify-between gap-3 border-b border-line px-5 py-4">
           <div className="min-w-0">
             <div className="font-mono text-meta uppercase tracking-[0.14em] text-faint">
@@ -1119,7 +1120,7 @@ function EventSearchDialog({
         <form
           onSubmit={(event) => {
             event.preventDefault();
-            void runSearch();
+            if (!loading) void runSearch();
           }}
           className="flex gap-2"
         >
@@ -1140,6 +1141,7 @@ function EventSearchDialog({
             variant="primary"
             loading={loading}
             loadingLabel={t("tasks.eventSearchLoading")}
+            disabled={loading}
           >
             {t("tasks.eventSearchAction")}
           </Button>

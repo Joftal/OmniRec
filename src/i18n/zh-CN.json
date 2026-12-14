@@ -765,7 +765,12 @@
       "stopped": "手动停止",
       "error": "异常终止",
       "app_exit": "应用退出",
-      "disk_full": "磁盘不足"
+      "disk_full": "磁盘不足",
+      "disk_lost": "磁盘不可用",
+      "stalled": "直播流无数据",
+      "quality_upgrade": "画质升级分段",
+      "finalize_failed": "收尾失败",
+      "empty": "空录制"
     },
     "qn": {
       "0": "跟随全局",

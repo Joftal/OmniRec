@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Button, cx } from "../../components/ui/Controls";
+import { Button, cx, fieldClass } from "../../components/ui/Controls";
 import { SelectMenu } from "../../components/ui/SelectMenu";
 import InfoTip from "../../components/ui/InfoTip";
 import { roomSetRules } from "../../lib/ipc";
@@ -8,8 +8,7 @@ import type { RoomRecord } from "../../lib/bindings/RoomRecord";
 import { useNotify } from "../../lib/notify";
 import { parseTags, MAX_ROOM_TAGS } from "./roomRuleInput";
 
-const inputClass =
-  "focus-ring h-8 w-full rounded-ctl border border-line bg-surface px-2 text-body text-ink transition-colors placeholder:text-faint hover:border-line-strong";
+const inputClass = cx(fieldClass("md"), "w-full px-2");
 
 type NotifyChoice = "inherit" | "on" | "off";
 

@@ -584,6 +584,7 @@ export default function SettingsView({
         id: "undo",
         label: t("settings.undo"),
         icon: <Undo2 size={14} strokeWidth={1.9} aria-hidden="true" />,
+        disabled: saving,
         onSelect: undoChanges,
       },
       {
@@ -591,6 +592,7 @@ export default function SettingsView({
         label: saving ? t("settings.saving") : t("settings.saveChanges"),
         reserve: [t("settings.saveChanges"), t("settings.saving")],
         icon: <Check size={14} strokeWidth={1.9} aria-hidden="true" />,
+        disabled: saving,
         onSelect: () => void save(),
       },
     ],
@@ -1242,7 +1244,7 @@ export default function SettingsView({
                 disabled={settings.postMode !== "custom"}
                 placeholder="-i {input} -c copy {output}"
                 spellCheck={false}
-                className={FIELD + " w-[420px] font-mono text-caption disabled:cursor-not-allowed disabled:opacity-50"}
+                className={FIELD + " w-[420px] font-mono disabled:cursor-not-allowed disabled:opacity-50"}
               />
             </Row>
             <Row
@@ -1257,7 +1259,7 @@ export default function SettingsView({
                 disabled={settings.postMode !== "custom"}
                 placeholder="mp4"
                 spellCheck={false}
-                className={FIELD + " w-[88px] font-mono text-caption disabled:cursor-not-allowed disabled:opacity-50"}
+                className={FIELD + " w-[88px] font-mono disabled:cursor-not-allowed disabled:opacity-50"}
               />
             </Row>
             <Row
@@ -1410,7 +1412,7 @@ export default function SettingsView({
                 <input
                   value={settings.mediaRoot}
                   onChange={(event) => patch({ mediaRoot: event.target.value })}
-                  className={FIELD + " font-mono text-caption"}
+                  className={FIELD + " font-mono"}
                   spellCheck={false}
                 />
                 <Button size="sm" variant="secondary" disabled={pickerBusy} onClick={() => void chooseFolder("mediaRoot")}>
@@ -1491,7 +1493,7 @@ export default function SettingsView({
                 <input
                   value={settings.mediaFilenameTemplate}
                   onChange={(event) => patch({ mediaFilenameTemplate: event.target.value })}
-                  className={FIELD + " font-mono text-caption"}
+                  className={FIELD + " font-mono"}
                   spellCheck={false}
                 />
               </div>
@@ -1548,7 +1550,7 @@ export default function SettingsView({
                   value={settings.logDir}
                   onChange={(event) => patch({ logDir: event.target.value })}
                   placeholder={logStatus?.defaultDir ?? ""}
-                  className={FIELD + " min-w-0 font-mono text-caption"}
+                  className={FIELD + " min-w-0 font-mono"}
                   spellCheck={false}
                 />
                 <Button size="sm" variant="secondary" disabled={pickerBusy} onClick={() => void chooseFolder("logDir")}>
@@ -1633,7 +1635,7 @@ export default function SettingsView({
                   value={settings.ffmpegPath}
                   onChange={(event) => patch({ ffmpegPath: event.target.value })}
                   placeholder={t("settings.ffmpegAuto")}
-                  className={FIELD + " font-mono text-caption"}
+                  className={FIELD + " font-mono"}
                   spellCheck={false}
                 />
                 <Button size="sm" variant="secondary" disabled={pickerBusy} onClick={() => void chooseFfmpeg()}>

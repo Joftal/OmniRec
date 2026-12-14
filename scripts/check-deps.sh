@@ -44,6 +44,7 @@ pnpm install --frozen-lockfile
 step "前端检查与构建"
 pnpm check:i18n
 pnpm check:docs
+pnpm check:design:strict
 pnpm build
 node --test scripts/ci/release-regression.test.mjs scripts/watch-layout.test.mjs scripts/ui-regression.test.mjs
 

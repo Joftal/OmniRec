@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Dialog, DialogContent } from "../../components/arc/dialog/dialog";
-import { Button, Switch } from "../../components/ui/Controls";
+import { Button, Switch, cx, fieldClass } from "../../components/ui/Controls";
 import { useNotify } from "../../lib/notify";
 import { roomAdd, type RoomView } from "../../lib/ipc";
 
@@ -88,7 +88,7 @@ export default function AddRoomDialog({ open, onOpenChange, onAdded }: Props) {
             onChange={(event) => setInput(event.target.value)}
             placeholder="https://live.bilibili.com/6"
             spellCheck={false}
-            className="focus-ring h-10 w-full rounded-ctl border border-line bg-surface px-3 text-strong text-ink transition-colors placeholder:text-faint hover:border-line-strong"
+            className={cx(fieldClass("lg"), "h-10 w-full")}
           />
           <div className="mt-3 divide-y divide-line overflow-hidden rounded-card border border-line">
             <div className="flex items-center gap-3 px-3 py-2.5">

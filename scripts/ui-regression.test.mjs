@@ -25,6 +25,8 @@ import { countDeferredSettingChanges } from "../src/features/settings/settingsDi
 import { formatAppNotice, isAppNoticeAllowed } from "../src/lib/appNoticeFormat.ts";
 import { shouldAllowNativeContextMenu } from "../src/lib/contextMenuGuard.ts";
 import { parseTags } from "../src/features/monitor/roomRuleInput.ts";
+import { activateFocusTrap, resolveFocusTrapTarget } from "../src/lib/focusTrap.ts";
+import { runDesignCheck, scanCssText, scanTsxText, toPosixPath } from "./check-design-system.mjs";
 import { translationKeys } from "./translation-keys.mjs";
 
 test("conditional translation calls check both alternatives", () => {
@@ -456,4 +458,120 @@ test("desktop context menu allows editable inputs and non-empty text selection",
 
 test("parseTags trims and deduplicates tags case-insensitively while keeping order", () => {
   assert.deepEqual(parseTags("测试, 测试， foo, Foo, bar,  "), ["测试", "foo", "bar"]);
+});
+
+test("monitor session failure reasons are localized in zh-CN and en-US", () => {
+  const expectedReasons = [
+    "stream_ended",
+    "stopped",
+    "error",
+    "app_exit",
+    "disk_full",
+    "disk_lost",
+    "stalled",
+    "quality_upgrade",
+    "finalize_failed",
+    "empty",
+  ];
+  for (const lang of ["zh-CN", "en-US"]) {
+    const data = JSON.parse(readFileSync(new URL(`../src/i18n/${lang}.json`, import.meta.url), "utf8"));
+    for (const key of expectedReasons) {
+      assert.equal(typeof data.monitor.reason[key], "string", `${lang} missing monitor.reason.${key}`);
+      assert.ok(data.monitor.reason[key].trim().length > 0);
+    }
+  }
+});
+
+test("focus trap cycles Tab within container, marks background inert, and yields to nested dialogs", (t) => {
+  let focused = null;
+  const makeEl = (id) => ({
+    id,
+    tabIndex: 0,
+    focus() {
+      focused = this;
+    },
+    getAttribute: () => null,
+    closest: () => null,
+    getClientRects: () => ({ length: 1 }),
+  });
+  const first = makeEl("first");
+  const middle = makeEl("middle");
+  const last = makeEl("last");
+  const fallback = makeEl("container");
+
+  assert.equal(resolveFocusTrapTarget([first, middle, last], last, false, fallback), first);
+  assert.equal(resolveFocusTrapTarget([first, middle, last], first, true, fallback), last);
+  assert.equal(resolveFocusTrapTarget([first, middle, last], middle, false, fallback), null);
+  assert.equal(resolveFocusTrapTarget([first, middle, last], null, false, fallback), first);
+  assert.equal(resolveFocusTrapTarget([], null, false, fallback), fallback);
+
+  const listeners = new Map();
+  const win = {
+    addEventListener(type, fn) {
+      listeners.set(type, fn);
+    },
+    removeEventListener(type) {
+      listeners.delete(type);
+    },
+  };
+  const root = { inert: false, contains: () => false };
+  const container = {
+    focus() {
+      focused = this;
+    },
+    contains: () => false,
+    querySelectorAll: () => [first, last],
+  };
+  let layers = [container];
+  const doc = {
+    activeElement: last,
+    getElementById: () => root,
+    querySelectorAll: () => layers,
+  };
+  const oldWin = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const oldDoc = Object.getOwnPropertyDescriptor(globalThis, "document");
+  Object.defineProperty(globalThis, "window", { configurable: true, value: win });
+  Object.defineProperty(globalThis, "document", { configurable: true, value: doc });
+  t.after(() => {
+    if (oldWin) Object.defineProperty(globalThis, "window", oldWin);
+    else delete globalThis.window;
+    if (oldDoc) Object.defineProperty(globalThis, "document", oldDoc);
+    else delete globalThis.document;
+  });
+
+  const deactivate = activateFocusTrap(container, root);
+  assert.equal(root.inert, true);
+
+  let prevented = false;
+  listeners.get("keydown")({ key: "Tab", shiftKey: false, defaultPrevented: false, preventDefault: () => { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(focused, first);
+
+  // Nested dialog on top (e.g. BurnDialog): trap yields to Radix focus management.
+  layers = [container, { contains: () => false }];
+  prevented = false;
+  focused = null;
+  listeners.get("keydown")({ key: "Tab", shiftKey: false, defaultPrevented: false, preventDefault: () => { prevented = true; } });
+  assert.equal(prevented, false);
+  assert.equal(focused, null);
+
+  deactivate();
+  assert.equal(root.inert, false);
+  assert.equal(listeners.size, 0);
+});
+
+test("design system check catches arbitrary typography, radius, color, and shadow classes", () => {
+  const probe = '<div className="rounded-[7px] shadow-2xl shadow-resting bg-[#fff] text-[11px]" />';
+  const tsxFindings = scanTsxText("src/features/probe.tsx", probe);
+  assert.equal(tsxFindings.length, 5);
+  assert.equal(toPosixPath("src\\features\\design\\Demo.tsx"), "src/features/design/Demo.tsx");
+
+  const cssFindings = scanCssText("src/features/probe.css", ".x { font-size: 13px; border-radius: 7px; box-shadow: 0 2px 4px #000; }");
+  assert.equal(cssFindings.length, 3);
+
+  const ignored = scanCssText("src/styles/index.css", ".app-wordmark { font-size: 17px; /* design-ignore */ }", { checkBoxShadow: false });
+  assert.equal(ignored.length, 0);
+
+  const repoResult = runDesignCheck();
+  assert.deepEqual(repoResult.findings, []);
 });

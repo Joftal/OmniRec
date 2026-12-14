@@ -2833,9 +2833,14 @@ impl Recorder {
             None,
         );
         post_job.progress(0, "finalizing", Some("合并分片并生成文件"));
+        let disk_status = crate::disk::status(&self.media_root());
+        let abnormal_disk_reason = (!status.success())
+            .then(|| classify_abnormal_exit_disk(status.code(), disk_status))
+            .flatten();
         let stop_reason = resolve_disk_lost_stop_reason(
             stop_reason,
-            !source_path.parent().is_some_and(Path::is_dir),
+            !source_path.parent().is_some_and(Path::is_dir)
+                || abnormal_disk_reason == Some("disk_lost"),
         );
         // 状态先算出来：分割清单要把最终状态写进去，崩溃恢复才能还原。
         let (mut final_status, mut reason, mut error) = match stop_reason.as_deref() {
@@ -2847,11 +2852,10 @@ impl Recorder {
             Some("stalled") => ("failed", "stalled", Some("直播流长时间没有数据".into())),
             Some("quality_upgrade") => ("finished", "quality_upgrade", None),
             _ if status.success() => ("finished", "stream_ended", None),
-            _ if ffmpeg_exited_with_disk_full(status.code())
-                || crate::disk::status(&self.media_root()) != crate::disk::DiskStatus::Ready =>
-            {
+            _ if abnormal_disk_reason == Some("disk_full") => {
                 // 磁盘写满时 ffmpeg 可能先于监控红线退出（exit 228 = ENOSPC）。
                 // 统一归因为 disk_full，监控行/任务中心才能显示“磁盘不足”而不是泛化的失败。
+                // 目录不可用（DiskStatus::Missing）已在上方归类为 disk_lost，不会误判成空间不足。
                 tracing::warn!(room_id, ?status, "ffmpeg 因磁盘空间不足退出");
                 (
                     "aborted",
@@ -2927,7 +2931,8 @@ impl Recorder {
             message
         };
         if stop_reason.as_deref() == Some("disk_lost")
-            && !source_path.parent().is_some_and(Path::is_dir)
+            && (!source_path.parent().is_some_and(Path::is_dir)
+                || disk_status == crate::disk::DiskStatus::Missing)
         {
             let msg = fail_before_merge("录制目录已不可访问，跳过收尾清单写入".into());
             drop(finalizing_guard);
@@ -3817,6 +3822,22 @@ fn should_probe_platform(
 /// 写盘失败时它可能先于监控红线退出，收尾需要把这种退出归因为 disk_full。
 fn ffmpeg_exited_with_disk_full(code: Option<i32>) -> bool {
     code == Some(228)
+}
+
+/// FFmpeg 异常退出时按退出码和磁盘状态细分原因：
+/// - ENOSPC（228）或 `DiskStatus::Low` 归类为 `disk_full`
+/// - `DiskStatus::Missing`（掉盘/目录只读或不可访问）归类为 `disk_lost`，不能误判为空间不足
+fn classify_abnormal_exit_disk(
+    code: Option<i32>,
+    disk_status: crate::disk::DiskStatus,
+) -> Option<&'static str> {
+    if ffmpeg_exited_with_disk_full(code) || disk_status == crate::disk::DiskStatus::Low {
+        Some("disk_full")
+    } else if disk_status == crate::disk::DiskStatus::Missing {
+        Some("disk_lost")
+    } else {
+        None
+    }
 }
 
 /// 已经有一个停录理由时，后来的请求还要不要真的生效（B6）。
@@ -6454,6 +6475,35 @@ mod tests {
         assert!(ffmpeg_exited_with_disk_full(Some(228)));
         assert!(!ffmpeg_exited_with_disk_full(Some(1)));
         assert!(!ffmpeg_exited_with_disk_full(None));
+    }
+
+    #[test]
+    fn abnormal_exit_distinguishes_disk_low_and_disk_missing() {
+        use crate::disk::DiskStatus;
+        assert_eq!(
+            classify_abnormal_exit_disk(Some(228), DiskStatus::Ready),
+            Some("disk_full")
+        );
+        assert_eq!(
+            classify_abnormal_exit_disk(Some(228), DiskStatus::Missing),
+            Some("disk_full")
+        );
+        assert_eq!(
+            classify_abnormal_exit_disk(Some(1), DiskStatus::Low),
+            Some("disk_full")
+        );
+        assert_eq!(
+            classify_abnormal_exit_disk(Some(1), DiskStatus::Missing),
+            Some("disk_lost")
+        );
+        assert_eq!(
+            classify_abnormal_exit_disk(None, DiskStatus::Missing),
+            Some("disk_lost")
+        );
+        assert_eq!(
+            classify_abnormal_exit_disk(Some(1), DiskStatus::Ready),
+            None
+        );
     }
 
     #[test]

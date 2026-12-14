@@ -38,7 +38,7 @@
   box-shadow: var(--shadow-player-control);
 }
 .hv-range__input:focus-visible::-webkit-slider-thumb {
-  box-shadow: 0 0 0 2px var(--c-accent), 0 1px 4px rgba(0, 0, 0, 0.35);
+  box-shadow: var(--shadow-player-control-focus);
 }
 
 .hv-range__input::-moz-range-track {
@@ -84,7 +84,7 @@
   position: relative;
   width: 12px;
   height: 75px;
-  border-radius: 8px;
+  border-radius: var(--radius-card);
   outline: none;
   cursor: pointer;
   touch-action: none;
@@ -147,7 +147,7 @@
   width: 30px;
   height: 30px;
   margin: 0 2px;
-  border-radius: 6px;
+  border-radius: var(--radius-ctl);
   color: rgba(255, 255, 255, 0.96);
 }
 
@@ -188,7 +188,7 @@
   height: 5px;
   border-radius: 50%;
   background: var(--player-yellow);
-  box-shadow: 0 0 0 1.5px rgba(0, 0, 0, 0.5);
+  box-shadow: var(--shadow-player-dot);
   content: "";
   opacity: 0;
   transform: scale(0.4);
@@ -216,7 +216,7 @@
   height: 110px;
   flex-direction: column;
   align-items: center;
-  border-radius: 8px;
+  border-radius: var(--radius-card);
   background: rgba(17, 18, 22, .88);
   padding: 8px 6px;
   color: rgba(255, 255, 255, .92);
@@ -324,7 +324,7 @@
   width: 100%;
   overflow: hidden;
   border: 1px solid rgba(255, 255, 255, .12);
-  border-radius: 10px;
+  border-radius: var(--radius-panel);
   background: rgba(17, 18, 22, .88);
   color: var(--dm-text);
   color-scheme: dark;
@@ -362,10 +362,10 @@
   --dm-line: var(--app-line);
   overflow: hidden;
   border: 1px solid var(--app-line);
-  border-radius: 9px;
+  border-radius: var(--radius-card);
   background: color-mix(in oklab, var(--app-raised) 62%, var(--app-surface));
   color-scheme: light;
-  box-shadow: inset 0 1px 0 color-mix(in oklab, var(--app-surface) 75%, transparent);
+  box-shadow: var(--shadow-embedded-panel);
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
 }
@@ -373,9 +373,7 @@
   color-scheme: dark;
 }
 .dm-settings--embedded [role="tablist"] > span[aria-hidden] {
-  box-shadow:
-    0 0 0 1px var(--app-line-strong),
-    0 2px 6px rgba(0, 0, 0, 0.16);
+  box-shadow: var(--shadow-embedded-tab);
 }
 
 .dm-settings--embedded .dm-settings__body {
@@ -395,7 +393,7 @@
   margin-bottom: 10px;
   padding: 6px 8px;
   border: 1px solid color-mix(in oklab, var(--dm-accent) 32%, transparent);
-  border-radius: 6px;
+  border-radius: var(--radius-ctl);
   background: color-mix(in oklab, var(--dm-accent) 12%, transparent);
   color: var(--dm-yellow);
   font-size: var(--text-caption);
@@ -466,15 +464,11 @@
 }
 
 .dm-settings .hv-range__input::-webkit-slider-thumb {
-  box-shadow:
-    0 0 0 1px color-mix(in oklab, var(--dm-yellow) 60%, transparent),
-    0 1px 4px rgba(0, 0, 0, 0.35);
+  box-shadow: var(--shadow-player-control);
 }
 
 .dm-settings .hv-range__input:focus-visible::-webkit-slider-thumb {
-  box-shadow:
-    0 0 0 2px var(--dm-accent),
-    0 1px 4px rgba(0, 0, 0, 0.35);
+  box-shadow: var(--shadow-player-control-focus);
 }
 
 .dm-settings__quick {
@@ -596,7 +590,7 @@
   display: block;
   width: 100%;
   height: 56px;
-  border-radius: 8px;
+  border-radius: var(--radius-card);
   /* 用明暗渐变模拟视频画面：白字与黑色描边/投影在浅色一侧才看得清。 */
   background:
     radial-gradient(
@@ -606,9 +600,7 @@
       rgba(82, 93, 110, 0.9) 70%,
       rgba(25, 30, 39, 0.92) 100%
     );
-  box-shadow:
-    inset 0 0 0 1px var(--dm-line),
-    inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  box-shadow: var(--shadow-player-inset);
 }
 
 .dm-settings__advanced-footer {

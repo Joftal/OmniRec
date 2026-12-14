@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Dialog, DialogContent } from "../../components/arc/dialog/dialog";
 import { Checkbox } from "../../components/arc/checkbox/checkbox";
-import { Button, Chip, Segmented, Switch, cx } from "../../components/ui/Controls";
+import { Button, Chip, Segmented, Switch, cx, fieldClass } from "../../components/ui/Controls";
 import { PageChip } from "../../components/ui/PageShell";
 import InlineAlert from "../../components/ui/InlineAlert";
 import { useNotify } from "../../lib/notify";
@@ -694,7 +694,7 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
               onChange={(event) => setQuery(event.target.value)}
               placeholder={t("monitor.importFollow.search")}
               spellCheck={false}
-              className="focus-ring ml-auto h-8 w-[170px] rounded-ctl border border-line bg-surface px-2.5 text-body text-ink placeholder:text-faint"
+              className={cx(fieldClass("md"), "ml-auto w-[170px]")}
             />
           </div>
 

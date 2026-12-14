@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { cx, fieldClass } from "../../components/ui/Controls";
 import { roomSetRules } from "../../lib/ipc";
 import type { RoomRecord } from "../../lib/bindings/RoomRecord";
 import { useNotify } from "../../lib/notify";
@@ -62,7 +63,7 @@ export default function InlineNote({ room }: { room: RoomRecord }) {
         }}
         placeholder={t("monitor.notePlaceholder")}
         aria-label={t("monitor.colNote")}
-        className="focus-ring h-7 w-full rounded-ctl border border-line bg-surface px-1.5 text-caption text-ink transition-colors placeholder:text-faint hover:border-line-strong"
+        className={cx(fieldClass("sm"), "w-full px-1.5")}
       />
     );
   }

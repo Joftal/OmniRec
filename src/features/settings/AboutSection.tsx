@@ -578,6 +578,7 @@ export function AboutSection({ info, ffmpeg, highlighted }: AboutSectionProps) {
               variant="secondary"
               loading={checking}
               loadingLabel={t("settings.aboutCheckingBtn")}
+              disabled={checking}
               onClick={() => void runCheckUpdate(true)}
             >
               <RefreshCw className="h-3.5 w-3.5 text-muted" />

@@ -895,7 +895,7 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
           )}
 
           {panelOpen ? (
-            <div className="animate-sheet absolute inset-y-0 right-0 z-30 flex w-[320px] flex-col border-l border-line bg-surface shadow-2xl">
+            <div className="animate-sheet absolute inset-y-0 right-0 z-30 flex w-[320px] flex-col border-l border-line bg-surface shadow-pop">
               <header className="flex shrink-0 items-start justify-between gap-3 border-b border-line px-4 py-3.5">
                 <div className="min-w-0">
                   <h2 className="text-strong font-semibold text-ink">{t("watch.panel.title")}</h2>

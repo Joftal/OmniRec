@@ -765,7 +765,12 @@
       "stopped": "Stopped",
       "error": "Error",
       "app_exit": "App exited",
-      "disk_full": "Disk full"
+      "disk_full": "Disk full",
+      "disk_lost": "Drive unavailable",
+      "stalled": "Stream stalled",
+      "quality_upgrade": "Quality upgrade",
+      "finalize_failed": "Finalize failed",
+      "empty": "Empty recording"
     },
     "qn": {
       "0": "Global",
