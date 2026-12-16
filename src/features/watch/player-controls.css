@@ -126,6 +126,11 @@
 }
 
 /* Bilibili live control row: 36px high, 24px glyphs inside 30px hit targets, 4px visual gaps. */
+/* 控制条外层承担容器查询：仅 inline-size 约束，不裁切音量浮层与画质菜单的垂直溢出。 */
+.player-controls {
+  container-type: inline-size;
+}
+
 .player-controls__area {
   /* Light theme selects with project blue; dark theme switches to project amber. */
   --player-yellow: var(--c-accent);
@@ -144,6 +149,7 @@
 }
 
 .player-controls__button {
+  flex: none;
   width: 30px;
   height: 30px;
   margin: 0 2px;
@@ -268,8 +274,68 @@
 
 .player-controls__right {
   display: flex;
+  flex: none;
   align-items: center;
   margin-left: auto;
+}
+
+/* 画质触发器：宽屏沿用 108px；窄格由容器查询收紧。视频触发器本身也声明 108px，
+   这里用双类选择器确保容器规则可覆写 width。 */
+.player-controls .player-controls__quality {
+  width: 108px;
+  max-width: 100%;
+  margin: 0 2px;
+}
+
+/* 3 列竖排单格约 362px，1180px 默认窗口下底部 8 个按钮与画质必须完整露出。
+   440px 档：总宽 2*6 + 8*(26+2) + 82+4 = 322px，<= 362px 且 <= 330px 预算。 */
+@container (max-width: 440px) {
+  .player-controls__area {
+    padding: 0 6px;
+  }
+
+  .player-controls__button {
+    width: 26px;
+    height: 26px;
+    margin: 0 1px;
+  }
+
+  .player-controls__button svg {
+    width: 20px;
+    height: 20px;
+  }
+
+  /* 直播窄格隐藏非核心累计时长；点播（data-vod）保留时间。 */
+  .player-controls__time:not([data-vod]) {
+    display: none;
+  }
+
+  .player-controls .player-controls__area .player-controls__quality {
+    width: auto;
+    max-width: 82px;
+  }
+}
+
+/* 极限窄格（最低 280px）：总宽 2*4 + 8*24 + 66+4 = 270px，<= 272px 预算。 */
+@container (max-width: 325px) {
+  .player-controls__area {
+    padding: 0 4px;
+  }
+
+  .player-controls__button {
+    width: 24px;
+    height: 24px;
+    margin: 0;
+  }
+
+  .player-controls__button svg {
+    width: 18px;
+    height: 18px;
+  }
+
+  .player-controls .player-controls__area .player-controls__quality {
+    max-width: 66px;
+  }
 }
 
 @media (prefers-reduced-transparency: reduce) {

@@ -1,10 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { cx, fieldClass } from "../../components/ui/Controls";
-import { roomSetRules } from "../../lib/ipc";
 import type { RoomRecord } from "../../lib/bindings/RoomRecord";
 import { useNotify } from "../../lib/notify";
-import { toRulesInput } from "./roomRuleInput";
+import { observeRoomRules, patchRoomRules } from "./roomRulesSync";
 
 /** 监控列表里的主播备注：点击进入内联输入，Enter/失焦保存，Escape 取消。 */
 export default function InlineNote({ room }: { room: RoomRecord }) {
@@ -20,6 +19,10 @@ export default function InlineNote({ room }: { room: RoomRecord }) {
   }, [room.note, room.id]);
 
   useEffect(() => {
+    observeRoomRules(room);
+  }, [room]);
+
+  useEffect(() => {
     if (editing) inputRef.current?.focus();
   }, [editing]);
 
@@ -32,7 +35,7 @@ export default function InlineNote({ room }: { room: RoomRecord }) {
     }
     setSaving(true);
     try {
-      await roomSetRules(room.id, toRulesInput(room, { note: next }));
+      await patchRoomRules(room, { note: next });
       setDraft(next);
       setEditing(false);
     } catch (err) {

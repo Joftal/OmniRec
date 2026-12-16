@@ -25,6 +25,7 @@ import {
   type RoomView,
 } from "../../lib/ipc";
 import { canTriggerFollowImport, mergeDouyinFollow } from "./douyinFollowMerge";
+import { planDouyinImport } from "./importFollowPlan";
 
 type Props = {
   open: boolean;
@@ -321,6 +322,7 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
       if (view.room.platform !== source) continue;
       keys.add(view.room.roomKey);
       if (view.room.platformUid) keys.add(view.room.platformUid);
+      if (view.room.internalRoomId) keys.add(view.room.internalRoomId);
     }
     // 关注池里的主播还没建房，但已经导入过，不能再重复添加。
     if (source === "douyin") {
@@ -485,44 +487,22 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
       let pooled: DouyinPoolAddResult | null = null;
 
       if (source === "douyin") {
-        // 在播且有 web_rid 的立即建房；离线或拿不到 web_rid 的先进关注池。
-        const ready = chosen.filter(
-          (item): item is { user: FollowingUser; status: LiveStatus | undefined; meta: DouyinFollow } =>
-            !!item.meta?.isLive && !!item.meta.webRid,
-        );
-        const pending = chosen
-          .map((item) => item.meta)
-          .filter((meta): meta is DouyinFollow => !!meta && !(meta.isLive && meta.webRid));
-
-        if (ready.length > 0) {
-          const items: ImportRoomInput[] = ready.map(({ user, meta }) => ({
-            platform: "douyin",
-            uid: user.uid,
-            roomId: meta.webRid as string,
-            shortId: meta.internalRoomId,
-            internalRoomId: meta.internalRoomId,
-            uname: meta.uname || user.uname,
-            title: meta.title,
-            avatarUrl: meta.avatarUrl ?? user.avatarUrl,
-            coverUrl: meta.coverUrl,
-            areaName: meta.areaName,
-            isLive: true,
-            startedAt: meta.startedAt,
-            online: meta.online,
-            videoLoop: false,
-          }));
-          imported = await roomsImport(items, monitor, autoRecord);
+        // 在播有 web_rid 的直接建房；已存在的手动房走 roomsImport 升级补批量标记；
+        // 只有尚未建房且无直播间的关注才进关注池，绝不把已添加离线房重复入池。
+        const plan = planDouyinImport(rooms.map((view) => view.room), chosen);
+        if (plan.roomInputs.length > 0) {
+          imported = await roomsImport(plan.roomInputs, monitor, autoRecord);
           if (activeLoad.current === load) setResult(imported);
         }
 
-        if (pending.length > 0) {
-          pooled = await douyinPoolAdd(pending, monitor, autoRecord);
-          for (const item of pending) pooledUids.current.add(item.uid);
+        if (plan.pending.length > 0) {
+          pooled = await douyinPoolAdd(plan.pending, monitor, autoRecord);
+          for (const item of plan.pending) pooledUids.current.add(item.uid);
           if (activeLoad.current === load) {
             setPoolResult(pooled);
             setDouyinMeta((current) => {
               const next = new Map(current);
-              for (const item of pending) next.set(item.uid, { ...item, inPool: true });
+              for (const item of plan.pending) next.set(item.uid, { ...item, inPool: true });
               return next;
             });
           }
@@ -647,9 +627,12 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
         <div className="flex h-[min(560px,calc(100dvh-200px))] min-h-[360px] flex-col">
           <div className="mb-3 flex items-center justify-between gap-3">
             <Segmented
-              items={SOURCES.map((key) => ({ key, label: sourceLabel[key] }))}
+              items={SOURCES.map((key) => ({ key, label: sourceLabel[key], disabled: importing }))}
               value={source}
-              onChange={(next) => setSource(next)}
+              onChange={(next) => {
+                if (importing) return;
+                setSource(next);
+              }}
             />
             <span className="min-w-0 truncate text-caption text-faint">
               {source === "douyin"

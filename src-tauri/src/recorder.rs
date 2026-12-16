@@ -84,10 +84,23 @@ struct SplitPolicy {
 
 impl SplitPolicy {
     fn from_settings(settings: &omnirec_ipc::Settings) -> Self {
-        let max_duration = (settings.split_max_duration_sec > 0)
-            .then(|| Duration::from_secs(u64::from(settings.split_max_duration_sec)));
-        let max_size = (settings.split_max_size_mb > 0)
-            .then(|| u64::from(settings.split_max_size_mb) * 1024 * 1024);
+        // 命令层已校验过范围；这里对旧库/直接改库留下的极小非 0 值再做一次
+        // 防御性下限夹紧（0 仍表示关闭切分），单房覆盖也统一走这里。
+        let max_duration = (settings.split_max_duration_sec > 0).then(|| {
+            Duration::from_secs(u64::from(
+                settings
+                    .split_max_duration_sec
+                    .max(crate::settings::MIN_SPLIT_DURATION_SEC),
+            ))
+        });
+        let max_size = (settings.split_max_size_mb > 0).then(|| {
+            u64::from(
+                settings
+                    .split_max_size_mb
+                    .max(crate::settings::MIN_SPLIT_SIZE_MB),
+            ) * 1024
+                * 1024
+        });
         // 分片越短边界越准，但 60 秒以下会让分片数量暴涨；300 秒是历史默认。
         // 只按时长分割时尽量让分片长度整除目标，避免 400 秒切成 300+100 之外的
         // 600 秒超限；同时开标题/大小分割时用 15..=60 秒的细粒度，保证标题和
@@ -305,6 +318,12 @@ impl WindowsRecordingStop {
         }
         status
     }
+}
+
+/// 续录子进程安装成功后刷新增长观察基线：以当前已落盘分片为起点重新计时。
+fn apply_respawn_growth_baseline(active: &mut Active, baseline_bytes: u64, now: Instant) {
+    active.last_bytes = baseline_bytes;
+    active.last_growth = now;
 }
 
 impl Active {
@@ -924,21 +943,48 @@ impl Recorder {
             .collect()
     }
 
-    /// 文件最近是否还在增长：停录前的交叉验证（R2）。
-    ///
-    /// 平台偶尔连续两次误报离线，此时分片其实还在写；单看平台状态会把一场
-    /// 健康的录像切断。这里顺带刷新增长基线，避免和假死看门狗互相干扰。
-    pub fn flowing(&self, room_id: &str) -> bool {
+    /// 只在锁内拷贝路径快照，目录遍历/磁盘 I/O 必须在锁外执行（F-32）。
+    fn active_file_path(&self, room_id: &str) -> Option<PathBuf> {
+        self.inner
+            .lock()
+            .expect("录制状态被污染")
+            .get(room_id)
+            .map(|active| PathBuf::from(&active.recording.file_path))
+    }
+
+    fn update_flowing(&self, room_id: &str, bytes: u64) -> bool {
         let mut inner = self.inner.lock().expect("录制状态被污染");
         let Some(active) = inner.get_mut(room_id) else {
             return false;
         };
-        let bytes = segment::parts_total(Path::new(&active.recording.file_path));
         if bytes > active.last_bytes {
             active.last_bytes = bytes;
             active.last_growth = Instant::now();
         }
         active.last_growth.elapsed() < STALL_TIMEOUT
+    }
+
+    /// 文件最近是否还在增长：停录前的交叉验证（R2）。
+    ///
+    /// 平台偶尔连续两次误报离线，此时分片其实还在写；单看平台状态会把一场
+    /// 健康的录像切断。这里顺带刷新增长基线，避免和假死看门狗互相干扰。
+    pub fn flowing(&self, room_id: &str) -> bool {
+        let Some(path) = self.active_file_path(room_id) else {
+            return false;
+        };
+        let bytes = segment::parts_total(&path);
+        self.update_flowing(room_id, bytes)
+    }
+
+    /// 异步版本：目录遍历放到 blocking 线程，避免阻塞 Tokio 工作线程（F-32）。
+    pub async fn flowing_async(&self, room_id: &str) -> bool {
+        let Some(path) = self.active_file_path(room_id) else {
+            return false;
+        };
+        let bytes = tokio::task::spawn_blocking(move || segment::parts_total(&path))
+            .await
+            .unwrap_or(0);
+        self.update_flowing(room_id, bytes)
     }
 
     /// 连续失败攒够次数后是否处于长冷却（R6/R7）。
@@ -1229,13 +1275,23 @@ impl Recorder {
         // can_start 是开录门槛，is_low 是录制红线：两个都得过，
         // 否则「已有录制被红线停掉、监控又立刻重新开录」会变成反复起停。
         let media_root = self.media_root();
-        if !disk::can_start(&media_root) || disk::is_low(&media_root) {
-            let message = disk::start_blocked_message(&media_root);
+        let disk_root = media_root.clone();
+        let (can_start, low) = tokio::task::spawn_blocking(move || {
+            (disk::can_start(&disk_root), disk::is_low(&disk_root))
+        })
+        .await
+        .unwrap_or((false, true));
+        if !can_start || low {
+            let message_root = media_root.clone();
+            let message =
+                tokio::task::spawn_blocking(move || disk::start_blocked_message(&message_root))
+                    .await
+                    .unwrap_or_else(|_| "磁盘空间不足".to_string());
             tracing::warn!(
                 room_id = %room.id,
                 media_root = %media_root.display(),
-                can_start = disk::can_start(&media_root),
-                low = disk::is_low(&media_root),
+                can_start,
+                low,
                 "拒绝开录：磁盘空间不足"
             );
             self.set_error(&room.id, message.clone());
@@ -1879,7 +1935,7 @@ impl Recorder {
                 let Some((status, stop_reason)) = rec.poll_exit(&room_id) else {
                     // 进程还活着，但可能卡在「连着却不给数据」：ffmpeg 不退出、
                     // 文件也不增长，会话会永远停在 recording（S4）。
-                    if !rec.stalled(&room_id) {
+                    if !rec.stalled(&room_id).await {
                         continue;
                     }
                     // 掉盘、磁盘红线、用户停录都只置了 stop_reason，ffmpeg 却可能
@@ -1907,7 +1963,7 @@ impl Recorder {
                         "录制长时间没有新数据，重启 ffmpeg"
                     );
                     let killed = rec.kill_and_wait(&room_id).await;
-                    let stalls = rec.bump_stall(&room_id);
+                    let stalls = rec.bump_stall(&room_id).await;
                     let broker = {
                         let state = app.state::<crate::state::AppState>();
                         state.broker.clone()
@@ -1934,7 +1990,7 @@ impl Recorder {
                 };
                 // 外接盘掉盘时 ffmpeg 常比监控轮询更早因 I/O 错误退出；此时 stop_reason 还是 None，
                 // 必须先探测目标目录是否已消失，直接按 disk_lost 收尾，避免徒劳续录或误写成 finalize_failed。
-                if stop_reason.is_none() && rec.target_dir_missing(&room_id) {
+                if stop_reason.is_none() && rec.target_dir_missing(&room_id).await {
                     tracing::warn!(
                         room_id,
                         "ffmpeg 退出后检测到录制目录不可用，按 disk_lost 收尾"
@@ -2077,29 +2133,39 @@ impl Recorder {
     }
 
     /// 检查该路录制的目标父目录是否已离线/消失（外接盘拔出或网络卷断连）。
-    fn target_dir_missing(&self, room_id: &str) -> bool {
-        let path = self
-            .inner
-            .lock()
-            .expect("录制状态被污染")
-            .get(room_id)
-            .map(|active| PathBuf::from(&active.recording.file_path));
-        let Some(parent) = path.as_deref().and_then(Path::parent) else {
+    async fn target_dir_missing(&self, room_id: &str) -> bool {
+        let Some(parent) = self
+            .active_file_path(room_id)
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+        else {
             return false;
         };
-        matches!(
-            crate::disk::status(parent),
-            crate::disk::DiskStatus::Missing
-        )
+        tokio::task::spawn_blocking(move || {
+            matches!(
+                crate::disk::status(&parent),
+                crate::disk::DiskStatus::Missing
+            )
+        })
+        .await
+        .unwrap_or(false)
     }
 
     /// 文件是否已经 STALL_TIMEOUT 没有增长；活着且正常写入时顺便刷新基线。
-    fn stalled(&self, room_id: &str) -> bool {
+    async fn stalled(&self, room_id: &str) -> bool {
+        let Some(path) = self.active_file_path(room_id) else {
+            return false;
+        };
+        let Ok(bytes) = tokio::task::spawn_blocking(move || segment::parts_total(&path)).await
+        else {
+            tracing::warn!(room_id, "统计录制分片大小失败，本轮跳过假死判定");
+            return false;
+        };
         let mut inner = self.inner.lock().expect("录制状态被污染");
         let Some(active) = inner.get_mut(room_id) else {
             return false;
         };
-        let bytes = segment::parts_total(Path::new(&active.recording.file_path));
         if bytes > active.last_bytes {
             active.last_bytes = bytes;
             active.last_growth = Instant::now();
@@ -2120,14 +2186,20 @@ impl Recorder {
         active.last_growth.elapsed() >= STALL_TIMEOUT
     }
 
-    fn bump_stall(&self, room_id: &str) -> u32 {
+    async fn bump_stall(&self, room_id: &str) -> u32 {
+        let Some(path) = self.active_file_path(room_id) else {
+            return u32::MAX;
+        };
+        let bytes = tokio::task::spawn_blocking(move || segment::parts_total(&path))
+            .await
+            .unwrap_or(0);
         let mut inner = self.inner.lock().expect("录制状态被污染");
         let Some(active) = inner.get_mut(room_id) else {
             return u32::MAX;
         };
         active.stalls += 1;
         active.last_growth = Instant::now();
-        active.last_bytes = segment::parts_total(Path::new(&active.recording.file_path));
+        active.last_bytes = bytes;
         active.stalls
     }
 
@@ -2403,16 +2475,130 @@ impl Recorder {
         true
     }
 
-    /// 在持锁复查停录/移除状态后启动续录子进程、登记新 PID 并挂回 Active。
+    /// 续录前复查：会话仍在、未被停录/移除、应用未退出。
+    fn respawn_abort_reason(&self, room_id: &str, session_id: &str) -> Option<&'static str> {
+        let (same_session, stopped) = {
+            let inner = self.inner.lock().expect("录制状态被污染");
+            let Some(active) = inner.get(room_id) else {
+                return Some("续录前会话已不存在，放弃续录");
+            };
+            (
+                active.recording.session_id == session_id,
+                active.stop_reason.is_some(),
+            )
+        };
+        if !same_session {
+            return Some("续录前会话已更换，放弃续录");
+        }
+        // 解析的 3 秒里用户点了停录：这时候再续上就是「停了又自己开」（A12）。
+        if stopped {
+            return Some("续录等待期间已被停录，放弃续录");
+        }
+        if self.is_shutting_down() {
+            return Some("应用正在退出，放弃续录");
+        }
+        if self.room_removed(room_id) {
+            return Some("房间已移除，放弃续录");
+        }
+        None
+    }
+
+    /// 把刚启动的新子进程接管进 Active，并刷新增长基线（F-31）。
     ///
-    /// 从复查到 PID 覆写与 Active 接管全程持 inner 锁且无 await，用户停录/移除
-    /// 无法插入其间；若 PID 登记失败则等待新子进程退出并恢复旧 `.ffmpeg.pid`。
+    /// 调用方必须持有 inner 锁；本函数只改内存状态，不做任何文件系统 I/O。
+    fn install_respawn_child(
+        &self,
+        active: &mut Active,
+        child: Child,
+        stderr_tail: Arc<Mutex<VecDeque<String>>>,
+        req: &RespawnSpawn<'_>,
+        baseline_bytes: u64,
+        now: Instant,
+    ) -> Option<RespawnChange> {
+        active.child = child;
+        #[cfg(windows)]
+        {
+            active.stop = WindowsRecordingStop::default();
+        }
+        #[cfg(not(windows))]
+        {
+            active.stop_deadline = None;
+        }
+        active.stderr_tail = stderr_tail;
+        if req.count_restart {
+            active.restarts = req.restarts + 1;
+        } else {
+            active.upgrades = active.upgrades.saturating_add(1);
+        }
+        active.upgrading = false;
+        self.upgrading_rooms
+            .lock()
+            .expect("升级标记被污染")
+            .remove(&active.recording.room_id);
+        active.started = now;
+        // 续录刚拉起的新 ffmpeg 还没写出首 GOP：刷新增长基线，避免刚重连
+        // 就按旧的 last_growth 撞上 60 秒假死看门狗（F-31）。
+        apply_respawn_growth_baseline(active, baseline_bytes, now);
+        let previous_qn = active.qn;
+        let previous_quality = active.recording.quality.clone();
+        let quality_changed = actual_quality_changed(
+            previous_qn,
+            &previous_quality,
+            req.actual_qn,
+            req.candidate_name,
+        );
+        let line_changed = active.recording.line != req.group_name;
+        let mut change = None;
+        if quality_changed || line_changed {
+            if quality_changed {
+                active.qn = req.actual_qn;
+                active.recording.quality = req.candidate_name.to_string();
+                active.quality_history.push(QualitySegment {
+                    at: crate::db::now_ts(),
+                    qn: req.actual_qn,
+                    quality: req.candidate_name.to_string(),
+                    line: req.group_name.to_string(),
+                });
+            }
+            active.recording.line = req.group_name.to_string();
+            change = Some(RespawnChange {
+                changed: true,
+                quality_changed,
+                previous_qn,
+                previous_quality,
+                history: active.quality_history.clone(),
+                host_name: active.host_name.clone(),
+                notify_live: active.notify_live,
+            });
+        }
+        tracing::info!(
+            room_id = %active.recording.room_id,
+            start_number = req.start_number,
+            restarts = active.restarts,
+            upgrades = active.upgrades,
+            quality = %req.candidate_name,
+            requested_qn = req.requested_qn,
+            actual_qn = req.actual_qn,
+            "续录/升级后重新开始写流"
+        );
+        change
+    }
+
+    /// 启动续录子进程、登记新 PID 并挂回 Active。
+    ///
+    /// 目录统计、PID 文件读写等同步 I/O 都放在 inner 锁外（必要时进 blocking
+    /// 线程），锁内只做状态复查和内存字段接管；接管前再复查一次停录/移除状态，
+    /// 若期间被停掉则终止新子进程并恢复旧 `.ffmpeg.pid`。
     async fn replace_respawn_child(
         self: &Arc<Self>,
         room_id: &str,
         session_id: &str,
         req: RespawnSpawn<'_>,
     ) -> Option<RespawnChange> {
+        // 与 start_inner 保持同样的加锁顺序（serial → child_launches → commit），
+        // 避免和退出收尾的 child_launches 写锁形成环形等待。
+        let gate = self.room_start_gate(room_id);
+        let _serial = gate.serial.lock().await;
         // 与首次开录共用 child_launches：退出收尾持写锁时不会再拉起新进程，
         // 也不会在 is_shutting_down 之后写出残留 .ffmpeg.pid。
         let _launch = self.child_launches.read().await;
@@ -2421,125 +2607,92 @@ impl Recorder {
             return None;
         }
         // 与房间移除的提交互斥，避免在复查与拉起之间房间被删除后留下幽灵会话。
-        let gate = self.room_start_gate(room_id);
         let _commit = gate.commit.lock().await;
 
+        if let Some(reason) = self.respawn_abort_reason(room_id, session_id) {
+            tracing::info!(room_id, "{reason}");
+            return None;
+        }
+        let path = req.path.to_path_buf();
+        let marker_path = pid_file(&path);
+        let previous_marker = tokio::task::spawn_blocking(move || std::fs::read(marker_path).ok())
+            .await
+            .unwrap_or(None);
+        let baseline_path = path.clone();
+        let baseline_bytes =
+            tokio::task::spawn_blocking(move || segment::parts_total(&baseline_path))
+                .await
+                .unwrap_or(0);
+
+        let mut command = build_command(
+            req.path,
+            req.url,
+            req.headers,
+            req.start_number,
+            req.segment_secs,
+        );
+        let child = match command.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                tracing::warn!(%err, room_id, "续录启动失败");
+                return None;
+            }
+        };
+        crate::process::track_child(&child);
+        let mut new_child = child;
+        let stderr_tail = drain_stderr(&mut new_child);
+        let child_pid = new_child.id();
+        let pid_path = path.clone();
+        let write_result =
+            tokio::task::spawn_blocking(move || write_pid_file(&pid_path, child_pid))
+                .await
+                .unwrap_or_else(|err| Err(std::io::Error::other(err.to_string())));
+        if let Err(err) = write_result {
+            tracing::warn!(%err, room_id, "续录无法登记 PID，停止本次子进程");
+            let _ = new_child.kill().await;
+            let _ = new_child.wait().await;
+            restore_respawn_pid_marker(path.clone(), previous_marker.clone()).await;
+            return None;
+        }
+        let mut new_child_slot = Some(new_child);
+
         let mut change = None;
-        let mut failed_child: Option<Child> = None;
-        let previous_marker = std::fs::read(pid_file(req.path)).ok();
-        {
+        let installed = {
             let mut inner = self.inner.lock().expect("录制状态被污染");
-            let Some(active) = inner.get(room_id) else {
-                tracing::info!(room_id, "续录前会话已不存在，放弃续录");
-                return None;
-            };
-            // 解析期间可能被停掉或换成新会话，别把旧进程挂到新会话上。
-            if active.recording.session_id != session_id {
-                tracing::info!(room_id, "续录前会话已更换，放弃续录");
-                return None;
-            }
-            // 解析的 3 秒里用户点了停录：这时候再续上就是「停了又自己开」（A12）。
-            if active.stop_reason.is_some() {
-                tracing::info!(room_id, "续录等待期间已被停录，放弃续录");
-                return None;
-            }
-            if self.is_shutting_down() {
-                tracing::info!(room_id, "应用正在退出，放弃续录");
-                return None;
-            }
-            if self.room_removed(room_id) {
-                tracing::info!(room_id, "房间已移除，放弃续录");
-                return None;
-            }
-            let mut command = build_command(
-                req.path,
-                req.url,
-                req.headers,
-                req.start_number,
-                req.segment_secs,
-            );
-            let mut child = match command.spawn() {
-                Ok(child) => child,
-                Err(err) => {
-                    tracing::warn!(%err, room_id, "续录启动失败");
-                    return None;
+            let abort = match inner.get(room_id) {
+                None => Some("续录前会话已不存在，放弃续录"),
+                Some(active) if active.recording.session_id != session_id => {
+                    Some("续录前会话已更换，放弃续录")
                 }
+                Some(active) if active.stop_reason.is_some() => {
+                    Some("续录等待期间已被停录，放弃续录")
+                }
+                Some(_) if self.is_shutting_down() => Some("应用正在退出，放弃续录"),
+                Some(_) => None,
             };
-            crate::process::track_child(&child);
-            let stderr_tail = drain_stderr(&mut child);
-            if let Err(err) = write_pid_file(req.path, child.id()) {
-                tracing::warn!(%err, room_id, "续录无法登记 PID，停止本次子进程");
-                failed_child = Some(child);
+            if let Some(reason) = abort {
+                tracing::info!(room_id, "{reason}");
+                false
             } else {
                 let active = inner.get_mut(room_id).expect("已复查会话存在");
-                active.child = child;
-                #[cfg(windows)]
-                {
-                    active.stop = WindowsRecordingStop::default();
-                }
-                #[cfg(not(windows))]
-                {
-                    active.stop_deadline = None;
-                }
-                active.stderr_tail = stderr_tail;
-                if req.count_restart {
-                    active.restarts = req.restarts + 1;
-                } else {
-                    active.upgrades = active.upgrades.saturating_add(1);
-                }
-                active.upgrading = false;
-                self.upgrading_rooms
-                    .lock()
-                    .expect("升级标记被污染")
-                    .remove(room_id);
-                active.started = Instant::now();
-                let previous_qn = active.qn;
-                let previous_quality = active.recording.quality.clone();
-                let quality_changed = actual_quality_changed(
-                    previous_qn,
-                    &previous_quality,
-                    req.actual_qn,
-                    req.candidate_name,
+                let new_child = new_child_slot.take().expect("子进程尚未接管");
+                change = self.install_respawn_child(
+                    active,
+                    new_child,
+                    stderr_tail,
+                    &req,
+                    baseline_bytes,
+                    Instant::now(),
                 );
-                let line_changed = active.recording.line != req.group_name;
-                if quality_changed || line_changed {
-                    if quality_changed {
-                        active.qn = req.actual_qn;
-                        active.recording.quality = req.candidate_name.to_string();
-                        active.quality_history.push(QualitySegment {
-                            at: crate::db::now_ts(),
-                            qn: req.actual_qn,
-                            quality: req.candidate_name.to_string(),
-                            line: req.group_name.to_string(),
-                        });
-                    }
-                    active.recording.line = req.group_name.to_string();
-                    change = Some(RespawnChange {
-                        changed: true,
-                        quality_changed,
-                        previous_qn,
-                        previous_quality,
-                        history: active.quality_history.clone(),
-                        host_name: active.host_name.clone(),
-                        notify_live: active.notify_live,
-                    });
-                }
-                tracing::info!(
-                    room_id,
-                    start_number = req.start_number,
-                    restarts = active.restarts,
-                    upgrades = active.upgrades,
-                    quality = %req.candidate_name,
-                    requested_qn = req.requested_qn,
-                    actual_qn = req.actual_qn,
-                    "续录/升级后重新开始写流"
-                );
+                true
             }
-        }
-        if let Some(mut child) = failed_child {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            restore_pid_marker(req.path, previous_marker.as_deref());
+        };
+        if !installed {
+            if let Some(mut child) = new_child_slot {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+            restore_respawn_pid_marker(path.clone(), previous_marker).await;
             return None;
         }
         Some(change.unwrap_or(RespawnChange {
@@ -3006,12 +3159,15 @@ impl Recorder {
             .await;
     }
 
-    fn session_disk_status(&self, source_path: &Path) -> crate::disk::DiskStatus {
+    async fn session_disk_status(&self, source_path: &Path) -> crate::disk::DiskStatus {
         let dir = source_path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        crate::disk::status(dir)
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        tokio::task::spawn_blocking(move || crate::disk::status(&dir))
+            .await
+            .unwrap_or(crate::disk::DiskStatus::Missing)
     }
 
     /// 收尾一个已经摘下来的 Active：断流收尾与画质升级分会话共用。
@@ -3071,7 +3227,7 @@ impl Recorder {
         );
         post_job.progress(0, "finalizing", Some("合并分片并生成文件"));
         // 检查实际落盘目录所在卷，而不是可能已被设置改到另一块盘的全局 media_root。
-        let disk_status = self.session_disk_status(&source_path);
+        let disk_status = self.session_disk_status(&source_path).await;
         let abnormal_disk_reason = (!status.success())
             .then(|| classify_abnormal_exit_disk(status.code(), disk_status))
             .flatten();
@@ -3129,7 +3285,7 @@ impl Recorder {
         };
 
         // 分割只在收尾做：录制期间始终是一个连续 ffmpeg，不存在停旧起新的空窗。
-        let plans = clip_plans(&active);
+        let plans = clip_plans_async(&active).await;
         // 即使只有一段也写清单：收尾失败（磁盘满、合并/拼接失败）时
         // 它能保留「分片还在、成品未落定」的现场，启动后按清单重试。
         // 成功后清单会被删除，正常录制不会留下额外文件。
@@ -4124,6 +4280,17 @@ fn remove_pid_file(path: &Path) {
     let _ = std::fs::remove_file(pid_file(path));
 }
 
+/// 续录回滚时恢复 `.ffmpeg.pid` 的异步入口。
+///
+/// `restore_pid_marker` 内部会自己拼接 `.ffmpeg.pid`，这里必须传原录像路径，
+/// 不能传已经拼好的 marker 路径，否则会写出 `.ffmpeg.pid.ffmpeg.pid`。
+async fn restore_respawn_pid_marker(path: PathBuf, marker: Option<Vec<u8>>) {
+    let _ = tokio::task::spawn_blocking(move || {
+        restore_pid_marker(&path, marker.as_deref());
+    })
+    .await;
+}
+
 /// 续录子进程登记失败时恢复旧 `.ffmpeg.pid`（或清掉新写入的文件），
 /// 避免启动孤儿收割误判或残留已结束子进程的 PID。
 fn restore_pid_marker(path: &Path, marker: Option<&[u8]>) {
@@ -4563,36 +4730,28 @@ fn empty_attempt_without_media(source: &Path) -> bool {
     empty_source && segment::confirmed_no_parts(source)
 }
 
-fn clip_plans(active: &Active) -> Vec<ClipPlan> {
+/// 异步版分片扫描：目录遍历与元数据读取放到 blocking 线程，避免阻塞 Tokio 工作线程（F-32）。
+async fn clip_plans_async(active: &Active) -> Vec<ClipPlan> {
     let source = PathBuf::from(&active.recording.file_path);
-    let parts = segment::collect_parts(&source);
-    let metas: Vec<(u32, u64, i64)> = parts
-        .iter()
-        .filter_map(|part| {
-            let index = segment::part_index(part)?;
-            let bytes = std::fs::metadata(part).map(|meta| meta.len()).unwrap_or(0);
-            Some((index, bytes, part_epoch(part)))
-        })
-        .collect();
-    if metas.is_empty() {
-        if empty_attempt_without_media(&source) {
-            return Vec::new();
-        }
-        return vec![ClipPlan {
+    let started_at = active.recording.started_at;
+    let split = active.split.clone();
+    let title_changes = active.title_changes.clone();
+    let now = crate::db::now_ts();
+    let source_for_scan = source.clone();
+    let plans = tokio::task::spawn_blocking(move || {
+        clip_plans_for(&source_for_scan, started_at, &split, &title_changes, now)
+    })
+    .await
+    .unwrap_or_else(|err| {
+        tracing::warn!(%err, source = %source.display(), "扫描录制分片失败，按单片段收尾");
+        vec![ClipPlan {
             start: 0,
             end: None,
             reason: None,
             started_at: active.recording.started_at,
             ended_at: crate::db::now_ts(),
-        }];
-    }
-    let plans = plan_clips(
-        &metas,
-        active.recording.started_at,
-        &active.split,
-        &active.title_changes,
-        crate::db::now_ts(),
-    );
+        }]
+    });
     for plan in &plans {
         if let Some(reason) = plan.reason.as_deref() {
             tracing::info!(
@@ -4605,6 +4764,38 @@ fn clip_plans(active: &Active) -> Vec<ClipPlan> {
         }
     }
     plans
+}
+
+/// 同步分片扫描纯逻辑，供 `clip_plans_async` 在 blocking 线程调用。
+fn clip_plans_for(
+    source: &Path,
+    started_at: i64,
+    split: &SplitPolicy,
+    title_changes: &[i64],
+    now: i64,
+) -> Vec<ClipPlan> {
+    let parts = segment::collect_parts(source);
+    let metas: Vec<(u32, u64, i64)> = parts
+        .iter()
+        .filter_map(|part| {
+            let index = segment::part_index(part)?;
+            let bytes = std::fs::metadata(part).map(|meta| meta.len()).unwrap_or(0);
+            Some((index, bytes, part_epoch(part)))
+        })
+        .collect();
+    if metas.is_empty() {
+        if empty_attempt_without_media(source) {
+            return Vec::new();
+        }
+        return vec![ClipPlan {
+            start: 0,
+            end: None,
+            reason: None,
+            started_at,
+            ended_at: now,
+        }];
+    }
+    plan_clips(&metas, started_at, split, title_changes, now)
 }
 
 /// 纯函数版本，方便覆盖标题 / 时长 / 体积三种边界。
@@ -5029,7 +5220,7 @@ async fn recover_split_manifest(
     }
     // Old versions persisted a recoverable-looking receipt for an empty recording.
     // Require the terminal DB row, the exact single-output receipt and a readable directory.
-    let empty_legacy = manifest.clips.as_slice().first().is_some_and(|clip| {
+    let legacy_receipt = manifest.clips.as_slice().first().is_some_and(|clip| {
         manifest.clips.len() == 1
             && clip.id == session_id
             && clip.start == 0
@@ -5047,8 +5238,15 @@ async fn recover_split_manifest(
                         && row.file_size == 0
                         && row.file_path.as_deref() == Some(&manifest.source)
                 })
-            && empty_attempt_without_media(Path::new(&manifest.source))
     });
+    let empty_legacy = if legacy_receipt {
+        let source = PathBuf::from(&manifest.source);
+        tokio::task::spawn_blocking(move || empty_attempt_without_media(&source))
+            .await
+            .unwrap_or(false)
+    } else {
+        false
+    };
     if manifest.completed || empty_legacy {
         if let Err(err) = complete_split_manifest(db, file, &mut manifest) {
             tracing::warn!(%err, "完成清单清理失败");
@@ -5059,6 +5257,18 @@ async fn recover_split_manifest(
     // 清单里可能有多个片段要补后处理：作用域覆盖整轮，取消一次就停掉后面的片段。
     let _post_scope = crate::post::begin_session(&manifest.session_id);
     let source = PathBuf::from(&manifest.source);
+    // 分组与起始片段号与 finalize_active 保持同一口径：v2 画质升档产生的
+    // 续录会话可能早已归属某个 group_id 且起始 clip_index > 0，分段后崩溃恢复
+    // 必须沿用原分组和原起始号，不能被 session_id / 0 覆盖（F-35）。
+    let head = db.get_session(&manifest.session_id).ok().flatten();
+    let group_id = head
+        .as_ref()
+        .and_then(|row| row.group_id.clone())
+        .unwrap_or_else(|| manifest.session_id.clone());
+    let base_clip_index = head
+        .as_ref()
+        .filter(|row| row.group_id.is_some())
+        .map_or(0, |row| row.clip_index);
     let mut recovered = 0usize;
     let mut bytes = 0u64;
     let mut db_ok = true;
@@ -5209,12 +5419,10 @@ async fn recover_split_manifest(
             // 每个片段都要补分组：旧库/早期版本可能只有首片段写了 group_id，
             // 后续片段缺 group_id 时媒体库会把它们拆成单独一场。
             if manifest.clips.len() > 1 {
-                if let Err(err) = db.set_session_group(
-                    &clip.id,
-                    &manifest.session_id,
-                    index as i64,
-                    clip.reason.as_deref(),
-                ) {
+                let clip_index = base_clip_index.saturating_add(index as i64);
+                if let Err(err) =
+                    db.set_session_group(&clip.id, &group_id, clip_index, clip.reason.as_deref())
+                {
                     tracing::warn!(%err, id = %clip.id, clip = index, "恢复片段分组失败");
                     db_ok = false;
                     continue;
@@ -5320,15 +5528,6 @@ async fn recover_split_manifest(
                 group_id: None,
                 clip_index: 0,
             };
-            let head = db.get_session(&manifest.session_id).ok().flatten();
-            let group_id = head
-                .as_ref()
-                .and_then(|row| row.group_id.clone())
-                .unwrap_or_else(|| manifest.session_id.clone());
-            let base_clip_index = head
-                .as_ref()
-                .filter(|row| row.group_id.is_some())
-                .map_or(0, |row| row.clip_index);
             let clip_index = base_clip_index.saturating_add(index as i64);
             let manifest_ids: Vec<String> = manifest.clips.iter().map(|c| c.id.clone()).collect();
             if index > 0 {
@@ -6776,8 +6975,8 @@ mod tests {
         rec.release_watcher("r1", "old-session");
     }
 
-    #[test]
-    fn finalize_checks_session_dir_and_classifies_both_disk_full_exit_codes() {
+    #[tokio::test]
+    async fn finalize_checks_session_dir_and_classifies_both_disk_full_exit_codes() {
         let rec = test_recorder("f04-disk");
         let dir = tempfile::tempdir().unwrap();
         let session_dir = dir.path().join("old-media");
@@ -6788,7 +6987,7 @@ mod tests {
         std::fs::write(&blocker, b"x").unwrap();
         rec.set_media_root(blocker.join("new-media"));
         assert_eq!(
-            rec.session_disk_status(&source),
+            rec.session_disk_status(&source).await,
             crate::disk::DiskStatus::Ready,
             "应按录制实际落盘目录检查，而不是切换后的 media_root"
         );
@@ -6880,6 +7079,30 @@ mod tests {
         let _ = active.child.start_kill();
         let _ = active.child.wait().await;
         remove_pid_file(&source);
+    }
+
+    #[tokio::test]
+    async fn respawn_rollback_restores_original_pid_marker_without_double_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("live.flv");
+        let marker = pid_file(&source);
+        let doubled = pid_file(&marker);
+
+        std::fs::write(&marker, "4242").unwrap();
+        std::fs::write(&marker, "9999").unwrap();
+        restore_respawn_pid_marker(source.clone(), Some(b"4242".to_vec())).await;
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "4242");
+        assert!(
+            !doubled.exists(),
+            "恢复 PID 不能写到 .ffmpeg.pid.ffmpeg.pid：{}",
+            doubled.display()
+        );
+
+        // 原来没有 marker 时回滚应删掉新写入的 PID，也不能留下双后缀垃圾文件。
+        std::fs::write(&marker, "9999").unwrap();
+        restore_respawn_pid_marker(source.clone(), None).await;
+        assert!(!marker.exists());
+        assert!(!doubled.exists());
     }
 
     #[test]
@@ -8477,5 +8700,184 @@ mod tests {
         assert!(rec.has_watcher_work());
         drop(work);
         assert!(!rec.has_watcher_work());
+    }
+    #[test]
+    fn split_policy_clamps_legacy_tiny_values_but_zero_still_disables_split() {
+        let mut settings = crate::settings::defaults();
+        settings.split_max_duration_sec = 10;
+        settings.split_max_size_mb = 5;
+        let policy = SplitPolicy::from_settings(&settings);
+        assert_eq!(policy.max_duration, Some(Duration::from_secs(60)));
+        assert_eq!(policy.max_size, Some(64 * 1024 * 1024));
+
+        settings.split_max_duration_sec = 0;
+        settings.split_max_size_mb = 0;
+        let disabled = SplitPolicy::from_settings(&settings);
+        assert_eq!(disabled.max_duration, None);
+        assert_eq!(disabled.max_size, None);
+
+        // 单房规则覆盖同样经过统一夹紧，旧库极小值不会绕过下限。
+        let rec = test_recorder("f21-room-override");
+        rec.db
+            .exec_batch_for_test(
+                "INSERT INTO room(id,platform,room_key,canonical_url,title,created_at,updated_at,\
+                    split_max_duration_sec,split_max_size_mb) \
+                 VALUES('r1','bilibili','1','u','t',1,1,10,5);",
+            )
+            .unwrap();
+        let room = rec.db.get_room("r1").unwrap().unwrap();
+        let (_, _, _, split, _) = rec.effective_start_settings(&room);
+        assert_eq!(split.max_duration, Some(Duration::from_secs(60)));
+        assert_eq!(split.max_size, Some(64 * 1024 * 1024));
+    }
+
+    #[tokio::test]
+    async fn respawn_install_refreshes_growth_baseline_and_avoids_immediate_stall() {
+        let rec = test_recorder("f31-growth");
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("live.flv");
+        std::fs::write(segment::part_name(&source, 0), vec![7u8; 128]).unwrap();
+        let baseline = segment::parts_total(&source);
+        assert_eq!(baseline, 128);
+
+        let mut active = test_active("r1", "s1", &source, dummy_child(), "标题");
+        let _ = active.child.start_kill();
+        let _ = active.child.wait().await;
+        active.last_growth = Instant::now() - STALL_TIMEOUT - Duration::from_secs(5);
+        active.last_bytes = 0;
+        active.restarts = 0;
+        let req = RespawnSpawn {
+            path: &source,
+            url: "http://127.0.0.1:9/unreachable",
+            headers: &[],
+            start_number: 1,
+            segment_secs: 60,
+            candidate_name: "原画",
+            group_name: "线路1",
+            actual_qn: 10_000,
+            count_restart: true,
+            restarts: 0,
+            requested_qn: 10_000,
+        };
+        let now = Instant::now();
+        let _ = rec.install_respawn_child(
+            &mut active,
+            dummy_child(),
+            Arc::new(Mutex::new(VecDeque::new())),
+            &req,
+            baseline,
+            now,
+        );
+        assert_eq!(active.last_bytes, baseline);
+        assert_eq!(active.last_growth, now);
+        assert!(
+            active.last_growth.elapsed() < Duration::from_secs(2),
+            "重连安装后 1–2 秒内不能沿用旧的 60 秒假死计时"
+        );
+        assert!(
+            (now + Duration::from_secs(2)).saturating_duration_since(active.last_growth)
+                < STALL_TIMEOUT,
+            "重连后 2 秒不应触发假死判定"
+        );
+
+        let _ = active.child.start_kill();
+        let _ = active.child.wait().await;
+    }
+
+    #[tokio::test]
+    async fn stalled_and_flowing_async_probe_parts_outside_inner_lock() {
+        let rec = Arc::new(test_recorder("f32-growth-probe"));
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("live.flv");
+        std::fs::write(segment::part_name(&source, 0), vec![3u8; 64]).unwrap();
+        let active = test_active("r1", "s1", &source, dummy_child(), "标题");
+        rec.inner.lock().unwrap().insert("r1".into(), active);
+
+        // tokio::spawn 要求 future 为 Send：若在 await 期间持有 std::sync::MutexGuard
+        // 这里直接编译失败，从根上锁住「I/O 期间不得长期持 inner 锁」。
+        let rec_for_probe = rec.clone();
+        let stalled = tokio::spawn(async move { rec_for_probe.stalled("r1").await });
+        assert!(!stalled.await.unwrap());
+        assert!(rec.flowing_async("r1").await);
+        assert_eq!(
+            rec.active_file_path("r1").as_deref(),
+            Some(source.as_path())
+        );
+
+        let mut active = rec.inner.lock().unwrap().remove("r1").unwrap();
+        let _ = active.child.start_kill();
+        let _ = active.child.wait().await;
+    }
+    #[tokio::test]
+    async fn recover_split_manifest_preserves_group_and_starting_clip_index() {
+        let make_clip = |id: &str, output: &Path, start: u32, end: Option<u32>| ManifestClip {
+            id: id.into(),
+            output: output.display().to_string(),
+            path: output.display().to_string(),
+            final_path: None,
+            post_state: None,
+            post_error: None,
+            start,
+            end,
+            reason: None,
+            started_at: 100 + i64::from(start),
+            ended_at: 101 + i64::from(start),
+        };
+        for group_id in ["s1", "quality-upgrade-group"] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("live.mp4");
+            let second = dir.path().join("live.clip01.mp4");
+            let third = dir.path().join("live.clip02.mp4");
+            let db = Db::open(Path::new(":memory:")).unwrap();
+            seed_recovery_session(&db, &source);
+            // 模拟 v2 画质升档后的续录会话：已经归属分组且起始片段号是 1。
+            db.set_session_group("s1", group_id, 1, Some("quality_upgrade"))
+                .unwrap();
+            std::fs::write(&source, vec![8u8; 210]).unwrap();
+            std::fs::write(&second, vec![9u8; 220]).unwrap();
+            std::fs::write(&third, vec![10u8; 230]).unwrap();
+
+            let file = manifest_path(&source);
+            let manifest = SplitManifest {
+                writer_started_ms: None,
+                danmaku_windows: Vec::new(),
+                version: 2,
+                session_id: "s1".into(),
+                room_id: "r1".into(),
+                source: source.display().to_string(),
+                status: "finished".into(),
+                reason: "stream_ended".into(),
+                error: None,
+                quality: Some("原画".into()),
+                quality_history: Vec::new(),
+                line: Some("线路1".into()),
+                post: Default::default(),
+                clips: vec![
+                    make_clip("s1", &source, 0, Some(1)),
+                    make_clip("s2", &second, 1, Some(2)),
+                    make_clip("s3", &third, 2, None),
+                ],
+                rendered: 0,
+                completed: false,
+            };
+            write_manifest(&file, &manifest).unwrap();
+            db.set_split_manifest("s1", Some(&file.display().to_string()))
+                .unwrap();
+
+            let (count, bytes) = recover_split_manifest(&db, &file, "s1", true)
+                .await
+                .expect("恢复");
+            assert_eq!(count, 3);
+            assert_eq!(bytes, 660);
+            for (id, expected_index) in [("s1", 1), ("s2", 2), ("s3", 3)] {
+                let row = db.get_session(id).unwrap().expect("恢复后的片段行");
+                assert_eq!(
+                    row.group_id.as_deref(),
+                    Some(group_id),
+                    "{id} 必须保留原分组"
+                );
+                assert_eq!(row.clip_index, expected_index, "{id} 片段号应连续");
+            }
+        }
     }
 }

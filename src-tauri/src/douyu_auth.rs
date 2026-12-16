@@ -76,6 +76,20 @@ fn dy_client() -> &'static Client {
     })
 }
 
+/// 流式读取斗鱼响应体，超过 MAX_BODY 立即中止，避免异常代理把整包读入内存。
+async fn read_body_limited(resp: reqwest::Response, url: &str) -> Result<Vec<u8>, AppError> {
+    crate::platform::http::read_body_capped_limit(resp, url, MAX_BODY)
+        .await
+        .map_err(|err| {
+            let text = err.to_string();
+            if text.contains("响应体超过上限") {
+                AppError::User("斗鱼响应过大".into())
+            } else {
+                AppError::User(format!("读取斗鱼响应失败：{text}"))
+            }
+        })
+}
+
 fn base_headers(referer: &str) -> HeaderMap {
     let mut headers = HeaderMap::new();
     if let Ok(value) = reqwest::header::HeaderValue::from_str(referer) {
@@ -193,33 +207,24 @@ async fn follow_chain(
             }
             return Err(AppError::User("斗鱼登录跳转地址无效".into()));
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|err| AppError::User(format!("读取斗鱼响应失败：{}", err.without_url())))?;
-        if bytes.len() > MAX_BODY {
-            return Err(AppError::User("斗鱼响应过大".into()));
-        }
+        let bytes = read_body_limited(resp, url.as_str()).await?;
         let body = String::from_utf8_lossy(&bytes).into_owned();
         return Ok((status, url, headers, body));
     }
     Err(AppError::User("斗鱼登录跳转次数过多".into()))
 }
 
-async fn send_json(req: RequestBuilder) -> Result<(StatusCode, HeaderMap, Value), AppError> {
+async fn send_json(
+    req: RequestBuilder,
+    url: &str,
+) -> Result<(StatusCode, HeaderMap, Value), AppError> {
     let resp = req
         .send()
         .await
         .map_err(|err| AppError::User(format!("斗鱼请求失败：{}", err.without_url())))?;
     let status = resp.status();
     let headers = resp.headers().clone();
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|err| AppError::User(format!("读取斗鱼响应失败：{}", err.without_url())))?;
-    if bytes.len() > MAX_BODY {
-        return Err(AppError::User("斗鱼响应过大".into()));
-    }
+    let bytes = read_body_limited(resp, url).await?;
     let value = serde_json::from_slice(&bytes)
         .map_err(|_| AppError::User("斗鱼接口返回的不是 JSON，可能触发了风控".into()))?;
     Ok((status, headers, value))
@@ -315,11 +320,17 @@ pub async fn qr_start() -> Result<QrTicket, AppError> {
         .await
         .map_err(|err| AppError::User(format!("斗鱼二维码生成失败：{}", err.without_url())))?;
     let status = resp.status();
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|err| AppError::User(format!("读取斗鱼二维码失败：{}", err.without_url())))?;
-    if !status.is_success() || bytes.len() > MAX_BODY {
+    let bytes = match read_body_limited(resp, GENERATE).await {
+        Ok(bytes) => bytes,
+        Err(_) if !status.is_success() => {
+            return Err(AppError::User(format!(
+                "斗鱼二维码接口异常（HTTP {}）",
+                status.as_u16()
+            )));
+        }
+        Err(err) => return Err(err),
+    };
+    if !status.is_success() {
         return Err(AppError::User(format!(
             "斗鱼二维码接口异常（HTTP {}）",
             status.as_u16()
@@ -372,8 +383,11 @@ pub async fn qr_poll(db: &Db, app: &AppHandle, code: &str) -> Result<QrPoll, App
         return Ok(qr_error("二维码参数无效，请刷新"));
     }
     let url = format!("{POLL}?time={}&code={}", now_ms(), code);
-    let (status, headers, value) =
-        send_json(dy_client().get(url).headers(base_headers(LOGIN_REFERER))).await?;
+    let (status, headers, value) = send_json(
+        dy_client().get(&url).headers(base_headers(LOGIN_REFERER)),
+        &url,
+    )
+    .await?;
     if status == StatusCode::TOO_MANY_REQUESTS {
         return Ok(qr_error("请求过于频繁，请稍后再试"));
     }
@@ -584,7 +598,10 @@ async fn probe(cookie: &str) -> Probe {
         return Probe::Transient;
     };
     let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
+    let body = match read_body_limited(resp, PROBE).await {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(_) => String::new(),
+    };
     classify_probe(status, &body)
 }
 
@@ -655,6 +672,36 @@ fn write_status(db: &Db, status: &RefreshStatus) {
     crate::account::save_refresh_status(db, "douyu", status);
 }
 
+/// 无长期凭证的手动 Cookie 只写一次 `not_refreshable` 占位；已有探活结论
+/// （`fresh` / `failed` / `refreshed`）必须保留，不能被维护循环每轮覆盖。
+fn record_not_refreshable_if_needed(db: &Db, row: &CredentialRow) -> bool {
+    let _guard = crate::account::credential_write_guard();
+    let Some(current_row) = db
+        .credentials()
+        .ok()
+        .and_then(|rows| rows.into_iter().find(|item| item.platform == "douyu"))
+    else {
+        return false;
+    };
+    if current_row.cookie != row.cookie || current_row.uid != row.uid {
+        tracing::info!("斗鱼无长期凭证状态写入前发现凭据已更新，跳过");
+        return false;
+    }
+    let current = crate::account::load_refresh_status(db, "douyu");
+    if current.outcome != "never" {
+        return false;
+    }
+    let status = RefreshStatus {
+        checked_at: now_ts(),
+        outcome: "not_refreshable".into(),
+        message: Some("当前 Cookie 没有长期凭证，无法自动续期；请扫码登录".into()),
+        key_stale: false,
+        last_refreshed_at: 0,
+    };
+    write_status(db, &status);
+    true
+}
+
 fn notify_expired(app: &AppHandle, account_name: &str) {
     let notice = AppNotice {
         kind: "credential_expired".into(),
@@ -689,33 +736,13 @@ fn recheck_recording(app: &AppHandle, reason: &'static str) {
 }
 
 fn mark_expired_locked(db: &Db, app: &AppHandle, row: &CredentialRow) -> bool {
-    if row.status == "expired" {
+    if !crate::account::mark_expired_once_locked(db, "douyu", row) {
         return false;
     }
-    if !cookie_is_current(row) {
-        tracing::info!("标记过期前发现斗鱼 Cookie 已更新，跳过");
-        return false;
-    }
-    match db.update_credential_profile(
-        "douyu",
-        "expired",
-        &row.account_name,
-        row.avatar.as_deref(),
-        now_ts(),
-    ) {
-        Ok(true) => {
-            crate::credential::set_status("douyu", "expired");
-            crate::account::clear_platform_stream_cache(app, "douyu");
-            crate::account::emit_account_refresh(app);
-            notify_expired(app, &row.account_name);
-            true
-        }
-        Ok(false) => false,
-        Err(err) => {
-            tracing::warn!(error = %err, "标记斗鱼账号过期失败");
-            false
-        }
-    }
+    crate::account::clear_platform_stream_cache(app, "douyu");
+    crate::account::emit_account_refresh(app);
+    notify_expired(app, &row.account_name);
+    true
 }
 
 fn merge_refreshed_cookie(base: &str, jar: &BTreeMap<String, String>, keep_device: bool) -> String {
@@ -793,6 +820,36 @@ enum RefreshOutcome {
     Discarded,
 }
 
+/// 短 Cookie 探活失败后的处置：有长期凭证先静默续期，否则才标记过期并告警。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShortCookieAction {
+    SilentRefresh,
+    MarkExpired,
+}
+
+fn short_cookie_action(has_refresh_credential: bool) -> ShortCookieAction {
+    if has_refresh_credential {
+        ShortCookieAction::SilentRefresh
+    } else {
+        ShortCookieAction::MarkExpired
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SilentRefreshOutcome {
+    KeptOk,
+    MarkExpired,
+    KeepForRetry,
+}
+
+fn silent_refresh_outcome(outcome: &RefreshOutcome) -> SilentRefreshOutcome {
+    match outcome {
+        RefreshOutcome::Refreshed => SilentRefreshOutcome::KeptOk,
+        RefreshOutcome::Invalid => SilentRefreshOutcome::MarkExpired,
+        _ => SilentRefreshOutcome::KeepForRetry,
+    }
+}
+
 async fn refresh_once(db: &Db, app: &AppHandle, force: bool) -> RefreshOutcome {
     let Some(row) = db
         .credentials()
@@ -802,19 +859,9 @@ async fn refresh_once(db: &Db, app: &AppHandle, force: bool) -> RefreshOutcome {
         return RefreshOutcome::NoCredential;
     };
     let Some(secret) = db.credential_secret("douyu").ok().flatten() else {
-        // 手动 Cookie 每次维护循环都会走到这里；只写一次状态，避免把「上次检查」
-        // 每 30 分钟刷成当前时间，也让 revalidate 能按真实时间定期探活。
-        let current = crate::account::load_refresh_status(db, "douyu");
-        if current.outcome != "not_refreshable" || current.checked_at == 0 {
-            let status = RefreshStatus {
-                checked_at: now_ts(),
-                outcome: "not_refreshable".into(),
-                message: Some("当前 Cookie 没有长期凭证，无法自动续期；请扫码登录".into()),
-                key_stale: false,
-                last_refreshed_at: 0,
-            };
-            write_status(db, &status);
-        }
+        // 手动 Cookie 每次维护循环都会走到这里；只写一次占位状态，
+        // 且绝不覆盖 revalidate 已写入的 fresh/failed 探活结论。
+        record_not_refreshable_if_needed(db, &row);
         return RefreshOutcome::NotRefreshable;
     };
     if secret.refresh_token.trim().is_empty() {
@@ -1074,23 +1121,51 @@ async fn revalidate_inner(db: &Db, app: &AppHandle, force: bool) {
             }
         }
         Probe::Invalid => {
-            let _guard = crate::account::credential_write_guard();
-            if !cookie_is_current(&row) {
-                return;
-            }
-            if mark_expired_locked(db, app, &row) {
-                tracing::warn!("斗鱼登录态已失效，已标记过期");
-            }
-            if force {
-                let next_status = RefreshStatus {
-                    checked_at: now_ts(),
-                    outcome: "failed".into(),
-                    message: Some("斗鱼登录态已失效，请重新登录".into()),
-                    key_stale: false,
-                    last_refreshed_at: status.last_refreshed_at,
-                };
-                write_status(db, &next_status);
-                crate::account::emit_account_refresh(app);
+            let refreshable = has_refresh_token(db);
+            match short_cookie_action(refreshable) {
+                ShortCookieAction::SilentRefresh => {
+                    {
+                        let _guard = crate::account::credential_write_guard();
+                        if !cookie_is_current(&row) {
+                            tracing::info!("斗鱼复验期间 Cookie 已更新，丢弃本次静默续期");
+                            return;
+                        }
+                    }
+                    let outcome = refresh_once(db, app, true).await;
+                    match silent_refresh_outcome(&outcome) {
+                        SilentRefreshOutcome::KeptOk => tracing::info!(
+                            platform = "douyu",
+                            "斗鱼登录复验失败后静默续期完成，保持正常状态"
+                        ),
+                        SilentRefreshOutcome::MarkExpired => {
+                            tracing::warn!(platform = "douyu", "斗鱼长期凭证已失效，已标记过期")
+                        }
+                        SilentRefreshOutcome::KeepForRetry => tracing::debug!(
+                            platform = "douyu",
+                            "斗鱼静默续期暂时失败，保留当前状态等待下一轮重试"
+                        ),
+                    }
+                }
+                ShortCookieAction::MarkExpired => {
+                    let _guard = crate::account::credential_write_guard();
+                    if !cookie_is_current(&row) {
+                        return;
+                    }
+                    if mark_expired_locked(db, app, &row) {
+                        tracing::warn!("斗鱼登录态已失效，已标记过期");
+                    }
+                    if force {
+                        let next_status = RefreshStatus {
+                            checked_at: now_ts(),
+                            outcome: "failed".into(),
+                            message: Some("斗鱼登录态已失效，请重新登录".into()),
+                            key_stale: false,
+                            last_refreshed_at: status.last_refreshed_at,
+                        };
+                        write_status(db, &next_status);
+                        crate::account::emit_account_refresh(app);
+                    }
+                }
             }
         }
         Probe::Transient => {}
@@ -1253,6 +1328,63 @@ mod tests {
         remember_confirmed(code);
         let handled = QR_CONFIRMED.lock().unwrap_or_else(|err| err.into_inner());
         assert_eq!(handled.iter().filter(|item| *item == code).count(), 1);
+    }
+
+    #[test]
+    fn short_cookie_invalid_refreshes_silently_and_only_invalid_marks_expired() {
+        assert_eq!(
+            short_cookie_action(true),
+            ShortCookieAction::SilentRefresh,
+            "有 LTP0 时短 Cookie 校验失败不能先标过期"
+        );
+        assert_eq!(short_cookie_action(false), ShortCookieAction::MarkExpired);
+        assert_eq!(
+            silent_refresh_outcome(&RefreshOutcome::Refreshed),
+            SilentRefreshOutcome::KeptOk
+        );
+        assert_eq!(
+            silent_refresh_outcome(&RefreshOutcome::Transient),
+            SilentRefreshOutcome::KeepForRetry,
+            "瞬态网络失败保留当前状态等待重试"
+        );
+        assert_eq!(
+            silent_refresh_outcome(&RefreshOutcome::Invalid),
+            SilentRefreshOutcome::MarkExpired
+        );
+    }
+
+    #[test]
+    fn manual_cookie_maintenance_preserves_probe_status() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Db::open(&root.path().join("omnirec.db")).unwrap();
+        let row = CredentialRow {
+            platform: "douyu".into(),
+            account_id: String::new(),
+            cookie: "acf_uid=1".into(),
+            uid: "1".into(),
+            account_name: "手动用户".into(),
+            avatar: None,
+            status: "ok".into(),
+            updated_at: 0,
+        };
+        db.save_credential(&row).unwrap();
+        for outcome in ["fresh", "failed"] {
+            let status = probe_status(outcome, 1_700_000_000, 0);
+            crate::account::save_refresh_status(&db, "douyu", &status);
+            assert!(
+                !record_not_refreshable_if_needed(&db, &row),
+                "{outcome} 探活结论不应被 not_refreshable 覆盖"
+            );
+            let saved = crate::account::load_refresh_status(&db, "douyu");
+            assert_eq!(saved.outcome, outcome);
+            assert_eq!(saved.checked_at, 1_700_000_000);
+        }
+        crate::account::save_refresh_status(&db, "douyu", &RefreshStatus::default());
+        assert!(record_not_refreshable_if_needed(&db, &row));
+        assert_eq!(
+            crate::account::load_refresh_status(&db, "douyu").outcome,
+            "not_refreshable"
+        );
     }
 
     #[test]

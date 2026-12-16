@@ -1,11 +1,12 @@
 "use client";
 
 import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { CSSProperties, FocusEvent, ReactNode } from "react";
+import type { CSSProperties, FocusEvent, KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
 import * as DropdownPrimitive from "@radix-ui/react-dropdown-menu";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { ChevronDown } from "lucide-react";
 import { motionTokens } from "../lib/motion-tokens";
+import { cycleMenuFocusIndex } from "./dropdownKeyboard";
 import styles from "./dropdown-menu.module.css";
 
 export interface DropdownItem { key?: string; label: string; onSelect?: () => void; disabled?: boolean; icon?: ReactNode; destructive?: boolean; separatorBefore?: boolean; hint?: string; /** 选择后保持菜单打开，用于画质/线路这类二级切换。 */ keepOpen?: boolean; }
@@ -71,7 +72,32 @@ export function DropdownMenu({ label, items, icon, variant = "default", menuVari
   const [highlight, setHighlight] = useState<Highlight | null>(null);
   const pointer = useRef(false);
   const clearTimer = useRef(0);
+  const footerRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => () => window.clearTimeout(clearTimer.current), []);
+
+  // Radix 菜单默认拦截 Tab 且漫游焦点只覆盖 menuitem；把 footer 里的可聚焦控件
+  // （例如「按住移除」按钮）纳入同一 Tab 循环，键盘用户也能聚焦并按住 Space/Enter 确认。
+  function onContentKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
+    if (event.key !== "Tab") return;
+    const footer = footerRef.current;
+    if (!footer) return;
+    const menuItems = Array.from(
+      event.currentTarget.querySelectorAll<HTMLElement>('[role="menuitem"]:not([aria-disabled="true"])'),
+    );
+    const footerFocusables = Array.from(
+      footer.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      ),
+    ).filter((element) => element.getAttribute("aria-disabled") !== "true" && element.tabIndex >= 0);
+    if (footerFocusables.length === 0) return;
+    const focusables = [...menuItems, ...footerFocusables];
+    const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const index = active ? focusables.indexOf(active) : -1;
+    const nextIndex = cycleMenuFocusIndex(index, focusables.length, event.shiftKey);
+    if (nextIndex < 0) return;
+    event.preventDefault();
+    focusables[nextIndex]?.focus({ preventScroll: true });
+  }
   // Radix focuses the highlighted item (pointer or keyboard) and the content when the pointer leaves an item.
   function onMenuFocus(event: FocusEvent<HTMLDivElement>) {
     const item = event.target instanceof HTMLElement ? event.target.closest<HTMLElement>('[role="menuitem"]') : null;
@@ -96,11 +122,11 @@ export function DropdownMenu({ label, items, icon, variant = "default", menuVari
       aria-label={ariaLabel ?? label}
       type="button"
     >{icon && <span className={styles.triggerIcon} aria-hidden="true">{icon}</span>}{iconOnly ? null : <TriggerLabel text={label} morph={morphLabel}/>}{iconOnly ? null : <ChevronDown className={styles.chevron} size={15} strokeWidth={1.8} aria-hidden="true"/>}</DropdownPrimitive.Trigger>
-    <DropdownPrimitive.Portal container={portalContainer ?? undefined}><DropdownPrimitive.Content className={styles.menu} data-variant={menuVariant ?? variant} sideOffset={6} align={align} side={side} collisionPadding={12} loop onFocus={onMenuFocus} onPointerMoveCapture={() => { pointer.current = true; }} onKeyDownCapture={() => { pointer.current = false; }}>
+    <DropdownPrimitive.Portal container={portalContainer ?? undefined}><DropdownPrimitive.Content className={styles.menu} data-variant={menuVariant ?? variant} sideOffset={6} align={align} side={side} collisionPadding={12} loop onFocus={onMenuFocus} onPointerMoveCapture={() => { pointer.current = true; }} onKeyDownCapture={() => { pointer.current = false; }} onKeyDown={onContentKeyDown}>
       {/* One highlight glides between items for the pointer and jumps instantly for the keyboard. */}
       <motion.span className={styles.highlight} data-tone={highlight?.danger ? "danger" : undefined} aria-hidden="true" initial={false} animate={highlight ? { y: highlight.top, height: highlight.height, opacity: 1 } : { opacity: 0 }} transition={{ default: highlight?.glide && !reduced ? motionTokens.spring.snappy : { duration: 0 }, opacity: { duration: reduced ? 0 : .08 } }}/>
       {items.map((item, index) => <Fragment key={item.key ?? item.label}>{item.separatorBefore && <DropdownPrimitive.Separator className={styles.separator}/>}<DropdownPrimitive.Item className={[styles.item, item.destructive ? styles.destructive : ""].filter(Boolean).join(" ")} data-tone={item.destructive ? "danger" : undefined} style={{ "--i": index } as CSSProperties} disabled={item.disabled} onSelect={(event) => { if (item.keepOpen) event.preventDefault(); item.onSelect?.(); }}>{item.icon && <span className={styles.icon} aria-hidden="true">{item.icon}</span>}<span className={styles.itemLabel}>{item.label}</span>{item.hint && <span className={styles.hint}>{item.hint}</span>}</DropdownPrimitive.Item></Fragment>)}
-      {footer ? <div className={styles.footer}>{footer}</div> : null}
+      {footer ? <div ref={footerRef} className={styles.footer}>{footer}</div> : null}
     </DropdownPrimitive.Content></DropdownPrimitive.Portal>
   </DropdownPrimitive.Root>;
 }

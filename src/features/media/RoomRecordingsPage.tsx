@@ -950,7 +950,11 @@ export default function RoomRecordingsPage({
       }
       setPlaying({ item: syncedItem, playback, variant });
     } catch (err) {
-      notify.error(err, t("media.playFailed"));
+      // 已被后续点击取代的旧 mediaPlay 失败只静默丢弃，不弹错误也不改写当前播放态。
+      if (seq === playSeqRef.current) {
+        desiredPlayRef.current = null;
+        notify.error(err, t("media.playFailed"));
+      }
     } finally {
       if (seq === playSeqRef.current) setPlayBusy(null);
     }
@@ -998,8 +1002,10 @@ export default function RoomRecordingsPage({
       setPlaying({ item: syncedItem, playback, variant });
       await mediaStop(previous).catch(() => undefined);
     } catch (err) {
-      if (seq === playSeqRef.current) desiredPlayRef.current = prevDesired;
-      notify.error(err, t("media.playFailed"));
+      if (seq === playSeqRef.current) {
+        desiredPlayRef.current = prevDesired;
+        notify.error(err, t("media.playFailed"));
+      }
     } finally {
       if (seq === playSeqRef.current) setPlayBusy(null);
     }
@@ -1024,8 +1030,10 @@ export default function RoomRecordingsPage({
       setPlaying({ item, playback, variant, startPaused });
       await mediaStopVariant(item.id, previousVariant).catch(() => undefined);
     } catch (err) {
-      if (seq === playSeqRef.current) desiredPlayRef.current = prevDesired;
-      notify.error(err, t("media.playFailed"));
+      if (seq === playSeqRef.current) {
+        desiredPlayRef.current = prevDesired;
+        notify.error(err, t("media.playFailed"));
+      }
     } finally {
       if (seq === playSeqRef.current) setPlayBusy(null);
     }
@@ -1062,10 +1070,10 @@ export default function RoomRecordingsPage({
     options?: { startPaused?: boolean },
   ) => {
     if (theaterWriteRef.current) return;
+    const seq = ++playSeqRef.current;
     try {
       const variant = playing?.variant ?? "main";
       const startPaused = options?.startPaused ?? !videoPlayingRef.current;
-      const seq = ++playSeqRef.current;
       desiredPlayRef.current = { id: item.id, variant };
       // IPC 的 positionMs 是 i64；播放器上报的是毫秒浮点数，直接传会被拒绝。
       const playback = await requestPlayback(item.id, Math.round(positionMs), variant);
@@ -1075,7 +1083,7 @@ export default function RoomRecordingsPage({
       setSeekRevision((value) => value + 1);
       setPlaying({ item, playback, variant, startPaused });
     } catch (err) {
-      notify.error(err, t("media.playFailed"));
+      if (seq === playSeqRef.current) notify.error(err, t("media.playFailed"));
     }
   };
 
@@ -1097,7 +1105,9 @@ export default function RoomRecordingsPage({
       }));
       return true;
     } catch (err) {
-      if (mountedRef.current) notify.error(err, t("media.playFailed"));
+      if (mountedRef.current && playSeqRef.current === seq) {
+        notify.error(err, t("media.playFailed"));
+      }
       return false;
     }
   };
@@ -2139,7 +2149,9 @@ export default function RoomRecordingsPage({
                         <button
                           type="button"
                           onClick={() =>
-                            void mediaRevealFile(playing.item.id, playing.item.danmakuPath!).catch(() => undefined)
+                            void mediaRevealFile(playing.item.id, playing.item.danmakuPath!).catch((err) =>
+                              notify.error(err),
+                            )
                           }
                           title={playing.item.danmakuPath}
                           className="focus-ring mt-1.5 flex w-full min-w-0 items-center gap-2 rounded-ctl px-1 py-1 text-left transition-colors hover:bg-white/[0.06]"

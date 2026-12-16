@@ -3,10 +3,10 @@ import type { FocusEvent, KeyboardEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { TagInput } from "../../components/arc/tag-input/tag-input";
 import TagBadge from "../../components/ui/TagBadge";
-import { roomSetRules } from "../../lib/ipc";
 import type { RoomRecord } from "../../lib/bindings/RoomRecord";
 import { useNotify } from "../../lib/notify";
-import { parseTags, toRulesInput, MAX_ROOM_TAGS } from "./roomRuleInput";
+import { parseTags, resolveInlineTagsEscape, MAX_ROOM_TAGS } from "./roomRuleInput";
+import { observeRoomRules, patchRoomRules } from "./roomRulesSync";
 
 /** 监控列表里的标签：点击进入 Arc TagInput，Enter/逗号添加，失焦保存。 */
 export default function InlineTags({ room }: { room: RoomRecord }) {
@@ -19,12 +19,17 @@ export default function InlineTags({ room }: { room: RoomRecord }) {
   const [saving, setSaving] = useState(false);
   const tagsRef = useRef(tags);
   tagsRef.current = tags;
+  const cancellingRef = useRef(false);
 
   useEffect(() => {
     const next = parseTags(room.tags);
     setTags(next);
     tagsRef.current = next;
   }, [room.tags, room.id]);
+
+  useEffect(() => {
+    observeRoomRules(room);
+  }, [room]);
 
   const save = async () => {
     if (saving) return;
@@ -36,7 +41,7 @@ export default function InlineTags({ room }: { room: RoomRecord }) {
     }
     setSaving(true);
     try {
-      await roomSetRules(room.id, toRulesInput(room, { tags: text }));
+      await patchRoomRules(room, { tags: text });
       setEditing(false);
     } catch (err) {
       notify.error(err);
@@ -46,21 +51,26 @@ export default function InlineTags({ room }: { room: RoomRecord }) {
   };
 
   const onBlur = (event: FocusEvent<HTMLDivElement>) => {
+    if (cancellingRef.current) return;
     if (!event.currentTarget.contains(event.relatedTarget as Node | null)) void save();
   };
 
+  // 冒泡阶段处理 Escape：TagInput 已消费（取消了高亮标签）时不取消编辑；
+  // 否则放弃本次未保存修改并退出编辑，绝不调用 save()。
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key !== "Escape") return;
-    const input = event.target as HTMLInputElement;
-    if (input.value) return;
+    if (resolveInlineTagsEscape(event.key, event.defaultPrevented) !== "cancel-edit") return;
     event.preventDefault();
     event.stopPropagation();
-    void save();
+    cancellingRef.current = true;
+    const reset = parseTags(room.tags);
+    tagsRef.current = reset;
+    setTags(reset);
+    setEditing(false);
   };
 
   if (editing) {
     return (
-      <div onBlur={onBlur} onKeyDownCapture={onKeyDown} className="min-w-0">
+      <div onBlur={onBlur} onKeyDown={onKeyDown} className="min-w-0">
         <TagInput
           label={t("monitor.colTags")}
           value={tags}
@@ -86,7 +96,13 @@ export default function InlineTags({ room }: { room: RoomRecord }) {
   return (
     <button
       type="button"
-      onClick={() => setEditing(true)}
+      onClick={() => {
+        cancellingRef.current = false;
+        const next = parseTags(room.tags);
+        setTags(next);
+        tagsRef.current = next;
+        setEditing(true);
+      }}
       aria-label={t("monitor.editTags")}
       title={tags.length > 0 ? tags.join(", ") : t("monitor.addTag")}
       className="focus-ring group flex min-h-8 w-full min-w-0 items-center gap-1 overflow-hidden rounded-ctl px-1.5 py-1 text-left transition-colors hover:bg-raised"

@@ -214,6 +214,7 @@ export function Segmented<T extends string>({
     label: string;
     icon?: ReactNode;
     badge?: { text: string | number; warn?: boolean };
+    disabled?: boolean;
   }>;
   value: T;
   onChange: (next: T) => void;
@@ -245,9 +246,10 @@ export function Segmented<T extends string>({
           type="button"
           role="tab"
           aria-selected={value === item.key}
+          disabled={item.disabled}
           onClick={() => onChange(item.key)}
           className={cx(
-            "focus-ring relative z-10 inline-flex items-center justify-center gap-1.5 rounded-card px-3 py-[5px] font-medium transition-colors duration-200",
+            "focus-ring relative z-10 inline-flex items-center justify-center gap-1.5 rounded-card px-3 py-[5px] font-medium transition-colors duration-200 disabled:cursor-not-allowed disabled:opacity-50",
             value === item.key ? "text-ink" : "text-muted hover:text-ink-soft",
           )}
         >

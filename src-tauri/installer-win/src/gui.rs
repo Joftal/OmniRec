@@ -293,23 +293,26 @@ pub fn run(mode: GuiMode, version: String) -> Result<(), String> {
                         }
                         let dialog_zh = current_zh;
                         browsing = true;
-                        let worker_proxy = proxy.clone();
                         let init = PathBuf::from(current_dir);
-                        thread::spawn(move || {
-                            if let Some(chosen) = win_os::pick_folder(&init, dialog_zh) {
-                                let resolved = install::normalize_browsed_dir(&chosen);
-                                let existing = install::has_existing_install(&resolved);
-                                let _ = worker_proxy.send_event(AppEvent::EmitJs(
-                                    serde_json::json!({
-                                        "type": "dirSelected",
-                                        "dir": resolved.display().to_string(),
-                                        "existing": existing,
-                                    }),
-                                ));
-                            } else {
-                                let _ = worker_proxy.send_event(AppEvent::EmitJs(serde_json::json!({"type":"browseCancelled"})));
-                            }
-                        });
+                        // IFileOpenDialog::Show(hwnd) pumps the standard modal Win32
+                        // message loop: run it on the tao UI thread with the window as
+                        // owner so it can never deadlock across threads or fall behind
+                        // a disabled installer window.
+                        let chosen = win_os::pick_folder(window.hwnd(), &init, dialog_zh);
+                        browsing = false;
+                        if let Some(chosen) = chosen {
+                            let resolved = install::normalize_browsed_dir(&chosen);
+                            let existing = install::has_existing_install(&resolved);
+                            let _ = proxy.send_event(AppEvent::EmitJs(serde_json::json!({
+                                "type": "dirSelected",
+                                "dir": resolved.display().to_string(),
+                                "existing": existing,
+                            })));
+                        } else {
+                            let _ = proxy.send_event(AppEvent::EmitJs(
+                                serde_json::json!({"type":"browseCancelled"}),
+                            ));
+                        }
                     }
                     IpcCommand::Install {
                         dir,
@@ -435,6 +438,10 @@ pub fn run(mode: GuiMode, version: String) -> Result<(), String> {
 
 /// 在英文界面下将安装器后端常见中文提示转为英文，避免中英混杂。
 fn localize_error_en(msg: &str) -> String {
+    if msg.contains("无法确认") {
+        return "Unable to verify whether OmniRec is running. Please close it and try again."
+            .into();
+    }
     if msg.contains("正在运行") {
         return "OmniRec is currently running. Please close it first and try again.".into();
     }

@@ -246,7 +246,10 @@ struct LogState {
     dropped: AtomicU64,
     drop_warned: Mutex<Option<Instant>>,
     last_error: Mutex<Option<String>>,
-    fallback: Mutex<Option<(String, String)>>,
+    /// 当前是否处于降级回落状态；供设置页持续展示，只有切回有效目录才清除。
+    fallback_status: Mutex<Option<(String, String)>>,
+    /// 待弹出的一次性降级通知；消费通知不影响 fallback_status。
+    fallback_notice: Mutex<Option<(String, String)>>,
     retention_days: AtomicU32,
 }
 
@@ -258,7 +261,8 @@ impl LogState {
             dropped: AtomicU64::new(0),
             drop_warned: Mutex::new(None),
             last_error: Mutex::new(None),
-            fallback: Mutex::new(None),
+            fallback_status: Mutex::new(None),
+            fallback_notice: Mutex::new(None),
             retention_days: AtomicU32::new(DEFAULT_RETENTION_DAYS),
         }
     }
@@ -297,9 +301,42 @@ impl LogState {
     }
 
     fn note_fallback(&self, from: PathBuf, to: PathBuf) {
-        if let Ok(mut slot) = self.fallback.lock() {
-            *slot = Some((from.display().to_string(), to.display().to_string()));
+        let pair = (from.display().to_string(), to.display().to_string());
+        if let Ok(mut slot) = self.fallback_status.lock() {
+            *slot = Some(pair.clone());
         }
+        if let Ok(mut slot) = self.fallback_notice.lock() {
+            *slot = Some(pair);
+        }
+    }
+
+    fn clear_fallback_status(&self) {
+        if let Ok(mut slot) = self.fallback_status.lock() {
+            *slot = None;
+        }
+    }
+
+    /// 无论 pending 是否为空，都必须真实创建并删除一个探测文件；
+    /// 只读/不可达目录不能因为“今天暂时没有日志要写”而假装切换成功。
+    fn probe_dir_writable(path: &Path) -> io::Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let probe = path.join(format!(
+            ".omnirec-log-probe-{}-{seq}-{stamp}",
+            std::process::id()
+        ));
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)?;
+        drop(file);
+        let _ = std::fs::remove_file(&probe);
+        Ok(())
     }
 
     fn set_dir(&self, path: &Path) -> io::Result<()> {
@@ -307,8 +344,11 @@ impl LogState {
         if !path.is_dir() {
             return Err(io::Error::new(io::ErrorKind::NotADirectory, "不是目录"));
         }
+        Self::probe_dir_writable(path)?;
         let mut inner = self.inner.lock().expect("日志状态被污染");
         if inner.dir.as_deref() == Some(path) && inner.file.is_some() && inner.pending.is_empty() {
+            drop(inner);
+            self.clear_fallback_status();
             return Ok(());
         }
         inner.reset_to(path.to_path_buf());
@@ -328,6 +368,8 @@ impl LogState {
                 }
             }
         }
+        drop(inner);
+        self.clear_fallback_status();
         Ok(())
     }
 
@@ -774,7 +816,7 @@ pub fn status() -> LogStatus {
         dropped: state.dropped.load(Ordering::Relaxed),
         last_error: state.last_error.lock().ok().and_then(|one| one.clone()),
         fallback: state
-            .fallback
+            .fallback_status
             .lock()
             .ok()
             .and_then(|one| one.clone())
@@ -783,9 +825,13 @@ pub fn status() -> LogStatus {
 }
 
 pub fn take_fallback() -> Option<(String, String)> {
-    STATE
-        .get()
-        .and_then(|state| state.fallback.lock().ok().and_then(|mut one| one.take()))
+    STATE.get().and_then(|state| {
+        state
+            .fallback_notice
+            .lock()
+            .ok()
+            .and_then(|mut one| one.take())
+    })
 }
 
 fn days_before(date: Date, days: i64) -> Date {
@@ -1158,7 +1204,10 @@ mod tests {
         assert!(inner.file.is_some(), "应继续打开下一个分段");
         assert_eq!(inner.segment, existing);
         drop(inner);
-        assert!(state.fallback.lock().unwrap().is_none(), "不应记录目录回落");
+        assert!(
+            state.fallback_status.lock().unwrap().is_none(),
+            "不应记录目录回落"
+        );
         assert_eq!(state.dropped.load(Ordering::Relaxed), 0, "丢日志才计数");
         assert_eq!(
             std::fs::read_to_string(segment_path(&custom, today, existing)).unwrap(),
@@ -1235,6 +1284,60 @@ mod tests {
     }
 
     #[test]
+    fn fallback_status_survives_notice_consumption_until_a_valid_directory_switch() {
+        let custom = temp_dir("fallback-status-custom");
+        let default = temp_dir("fallback-status-default");
+        let state = LogState::new(default.clone());
+        state.set_dir(&custom).unwrap();
+        std::fs::remove_dir_all(&custom).unwrap();
+        state.write_chunk(b"degraded line\n");
+        let expected = Some((custom.display().to_string(), default.display().to_string()));
+        assert_eq!(state.fallback_status.lock().unwrap().clone(), expected);
+
+        // 模拟一次降级通知消费：只取走 notice，供设置页持续展示的 status 必须保留。
+        let notice = state.fallback_notice.lock().unwrap().take();
+        assert_eq!(notice, expected);
+        assert_eq!(
+            state.fallback_status.lock().unwrap().clone(),
+            expected,
+            "通知消费后当前降级状态仍应持久展示"
+        );
+        assert!(state.fallback_notice.lock().unwrap().is_none());
+
+        // 切回有效目录后才清除降级状态。
+        state.set_dir(&custom).unwrap();
+        assert!(state.fallback_status.lock().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&custom);
+        let _ = std::fs::remove_dir_all(&default);
+    }
+
+    #[test]
+    fn set_dir_with_empty_pending_still_probes_writable_directory() {
+        let base = temp_dir("empty-pending-probe");
+        let state = LogState::new(base.join("default"));
+        let invalid = base.join("not-a-directory");
+        std::fs::write(&invalid, b"file").unwrap();
+        assert!(state.inner.lock().unwrap().pending.is_empty());
+        assert!(state.set_dir(&invalid).is_err(), "非法目录必须立即返回 Err");
+        assert!(state.inner.lock().unwrap().pending.is_empty());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if unsafe { libc::geteuid() } != 0 {
+                let readonly = base.join("readonly");
+                std::fs::create_dir_all(&readonly).unwrap();
+                std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o555))
+                    .unwrap();
+                let result = state.set_dir(&readonly);
+                let _ = std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o755));
+                assert!(result.is_err(), "只读目录即使 pending 为空也必须拒绝");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn failed_directory_switch_keeps_pending_for_the_fallback() {
         let custom = temp_dir("pending-switch-custom");
         let default = temp_dir("pending-switch-default");
@@ -1276,7 +1379,7 @@ mod tests {
             .unwrap()
             .contains("fallback line"));
         assert_eq!(
-            state.fallback.lock().unwrap().clone(),
+            state.fallback_status.lock().unwrap().clone(),
             Some((custom.display().to_string(), default.display().to_string()))
         );
         assert_eq!(state.dropped.load(Ordering::Relaxed), 0);
@@ -1302,7 +1405,7 @@ mod tests {
         assert!(std::fs::read_to_string(&path)
             .unwrap()
             .contains("after delete"));
-        assert!(state.fallback.lock().unwrap().is_some());
+        assert!(state.fallback_status.lock().unwrap().is_some());
         let _ = std::fs::remove_dir_all(&default);
     }
 
@@ -1323,7 +1426,7 @@ mod tests {
         let path = segment_path(&dir, jiff::ZonedDateTime::now().date(), 0);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "after delete\n");
         assert_eq!(state.dropped.load(Ordering::Relaxed), 0);
-        assert!(state.fallback.lock().unwrap().is_none());
+        assert!(state.fallback_status.lock().unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1344,7 +1447,7 @@ mod tests {
         state.write_chunk(b"after delete\n");
 
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "after delete\n");
-        assert!(state.fallback.lock().unwrap().is_none());
+        assert!(state.fallback_status.lock().unwrap().is_none());
         assert!(!segment_path(&default, jiff::ZonedDateTime::now().date(), 0).exists());
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&default);

@@ -12,10 +12,14 @@ use jiff::ZonedDateTime;
 pub const DEFAULT_TEMPLATE: &str = "{platform}-{host}-{title}-{date}_{time}";
 /// 模板长度上限：再长就只是在浪费路径预算。
 pub const MAX_TEMPLATE_CHARS: usize = 180;
-/// Windows 默认路径上限 260，这里留出扩展名与同名后缀的余量。
-const PATH_BUDGET: usize = 240;
-const MAX_STEM_CHARS: usize = 120;
-const MIN_STEM_CHARS: usize = 24;
+/// Windows 默认路径上限 260（按 UTF-16 码元计）。
+pub const MAX_PATH_UTF16: usize = 260;
+/// 给最长边车/分片后缀与同名去重后缀留出的余量：
+/// `.clip01.danmaku.profile.json` 28 字符 + ` (999)` 6 字符 = 34。
+pub const RESERVED_SUFFIX_UTF16: usize = 34;
+pub const MAX_STEM_CHARS: usize = 120;
+/// 超深目录（自身已无法满足 260）下仍保留的保底短预算，避免产出空文件名。
+pub const FALLBACK_STEM_UTF16: usize = 8;
 
 /// 模板里允许出现的变量。前端提示文案也用这份清单，避免两处不一致。
 pub const VARIABLES: [&str; 16] = [
@@ -165,11 +169,12 @@ pub fn sanitize(input: &str, fallback: &str, max_chars: usize, strip_emoji: bool
         }
     }
     let trimmed = out.trim_matches(['.', ' ']);
-    let mut result: String = trimmed.chars().take(max_chars).collect();
+    // Windows 路径预算按 UTF-16 码元计长：中文/ASCII 各占 1，代理对占 2。
+    let mut result = truncate_utf16(trimmed, max_chars);
     // 截断后可能又留下尾随点或空格，再清一次。
     result = result.trim_end_matches(['.', ' ']).to_string();
     if result.is_empty() {
-        result = fallback.to_string();
+        result = truncate_utf16(fallback, max_chars);
     }
     // Windows 保留名：CON、PRN、AUX、NUL、COM1-9、LPT1-9（不区分大小写，带扩展名也算）。
     let base = result
@@ -315,12 +320,46 @@ pub fn reserve_unique_path(path: &Path) -> std::io::Result<PathBuf> {
     ))
 }
 
-/// 按目录长度算出文件名可用的字符预算，避免撞上 Windows 260 上限。
+/// 字符串在 Windows 路径口径下的长度（UTF-16 码元数）。
+pub fn utf16_len(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+/// 按 UTF-16 码元截断，绝不把代理对切成两半。
+pub fn truncate_utf16(text: &str, max_units: usize) -> String {
+    if utf16_len(text) <= max_units {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len().min(max_units));
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let units = ch.len_utf16();
+        if used + units > max_units {
+            break;
+        }
+        out.push(ch);
+        used += units;
+    }
+    out
+}
+
+/// 按目录长度算出文件名可用的 UTF-16 码元预算，避免撞上 Windows 260 上限。
+///
+/// 预算同时为最长的边车/分片/去重后缀预留 [`RESERVED_SUFFIX_UTF16`]，且不会
+/// 为了凑一个「好看的最小长度」把深目录抬破 260；剩余预算不足时如实返回。
+/// 当目录本身已超过可用长度（常见于 macOS/Linux 或开启长路径的 Windows）
+/// 时返回 [`FALLBACK_STEM_UTF16`] 短预算，确保永远不会产出空文件名。
 pub fn stem_budget(dir: &Path, ext: &str) -> usize {
-    let dir_len = dir.to_string_lossy().chars().count();
-    PATH_BUDGET
-        .saturating_sub(dir_len + ext.chars().count() + 6)
-        .clamp(MIN_STEM_CHARS, MAX_STEM_CHARS)
+    let dir_units = utf16_len(&dir.to_string_lossy());
+    let ext_units = utf16_len(ext);
+    // +1 是目录与文件名之间的路径分隔符。
+    let remaining =
+        MAX_PATH_UTF16.saturating_sub(dir_units + 1 + ext_units + RESERVED_SUFFIX_UTF16);
+    if remaining == 0 {
+        FALLBACK_STEM_UTF16
+    } else {
+        remaining.min(MAX_STEM_CHARS)
+    }
 }
 
 #[cfg(test)]
@@ -433,7 +472,99 @@ mod tests {
     #[test]
     fn budget_shrinks_with_long_dirs() {
         assert_eq!(stem_budget(Path::new("/tmp"), "mp4"), MAX_STEM_CHARS);
-        let deep = format!("/tmp/{}", "a".repeat(300));
-        assert_eq!(stem_budget(Path::new(&deep), "mp4"), MIN_STEM_CHARS);
+        let deep = format!("/tmp/{}", "a".repeat(210));
+        let expected =
+            MAX_PATH_UTF16 - utf16_len(&deep) - 1 - utf16_len("mp4") - RESERVED_SUFFIX_UTF16;
+        assert_eq!(stem_budget(Path::new(&deep), "mp4"), expected);
+        assert!(
+            expected < 24,
+            "深目录预算应低于旧的 24 抬底值，不能突破 260"
+        );
+    }
+
+    #[test]
+    fn budget_counts_utf16_units_for_chinese_and_surrogate_pairs() {
+        let base = format!("/{}", "a".repeat(150));
+        let chinese = PathBuf::from(format!("{base}/中"));
+        let emoji = PathBuf::from(format!("{base}/😀"));
+        // 中文占 1 个 UTF-16 码元；代理对 emoji 占 2 个，整体预算少 1。
+        assert!(stem_budget(&chinese, "mp4") < MAX_STEM_CHARS);
+        assert_eq!(stem_budget(&emoji, "mp4") + 1, stem_budget(&chinese, "mp4"));
+        let clipped = truncate_utf16("a😀b", 2);
+        assert_eq!(clipped, "a");
+        assert_eq!(truncate_utf16("a😀b", 3), "a😀");
+    }
+
+    #[test]
+    fn deep_directories_keep_sidecars_within_windows_max_path() {
+        let title = "标".repeat(60);
+        let parts = NameParts {
+            platform_id: "bilibili",
+            platform: "哔哩哔哩",
+            host: "主播",
+            title: &title,
+            area: "",
+            room_key: "1",
+            qn: 10_000,
+        };
+        for depth in [190usize, 210usize] {
+            // 模拟 Windows 深目录：总长度精确 depth（分隔符无论 / 或 \ 都占 1 码元）。
+            let dir = format!("/{}", "a".repeat(depth - 1));
+            let budget = stem_budget(Path::new(&dir), "mp4");
+            let stem =
+                render(DEFAULT_TEMPLATE, &parts, 1_791_366_450, false, budget).expect("render");
+            assert!(!stem.is_empty());
+            let main = format!("{dir}/{stem}.mp4");
+            assert!(
+                main.encode_utf16().count() + utf16_len(".clip01.danmaku.profile.json") <= 260,
+                "depth={depth} main+profile={} main={main}",
+                main.encode_utf16().count() + utf16_len(".clip01.danmaku.profile.json")
+            );
+            assert!(
+                main.encode_utf16().count() + utf16_len(".part0000.omnirec-ts") <= 260,
+                "depth={depth} main+part={} main={main}",
+                main.encode_utf16().count() + utf16_len(".part0000.omnirec-ts")
+            );
+
+            let main_path = Path::new(&main);
+            let profile_clip = main_path.with_extension("clip01.danmaku.profile.json");
+            let part = PathBuf::from(crate::segment::part_name(main_path, 0));
+            let recovery = part.with_extension("recovery-source.ts");
+            for path in [&profile_clip, &part, &recovery] {
+                let len = utf16_len(&path.to_string_lossy());
+                assert!(
+                    len <= 260,
+                    "depth={depth} path len={len} > 260: {}",
+                    path.display()
+                );
+            }
+        }
+    }
+    #[test]
+    fn ultra_deep_directories_keep_non_empty_fallback_stem() {
+        let title = "标".repeat(60);
+        let parts = NameParts {
+            platform_id: "bilibili",
+            platform: "哔哩哔哩",
+            host: "主播",
+            title: &title,
+            area: "",
+            room_key: "1",
+            qn: 10_000,
+        };
+        for depth in [222usize, 240usize, 300usize] {
+            let dir = format!("/{}", "a".repeat(depth - 1));
+            let budget = stem_budget(Path::new(&dir), "mp4");
+            assert_eq!(budget, FALLBACK_STEM_UTF16, "超深目录应返回保底预算");
+            assert!(budget > 0);
+            let stem = render(DEFAULT_TEMPLATE, &parts, 1_791_366_450, false, budget)
+                .expect("超深目录也应能渲染");
+            assert!(!stem.is_empty(), "depth={depth} 不能产出空文件名");
+            assert!(utf16_len(&stem) <= budget);
+            assert!(
+                !stem.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']),
+                "stem 必须合法：{stem}"
+            );
+        }
     }
 }

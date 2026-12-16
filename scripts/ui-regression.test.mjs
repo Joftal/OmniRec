@@ -10,6 +10,7 @@ import {
   computeInitialStartPosition,
   isManifestStageError,
   manifestRetryDelayMs,
+  stepPlaybackWatchdog,
 } from "../src/features/watch/hlsRecovery.ts";
 import { shouldIgnorePlayerHotkey } from "../src/features/watch/playerHotkeys.ts";
 import {
@@ -24,7 +25,31 @@ import { shouldHandleUndoHotkey } from "../src/components/arc/undo-toast/undoToa
 import { countDeferredSettingChanges } from "../src/features/settings/settingsDiff.ts";
 import { formatAppNotice, isAppNoticeAllowed } from "../src/lib/appNoticeFormat.ts";
 import { shouldAllowNativeContextMenu } from "../src/lib/contextMenuGuard.ts";
-import { parseTags } from "../src/features/monitor/roomRuleInput.ts";
+import {
+  createRoomRulesQueue,
+  diffRoomRules,
+  parseTags,
+  resolveInlineTagsEscape,
+  toRulesInput,
+} from "../src/features/monitor/roomRuleInput.ts";
+import { planDouyinImport } from "../src/features/monitor/importFollowPlan.ts";
+import { addBusyKey, removeBusyKey } from "../src/lib/busySet.ts";
+import { invalidateRequestSeq, isLatestRequestSeq, nextRequestSeq } from "../src/lib/requestSequence.ts";
+import { createEmoteFailureCache, EMOTE_FAILURE_TTL_MS, MAX_FAILED_EMOTES } from "../src/features/watch/emoteFailureCache.ts";
+import {
+  DOM_FULLSCREEN_EXIT_GRACE_MS,
+  documentFullscreenElement,
+  exitDocumentFullscreen,
+  readVideoPlaybackQuality,
+  requestDocumentFullscreen,
+  resolveFullscreenEscapeAction,
+} from "../src/lib/fullscreenCompat.ts";
+import {
+  buildSuperChatCard,
+  resolveRelayoutTop,
+  splitScrollItemsForCard,
+} from "../src/features/watch/danmakuRelayout.ts";
+import { cycleMenuFocusIndex } from "../src/components/arc/dropdown-menu/dropdownKeyboard.ts";
 import {
   canTriggerFollowImport,
   mergeDouyinFollow,
@@ -951,4 +976,603 @@ test("design system check catches arbitrary typography, radius, color, and shado
 
   const repoResult = runDesignCheck();
   assert.deepEqual(repoResult.findings, []);
+});
+
+
+function sampleRoomRecord(overrides = {}) {
+  return {
+    id: "room-1",
+    platform: "bilibili",
+    roomKey: "7734200",
+    canonicalUrl: "https://live.bilibili.com/7734200",
+    title: "测试直播间",
+    hostName: "测试主播",
+    avatarUrl: null,
+    coverUrl: null,
+    areaName: null,
+    isLive: false,
+    startedAt: null,
+    online: null,
+    autoRecord: true,
+    monitorPaused: false,
+    recordQn: 10000,
+    viewQn: 0,
+    recordLine: null,
+    lastCheckedAt: null,
+    lastSessionId: null,
+    lastSessionStartedAt: null,
+    lastSessionDurationMs: 0,
+    lastSessionStatus: null,
+    lastSessionReason: null,
+    lastSessionFileSize: 0,
+    lastSessionQuality: null,
+    note: "old-note",
+    tags: "old-tag",
+    titleInclude: null,
+    titleExclude: null,
+    splitMaxDurationSec: null,
+    splitMaxSizeMb: null,
+    notifyLive: null,
+    notifyError: null,
+    createdAt: 0,
+    updatedAt: 0,
+    platformUid: null,
+    batchFollow: false,
+    internalRoomId: null,
+    removedAt: null,
+    ...overrides,
+  };
+}
+
+test("F-48 modal detail drawers have dialog semantics and focus traps, and UndoToast ignores modal hotkeys", (t) => {
+  const monitor = readFileSync(new URL("../src/features/monitor/MonitorPage.tsx", import.meta.url), "utf8");
+  const tasks = readFileSync(new URL("../src/features/tasks/TasksPage.tsx", import.meta.url), "utf8");
+  for (const source of [monitor, tasks]) {
+    assert.match(source, /role="dialog"/);
+    assert.match(source, /aria-modal="true"/);
+    assert.match(source, /activateFocusTrap\(/);
+    assert.match(source, /tabIndex=\{-1\}/);
+    assert.match(source, /previous\.focus/);
+    assert.match(source, /layerHandlesKey\(event, (drawerRef|panelRef)\.current\)/);
+  }
+  const undoToast = readFileSync(new URL("../src/components/arc/undo-toast/undo-toast.tsx", import.meta.url), "utf8");
+  assert.match(undoToast, /data-undo-toast=""/);
+
+  const original = Object.getOwnPropertyDescriptor(globalThis, "document");
+  Object.defineProperty(globalThis, "document", {
+    configurable: true,
+    value: { querySelectorAll: (selector) => selector.includes("aria-modal") ? [{}] : [{ contains: () => false }] },
+  });
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, "document", original);
+    else delete globalThis.document;
+  });
+  const bodyTarget = { tagName: "DIV", isContentEditable: false };
+  const undoButtonTarget = {
+    tagName: "BUTTON",
+    isContentEditable: false,
+    closest: (selector) => (selector === "[data-undo-toast]" ? {} : null),
+  };
+  assert.equal(shouldHandleUndoHotkey({ key: "z", metaKey: true, defaultPrevented: false, target: bodyTarget }), false);
+  assert.equal(shouldHandleUndoHotkey({ key: "z", metaKey: true, defaultPrevented: false, target: undoButtonTarget }), true);
+});
+
+test("F-49 room rule queue serializes note/tags patches, rolls back failed writes, and InlineTags Escape never saves", async () => {
+  const room = sampleRoomRecord();
+  const calls = [];
+  const queue = createRoomRulesQueue((id, rules) => new Promise((resolve, reject) => {
+    calls.push({ id, rules, resolve, reject });
+  }));
+  const first = queue.patch(room, { note: "new-note" });
+  const second = queue.patch(room, { tags: "new-tag" });
+  await Promise.resolve();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].id, room.id);
+  assert.equal(calls[0].rules.note, "new-note");
+  assert.equal(calls[0].rules.tags, "old-tag");
+  calls[0].resolve();
+  await first;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].rules.note, "new-note");
+  assert.equal(calls[1].rules.tags, "new-tag");
+  calls[1].resolve();
+  await second;
+
+  const failedCalls = [];
+  const failingQueue = createRoomRulesQueue((id, rules) => new Promise((resolve, reject) => {
+    failedCalls.push({ id, rules, resolve, reject });
+  }));
+  const bad = failingQueue.patch(room, { note: "broken" });
+  const follow = failingQueue.patch(room, { tags: "kept" });
+  await Promise.resolve();
+  failedCalls[0].reject(new Error("boom"));
+  await assert.rejects(bad, /boom/);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(failedCalls.length, 2);
+  assert.equal(failedCalls[1].rules.note, "old-note");
+  assert.equal(failedCalls[1].rules.tags, "kept");
+  failedCalls[1].resolve();
+  await follow;
+  failingQueue.observe({ ...room, note: "old-note", tags: "kept" });
+  assert.equal(failingQueue.pendingRooms(), 0);
+
+  const before = toRulesInput(room);
+  const patch = diffRoomRules(before, { ...before, note: "diff-note" });
+  assert.deepEqual(patch, { note: "diff-note" });
+
+  assert.equal(resolveInlineTagsEscape("Escape", true), "ignore");
+  assert.equal(resolveInlineTagsEscape("Escape", false), "cancel-edit");
+  assert.equal(resolveInlineTagsEscape("Enter", false), "ignore");
+  const tagsSource = readFileSync(new URL("../src/features/monitor/InlineTags.tsx", import.meta.url), "utf8");
+  assert.match(tagsSource, /onBlur=\{onBlur\} onKeyDown=\{onKeyDown\}/);
+  assert.doesNotMatch(tagsSource, /onKeyDownCapture/);
+  assert.match(tagsSource, /cancellingRef/);
+  const handlerStart = tagsSource.indexOf("const onKeyDown");
+  const handlerEnd = tagsSource.indexOf("if (editing)");
+  const handlerBody = tagsSource.slice(handlerStart, handlerEnd);
+  assert.match(handlerBody, /resolveInlineTagsEscape\(event\.key, event\.defaultPrevented\)/);
+  assert.ok(!handlerBody.includes("save()"));
+});
+
+test("F-50 import switching locks during import, existing offline Douyin rooms upgrade via roomsImport, busy sets are independent", () => {
+  const dialog = readFileSync(new URL("../src/features/monitor/ImportFollowsDialog.tsx", import.meta.url), "utf8");
+  assert.match(dialog, /disabled: importing/);
+  assert.match(dialog, /if \(importing\) return;/);
+  assert.match(dialog, /planDouyinImport\(/);
+
+  const rooms = [
+    { id: "room-1", roomKey: "938611933111", platformUid: null, internalRoomId: "7000000000000000001", batchFollow: false },
+  ];
+  const metaBase = {
+    uid: "uid-1",
+    secUid: "",
+    uname: "主播A",
+    avatarUrl: null,
+    isLive: false,
+    webRid: null,
+    internalRoomId: "7000000000000000001",
+    title: "",
+    coverUrl: null,
+    areaName: null,
+    online: null,
+    startedAt: null,
+    inPool: false,
+    monitor: true,
+    autoRecord: false,
+    promotedRoomId: null,
+  };
+  const existingOffline = {
+    user: { uid: "uid-1", uname: "主播A", avatarUrl: null },
+    status: { uid: "uid-1", roomId: null, shortId: "7000000000000000001" },
+    meta: metaBase,
+  };
+  const newOffline = {
+    user: { uid: "uid-2", uname: "主播B", avatarUrl: null },
+    status: { uid: "uid-2", roomId: null, shortId: null },
+    meta: { ...metaBase, uid: "uid-2", internalRoomId: null, uname: "主播B" },
+  };
+  const plan = planDouyinImport(rooms, [existingOffline, newOffline]);
+  assert.equal(plan.roomInputs.length, 1);
+  assert.equal(plan.roomInputs[0].platform, "douyin");
+  assert.equal(plan.roomInputs[0].roomId, "938611933111");
+  assert.equal(plan.roomInputs[0].internalRoomId, "7000000000000000001");
+  assert.equal(plan.pending.length, 1);
+  assert.equal(plan.pending[0].uid, "uid-2");
+
+  const webRidPlan = planDouyinImport(rooms, [{
+    user: { uid: "uid-1", uname: "主播A" },
+    status: { uid: "uid-1", roomId: "938611933111" },
+    meta: { ...metaBase, webRid: "938611933111", internalRoomId: null, isLive: false },
+  }]);
+  assert.equal(webRidPlan.roomInputs.length, 1);
+  assert.equal(webRidPlan.pending.length, 0);
+
+  let busy = new Set();
+  busy = addBusyKey(busy, "a");
+  busy = addBusyKey(busy, "b");
+  assert.equal(busy.has("a"), true);
+  assert.equal(busy.has("b"), true);
+  busy = removeBusyKey(busy, "a");
+  assert.equal(busy.has("a"), false);
+  assert.equal(busy.has("b"), true);
+  assert.equal(addBusyKey(busy, "b"), busy);
+  const monitor = readFileSync(new URL("../src/features/monitor/MonitorPage.tsx", import.meta.url), "utf8");
+  const account = readFileSync(new URL("../src/features/settings/AccountSection.tsx", import.meta.url), "utf8");
+  assert.match(monitor, /useState<Set<string>>/);
+  assert.match(monitor, /removedBusy\.has\(item\.room\.id\)/);
+  assert.match(monitor, /addBusyKey\(prev, roomId\)/);
+  assert.match(monitor, /removeBusyKey\(prev, roomId\)/);
+  assert.match(account, /useState<Set<Platform>>/);
+  assert.match(account, /loggingOut\.has\(spec\.id\)/);
+  assert.match(account, /addBusyKey\(prev, platform\)/);
+  assert.match(account, /removeBusyKey\(prev, platform\)/);
+});
+
+test("F-51 stale settings/language responses are ignored, dropdown footer is keyboard reachable, stale mediaPlay errors are muted", () => {
+  const holder = { current: 0 };
+  const first = nextRequestSeq(holder);
+  const second = nextRequestSeq(holder);
+  assert.equal(isLatestRequestSeq(holder, first), false);
+  assert.equal(isLatestRequestSeq(holder, second), true);
+  invalidateRequestSeq(holder);
+  assert.equal(isLatestRequestSeq(holder, second), false);
+
+  const settingsView = readFileSync(new URL("../src/features/settings/SettingsView.tsx", import.meta.url), "utf8");
+  assert.match(settingsView, /const saveSeq = useRef\(0\)/);
+  assert.match(settingsView, /isLatestRequestSeq\(saveSeq, seq\)/);
+  assert.match(settingsView, /invalidateRequestSeq\(saveSeq\)/);
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.match(app, /const persistSeq = useRef\(0\)/);
+  assert.match(app, /isLatestRequestSeq\(persistSeq, seq\)/);
+
+  assert.equal(cycleMenuFocusIndex(-1, 4, false), 0);
+  assert.equal(cycleMenuFocusIndex(3, 4, false), 0);
+  assert.equal(cycleMenuFocusIndex(0, 4, true), 3);
+  assert.equal(cycleMenuFocusIndex(-1, 0, false), -1);
+
+  const dropdown = readFileSync(new URL("../src/components/arc/dropdown-menu/dropdown-menu.tsx", import.meta.url), "utf8");
+  assert.match(dropdown, /onContentKeyDown/);
+  assert.match(dropdown, /footerFocusables/);
+  assert.match(dropdown, /onKeyDown=\{onContentKeyDown\}/);
+  const hold = readFileSync(new URL("../src/components/arc/hold-to-confirm/hold-to-confirm.tsx", import.meta.url), "utf8");
+  assert.match(hold, /event\.key !== " " && event\.key !== "Enter"/);
+  assert.match(hold, /onKeyDown=\{onKeyDown\} onKeyUp=\{onKeyUp\}/);
+
+  const media = readFileSync(new URL("../src/features/media/RoomRecordingsPage.tsx", import.meta.url), "utf8");
+  const playErrors = [...media.matchAll(/notify\.error\(err, t\("media\.playFailed"\)\)/g)];
+  assert.ok(playErrors.length >= 4);
+  for (const match of playErrors) {
+    const before = media.slice(Math.max(0, match.index - 320), match.index);
+    assert.ok(
+      /seq === playSeqRef\.current|playSeqRef\.current === seq/.test(before),
+      `mediaPlay error must be guarded by play seq near offset ${match.index}`,
+    );
+  }
+  assert.match(media, /mediaRevealFile\(playing\.item\.id, playing\.item\.danmakuPath!\)\.catch\(\(err\) =>/);
+  assert.doesNotMatch(media, /mediaRevealFile\(playing\.item\.id, playing\.item\.danmakuPath!\)\.catch\(\(\) => undefined\)/);
+});
+
+test("F-52 WatchPage keeps persistence disabled after mount failure and consumes Escape in overlays first", () => {
+  const watch = readFileSync(new URL("../src/features/watch/WatchPage.tsx", import.meta.url), "utf8");
+  assert.match(watch, /const persistOk = useRef\(false\)/);
+  assert.match(watch, /catch\(\(err\) => \{[\s\S]{0,320}persistOk\.current = false;/);
+  assert.match(watch, /role="menu"[\s\S]{0,160}aria-label=\{t\("watch\.layout\.title"\)\}/);
+  assert.match(watch, /role="dialog"[\s\S]{0,160}aria-modal="true"[\s\S]{0,160}aria-label=\{t\("watch\.panel\.title"\)\}/);
+  const escapeStart = watch.indexOf('if (event.key === "Escape") {');
+  assert.ok(escapeStart > 0);
+  const escapeBlock = watch.slice(escapeStart, escapeStart + 1200);
+  assert.ok(escapeBlock.indexOf("layoutOpenRef.current") > -1);
+  assert.ok(escapeBlock.indexOf("panelOpenRef.current") > -1);
+  assert.ok(escapeBlock.indexOf("layerHandlesKey(event)") > escapeBlock.indexOf("panelOpenRef.current"));
+  assert.match(escapeBlock, /stopPropagation\(\)/);
+  assert.match(escapeBlock, /resolveFullscreenEscapeAction/);
+});
+
+test("F-53 playback watchdog covers first-frame stalls and Player guards pointer/play/stopLoad", () => {
+  let state = { lastTime: -1, stalls: 0, stableTicks: 0 };
+  const actions = [];
+  for (let tick = 0; tick < 6; tick += 1) {
+    const step = stepPlaybackWatchdog(state, {
+      manifestReady: true,
+      readyState: 1,
+      paused: false,
+      seeking: false,
+      currentTime: 0,
+      starting: true,
+      startPaused: false,
+    });
+    state = step.state;
+    actions.push(step.action);
+    if (tick === 0) assert.equal(step.awaitingFirstFrame, true);
+  }
+  assert.deepEqual(actions, ["idle", "nudge", "idle", "nudge", "idle", "reload"]);
+
+  const pausedStep = stepPlaybackWatchdog({ lastTime: -1, stalls: 0, stableTicks: 0 }, {
+    manifestReady: true,
+    readyState: 1,
+    paused: true,
+    seeking: false,
+    currentTime: 0,
+    starting: false,
+    startPaused: false,
+  });
+  assert.equal(pausedStep.action, "idle");
+  assert.equal(pausedStep.state.stalls, 0);
+
+  let playingState = { lastTime: 10, stalls: 0, stableTicks: 0 };
+  for (let tick = 0; tick < 6; tick += 1) {
+    playingState = stepPlaybackWatchdog(playingState, {
+      manifestReady: true,
+      readyState: 2,
+      paused: false,
+      seeking: false,
+      currentTime: 10,
+      starting: false,
+      startPaused: false,
+    }).state;
+  }
+  assert.equal(playingState.stalls, 6);
+
+  let healthyState = { lastTime: -1, stalls: 0, stableTicks: 0 };
+  let healthy = false;
+  for (let tick = 1; tick <= 5; tick += 1) {
+    const step = stepPlaybackWatchdog(healthyState, {
+      manifestReady: true,
+      readyState: 2,
+      paused: false,
+      seeking: false,
+      currentTime: tick,
+      starting: false,
+      startPaused: false,
+    });
+    healthyState = step.state;
+    healthy = step.healthy;
+  }
+  assert.equal(healthy, true);
+
+  const player = readFileSync(new URL("../src/features/watch/Player.tsx", import.meta.url), "utf8");
+  assert.match(player, /event\.currentTarget\.setPointerCapture\?\.\(event\.pointerId\)/);
+  assert.match(player, /event\.currentTarget\.releasePointerCapture\?\.\(event\.pointerId\)/);
+  assert.match(player, /const gen = \+\+playGenRef\.current/);
+  assert.match(player, /if \(gen !== playGenRef\.current \|\| video !== videoRef\.current\) return;/);
+  assert.match(player, /stepPlaybackWatchdog\(watchdog/);
+  assert.match(player, /hls\.stopLoad\(\)/);
+});
+
+test("F-54 nested fullscreen exits step by step, macOS minimum aligns, playback quality and native HLS HEVC are guarded", async (t) => {
+  assert.equal(resolveFullscreenEscapeAction(true, true), "exit-dom");
+  assert.equal(resolveFullscreenEscapeAction(false, true), "exit-window");
+  assert.equal(resolveFullscreenEscapeAction(false, false), "none");
+
+  let requested = 0;
+  let exited = 0;
+  const shell = { webkitRequestFullscreen() { requested += 1; } };
+  const doc = {
+    webkitFullscreenElement: shell,
+    webkitExitFullscreen() { exited += 1; },
+  };
+  assert.equal(documentFullscreenElement(doc), shell);
+  await exitDocumentFullscreen(doc);
+  await requestDocumentFullscreen(shell);
+  assert.equal(exited, 1);
+  assert.equal(requested, 1);
+
+  assert.deepEqual(readVideoPlaybackQuality(null), { droppedVideoFrames: 0, totalVideoFrames: 0 });
+  assert.deepEqual(readVideoPlaybackQuality({}), { droppedVideoFrames: 0, totalVideoFrames: 0 });
+  assert.deepEqual(
+    readVideoPlaybackQuality({ getVideoPlaybackQuality: () => ({ droppedVideoFrames: 3, totalVideoFrames: 9 }) }),
+    { droppedVideoFrames: 3, totalVideoFrames: 9 },
+  );
+  assert.deepEqual(
+    readVideoPlaybackQuality({ getVideoPlaybackQuality: () => { throw new Error("unsupported"); } }),
+    { droppedVideoFrames: 0, totalVideoFrames: 0 },
+  );
+
+  const conf = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
+  assert.equal(conf.bundle.macOS.minimumSystemVersion, "13.3");
+  const player = readFileSync(new URL("../src/features/watch/Player.tsx", import.meta.url), "utf8");
+  assert.match(player, /readVideoPlaybackQuality\(video\)/);
+  assert.doesNotMatch(player, /video\.getVideoPlaybackQuality\(\)/);
+  assert.match(player, /webkitfullscreenchange/);
+  const watch = readFileSync(new URL("../src/features/watch/WatchPage.tsx", import.meta.url), "utf8");
+  assert.match(watch, /resolveFullscreenEscapeAction/);
+  assert.match(watch, /exitDocumentFullscreen/);
+
+  const originalMediaSource = Object.getOwnPropertyDescriptor(globalThis, "MediaSource");
+  const originalDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
+  t.after(() => {
+    if (originalMediaSource) Object.defineProperty(globalThis, "MediaSource", originalMediaSource);
+    else delete globalThis.MediaSource;
+    if (originalDocument) Object.defineProperty(globalThis, "document", originalDocument);
+    else delete globalThis.document;
+  });
+  delete globalThis.MediaSource;
+  const fakeVideo = { canPlayType: (type) => (type === "application/vnd.apple.mpegurl" ? "maybe" : type.includes("hvc1") ? "probably" : "") };
+  Object.defineProperty(globalThis, "document", { configurable: true, value: { createElement: () => fakeVideo } });
+  assert.equal(videoCodecSupported("h265"), true);
+  assert.equal(videoCodecSupported("av1"), false);
+  Object.defineProperty(globalThis, "document", { configurable: true, value: undefined });
+  assert.equal(videoCodecSupported("h265"), false);
+  Object.defineProperty(globalThis, "MediaSource", { configurable: true, value: {} });
+  Object.defineProperty(globalThis, "document", { configurable: true, value: { createElement: () => fakeVideo } });
+  assert.equal(videoCodecSupported("h265"), true);
+});
+
+test("F-55 emote failures use bounded TTL cache and DanmakuCanvas relayouts/redraws while paused", () => {
+  assert.equal(EMOTE_FAILURE_TTL_MS, 30_000);
+  assert.equal(MAX_FAILED_EMOTES, 512);
+  let now = 1000;
+  const cache = createEmoteFailureCache({ ttlMs: 1000, maxEntries: 2, now: () => now });
+  cache.markFailed("a");
+  cache.markFailed("b");
+  assert.equal(cache.isCoolingDown("a"), true);
+  assert.equal(cache.isCoolingDown("missing"), false);
+  now = 2000;
+  assert.equal(cache.isCoolingDown("a"), false);
+  now = 3000;
+  cache.markFailed("a");
+  cache.markFailed("b");
+  cache.markFailed("c");
+  assert.equal(cache.size, 2);
+  assert.equal(cache.isCoolingDown("a"), false);
+  assert.equal(cache.isCoolingDown("b"), true);
+  assert.equal(cache.isCoolingDown("c"), true);
+
+  const canvas = readFileSync(new URL("../src/features/watch/DanmakuCanvas.tsx", import.meta.url), "utf8");
+  assert.match(canvas, /createEmoteFailureCache\(\)/);
+  assert.match(canvas, /const scSession = roomId \?\? ""/);
+  const prefsStart = canvas.indexOf("onPrefsChangeRef.current = () =>");
+  const prefsEnd = canvas.indexOf("const scBodyOf", prefsStart);
+  const prefsBlock = canvas.slice(prefsStart, prefsEnd);
+  assert.match(prefsBlock, /relayoutActive\(\)/);
+  assert.match(prefsBlock, /redrawRef\.current\?\.\(\)/);
+  assert.doesNotMatch(prefsBlock, /scItems\.length = 0/);
+  assert.match(canvas, /const relayoutActive = \(\) => \{/);
+  assert.match(canvas, /message: entry\.message/);
+  assert.match(canvas, /message,\n\s+segments: laid\.segments/);
+  assert.match(canvas, /if \(pausedRef\.current\) redrawRef\.current\?\.\(\);/);
+});
+
+
+test("F-54 fullscreenchange before Escape consumes the first key so window fullscreen survives", () => {
+  assert.equal(DOM_FULLSCREEN_EXIT_GRACE_MS, 250);
+  assert.equal(resolveFullscreenEscapeAction(true, true, false), "exit-dom");
+  assert.equal(resolveFullscreenEscapeAction(false, true, true), "consume");
+  assert.equal(resolveFullscreenEscapeAction(false, false, true), "consume");
+  assert.equal(resolveFullscreenEscapeAction(false, true, false), "exit-window");
+  assert.equal(resolveFullscreenEscapeAction(false, false, false), "none");
+
+  const watch = readFileSync(new URL("../src/features/watch/WatchPage.tsx", import.meta.url), "utf8");
+  assert.match(watch, /const domFullscreenExitedAtRef = useRef<number \| null>\(null\)/);
+  assert.match(watch, /if \(was && !next\) \{[\s\S]{0,260}domFullscreenExitedAtRef\.current = performance\.now\(\)/);
+  assert.match(watch, /performance\.now\(\) - exitedAt <= DOM_FULLSCREEN_EXIT_GRACE_MS/);
+  assert.match(watch, /action === "consume"[\s\S]{0,260}domFullscreenExitedAtRef\.current = null/);
+});
+
+test("F-55 narrow 3-column cells keep player controls (including fit and fullscreen) fully visible", () => {
+  const player = readFileSync(new URL("../src/features/watch/Player.tsx", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../src/features/watch/player-controls.css", import.meta.url), "utf8");
+
+  assert.match(player, /"player-controls absolute inset-x-0 bottom-0/);
+  assert.match(player, /<span className="player-controls__time" data-vod=\{vod \? "" : undefined\}>/);
+  assert.match(player, /className="player-controls__quality"/);
+  assert.doesNotMatch(player, /w-\[108px\]/);
+
+  const containerRule = css.match(/\.player-controls\s*\{[^}]*\}/);
+  assert.ok(containerRule, ".player-controls rule must exist");
+  assert.match(containerRule[0], /container-type:\s*inline-size/);
+  assert.doesNotMatch(containerRule[0], /overflow:\s*hidden/);
+
+  const baseQuality = css.match(/\.player-controls \.player-controls__quality\s*\{[^}]*\}/);
+  assert.ok(baseQuality, "base quality trigger rule must exist");
+  assert.match(baseQuality[0], /width:\s*108px/);
+
+  const block440 = css.match(/@container \(max-width: 440px\) \{([\s\S]*?)\n\}/)?.[1];
+  assert.ok(block440, "@container (max-width: 440px) block must exist");
+  assert.match(block440, /\.player-controls__area\s*\{[^}]*padding:\s*0 6px/);
+  assert.match(block440, /\.player-controls__button\s*\{[^}]*width:\s*26px[^}]*height:\s*26px[^}]*margin:\s*0 1px/);
+  assert.match(block440, /\.player-controls__button svg\s*\{[^}]*width:\s*20px[^}]*height:\s*20px/);
+  assert.match(block440, /\.player-controls__time:not\(\[data-vod\]\)\s*\{[^}]*display:\s*none/);
+  assert.match(block440, /\.player-controls__quality\s*\{[^}]*width:\s*auto[^}]*max-width:\s*82px/);
+
+  const block325 = css.match(/@container \(max-width: 325px\) \{([\s\S]*?)\n\}/)?.[1];
+  assert.ok(block325, "@container (max-width: 325px) block must exist");
+  assert.match(block325, /\.player-controls__area\s*\{[^}]*padding:\s*0 4px/);
+  assert.match(block325, /\.player-controls__button\s*\{[^}]*width:\s*24px[^}]*height:\s*24px[^}]*margin:\s*0;/);
+  assert.match(block325, /\.player-controls__button svg\s*\{[^}]*width:\s*18px[^}]*height:\s*18px/);
+  assert.match(block325, /\.player-controls__quality\s*\{[^}]*max-width:\s*66px/);
+
+  const numberIn = (source, pattern, label) => {
+    const match = source.match(pattern);
+    assert.ok(match, `missing ${label}`);
+    return Number(match[1] ?? 0);
+  };
+  const CONTROL_COUNT = 8; // 播放、刷新、音量、画中画、弹幕开关、弹幕设置、铺满格子、全屏
+  const qualityMargins = numberIn(baseQuality[0], /margin:\s*0 (\d+)px/, "quality horizontal margin") * 2;
+
+  // 440px 档（362px 槽位）：直播隐藏累计时长，总宽必须 <= 330px 且 <= 362px。
+  const areaPadding440 = numberIn(block440, /\.player-controls__area\s*\{[^}]*padding:\s*0 (\d+)px/, "440 area padding");
+  const buttonWidth440 = numberIn(block440, /\.player-controls__button\s*\{[^}]*width:\s*(\d+)px/, "440 button width");
+  const buttonMargin440 = numberIn(block440, /\.player-controls__button\s*\{[^}]*margin:\s*0 (\d+)px/, "440 button margin");
+  const qualityMax440 = numberIn(block440, /\.player-controls__quality\s*\{[^}]*max-width:\s*(\d+)px/, "440 quality max width");
+  const budget440 = areaPadding440 * 2
+    + CONTROL_COUNT * (buttonWidth440 + buttonMargin440 * 2)
+    + qualityMax440 + qualityMargins;
+  assert.ok(budget440 <= 330, `440px container budget ${budget440}px exceeds 330px`);
+  assert.ok(budget440 <= 362, `440px container budget ${budget440}px exceeds 362px slot`);
+
+  // 325px 档（最低 280px 槽位）：全部控制项总宽必须 <= 272px 且 <= 280px。
+  const areaPadding325 = numberIn(block325, /\.player-controls__area\s*\{[^}]*padding:\s*0 (\d+)px/, "325 area padding");
+  const buttonWidth325 = numberIn(block325, /\.player-controls__button\s*\{[^}]*width:\s*(\d+)px/, "325 button width");
+  const buttonMargin325 = numberIn(block325, /\.player-controls__button\s*\{[^}]*margin:\s*0(?: (\d+)px)?;/, "325 button margin");
+  const qualityMax325 = numberIn(block325, /\.player-controls__quality\s*\{[^}]*max-width:\s*(\d+)px/, "325 quality max width");
+  const budget325 = areaPadding325 * 2
+    + CONTROL_COUNT * (buttonWidth325 + buttonMargin325 * 2)
+    + qualityMax325 + qualityMargins;
+  assert.ok(budget325 <= 272, `325px container budget ${budget325}px exceeds 272px`);
+  assert.ok(budget325 <= 280, `325px container budget ${budget325}px exceeds 280px minimum cell`);
+});
+
+test("F-55 SC mode transitions convert live items and font relayout avoids vertical overlap", () => {
+  const chat = {
+    offsetMs: 0,
+    kind: "chat",
+    position: "scroll",
+    user: null,
+    content: "普通弹幕",
+    color: 0xffffff,
+    emotes: [],
+    superChat: null,
+  };
+  const superChat = {
+    offsetMs: 10,
+    kind: "super_chat",
+    position: "scroll",
+    user: "老板",
+    content: "[50元] 醒目留言",
+    color: 0xffffff,
+    emotes: [],
+    superChat: { price: 50, message: "醒目留言" },
+  };
+  const card = buildSuperChatCard(superChat, 1234);
+  assert.ok(card);
+  assert.equal(card.bornAt, 1234);
+  assert.equal(card.message, superChat);
+  assert.equal(card.user, "老板");
+  assert.equal(card.content, superChat.content);
+  assert.equal(buildSuperChatCard(chat, 1), null);
+
+  const split = splitScrollItemsForCard([
+    { message: chat, bornAt: 10 },
+    { message: superChat, bornAt: 20 },
+  ]);
+  assert.equal(split.scroll.length, 1);
+  assert.equal(split.cards.length, 1);
+  assert.equal(split.cards[0].bornAt, 20);
+  assert.equal(split.scroll[0].message, chat);
+
+  const placed = [{ left: 100, width: 200, top: 4, height: 30 }];
+  assert.equal(
+    resolveRelayoutTop(
+      { left: 120, width: 150, height: 24, preferredTop: 4 },
+      placed,
+      { areaTop: 4, areaBottom: 400, itemGap: 1, overlap: true },
+    ),
+    35,
+  );
+  assert.equal(
+    resolveRelayoutTop(
+      { left: 400, width: 100, height: 24, preferredTop: 4 },
+      placed,
+      { areaTop: 4, areaBottom: 400, itemGap: 1, overlap: true },
+    ),
+    4,
+  );
+  assert.equal(
+    resolveRelayoutTop(
+      { left: 120, width: 150, height: 24, preferredTop: 4 },
+      placed,
+      { areaTop: 4, areaBottom: 50, itemGap: 1, overlap: true },
+    ),
+    4,
+  );
+  assert.equal(
+    resolveRelayoutTop(
+      { left: 120, width: 150, height: 24, preferredTop: 4 },
+      placed,
+      { areaTop: 4, areaBottom: 50, itemGap: 1, overlap: false },
+    ),
+    26,
+  );
+
+  const canvas = readFileSync(new URL("../src/features/watch/DanmakuCanvas.tsx", import.meta.url), "utf8");
+  assert.match(canvas, /replayState\.lastPos = -1/);
+  assert.match(canvas, /convertScCardsToScroll\(/);
+  assert.match(canvas, /convertScrollSuperChatsToCards\(/);
+  assert.match(canvas, /splitScrollItemsForCard\(items\)/);
+  assert.match(canvas, /if \(prefsRef\.current\.scMode === "card"\) \{/);
+  assert.match(canvas, /resolveRelayoutTop\(/);
+  assert.match(canvas, /placedRects\.push\(/);
+  assert.match(canvas, /scItems\.push\(card\)/);
 });

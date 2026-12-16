@@ -57,6 +57,19 @@ jobs:
         shell: bash
         run: pnpm install --frozen-lockfile
 
+      - name: Check IPC bindings before frontend build
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --manifest-path src-tauri/ipc-types/Cargo.toml --check
+          cargo clippy --manifest-path src-tauri/ipc-types/Cargo.toml --all-targets --locked -- -D warnings
+          bash scripts/gen-bindings.sh
+          if [[ -n "$(git status --porcelain -- src/lib/bindings)" ]]; then
+            echo "src/lib/bindings is out of date; run pnpm gen:bindings and commit the result." >&2
+            git diff -- src/lib/bindings >&2 || true
+            exit 1
+          fi
+
       - name: Check frontend, docs, i18n, and scripts
         shell: bash
         run: |
@@ -78,9 +91,7 @@ jobs:
           cargo fmt --check
           cargo clippy --all-targets --locked -- -D warnings
           cargo test --locked --lib
-          cargo fmt --manifest-path ipc-types/Cargo.toml --check
-          cargo clippy --manifest-path ipc-types/Cargo.toml --all-targets --locked -- -D warnings
-          cargo test --manifest-path ipc-types/Cargo.toml --locked
+          # ipc-types fmt/clippy/test already ran in "Check IPC bindings before frontend build".
           cargo fmt --manifest-path installer-win/Cargo.toml --check
           cargo clippy --manifest-path installer-win/Cargo.toml --all-targets --locked -- -D warnings
           cargo test --manifest-path installer-win/Cargo.toml --locked

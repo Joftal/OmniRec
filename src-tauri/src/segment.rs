@@ -1188,4 +1188,33 @@ mod tests {
             "非空损坏尾片应转存为 .recovery-source.ts 供手工恢复"
         );
     }
+    #[test]
+    fn generated_part_and_recovery_suffixes_fit_recording_name_budget() {
+        let final_path = Path::new("media").join("录播.mp4");
+        let part = PathBuf::from(part_name(&final_path, 0));
+        let recovery = recovery_copy_path(&part);
+        let suffixes = [
+            ".clip01.danmaku.profile.json".to_string(),
+            part.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .strip_prefix("录播")
+                .unwrap()
+                .to_string(),
+            recovery
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .strip_prefix("录播")
+                .unwrap()
+                .to_string(),
+        ];
+        for suffix in suffixes {
+            let units = crate::filename::utf16_len(&suffix);
+            assert!(
+                units <= crate::filename::RESERVED_SUFFIX_UTF16,
+                "后缀 {suffix} 长度 {units} 超过预留预算"
+            );
+        }
+    }
 }

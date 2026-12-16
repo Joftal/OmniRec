@@ -756,8 +756,72 @@ pub async fn rooms_import(
     let auto_record = monitor && auto_record.unwrap_or(false);
     let settings = crate::settings::load(&state.db);
     let timestamp = now_ts();
-
     let import_started = Instant::now();
+    let outcome = import_rooms_batch(&state.db, items, monitor, auto_record, &settings, timestamp)?;
+    let _ = app.emit(EVENT_ROOMS_CHANGED, ());
+    tracing::info!(
+        target: "omnirec_lib::commands",
+        total = outcome.total,
+        added = outcome.added,
+        existing = outcome.existing,
+        restored = outcome.restored,
+        merged = outcome.merged,
+        rekeyed = outcome.rekeyed,
+        upgraded = outcome.upgraded,
+        failed = outcome.failed.len(),
+        monitor,
+        auto_record,
+        elapsed_ms = import_started.elapsed().as_millis() as u64,
+        "批量导入关注"
+    );
+    for failure in &outcome.failed {
+        tracing::warn!(
+            target: "omnirec_lib::commands",
+            uid = %failure.uid,
+            uname = %failure.uname,
+            error = %failure.message,
+            "导入关注跳过"
+        );
+    }
+    for room in outcome.started {
+        if let Err(err) = state
+            .recorder
+            .start_checked(&app, &state.broker, &room)
+            .await
+        {
+            tracing::warn!(target: "omnirec_lib::commands", room_id = %room.id, error = %err, "导入后自动开录失败");
+            state.recorder.set_error(&room.id, err.localized_message());
+        }
+    }
+
+    Ok(ImportRoomsResult {
+        added: outcome.added,
+        existing: outcome.existing,
+        failed: outcome.failed,
+    })
+}
+
+struct ImportBatchOutcome {
+    total: usize,
+    added: u32,
+    existing: u32,
+    restored: u32,
+    merged: u32,
+    rekeyed: u32,
+    upgraded: u32,
+    failed: Vec<ImportFailure>,
+    started: Vec<RoomRecord>,
+}
+
+/// 批量导入的纯数据层：空 UID 归一为 None，跳过按 UID 查重，避免两个无 UID 房间互相覆盖。
+fn import_rooms_batch(
+    db: &crate::db::Db,
+    items: Vec<ImportRoomInput>,
+    monitor: bool,
+    auto_record: bool,
+    settings: &Settings,
+    timestamp: i64,
+) -> Result<ImportBatchOutcome, AppError> {
     let total = items.len();
     let mut added = 0u32;
     let mut existing = 0u32;
@@ -773,6 +837,7 @@ pub async fn rooms_import(
         let platform = item.platform.as_deref().unwrap_or("bilibili");
         let is_bilibili = platform == "bilibili";
         let uid = item.uid.trim();
+        let uid_opt = (!uid.is_empty()).then_some(uid);
         let room_id = item.room_id.trim();
         let identity = if is_bilibili && !uid.is_empty() {
             uid
@@ -807,7 +872,7 @@ pub async fn rooms_import(
             "huya" => format!("https://www.huya.com/{room_id}"),
             _ => format!("https://live.bilibili.com/{room_id}"),
         };
-        let mut known = state.db.find_room(platform, room_id)?;
+        let mut known = db.find_room(platform, room_id)?;
         // 虎牙房间同时有数字房号、别名（如 lpl）和账号 UID。用户可能先按别名
         // 手动加过，导入关注时要把它改挂到数字房号，再补 UID 才能进批量。
         if platform == "huya" {
@@ -818,11 +883,13 @@ pub async fn rooms_import(
                     .map(str::trim)
                     .filter(|value| !value.is_empty())
                 {
-                    known = state.db.find_room(platform, short)?;
+                    known = db.find_room(platform, short)?;
                 }
             }
             if known.is_none() {
-                known = state.db.find_room_by_uid(platform, uid)?;
+                if let Some(uid_key) = uid_opt {
+                    known = db.find_room_by_uid(platform, uid_key)?;
+                }
             }
             // 别名行与数字行可能同时存在（手动加过别名、后来又加过数字房号，
             // 或数字行已软删而别名仍活跃）。逐条折叠，活跃者优先保留。
@@ -835,28 +902,34 @@ pub async fn rooms_import(
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
             {
-                if let Some(row) = state.db.find_room(platform, short)? {
+                if let Some(row) = db.find_room(platform, short)? {
                     aliases.push(row);
                 }
             }
-            if let Some(row) = state.db.find_room_by_uid(platform, uid)? {
-                if !aliases.iter().any(|existing| existing.id == row.id) {
-                    aliases.push(row);
+            if let Some(uid_key) = uid_opt {
+                if let Some(row) = db.find_room_by_uid(platform, uid_key)? {
+                    if !aliases.iter().any(|existing| existing.id == row.id) {
+                        aliases.push(row);
+                    }
                 }
             }
             for alias in aliases {
                 let (m, r) =
-                    fold_import_alias(&state.db, &mut known, alias, room_id, &canonical_url, uid)?;
+                    fold_import_alias(db, &mut known, alias, room_id, &canonical_url, uid)?;
                 merged += m;
                 rekeyed += r;
             }
         }
         if is_bilibili {
-            if let Some(alias) = state.db.find_room_by_uid(platform, uid)? {
+            if let Some(alias) = uid_opt
+                .map(|uid_key| db.find_room_by_uid(platform, uid_key))
+                .transpose()?
+                .flatten()
+            {
                 if known.as_ref().is_none_or(|room| room.id != alias.id) {
                     match known.take() {
                         None => {
-                            state.db.rekey_room(&alias.id, room_id, &canonical_url)?;
+                            db.rekey_room(&alias.id, room_id, &canonical_url)?;
                             rekeyed += 1;
                             tracing::info!(
                                 target: "omnirec_lib::commands",
@@ -865,19 +938,19 @@ pub async fn rooms_import(
                                 uid,
                                 "导入关注：短号行改挂真实房间号"
                             );
-                            known = state.db.get_room(&alias.id)?;
+                            known = db.get_room(&alias.id)?;
                         }
                         Some(primary) => {
                             // 短号行可能已经软删、而 UID 行还在用：这时保留仍在
                             // 使用的那条，把它的设置当作 keep，不能反过来吞掉。
-                            let primary_active = !state.db.room_removed(&primary.id)?;
-                            let alias_active = !state.db.room_removed(&alias.id)?;
+                            let primary_active = !db.room_removed(&primary.id)?;
+                            let alias_active = !db.room_removed(&alias.id)?;
                             let (keep, drop) = if !primary_active && alias_active {
                                 (&alias, &primary)
                             } else {
                                 (&primary, &alias)
                             };
-                            state.db.merge_room(&keep.id, &drop.id)?;
+                            db.merge_room(&keep.id, &drop.id)?;
                             merged += 1;
                             tracing::info!(
                                 target: "omnirec_lib::commands",
@@ -889,10 +962,10 @@ pub async fn rooms_import(
                                 "导入关注：合并重复房间"
                             );
                             if keep.room_key != room_id {
-                                state.db.rekey_room(&keep.id, room_id, &canonical_url)?;
+                                db.rekey_room(&keep.id, room_id, &canonical_url)?;
                                 rekeyed += 1;
                             }
-                            known = state.db.get_room(&keep.id)?;
+                            known = db.get_room(&keep.id)?;
                         }
                     }
                 }
@@ -900,19 +973,19 @@ pub async fn rooms_import(
         }
         if let Some(room) = known {
             if room.room_key != room_id {
-                state.db.rekey_room(&room.id, room_id, &canonical_url)?;
+                db.rekey_room(&room.id, room_id, &canonical_url)?;
                 rekeyed += 1;
             }
             let info = import_room_info(&item, platform, uid, &uname);
             // 软删除的行不在界面上，导入时必须恢复，否则会误报「已存在」。
-            if state.db.room_removed(&room.id)? {
+            if db.room_removed(&room.id)? {
                 let draft = RoomRecord {
                     room_key: room_id.to_string(),
                     canonical_url: canonical_url.clone(),
                     auto_record,
                     monitor_paused: !monitor,
                     platform_uid: if is_bilibili || platform == "douyin" || platform == "huya" {
-                        Some(uid.to_string())
+                        uid_opt.map(str::to_string)
                     } else {
                         None
                     },
@@ -921,7 +994,7 @@ pub async fn rooms_import(
                     updated_at: timestamp,
                     ..room
                 };
-                match state.db.insert_room(&draft, &info) {
+                match db.insert_room(&draft, &info) {
                     Ok(restored_room) => {
                         added += 1;
                         restored += 1;
@@ -944,7 +1017,7 @@ pub async fn rooms_import(
                 }
             } else {
                 // 单行刷新失败不应该让整批导入停在半路。
-                match state.db.update_room_info(&room.id, &info) {
+                match db.update_room_info(&room.id, &info) {
                     Ok(()) => {
                         existing += 1;
                         // 先手动添加、后导入关注：房间已存在，但 batch_follow 还是 0。
@@ -952,12 +1025,12 @@ pub async fn rooms_import(
                         if platform == "douyin" {
                             let internal = crate::db::internal_room_id_of(&info);
                             if !room.batch_follow
-                                || room.platform_uid.as_deref() != Some(uid)
+                                || room.platform_uid.as_deref() != uid_opt
                                 || room.internal_room_id.is_none()
                             {
-                                match state.db.mark_douyin_batch_room(
+                                match db.mark_douyin_batch_room(
                                     &room.id,
-                                    Some(uid),
+                                    uid_opt,
                                     internal.as_deref(),
                                 ) {
                                     Ok(()) => {
@@ -983,12 +1056,9 @@ pub async fn rooms_import(
                         // 虎牙：先按别名手动添加的房间此时已 rekey 到数字房号，
                         // 补 batch_follow 与平台 UID 后就能进关注列表批量。
                         if platform == "huya"
-                            && (!room.batch_follow || room.platform_uid.as_deref() != Some(uid))
+                            && (!room.batch_follow || room.platform_uid.as_deref() != uid_opt)
                         {
-                            match state
-                                .db
-                                .mark_platform_batch_room(&room.id, "huya", Some(uid))
-                            {
+                            match db.mark_platform_batch_room(&room.id, "huya", uid_opt) {
                                 Ok(()) => {
                                     upgraded += 1;
                                     tracing::info!(
@@ -1009,7 +1079,7 @@ pub async fn rooms_import(
                         }
                         // 斗鱼：先手动添加的房间导入关注后补写 batch_follow，下一拍即可进入关注列表批量。
                         if platform == "douyu" && !room.batch_follow {
-                            match state.db.mark_platform_batch_room(&room.id, "douyu", None) {
+                            match db.mark_platform_batch_room(&room.id, "douyu", None) {
                                 Ok(()) => {
                                     upgraded += 1;
                                     tracing::info!(
@@ -1076,14 +1146,14 @@ pub async fn rooms_import(
             created_at: timestamp,
             updated_at: timestamp,
             platform_uid: if is_bilibili || platform == "douyin" || platform == "huya" {
-                Some(uid.to_string())
+                uid_opt.map(str::to_string)
             } else {
                 None
             },
             batch_follow: matches!(platform, "douyin" | "huya" | "douyu"),
             internal_room_id: crate::db::internal_room_id_of(&info),
         };
-        match state.db.insert_room(&draft, &info) {
+        match db.insert_room(&draft, &info) {
             Ok(room) => {
                 added += 1;
                 tracing::debug!(
@@ -1106,9 +1176,7 @@ pub async fn rooms_import(
         }
     }
 
-    let _ = app.emit(EVENT_ROOMS_CHANGED, ());
-    tracing::info!(
-        target: "omnirec_lib::commands",
+    Ok(ImportBatchOutcome {
         total,
         added,
         existing,
@@ -1116,39 +1184,10 @@ pub async fn rooms_import(
         merged,
         rekeyed,
         upgraded,
-        failed = failed.len(),
-        monitor,
-        auto_record,
-        elapsed_ms = import_started.elapsed().as_millis() as u64,
-        "批量导入关注"
-    );
-    for failure in &failed {
-        tracing::warn!(
-            target: "omnirec_lib::commands",
-            uid = %failure.uid,
-            uname = %failure.uname,
-            error = %failure.message,
-            "导入关注跳过"
-        );
-    }
-    for room in started {
-        if let Err(err) = state
-            .recorder
-            .start_checked(&app, &state.broker, &room)
-            .await
-        {
-            tracing::warn!(target: "omnirec_lib::commands", room_id = %room.id, error = %err, "导入后自动开录失败");
-            state.recorder.set_error(&room.id, err.localized_message());
-        }
-    }
-
-    Ok(ImportRoomsResult {
-        added,
-        existing,
         failed,
+        started,
     })
 }
-
 #[tauri::command]
 pub async fn room_remove(
     app: AppHandle,
@@ -1334,6 +1373,32 @@ pub async fn room_set_quality(
     Ok(())
 }
 
+/// 单房切分规则校验：None 跟随全局，Some(0) 单房关闭切分；
+/// 其余值必须落在与全局一致的合法区间内，不能静默夹紧后写坏数据库。
+fn validate_room_split_rule(
+    duration: Option<i64>,
+    size_mb: Option<i64>,
+) -> Result<(Option<i64>, Option<i64>), AppError> {
+    const MIN_DURATION_SEC: i64 = 60;
+    const MAX_DURATION_SEC: i64 = 86_400;
+    const MIN_SIZE_MB: i64 = 64;
+    const MAX_SIZE_MB: i64 = 1_048_576;
+    fn check(value: Option<i64>, label: &str, min: i64, max: i64) -> Result<Option<i64>, AppError> {
+        match value {
+            None => Ok(None),
+            Some(0) => Ok(Some(0)),
+            Some(value) if (min..=max).contains(&value) => Ok(Some(value)),
+            Some(value) => Err(AppError::User(format!(
+                "{label}需在 {min} 到 {max} 之间（0 表示单房关闭切分）：{value}"
+            ))),
+        }
+    }
+    Ok((
+        check(duration, "单房切分时长", MIN_DURATION_SEC, MAX_DURATION_SEC)?,
+        check(size_mb, "单房切分体积", MIN_SIZE_MB, MAX_SIZE_MB)?,
+    ))
+}
+
 /// 单房间规则/备注：一次写回，前端保存按钮触发。
 // 前端一次提交完整规则表，保持扁平参数与 IPC 形状一致。
 #[allow(clippy::too_many_arguments)]
@@ -1356,14 +1421,16 @@ pub async fn room_set_rules(
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
     };
+    let (split_max_duration_sec, split_max_size_mb) =
+        validate_room_split_rule(split_max_duration_sec, split_max_size_mb)?;
     state.db.set_room_rules(
         &id,
         note.trim(),
         tags.trim(),
         clean(title_include).as_deref(),
         clean(title_exclude).as_deref(),
-        split_max_duration_sec.map(|value| value.clamp(0, 86_400)),
-        split_max_size_mb.map(|value| value.clamp(0, 1_048_576)),
+        split_max_duration_sec,
+        split_max_size_mb,
         notify_live,
         notify_error,
     )?;
@@ -1719,6 +1786,14 @@ fn session_video(session: &RecordSession, active: bool) -> Result<PathBuf, AppEr
     Ok(PathBuf::from(path))
 }
 
+/// 优雅停止该会话所属同组场次的本地回放，释放媒体读锁后再让写操作继续。
+async fn stop_local_playback_for_session(state: &AppState, session_id: &str) {
+    if let Ok(Some(session)) = state.db.get_session(session_id) {
+        let group_id = session.group_id.unwrap_or_else(|| session.id.clone());
+        state.local.stop_group(&group_id).await;
+    }
+}
+
 /// 转封装成 mp4（只换容器，不重编码）。
 #[tauri::command]
 pub async fn session_remux(
@@ -1727,6 +1802,8 @@ pub async fn session_remux(
     session_id: String,
 ) -> Result<PostResult, AppError> {
     let _command = state.admit_media_command().await?;
+    // 回放同场录像时也持有整组媒体读锁；先停本地回放，再拿写锁，避免误报“还有媒体任务”。
+    stop_local_playback_for_session(&state, &session_id).await;
     // 和后处理重试/删除共用会话级写锁：两个不同 task id 的并发转封装
     // 会同时写 file_path，后完成的失败者还会把成功路径回滚成旧文件。
     let _media = state
@@ -2192,6 +2269,7 @@ pub async fn post_retry(
     session_id: String,
 ) -> Result<PostResult, AppError> {
     let _command = state.admit_media_command().await?;
+    stop_local_playback_for_session(&state, &session_id).await;
     // 手动重试与首次转封装的任务 id 不同，必须靠会话级写锁互斥；
     // 否则两个 FFmpeg 会同时改同一场录像的 file_path。
     let _media = state
@@ -2277,7 +2355,9 @@ pub async fn post_retry(
 /// 取消一条正在排队/执行的后处理。
 #[tauri::command]
 pub fn post_cancel(session_id: String) -> usize {
-    crate::post::cancel_session(&session_id)
+    let post = crate::post::cancel_session(&session_id);
+    let merge = crate::postprocess::cancel_merge(&session_id);
+    post + merge
 }
 
 /// 只删源封装母带：派生文件必须通过 ffprobe 校验，避免把唯一可播放文件删掉。
@@ -2575,6 +2655,8 @@ async fn finish_merge_registration(
     Ok(pending.result)
 }
 
+const STALE_MERGE_RECEIPT_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
 /// 启动时清理崩溃遗留的合并锁文件；正在进行的合并不可能在启动阶段存在。
 pub(crate) fn cleanup_stale_merge_locks(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -2591,11 +2673,199 @@ pub(crate) fn cleanup_stale_merge_locks(dir: &Path) {
             .ok()
             .and_then(|meta| meta.modified().ok())
             .is_none_or(|modified| {
-                now.duration_since(modified).unwrap_or_default()
-                    >= std::time::Duration::from_secs(24 * 60 * 60)
+                now.duration_since(modified).unwrap_or_default() >= STALE_MERGE_RECEIPT_AGE
             });
         if stale {
             let _ = std::fs::remove_file(path);
+        }
+    }
+    cleanup_stale_merge_receipts(dir, &[], None);
+}
+
+#[derive(Default)]
+struct MergeMediaIndex {
+    work_dirs: std::collections::HashMap<String, PathBuf>,
+    file_names: std::collections::HashSet<String>,
+}
+
+impl MergeMediaIndex {
+    fn build(dirs: &[PathBuf]) -> Self {
+        let mut index = Self::default();
+        let mut seen = std::collections::HashSet::new();
+        for dir in dirs {
+            if !seen.insert(crate::paths::path_key(dir)) || !dir.is_dir() {
+                continue;
+            }
+            index.visit(dir);
+        }
+        index
+    }
+
+    fn visit(&mut self, dir: &Path) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let path = entry.path();
+            if file_type.is_dir() {
+                if name.starts_with(".omnirec-merge-") && name.len() > ".omnirec-merge-".len() {
+                    self.work_dirs.insert(name.to_string(), path);
+                    continue;
+                }
+                self.visit(&path);
+            } else if file_type.is_file() {
+                self.file_names.insert(name.to_string());
+            }
+        }
+    }
+}
+
+enum MergeReceiptShape {
+    Encoding {
+        work: String,
+    },
+    Ready {
+        session_id: Option<String>,
+        target: Option<String>,
+    },
+    Invalid,
+}
+
+fn parse_merge_receipt_shape(bytes: &[u8]) -> MergeReceiptShape {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return MergeReceiptShape::Invalid;
+    };
+    if let Some(work) = value.get("work").and_then(serde_json::Value::as_str) {
+        return MergeReceiptShape::Encoding {
+            work: work.to_string(),
+        };
+    }
+    if let Some(session) = value.get("session") {
+        let session_id = session
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let target = value
+            .get("result")
+            .and_then(|result| result.get("path"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        return MergeReceiptShape::Ready { session_id, target };
+    }
+    MergeReceiptShape::Invalid
+}
+
+fn ready_target_still_exists(
+    target: Option<&str>,
+    session_id: Option<&str>,
+    index: &MergeMediaIndex,
+) -> bool {
+    let Some(target) = target else {
+        return false;
+    };
+    let path = Path::new(target);
+    if path.is_absolute() {
+        if path.is_file() {
+            return true;
+        }
+        if let Some(id) = session_id {
+            if path.parent().is_some_and(|parent| {
+                parent
+                    .join(format!(".omnirec-merge-{id}"))
+                    .join("out.mp4")
+                    .is_file()
+            }) {
+                return true;
+            }
+        }
+    }
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| index.file_names.contains(name))
+}
+
+/// 清理无法恢复发布的废弃合并登记单：只删 `pending-merges/*.json`，
+/// 有效且仍可发布/补登记的登记单必须保留。`modified_before` 为启动时间
+/// 截止点时，新于或等于该时刻的当前进程登记单一律跳过，读取失败也保守跳过。
+pub(crate) fn cleanup_stale_merge_receipts(
+    dir: &Path,
+    media_dirs: &[PathBuf],
+    modified_before: Option<std::time::SystemTime>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let index = MergeMediaIndex::build(media_dirs);
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let modified = entry.metadata().ok().and_then(|meta| meta.modified().ok());
+        if let Some(cutoff) = modified_before {
+            match modified {
+                Some(stamp) if stamp < cutoff => {}
+                _ => continue,
+            }
+        }
+        let age = modified
+            .map(|stamp| now.duration_since(stamp).unwrap_or_default())
+            .unwrap_or_default();
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let remove = match parse_merge_receipt_shape(&bytes) {
+            MergeReceiptShape::Invalid => age >= STALE_MERGE_RECEIPT_AGE,
+            MergeReceiptShape::Encoding { work } => {
+                let work_name = format!(".omnirec-merge-{work}");
+                match index.work_dirs.get(&work_name) {
+                    Some(work_dir) => {
+                        let publishable = work_dir.join("ready.json").is_file()
+                            || work_dir.join("out.mp4").is_file();
+                        !publishable && age >= STALE_MERGE_RECEIPT_AGE
+                    }
+                    // 没有媒体目录索引时宁可保留，避免误删处于其他目录的有效登记单。
+                    None if media_dirs.is_empty() => false,
+                    None => true,
+                }
+            }
+            MergeReceiptShape::Ready { session_id, target } => {
+                let target_exists =
+                    ready_target_still_exists(target.as_deref(), session_id.as_deref(), &index);
+                let staged = session_id
+                    .as_deref()
+                    .and_then(|id| index.work_dirs.get(&format!(".omnirec-merge-{id}")))
+                    .is_some_and(|work_dir| work_dir.join("out.mp4").is_file());
+                if target_exists || staged || media_dirs.is_empty() {
+                    false
+                } else if session_id.is_none() {
+                    age >= STALE_MERGE_RECEIPT_AGE
+                } else {
+                    // 工作目录与目标文件都已失效，下一次也无法恢复发布。
+                    true
+                }
+            }
+        };
+        if remove {
+            if let Err(err) = std::fs::remove_file(&path) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        file = %path.display(),
+                        %err,
+                        "清理过期合并登记单失败"
+                    );
+                }
+            } else {
+                tracing::info!(file = %path.display(), "已清理无法恢复的废弃合并登记单");
+            }
         }
     }
 }
@@ -2619,6 +2889,37 @@ async fn run_merge(
     sessions: Vec<RecordSession>,
     app: Option<&AppHandle>,
 ) -> Result<PostResult, AppError> {
+    run_merge_with_cancel(db, jobs, data_dir, sessions, app, None).await
+}
+
+fn is_merge_cancel_error(err: &AppError) -> bool {
+    matches!(err, AppError::User(message) if message.contains("合并已取消"))
+}
+
+fn merge_cancel_requested(cancel: Option<&tokio::sync::watch::Receiver<bool>>) -> bool {
+    cancel.is_some_and(|rx| *rx.borrow())
+}
+
+fn discard_merge_work(receipt: &Path, parent: &Path, work_id: &str) {
+    if let Err(err) = merge_publication::discard(receipt, parent, work_id) {
+        tracing::warn!(
+            receipt = %receipt.display(),
+            parent = %parent.display(),
+            work_id,
+            %err,
+            "清理取消的合并暂存失败"
+        );
+    }
+}
+
+async fn run_merge_with_cancel(
+    db: &crate::db::Db,
+    jobs: &std::sync::Arc<crate::jobs::Jobs>,
+    data_dir: &Path,
+    sessions: Vec<RecordSession>,
+    app: Option<&AppHandle>,
+    external_cancel: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<PostResult, AppError> {
     if crate::process::shutting_down() {
         return Err(AppError::User("应用正在退出".into()));
     }
@@ -2640,32 +2941,71 @@ async fn run_merge(
         .map_err(|_| AppError::User("合并任务正忙，请稍后重试".into()))?;
     let receipt = dir.join(format!("{key}.json"));
     let plan = merge_plan(sessions);
-    let room_id = plan.room_id.as_deref().unwrap_or_default();
+    let room_id = plan.room_id.clone();
     let title = plan
         .files
         .first()
         .map(|p| file_label(p))
-        .unwrap_or_else(|| room_id.to_string());
-    let job = jobs.begin("merge", title, None);
-    let result = execute_merge(db, &receipt, plan, app).await;
-    match &result {
-        Ok(merged) => job.finish("done", merged.warning.as_deref()),
-        Err(e) => job.finish("failed", Some(&e.to_string())),
+        .unwrap_or_else(|| room_id.clone().unwrap_or_default());
+    let merge_cancel_id = format!("merge:{key}");
+    let (_cancel_guard, cancel_rx) = match external_cancel {
+        Some(rx) => (None, rx),
+        None => {
+            let (guard, rx) = crate::postprocess::register_merge_cancel(&merge_cancel_id);
+            (Some(guard), rx)
+        }
+    };
+    // jobs::begin 是既有兼容入口；这里必须用 begin_for 把 merge 取消标识作为
+    // session_id 暴露给任务中心（前端按 sessionId 调 postCancel）。
+    let _: fn(
+        &std::sync::Arc<crate::jobs::Jobs>,
+        &str,
+        String,
+        Option<String>,
+    ) -> crate::jobs::JobGuard = crate::jobs::Jobs::begin;
+    let job = jobs.begin_for("merge", title, None, Some(merge_cancel_id.clone()), room_id);
+    let result = execute_merge_with_cancel(db, &receipt, plan, app, Some(cancel_rx.clone())).await;
+    let cancelled = merge_cancel_requested(Some(&cancel_rx))
+        || result.as_ref().is_err_and(is_merge_cancel_error);
+    if cancelled {
+        job.finish("cancelled", Some("合并已取消"));
+    } else {
+        match &result {
+            Ok(merged) => job.finish("done", merged.warning.as_deref()),
+            Err(e) => job.finish("failed", Some(&e.to_string())),
+        }
     }
     // 不要在 drop(lock) 后立即 unlink 锁文件：Unix flock 绑定在 inode 上，
     // 并发任务可能在释放锁与删文件之间拿到旧 inode 的锁，删路径后第三个任务
     // 会建出新 inode 并发进入 execute_merge。旧锁统一由启动期单实例下的
     // cleanup_stale_merge_locks 清理。
     drop(lock);
+    if cancelled {
+        return Err(AppError::User("合并已取消".into()));
+    }
     result
 }
 
+#[allow(dead_code)]
 async fn execute_merge(
     db: &crate::db::Db,
     receipt: &Path,
     plan: MergePlan,
     app: Option<&AppHandle>,
 ) -> Result<PostResult, AppError> {
+    execute_merge_with_cancel(db, receipt, plan, app, None).await
+}
+
+async fn execute_merge_with_cancel(
+    db: &crate::db::Db,
+    receipt: &Path,
+    plan: MergePlan,
+    app: Option<&AppHandle>,
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<PostResult, AppError> {
+    if merge_cancel_requested(cancel.as_ref()) {
+        return Err(AppError::User("合并已取消".into()));
+    }
     if !plan.missing.is_empty() && !receipt.try_exists()? {
         return Err(missing_files_error(&plan.missing));
     }
@@ -2673,7 +3013,16 @@ async fn execute_merge(
         .output_dir
         .as_deref()
         .ok_or_else(|| missing_files_error(&plan.missing))?;
-    let mut work_id = match merge_publication::load(receipt)? {
+    let journal = merge_publication::load(receipt)?;
+    if merge_cancel_requested(cancel.as_ref()) {
+        let work_id = match &journal {
+            merge_publication::Journal::Ready(pending) => pending.session.id.as_str(),
+            merge_publication::Journal::Encoding { work } => work.as_str(),
+        };
+        discard_merge_work(receipt, parent, work_id);
+        return Err(AppError::User("合并已取消".into()));
+    }
+    let mut work_id = match journal {
         merge_publication::Journal::Ready(pending) => {
             match merge_publication::resume(parent, &pending)? {
                 merge_publication::Resume::Publish => {
@@ -2708,7 +3057,15 @@ async fn execute_merge(
         return Err(missing_files_error(&plan.missing));
     }
     let staged = merge_publication::prepare(&dir)?;
+    if merge_cancel_requested(cancel.as_ref()) {
+        discard_merge_work(receipt, parent, &work_id);
+        return Err(AppError::User("合并已取消".into()));
+    }
     let durations = probe_merge_durations(&plan.files).await?;
+    if merge_cancel_requested(cancel.as_ref()) {
+        discard_merge_work(receipt, parent, &work_id);
+        return Err(AppError::User("合并已取消".into()));
+    }
     let expected_ms = actual_total_ms(&durations);
     let expected = expected_ms.map(|total_ms| postprocess::MergeDurationExpectation {
         total_ms: total_ms.max(0) as u64,
@@ -2724,8 +3081,28 @@ async fn execute_merge(
         task: "merge",
         total_ms,
     });
-    let mut merged =
-        postprocess::merge_into(staged.clone(), &plan.files, expected, progress.as_ref()).await?;
+    let mut merged = match postprocess::merge_into_with_cancel(
+        staged.clone(),
+        &plan.files,
+        expected,
+        progress.as_ref(),
+        cancel.clone(),
+    )
+    .await
+    {
+        Ok(merged) => merged,
+        Err(err) => {
+            if merge_cancel_requested(cancel.as_ref()) || is_merge_cancel_error(&err) {
+                discard_merge_work(receipt, parent, &work_id);
+                return Err(AppError::User("合并已取消".into()));
+            }
+            return Err(err);
+        }
+    };
+    if merge_cancel_requested(cancel.as_ref()) {
+        discard_merge_work(receipt, parent, &work_id);
+        return Err(AppError::User("合并已取消".into()));
+    }
     let auto_ass = crate::settings::load(db).record_danmaku_auto_ass;
     let room_id = plan.room_id.clone().unwrap_or_default();
     let pending = tokio::task::spawn_blocking(move || {
@@ -2749,6 +3126,10 @@ async fn execute_merge(
     })
     .await
     .map_err(|e| AppError::Internal(e.to_string()))??;
+    if merge_cancel_requested(cancel.as_ref()) {
+        discard_merge_work(receipt, parent, &pending.session.id);
+        return Err(AppError::User("合并已取消".into()));
+    }
     finish_merge_registration(db, receipt, parent, pending).await
 }
 
@@ -2888,7 +3269,25 @@ fn merge_plan(mut sessions: Vec<RecordSession>) -> MergePlan {
         .collect();
     let mut missing = Vec::new();
     let mut files = Vec::new();
+    let mut sources = Vec::with_capacity(sessions.len());
+    let mut all_sources_ready = true;
     for session in sessions {
+        let source_candidate = session
+            .source_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .filter(|path| {
+                path.is_absolute()
+                    && path
+                        .metadata()
+                        .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+            });
+        match source_candidate {
+            Some(path) => sources.push(path),
+            None => all_sources_ready = false,
+        }
         match session.file_path {
             Some(path)
                 if Path::new(&path).is_absolute()
@@ -2901,6 +3300,16 @@ fn merge_plan(mut sessions: Vec<RecordSession>) -> MergePlan {
             Some(path) => missing.push(path),
             None => missing.push(format!("{}（无文件路径）", session.id)),
         }
+    }
+    // 主文件混用封装（如某段已转 mp4、另一段仍是 flv）时，若所有会话都还保留完好的
+    // 原始 source_path 且封装统一，优先直接同封装合并，省去后续无损 remux 中间步骤。
+    if missing.is_empty()
+        && postprocess::containers_are_mixed(&files)
+        && all_sources_ready
+        && sources.len() == files.len()
+        && !postprocess::containers_are_mixed(&sources)
+    {
+        files = sources;
     }
     MergePlan {
         output_dir,
@@ -3626,6 +4035,195 @@ mod tests {
         );
     }
 
+    #[test]
+    fn stale_merge_receipt_cleanup_honors_cutoff_and_historical_absolute_targets() {
+        let root = tempfile::tempdir().unwrap();
+        let pending = root.path().join("pending-merges");
+        let media = root.path().join("media");
+        let historical = root.path().join("historical-media");
+        std::fs::create_dir_all(&pending).unwrap();
+        std::fs::create_dir_all(&media).unwrap();
+        std::fs::create_dir_all(&historical).unwrap();
+
+        let cutoff = std::time::SystemTime::now();
+        let newer = cutoff + std::time::Duration::from_secs(60 * 60);
+        let older = cutoff - std::time::Duration::from_secs(60 * 60);
+        let write_receipt =
+            |name: &str, value: serde_json::Value, modified: std::time::SystemTime| {
+                let path = pending.join(name);
+                std::fs::write(&path, value.to_string()).unwrap();
+                std::fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_modified(modified)
+                    .unwrap();
+                path
+            };
+
+        let new_encoding = write_receipt(
+            "new-encoding.json",
+            serde_json::json!({"work": uuid::Uuid::new_v4().to_string()}),
+            newer,
+        );
+        let new_unrecoverable = write_receipt(
+            "new-unrecoverable.json",
+            serde_json::json!({
+                "sidecars": [],
+                "result": {"kind":"merge","path":"gone-new.mp4","size":1},
+                "session": {"id": uuid::Uuid::new_v4().to_string(), "durationMs": 1, "endedAt": 1, "roomId": "r"},
+                "sha256": "x"
+            }),
+            newer,
+        );
+        let old_unrecoverable = write_receipt(
+            "old-unrecoverable.json",
+            serde_json::json!({
+                "sidecars": [],
+                "result": {"kind":"merge","path":"gone-old.mp4","size":1},
+                "session": {"id": uuid::Uuid::new_v4().to_string(), "durationMs": 1, "endedAt": 1, "roomId": "r"},
+                "sha256": "x"
+            }),
+            older,
+        );
+
+        // 成品位于曾使用的历史媒体目录（不在当前 media_dirs 索引内），绝对路径仍存在。
+        let absolute_target = historical.join("merge-published.mp4");
+        std::fs::write(&absolute_target, b"published").unwrap();
+        let historical_absolute = write_receipt(
+            "historical-absolute.json",
+            serde_json::json!({
+                "sidecars": [],
+                "result": {"kind":"merge","path": absolute_target.display().to_string(), "size":9},
+                "session": {"id": uuid::Uuid::new_v4().to_string(), "durationMs": 1, "endedAt": 1, "roomId": "r"},
+                "sha256": "x"
+            }),
+            older,
+        );
+
+        // 绝对路径成品已不在，但同目录下的暂存工作目录 out.mp4 仍可发布。
+        let historical_id = uuid::Uuid::new_v4().to_string();
+        let historical_work = historical.join(format!(".omnirec-merge-{historical_id}"));
+        std::fs::create_dir_all(&historical_work).unwrap();
+        std::fs::write(historical_work.join("out.mp4"), b"staged").unwrap();
+        let historical_staged = write_receipt(
+            "historical-staged.json",
+            serde_json::json!({
+                "sidecars": [],
+                "result": {"kind":"merge","path": historical.join("merge-not-published.mp4").display().to_string(), "size":6},
+                "session": {"id": historical_id, "durationMs": 1, "endedAt": 1, "roomId": "r"},
+                "sha256": "x"
+            }),
+            older,
+        );
+
+        cleanup_stale_merge_receipts(&pending, std::slice::from_ref(&media), Some(cutoff));
+
+        assert!(
+            new_encoding.exists(),
+            "cutoff 之后的新 Encoding 登记单必须跳过"
+        );
+        assert!(new_unrecoverable.exists(), "cutoff 之后的新登记单必须跳过");
+        assert!(
+            !old_unrecoverable.exists(),
+            "cutoff 之前不可恢复的废弃登记单应清理"
+        );
+        assert!(
+            historical_absolute.exists(),
+            "位于历史媒体目录但绝对路径成品仍存在的登记单必须保留"
+        );
+        assert!(
+            historical_staged.exists(),
+            "绝对路径父目录下仍有 .omnirec-merge-*/out.mp4 的登记单必须保留"
+        );
+    }
+
+    #[test]
+    fn stale_merge_receipts_clean_only_unrecoverable_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let pending = root.path().join("pending-merges");
+        let media = root.path().join("media");
+        std::fs::create_dir_all(&pending).unwrap();
+        std::fs::create_dir_all(&media).unwrap();
+        let staged_id = uuid::Uuid::new_v4().to_string();
+        let staged_work = media.join(format!(".omnirec-merge-{staged_id}"));
+        std::fs::create_dir_all(&staged_work).unwrap();
+        std::fs::write(staged_work.join("out.mp4"), b"staged").unwrap();
+        std::fs::write(
+            pending.join("staged.json"),
+            serde_json::json!({
+                "sidecars": [],
+                "result": {"kind":"merge","path":"merge-1.mp4","size":6},
+                "session": {"id": staged_id, "durationMs": 1, "endedAt": 1, "roomId": "r"},
+                "sha256": "x"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let target_id = uuid::Uuid::new_v4().to_string();
+        std::fs::write(media.join("merge-existing.mp4"), b"published").unwrap();
+        std::fs::write(
+            pending.join("target-exists.json"),
+            serde_json::json!({
+                "sidecars": [],
+                "result": {"kind":"merge","path":"merge-existing.mp4","size":9},
+                "session": {"id": target_id, "durationMs": 1, "endedAt": 1, "roomId": "r"},
+                "sha256": "x"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let gone_id = uuid::Uuid::new_v4().to_string();
+        std::fs::write(
+            pending.join("unrecoverable.json"),
+            serde_json::json!({
+                "sidecars": [],
+                "result": {"kind":"merge","path":"merge-gone.mp4","size":1},
+                "session": {"id": gone_id, "durationMs": 1, "endedAt": 1, "roomId": "r"},
+                "sha256": "x"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            pending.join("encoding-orphan.json"),
+            serde_json::json!({"work": uuid::Uuid::new_v4().to_string()}).to_string(),
+        )
+        .unwrap();
+        let corrupt = pending.join("corrupt.json");
+        std::fs::write(&corrupt, b"{bad").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 60 * 60);
+        std::fs::File::options()
+            .write(true)
+            .open(&corrupt)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let user_file = pending.join("keep.txt");
+        std::fs::write(&user_file, b"user").unwrap();
+
+        cleanup_stale_merge_receipts(&pending, std::slice::from_ref(&media), None);
+
+        assert!(
+            pending.join("staged.json").exists(),
+            "仍可发布的暂存登记单不能删"
+        );
+        assert!(
+            pending.join("target-exists.json").exists(),
+            "目标成品仍在的登记单不能删"
+        );
+        assert!(!pending.join("unrecoverable.json").exists());
+        assert!(!pending.join("encoding-orphan.json").exists());
+        assert!(!corrupt.exists());
+        assert!(
+            staged_work.join("out.mp4").exists(),
+            "清理登记单不碰暂存文件或用户文件"
+        );
+        assert_eq!(std::fs::read(&user_file).unwrap(), b"user");
+    }
+
     fn fixture_db() -> crate::db::Db {
         let db = crate::db::Db::open(Path::new(":memory:")).unwrap();
         db.exec_batch_for_test("INSERT INTO room (id,platform,room_key,canonical_url,host_name,title,created_at,updated_at) VALUES ('room','bilibili','1','test','','',1,1)").unwrap();
@@ -3882,6 +4480,80 @@ mod tests {
         assert_eq!(plan.danmaku.len(), 3);
         assert_eq!(plan.room_id.as_deref(), Some("room"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mixed_primary_containers_prefer_uniform_source_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let a_mp4 = dir.path().join("a.mp4");
+        let b_flv = dir.path().join("b.flv");
+        let a_flv = dir.path().join("a-source.flv");
+        let b_source = dir.path().join("b-source.flv");
+        for file in [&a_mp4, &b_flv, &a_flv, &b_source] {
+            std::fs::write(file, b"media").unwrap();
+        }
+        let mut first = session("1", 100, a_mp4.clone());
+        first.source_path = Some(a_flv.display().to_string());
+        let mut second = session("2", 200, b_flv.clone());
+        second.source_path = Some(b_source.display().to_string());
+        let plan = merge_plan(vec![second.clone(), first.clone()]);
+        assert_eq!(plan.files, vec![a_flv.clone(), b_source.clone()]);
+
+        // 任一会话缺少现存源文件时保留主文件，由 postprocess 混合封装无损 remux。
+        let mut missing_source = second;
+        missing_source.source_path = None;
+        let plan = merge_plan(vec![missing_source, first]);
+        assert_eq!(plan.files, vec![a_mp4, b_flv]);
+    }
+
+    #[tokio::test]
+    async fn canceled_run_merge_returns_user_cancel_and_leaves_no_running_job() {
+        let db = fixture_db();
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = crate::jobs::Jobs::new();
+        let sessions = vec![
+            session("a", 1, dir.path().join("a.mp4")),
+            session("b", 2, dir.path().join("b.mp4")),
+        ];
+        let (_tx, rx) = tokio::sync::watch::channel(true);
+        let err = run_merge_with_cancel(&db, &jobs, dir.path(), sessions, None, Some(rx))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AppError::User(ref message) if message.contains("取消")),
+            "{err:?}"
+        );
+        assert!(jobs.list().is_empty(), "取消后任务必须结束并移出运行表");
+        let pending = dir.path().join("pending-merges");
+        assert!(
+            !pending.exists()
+                || std::fs::read_dir(&pending)
+                    .unwrap()
+                    .flatten()
+                    .all(|entry| entry.path().extension().is_some_and(|ext| ext != "json")),
+            "取消路径不应留下登记单"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_run_merge_cleans_cancel_registry_entry() {
+        let db = fixture_db();
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = crate::jobs::Jobs::new();
+        let sessions = vec![
+            session("alpha", 1, dir.path().join("missing-a.mp4")),
+            session("56", 2, dir.path().join("missing-b.mp4")),
+        ];
+        let key = merge_lock_key(&["alpha", "56"]).unwrap();
+        let err = run_merge(&db, &jobs, dir.path(), sessions, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::User(_)), "{err:?}");
+        assert_eq!(
+            crate::postprocess::cancel_merge(&format!("merge:{key}")),
+            0,
+            "合并结束后取消登记必须由 RAII 守卫移除"
+        );
     }
 
     #[test]
@@ -4358,6 +5030,55 @@ mod tests {
     }
 
     #[test]
+    fn import_with_empty_uid_keeps_both_rooms_and_stores_null_uid() {
+        let db = crate::db::Db::open(Path::new(":memory:")).unwrap();
+        let make = |uid: &str, room_id: &str| ImportRoomInput {
+            platform: None,
+            uid: uid.into(),
+            room_id: room_id.into(),
+            short_id: None,
+            uname: format!("主播{room_id}"),
+            title: "标题".into(),
+            avatar_url: None,
+            cover_url: None,
+            area_name: None,
+            is_live: false,
+            started_at: None,
+            online: None,
+            video_loop: None,
+            internal_room_id: None,
+        };
+        let settings = crate::settings::load(&db);
+        let outcome = import_rooms_batch(
+            &db,
+            vec![make("", "1001"), make("   ", "1002")],
+            true,
+            false,
+            &settings,
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            (outcome.added, outcome.existing),
+            (2, 0),
+            "{outcome_added:?}",
+            outcome_added = outcome.added
+        );
+        let rooms = db.list_rooms().unwrap();
+        assert_eq!(rooms.len(), 2, "两个无 UID 但房号不同的房间必须独立保留");
+        let keys: std::collections::BTreeSet<_> =
+            rooms.iter().map(|room| room.room_key.clone()).collect();
+        assert_eq!(
+            keys.into_iter().collect::<Vec<_>>(),
+            vec!["1001".to_string(), "1002".to_string()]
+        );
+        assert!(
+            rooms.iter().all(|room| room.platform_uid.is_none()),
+            "空 UID 必须存为 NULL，不能写入空字符串"
+        );
+    }
+
+    #[test]
     fn douyu_import_keeps_video_loop_without_a_uid() {
         let item = ImportRoomInput {
             platform: Some("douyu".into()),
@@ -4797,6 +5518,39 @@ mod tests {
     }
 
     #[test]
+    fn room_split_rule_rejects_below_minimum_and_out_of_range_values() {
+        assert_eq!(validate_room_split_rule(None, None).unwrap(), (None, None));
+        assert_eq!(
+            validate_room_split_rule(Some(0), Some(0)).unwrap(),
+            (Some(0), Some(0))
+        );
+        assert_eq!(
+            validate_room_split_rule(Some(60), Some(64)).unwrap(),
+            (Some(60), Some(64))
+        );
+        assert_eq!(
+            validate_room_split_rule(Some(86_400), Some(1_048_576)).unwrap(),
+            (Some(86_400), Some(1_048_576))
+        );
+        for (duration, size) in [
+            (Some(-1), None),
+            (Some(10), None),
+            (Some(59), None),
+            (Some(86_401), None),
+            (None, Some(-1)),
+            (None, Some(10)),
+            (None, Some(63)),
+            (None, Some(1_048_577)),
+        ] {
+            let err = validate_room_split_rule(duration, size).unwrap_err();
+            assert!(
+                matches!(err, AppError::User(_)),
+                "{duration:?}/{size:?}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
     fn deduplicate_session_ids_and_windows_shell_path_normalization() {
         assert_eq!(
             deduplicate_session_ids(vec!["a".into(), "a".into()]),
@@ -5129,8 +5883,9 @@ fn open_directory(path: &std::path::Path) -> Result<(), AppError> {
 
 #[cfg(target_os = "windows")]
 fn open_directory(path: &std::path::Path) -> Result<(), AppError> {
+    let normalized = normalize_windows_shell_path(&path.to_string_lossy());
     std::process::Command::new("explorer")
-        .arg(path)
+        .arg(normalized)
         .status()
         .map_err(|err| AppError::Internal(format!("无法打开日志目录：{err}")))?;
     Ok(())
@@ -5736,7 +6491,7 @@ fn reveal_in_file_manager(path: &std::path::Path) -> Result<(), AppError> {
 
 /// 去掉 Windows 扩展路径前缀并统一为反斜杠，供 `ILCreateFromPathW` 正确解析 PIDL。
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-fn normalize_windows_shell_path(raw: &str) -> String {
+pub(crate) fn normalize_windows_shell_path(raw: &str) -> String {
     let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{unc}")
     } else if let Some(local) = raw.strip_prefix(r"\\?\") {

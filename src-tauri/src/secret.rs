@@ -26,14 +26,18 @@ pub struct Secret {
 }
 
 impl Secret {
-    /// 读密钥文件；不存在就生成一个（0600）。文件被截断/换行时另存为 .bak 再重建。
+    /// 读密钥文件；不存在就生成一个（0600）。文件被截断/换行时另存为唯一 .bak 再重建。
     pub fn load_or_create(path: &Path) -> Result<Self, AppError> {
         let key = match read_key(path) {
             Ok(bytes) if bytes.len() == 32 => bytes,
             Ok(_) => {
-                let backup = path.with_extension("bin.bak");
-                let _ = std::fs::rename(path, &backup);
+                let backup = archive_corrupt_key(path)?;
                 tracing::warn!(path = %backup.display(), "凭据密钥长度不对，已备份并重新生成");
+                if path.try_exists().map_err(|err| io_err(path, err))? {
+                    // 备份移走后原文件必须消失，否则 fresh_key 会以 AlreadyExists
+                    // 回读仍损坏的旧密钥，永久锁死后续启动。
+                    std::fs::remove_file(path).map_err(|err| io_err(path, err))?;
+                }
                 fresh_key(path)?
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => fresh_key(path)?,
@@ -102,6 +106,36 @@ fn should_harden_secret_acl(path: &Path, portable_root: Option<&Path>) -> bool {
     match portable_root {
         Some(root) => !crate::paths::path_key(path).starts_with(crate::paths::path_key(root)),
         None => true,
+    }
+}
+
+/// 为损坏密钥选一个不冲突的备份名并移走原文件；已有旧 `.bak` 不能挡住本次归档。
+fn archive_corrupt_key(path: &Path) -> Result<std::path::PathBuf, AppError> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| AppError::Path(path.display().to_string()))?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let pid = std::process::id();
+    let mut backup = parent.join(format!("{name}.corrupt-{stamp}-{pid}.bak"));
+    let mut suffix = 0u32;
+    while backup.try_exists().map_err(|err| io_err(&backup, err))? {
+        suffix = suffix
+            .checked_add(1)
+            .ok_or_else(|| AppError::Internal("备份文件名已耗尽".into()))?;
+        backup = parent.join(format!("{name}.corrupt-{stamp}-{pid}-{suffix}.bak"));
+    }
+    match std::fs::rename(path, &backup) {
+        Ok(()) => Ok(backup),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(backup),
+        Err(err) => Err(io_err(path, err)),
     }
 }
 
@@ -299,6 +333,34 @@ mod tests {
         );
         assert!(matches!(normal, AppError::Path(_)));
         assert!(!format!("{normal:?}").contains("权限不足"));
+    }
+
+    #[test]
+    fn corrupt_key_with_existing_backup_is_archived_and_rebuilt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secret.bin");
+        std::fs::write(&path, [9u8; 10]).unwrap();
+        std::fs::write(dir.path().join("secret.bin.bak"), b"older backup").unwrap();
+        let _secret = Secret::load_or_create(&path).expect("已有旧 .bak 时也必须能恢复启动");
+        assert_eq!(std::fs::read(&path).unwrap().len(), 32);
+        let old_backup = std::fs::read(dir.path().join("secret.bin.bak")).unwrap();
+        assert_eq!(old_backup, b"older backup", "既有 .bak 不能被静默覆盖");
+        let archived: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("secret.bin.corrupt-")
+            })
+            .collect();
+        assert_eq!(archived.len(), 1, "损坏密钥应归档到唯一时间戳备份");
+        assert_eq!(std::fs::read(&archived[0]).unwrap(), [9u8; 10]);
+        let reloaded = Secret::load_or_create(&path).expect("重建后的密钥应可再次加载");
+        drop(reloaded);
     }
 
     #[cfg(unix)]

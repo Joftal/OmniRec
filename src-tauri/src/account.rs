@@ -55,6 +55,56 @@ pub(crate) fn credential_write_guard() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// 在持有 `credential_write_guard()` 时把凭据从 ok 翻成 expired。
+///
+/// 并发检测到过期时只有第一处能看到实时状态仍为 ok，其余调用直接跳过，
+/// 调用方只在本函数返回 true 时发一次失效通知。
+pub(crate) fn mark_expired_once_locked(db: &Db, platform: &str, row: &CredentialRow) -> bool {
+    if row.status == "expired" {
+        return false;
+    }
+    if credential::get(platform).as_deref() != Some(row.cookie.as_str()) {
+        tracing::info!(platform, "标记过期前发现 Cookie 已更新，跳过");
+        return false;
+    }
+    if !credential::is_ok(platform) {
+        tracing::debug!(platform, "标记过期前实时状态已非正常，跳过");
+        return false;
+    }
+    let live = db
+        .credentials()
+        .ok()
+        .and_then(|rows| rows.into_iter().find(|item| item.platform == platform));
+    let Some(live) = live else {
+        tracing::warn!(platform, "标记过期时账号已被删除");
+        return false;
+    };
+    if live.cookie != row.cookie || live.status != "ok" {
+        tracing::info!(platform, "标记过期前账号状态或 Cookie 已变化，跳过");
+        return false;
+    }
+    match db.update_credential_profile(
+        platform,
+        "expired",
+        &live.account_name,
+        live.avatar.as_deref(),
+        now_ts(),
+    ) {
+        Ok(true) => {
+            credential::set_status(platform, "expired");
+            true
+        }
+        Ok(false) => {
+            tracing::warn!(platform, "标记过期时账号已被删除");
+            false
+        }
+        Err(err) => {
+            tracing::warn!(platform, error = %err, "标记账号过期失败");
+            false
+        }
+    }
+}
+
 pub(crate) struct QrOperation {
     generation: u64,
     key: Option<String>,
@@ -291,7 +341,7 @@ pub async fn bilibili_qr_start() -> Result<QrTicket, AppError> {
     let generation = qr_operation().replace();
     tracing::info!(platform = "bilibili", "开始获取登录二维码");
     let url = format!("{PASSPORT}/x/passport-login/web/qrcode/generate?source=main-fe-header");
-    let envelope: Envelope<QrData> = http::get_json(&url, REFERER, &[])
+    let envelope: Envelope<QrData> = http::get_json_anon(&url, REFERER, &[])
         .await
         .map_err(AppError::from)?;
     let data = match (envelope.code, envelope.data) {
@@ -382,7 +432,7 @@ pub async fn bilibili_qr_poll(db: &Db, qrcode_key: &str) -> Result<QrPoll, AppEr
     }
     let url = qr_poll_url(key)?;
     let fetched: http::FetchedWithHeaders<Envelope<PollData>> =
-        http::get_json_with_headers(&url, REFERER, &[])
+        http::get_json_with_headers_anon(&url, REFERER, &[])
             .await
             .map_err(AppError::from)?;
 
@@ -638,32 +688,10 @@ pub enum RefreshOutcome {
 }
 
 /// 续期时发现 Cookie 已失效：立即把账号标成过期，不等下一次 30 分钟复验。
+/// 只有实时状态仍为 ok 且本次调用真正完成翻转时才返回 true，避免重复通知。
 fn mark_credential_expired(db: &Db, row: &CredentialRow) -> bool {
     let _guard = credential_write_guard();
-    if credential::get("bilibili").as_deref() != Some(row.cookie.as_str()) {
-        tracing::info!(platform = "bilibili", "标记过期前发现 Cookie 已更新，跳过");
-        return false;
-    }
-    match db.update_credential_profile(
-        "bilibili",
-        "expired",
-        &row.account_name,
-        row.avatar.as_deref(),
-        now_ts(),
-    ) {
-        Ok(true) => {
-            credential::set_status("bilibili", "expired");
-            true
-        }
-        Ok(false) => {
-            tracing::warn!(platform = "bilibili", "标记过期时账号已被删除");
-            false
-        }
-        Err(err) => {
-            tracing::warn!(platform = "bilibili", error = %err, "标记账号过期失败");
-            false
-        }
-    }
+    mark_expired_once_locked(db, "bilibili", row)
 }
 
 fn notify_credential_expired(app: &tauri::AppHandle, account_name: &str) {
@@ -840,12 +868,9 @@ async fn refresh_bilibili_with_tokens(
     let need_refresh = match (info.code, info.data) {
         (0, Some(data)) => data.refresh,
         (-101, _) => {
-            let was_ok = row.status == "ok";
             if mark_credential_expired(db, &row) {
                 clear_platform_stream_cache(app, "bilibili");
-                if was_ok {
-                    notify_credential_expired(app, &row.account_name);
-                }
+                notify_credential_expired(app, &row.account_name);
                 emit_account_refresh(app);
             }
             return Err(AppError::User("Cookie 已失效或未登录".into()));
@@ -874,22 +899,27 @@ async fn refresh_bilibili_with_tokens(
         .map(str::to_string)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let probe_cookie = credential::merge(&original, &format!("buvid3={buvid3}"));
-    let (html, _) =
-        match http::get_text(&correspond_url, REFERER, &[("Cookie", &probe_cookie)]).await {
-            Ok(value) => value,
-            Err(err) if correspond_key_stale(&err) => {
-                tracing::warn!(
-                    platform = "bilibili",
-                    error = %err,
-                    "续期公钥疑似失效：correspond 页面拒绝请求"
-                );
-                return Err(AppError::Platform {
-                    code: "refresh_key_stale",
-                    message: "B 站续期接口已变更（correspond 页面不可用）".into(),
-                });
-            }
-            Err(err) => return Err(AppError::from(err)),
-        };
+    let (html, _) = match http::get_text_preserving_precondition(
+        &correspond_url,
+        REFERER,
+        &[("Cookie", &probe_cookie)],
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(err) if correspond_key_stale(&err) => {
+            tracing::warn!(
+                platform = "bilibili",
+                error = %err,
+                "续期公钥疑似失效：correspond 页面拒绝请求"
+            );
+            return Err(AppError::Platform {
+                code: "refresh_key_stale",
+                message: "B 站续期接口已变更（correspond 页面不可用）".into(),
+            });
+        }
+        Err(err) => return Err(AppError::from(err)),
+    };
     let refresh_csrf = parse_refresh_csrf(&html).ok_or_else(|| {
         tracing::warn!(
             platform = "bilibili",
@@ -1087,6 +1117,11 @@ pub async fn refresh_now(db: &Db, app: &tauri::AppHandle) -> Result<RefreshStatu
     match refresh_bilibili_cookie(db, app).await? {
         RefreshOutcome::NoCredential => Err(AppError::User("尚未登录 B 站".into())),
         RefreshOutcome::NotRefreshable => {
+            let expected_cookie = db
+                .credentials()
+                .ok()
+                .and_then(|rows| rows.into_iter().find(|r| r.platform == "bilibili"))
+                .map(|row| row.cookie);
             revalidate(db, app).await;
             let row = db
                 .credentials()
@@ -1110,9 +1145,25 @@ pub async fn refresh_now(db: &Db, app: &tauri::AppHandle) -> Result<RefreshStatu
                 },
                 _ => prev,
             };
-            save_refresh_status(db, "bilibili", &next);
-            emit_account_refresh(app);
-            Ok(next)
+            let saved = {
+                let _guard = credential_write_guard();
+                let same_account = expected_cookie.as_deref().is_some_and(|expected| {
+                    credential::get("bilibili").as_deref() == Some(expected)
+                });
+                if same_account {
+                    save_refresh_status(db, "bilibili", &next);
+                    true
+                } else {
+                    tracing::info!("B 站手动 Cookie 状态写入前发现凭据已更新，跳过");
+                    false
+                }
+            };
+            if saved {
+                emit_account_refresh(app);
+                Ok(next)
+            } else {
+                Ok(load_refresh_status(db, "bilibili"))
+            }
         }
         _ => Ok(load_refresh_status(db, "bilibili")),
     }
@@ -1371,42 +1422,11 @@ pub async fn revalidate(db: &Db, app: &tauri::AppHandle) {
                     continue;
                 }
                 let account_name = row.account_name.clone();
-                match db.update_credential_profile(
-                    "bilibili",
-                    "expired",
-                    &account_name,
-                    row.avatar.as_deref(),
-                    now_ts(),
-                ) {
-                    Ok(true) => {
-                        credential::set_status("bilibili", "expired");
-                        clear_platform_stream_cache(app, "bilibili");
-                        emit_account_refresh(app);
-                    }
-                    Ok(false) => tracing::warn!(
-                        platform = "bilibili",
-                        account = %account_name,
-                        "复验失败但账号已被删除，跳过写回"
-                    ),
-                    Err(err) => tracing::warn!(
-                        platform = "bilibili",
-                        account = %account_name,
-                        error = %err,
-                        "标记账号过期失败"
-                    ),
-                }
-                // 只在「从正常变成过期」时播报，避免每次复验都弹一次。
-                if was_ok {
-                    let notice = AppNotice {
-                        kind: "credential_expired".into(),
-                        room_id: String::new(),
-                        host_name: account_name,
-                        detail: Some("bilibili".into()),
-                        suppress: false,
-                    };
-                    if let Err(err) = app.emit(crate::recorder::EVENT_APP_NOTICE, notice) {
-                        tracing::warn!(platform = "bilibili", error = %err, "账号过期通知发送失败");
-                    }
+                // 写锁内复查实时状态：并发复验只能有一处完成翻转并发 1 次通知。
+                if mark_expired_once_locked(db, "bilibili", &row) {
+                    clear_platform_stream_cache(app, "bilibili");
+                    emit_account_refresh(app);
+                    notify_credential_expired(app, &account_name);
                 }
             }
         }
@@ -1737,6 +1757,142 @@ mod tests {
             "https://www.bilibili.com/correspond/1/ab → HTTP 500"
         ));
         assert!(!stale("connection reset"));
+    }
+
+    #[tokio::test]
+    async fn correspond_http_412_triggers_key_stale_while_normal_requests_stay_throttled() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                socket
+                    .write_all(
+                        b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        let url = format!("http://127.0.0.1:{}/correspond/1/ab", addr.port());
+        let err = http::get_text_preserving_precondition(&url, REFERER, &[])
+            .await
+            .expect_err("HTTP 412 应返回错误");
+        assert!(
+            correspond_key_stale(&err),
+            "correspond 遇到 412 必须识别为 key stale: {err}"
+        );
+        let normal = http::get_text(&url, REFERER, &[])
+            .await
+            .expect_err("普通请求 HTTP 412 应返回错误");
+        assert!(
+            normal.is_rate_limited(),
+            "普通平台请求 412 仍应映射为限流冷却: {normal}"
+        );
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn concurrent_expiry_only_notifies_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Barrier;
+
+        let root = tempfile::tempdir().unwrap();
+        let db = Db::open(&root.path().join("omnirec.db")).unwrap();
+        let platform = "unit_expire_concurrency";
+        let row = CredentialRow {
+            platform: platform.into(),
+            account_id: String::new(),
+            cookie: "SESSDATA=expire-me".into(),
+            uid: "42".into(),
+            account_name: "tester".into(),
+            avatar: None,
+            status: "ok".into(),
+            updated_at: 0,
+        };
+        db.save_credential(&row).unwrap();
+        credential::set(platform, &row.cookie);
+
+        let notifications = AtomicUsize::new(0);
+        let barrier = Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let barrier = &barrier;
+                let notifications = &notifications;
+                let db = &db;
+                let row = &row;
+                scope.spawn(move || {
+                    barrier.wait();
+                    let _guard = credential_write_guard();
+                    if mark_expired_once_locked(db, platform, row) {
+                        notifications.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            notifications.load(Ordering::SeqCst),
+            1,
+            "并发检测到过期时只能发 1 次失效通知"
+        );
+        assert!(!credential::is_ok(platform));
+        let saved = db
+            .credentials()
+            .unwrap()
+            .into_iter()
+            .find(|item| item.platform == platform)
+            .unwrap();
+        assert_eq!(saved.status, "expired");
+        credential::remove(platform);
+    }
+
+    #[test]
+    fn bilibili_qr_requests_use_anonymous_cookie_mode() {
+        let source = include_str!("account.rs");
+        let start = source
+            .split("pub async fn bilibili_qr_start")
+            .nth(1)
+            .unwrap()
+            .split("pub(crate) fn render_qr")
+            .next()
+            .unwrap();
+        assert!(
+            start.contains("http::get_json_anon"),
+            "B 站扫码生成必须走匿名请求"
+        );
+        let poll = source
+            .split("pub async fn bilibili_qr_poll")
+            .nth(1)
+            .unwrap()
+            .split("pub(crate) fn cookies_from_set_cookie")
+            .next()
+            .unwrap();
+        assert!(
+            poll.contains("http::get_json_with_headers_anon"),
+            "B 站扫码轮询必须走匿名请求"
+        );
+
+        let url = "https://passport.bilibili.com/x/passport-login/web/qrcode/generate";
+        let mut anon = http::client().get(url).build().unwrap();
+        http::attach_cookie_header(&mut anon, url, Some("SESSDATA=old-account"), false);
+        assert!(
+            anon.headers().get("cookie").is_none(),
+            "匿名扫码请求绝不携带旧账号 SESSDATA"
+        );
+        let mut authed = http::client().get(url).build().unwrap();
+        http::attach_cookie_header(&mut authed, url, Some("SESSDATA=old-account"), true);
+        assert_eq!(
+            authed
+                .headers()
+                .get("cookie")
+                .and_then(|value| value.to_str().ok()),
+            Some("SESSDATA=old-account")
+        );
     }
 
     #[test]

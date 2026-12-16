@@ -254,7 +254,10 @@ impl PlatformAdapter for BilibiliAdapter {
     fn matches(&self, url: &Url) -> bool {
         matches!(
             url.host_str(),
-            Some("live.bilibili.com") | Some("www.bilibili.com") | Some("b23.tv")
+            Some("live.bilibili.com")
+                | Some("m.live.bilibili.com")
+                | Some("www.bilibili.com")
+                | Some("b23.tv")
         )
     }
 
@@ -617,7 +620,7 @@ pub async fn expand_short_link(input: &str) -> Option<String> {
     let host = final_url.host_str()?;
     if !matches!(
         host,
-        "live.bilibili.com" | "www.bilibili.com" | "bilibili.com"
+        "live.bilibili.com" | "m.live.bilibili.com" | "www.bilibili.com" | "bilibili.com"
     ) {
         return None;
     }
@@ -849,7 +852,10 @@ fn extract_room_number(input: &str) -> Option<String> {
     let url = Url::parse(trimmed).ok()?;
     if !matches!(
         url.host_str(),
-        Some("live.bilibili.com") | Some("www.bilibili.com") | Some("b23.tv")
+        Some("live.bilibili.com")
+            | Some("m.live.bilibili.com")
+            | Some("www.bilibili.com")
+            | Some("b23.tv")
     ) {
         return None;
     }
@@ -1137,6 +1143,20 @@ mod tests {
             "545068"
         );
         assert!(adapter.resolve("https://www.douyu.com/9999").is_none());
+        assert_eq!(
+            adapter
+                .resolve("https://m.live.bilibili.com/545068?spm_id_from=333")
+                .unwrap()
+                .room_key,
+            "545068"
+        );
+        assert_eq!(
+            adapter
+                .resolve("https://m.live.bilibili.com/blanc/545068/abc?x=1")
+                .unwrap()
+                .room_key,
+            "545068"
+        );
     }
 
     #[test]

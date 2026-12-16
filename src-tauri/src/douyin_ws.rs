@@ -8,7 +8,7 @@
 //! 这里只做「一次连接」：open() 建连，next_events() 读一帧。重连策略交给 danmaku.rs，
 //! 与另外三个平台的节奏保持一致。
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use flate2::read::GzDecoder;
 use futures_util::{SinkExt, StreamExt};
@@ -24,6 +24,10 @@ const HOME: &str = "https://live.douyin.com";
 const VERSION_CODE: &str = "180800";
 const SDK_VERSION: &str = "1.0.15";
 const HEARTBEAT: Duration = Duration::from_secs(5);
+/// WebSocket 建连超时（与虎牙对齐）：任一地址 10 秒连不上就立刻失败交给外层重连。
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// 连续 90 秒收不到任何服务端帧（含心跳/ACK/控制帧）就判定连接假死。
+const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// 一条可展示的弹幕/礼物。
 pub struct Event {
@@ -40,6 +44,19 @@ pub struct Stream {
     seq: u64,
     frames: u64,
     ack_error: Option<String>,
+    /// 最近一次收到有效服务端帧（数据帧/心跳/ACK/Pong 等）的时刻。
+    last_rx: Instant,
+}
+
+/// 连续超过 90 秒没有任何服务端帧即判定假死。
+fn douyin_idle_timed_out(last_rx: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(last_rx) >= IDLE_TIMEOUT
+}
+
+const SERVER_CLOSED_PREFIX: &str = "服务端关闭推送";
+
+fn is_server_closed_error(err: &str) -> bool {
+    err.starts_with(SERVER_CLOSED_PREFIX)
 }
 
 impl Stream {
@@ -50,7 +67,16 @@ impl Stream {
             return Err(err);
         }
         loop {
+            let idle_deadline = tokio::time::Instant::from_std(self.last_rx + IDLE_TIMEOUT);
             tokio::select! {
+                _ = tokio::time::sleep_until(idle_deadline) => {
+                    if douyin_idle_timed_out(self.last_rx, Instant::now()) {
+                        return Err(format!(
+                            "抖音弹幕连接 {} 秒无任何服务端帧，判定假死",
+                            IDLE_TIMEOUT.as_secs()
+                        ));
+                    }
+                }
                 _ = self.heartbeat.tick() => {
                     let frame = encode_frame(&[
                         (1, Value::Varint(self.next_seq())),
@@ -69,7 +95,15 @@ impl Stream {
                             // 以前这里把解帧失败当成连接错误，导致每 30–60 秒重连一次、
                             // 重连间隙的弹幕全部丢失。坏帧只跳过，不影响长连接。
                             let decoded = match decode_push_frame(&bytes) {
-                                Ok(frame) => frame,
+                                Ok(frame) => {
+                                    // 任意有效二进制帧（含 hb/ack/统计帧）都算连接有生命。
+                                    self.last_rx = Instant::now();
+                                    frame
+                                }
+                                Err(err) if is_server_closed_error(&err) => {
+                                    self.last_rx = Instant::now();
+                                    return Err(err);
+                                }
                                 Err(err) => {
                                     tracing::debug!(bytes = bytes.len(), %err, "抖音弹幕跳过无法解析的帧");
                                     continue;
@@ -102,7 +136,10 @@ impl Stream {
                             }
                         }
                         WsMessage::Close(reason) => return Err(format!("服务端关闭连接：{reason:?}")),
-                        _ => {}
+                        _ => {
+                            // Ping/Pong/Text 等控制帧同样刷新活跃时间，安静房间不误断。
+                            self.last_rx = Instant::now();
+                        }
                     }
                 }
             }
@@ -219,13 +256,10 @@ pub async fn open(room_key: &str) -> Result<Stream, String> {
         cookie.parse().map_err(|_| "Cookie 头非法".to_string())?,
     );
 
-    let (ws, _) = tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio_tungstenite::connect_async(request),
-    )
-    .await
-    .map_err(|_| "WebSocket 连接超时".to_string())?
-    .map_err(|err| format!("WebSocket 连接失败：{err}"))?;
+    let (ws, _) = tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(request))
+        .await
+        .map_err(|_| "WebSocket 连接超时".to_string())?
+        .map_err(|err| format!("WebSocket 连接失败：{err}"))?;
 
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -245,6 +279,7 @@ pub async fn open(room_key: &str) -> Result<Stream, String> {
         seq: 0,
         frames: 0,
         ack_error: None,
+        last_rx: Instant::now(),
     })
 }
 
@@ -508,11 +543,12 @@ fn decode_push_frame(buf: &[u8]) -> Result<Option<Frame>, String> {
         true
     })
     .ok_or_else(|| "PushFrame 解析失败".to_string())?;
-    if payload.is_empty() {
-        return Ok(None);
+    // 服务端明确要求关闭房间时不能静默忽略，必须返回错误触发外层重连。
+    if matches!(payload_type.as_str(), "close" | "closeRoom") {
+        return Err(format!("服务端关闭推送（{payload_type}）"));
     }
-    // 心跳/ACK/关闭帧不是 Response，按普通数据帧解只会得到无意义的错误。
-    if matches!(payload_type.as_str(), "hb" | "ack" | "close" | "closeRoom") {
+    // 心跳/ACK 不是 Response，按普通数据帧解只会得到无意义的错误；忽略但算活跃。
+    if matches!(payload_type.as_str(), "hb" | "ack") || payload.is_empty() {
         return Ok(None);
     }
 
@@ -936,6 +972,57 @@ mod tests {
                 .is_none(),
             "控制帧应直接忽略"
         );
+    }
+
+    #[test]
+    fn decode_push_frame_treats_close_and_close_room_as_server_close() {
+        for kind in ["close", "closeRoom"] {
+            let frame = encode_frame(&[
+                (1, Value::Varint(1)),
+                (7, Value::Bytes(kind.as_bytes().to_vec())),
+                (8, Value::Bytes(b"payload".to_vec())),
+            ]);
+            let err = match decode_push_frame(&frame) {
+                Ok(_) => panic!("{kind} 必须返回错误而不是静默忽略"),
+                Err(err) => err,
+            };
+            assert!(err.contains(kind), "{err}");
+            assert!(is_server_closed_error(&err), "{err}");
+        }
+        for kind in ["hb", "ack"] {
+            let frame = encode_frame(&[
+                (1, Value::Varint(1)),
+                (7, Value::Bytes(kind.as_bytes().to_vec())),
+                (8, Value::Bytes(b"control".to_vec())),
+            ]);
+            assert!(
+                decode_push_frame(&frame).expect("控制帧不应报错").is_none(),
+                "{kind} 应作为可忽略控制帧"
+            );
+        }
+    }
+
+    #[test]
+    fn idle_timeout_only_fires_after_ninety_seconds_without_server_frames() {
+        let start = Instant::now();
+        assert!(!douyin_idle_timed_out(
+            start,
+            start + Duration::from_secs(89)
+        ));
+        assert!(douyin_idle_timed_out(
+            start,
+            start + Duration::from_secs(90)
+        ));
+        assert!(douyin_idle_timed_out(
+            start,
+            start + Duration::from_secs(91)
+        ));
+        // 收到任意服务端帧后刷新 last_rx，计时重新开始。
+        let refreshed = start + Duration::from_secs(80);
+        assert!(!douyin_idle_timed_out(
+            refreshed,
+            start + Duration::from_secs(90)
+        ));
     }
 
     #[test]

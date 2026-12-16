@@ -2503,6 +2503,25 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_manual_remux_on_completed_session_keeps_run_done() {
+        let mut cancelled = task("manual:session-1:remux", "remux", "cancelled", None);
+        cancelled.finished_at = Some(200);
+        let mut draft = draft(vec![cancelled]);
+        draft.ended_at = Some(200);
+        draft.session = Some(recorded_session("done"));
+        let run = finish_run(draft, 300);
+        assert_eq!(run.state, "done");
+        assert!(
+            run.tasks.iter().all(|task| task.state != "cancelled"),
+            "已完成录像的手动转封装取消不能把 Run 翻成取消/失败"
+        );
+        assert!(
+            incident_task(&run).is_none(),
+            "取消的手动转封装不应挂出持久异常"
+        );
+    }
+
+    #[test]
     fn grouped_post_retry_hides_failure_only_after_every_clip_is_done() {
         let mut failed_clip = recorded_session("failed");
         failed_clip.id = "s1".into();

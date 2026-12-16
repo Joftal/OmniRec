@@ -24,6 +24,9 @@ export type Divider = {
   ratio: number;
   base: number;
   avail: number;
+  /** 当前分割方向上左右/上下子树需要并排容纳的叶子列数/行数。 */
+  aLeaves: number;
+  bLeaves: number;
   rect: Rect;
 };
 
@@ -107,6 +110,17 @@ function countAlignedDividers(node: SplitNode, dir: Split["dir"]): number {
   return 1 + countAlignedDividers(node.a, dir) + countAlignedDividers(node.b, dir);
 }
 
+/**
+ * 统计子树在指定分割方向上并排需要的叶子列数/行数：
+ * 同方向分割相加（左右/上下并排），垂直方向分割取较大值（共享同一宽度/高度）。
+ */
+export function countAxisLeaves(node: SplitNode, axis: Split["dir"]): number {
+  if (node.kind === "leaf") return 1;
+  const a = countAxisLeaves(node.a, axis);
+  const b = countAxisLeaves(node.b, axis);
+  return node.dir === axis ? a + b : Math.max(a, b);
+}
+
 /** 拖动只改比例，布局选项由实际分割方向决定，旧存档也能直接识别。 */
 export function layoutVariant(tree: SplitNode): LayoutVariant {
   if (tree.kind === "leaf") return "default";
@@ -153,6 +167,8 @@ export function computeLayout(tree: SplitNode, width: number, height: number, op
         ratio: node.ratio,
         base: node.base,
         avail,
+        aLeaves: countAxisLeaves(node.a, "row"),
+        bLeaves: countAxisLeaves(node.b, "row"),
         rect: { left: rect.left + first - overhang, top: rect.top, width: hit, height: rect.height },
       });
     } else {
@@ -168,6 +184,8 @@ export function computeLayout(tree: SplitNode, width: number, height: number, op
         ratio: node.ratio,
         base: node.base,
         avail,
+        aLeaves: countAxisLeaves(node.a, "col"),
+        bLeaves: countAxisLeaves(node.b, "col"),
         rect: { left: rect.left, top: rect.top + first - overhang, width: rect.width, height: hit },
       });
     }
@@ -206,12 +224,34 @@ export function resetRatio(tree: SplitNode, path: string): SplitNode {
     : { ...tree, b: resetRatio(tree.b, rest) };
 }
 
-/** 拖动时按像素限制比例：既守住 0.2–0.8，也保证子格不小于最小尺寸。 */
-export function clampRatio(ratio: number, dir: Split["dir"], avail: number): number {
+/**
+ * 拖动时按像素限制比例：既守住 0.2–0.8，也保证两侧子树里的每个叶子格都不小于最小尺寸。
+ * 3/4 列竖屏布局中右侧子树有 2/3 列并排，需要按叶子列数预留 `minCell * leafCount`；
+ * 容器本身放不下所有最小尺寸时按叶子数比例优雅降级，绝不产出 NaN 或倒置区间。
+ */
+export function clampRatio(
+  ratio: number,
+  dir: Split["dir"],
+  avail: number,
+  aLeaves = 1,
+  bLeaves = 1,
+): number {
   const minCell = dir === "row" ? MIN_CELL_WIDTH : MIN_CELL_HEIGHT;
-  const min = Math.max(MIN_RATIO, avail > 0 ? minCell / avail : MIN_RATIO);
-  const max = Math.min(MAX_RATIO, 1 - min);
-  if (!Number.isFinite(ratio) || min >= max) return 0.5;
+  const aCount = Number.isFinite(aLeaves) && aLeaves >= 1 ? Math.max(1, Math.floor(aLeaves)) : 1;
+  const bCount = Number.isFinite(bLeaves) && bLeaves >= 1 ? Math.max(1, Math.floor(bLeaves)) : 1;
+  const leafRatio = aCount / (aCount + bCount);
+  if (!Number.isFinite(ratio)) return leafRatio;
+  const minA = minCell * aCount;
+  const minB = minCell * bCount;
+  const totalMin = minA + minB;
+  if (!(avail > 0) || avail < totalMin) {
+    return Math.min(MAX_RATIO, Math.max(MIN_RATIO, leafRatio));
+  }
+  const min = Math.max(MIN_RATIO, minA / avail);
+  const max = Math.min(MAX_RATIO, 1 - minB / avail);
+  if (min > max) {
+    return Math.min(MAX_RATIO, Math.max(MIN_RATIO, leafRatio));
+  }
   return Math.min(Math.max(ratio, min), max);
 }
 

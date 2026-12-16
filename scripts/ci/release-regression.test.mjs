@@ -162,3 +162,73 @@ test("GitHub Latest skips maintenance releases, drafts and prereleases", () => {
   assert.equal(shouldMarkLatest("9.0.0-rc.1", []), false);
   assert.equal(shouldMarkLatest("1.0.0", []), true);
 });
+
+test("Windows process helper supports PowerShell 5.1 without unconditional ArgumentList", () => {
+  const script = readFileSync(new URL("./windows-process.ps1", import.meta.url), "utf8");
+  const capabilityCheck = script.indexOf("PSObject.Properties['ArgumentList']");
+  const addCall = script.indexOf("$info.ArgumentList.Add");
+  assert.ok(capabilityCheck >= 0, "missing ArgumentList capability detection");
+  assert.ok(addCall > capabilityCheck, "ArgumentList.Add must be guarded by the capability check");
+  assert.match(script, /function Format-WindowsArgument/);
+  assert.match(script, /\$info\.Arguments\s*=/);
+  assert.match(script, /backslashes/);
+  assert.match(script, /Windows PowerShell 5\.1/);
+  assert.match(script, /Format-WindowsArgument \$argValue/);
+  assert.match(script, /throw "\$FilePath exited with code \$\(\$child\.ExitCode\)"/);
+});
+
+test("CI generates and verifies ts-rs bindings before building the frontend", () => {
+  const ci = readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8");
+  const bindingsStep = ci.indexOf("scripts/gen-bindings.sh");
+  const buildStep = ci.indexOf("pnpm build");
+  assert.ok(bindingsStep >= 0, "ci.yml must run scripts/gen-bindings.sh");
+  assert.ok(buildStep >= 0, "ci.yml must run pnpm build");
+  assert.ok(
+    bindingsStep < buildStep,
+    "scripts/gen-bindings.sh must run before pnpm build so drifted bindings fail fast",
+  );
+  assert.match(
+    ci,
+    /git status --porcelain -- src\/lib\/bindings/,
+    "ci.yml must reject untracked or modified src/lib/bindings",
+  );
+  assert.match(
+    ci,
+    /cargo clippy --manifest-path src-tauri\/ipc-types\/Cargo\.toml --all-targets --locked -- -D warnings/,
+  );
+  assert.match(
+    ci,
+    /src\/lib\/bindings is out of date; run pnpm gen:bindings and commit the result\./,
+  );
+});
+
+test("installer shortcuts and folder picker use native COM without PowerShell Add-Type", () => {
+  const winOs = readFileSync(
+    new URL("../../src-tauri/installer-win/src/win_os.rs", import.meta.url),
+    "utf8",
+  );
+  assert.doesNotMatch(winOs, /Add-Type|OmniRecShellLink|FolderBrowserDialog/);
+  assert.match(winOs, /CLSID_SHELL_LINK/);
+  assert.match(winOs, /CLSID_FILE_OPEN_DIALOG/);
+  assert.match(winOs, /SHCreateItemFromParsingName/);
+  assert.match(winOs, /CoTaskMemFree/);
+});
+
+test("release workflow aligns macOS deployment target and checks bindings drift", () => {
+  const release = readFileSync(
+    new URL("../../.github/workflows/build-release.yml", import.meta.url),
+    "utf8",
+  );
+  assert.match(release, /MACOSX_DEPLOYMENT_TARGET:\s*"13\.3"/);
+  assert.doesNotMatch(release, /MACOSX_DEPLOYMENT_TARGET:\s*"11\.0"/);
+  const bindingsStep = release.indexOf("scripts/gen-bindings.sh");
+  const rustTest = release.indexOf("name: Test Rust core");
+  const buildMac = release.indexOf("name: Build macOS app");
+  assert.ok(bindingsStep >= 0, "build-release.yml must verify bindings");
+  assert.ok(rustTest >= 0 && buildMac >= 0);
+  assert.ok(
+    bindingsStep < rustTest && bindingsStep < buildMac,
+    "bindings check must run before Rust tests and macOS build",
+  );
+  assert.match(release, /git status --porcelain -- src\/lib\/bindings/);
+});

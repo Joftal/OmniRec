@@ -71,6 +71,8 @@ impl PlaybackVariant {
 
 struct Active {
     key: String,
+    /// 该回放所属会话的媒体锁组（分割录制同组共享同一个读锁）。
+    group_id: String,
     dir: PathBuf,
     child: Child,
     /// 打开时的实际文件；转封装/二次烧录后路径可能变化，命中缓存前必须比对。
@@ -415,12 +417,17 @@ impl LocalPlayer {
             dir = %dir.display(),
             "本地回放已就绪"
         );
+        let group_id = session
+            .group_id
+            .clone()
+            .unwrap_or_else(|| session.id.clone());
         {
             let mut guard = self.current.lock().expect("本地回放状态被污染");
             guard.insert(
                 slot.clone(),
                 Active {
                     key: key.clone(),
+                    group_id,
                     dir,
                     child,
                     path: wanted_path,
@@ -461,6 +468,38 @@ impl LocalPlayer {
     }
 
     /// 只停指定的一条（媒体库删某条录像时用，不能牵连其它正在放的）。
+    #[allow(dead_code)]
+    pub async fn stop_session(&self, session_id: &str) {
+        self.stop(session_id).await;
+    }
+
+    /// 停止同一场录制（group）的所有本地回放；分割片段的回放共用一场媒体读锁。
+    pub async fn stop_group(&self, group_id: &str) {
+        let _shutdown = self.shutdown_gate.read().await;
+        let removed = {
+            let mut guard = self.current.lock().expect("本地回放状态被污染");
+            let keys: Vec<String> = guard
+                .iter()
+                .filter(|(_, active)| active.group_id == group_id)
+                .map(|(key, _)| key.clone())
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| guard.remove(&key))
+                .collect::<Vec<_>>()
+        };
+        if removed.is_empty() {
+            tracing::debug!(group_id, "停止同组本地回放：当前没有在放");
+        } else {
+            tracing::info!(group_id, count = removed.len(), "停止同组本地回放");
+            join_all(
+                removed
+                    .into_iter()
+                    .map(|active| teardown(self.server.as_ref(), active)),
+            )
+            .await;
+        }
+    }
+
     pub async fn stop(&self, session_id: &str) {
         let _shutdown = self.shutdown_gate.read().await;
         let session_gate = self.session_gate(session_id);
@@ -1164,5 +1203,60 @@ mod tests {
             .await
             .expect("停止无关会话 sess-b 不应被 sess-a 的回放锁阻塞");
         assert!(started.elapsed() < Duration::from_millis(250));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stopping_group_replay_releases_group_media_read_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Db::open(&root.path().join("test.db")).unwrap();
+        db.exec_batch_for_test(
+            "INSERT INTO room (id,platform,room_key,canonical_url,host_name,title,created_at,updated_at)
+             VALUES ('r','bilibili','1','https://live.bilibili.com/1','t','t',0,0);
+             INSERT INTO record_session(id,room_id,started_at,status,file_path,file_size,group_id)
+             VALUES ('first','r',1,'finished','/tmp/a.mp4',1,NULL),
+                    ('second','r',2,'finished','/tmp/b.mp4',1,'first');",
+        )
+        .unwrap();
+        let player = LocalPlayer::new(
+            root.path().join("cache"),
+            StreamServer::start().await.unwrap(),
+        );
+        let child = Command::new("/bin/sh")
+            .args(["-c", "sleep 30"])
+            .spawn()
+            .unwrap();
+        let play_dir = root.path().join("play");
+        std::fs::create_dir_all(&play_dir).unwrap();
+        player.current.lock().unwrap().insert(
+            "first:main".into(),
+            Active {
+                key: "play-first".into(),
+                group_id: "first".into(),
+                dir: play_dir,
+                child,
+                path: PathBuf::from("/tmp/a.mp4"),
+                duration_ms: 1,
+                autorotate: false,
+                start_ms: 0,
+                window_ms: 1,
+                _media: db.use_media("first").unwrap(),
+            },
+        );
+        assert!(
+            db.session_media_lock("second")
+                .unwrap()
+                .try_write_owned()
+                .is_err(),
+            "同组任意片段回放都应持有整组媒体读锁"
+        );
+        player.stop_group("first").await;
+        assert!(
+            db.session_media_lock("second")
+                .unwrap()
+                .try_write_owned()
+                .is_ok(),
+            "停止同组回放后写锁必须立即可获取"
+        );
     }
 }

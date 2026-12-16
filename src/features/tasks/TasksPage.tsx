@@ -1,6 +1,7 @@
 import { pollWhileVisible } from "../../lib/windowPolling";
 import { onWindowVisibility } from "../../lib/ipc";
 import { layerHandlesKey } from "../../lib/keyboard";
+import { activateFocusTrap } from "../../lib/focusTrap";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { TFunction } from "i18next";
@@ -709,6 +710,7 @@ function DetailDrawer({
   // 行本身有 content-visibility，浏览器只布局视口附近的行；这里只在插入更早页时
   // 记录并恢复滚动位置，避免用户刚翻上去就被新内容顶回底部。
   const timelineScrollRef = useRef<HTMLDivElement | null>(null);
+  const panelRef = useRef<HTMLElement | null>(null);
   // 记录当前最上面一条事件在视口中的位置，而不是只记 scrollHeight：
   // 运行中的 Run 可能在加载更早页的同时从底部追加新事件，单看高度会把视口带偏。
   const timelineAnchor = useRef<{ id: number; top: number; offset: number } | null>(null);
@@ -749,9 +751,28 @@ function DetailDrawer({
       ? { label: t("tasks.detailTask"), value: run.id.slice("task:".length) }
       : { label: t("tasks.detailStarting"), value: run.id.slice("starting:".length) };
   useEffect(() => {
+    const panel = panelRef.current;
+    if (!panel) return;
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const release = activateFocusTrap(panel);
+    panel.focus({ preventScroll: true });
+    return () => {
+      release();
+      if (previous?.isConnected && !panel.contains(previous)) {
+        window.requestAnimationFrame(() => {
+          if (previous.isConnected) previous.focus({ preventScroll: true });
+        });
+      }
+    };
+  }, []);
+  useEffect(() => {
     const handler = (event: KeyboardEvent) => {
-      if (layerHandlesKey(event)) return;
-      if (event.key === "Escape") onClose();
+      if (layerHandlesKey(event, panelRef.current)) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        onClose();
+      }
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
@@ -765,7 +786,14 @@ function DetailDrawer({
         onClick={onClose}
         className="absolute inset-0 animate-fade-in bg-black/35 backdrop-blur-[2px]"
       />
-      <aside className="relative flex h-full w-[min(460px,94vw)] animate-sheet flex-col border-l border-line bg-surface shadow-pop">
+      <aside
+        ref={panelRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={t("tasks.detailOpen")}
+        tabIndex={-1}
+        className="relative flex h-full w-[min(460px,94vw)] animate-sheet flex-col border-l border-line bg-surface shadow-pop outline-none"
+      >
         <div className="flex items-start justify-between gap-3 border-b border-line px-5 py-4">
           <div className="min-w-0">
             <div className="font-mono text-meta uppercase tracking-[0.14em] text-faint">

@@ -63,6 +63,9 @@ impl AppState {
     }
 
     pub async fn init(app: &AppHandle, paths: &crate::paths::AppPaths) -> Result<Self, AppError> {
+        // 启动清理只允许删除这个时间点之前遗留的孤立文件；运行期新发起的任务产物
+        // 即使清理因恢复/排队延迟到很晚才执行，也会被 modified_before 截止点保护。
+        let startup_time = std::time::SystemTime::now();
         let cache_root = paths.cache_dir.clone();
         let data_dir = paths.data_dir.clone();
 
@@ -195,6 +198,7 @@ impl AppState {
             Err(err) => tracing::warn!(error = %err, "恢复中断的弹幕烧录状态失败"),
         }
         let recovery_jobs = jobs.clone();
+        let (recovery_done_tx, recovery_done_rx) = tokio::sync::oneshot::channel::<()>();
         tauri::async_runtime::spawn(async move {
             let _recovery_job = recovery_jobs.begin_silent("finalize", "恢复上次录制", None);
             let (recovered, recovered_bytes) =
@@ -204,6 +208,7 @@ impl AppState {
                 // 媒体库可能已经打开并拉过列表：合并完成后让它重新取一次。
                 let _ = recovery_app.emit(crate::recorder::EVENT_MEDIA_CHANGED, ());
             }
+            let _ = recovery_done_tx.send(());
         });
 
         // 账号凭据先灌进内存，之后所有 HTTP 请求按域名自动带上。
@@ -297,6 +302,47 @@ impl AppState {
                 }
             };
         crate::logging::cleanup(settings.log_retention_days);
+
+        // 崩溃遗留的孤立后处理/烧录/合并临时产物在后台清理：等待恢复流程结束且没有
+        // 活跃后处理任务后再扫描，既不挡启动首帧，也不与恢复中的收尾任务抢文件。
+        let pending_merges_dir = data_dir.join("pending-merges");
+        let mut cleanup_dirs = vec![media_root.clone()];
+        if let Some((configured, _)) = media_fallback.as_ref() {
+            let previous = PathBuf::from(configured);
+            if previous.is_absolute() && !cleanup_dirs.iter().any(|dir| dir == &previous) {
+                cleanup_dirs.push(previous);
+            }
+        }
+        let cleanup_jobs = jobs.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = recovery_done_rx.await;
+            while crate::post::active_count() > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            if cleanup_jobs.list().iter().any(|task| task.kind == "merge") {
+                tracing::debug!("启动清理跳过：当前存在运行中的合并任务");
+                return;
+            }
+            let cleanup_pending = pending_merges_dir.clone();
+            let cleanup_media = cleanup_dirs.clone();
+            let cleanup_cutoff = startup_time;
+            let result = tauri::async_runtime::spawn_blocking(move || {
+                crate::commands::cleanup_stale_merge_receipts(
+                    &cleanup_pending,
+                    &cleanup_media,
+                    Some(cleanup_cutoff),
+                );
+                crate::post::cleanup_orphan_temp_files_with_pending_dir(
+                    &cleanup_media,
+                    Some(&cleanup_pending),
+                    Some(cleanup_cutoff),
+                );
+            })
+            .await;
+            if let Err(err) = result {
+                tracing::warn!(%err, "启动清理孤立临时产物任务失败");
+            }
+        });
 
         let server = StreamServer::start().await.map_err(|err| {
             tracing::error!(error = %err, "启动回环播放服务失败");

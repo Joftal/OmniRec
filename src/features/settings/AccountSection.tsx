@@ -38,6 +38,7 @@ import {
   platformBrandStyle,
 } from "../../components/ui/PlatformBadge";
 import { useNotify } from "../../lib/notify";
+import { addBusyKey, removeBusyKey } from "../../lib/busySet";
 
 type Platform = "bilibili" | "douyu" | "huya" | "douyin";
 type FilterKey = "all" | "connected" | "expired" | "disconnected";
@@ -162,7 +163,7 @@ export default function AccountSection() {
   // 单平台独立的检查与退出状态
   const [checkingPlatforms, setCheckingPlatforms] = useState<Record<string, boolean>>({});
   const [checkingAll, setCheckingAll] = useState(false);
-  const [loggingOut, setLoggingOut] = useState<Platform | null>(null);
+  const [loggingOut, setLoggingOut] = useState<Set<Platform>>(() => new Set());
   const [confirming, setConfirming] = useState<Platform | null>(null);
 
   /** 每次打开/关闭/刷新二维码或组件卸载递增，丢弃迟到的 generate/poll 响应。 */
@@ -446,7 +447,7 @@ export default function AccountSection() {
         setConfirming(platform);
         return;
       }
-      setLoggingOut(platform);
+      setLoggingOut((prev) => addBusyKey(prev, platform));
       setConfirming(null);
       try {
         await credentialDelete(platform);
@@ -455,7 +456,7 @@ export default function AccountSection() {
       } catch (err) {
         notify.error(err);
       } finally {
-        setLoggingOut(null);
+        setLoggingOut((prev) => removeBusyKey(prev, platform));
       }
     },
     [confirming, load, notify, t],
@@ -807,7 +808,7 @@ export default function AccountSection() {
 
               const expired = item.status === "expired";
               const isChecking = Boolean(checkingPlatforms[spec.id]);
-              const isLoggingOut = loggingOut === spec.id;
+              const isLoggingOut = loggingOut.has(spec.id);
               const statusWarn = isRefreshWarning(item.refreshStatus);
               const hasRefreshWarn = statusWarn && Boolean(item.refreshStatus.message);
 

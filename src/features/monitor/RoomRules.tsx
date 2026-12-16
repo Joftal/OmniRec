@@ -1,12 +1,12 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button, cx, fieldClass } from "../../components/ui/Controls";
 import { SelectMenu } from "../../components/ui/SelectMenu";
 import InfoTip from "../../components/ui/InfoTip";
-import { roomSetRules } from "../../lib/ipc";
 import type { RoomRecord } from "../../lib/bindings/RoomRecord";
 import { useNotify } from "../../lib/notify";
-import { parseTags, MAX_ROOM_TAGS } from "./roomRuleInput";
+import { parseTags, toRulesInput, diffRoomRules, MAX_ROOM_TAGS } from "./roomRuleInput";
+import { observeRoomRules, patchRoomRules } from "./roomRulesSync";
 
 const inputClass = cx(fieldClass("md"), "w-full px-2");
 
@@ -43,6 +43,10 @@ export default function RoomRules({ room, busy }: { room: RoomRecord; busy: bool
   const [saving, setSaving] = useState(false);
   const [open, setOpen] = useState(true);
 
+  useEffect(() => {
+    observeRoomRules(room);
+  }, [room]);
+
   const save = async () => {
     if (saving || busy) return;
     const parsedTags = parseTags(tags);
@@ -53,7 +57,8 @@ export default function RoomRules({ room, busy }: { room: RoomRecord; busy: bool
     setSaving(true);
     try {
       const normalizedTags = parsedTags.join(", ");
-      await roomSetRules(room.id, {
+      const nextRules = {
+        ...toRulesInput(room),
         note: note.trim(),
         tags: normalizedTags,
         titleInclude: titleInclude.trim() || null,
@@ -62,7 +67,11 @@ export default function RoomRules({ room, busy }: { room: RoomRecord; busy: bool
         splitMaxSizeMb: toOptionalNumber(splitSize),
         notifyLive: fromChoice(notifyLive),
         notifyError: fromChoice(notifyError),
-      });
+      };
+      const patch = diffRoomRules(toRulesInput(room), nextRules);
+      if (Object.keys(patch).length > 0) {
+        await patchRoomRules(room, patch);
+      }
       setTags(normalizedTags);
       notify.success(t("monitor.rulesSaved"));
     } catch (err) {

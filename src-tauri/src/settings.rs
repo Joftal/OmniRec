@@ -415,6 +415,34 @@ fn validate_media_location(media: &Path, install: &Path) -> Result<(), AppError>
     Ok(())
 }
 
+/// 媒体目录基本校验：必须是绝对路径，已存在时必须是目录。
+fn validate_media_root(path: &Path) -> Result<(), AppError> {
+    if !path.is_absolute() {
+        return Err(AppError::User(format!(
+            "媒体目录必须是绝对路径，请填写完整路径：{}",
+            path.display()
+        )));
+    }
+    if path.exists() && !path.is_dir() {
+        return Err(AppError::User(format!("{} 不是目录", path.display())));
+    }
+    Ok(())
+}
+
+/// 在创建任何目录前先完成词法/已存在前缀级别的重叠校验，避免拒绝时残留空目录。
+fn validate_media_root_location(
+    path: &Path,
+    cache: &Path,
+    install: Option<&Path>,
+) -> Result<(), AppError> {
+    validate_media_root(path)?;
+    validate_reserved_dir(path, cache)?;
+    if let Some(root) = install {
+        validate_media_location(path, root)?;
+    }
+    Ok(())
+}
+
 fn validate_reserved_dir(media: &Path, reserved: &Path) -> Result<(), AppError> {
     if crate::paths::overlap(media, reserved) {
         return Err(AppError::User(format!(
@@ -541,21 +569,20 @@ pub fn save(db: &Db, input: &Settings, cache: &Path) -> Result<Settings, AppErro
         return Err(AppError::User("媒体目录不能为空".into()));
     }
     let path = PathBuf::from(media_root);
-    validate_reserved_dir(&path, cache)?;
-    if path.exists() && !path.is_dir() {
-        return Err(AppError::User(format!("{} 不是目录", path.display())));
-    }
+    // 相对 media_root 会把目录拼两次，合并直接失败；同时所有保留区检查都必须在
+    // create_dir_all 之前完成，拒绝请求时不能残留新建的空目录。
+    let portable_root = crate::paths::portable_root();
+    validate_media_root_location(&path, cache, portable_root.as_deref())?;
     if !path.exists() {
         std::fs::create_dir_all(&path).map_err(|err| AppError::from_io(err, &path))?;
     }
-    // 必须存绝对路径：ffmpeg 的 concat 清单按清单所在目录解析相对路径，
-    // 相对 media_root 会把目录拼两次，合并直接失败。
     let path = path
         .canonicalize()
         .map_err(|err| AppError::from_io(err, &path))?;
     validate_reserved_dir(&path, cache)?;
-    if let Some(root) = crate::paths::portable_root() {
-        validate_media_location(&path, &root)?;
+    validate_media_root(&path)?;
+    if let Some(root) = portable_root.as_deref() {
+        validate_media_location(&path, root)?;
     }
     if matches!(
         crate::paths::probe_writable(&path),
@@ -759,6 +786,14 @@ fn validate_log_dir(raw: &str) -> Result<String, AppError> {
         .map_err(|err| AppError::from_io(err, &path))?;
     drop(file);
     let _ = std::fs::remove_file(&probe);
+    #[cfg(windows)]
+    {
+        let normalized = crate::commands::normalize_windows_shell_path(
+            &crate::paths::strip_windows_verbatim(&path).to_string_lossy(),
+        );
+        Ok(normalized)
+    }
+    #[cfg(not(windows))]
     Ok(crate::paths::strip_windows_verbatim(&path)
         .display()
         .to_string())
@@ -1139,6 +1174,55 @@ mod tests {
             !stripped.starts_with(r"\\?\"),
             "媒体目录不应保留 Windows 逐字路径前缀：{stripped}"
         );
+    }
+
+    #[test]
+    fn save_rejects_relative_media_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("test.db")).unwrap();
+        let mut input = defaults();
+        input.media_root = "Recordings".into();
+        let err =
+            save(&db, &input, &dir.path().join("test-cache")).expect_err("相对媒体目录必须被拒绝");
+        assert!(
+            matches!(err, AppError::User(_)),
+            "应返回友好的用户错误：{err:?}"
+        );
+        assert!(!dir.path().join("Recordings").exists());
+        assert!(validate_media_root(Path::new("Recordings")).is_err());
+    }
+
+    #[test]
+    fn portable_reserved_location_rejection_creates_no_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["cache", "logs", "webview", "data"] {
+            let media = dir.path().join(name).join("clips");
+            assert!(
+                validate_media_root_location(&media, &dir.path().join("cache"), Some(dir.path()))
+                    .is_err(),
+                "便携保留区 {name} 必须预先拒绝"
+            );
+            assert!(!media.exists(), "被拒绝的保留区路径不能提前建出空目录");
+            assert!(!dir.path().join(name).exists());
+        }
+    }
+
+    #[test]
+    fn log_directory_output_is_normalized_on_windows() {
+        let raw = r"\\?\C:\OmniRec\logs/./sub";
+        let normalized = crate::commands::normalize_windows_shell_path(raw);
+        assert!(normalized.contains('\\'));
+        assert!(!normalized.starts_with(r"\\?\"));
+        #[cfg(windows)]
+        {
+            let dir = std::env::temp_dir().join(format!("omnirec-logs-{}", uuid::Uuid::new_v4()));
+            let accepted = validate_log_dir(&dir.display().to_string()).unwrap();
+            assert!(
+                !accepted.contains('/'),
+                "Windows 日志路径应统一为反斜杠：{accepted}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

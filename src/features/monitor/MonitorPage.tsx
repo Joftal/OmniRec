@@ -1,6 +1,7 @@
 import { pollWhileVisible } from "../../lib/windowPolling";
 import { onWindowVisibility } from "../../lib/ipc";
 import { layerHandlesKey } from "../../lib/keyboard";
+import { activateFocusTrap } from "../../lib/focusTrap";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
@@ -61,6 +62,7 @@ import {
 import { codecLabel, recordingCodecSupported, videoCodecSupported } from "../../lib/codecSupport";
 import { lineText, qualityText, unavailableQualityHint } from "../../lib/platformText";
 import { mergeRoomViews, patchRoomView } from "./roomViewPatch";
+import { addBusyKey, removeBusyKey } from "../../lib/busySet";
 
 const PLATFORMS = ["bilibili", "douyu", "huya", "douyin"];
 const PLATFORM_DOT: Record<string, string> = {
@@ -589,7 +591,7 @@ export default function MonitorPage({
   const [poolOpen, setPoolOpen] = useState(false);
   const [removed, setRemoved] = useState<RemovedRoom[]>([]);
   const [removedOpen, setRemovedOpen] = useState(false);
-  const [removedBusy, setRemovedBusy] = useState<string | null>(null);
+  const [removedBusy, setRemovedBusy] = useState<Set<string>>(() => new Set());
   const [busyMap, setBusyMap] = useState<Record<string, "watch" | "record" | "busy">>({});
   const busyRef = useRef<Record<string, "watch" | "record" | "busy">>({});
   const setRoomBusy = useCallback((id: string, action: "watch" | "record" | "busy" | null) => {
@@ -627,6 +629,7 @@ export default function MonitorPage({
   }, [seed?.nonce]);
   const selectedIdRef = useRef<string | null>(null);
   selectedIdRef.current = selectedId;
+  const drawerRef = useRef<HTMLElement | null>(null);
   // 分屏观看多选：勾在缩略图右上角，最多 4 个在播房间。
   const [picked, setPicked] = useState<Set<string>>(() => new Set());
   const pickedRef = useRef(picked);
@@ -634,8 +637,10 @@ export default function MonitorPage({
   useEffect(() => {
     if (!selectedId) return;
     const onKey = (event: KeyboardEvent) => {
-      if (layerHandlesKey(event)) return;
+      if (layerHandlesKey(event, drawerRef.current)) return;
       if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
         pendingSettingsScroll.current = null;
         setSelectedId(null);
       }
@@ -914,6 +919,24 @@ export default function MonitorPage({
     );
 
   const selected = useMemo(() => views.find((view) => view.room.id === selectedId) ?? null, [views, selectedId]);
+  const drawerOpen = Boolean(selectedId && selected);
+  // 详情抽屉是模态对话框：焦点限制在抽屉内，关闭后把焦点还给打开它的行内按钮。
+  useEffect(() => {
+    if (!drawerOpen) return;
+    const panel = drawerRef.current;
+    if (!panel) return;
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const release = activateFocusTrap(panel);
+    panel.focus({ preventScroll: true });
+    return () => {
+      release();
+      if (previous?.isConnected && !panel.contains(previous)) {
+        window.requestAnimationFrame(() => {
+          if (previous.isConnected) previous.focus({ preventScroll: true });
+        });
+      }
+    };
+  }, [drawerOpen]);
   const recordedLabel =
     drawerSummary && drawerSummary.total > 0
       ? `${size(drawerSummary.totalBytes)} · ${t("monitor.sessionCount", { n: drawerSummary.total })}`
@@ -991,7 +1014,8 @@ export default function MonitorPage({
   };
 
   const restoreRoom = async (item: RemovedRoom) => {
-    setRemovedBusy(item.room.id);
+    const roomId = item.room.id;
+    setRemovedBusy((prev) => addBusyKey(prev, roomId));
     try {
       await roomRestore(item.room.id);
       setRemoved((prev) => {
@@ -1004,7 +1028,7 @@ export default function MonitorPage({
     } catch (err) {
       notify.error(err);
     } finally {
-      setRemovedBusy(null);
+      setRemovedBusy((prev) => removeBusyKey(prev, roomId));
     }
   };
 
@@ -1134,7 +1158,7 @@ export default function MonitorPage({
   useEffect(() => {
     if (!selectedId) return;
     const onKey = (event: KeyboardEvent) => {
-      if (layerHandlesKey(event)) return;
+      if (layerHandlesKey(event, drawerRef.current)) return;
       if (busyRef.current[selectedId] || event.metaKey || event.ctrlKey || event.altKey) return;
       const target = event.target as HTMLElement | null;
       if (target?.closest("input, textarea, select, [contenteditable='true']")) return;
@@ -1486,7 +1510,14 @@ export default function MonitorPage({
           }}
           className="absolute inset-0 animate-fade-in bg-black/35 backdrop-blur-[2px]"
         />
-        <aside className="relative flex h-full w-[min(440px,94vw)] animate-sheet flex-col border-l border-line bg-surface shadow-pop">
+        <aside
+          ref={drawerRef}
+          role="dialog"
+          aria-modal="true"
+          aria-label={t("monitor.detailSettings")}
+          tabIndex={-1}
+          className="relative flex h-full w-[min(440px,94vw)] animate-sheet flex-col border-l border-line bg-surface shadow-pop outline-none"
+        >
           <div className="flex items-start justify-between gap-3 border-b border-line px-5 py-4">
             <div className="min-w-0">
               <h2 className="text-strong font-semibold text-ink">{t("monitor.detailSettings")}</h2>
@@ -2171,7 +2202,7 @@ export default function MonitorPage({
                 <Button
                   size="sm"
                   variant="secondary"
-                  disabled={removedBusy === item.room.id}
+                  disabled={removedBusy.has(item.room.id)}
                   onClick={() => void restoreRoom(item)}
                 >
                   {t("monitor.restore")}

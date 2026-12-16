@@ -7,6 +7,7 @@ mod install_receipt;
 mod payload;
 #[path = "../../src/session_cache.rs"]
 mod session_cache;
+mod win_logic;
 
 #[cfg(windows)]
 mod gui;
@@ -238,12 +239,12 @@ where
     let target = install::validate_install_dir(raw_dir).map_err(InstallError::Directory)?;
     let install_dir = target.as_path();
     #[cfg(windows)]
-    if win_os::is_app_running() {
+    let _lock = win_os::operation_lock()?;
+    #[cfg(windows)]
+    if win_os::is_app_running()? {
         return Err(InstallError::AppRunning);
     }
 
-    #[cfg(windows)]
-    let _lock = win_os::operation_lock()?;
     #[cfg(windows)]
     {
         let registered = win_os::read_installed_dir();
@@ -278,6 +279,13 @@ where
     let staged_uninstaller = staging.path().join("uninstall.exe");
     payload::copy_clean_uninstaller(&self_exe, &located, &staged_uninstaller)
         .map_err(|e| format!("写入卸载程序失败：{e}"))?;
+
+    // Re-check after the lengthy extraction/uninstaller copy so an OmniRec
+    // launched during setup stops us before any installed file is replaced.
+    #[cfg(windows)]
+    if win_os::is_app_running()? {
+        return Err(InstallError::AppRunning);
+    }
 
     let mut changes = Vec::new();
     let result = (|| {
@@ -320,6 +328,18 @@ where
     Ok((target, dest_exe, upgrading))
 }
 
+/// Run file cleanup/scheduling first and delete the uninstall registry entry
+/// only after every cleanup step succeeded, so failures leave the entry intact
+/// for a retry instead of stranding files with no uninstall registration.
+fn finalize_uninstall<C, D>(cleanup_step: C, delete_registry: D) -> Result<(), String>
+where
+    C: FnOnce() -> Result<(), String>,
+    D: FnOnce() -> Result<(), String>,
+{
+    cleanup_step()?;
+    delete_registry()
+}
+
 pub(crate) fn perform_uninstall(install_dir: &Path, purge_data: bool) -> Result<(), String> {
     // 切换当前工作目录至临时目录，防止继承安装目录作 CWD 导致卸载收尾无法删除目录。
     let _ = env::set_current_dir(env::temp_dir());
@@ -334,7 +354,7 @@ pub(crate) fn perform_uninstall(install_dir: &Path, purge_data: bool) -> Result<
         {
             return Err("卸载目录与当前安装登记不符".into());
         }
-        if win_os::is_app_running() {
+        if win_os::is_app_running()? {
             return Err("检测到 OmniRec 正在运行，请先关闭应用后再卸载。".into());
         }
     }
@@ -351,21 +371,34 @@ pub(crate) fn perform_uninstall(install_dir: &Path, purge_data: bool) -> Result<
     {
         let exe = env::current_exe().map_err(|e| e.to_string())?;
         if install::same_location(&exe, &uninstaller) {
-            cleanup::finish(install_dir)?;
-            win_os::delete_uninstall_registry()?;
             // 先把正在运行的旧卸载程序改名到唯一的临时路径，再让清理脚本只删这个
             // 唯一路径；这样即便用户停留在卸载完成页并在此期间重装，原路径上的新
-            // uninstall.exe 也绝不会被旧自删脚本误删。
-            let plan = self_cleanup::plan_self_cleanup(&exe, install_dir)?;
-            return win_os::schedule_self_cleanup(&plan, install_dir);
+            // uninstall.exe 也绝不会被旧自删脚本误删。只有文件收尾、自删规划与调度
+            // 全部确认成功后才删除卸载注册表，失败时保留登记方便重试。
+            return finalize_uninstall(
+                || {
+                    cleanup::finish(install_dir)?;
+                    let plan = self_cleanup::plan_self_cleanup(&exe, install_dir)?;
+                    win_os::schedule_self_cleanup(&plan, install_dir)
+                },
+                win_os::delete_uninstall_registry,
+            );
         }
     }
-    if uninstaller.exists() {
-        fs::remove_file(uninstaller).map_err(|e| e.to_string())?;
-    }
-    cleanup::finish(install_dir)?;
-    #[cfg(windows)]
-    win_os::delete_uninstall_registry()?;
+    // 非自运行卸载：先删 uninstall.exe 并收尾文件，全部成功后才删除卸载注册表。
+    finalize_uninstall(
+        || {
+            if uninstaller.exists() {
+                fs::remove_file(&uninstaller).map_err(|e| e.to_string())?;
+            }
+            cleanup::finish(install_dir)
+        },
+        || {
+            #[cfg(windows)]
+            win_os::delete_uninstall_registry()?;
+            Ok(())
+        },
+    )?;
     if fs::read_dir(install_dir)
         .map_err(|e| e.to_string())?
         .next()
@@ -633,6 +666,80 @@ mod tests {
             !self_cleanup::identity_matches(&expected, &reinstalled_same_bytes),
             "哈希相同但创建/修改时间变化的新卸载器不能被旧清理脚本误删"
         );
+    }
+
+    #[test]
+    fn uninstall_registry_is_deleted_only_after_all_cleanup_steps_succeed() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        // Planning/scheduling failure must not delete the uninstall registry entry.
+        let events = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+        let result = finalize_uninstall(
+            {
+                let events = Rc::clone(&events);
+                move || {
+                    events.borrow_mut().push("cleanup");
+                    events.borrow_mut().push("plan");
+                    events.borrow_mut().push("schedule");
+                    Err("schedule failed".into())
+                }
+            },
+            {
+                let events = Rc::clone(&events);
+                move || {
+                    events.borrow_mut().push("delete_registry");
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(result, Err("schedule failed".into()));
+        assert_eq!(*events.borrow(), vec!["cleanup", "plan", "schedule"]);
+
+        // Plan failure alone also stops before delete_registry.
+        let calls = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+        let result = finalize_uninstall(
+            {
+                let calls = Rc::clone(&calls);
+                move || {
+                    calls.borrow_mut().push("plan");
+                    Err("plan failed".into())
+                }
+            },
+            {
+                let calls = Rc::clone(&calls);
+                move || {
+                    calls.borrow_mut().push("delete_registry");
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(result, Err("plan failed".into()));
+        assert_eq!(*calls.borrow(), vec!["plan"]);
+
+        // Success runs cleanup before the registry delete, and propagates its failure.
+        let calls = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+        finalize_uninstall(
+            {
+                let calls = Rc::clone(&calls);
+                move || {
+                    calls.borrow_mut().push("finish_files");
+                    Ok(())
+                }
+            },
+            {
+                let calls = Rc::clone(&calls);
+                move || {
+                    calls.borrow_mut().push("delete_registry");
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(*calls.borrow(), vec!["finish_files", "delete_registry"]);
+
+        let result = finalize_uninstall(|| Ok(()), || Err("access denied".into()));
+        assert_eq!(result, Err("access denied".into()));
     }
 
     #[test]

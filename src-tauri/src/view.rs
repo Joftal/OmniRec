@@ -35,6 +35,11 @@ const RETRY_MAX: Duration = Duration::from_secs(8);
 const MAX_RETRIES: u32 = 10;
 /// 停止时等待 ffmpeg flush 的上限。
 const STOP_TIMEOUT: Duration = Duration::from_secs(4);
+/// 起播超时的统一错误文案（与子进程提前退出严格区分）。
+const READY_TIMEOUT_MESSAGE: &str = "起播超时（12 秒内没有输出分片）";
+/// ffmpeg.log 尾行排查上限：最多 20 行 / 2 KiB。
+const FFMPEG_LOG_TAIL_LINES: usize = 20;
+const FFMPEG_LOG_TAIL_BYTES: usize = 2 * 1024;
 
 struct SlotState {
     status: String,
@@ -793,13 +798,35 @@ impl ViewManager {
                     room_id = %handle.room.id,
                     quality = %candidate.name,
                     line = %group.name,
+                    message = READY_TIMEOUT_MESSAGE,
                     "观看起播超时（12 秒内没有输出分片）"
                 );
                 let mut state = handle.lock();
                 if let Some(child) = state.child.as_mut() {
                     send_graceful(child);
                 }
-                Err(AppError::Ffmpeg("起播超时（12 秒内没有输出分片）".into()))
+                Err(AppError::Ffmpeg(READY_TIMEOUT_MESSAGE.into()))
+            }
+            Ready::Exited { code } => {
+                let detail = read_sanitized_ffmpeg_tail(&dir.join("ffmpeg.log")).await;
+                if let Some(detail) = detail.as_deref() {
+                    tracing::warn!(
+                        room_id = %handle.room.id,
+                        quality = %candidate.name,
+                        line = %group.name,
+                        tail = detail,
+                        "观看转封装 FFmpeg 提前退出，读取 ffmpeg.log 尾行"
+                    );
+                }
+                tracing::warn!(
+                    room_id = %handle.room.id,
+                    quality = %candidate.name,
+                    line = %group.name,
+                    exit_code = ?code,
+                    "观看起播失败：拉流进程提前退出"
+                );
+                let message = early_exit_message(code);
+                Err(AppError::Ffmpeg(message))
             }
         }
     }
@@ -816,8 +843,10 @@ impl ViewManager {
                     return Ready::Closed;
                 }
                 if let Some(child) = state.child.as_mut() {
-                    if let Ok(Some(_)) = child.try_wait() {
-                        return Ready::Timeout;
+                    if let Ok(Some(status)) = child.try_wait() {
+                        return Ready::Exited {
+                            code: status.code(),
+                        };
                     }
                 }
             }
@@ -880,6 +909,16 @@ impl ViewManager {
             server.unregister(session);
         }
         if let Some(dir) = dir {
+            // 目录删除后 ffmpeg.log 就没了：删前把最后几行脱敏后记入应用日志。
+            // 异常退出已在 Ready::Exited 记过 warn，正常关闭这里只记 debug，避免刷告警。
+            if let Some(tail) = read_sanitized_ffmpeg_tail(&dir.join("ffmpeg.log")).await {
+                tracing::debug!(
+                    room_id = %handle.room.id,
+                    dir = %dir.display(),
+                    tail = %tail,
+                    "观看转封装 ffmpeg.log 尾行"
+                );
+            }
             if let Err(err) = tokio::fs::remove_dir_all(&dir).await {
                 tracing::debug!(room_id = handle.room.id, dir = %dir.display(), error = %err, "删除观看分片目录失败");
             }
@@ -896,6 +935,77 @@ enum Ready {
     Ok,
     Closed,
     Timeout,
+    Exited { code: Option<i32> },
+}
+
+/// 子进程提前退出与 12 秒超时的文案必须可区分，方便日志/界面定位真实原因。
+fn early_exit_message(code: Option<i32>) -> String {
+    match code {
+        Some(code) => format!("拉流进程异常退出（退出码 {code}）"),
+        None => "拉流进程异常退出（被信号终止）".to_string(),
+    }
+}
+
+/// 从日志文本中把 URL 查询参数里的 token/sign 等敏感值统一替换成 `***`。
+fn redact_log_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(pos) = find_url_start(rest) {
+        out.push_str(&rest[..pos]);
+        let candidate = &rest[pos..];
+        let end = candidate
+            .char_indices()
+            .find(|(_, ch)| {
+                ch.is_whitespace() || matches!(ch, '"' | '\'' | '`' | ')' | '(' | '<' | '>' | ',')
+            })
+            .map(|(index, _)| index)
+            .unwrap_or(candidate.len());
+        out.push_str(&crate::platform::http::redact_url(&candidate[..end]));
+        rest = &candidate[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn find_url_start(text: &str) -> Option<usize> {
+    ["https://", "http://", "wss://", "ws://"]
+        .into_iter()
+        .filter_map(|scheme| text.find(scheme))
+        .min()
+}
+
+fn redact_ffmpeg_tail(text: &str) -> String {
+    text.lines()
+        .map(redact_log_line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 读取 ffmpeg.log 最后最多 20 行 / 2 KiB，并对其中 URL 参数做脱敏。
+fn read_ffmpeg_log_tail(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let start = bytes.len().saturating_sub(FFMPEG_LOG_TAIL_BYTES);
+    let mut text = String::from_utf8_lossy(&bytes[start..]).into_owned();
+    if start > 0 {
+        // 从 2 KiB 窗口中间切进来时丢掉可能残缺的首行，避免把半个 token 当排障信息。
+        let newline = text.find('\n')?;
+        text = text[newline + 1..].to_string();
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let first = lines.len().saturating_sub(FFMPEG_LOG_TAIL_LINES);
+    let tail = redact_ffmpeg_tail(&lines[first..].join("\n"));
+    (!tail.trim().is_empty()).then_some(tail)
+}
+
+async fn read_sanitized_ffmpeg_tail(path: &Path) -> Option<String> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || read_ffmpeg_log_tail(&path))
+        .await
+        .ok()
+        .flatten()
 }
 
 async fn playlist_ready(dir: &Path) -> bool {
@@ -1191,5 +1301,45 @@ mod tests {
         let groups = vec![line_group("A", Some("https://a/1.flv"))];
         let (_, group) = pick_view_candidate(&groups, Some("Z")).expect("应该回退到可用线路");
         assert_eq!(group.name, "A");
+    }
+
+    #[test]
+    fn early_exit_and_timeout_messages_are_distinct() {
+        let early = early_exit_message(Some(1));
+        assert!(early.contains("拉流进程异常退出（退出码 1）"), "{early}");
+        assert!(!early.contains("起播超时"), "提前退出不能误报超时：{early}");
+        assert!(READY_TIMEOUT_MESSAGE.contains("起播超时"));
+        assert!(!READY_TIMEOUT_MESSAGE.contains("拉流进程异常退出"));
+        assert_ne!(early, READY_TIMEOUT_MESSAGE);
+        let signal = early_exit_message(None);
+        assert!(signal.contains("被信号终止"), "{signal}");
+        assert!(!signal.contains("起播超时"));
+    }
+
+    #[test]
+    fn ffmpeg_log_tail_is_bounded_and_redacts_url_query_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ffmpeg.log");
+        let mut body = String::new();
+        for index in 0..40 {
+            body.push_str(&format!("log line {index}\n"));
+        }
+        body.push_str(
+            "https://cdn.example.com/live/stream.flv?token=SECRET_TOKEN&sign=SECRET_SIGN\n",
+        );
+        std::fs::write(&path, body).unwrap();
+        let tail = read_ffmpeg_log_tail(&path).expect("应读到日志尾行");
+        let lines: Vec<&str> = tail.lines().collect();
+        assert!(lines.len() <= FFMPEG_LOG_TAIL_LINES, "尾行不应超过 20 行");
+        assert!(!tail.contains("SECRET_TOKEN"));
+        assert!(!tail.contains("SECRET_SIGN"));
+        assert!(tail.contains("token=***"), "脱敏后应保留参数键：{tail}");
+        assert!(tail.contains("sign=***"));
+        assert!(tail.contains("log line 39"), "应包含最后几行诊断");
+
+        let empty = dir.path().join("empty.log");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(read_ffmpeg_log_tail(&empty).is_none());
+        assert!(read_ffmpeg_log_tail(&dir.path().join("missing.log")).is_none());
     }
 }

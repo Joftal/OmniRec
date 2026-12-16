@@ -44,8 +44,13 @@ const MAX_PER_SECOND: u32 = 200;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const IDLE_CHECK: Duration = Duration::from_secs(15);
 const RETRY_MAX: Duration = Duration::from_secs(30);
+/// 弹幕 WebSocket 建连/发包的统一步骤超时（与虎牙、抖音对齐）。
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// 连续失败这么多次就丢弃 token，重新向平台申请。
 const TOKEN_FAILURES: u32 = 5;
+/// B 站 op=8 鉴权被拒的错误前缀：一旦命中立即作废当前 token，不拿失效 token 傻重试。
+const AUTH_REJECTED_PREFIX: &str = "弹幕认证被拒";
 /// 解压递归的深度上限，防止坏包把栈打爆。
 const MAX_DEPTH: usize = 3;
 
@@ -965,13 +970,15 @@ async fn run_room(app: AppHandle, conn: Arc<RoomConn>) {
         match run_once(&app, &conn, &current, &mut backoff).await {
             Ok(()) => break,
             Err(err) => {
-                failures += 1;
                 tracing::warn!(room = %conn.room.room_key, %err, failures, "弹幕连接中断");
-                conn.set_error(err);
-                if failures >= TOKEN_FAILURES {
-                    session = None;
-                    failures = 0;
+                if should_invalidate_token(&err) {
+                    tracing::info!(
+                        room = %conn.room.room_key,
+                        "弹幕认证被拒，立即作废当前 token，下次重连重新申请"
+                    );
                 }
+                note_connection_failure(&mut session, &mut failures, &err);
+                conn.set_error(err);
                 sleep_interruptible(&conn, retry_delay(backoff, &conn.room.room_key)).await;
                 backoff = (backoff * 2).min(RETRY_MAX);
             }
@@ -981,6 +988,34 @@ async fn run_room(app: AppHandle, conn: Arc<RoomConn>) {
     let writers = conn.writers.lock().expect("弹幕写入器被污染");
     for writer in writers.iter() {
         writer.finish();
+    }
+}
+
+/// 只有 B 站 op=8 明确鉴权被拒才立即作废 token；普通断流仍走失败计数。
+fn should_invalidate_token(err: &str) -> bool {
+    err.starts_with(AUTH_REJECTED_PREFIX)
+}
+
+fn auth_code_result(code: i64) -> Result<(), String> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "{AUTH_REJECTED_PREFIX}（code={code}），token 可能已过期"
+        ))
+    }
+}
+
+fn note_connection_failure(session: &mut Option<DanmuSession>, failures: &mut u32, err: &str) {
+    if should_invalidate_token(err) {
+        *session = None;
+        *failures = 0;
+        return;
+    }
+    *failures += 1;
+    if *failures >= TOKEN_FAILURES {
+        *session = None;
+        *failures = 0;
     }
 }
 
@@ -1062,9 +1097,7 @@ async fn run_once_inner(
                         let outcome = parse_frame(&data);
                         if let Some(code) = outcome.auth {
                             tracing::debug!(code, "弹幕认证回复");
-                            if code != 0 {
-                                return Err(format!("弹幕认证被拒（code={code}），token 可能已过期"));
-                            }
+                            auth_code_result(code)?;
                             *backoff = Duration::from_secs(1);
                         }
                         for message in outcome.messages {
@@ -1137,9 +1170,18 @@ async fn try_connect(url: &str) -> Result<WsStream, String> {
             REFERER.parse().map_err(|_| "Referer 非法".to_string())?,
         );
     }
-    let (ws, _) = tokio_tungstenite::connect_async(request)
-        .await
-        .map_err(|err| format!("{} → {err}", crate::platform::http::redact_url(url)))?;
+    let (ws, _) = tokio::time::timeout(
+        WS_CONNECT_TIMEOUT,
+        tokio_tungstenite::connect_async(request),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "{} → 连接超时（10 秒）",
+            crate::platform::http::redact_url(url)
+        )
+    })?
+    .map_err(|err| format!("{} → {err}", crate::platform::http::redact_url(url)))?;
     tracing::debug!(
         url = %crate::platform::http::redact_url(url),
         "弹幕 WS 已连接"
@@ -1166,8 +1208,9 @@ fn ws_binary(data: Vec<u8>) -> WsMessage {
 }
 
 async fn send_packet(ws: &mut WsStream, op: u32, body: &[u8]) -> Result<(), String> {
-    ws.send(ws_binary(packet(op, body)))
+    tokio::time::timeout(WS_SEND_TIMEOUT, ws.send(ws_binary(packet(op, body))))
         .await
+        .map_err(|_| format!("发送弹幕包超时（op={op}）"))?
         .map_err(|err| format!("发送弹幕包失败：{err}"))
 }
 
@@ -1856,6 +1899,44 @@ mod tests {
         let body: Value = serde_json::from_slice(&auth_body(&anon)).expect("json");
         assert_eq!(body["uid"], 0);
         assert_eq!(body["buvid"], "");
+    }
+
+    #[test]
+    fn auth_rejection_invalidates_bili_session_immediately() {
+        let outcome = parse_frame(&packet(8, br#"{"code":-101}"#));
+        assert_eq!(outcome.auth, Some(-101));
+        let err = auth_code_result(outcome.auth.unwrap()).expect_err("非 0 code 必须报错");
+        assert!(should_invalidate_token(&err), "{err}");
+        assert!(err.contains("弹幕认证被拒"));
+        assert!(err.contains("code=-101"));
+
+        let mut session = Some(DanmuSession {
+            token: "old-token".into(),
+            hosts: Vec::new(),
+            room_id: 1,
+            uid: 0,
+            buvid: String::new(),
+        });
+        let mut failures = 0u32;
+        note_connection_failure(&mut session, &mut failures, &err);
+        assert!(session.is_none(), "鉴权被拒后必须立即丢弃失效 token");
+        assert_eq!(failures, 0, "鉴权失败不应继续累计普通失败次数");
+
+        // code=0 是成功回包，不作废 token。
+        let ok = auth_code_result(0);
+        assert!(ok.is_ok());
+        assert!(!should_invalidate_token("普通断流"));
+        let mut session = Some(DanmuSession {
+            token: "token".into(),
+            hosts: Vec::new(),
+            room_id: 1,
+            uid: 0,
+            buvid: String::new(),
+        });
+        let mut failures = 0u32;
+        note_connection_failure(&mut session, &mut failures, "普通断流");
+        assert!(session.is_some());
+        assert_eq!(failures, 1);
     }
 
     fn record_message(kind: &str) -> DanmakuMessage {
@@ -2636,15 +2717,23 @@ async fn douyu_once(
     );
     {
         use futures_util::SinkExt;
-        ws.send(ws_binary(douyu_frame(&format!(
-            "type@=loginreq/roomid@={room_id}/"
-        ))))
+        tokio::time::timeout(
+            WS_SEND_TIMEOUT,
+            ws.send(ws_binary(douyu_frame(&format!(
+                "type@=loginreq/roomid@={room_id}/"
+            )))),
+        )
         .await
+        .map_err(|_| "发送登录包超时".to_string())?
         .map_err(|err| format!("发送登录包失败：{err}"))?;
-        ws.send(ws_binary(douyu_frame(&format!(
-            "type@=joingroup/rid@={room_id}/gid@=-9999/"
-        ))))
+        tokio::time::timeout(
+            WS_SEND_TIMEOUT,
+            ws.send(ws_binary(douyu_frame(&format!(
+                "type@=joingroup/rid@={room_id}/gid@=-9999/"
+            )))),
+        )
         .await
+        .map_err(|_| "发送入组包超时".to_string())?
         .map_err(|err| format!("发送入组包失败：{err}"))?;
     }
     *backoff = Duration::from_secs(1);
@@ -2670,8 +2759,9 @@ async fn douyu_once(
     loop {
         tokio::select! {
             _ = heartbeat.tick() => {
-                ws.send(ws_binary(douyu_frame("type@=mrkl/")))
+                tokio::time::timeout(WS_SEND_TIMEOUT, ws.send(ws_binary(douyu_frame("type@=mrkl/"))))
                     .await
+                    .map_err(|_| "弹幕心跳发送超时".to_string())?
                     .map_err(|err| format!("弹幕心跳失败：{err}"))?;
             }
             incoming = ws.next() => {
@@ -2764,16 +2854,20 @@ async fn douyu_connect(cookie: Option<&str>) -> Result<WsStream, String> {
                     .map_err(|err| format!("斗鱼 Cookie 含非法字符：{err}"))?,
             );
         }
-        match tokio_tungstenite::connect_async_tls_with_config(
-            request,
-            None,
-            false,
-            Some(connector.clone()),
+        match tokio::time::timeout(
+            WS_CONNECT_TIMEOUT,
+            tokio_tungstenite::connect_async_tls_with_config(
+                request,
+                None,
+                false,
+                Some(connector.clone()),
+            ),
         )
         .await
         {
-            Ok((ws, _)) => return Ok(ws),
-            Err(err) => last = format!("{url} → {err}"),
+            Ok(Ok((ws, _))) => return Ok(ws),
+            Ok(Err(err)) => last = format!("{url} → {err}"),
+            Err(_) => last = format!("{url} → 连接超时（10 秒）"),
         }
     }
     Err(format!("斗鱼弹幕服务器全部连接失败：{last}"))

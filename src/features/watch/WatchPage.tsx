@@ -1,5 +1,11 @@
 import { listenForDrag } from "./pointerDrag";
 import { layerHandlesKey } from "../../lib/keyboard";
+import {
+  DOM_FULLSCREEN_EXIT_GRACE_MS,
+  documentFullscreenElement,
+  exitDocumentFullscreen,
+  resolveFullscreenEscapeAction,
+} from "../../lib/fullscreenCompat";
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { createPortal } from "react-dom";
@@ -134,6 +140,17 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
   const dropRef = useRef<DropZone | null>(null);
   // 悬停候选时浮出的「放到哪一格」选择器。
   const [picker, setPicker] = useState<{ roomId: string; x: number; y: number } | null>(null);
+  const pickerRef = useRef(picker);
+  pickerRef.current = picker;
+  const pickerElementRef = useRef<HTMLDivElement | null>(null);
+  const layoutOpenRef = useRef(layoutOpen);
+  layoutOpenRef.current = layoutOpen;
+  const layoutMenuRef = useRef<HTMLDivElement | null>(null);
+  const panelOpenRef = useRef(panelOpen);
+  panelOpenRef.current = panelOpen;
+  const panelElementRef = useRef<HTMLDivElement | null>(null);
+  const domFullscreenRef = useRef(false);
+  const domFullscreenExitedAtRef = useRef<number | null>(null);
   const pickerTimer = useRef<number | undefined>(undefined);
   const [query, setQuery] = useState("");
 
@@ -145,8 +162,8 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
     [],
   );
   const latestLayout = useRef("");
-  // 存下来的布局解析不出来时不要再写回去，否则一次脏数据就把用户布局抹成空。
-  const persistOk = useRef(true);
+  // 存下来的布局解析不出来或启动 IPC 失败时不要再写回去，否则空布局会覆盖用户历史分屏。
+  const persistOk = useRef(false);
 
   const load = useCallback(async () => {
     try {
@@ -259,7 +276,8 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
     void mount.ready.catch((err) => {
       if (disposed) return;
       notify.error(err);
-      persistOk.current = true;
+      // 启动同步失败时保持禁止持久化，避免 500ms 防抖把空布局写库覆盖历史分屏。
+      persistOk.current = false;
       setBooted(true);
     });
 
@@ -665,16 +683,6 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
     if (panelOpen) setLayoutOpen(false);
   }, [panelOpen]);
 
-  useEffect(() => {
-    if (!layoutOpen) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (layerHandlesKey(event)) return;
-      if (event.key === "Escape") { event.preventDefault(); setLayoutOpen(false); }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [layoutOpen]);
-
   const hoverRailChrome = useCallback((on: boolean) => {
     const timer = hoverTimers.current.rail;
     if (timer) window.clearTimeout(timer);
@@ -732,16 +740,82 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
     };
   }, []);
 
-  // Esc 退出、F11 切换；输入框里不抢键。
+  // 浏览器/WKWebView 的单格 DOM 全屏与窗口全屏是两层：监听带前缀的 fullscreenchange 同步状态。
+  useEffect(() => {
+    const sync = () => {
+      const next = Boolean(documentFullscreenElement());
+      const was = domFullscreenRef.current;
+      domFullscreenRef.current = next;
+      if (was && !next) {
+        // 浏览器原生退出单格 DOM 全屏会先发 fullscreenchange，再发 Escape keydown；
+        // 记录退出时刻供本次 Escape 消费，避免同一次按键同时退出窗口全屏。
+        domFullscreenExitedAtRef.current = performance.now();
+      } else if (next) {
+        domFullscreenExitedAtRef.current = null;
+      }
+    };
+    document.addEventListener("fullscreenchange", sync);
+    document.addEventListener("webkitfullscreenchange", sync);
+    sync();
+    return () => {
+      document.removeEventListener("fullscreenchange", sync);
+      document.removeEventListener("webkitfullscreenchange", sync);
+    };
+  }, []);
+
+  // Esc 优先关闭打开的布局浮层/候选抽屉/放置器，再逐级退出 DOM 全屏与窗口全屏；输入框里不抢键。
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        if (layoutOpenRef.current && !layerHandlesKey(event, layoutMenuRef.current)) {
+          event.preventDefault();
+          event.stopPropagation();
+          setLayoutOpen(false);
+          return;
+        }
+        if (pickerRef.current && !layerHandlesKey(event, pickerElementRef.current)) {
+          event.preventDefault();
+          event.stopPropagation();
+          window.clearTimeout(pickerTimer.current);
+          setPicker(null);
+          return;
+        }
+        if (panelOpenRef.current && !layerHandlesKey(event, panelElementRef.current)) {
+          event.preventDefault();
+          event.stopPropagation();
+          setPanelOpen(false);
+          return;
+        }
+      }
       if (layerHandlesKey(event)) return;
       const target = event.target as HTMLElement | null;
       if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
-      if (event.key === "Escape" && fullscreenRef.current) {
-        event.preventDefault();
-        void toggleFullscreen();
-        return;
+      if (event.key === "Escape") {
+        const exitedAt = domFullscreenExitedAtRef.current;
+        const domRecentlyExited =
+          exitedAt !== null && performance.now() - exitedAt <= DOM_FULLSCREEN_EXIT_GRACE_MS;
+        const action = resolveFullscreenEscapeAction(
+          Boolean(documentFullscreenElement()) || domFullscreenRef.current,
+          fullscreenRef.current,
+          domRecentlyExited,
+        );
+        if (action === "exit-dom") {
+          event.preventDefault();
+          event.stopPropagation();
+          void exitDocumentFullscreen().catch(() => undefined);
+          return;
+        }
+        if (action === "consume") {
+          event.preventDefault();
+          event.stopPropagation();
+          domFullscreenExitedAtRef.current = null;
+          return;
+        }
+        if (action === "exit-window") {
+          event.preventDefault();
+          void toggleFullscreen();
+          return;
+        }
       }
       if (event.key === "F11") {
         event.preventDefault();
@@ -945,7 +1019,13 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
           )}
 
           {panelOpen ? (
-            <div className="animate-sheet absolute inset-y-0 right-0 z-30 flex w-[320px] flex-col border-l border-line bg-surface shadow-pop">
+            <div
+              ref={panelElementRef}
+              role="dialog"
+              aria-modal="true"
+              aria-label={t("watch.panel.title")}
+              className="animate-sheet absolute inset-y-0 right-0 z-30 flex w-[320px] flex-col border-l border-line bg-surface shadow-pop"
+            >
               <header className="flex shrink-0 items-start justify-between gap-3 border-b border-line px-4 py-3.5">
                 <div className="min-w-0">
                   <h2 className="text-strong font-semibold text-ink">{t("watch.panel.title")}</h2>
@@ -1063,6 +1143,9 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
       {picker && candidates.some((view) => view.room.id === picker.roomId)
         ? createPortal(
             <div
+              ref={pickerElementRef}
+              role="menu"
+              aria-label={t("watch.panel.place")}
               className="fixed z-[70] w-[224px] rounded-panel border border-line bg-surface p-2.5 shadow-pop animate-pop"
               style={{
                 left: Math.max(8, picker.x - 220),
@@ -1180,7 +1263,12 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
                     onClick={() => setLayoutOpen(false)}
                     className="fixed inset-0 z-30 cursor-default"
                   />
-                  <div className="absolute bottom-0 right-full z-40 mr-2 w-[168px] rounded-card border border-line bg-surface p-1 shadow-pop">
+                  <div
+                    ref={layoutMenuRef}
+                    role="menu"
+                    aria-label={t("watch.layout.title")}
+                    className="absolute bottom-0 right-full z-40 mr-2 w-[168px] rounded-card border border-line bg-surface p-1 shadow-pop"
+                  >
                     <div className="px-2 py-1 text-meta font-medium text-faint">
                       {t("watch.layout.title")}
                     </div>
@@ -1190,7 +1278,8 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
                         <button
                           key={option.kind}
                           type="button"
-                          aria-pressed={active}
+                          role="menuitemradio"
+                          aria-checked={active}
                           onClick={() => {
                             applyLayout(option.kind);
                             setLayoutOpen(false);

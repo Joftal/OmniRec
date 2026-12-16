@@ -31,6 +31,7 @@ const REFERER_URL: &str = "https://www.douyin.com/";
 pub const REVALIDATE_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const REFRESH_EVERY: i64 = 6 * 60 * 60;
 const RETRY_FAILED: i64 = 30 * 60;
+const MAX_BODY: usize = 2 * 1024 * 1024;
 
 static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -163,17 +164,15 @@ async fn probe(cookie: &str) -> Probe {
         );
         return Probe::Transient;
     }
-    let body = match response.text().await {
-        Ok(body) => body,
-        Err(err) => {
-            tracing::warn!(platform = "douyin", error = %err, "读取抖音复验响应失败");
-            return Probe::Transient;
-        }
-    };
-    if body.len() > 2 * 1024 * 1024 {
-        return Probe::Transient;
-    }
-    let envelope: ProfileEnvelope = match serde_json::from_str(&body) {
+    let bytes =
+        match crate::platform::http::read_body_capped_limit(response, PROFILE, MAX_BODY).await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                tracing::warn!(platform = "douyin", error = %err, "读取抖音复验响应失败");
+                return Probe::Transient;
+            }
+        };
+    let envelope: ProfileEnvelope = match serde_json::from_slice(&bytes) {
         Ok(envelope) => envelope,
         Err(err) => {
             tracing::warn!(platform = "douyin", error = %err, "解析抖音复验响应失败");
@@ -302,33 +301,13 @@ fn notify_expired(app: &AppHandle, account_name: &str) {
 }
 
 fn mark_expired_locked(db: &Db, app: &AppHandle, row: &CredentialRow) -> bool {
-    if row.status == "expired" {
+    if !crate::account::mark_expired_once_locked(db, "douyin", row) {
         return false;
     }
-    if !cookie_is_current(row) {
-        tracing::info!("标记过期前发现抖音 Cookie 已更新，跳过");
-        return false;
-    }
-    match db.update_credential_profile(
-        "douyin",
-        "expired",
-        &row.account_name,
-        row.avatar.as_deref(),
-        now_ts(),
-    ) {
-        Ok(true) => {
-            credential::set_status("douyin", "expired");
-            crate::account::clear_platform_stream_cache(app, "douyin");
-            crate::account::emit_account_refresh(app);
-            notify_expired(app, &row.account_name);
-            true
-        }
-        Ok(false) => false,
-        Err(err) => {
-            tracing::warn!(error = %err, "标记抖音账号过期失败");
-            false
-        }
-    }
+    crate::account::clear_platform_stream_cache(app, "douyin");
+    crate::account::emit_account_refresh(app);
+    notify_expired(app, &row.account_name);
+    true
 }
 
 fn recheck_recording(app: &AppHandle, reason: &'static str) {
@@ -429,7 +408,7 @@ async fn refresh_once(db: &Db, app: &AppHandle, force: bool) -> RefreshOutcome {
         rotated = ?jar.keys().collect::<Vec<_>>(),
         "抖音首页轮换 Cookie"
     );
-    let _ = response.text().await;
+    let _ = crate::platform::http::read_body_capped_limit(response, HOME, MAX_BODY).await;
 
     let mut changed = 0usize;
     let mut next_cookie = row.cookie.clone();

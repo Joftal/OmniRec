@@ -1052,33 +1052,13 @@ fn notify_expired(app: &AppHandle, account_name: &str) {
 }
 
 fn mark_expired_locked(db: &Db, app: &AppHandle, row: &CredentialRow) -> bool {
-    if row.status == "expired" {
+    if !crate::account::mark_expired_once_locked(db, "huya", row) {
         return false;
     }
-    if !cookie_is_current(row) {
-        tracing::info!("标记过期前发现虎牙 Cookie 已更新，跳过");
-        return false;
-    }
-    match db.update_credential_profile(
-        "huya",
-        "expired",
-        &row.account_name,
-        row.avatar.as_deref(),
-        now_ts(),
-    ) {
-        Ok(true) => {
-            crate::credential::set_status("huya", "expired");
-            crate::account::clear_platform_stream_cache(app, "huya");
-            crate::account::emit_account_refresh(app);
-            notify_expired(app, &row.account_name);
-            true
-        }
-        Ok(false) => false,
-        Err(err) => {
-            tracing::warn!(error = %err, "标记虎牙账号过期失败");
-            false
-        }
-    }
+    crate::account::clear_platform_stream_cache(app, "huya");
+    crate::account::emit_account_refresh(app);
+    notify_expired(app, &row.account_name);
+    true
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1090,6 +1070,36 @@ enum RefreshOutcome {
     Invalid,
     Transient,
     Discarded,
+}
+
+/// 短 Cookie 探活失败后的处置：有长期 udb_cred 先静默续期，否则才标记过期并告警。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShortCookieAction {
+    SilentRefresh,
+    MarkExpired,
+}
+
+fn short_cookie_action(has_refresh_credential: bool) -> ShortCookieAction {
+    if has_refresh_credential {
+        ShortCookieAction::SilentRefresh
+    } else {
+        ShortCookieAction::MarkExpired
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SilentRefreshOutcome {
+    KeptOk,
+    MarkExpired,
+    KeepForRetry,
+}
+
+fn silent_refresh_outcome(outcome: &RefreshOutcome) -> SilentRefreshOutcome {
+    match outcome {
+        RefreshOutcome::Refreshed | RefreshOutcome::Fresh => SilentRefreshOutcome::KeptOk,
+        RefreshOutcome::Invalid => SilentRefreshOutcome::MarkExpired,
+        _ => SilentRefreshOutcome::KeepForRetry,
+    }
 }
 
 async fn refresh_once(db: &Db, app: &AppHandle, force: bool) -> RefreshOutcome {
@@ -1400,6 +1410,11 @@ pub async fn refresh_now(db: &Db, app: &AppHandle) -> Result<RefreshStatus, AppE
     match outcome {
         RefreshOutcome::NoCredential => Err(user("尚未登录虎牙")),
         RefreshOutcome::NotRefreshable => {
+            let expected_cookie = db
+                .credentials()
+                .ok()
+                .and_then(|rows| rows.into_iter().find(|row| row.platform == "huya"))
+                .map(|row| row.cookie);
             revalidate_inner(db, app, true).await;
             let status = crate::account::load_refresh_status(db, "huya");
             if status.checked_at > 0 && status.outcome != "never" {
@@ -1412,7 +1427,15 @@ pub async fn refresh_now(db: &Db, app: &AppHandle) -> Result<RefreshStatus, AppE
                     key_stale: false,
                     last_refreshed_at: 0,
                 };
-                write_status(db, &fallback);
+                let _guard = crate::account::credential_write_guard();
+                let same_account = expected_cookie.as_deref().is_some_and(|expected| {
+                    crate::credential::get("huya").as_deref() == Some(expected)
+                });
+                if same_account {
+                    write_status(db, &fallback);
+                } else {
+                    tracing::info!("虎牙手动 Cookie 状态写入前发现凭据已更新，跳过");
+                }
                 Ok(fallback)
             }
         }
@@ -1535,26 +1558,49 @@ async fn revalidate_inner(db: &Db, app: &AppHandle, force: bool) {
                 .ok()
                 .flatten()
                 .is_some_and(|s| !s.refresh_token.trim().is_empty());
-            let guard = crate::account::credential_write_guard();
-            if !cookie_is_current(&row) {
-                drop(guard);
-                return;
-            }
-            mark_expired_locked(db, app, &row);
-            if !has_cred {
-                let status = RefreshStatus {
-                    checked_at: now_ts(),
-                    outcome: "failed".into(),
-                    message: Some("虎牙登录态已失效，请重新登录".into()),
-                    key_stale: true,
-                    last_refreshed_at: 0,
-                };
-                write_status(db, &status);
-            }
-            drop(guard);
-            // 仍有长期 udb_cred 时绝不写死 key_stale=true 锁死 24 小时：立即尝试 credLogin 自动恢复。
-            if has_cred {
-                let _ = refresh_once(db, app, true).await;
+            match short_cookie_action(has_cred) {
+                ShortCookieAction::SilentRefresh => {
+                    {
+                        let guard = crate::account::credential_write_guard();
+                        if !cookie_is_current(&row) {
+                            drop(guard);
+                            return;
+                        }
+                    }
+                    // 仍有长期 udb_cred 时先静默续期，不先标 expired、不发失效通知；
+                    // 只有续期明确返回 Invalid 时 refresh_once 才会标记过期并告警一次。
+                    let outcome = refresh_once(db, app, true).await;
+                    match silent_refresh_outcome(&outcome) {
+                        SilentRefreshOutcome::KeptOk => tracing::info!(
+                            platform = "huya",
+                            "虎牙登录复验失败后静默续期完成，保持正常状态"
+                        ),
+                        SilentRefreshOutcome::MarkExpired => {
+                            tracing::warn!(platform = "huya", "虎牙长期凭证已失效，已标记过期")
+                        }
+                        SilentRefreshOutcome::KeepForRetry => tracing::debug!(
+                            platform = "huya",
+                            "虎牙静默续期暂时失败，保留当前状态等待下一轮重试"
+                        ),
+                    }
+                }
+                ShortCookieAction::MarkExpired => {
+                    let guard = crate::account::credential_write_guard();
+                    if !cookie_is_current(&row) {
+                        drop(guard);
+                        return;
+                    }
+                    mark_expired_locked(db, app, &row);
+                    let status = RefreshStatus {
+                        checked_at: now_ts(),
+                        outcome: "failed".into(),
+                        message: Some("虎牙登录态已失效，请重新登录".into()),
+                        key_stale: true,
+                        last_refreshed_at: 0,
+                    };
+                    write_status(db, &status);
+                    drop(guard);
+                }
             }
         }
         Ok(Check::Transient) | Err(_) => {
@@ -1823,5 +1869,32 @@ mod tests {
         assert!(!encoded.contains('+'));
         assert!(!encoded.contains('/'));
         assert!(!encoded.contains('='));
+    }
+
+    #[test]
+    fn short_cookie_logged_out_refreshes_silently_and_only_invalid_marks_expired() {
+        assert_eq!(
+            short_cookie_action(true),
+            ShortCookieAction::SilentRefresh,
+            "有 udb_cred 时短 Cookie 校验失败不能先标过期"
+        );
+        assert_eq!(short_cookie_action(false), ShortCookieAction::MarkExpired);
+        assert_eq!(
+            silent_refresh_outcome(&RefreshOutcome::Refreshed),
+            SilentRefreshOutcome::KeptOk
+        );
+        assert_eq!(
+            silent_refresh_outcome(&RefreshOutcome::Fresh),
+            SilentRefreshOutcome::KeptOk
+        );
+        assert_eq!(
+            silent_refresh_outcome(&RefreshOutcome::Transient),
+            SilentRefreshOutcome::KeepForRetry,
+            "瞬态网络失败保留当前状态等待重试"
+        );
+        assert_eq!(
+            silent_refresh_outcome(&RefreshOutcome::Invalid),
+            SilentRefreshOutcome::MarkExpired
+        );
     }
 }

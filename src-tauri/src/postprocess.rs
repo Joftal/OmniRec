@@ -3,9 +3,11 @@
 //! 全部在本地 ffmpeg 上跑，不上传任何数据；产物默认落在源文件旁边，
 //! 命名沿用录制文件名，方便在访达里直接对照。
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use omnirec_ipc::{DanmakuProfile, PostProgress, PostResult};
@@ -18,9 +20,6 @@ use crate::ffmpeg;
 
 /// 后处理进度事件：前端据此在按钮上显示百分比。
 pub const EVENT_POST_PROGRESS: &str = "post://progress";
-
-/// 单个产物最长容忍 10 分钟：4 小时录像的 remux 也只是 IO 时间。
-const TASK_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// ASS 的纵向设计高度。横向 PlayRes 会按输出宽高比计算，保证 x/y 等比。
 const PLAY_RES_Y: i64 = 720;
@@ -179,6 +178,104 @@ fn size_of(path: &Path) -> i64 {
         .unwrap_or(0)
 }
 
+struct MergeCancelEntry {
+    token: u64,
+    tx: tokio::sync::watch::Sender<bool>,
+}
+
+fn merge_cancels() -> &'static Mutex<HashMap<String, MergeCancelEntry>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<String, MergeCancelEntry>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 合并取消登记守卫：任务结束/提前返回时自动移除登记，避免残留失效条目。
+pub(crate) struct MergeCancelGuard {
+    id: String,
+    token: u64,
+}
+
+impl Drop for MergeCancelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = merge_cancels().lock() {
+            if guard
+                .get(&self.id)
+                .is_some_and(|entry| entry.token == self.token)
+            {
+                guard.remove(&self.id);
+            }
+        }
+    }
+}
+
+/// 为一次合并登记取消通道；返回 RAII 守卫与接收端。
+pub(crate) fn register_merge_cancel(
+    id: &str,
+) -> (MergeCancelGuard, tokio::sync::watch::Receiver<bool>) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
+    let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let mut guard = merge_cancels()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(previous) = guard.insert(id.to_string(), MergeCancelEntry { token, tx }) {
+        let _ = previous.tx.send(true);
+    }
+    (
+        MergeCancelGuard {
+            id: id.to_string(),
+            token,
+        },
+        rx,
+    )
+}
+
+/// 取消匹配的合并任务，返回命中的登记数（重复调用幂等）。
+pub(crate) fn cancel_merge(id: &str) -> usize {
+    let guard = merge_cancels()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(entry) = guard.get(id) else {
+        return 0;
+    };
+    let _ = entry.tx.send(true);
+    1
+}
+
+fn cancel_requested(cancel: &Option<tokio::sync::watch::Receiver<bool>>) -> bool {
+    cancel.as_ref().is_some_and(|rx| *rx.borrow())
+}
+
+async fn wait_merge_cancel(cancel: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    if let Some(rx) = cancel.as_mut() {
+        let _ = rx.wait_for(|stopped| *stopped).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// 合并输入按扩展名归一化后的容器标识（大小写不敏感）。
+pub(crate) fn container_key(path: &Path) -> String {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.trim_start_matches('.').to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// 输入列表是否混用了不同封装容器（例如 `.mp4` + `.flv`）。
+pub(crate) fn containers_are_mixed(paths: &[PathBuf]) -> bool {
+    let mut first: Option<String> = None;
+    for path in paths {
+        let key = container_key(path);
+        match &first {
+            None => first = Some(key),
+            Some(existing) if *existing != key => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// 进度上下文：有总时长才发进度（否则 ffmpeg 的 out_time 没有参照）。
 pub struct Progress<'a> {
     pub app: &'a AppHandle,
@@ -241,9 +338,13 @@ async fn run_merge_ffmpeg_until(
     args: Vec<OsString>,
     progress: Option<&Progress<'_>>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
+    mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<bool, AppError> {
     if *shutdown.borrow() {
         return Err(AppError::User("应用正在退出，合并已取消".into()));
+    }
+    if cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
+        return Err(AppError::User("合并已取消".into()));
     }
     let mut command = crate::process::background_async(binary);
     command
@@ -280,7 +381,7 @@ async fn run_merge_ffmpeg_until(
     };
     let status = match tokio::select! {
         _ = shutdown.wait_for(|stopped| *stopped) => Err(AppError::User("应用正在退出，合并已取消".into())),
-        _ = tokio::time::sleep(TASK_TIMEOUT) => Err(AppError::Ffmpeg("合并超时".into())),
+        _ = wait_merge_cancel(&mut cancel) => Err(AppError::User("合并已取消".into())),
         status = child.wait() => status.map_err(AppError::from),
     } {
         Ok(status) => status,
@@ -499,24 +600,37 @@ async fn merge(
     merge_into(out, sources, expected, progress).await
 }
 
+#[allow(dead_code)]
 pub(crate) async fn merge_into(
     out: PathBuf,
     sources: &[PathBuf],
     expected: Option<MergeDurationExpectation>,
     progress: Option<&Progress<'_>>,
 ) -> Result<PostResult, AppError> {
+    merge_into_with_cancel(out, sources, expected, progress, None).await
+}
+
+pub(crate) async fn merge_into_with_cancel(
+    out: PathBuf,
+    sources: &[PathBuf],
+    expected: Option<MergeDurationExpectation>,
+    progress: Option<&Progress<'_>>,
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<PostResult, AppError> {
     let binary = ffmpeg::binary();
-    merge_into_until(
+    merge_into_until_cancellable(
         &binary,
         out,
         sources,
         expected,
         progress,
         crate::process::subscribe_shutdown(),
+        cancel,
     )
     .await
 }
 
+#[allow(dead_code)]
 async fn merge_into_until(
     binary: &str,
     out: PathBuf,
@@ -524,6 +638,28 @@ async fn merge_into_until(
     expected: Option<MergeDurationExpectation>,
     progress: Option<&Progress<'_>>,
     shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<PostResult, AppError> {
+    merge_into_until_cancellable(binary, out, sources, expected, progress, shutdown, None).await
+}
+
+struct TempFiles(Vec<PathBuf>);
+
+impl Drop for TempFiles {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+async fn merge_into_until_cancellable(
+    binary: &str,
+    out: PathBuf,
+    sources: &[PathBuf],
+    expected: Option<MergeDurationExpectation>,
+    progress: Option<&Progress<'_>>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<PostResult, AppError> {
     let list_path = out.with_extension("concat.txt");
     let mut list_file = std::fs::File::create_new(&list_path).map_err(|err| {
@@ -535,6 +671,12 @@ async fn merge_into_until(
         list: list_path.clone(),
         keep: false,
     };
+    if *shutdown.borrow() {
+        return Err(AppError::User("应用正在退出，合并已取消".into()));
+    }
+    if cancel_requested(&cancel) {
+        return Err(AppError::User("合并已取消".into()));
+    }
     if sources.len() < 2 {
         return Err(AppError::User("至少需要两段录像才能合并".into()));
     }
@@ -549,8 +691,53 @@ async fn merge_into_until(
             })?;
         }
     }
+    let mut temp_files = TempFiles(Vec::new());
+    let effective_sources: Vec<PathBuf> = if containers_are_mixed(sources) {
+        // 混合封装（如 mp4 + flv）不能直接喂给 concat demuxer，否则异构分段
+        // 会被静默丢弃。先在本次合并工作目录内无损 remux 成统一 MPEG-TS，
+        // 再由 concat 一次性拼接；中间文件由 TempFiles 在成功/失败/取消时清理。
+        let dir = out.parent().unwrap_or_else(|| Path::new("."));
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let mut converted = Vec::with_capacity(sources.len());
+        for (index, src) in sources.iter().enumerate() {
+            if cancel_requested(&cancel) {
+                return Err(AppError::User("合并已取消".into()));
+            }
+            let target = dir.join(format!(".omnirec-merge-input-{index}-{}.ts", &nonce[..8]));
+            temp_files.0.push(target.clone());
+            let args: Vec<OsString> = vec![
+                "-hide_banner".into(),
+                "-nostdin".into(),
+                "-loglevel".into(),
+                "error".into(),
+                "-y".into(),
+                "-i".into(),
+                src.as_os_str().to_os_string(),
+                "-map".into(),
+                "0:v?".into(),
+                "-map".into(),
+                "0:a?".into(),
+                "-c".into(),
+                "copy".into(),
+                "-f".into(),
+                "mpegts".into(),
+                target.as_os_str().to_os_string(),
+            ];
+            run_merge_ffmpeg_until(binary, args, None, shutdown.clone(), cancel.clone()).await?;
+            if cancel_requested(&cancel) {
+                return Err(AppError::User("合并已取消".into()));
+            }
+            converted.push(target);
+        }
+        converted
+    } else {
+        sources.to_vec()
+    };
+    if cancel_requested(&cancel) {
+        return Err(AppError::User("合并已取消".into()));
+    }
     let mut list = String::new();
-    for src in sources {
+    for src in &effective_sources {
         // concat 清单按清单所在目录解析相对路径；源可能是旧版本留下的相对
         // 路径，直接写进去会把目录拼两次。统一转成绝对路径再写。
         let absolute = std::path::absolute(src).unwrap_or_else(|_| src.clone());
@@ -581,10 +768,11 @@ async fn merge_into_until(
         out.as_os_str().to_os_string(),
     ];
     let started = std::time::Instant::now();
-    if run_merge_ffmpeg_until(binary, args, progress, shutdown).await? {
-        tokio::time::timeout(TASK_TIMEOUT, verify_merge_packets(sources, &out))
-            .await
-            .map_err(|_| AppError::Ffmpeg("核对合并成品超时".into()))??;
+    if run_merge_ffmpeg_until(binary, args, progress, shutdown, cancel.clone()).await? {
+        verify_merge_packets(sources, &out).await?;
+    }
+    if cancel_requested(&cancel) {
+        return Err(AppError::User("合并已取消".into()));
     }
     let size = size_of(&out);
     if size == 0 {
@@ -3039,6 +3227,171 @@ mod tests {
         assert!(
             !text.contains("\\pos(-") && !text.contains(",-"),
             "极小画布 SC 坐标不能为负：{text}"
+        );
+    }
+    #[test]
+    fn mixed_container_inputs_are_detected_case_insensitively() {
+        let uniform = vec![PathBuf::from("a.mp4"), PathBuf::from("b.MP4")];
+        assert!(!containers_are_mixed(&uniform));
+        let mixed = vec![PathBuf::from("a.mp4"), PathBuf::from("b.flv")];
+        assert!(containers_are_mixed(&mixed));
+        assert_eq!(container_key(Path::new("clip.FLV")), "flv");
+        assert_eq!(container_key(Path::new("clip")), "");
+    }
+
+    #[tokio::test]
+    async fn merge_cancel_registry_wakes_receiver_and_guard_cleans_up() {
+        let (guard, mut rx) = register_merge_cancel("merge:unit-wake");
+        assert!(!*rx.borrow());
+        assert_eq!(cancel_merge("merge:unit-wake"), 1);
+        tokio::time::timeout(Duration::from_secs(2), rx.wait_for(|stopped| *stopped))
+            .await
+            .expect("取消信号未唤醒接收端")
+            .unwrap();
+        assert_eq!(cancel_merge("merge:missing"), 0);
+        drop(guard);
+        assert_eq!(
+            cancel_merge("merge:unit-wake"),
+            0,
+            "守卫释放后登记必须清理，避免残留失效取消项"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn canceling_preconversion_kills_ffmpeg_and_cleans_intermediates() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("omnirec-mixed-cancel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("a.mp4");
+        let second = dir.join("b.flv");
+        let out = dir.join("out.mp4");
+        std::fs::write(&first, b"a").unwrap();
+        std::fs::write(&second, b"b").unwrap();
+        let marker = dir.join("started.pid");
+        let fake = dir.join("ffmpeg");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then echo fake; exit 0; fi\necho $$ > '{}'\nsleep 300\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (guard, cancel_rx) = register_merge_cancel("merge:preconvert-cancel");
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn({
+            let out = out.clone();
+            let fake_bin = fake.display().to_string();
+            async move {
+                merge_into_until_cancellable(
+                    &fake_bin,
+                    out,
+                    &[first, second],
+                    Some(MergeDurationExpectation {
+                        total_ms: 4_000,
+                        min_clip_ms: Some(2_000),
+                    }),
+                    None,
+                    shutdown_rx,
+                    Some(cancel_rx),
+                )
+                .await
+            }
+        });
+        for _ in 0..100 {
+            if marker.is_file() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(marker.is_file(), "假 ffmpeg 没有在预转换阶段启动");
+        let pid: i32 = std::fs::read_to_string(&marker)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(cancel_merge("merge:preconvert-cancel"), 1);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("取消信号后预转换仍不返回")
+            .expect("合并任务 panic");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        let message = result.expect_err("取消的合并不应成功").to_string();
+        assert!(message.contains("取消"), "{message}");
+        assert!(unsafe { libc::kill(pid, 0) } != 0, "子进程必须被杀掉");
+        drop(guard);
+        drop(shutdown_tx);
+        assert!(
+            !std::fs::read_dir(&dir).unwrap().flatten().any(|entry| entry
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".ts")
+                || entry.file_name().to_string_lossy().contains(".post-")),
+            "取消后必须清理预转换中间文件"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    #[ignore = "需要本机 FFmpeg 和 ffprobe"]
+    async fn merge_mixed_mp4_and_flv_preserves_duration_and_packets() {
+        let dir = tempfile::tempdir().unwrap();
+        let mp4 = dir.path().join("first.mp4");
+        let flv = dir.path().join("second.flv");
+        for (path, color) in [(&mp4, "red"), (&flv, "blue")] {
+            let status = crate::process::background_async(ffmpeg::binary())
+                .args([
+                    "-v",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color={color}:s=80x60:r=5"),
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine",
+                    "-t",
+                    "2",
+                    "-c:v",
+                    "libx264",
+                    "-bf",
+                    "0",
+                    "-c:a",
+                    "aac",
+                ])
+                .arg(path)
+                .status()
+                .await
+                .unwrap();
+            assert!(status.success());
+        }
+        let sources = vec![mp4, flv];
+        let merged = merge(
+            &sources,
+            Some(MergeDurationExpectation {
+                total_ms: 4_000,
+                min_clip_ms: Some(2_000),
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+        let out = Path::new(&merged.path);
+        let duration = crate::post::media_duration_ms(out).await.unwrap();
+        assert!(duration >= 3_900, "混合封装合并丢段：duration={duration}");
+        verify_merge_packets(&sources, out).await.unwrap();
+        assert!(
+            !std::fs::read_dir(dir.path())
+                .unwrap()
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().ends_with(".ts")),
+            "合并结束必须清理预转换中间文件"
         );
     }
 }

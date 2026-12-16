@@ -286,10 +286,18 @@ async fn run_inner(
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|| "后处理".to_string());
-    let room_id = app_state
+    let existing_session = app_state
         .as_ref()
-        .and_then(|state| state.db.get_session(session_id).ok().flatten())
-        .map(|session| session.room_id);
+        .and_then(|state| state.db.get_session(session_id).ok().flatten());
+    let room_id = existing_session
+        .as_ref()
+        .map(|session| session.room_id.clone());
+    // 已完成录像上的手动转封装是「可选派生操作」：取消或失败不能把原成功后处理
+    // 状态改写为 convert/cancelled 污染任务中心；只有真正成功才更新主文件与状态。
+    let preserve_done_manual_remux = matches!(manual, Some(ManualPost::Remux))
+        && existing_session
+            .as_ref()
+            .is_some_and(|session| session.post_state == STATE_DONE);
     let kind = if cfg.mode == settings::POST_MODE_BURN {
         "burn"
     } else {
@@ -399,35 +407,17 @@ async fn run_inner(
 
     let mut outcome = settle_outcome(outcome, ctx.cancelled());
     if manual.is_some() && !outcome.published && outcome.path == src {
-        // 派生文件在发布阶段登记。未产出新文件的分支也要在任务完成前写回。
+        // 派生文件在发布阶段登记。未产出新文件的分支也要在任务完成前写回；
+        // 已完成录像的手动 remux 取消/失败不写回原 post_mode/post_state。
         if let Some(db) = &ctx.db {
-            let update = db.get_session(session_id).and_then(|session| {
-                let session = session.ok_or_else(|| AppError::User("录像不存在".into()))?;
-                let main = if outcome.state == STATE_DONE {
-                    src.to_string_lossy()
-                } else {
-                    session
-                        .file_path
-                        .as_deref()
-                        .map(std::borrow::Cow::Borrowed)
-                        .unwrap_or_else(|| src.to_string_lossy())
-                };
-                let size = if outcome.state == STATE_DONE {
-                    outcome.size
-                } else {
-                    session.file_size
-                };
-                db.update_session_post_file(
-                    session_id,
-                    &main,
-                    size,
-                    session.source_path.as_deref(),
-                    &cfg.mode,
-                    &outcome.state,
-                    session.source_deleted,
-                    outcome.error.as_deref(),
-                )
-            });
+            let update = sync_manual_session_state(
+                db,
+                session_id,
+                src,
+                &cfg.mode,
+                &outcome,
+                preserve_done_manual_remux,
+            );
             if let Err(err) = update {
                 outcome = PostOutcome::source_only(src, STATE_FAILED, Some(err.to_string()));
             }
@@ -445,6 +435,46 @@ async fn run_inner(
         jobs.finish_external(id, &outcome.state, outcome.error.as_deref());
     }
     outcome
+}
+
+fn sync_manual_session_state(
+    db: &crate::db::Db,
+    session_id: &str,
+    src: &Path,
+    mode: &str,
+    outcome: &PostOutcome,
+    preserve_done_manual_remux: bool,
+) -> Result<(), AppError> {
+    if preserve_done_manual_remux && outcome.state != STATE_DONE {
+        return Ok(());
+    }
+    let session = db
+        .get_session(session_id)?
+        .ok_or_else(|| AppError::User("录像不存在".into()))?;
+    let main = if outcome.state == STATE_DONE {
+        src.to_string_lossy()
+    } else {
+        session
+            .file_path
+            .as_deref()
+            .map(std::borrow::Cow::Borrowed)
+            .unwrap_or_else(|| src.to_string_lossy())
+    };
+    let size = if outcome.state == STATE_DONE {
+        outcome.size
+    } else {
+        session.file_size
+    };
+    db.update_session_post_file(
+        session_id,
+        &main,
+        size,
+        session.source_path.as_deref(),
+        mode,
+        &outcome.state,
+        session.source_deleted,
+        outcome.error.as_deref(),
+    )
 }
 
 async fn execute_with_recovery(src: &Path, cfg: &PostConfig, ctx: &Ctx) -> PostOutcome {
@@ -1928,6 +1958,157 @@ fn temp_path(src: &Path, ext: &str) -> PathBuf {
         .unwrap_or_else(|| "output".into());
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     src.with_file_name(format!(".{name}.post-{}.{}", &nonce[..8], ext))
+}
+
+/// 后处理/烧录崩溃遗留的孤立隐藏临时文件命名判断。
+fn is_post_temp_file_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('.') else {
+        return false;
+    };
+    let Some((prefix, _)) = rest.split_once(".post-") else {
+        return false;
+    };
+    !prefix.is_empty() && !rest.starts_with('.')
+}
+
+fn is_orphan_burn_ass_name(name: &str) -> bool {
+    name.starts_with(".omnirec-burn-") && name.ends_with(".ass")
+}
+
+fn is_merge_work_dir_name(name: &str) -> bool {
+    name.starts_with(".omnirec-merge-") && name.len() > ".omnirec-merge-".len()
+}
+
+fn referenced_merge_work_dir_names(
+    pending_merges: Option<&Path>,
+) -> std::collections::HashSet<String> {
+    let mut names = std::collections::HashSet::new();
+    let Some(dir) = pending_merges else {
+        return names;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return names;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            continue;
+        };
+        if let Some(work) = value.get("work").and_then(serde_json::Value::as_str) {
+            names.insert(format!(".omnirec-merge-{work}"));
+        }
+        if let Some(id) = value
+            .get("session")
+            .and_then(|session| session.get("id"))
+            .and_then(serde_json::Value::as_str)
+        {
+            names.insert(format!(".omnirec-merge-{id}"));
+        }
+    }
+    names
+}
+
+/// 仅当显式提供启动时间截止点时，才要求目录项修改时间严格早于该时刻；
+/// 读取失败或新于/等于截止点的一律保守跳过，防止误删当前进程新建的活跃产物。
+fn older_than_cutoff(meta: &std::fs::Metadata, cutoff: Option<std::time::SystemTime>) -> bool {
+    match cutoff {
+        None => true,
+        Some(cutoff) => meta
+            .modified()
+            .map(|modified| modified < cutoff)
+            .unwrap_or(false),
+    }
+}
+
+fn cleanup_orphan_temp_dir(
+    dir: &Path,
+    referenced_merge_dirs: &std::collections::HashSet<String>,
+    modified_before: Option<std::time::SystemTime>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let path = entry.path();
+        if file_type.is_dir() {
+            if is_merge_work_dir_name(name) {
+                if !referenced_merge_dirs.contains(name) {
+                    let Ok(meta) = entry.metadata() else {
+                        continue;
+                    };
+                    if !older_than_cutoff(&meta, modified_before) {
+                        continue;
+                    }
+                    if let Err(err) = std::fs::remove_dir_all(&path) {
+                        if err.kind() != std::io::ErrorKind::NotFound {
+                            tracing::warn!(
+                                path = %path.display(),
+                                error = %err,
+                                "清理孤立合并临时目录失败"
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
+            cleanup_orphan_temp_dir(&path, referenced_merge_dirs, modified_before);
+        } else if file_type.is_file()
+            && (is_post_temp_file_name(name) || is_orphan_burn_ass_name(name))
+        {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !older_than_cutoff(&meta, modified_before) {
+                continue;
+            }
+            if let Err(err) = std::fs::remove_file(&path) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "清理孤立后处理临时文件失败"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// 启动恢复完成后清理已知媒体目录里崩溃遗留的隐藏临时产物。
+#[allow(dead_code)]
+pub(crate) fn cleanup_orphan_temp_files(dirs: &[PathBuf]) {
+    cleanup_orphan_temp_files_with_pending_dir(dirs, None, None);
+}
+
+/// 带 `pending-merges` 目录版本：仍被有效合并登记单引用的工作目录必须保留。
+/// `modified_before` 为启动时间截止点时，仅清理启动前遗留产物。
+pub(crate) fn cleanup_orphan_temp_files_with_pending_dir(
+    dirs: &[PathBuf],
+    pending_merges: Option<&Path>,
+    modified_before: Option<std::time::SystemTime>,
+) {
+    let referenced_merge_dirs = referenced_merge_work_dir_names(pending_merges);
+    let mut seen = std::collections::HashSet::new();
+    for dir in dirs {
+        let key = crate::paths::path_key(dir);
+        if !seen.insert(key) || !dir.is_dir() {
+            continue;
+        }
+        cleanup_orphan_temp_dir(dir, &referenced_merge_dirs, modified_before);
+    }
 }
 
 /// 自定义命令模板只做分词，不经过 shell。支持单/双引号与反斜杠转义。
@@ -4442,5 +4623,144 @@ mod tests {
         assert_eq!(double[1], r#"C:\Users\name\live.flv"#);
         assert_eq!(double[3], r#"drawtext=text='1\:2'"#);
         assert_eq!(double[5], r#"title=a "b" \c"#);
+    }
+    #[test]
+    fn startup_cleanup_cutoff_skips_runtime_temp_files_and_merge_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("media");
+        let room = media.join("room");
+        std::fs::create_dir_all(&room).unwrap();
+        let old_post = room.join(".old.post-deadbeef.mp4");
+        let old_burn = room.join(".omnirec-burn-old.ass");
+        let old_merge = room.join(".omnirec-merge-old");
+        std::fs::write(&old_post, b"old").unwrap();
+        std::fs::write(&old_burn, b"old").unwrap();
+        std::fs::create_dir_all(&old_merge).unwrap();
+        std::fs::write(old_merge.join("out.mp4"), b"old").unwrap();
+        // 等目录 mtime 严格早于 cutoff，再创建模拟当前进程运行期的新产物。
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let cutoff = std::time::SystemTime::now();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let new_post = room.join(".new.post-cafebabe.mp4");
+        let new_burn = room.join(".omnirec-burn-new.ass");
+        let new_merge = room.join(".omnirec-merge-new");
+        std::fs::write(&new_post, b"new").unwrap();
+        std::fs::write(&new_burn, b"new").unwrap();
+        std::fs::create_dir_all(&new_merge).unwrap();
+        std::fs::write(new_merge.join("out.mp4"), b"new").unwrap();
+
+        cleanup_orphan_temp_files_with_pending_dir(
+            std::slice::from_ref(&media),
+            None,
+            Some(cutoff),
+        );
+
+        assert!(!old_post.exists(), "启动前遗留 .post-* 应清理");
+        assert!(!old_burn.exists(), "启动前遗留烧录 ASS 应清理");
+        assert!(!old_merge.exists(), "启动前遗留孤立合并目录应清理");
+        assert!(
+            new_post.exists(),
+            "修改时间不早于 cutoff 的 .post-* 必须保留"
+        );
+        assert!(
+            new_burn.exists(),
+            "修改时间不早于 cutoff 的烧录 ASS 必须保留"
+        );
+        assert!(
+            new_merge.exists(),
+            "修改时间不早于 cutoff 的合并目录必须保留"
+        );
+    }
+
+    #[test]
+    fn startup_cleanup_removes_only_orphan_hidden_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("media");
+        let nested = media.join("room");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join(".video.post-123.mp4"), b"temp").unwrap();
+        std::fs::write(nested.join(".clip.post-abc"), b"temp").unwrap();
+        std::fs::write(nested.join(".omnirec-burn-abc.ass"), b"temp").unwrap();
+        let orphan_merge = nested.join(".omnirec-merge-xyz");
+        std::fs::create_dir_all(&orphan_merge).unwrap();
+        std::fs::write(orphan_merge.join("out.mp4"), b"partial").unwrap();
+        std::fs::write(nested.join("keep.mp4"), b"user video").unwrap();
+        std::fs::write(nested.join(".hidden-user.txt"), b"user hidden").unwrap();
+        // 被有效登记单引用的工作目录不能删。
+        let referenced_id = uuid::Uuid::new_v4().to_string();
+        let referenced = nested.join(format!(".omnirec-merge-{referenced_id}"));
+        std::fs::create_dir_all(&referenced).unwrap();
+        std::fs::write(referenced.join("out.mp4"), b"staged").unwrap();
+        let pending = dir.path().join("pending-merges");
+        std::fs::create_dir_all(&pending).unwrap();
+        std::fs::write(
+            pending.join("receipt.json"),
+            serde_json::json!({"work": referenced_id}).to_string(),
+        )
+        .unwrap();
+
+        cleanup_orphan_temp_files_with_pending_dir(
+            std::slice::from_ref(&media),
+            Some(&pending),
+            None,
+        );
+
+        assert!(!nested.join(".video.post-123.mp4").exists());
+        assert!(!nested.join(".clip.post-abc").exists());
+        assert!(!nested.join(".omnirec-burn-abc.ass").exists());
+        assert!(!orphan_merge.exists());
+        assert!(
+            referenced.join("out.mp4").exists(),
+            "登记单引用的合并暂存必须保留"
+        );
+        assert_eq!(
+            std::fs::read(nested.join("keep.mp4")).unwrap(),
+            b"user video"
+        );
+        assert_eq!(
+            std::fs::read(nested.join(".hidden-user.txt")).unwrap(),
+            b"user hidden"
+        );
+
+        // 单参数入口也按孤立产物清理，不碰用户文件。
+        cleanup_orphan_temp_files(&[referenced.parent().unwrap().to_path_buf()]);
+        assert!(!referenced.exists());
+        assert!(nested.join("keep.mp4").exists());
+    }
+
+    #[test]
+    fn cancelled_or_failed_manual_remux_keeps_completed_session_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("done.flv");
+        std::fs::write(&source, b"source bytes").unwrap();
+        let db = crate::db::Db::open(Path::new(":memory:")).unwrap();
+        db.exec_batch_for_test(&format!(
+            "INSERT INTO room(id,platform,room_key,canonical_url,host_name,title,created_at,updated_at)
+             VALUES('r','bilibili','1','https://live.bilibili.com/1','t','t',0,0);
+             INSERT INTO record_session(id,room_id,started_at,ended_at,status,file_path,file_size,source_path,post_mode,post_state)
+             VALUES('s','r',1,2,'finished','{path}',4,'{path}','source','done');",
+            path = source.display().to_string().replace('\'', "''")
+        ))
+        .unwrap();
+        for (state, error) in [
+            (STATE_CANCELLED, "后处理已取消"),
+            (STATE_FAILED, "转封装失败"),
+        ] {
+            let outcome = PostOutcome::source_only(&source, state, Some(error.into()));
+            sync_manual_session_state(&db, "s", &source, "convert", &outcome, true).unwrap();
+            let session = db.get_session("s").unwrap().unwrap();
+            assert_eq!(session.post_mode, "source");
+            assert_eq!(session.post_state, "done");
+            assert_eq!(session.file_path.as_deref(), source.to_str());
+            assert_eq!(session.post_error, None);
+        }
+        // 未完成过的失败会话仍照旧记录失败，方便用户重试。
+        db.exec_batch_for_test("UPDATE record_session SET post_state='failed' WHERE id='s';")
+            .unwrap();
+        let failed = PostOutcome::source_only(&source, STATE_FAILED, Some("转封装失败".into()));
+        sync_manual_session_state(&db, "s", &source, "convert", &failed, false).unwrap();
+        let session = db.get_session("s").unwrap().unwrap();
+        assert_eq!(session.post_mode, "convert");
+        assert_eq!(session.post_state, STATE_FAILED);
     }
 }

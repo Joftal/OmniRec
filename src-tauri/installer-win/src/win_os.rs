@@ -1,12 +1,16 @@
-//! Windows-specific OS integration (DWM styling, WebView2 check, shortcuts, Uninstall registry).
+//! Windows-specific OS integration (DWM styling, WebView2 check, folder picker,
+//! shortcuts, Uninstall registry).
 
+use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{
-    GetLastError, ERROR_ALREADY_EXISTS, HWND, INVALID_HANDLE_VALUE,
+    GetLastError, ERROR_ALREADY_EXISTS, HWND, INVALID_HANDLE_VALUE, RPC_E_CHANGED_MODE,
 };
 use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
 use windows_sys::Win32::Graphics::Dwm::{
@@ -79,7 +83,6 @@ pub fn apply_window_material(hwnd: isize, dark: bool) {
 
 /// Read the localized VERSIONINFO resource without running the selected executable.
 pub fn has_description(path: &Path, expected: &str) -> bool {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
     };
@@ -205,70 +208,332 @@ pub fn prompt_webview2_download(zh: bool) {
     }
 }
 
-pub fn is_app_running() -> bool {
+pub fn is_app_running() -> Result<bool, String> {
     let output = Command::new(tasklist_exe())
         .args(["/FI", "IMAGENAME eq omnirec.exe", "/NH"])
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .output();
     match output {
-        Ok(out) => String::from_utf8_lossy(&out.stdout)
-            .to_ascii_lowercase()
-            .contains("omnirec.exe"),
-        Err(_) => false,
+        Ok(out) => {
+            crate::win_logic::parse_tasklist_output(out.status.success(), &out.stdout, &out.stderr)
+        }
+        Err(error) => Err(format!(
+            "无法确认 OmniRec 是否正在运行，请先关闭应用后重试：{error}"
+        )),
     }
 }
 
-/// Show native folder picker dialog via STA PowerShell (initial directory passed via env var).
-pub fn pick_folder(initial: &Path, zh: bool) -> Option<PathBuf> {
+// ---------------------------------------------------------------------------
+// Native COM helpers (no extra crates: raw vtables + ole32/shell32 imports)
+// ---------------------------------------------------------------------------
+
+#[link(name = "ole32")]
+unsafe extern "system" {
+    fn CoInitializeEx(pv_reserved: *const c_void, dw_co_init: u32) -> i32;
+    fn CoUninitialize();
+    fn CoCreateInstance(
+        rclsid: *const GUID,
+        punk_outer: *mut c_void,
+        dw_cls_context: u32,
+        riid: *const GUID,
+        ppv: *mut *mut c_void,
+    ) -> i32;
+    fn CoTaskMemFree(pv: *const c_void);
+}
+
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn SHCreateItemFromParsingName(
+        psz_path: *const u16,
+        pbc: *mut c_void,
+        riid: *const GUID,
+        ppv: *mut *mut c_void,
+    ) -> i32;
+}
+
+const CLSID_FILE_OPEN_DIALOG: GUID = GUID::from_u128(0xdc1c5a9c_e88a_4dde_a5a1_60f82a20aef7);
+const IID_IFILE_OPEN_DIALOG: GUID = GUID::from_u128(0xd57c7288_d4ad_4768_be02_9d969532d960);
+const IID_ISHELL_ITEM: GUID = GUID::from_u128(0x43826d1e_e718_42ee_bc55_a1e261c37bfe);
+const CLSID_SHELL_LINK: GUID = GUID::from_u128(0x00021401_0000_0000_c000_000000000046);
+const IID_ISHELL_LINK_W: GUID = GUID::from_u128(0x000214f9_0000_0000_c000_000000000046);
+const IID_IPERSIST_FILE: GUID = GUID::from_u128(0x0000010b_0000_0000_c000_000000000046);
+const FOLDERID_DESKTOP: GUID = GUID::from_u128(0xb4bfcc3a_db2c_424c_b029_7fe99a87c641);
+const FOLDERID_PROGRAMS: GUID = GUID::from_u128(0xa77f5d77_2e2b_44c3_a6a2_aba601054a51);
+
+const CLSCTX_INPROC_SERVER: u32 = 1;
+const COINIT_APARTMENTTHREADED: u32 = 0x2;
+const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+const E_FAIL: i32 = 0x8000_4005u32 as i32;
+const FOS_PICKFOLDERS: u32 = 0x20;
+const FOS_FORCEFILESYSTEM: u32 = 0x40;
+const FOS_PATHMUSTEXIST: u32 = 0x800;
+const SIGDN_FILESYSPATH: i32 = 0x8005_8000u32 as i32;
+const STGM_READ: u32 = 0;
+const SLGP_RAWPATH: u32 = 4;
+
+#[repr(C)]
+#[allow(dead_code)]
+struct IUnknownVtbl {
+    query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+}
+
+#[repr(C)]
+#[allow(dead_code)]
+struct IFileOpenDialogVtbl {
+    query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    // IModalWindow
+    show: unsafe extern "system" fn(*mut c_void, HWND) -> i32,
+    // IFileDialog
+    set_file_types: usize,
+    set_file_type_index: usize,
+    get_file_type_index: usize,
+    advise: usize,
+    unadvise: usize,
+    set_options: unsafe extern "system" fn(*mut c_void, u32) -> i32,
+    get_options: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32,
+    set_default_folder: usize,
+    set_folder: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32,
+    get_folder: usize,
+    get_current_selection: usize,
+    set_file_name: usize,
+    get_file_name: usize,
+    set_title: unsafe extern "system" fn(*mut c_void, *const u16) -> i32,
+    set_ok_button_label: usize,
+    set_file_name_label: usize,
+    get_result: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32,
+    add_place: usize,
+    set_default_extension: usize,
+    close: usize,
+    set_client_guid: usize,
+    clear_client_data: usize,
+    set_filter: usize,
+    // IFileOpenDialog
+    get_results: usize,
+    get_selected_items: usize,
+}
+
+#[repr(C)]
+#[allow(dead_code)]
+struct IShellItemVtbl {
+    query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    bind_to_handler: usize,
+    get_parent: usize,
+    get_display_name: unsafe extern "system" fn(*mut c_void, i32, *mut *mut u16) -> i32,
+    get_attributes: usize,
+    compare: usize,
+}
+
+#[repr(C)]
+#[allow(dead_code)]
+struct IShellLinkWVtbl {
+    query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    get_path: unsafe extern "system" fn(*mut c_void, *mut u16, i32, *mut c_void, u32) -> i32,
+    get_id_list: usize,
+    set_id_list: usize,
+    get_description: usize,
+    set_description: unsafe extern "system" fn(*mut c_void, *const u16) -> i32,
+    get_working_directory: usize,
+    set_working_directory: unsafe extern "system" fn(*mut c_void, *const u16) -> i32,
+    get_arguments: usize,
+    set_arguments: usize,
+    get_hotkey: usize,
+    set_hotkey: usize,
+    get_show_cmd: usize,
+    set_show_cmd: usize,
+    get_icon_location: usize,
+    set_icon_location: unsafe extern "system" fn(*mut c_void, *const u16, i32) -> i32,
+    set_relative_path: usize,
+    resolve: usize,
+    set_path: unsafe extern "system" fn(*mut c_void, *const u16) -> i32,
+}
+
+#[repr(C)]
+#[allow(dead_code)]
+struct IPersistFileVtbl {
+    query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    get_class_id: usize,
+    is_dirty: usize,
+    load: unsafe extern "system" fn(*mut c_void, *const u16, u32) -> i32,
+    save: unsafe extern "system" fn(*mut c_void, *const u16, i32) -> i32,
+    save_completed: usize,
+    get_cur_file: usize,
+}
+
+struct ComPtr(*mut c_void);
+
+impl Drop for ComPtr {
+    fn drop(&mut self) {
+        if self.0.is_null() {
+            return;
+        }
+        unsafe {
+            let vtbl = *(self.0 as *const *const IUnknownVtbl);
+            ((*vtbl).release)(self.0);
+        }
+    }
+}
+
+struct ComInit(bool);
+
+impl Drop for ComInit {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+fn init_com() -> Result<ComInit, i32> {
+    let hr = unsafe {
+        CoInitializeEx(
+            std::ptr::null(),
+            COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+        )
+    };
+    if hr >= 0 {
+        Ok(ComInit(true))
+    } else if hr == RPC_E_CHANGED_MODE {
+        // COM already initialized on this thread with another apartment model;
+        // keep using it but do not call CoUninitialize for this failed call.
+        Ok(ComInit(false))
+    } else {
+        Err(hr)
+    }
+}
+
+fn create_com_instance(clsid: &GUID, iid: &GUID) -> Result<ComPtr, i32> {
+    let mut raw: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe {
+        CoCreateInstance(
+            clsid,
+            std::ptr::null_mut(),
+            CLSCTX_INPROC_SERVER,
+            iid,
+            &mut raw,
+        )
+    };
+    if hr < 0 {
+        return Err(hr);
+    }
+    if raw.is_null() {
+        return Err(E_FAIL);
+    }
+    Ok(ComPtr(raw))
+}
+
+fn query_interface(ptr: *mut c_void, iid: &GUID) -> Result<ComPtr, i32> {
+    let mut raw: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe {
+        let vtbl = *(ptr as *const *const IUnknownVtbl);
+        ((*vtbl).query_interface)(ptr, iid, &mut raw)
+    };
+    if hr < 0 {
+        return Err(hr);
+    }
+    if raw.is_null() {
+        return Err(E_FAIL);
+    }
+    Ok(ComPtr(raw))
+}
+
+fn path_to_wide(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain(Some(0)).collect()
+}
+
+/// Read and free a NUL-terminated string allocated by COM (`CoTaskMemAlloc`).
+fn take_com_wide_string(raw: *mut u16) -> String {
+    if raw.is_null() {
+        return String::new();
+    }
+    unsafe {
+        let mut len = 0usize;
+        while *raw.add(len) != 0 {
+            len += 1;
+        }
+        let text = String::from_utf16_lossy(std::slice::from_raw_parts(raw, len));
+        CoTaskMemFree(raw as *const c_void);
+        text
+    }
+}
+
+fn nearest_existing_dir(initial: &Path) -> Option<PathBuf> {
+    initial
+        .ancestors()
+        .find(|ancestor| !ancestor.as_os_str().is_empty() && ancestor.is_dir())
+        .map(Path::to_path_buf)
+}
+
+/// Show the native `IFileOpenDialog` folder picker owned by `owner_hwnd`.
+/// Must be called on the owning UI thread: `Show(hwnd)` runs the standard Win32
+/// modal message loop, keeping the dialog above the installer window.
+pub fn pick_folder(owner_hwnd: isize, initial: &Path, zh: bool) -> Option<PathBuf> {
     let description = if zh {
         "选择 OmniRec 安装目录"
     } else {
         "Choose OmniRec install folder"
     };
-    let script = r#"
-[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
-Add-Type -AssemblyName System.Windows.Forms
-$dlg = New-Object System.Windows.Forms.FolderBrowserDialog
-$dlg.Description = $env:OMNIREC_BROWSE_TITLE
-$dlg.ShowNewFolderButton = $true
-$init = $env:OMNIREC_INIT_DIR
-while ($init -and -not (Test-Path -LiteralPath $init)) {
-  $parent = Split-Path -Path $init -Parent
-  if ($parent -eq $init) { break }
-  $init = $parent
-}
-if ($init -and (Test-Path -LiteralPath $init)) {
-  $dlg.SelectedPath = $init
-}
-if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-  [Console]::Out.Write($dlg.SelectedPath)
-}
-"#;
-    let output = Command::new(powershell_exe())
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-STA",
-            "-Command",
-            script,
-        ])
-        .env("OMNIREC_INIT_DIR", initial)
-        .env("OMNIREC_BROWSE_TITLE", description)
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let chosen = crate::install::sanitize_dir_input(&String::from_utf8_lossy(&output.stdout));
-    if chosen.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(chosen))
+    let _com = init_com().ok()?;
+    let dialog = create_com_instance(&CLSID_FILE_OPEN_DIALOG, &IID_IFILE_OPEN_DIALOG).ok()?;
+    unsafe {
+        let dialog_vtbl = *(dialog.0 as *const *const IFileOpenDialogVtbl);
+        let dialog_vtbl = &*dialog_vtbl;
+
+        let mut options = 0u32;
+        let _ = (dialog_vtbl.get_options)(dialog.0, &mut options);
+        options |= FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
+        let _ = (dialog_vtbl.set_options)(dialog.0, options);
+        let title = to_wide(description);
+        let _ = (dialog_vtbl.set_title)(dialog.0, title.as_ptr());
+
+        if let Some(initial_dir) = nearest_existing_dir(initial) {
+            let wide = path_to_wide(&initial_dir);
+            let mut folder: *mut c_void = std::ptr::null_mut();
+            let hr = SHCreateItemFromParsingName(
+                wide.as_ptr(),
+                std::ptr::null_mut(),
+                &IID_ISHELL_ITEM,
+                &mut folder,
+            );
+            if hr >= 0 && !folder.is_null() {
+                let folder = ComPtr(folder);
+                let _ = (dialog_vtbl.set_folder)(dialog.0, folder.0);
+            }
+        }
+
+        let show_hr = (dialog_vtbl.show)(dialog.0, owner_hwnd as HWND);
+        if show_hr < 0 {
+            return None;
+        }
+        let mut result: *mut c_void = std::ptr::null_mut();
+        if (dialog_vtbl.get_result)(dialog.0, &mut result) < 0 || result.is_null() {
+            return None;
+        }
+        let result = ComPtr(result);
+        let item_vtbl = *(result.0 as *const *const IShellItemVtbl);
+        let item_vtbl = &*item_vtbl;
+        let mut display_name: *mut u16 = std::ptr::null_mut();
+        let hr = (item_vtbl.get_display_name)(result.0, SIGDN_FILESYSPATH, &mut display_name);
+        if hr < 0 || display_name.is_null() {
+            return None;
+        }
+        let raw_name = take_com_wide_string(display_name);
+        let cleaned = crate::install::sanitize_dir_input(&raw_name);
+        if cleaned.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(cleaned))
+        }
     }
 }
 
@@ -289,152 +554,146 @@ pub fn operation_lock() -> Result<OwnedHandle, String> {
     }
 }
 
-// Resolve shortcut locations identically during installation and removal, including redirected desktops.
-// Uses native Unicode COM IShellLinkW + IPersistFile instead of WScript.Shell, which rejects non-ACP
-// Unicode paths (e.g., CJK install paths on English Windows) with E_INVALIDARG.
-fn shortcut_command(
-    exe: &Path,
-    desktop: bool,
-    staged: &Path,
-    script: &str,
-) -> Result<String, String> {
-    let common = r#"
-$ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-using System.Runtime.InteropServices.ComTypes;
-using System.Text;
-
-public static class OmniRecShellLink {
-    [ComImport]
-    [Guid("00021401-0000-0000-C000-000000000046")]
-    private class ShellLink {}
-
-    [ComImport]
-    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    [Guid("000214F9-0000-0000-C000-000000000046")]
-    private interface IShellLinkW {
-        void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszFile, int cchMaxPath, IntPtr pfd, uint fFlags);
-        void GetIDList(out IntPtr ppidl);
-        void SetIDList(IntPtr pidl);
-        void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszName, int cchMaxName);
-        void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string pszName);
-        void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszDir, int cchMaxPath);
-        void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string pszDir);
-        void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszArgs, int cchMaxPath);
-        void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string pszArgs);
-        void GetHotkey(out ushort pwHotkey);
-        void SetHotkey(ushort wHotkey);
-        void GetShowCmd(out int piShowCmd);
-        void SetShowCmd(int iShowCmd);
-        void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszIconPath, int cchIconPath, out int piIcon);
-        void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string pszIconPath, int iIcon);
-        void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string pszPathRel, uint dwReserved);
-        void Resolve(IntPtr hwnd, uint fFlags);
-        void SetPath([MarshalAs(UnmanagedType.LPWStr)] string pszFile);
+// Resolve shortcut locations identically during installation and removal, including redirected
+// desktops and APPDATA overrides used by isolated upgrade smoke tests.
+fn known_folder_path(id: &GUID) -> Option<PathBuf> {
+    let mut raw: *mut u16 = std::ptr::null_mut();
+    let hr = unsafe {
+        windows_sys::Win32::UI::Shell::SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut raw)
+    };
+    if hr < 0 || raw.is_null() {
+        return None;
     }
-
-    public static void Create(string lnkPath, string targetPath, string workingDir, string description) {
-        var link = (IShellLinkW)new ShellLink();
-        try {
-            link.SetPath(targetPath);
-            link.SetWorkingDirectory(workingDir);
-            link.SetIconLocation(targetPath, 0);
-            link.SetDescription(description);
-            ((IPersistFile)link).Save(lnkPath, true);
-        } finally {
-            Marshal.ReleaseComObject(link);
-        }
-    }
-
-    public static string GetTarget(string lnkPath) {
-        var link = (IShellLinkW)new ShellLink();
-        try {
-            ((IPersistFile)link).Load(lnkPath, 0);
-            var sb = new StringBuilder(4096);
-            link.GetPath(sb, sb.Capacity, IntPtr.Zero, 0);
-            if (sb.Length == 0) {
-                link.GetPath(sb, sb.Capacity, IntPtr.Zero, 4);
-            }
-            return sb.ToString();
-        } finally {
-            Marshal.ReleaseComObject(link);
-        }
+    let text = take_com_wide_string(raw);
+    if text.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(text))
     }
 }
-'@
-$folders = @(Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs')
-if ($env:OMNIREC_DESKTOP -eq '1') {
-    $desk = [Environment]::GetFolderPath('DesktopDirectory')
-    if ($desk) { $folders += $desk }
-}
-$paths = @($folders | ForEach-Object { Join-Path $_ 'OmniRec.lnk' })
-"#;
-    let output = Command::new(powershell_exe())
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-STA",
-            "-Command",
-            &format!("{common}\n{script}"),
-        ])
-        .env("OMNIREC_STAGED_LINK", staged)
-        .env("OMNIREC_EXE", exe)
-        .env("OMNIREC_DESKTOP", if desktop { "1" } else { "0" })
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err(format!(
-            "快捷方式操作失败：{}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+
+fn shortcut_paths(desktop: bool) -> Vec<PathBuf> {
+    let appdata = std::env::var_os("APPDATA");
+    let programs_fallback = if appdata.as_deref().is_none_or(|value| value.is_empty()) {
+        known_folder_path(&FOLDERID_PROGRAMS)
+    } else {
+        None
+    };
+    let desktop_dir = if desktop {
+        known_folder_path(&FOLDERID_DESKTOP)
+    } else {
+        None
+    };
+    crate::win_logic::resolve_shortcut_paths(
+        desktop,
+        appdata.as_deref(),
+        programs_fallback.as_deref(),
+        desktop_dir.as_deref(),
+    )
 }
 
+fn create_shell_link() -> Result<(ComPtr, ComPtr), String> {
+    let link = create_com_instance(&CLSID_SHELL_LINK, &IID_ISHELL_LINK_W)
+        .map_err(|hr| format!("创建快捷方式 COM 对象失败（HRESULT {hr:#x}）"))?;
+    let persist = query_interface(link.0, &IID_IPERSIST_FILE)
+        .map_err(|hr| format!("获取 IPersistFile 接口失败（HRESULT {hr:#x}）"))?;
+    Ok((link, persist))
+}
+
+/// Create the staged `.lnk` with native Unicode COM `IShellLinkW` + `IPersistFile`
+/// (no PowerShell/C# compilation, so it also works in Constrained Language Mode).
 pub fn stage_shortcut(exe: &Path, desktop: bool, staging: &Path) -> Result<Vec<PathBuf>, String> {
-    // IShellLinkW + IPersistFile saves a full-Unicode .lnk without WScript.Shell's ANSI codepage limits.
+    let _com = init_com().map_err(|hr| format!("初始化 COM 失败（HRESULT {hr:#x}）"))?;
+    let (link, persist) = create_shell_link()?;
+    let exe_wide = path_to_wide(exe);
+    let working_wide = path_to_wide(exe.parent().unwrap_or_else(|| Path::new("")));
+    let description = to_wide("OmniRec Live Recording Studio");
     let staged = staging.join("OmniRec.lnk");
-    let script = r#"
-[OmniRecShellLink]::Create(
-    $env:OMNIREC_STAGED_LINK,
-    $env:OMNIREC_EXE,
-    [IO.Path]::GetDirectoryName($env:OMNIREC_EXE),
-    'OmniRec Live Recording Studio'
-)
-ConvertTo-Json -Compress -InputObject $paths
-"#;
-    let json = shortcut_command(exe, desktop, &staged, script)?;
-    serde_json::from_str(&json).map_err(|e| format!("读取快捷方式目录失败：{e}"))
+    let staged_wide = path_to_wide(&staged);
+    unsafe {
+        let link_vtbl = *(link.0 as *const *const IShellLinkWVtbl);
+        let link_vtbl = &*link_vtbl;
+        let persist_vtbl = *(persist.0 as *const *const IPersistFileVtbl);
+        let persist_vtbl = &*persist_vtbl;
+        let hr = (link_vtbl.set_path)(link.0, exe_wide.as_ptr());
+        if hr < 0 {
+            return Err(format!("设置快捷方式目标失败（HRESULT {hr:#x}）"));
+        }
+        let hr = (link_vtbl.set_working_directory)(link.0, working_wide.as_ptr());
+        if hr < 0 {
+            return Err(format!("设置快捷方式工作目录失败（HRESULT {hr:#x}）"));
+        }
+        let hr = (link_vtbl.set_icon_location)(link.0, exe_wide.as_ptr(), 0);
+        if hr < 0 {
+            return Err(format!("设置快捷方式图标失败（HRESULT {hr:#x}）"));
+        }
+        let hr = (link_vtbl.set_description)(link.0, description.as_ptr());
+        if hr < 0 {
+            return Err(format!("设置快捷方式描述失败（HRESULT {hr:#x}）"));
+        }
+        let hr = (persist_vtbl.save)(persist.0, staged_wide.as_ptr(), 1);
+        if hr < 0 {
+            return Err(format!("保存快捷方式失败（HRESULT {hr:#x}）"));
+        }
+    }
+    Ok(shortcut_paths(desktop))
+}
+
+fn read_shortcut_target(path: &Path) -> Option<String> {
+    let (link, persist) = create_shell_link().ok()?;
+    let path_wide = path_to_wide(path);
+    unsafe {
+        let persist_vtbl = *(persist.0 as *const *const IPersistFileVtbl);
+        let persist_vtbl = &*persist_vtbl;
+        if (persist_vtbl.load)(persist.0, path_wide.as_ptr(), STGM_READ) < 0 {
+            return None;
+        }
+        let link_vtbl = *(link.0 as *const *const IShellLinkWVtbl);
+        let link_vtbl = &*link_vtbl;
+        let mut buffer = vec![0u16; 32768];
+        let mut hr = (link_vtbl.get_path)(
+            link.0,
+            buffer.as_mut_ptr(),
+            buffer.len() as i32,
+            std::ptr::null_mut(),
+            0,
+        );
+        if hr < 0 || buffer[0] == 0 {
+            buffer.fill(0);
+            hr = (link_vtbl.get_path)(
+                link.0,
+                buffer.as_mut_ptr(),
+                buffer.len() as i32,
+                std::ptr::null_mut(),
+                SLGP_RAWPATH,
+            );
+        }
+        if hr < 0 {
+            return None;
+        }
+        let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+        if len == 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buffer[..len]))
+    }
 }
 
 pub fn remove_shortcuts(exe: &Path) -> Result<(), String> {
-    shortcut_command(
-        exe,
-        true,
-        Path::new(""),
-        r#"
-$expected = [IO.Path]::GetFullPath($env:OMNIREC_EXE)
-foreach ($path in $paths) {
-    if (Test-Path -LiteralPath $path -PathType Leaf) {
-        try {
-            $target = [OmniRecShellLink]::GetTarget($path)
-            if ($target -and [string]::Equals([IO.Path]::GetFullPath($target), $expected, [StringComparison]::OrdinalIgnoreCase)) {
-                Remove-Item -LiteralPath $path
-            }
-        } catch {
-            $null = $_
+    let _com = init_com().map_err(|hr| format!("初始化 COM 失败（HRESULT {hr:#x}）"))?;
+    let expected = exe.to_string_lossy();
+    for path in shortcut_paths(true) {
+        if !path.is_file() {
+            continue;
+        }
+        let Some(target) = read_shortcut_target(&path) else {
+            continue;
+        };
+        if crate::win_logic::shortcut_target_matches(&target, &expected) {
+            let _ = std::fs::remove_file(&path);
         }
     }
-}
-exit 0
-"#,
-    )
-    .map(|_| ())
+    Ok(())
 }
 
 pub fn write_uninstall_registry(

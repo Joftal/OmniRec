@@ -40,6 +40,7 @@ import {
 import { suspendViews } from "./lib/viewLifecycle";
 import { useNotify } from "./lib/notify";
 import { applyTheme, watchSystemTheme, type ThemeMode } from "./lib/theme";
+import { isLatestRequestSeq, nextRequestSeq } from "./lib/requestSequence";
 import { ThemeSwitch, type Theme, type ThemeSwitchVariant } from "@/components/arc/theme-switch/theme-switch";
 
 const loadWatchPage = () => import("./features/watch/WatchPage");
@@ -74,6 +75,7 @@ export default function App() {
   const notify = useNotify();
   // 观看页全屏时收起顶栏，把整块窗口让给画面。
   const [immersive, setImmersive] = useState(false);
+  const persistSeq = useRef(0);
   const [theme, setTheme] = useState<ThemeMode>("light");
   // 实际生效的明暗（theme=system 时取系统值），顶栏的 ThemeSwitch 只看这个。
   const [appearance, setAppearance] = useState<Theme>("light");
@@ -325,10 +327,15 @@ export default function App() {
 
   const persist = (patch: Preferences) => {
     if (!isTauri()) return;
+    const seq = nextRequestSeq(persistSeq);
     void settingsPreferences(patch).then((saved) => {
+      // 连点语言/主题时只认最后一次请求的响应，避免旧回包把界面拉回旧值。
+      if (!isLatestRequestSeq(persistSeq, seq)) return;
       notifyRef.current = saved;
       if (patch.language) setLanguagePreference(saved.language as Language | "system");
-    }).catch((err) => notify.error(err));
+    }).catch((err) => {
+      if (isLatestRequestSeq(persistSeq, seq)) notify.error(err);
+    });
   };
 
   // 顶栏语言切换也写回设置，免得重启后被设置里的旧值覆盖。

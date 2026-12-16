@@ -55,6 +55,8 @@ const SplitStage = forwardRef<SplitStageHandle, Props>(function SplitStage(
     start: number;
     ratio: number;
     avail: number;
+    aLeaves: number;
+    bLeaves: number;
   } | null>(null);
 
   useEffect(() => {
@@ -97,29 +99,34 @@ const SplitStage = forwardRef<SplitStageHandle, Props>(function SplitStage(
 
   const startDragDivider = (
     event: React.PointerEvent<HTMLDivElement>,
-    path: string,
-    dir: "row" | "col",
-    ratio: number,
-    avail: number,
+    divider: Divider,
   ) => {
     event.preventDefault();
     event.stopPropagation();
     event.currentTarget.setPointerCapture(event.pointerId);
     dragRef.current = {
-      path,
-      dir,
-      start: dir === "row" ? event.clientX : event.clientY,
-      ratio,
-      avail,
+      path: divider.path,
+      dir: divider.dir,
+      start: divider.dir === "row" ? event.clientX : event.clientY,
+      ratio: divider.ratio,
+      avail: divider.avail,
+      aLeaves: divider.aLeaves,
+      bLeaves: divider.bLeaves,
     };
-    setDragging(path);
+    setDragging(divider.path);
   };
 
   const moveDivider = (event: React.PointerEvent<HTMLDivElement>) => {
     const drag = dragRef.current;
     if (!drag) return;
     const delta = (drag.dir === "row" ? event.clientX : event.clientY) - drag.start;
-    const ratio = clampRatio(drag.ratio + (drag.avail > 0 ? delta / drag.avail : 0), drag.dir, drag.avail);
+    const ratio = clampRatio(
+      drag.ratio + (drag.avail > 0 ? delta / drag.avail : 0),
+      drag.dir,
+      drag.avail,
+      drag.aLeaves,
+      drag.bLeaves,
+    );
     onTreeChange(updateRatio(treeRef.current, drag.path, ratio), false);
   };
 
@@ -169,9 +176,7 @@ const SplitStage = forwardRef<SplitStageHandle, Props>(function SplitStage(
           key={divider.path}
           role="separator"
           aria-orientation={divider.dir === "row" ? "vertical" : "horizontal"}
-          onPointerDown={(event) =>
-            startDragDivider(event, divider.path, divider.dir, divider.ratio, divider.avail)
-          }
+          onPointerDown={(event) => startDragDivider(event, divider)}
           onPointerMove={moveDivider}
           onPointerUp={endDivider}
           onPointerCancel={endDivider}

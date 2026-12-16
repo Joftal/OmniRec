@@ -111,6 +111,25 @@ fn upgrade_short_url_https(raw: &str) -> String {
     trimmed.to_string()
 }
 
+/// 从 webcast.amemv.com 分享链接提取 web_rid：优先查询参数，其次纯数字尾段。
+fn amemv_rid(url: &Url) -> Option<String> {
+    for key in ["web_rid", "rid", "room_id"] {
+        if let Some(value) = url
+            .query_pairs()
+            .find_map(|(name, value)| (name == key).then(|| value.into_owned()))
+        {
+            let value = value.trim();
+            if is_web_rid(value) {
+                return Some(value.to_string());
+            }
+        }
+    }
+    url.path_segments()?
+        .rfind(|part| !part.is_empty())
+        .filter(|part| is_web_rid(part))
+        .map(str::to_owned)
+}
+
 pub struct DouyinAdapter;
 
 impl DouyinAdapter {
@@ -141,7 +160,7 @@ impl DouyinAdapter {
             .send()
             .await
             .map_err(|err| PlatformError::Network(http::request_error(&target_url, err)))?;
-        check_access_status(response.status().as_u16())?;
+        check_short_link_status(response.status().as_u16())?;
         let final_url = response.url().clone();
         let rid = redirected_web_rid(&final_url);
         rid.ok_or_else(|| PlatformError::RoomNotFound(format!("抖音房间 {}", room.input)))
@@ -265,7 +284,9 @@ impl PlatformAdapter for DouyinAdapter {
 
     fn matches(&self, url: &Url) -> bool {
         url.host_str()
-            .map(|host| host == "douyin.com" || host.ends_with(".douyin.com"))
+            .map(|host| {
+                host == "douyin.com" || host.ends_with(".douyin.com") || host == "webcast.amemv.com"
+            })
             .unwrap_or(false)
     }
 
@@ -653,7 +674,22 @@ fn check_access_status(code: u16) -> Result<(), PlatformError> {
     Ok(())
 }
 
+/// 短链跳转上游 5xx 是临时故障，必须报上游错误而不是误判「房间不存在」。
+fn check_short_link_status(code: u16) -> Result<(), PlatformError> {
+    check_access_status(code)?;
+    if code >= 500 {
+        return Err(PlatformError::Upstream {
+            code: i64::from(code),
+            message: format!("抖音短链跳转上游暂时异常（HTTP {code}）"),
+        });
+    }
+    Ok(())
+}
+
 fn redirected_web_rid(url: &url::Url) -> Option<String> {
+    if url.host_str() == Some("webcast.amemv.com") {
+        return amemv_rid(url);
+    }
     if !matches!(
         url.host_str(),
         Some("live.douyin.com" | "www.douyin.com" | "douyin.com")
@@ -677,7 +713,8 @@ fn extract_room_key(input: &str) -> Option<String> {
     }
     if let Some(rest) = trimmed.strip_prefix("douyin:") {
         let rest = rest.trim();
-        return allowed_rid(rest).then(|| rest.to_string());
+        // 显式前缀只接受纯数字 web_rid，拒绝 douyin:abc 生成非法 URL。
+        return is_web_rid(rest).then(|| rest.to_string());
     }
     if is_web_rid(trimmed) {
         return Some(trimmed.to_string());
@@ -685,6 +722,13 @@ fn extract_room_key(input: &str) -> Option<String> {
 
     let url = Url::parse(trimmed).ok()?;
     let host = url.host_str()?;
+    if host == "webcast.amemv.com" {
+        if let Some(rid) = amemv_rid(&url) {
+            return Some(rid);
+        }
+        let segment = url.path_segments()?.rfind(|part| !part.is_empty())?;
+        return allowed_rid(segment).then(|| segment.to_string());
+    }
     if !(host == "douyin.com" || host.ends_with(".douyin.com")) {
         return None;
     }
@@ -732,6 +776,19 @@ fn name_for_key(key: &str) -> &'static str {
         "ld" => "标清",
         "md" => "极速",
         _ => "未知",
+    }
+}
+
+/// 已知清晰度等级：origin > uhd > hd > sd > ld > md；未知合成 qn 返回 None。
+fn known_quality_rank(qn: u32) -> Option<u8> {
+    match qn {
+        10_000 => Some(6),
+        400 => Some(5),
+        250 => Some(4),
+        150 => Some(3),
+        80 => Some(2),
+        79 => Some(1),
+        _ => None,
     }
 }
 
@@ -863,10 +920,11 @@ fn collect_qualities(stream: &StreamUrl) -> Vec<Quality> {
     }
 
     qualities.sort_by(|left, right| {
-        right
-            .qn
-            .cmp(&left.qn)
+        known_quality_rank(right.qn)
+            .unwrap_or(0)
+            .cmp(&known_quality_rank(left.qn).unwrap_or(0))
             .then_with(|| right.bitrate_kbps.cmp(&left.bitrate_kbps))
+            .then_with(|| right.qn.cmp(&left.qn))
     });
     qualities
 }
@@ -897,9 +955,15 @@ fn quality_infos(qualities: &[Quality]) -> Vec<QualityInfo> {
             }
         }
     }
-    let mut infos: Vec<QualityInfo> = map.into_values().map(|(_, info)| info).collect();
-    infos.sort_by_key(|info| std::cmp::Reverse(info.qn));
-    infos
+    let mut infos: Vec<(u32, QualityInfo)> = map.into_values().collect();
+    infos.sort_by(|(left_bit, left), (right_bit, right)| {
+        known_quality_rank(right.qn)
+            .unwrap_or(0)
+            .cmp(&known_quality_rank(left.qn).unwrap_or(0))
+            .then_with(|| right_bit.cmp(left_bit))
+            .then_with(|| right.qn.cmp(&left.qn))
+    });
+    infos.into_iter().map(|(_, info)| info).collect()
 }
 
 fn parse_resolution(text: &str) -> (Option<u32>, Option<u32>) {
@@ -921,15 +985,64 @@ fn parse_codec(text: &str) -> Codec {
     }
 }
 
-/// 选档：qn=0 视为自动（按码率与清晰度等级综合取最高），否则取 qn 最接近的档位。
+/// 自动/40000「最高可用」选最高画质：已知清晰度按 origin > uhd > hd > sd > ld > md；
+/// 未知 sdk_key 只有在真实码率高于全部已知档时才能胜出，避免 2000..8999 的合成 qn
+/// 比 uhd(400) 更接近 40000 而被误选。
+fn highest_quality(qualities: &[Quality]) -> Option<&Quality> {
+    let mut best_known: Option<&Quality> = None;
+    let mut max_known_bitrate = 0u32;
+    let mut best_unknown: Option<&Quality> = None;
+    for quality in qualities.iter().filter(|quality| quality.qn != 0) {
+        if let Some(rank) = known_quality_rank(quality.qn) {
+            max_known_bitrate = max_known_bitrate.max(quality.bitrate_kbps);
+            best_known = match best_known {
+                None => Some(quality),
+                Some(current) => {
+                    let current_rank = known_quality_rank(current.qn).unwrap_or(0);
+                    let better = rank > current_rank
+                        || (rank == current_rank
+                            && (quality.bitrate_kbps > current.bitrate_kbps
+                                || (quality.bitrate_kbps == current.bitrate_kbps
+                                    && quality.qn > current.qn)));
+                    Some(if better { quality } else { current })
+                }
+            };
+        } else {
+            best_unknown = match best_unknown {
+                None => Some(quality),
+                Some(current) => {
+                    let better = quality.bitrate_kbps > current.bitrate_kbps
+                        || (quality.bitrate_kbps == current.bitrate_kbps
+                            && quality.qn > current.qn);
+                    Some(if better { quality } else { current })
+                }
+            };
+        }
+    }
+    match (best_known, best_unknown) {
+        (Some(known), Some(unknown)) => {
+            if max_known_bitrate > 0 && unknown.bitrate_kbps > max_known_bitrate {
+                Some(unknown)
+            } else {
+                Some(known)
+            }
+        }
+        (Some(known), None) => Some(known),
+        (None, Some(unknown)) => Some(unknown),
+        (None, None) => qualities
+            .iter()
+            .max_by_key(|quality| (quality.bitrate_kbps, quality.qn)),
+    }
+}
+
+/// 选档：qn=0 或 40000（最高可用哨兵）按已知清晰度序/真实码率选最高，
+/// 其余取 qn 最接近的档位。
 fn pick_quality(qualities: &[Quality], qn: u32) -> Option<&Quality> {
     if qualities.is_empty() {
         return None;
     }
-    if qn == 0 {
-        return qualities
-            .iter()
-            .max_by_key(|quality| (quality.bitrate_kbps, quality.qn));
+    if qn == 0 || qn == 40_000 {
+        return highest_quality(qualities);
     }
     let mut best: Option<&Quality> = None;
     for quality in qualities {
@@ -1083,6 +1196,56 @@ mod tests {
 
         assert!(adapter.resolve("https://www.bilibili.com/1").is_none());
         assert!(adapter.resolve("").is_none());
+
+        assert!(
+            adapter.resolve("douyin:abc").is_none(),
+            "非数字 douyin: 前缀必须拒绝"
+        );
+        assert!(adapter.resolve("douyin:123x").is_none());
+        assert_eq!(
+            adapter.resolve("douyin:734977595361").unwrap().room_key,
+            "734977595361"
+        );
+
+        let webcast_path = adapter
+            .resolve("https://webcast.amemv.com/douyinlive/gameplay/734977595361?is_x=1")
+            .expect("webcast 分享链接尾段应能提取房间号");
+        assert_eq!(webcast_path.room_key, "734977595361");
+        assert_eq!(
+            webcast_path.canonical_url,
+            "https://live.douyin.com/734977595361"
+        );
+
+        let webcast_query = adapter
+            .resolve("https://webcast.amemv.com/share/info?web_rid=734977595361")
+            .expect("webcast 分享链接查询参数应能提取房间号");
+        assert_eq!(webcast_query.room_key, "734977595361");
+
+        let webcast_short = adapter
+            .resolve("https://webcast.amemv.com/share/AbCdEf")
+            .expect("webcast 短链应保留短链跳转链");
+        assert_eq!(
+            webcast_short.canonical_url,
+            "https://webcast.amemv.com/share/AbCdEf"
+        );
+        assert!(!is_web_rid(&webcast_short.room_key));
+        assert!(adapter.resolve("https://webcast.amemv.com/").is_none());
+    }
+
+    #[test]
+    fn short_link_upstream_failures_are_not_reported_as_room_not_found() {
+        for code in [500, 502, 503] {
+            let err = check_short_link_status(code).expect_err("5xx 应返回上游错误");
+            assert!(
+                matches!(err, PlatformError::Upstream { code: err_code, .. } if err_code == i64::from(code)),
+                "HTTP {code} 不能误报 RoomNotFound: {err}"
+            );
+            assert!(!matches!(err, PlatformError::RoomNotFound(_)));
+        }
+        assert!(check_short_link_status(200).is_ok());
+        assert!(check_short_link_status(404).is_ok(), "404 交给落点解析判断");
+        assert!(check_access_status(412).unwrap_err().is_rate_limited());
+        assert!(check_short_link_status(429).unwrap_err().is_rate_limited());
     }
 
     #[test]
@@ -1302,6 +1465,44 @@ mod tests {
         assert!(qualities.iter().all(|q| q.bitrate_kbps == 0));
         let picked = pick_quality(&qualities, 0).expect("应选中最高档");
         assert_eq!(picked.qn, 400, "0 码率并列时应优先高 qn 而非最后一项 SD1");
+    }
+
+    #[test]
+    fn pick_quality_40000_prefers_uhd_over_low_bitrate_synthetic_key() {
+        let quality = |key: &str, qn: u32, bitrate: u32| Quality {
+            key: key.to_string(),
+            name: key.to_string(),
+            qn,
+            bitrate_kbps: bitrate,
+            width: Some(1920),
+            height: Some(1080),
+            fps: Some(30.0),
+            codec: Codec::H264,
+            flv: Some(format!("https://example.com/{key}.flv")),
+            hls: None,
+        };
+        let synthetic = synthetic_qn("low_test");
+        let qualities = vec![
+            quality("uhd", 400, 6000),
+            quality("low_test", synthetic, 800),
+        ];
+        assert!((2000..9000).contains(&synthetic));
+        let picked = pick_quality(&qualities, 40_000).expect("应选出最高可用档位");
+        assert_eq!(
+            picked.key, "uhd",
+            "未知低码率合成 qn 不能比 uhd(400) 更接近 40000"
+        );
+        let auto = pick_quality(&qualities, 0).expect("自动选档");
+        assert_eq!(auto.key, "uhd");
+        let infos = quality_infos(&qualities);
+        assert_eq!(infos[0].qn, 400, "低码率未知档不能排到蓝光上面");
+
+        // 未知 sdk_key 确有高于全部已知档的真实码率时才允许胜出。
+        let high_unknown = vec![
+            quality("uhd", 400, 6000),
+            quality("low_test", synthetic, 12_000),
+        ];
+        assert_eq!(pick_quality(&high_unknown, 40_000).unwrap().key, "low_test");
     }
 
     #[test]

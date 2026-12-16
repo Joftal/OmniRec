@@ -129,6 +129,64 @@ pub fn default_install_dir() -> PathBuf {
     PathBuf::from("omnirec")
 }
 
+/// Microsoft Cloud Files / OneDrive reparse tags (base tag `IO_REPARSE_TAG_CLOUD`
+/// and its `CLOUD_0`..`CLOUD_F` variants share the same masked value).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const IO_REPARSE_TAG_ONEDRIVE: u32 = 0x8000_0021;
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_cloud_files_reparse_tag(tag: u32) -> bool {
+    (tag & 0xFFFF_0FFF) == IO_REPARSE_TAG_CLOUD
+}
+
+/// Allow only Microsoft Cloud Files / OneDrive reparse tags under an install
+/// path. Symlinks, junctions/mount points and unknown reparse points stay blocked.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_allowed_install_reparse_tag(tag: u32) -> bool {
+    is_cloud_files_reparse_tag(tag) || tag == IO_REPARSE_TAG_ONEDRIVE
+}
+
+/// `FindFirstFileW` rejects paths ending with a backslash unless it is a drive root.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn strip_find_first_file_trailing_separator(wide: &mut Vec<u16>) {
+    let is_drive_root = wide.len() == 3
+        && u8::try_from(wide[0]).is_ok_and(|byte| byte.is_ascii_alphabetic())
+        && wide[1] == u16::from(b':')
+        && wide[2] == u16::from(b'\\');
+    if !is_drive_root {
+        while wide.last() == Some(&u16::from(b'\\')) {
+            wide.pop();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn find_first_file_wide(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    strip_find_first_file_trailing_separator(&mut wide);
+    wide.push(0);
+    wide
+}
+
+#[cfg(windows)]
+fn read_reparse_tag(path: &Path) -> Option<u32> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
+
+    let wide = find_first_file_wide(path);
+    let mut data = WIN32_FIND_DATAW::default();
+    let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    unsafe { FindClose(handle) };
+    Some(data.dwReserved0)
+}
+
 /// Validate that a chosen install path is safe (absolute, non-root, non-system).
 pub fn validate_install_dir(raw: &str) -> Result<PathBuf, String> {
     let trimmed = sanitize_dir_input(raw);
@@ -191,7 +249,11 @@ pub fn validate_install_dir(raw: &str) -> Result<PathBuf, String> {
         use std::os::windows::fs::MetadataExt;
         match ancestor.symlink_metadata() {
             Ok(meta) if meta.file_attributes() & 0x400 != 0 => {
-                return Err("安装目录包含重解析点".into())
+                let allowed =
+                    read_reparse_tag(ancestor).is_some_and(is_allowed_install_reparse_tag);
+                if !allowed {
+                    return Err("安装目录包含重解析点".into());
+                }
             }
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                 return Err(error.to_string())
@@ -640,6 +702,54 @@ mod tests {
             check_target_dir_policy(&nonempty, None),
             Err(TargetDirError::NonEmpty)
         ));
+    }
+
+    #[test]
+    fn install_reparse_tag_whitelist_allows_cloud_files_and_rejects_links() {
+        assert!(is_cloud_files_reparse_tag(0x9000_001A));
+        assert!(is_cloud_files_reparse_tag(0x9000_101A));
+        assert!(is_cloud_files_reparse_tag(0x9000_F01A));
+        assert!(is_allowed_install_reparse_tag(0x9000_001A));
+        for nibble in 1..=0xF {
+            assert!(
+                is_allowed_install_reparse_tag(0x9000_001A | (nibble << 12)),
+                "CLOUD_{nibble:X} must be allowed"
+            );
+        }
+        assert!(is_allowed_install_reparse_tag(IO_REPARSE_TAG_ONEDRIVE));
+        assert!(is_allowed_install_reparse_tag(0x8000_0021));
+        assert!(!is_cloud_files_reparse_tag(0x8000_0021));
+        for rejected in [
+            0xA000_000C, // IO_REPARSE_TAG_SYMLINK
+            0xA000_0003, // IO_REPARSE_TAG_MOUNT_POINT
+            0x9000_001B, // not a cloud-files pattern match
+            0x9000_FF1A,
+            0x8000_0000,
+            0,
+        ] {
+            assert!(
+                !is_allowed_install_reparse_tag(rejected),
+                "tag {rejected:#010x} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn find_first_file_path_strips_trailing_backslashes_except_drive_roots() {
+        let mut directory: Vec<u16> = r"C:\Users\alice\omnirec\\".encode_utf16().collect();
+        strip_find_first_file_trailing_separator(&mut directory);
+        assert_eq!(
+            String::from_utf16(&directory).unwrap(),
+            r"C:\Users\alice\omnirec"
+        );
+
+        let mut drive_root: Vec<u16> = r"C:\".encode_utf16().collect();
+        strip_find_first_file_trailing_separator(&mut drive_root);
+        assert_eq!(String::from_utf16(&drive_root).unwrap(), r"C:\");
+
+        let mut unc: Vec<u16> = r"\\server\share\".encode_utf16().collect();
+        strip_find_first_file_trailing_separator(&mut unc);
+        assert_eq!(String::from_utf16(&unc).unwrap(), r"\\server\share");
     }
 
     #[test]

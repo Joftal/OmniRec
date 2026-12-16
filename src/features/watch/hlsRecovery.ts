@@ -50,3 +50,100 @@ export function computeInitialStartPosition(
   }
   return 0;
 }
+
+export type PlaybackWatchdogState = {
+  /** 上一次观察到的 currentTime；首片未就绪时保持 -1。 */
+  lastTime: number;
+  stalls: number;
+  stableTicks: number;
+};
+
+export type PlaybackWatchdogSample = {
+  /** 清单/元数据是否已解析成功；解析前 readyState 低属正常加载。 */
+  manifestReady: boolean;
+  readyState: number;
+  paused: boolean;
+  seeking: boolean;
+  currentTime: number;
+  /** startPlayback 正在等待 play() 兑现。 */
+  starting: boolean;
+  /** 调用方要求恢复暂停态（例如回放恢复），不应把首帧未就绪当成卡死。 */
+  startPaused: boolean;
+};
+
+export type PlaybackWatchdogAction = "idle" | "nudge" | "reload";
+
+export type PlaybackWatchdogStep = {
+  state: PlaybackWatchdogState;
+  action: PlaybackWatchdogAction;
+  /** 连续稳定前进达到 5 拍，调用方可重置恢复预算。 */
+  healthy: boolean;
+  awaitingFirstFrame: boolean;
+};
+
+export const PLAYBACK_WATCHDOG_TICKS = {
+  nudge: 2,
+  reload: 6,
+  heal: 5,
+} as const;
+
+/**
+ * 推进一次播放看门狗：
+ * - 清单解析成功后若长时间停在 readyState < 2（首片/首帧未就绪、无法进入播放），
+ *   也累计卡死拍数并触发 nudge/reload，而不是只在已开始播放后才生效；
+ * - 正常播放时 progress 不变累计卡死，连续 5 拍前进视为恢复健康；
+ * - 暂停/seek/正常加载阶段不计卡死。
+ */
+export function stepPlaybackWatchdog(
+  prev: PlaybackWatchdogState,
+  sample: PlaybackWatchdogSample,
+): PlaybackWatchdogStep {
+  if (sample.seeking) {
+    return { state: prev, action: "idle", healthy: false, awaitingFirstFrame: false };
+  }
+  const awaitingFirstFrame =
+    sample.manifestReady &&
+    sample.readyState < 2 &&
+    !sample.startPaused &&
+    (sample.starting || !sample.paused);
+  if (awaitingFirstFrame) {
+    const stalls = prev.stalls + 1;
+    const action =
+      stalls >= PLAYBACK_WATCHDOG_TICKS.reload
+        ? "reload"
+        : stalls === PLAYBACK_WATCHDOG_TICKS.nudge || stalls === PLAYBACK_WATCHDOG_TICKS.nudge * 2
+          ? "nudge"
+          : "idle";
+    return {
+      state: { lastTime: prev.lastTime, stalls, stableTicks: 0 },
+      action,
+      healthy: false,
+      awaitingFirstFrame: true,
+    };
+  }
+  if (sample.paused || sample.readyState < 2) {
+    return { state: prev, action: "idle", healthy: false, awaitingFirstFrame: false };
+  }
+  if (sample.currentTime !== prev.lastTime) {
+    const stableTicks = prev.stableTicks + 1;
+    return {
+      state: { lastTime: sample.currentTime, stalls: 0, stableTicks },
+      action: "idle",
+      healthy: stableTicks >= PLAYBACK_WATCHDOG_TICKS.heal,
+      awaitingFirstFrame: false,
+    };
+  }
+  const stalls = prev.stalls + 1;
+  const action =
+    stalls >= PLAYBACK_WATCHDOG_TICKS.reload
+      ? "reload"
+      : stalls === PLAYBACK_WATCHDOG_TICKS.nudge || stalls === PLAYBACK_WATCHDOG_TICKS.nudge * 2
+        ? "nudge"
+        : "idle";
+  return {
+    state: { lastTime: prev.lastTime, stalls, stableTicks: 0 },
+    action,
+    healthy: false,
+    awaitingFirstFrame: false,
+  };
+}

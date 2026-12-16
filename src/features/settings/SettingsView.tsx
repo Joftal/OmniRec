@@ -48,6 +48,7 @@ import {
 
 import { unsignedSetting } from "./numberInput";
 import { countDeferredSettingChanges } from "./settingsDiff";
+import { invalidateRequestSeq, isLatestRequestSeq, nextRequestSeq } from "../../lib/requestSequence";
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
@@ -501,9 +502,13 @@ export default function SettingsView({
     [notify, settings],
   );
 
+  // 保存/外部同步的单调递增序号：过时的 settingsUpdate 回包不能再把界面拉回旧主题/语言。
+  const saveSeq = useRef(0);
+
   // 顶栏是设置页之外的另一个写入口：它改主题/语言时，把新值同步到本地
   // settings 和 initial，否则保存会把顶栏刚写入的旧值覆盖回去。
   const syncExternal = useCallback((next: Partial<Settings>) => {
+    invalidateRequestSeq(saveSeq);
     setSettings((current) => (current ? { ...current, ...next } : current));
     setInitial((current) => {
       if (!current) return current;
@@ -522,6 +527,7 @@ export default function SettingsView({
     const running = savingRef.current;
     if (running) return running;
     if (!settings || !initial) return Promise.resolve(null);
+    const seq = nextRequestSeq(saveSeq);
     // 撤销要回到「保存前的数据库值」，也就是脏状态基线 initial；settings 里已经是本次修改后的值。
     let previous: Settings;
     try {
@@ -539,6 +545,8 @@ export default function SettingsView({
           return null;
         }
         const result = await settingsUpdate(changed);
+        // 新一次保存或顶栏外改已发生：旧回包直接丢弃，不应用旧状态/语言/回调。
+        if (!isLatestRequestSeq(saveSeq, seq)) return null;
         setSettings((current) => current && { ...result, ...settingsChanges(settings, current) });
         setInitial((current) => JSON.stringify({
           ...result, ...(current ? settingsChanges(previous, JSON.parse(current) as Settings) : {}),
@@ -554,7 +562,7 @@ export default function SettingsView({
         if (!options?.quiet) notify.success(i18n.t("settings.savedAll", { lng: savedLanguage }));
         return Object.fromEntries(Object.keys(changed).map((key) => [key, previous[key as keyof Settings]]));
       } catch (err) {
-        notify.error(err);
+        if (isLatestRequestSeq(saveSeq, seq)) notify.error(err);
         return null;
       } finally {
         setSaving(false);

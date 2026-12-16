@@ -9,6 +9,8 @@ use std::{
 
 const WEBVIEW_MARKER: &str = ".omnirec-webview";
 const WEBVIEW_MARKER_CONTENT: &[u8] = b"OmniRec WebView2 v1";
+const WEBVIEW_REMOVE_ATTEMPTS: usize = 75;
+const WEBVIEW_REMOVE_DELAY: Duration = Duration::from_millis(200);
 
 fn regular(path: &Path, directory: bool) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| {
@@ -34,16 +36,33 @@ fn owned_webview(dir: &Path) -> bool {
 
 fn remove_webview_profile(path: &Path) -> io::Result<()> {
     // WebView2 children can briefly keep profile files open after the app exits.
-    // Retry up to 5 seconds within the uninstall request, then fail loudly if still locked.
+    // Retry up to 15 seconds within the uninstall request, then fail loudly if still locked.
+    remove_webview_profile_with_retries(path, WEBVIEW_REMOVE_ATTEMPTS, WEBVIEW_REMOVE_DELAY)
+}
+
+fn remove_webview_profile_with_retries(
+    path: &Path,
+    max_attempts: usize,
+    delay: Duration,
+) -> io::Result<()> {
+    remove_webview_profile_with(path, max_attempts, delay, |path| fs::remove_dir_all(path))
+}
+
+fn remove_webview_profile_with(
+    path: &Path,
+    max_attempts: usize,
+    delay: Duration,
+    mut remove: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<()> {
     let mut last = None;
-    for attempt in 0..25 {
-        match fs::remove_dir_all(path) {
+    for attempt in 0..max_attempts {
+        match remove(path) {
             Ok(()) => return Ok(()),
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(err) => {
                 last = Some(err);
-                if attempt < 24 {
-                    std::thread::sleep(Duration::from_millis(200));
+                if attempt + 1 < max_attempts && !delay.is_zero() {
+                    std::thread::sleep(delay);
                 }
             }
         }
@@ -652,6 +671,66 @@ mod tests {
         let protected = vec![normalize_compare_path(&missing_clip)];
         clean_runtime(root.path(), Some(&protected)).unwrap();
         assert!(profile.join("State").exists());
+    }
+
+    #[test]
+    fn webview_cleanup_retry_window_is_at_least_fifteen_seconds() {
+        let window_ms = WEBVIEW_REMOVE_ATTEMPTS as u128 * WEBVIEW_REMOVE_DELAY.as_millis();
+        assert!(window_ms >= 15_000, "retry window was {window_ms}ms");
+    }
+
+    #[test]
+    fn webview_cleanup_retries_transient_failures_until_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("EBWebView");
+        fs::create_dir_all(profile.join("Default")).unwrap();
+        fs::write(profile.join("Default/State"), b"locked").unwrap();
+        let mut calls = 0;
+        remove_webview_profile_with(&profile, 5, Duration::from_millis(1), |path| {
+            calls += 1;
+            if calls < 3 {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "still locked",
+                ))
+            } else {
+                fs::remove_dir_all(path)
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 3);
+        assert!(!profile.exists());
+    }
+
+    #[test]
+    fn webview_cleanup_fails_loudly_after_exhausting_retries() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("EBWebView");
+        fs::create_dir_all(&profile).unwrap();
+        let mut calls = 0;
+        let err = remove_webview_profile_with(&profile, 4, Duration::from_millis(1), |_| {
+            calls += 1;
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "still locked",
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(calls, 4);
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn webview_cleanup_handles_missing_and_real_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("EBWebView");
+        remove_webview_profile_with_retries(&missing, 3, Duration::from_millis(1)).unwrap();
+
+        let profile = root.path().join("real-webview");
+        fs::create_dir_all(profile.join("Default")).unwrap();
+        fs::write(profile.join("Default/State"), b"data").unwrap();
+        remove_webview_profile_with_retries(&profile, 3, Duration::from_millis(1)).unwrap();
+        assert!(!profile.exists());
     }
 
     #[test]

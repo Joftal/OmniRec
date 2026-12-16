@@ -94,12 +94,35 @@ fn system_hostname() -> Option<String> {
     }
 }
 
-/// 若已登录 Cookie 自带 `dy_did`，取流签名优先对齐 Cookie 中的 `dy_did`，否则回落本机派生值。
-fn effective_did(fallback: &str) -> String {
-    crate::credential::get("douyu")
-        .and_then(|cookie| crate::credential::value(&cookie, "dy_did").map(str::to_owned))
-        .filter(|v| !v.trim().is_empty())
+/// 取流 did 的纯决策：仅登录态（`is_ok`）才读 Cookie 的 `dy_did`，过期态回落匿名派生值。
+fn effective_did_for(fallback: &str, logged_in: bool, cookie: Option<&str>) -> String {
+    if !logged_in {
+        return fallback.to_string();
+    }
+    cookie
+        .and_then(|cookie| crate::credential::value(cookie, "dy_did").map(str::to_owned))
+        .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| fallback.to_string())
+}
+
+/// 若已登录 Cookie 自带 `dy_did`，取流签名优先对齐 Cookie 中的 `dy_did`，否则回落本机派生值。
+/// 过期态绝不能拿旧 Cookie 的 `dy_did`，否则会与匿名降档后的请求身份不一致。
+fn effective_did(fallback: &str) -> String {
+    if !crate::credential::is_ok("douyu") {
+        return effective_did_for(fallback, false, None);
+    }
+    let cookie = crate::credential::get("douyu");
+    effective_did_for(fallback, true, cookie.as_deref())
+}
+
+/// 候选流请求头统一使用调用方解析出的 `did`（与签名、加密接口同一份）。
+fn candidate_headers(referer: &str, did: &str) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        ("Referer".to_string(), referer.to_string()),
+        ("Origin".to_string(), ROOM_HOST.to_string()),
+        ("User-Agent".to_string(), http::USER_AGENT.to_string()),
+        ("Cookie".to_string(), format!("dy_did={did}")),
+    ])
 }
 
 #[derive(Debug, Deserialize)]
@@ -351,8 +374,12 @@ impl PlatformAdapter for DouyuAdapter {
         // 平台返回的 rate 就是 4，若据此封顶会把原画永久标成不可用，
         // 反而把用户锁在低画质。登录态只信任账号能力表。
         let authed = crate::credential::is_ok("douyu");
-        let capped = anonymous_cap(authed, rate, data.rate);
-        let mut best_qn = if capped { qn_for_rate(data.rate) } else { 0 };
+        let capped = anonymous_cap_with_multirates(authed, rate, data.rate, &data.multirates);
+        let mut best_cap_bit = if capped {
+            rate_effective_bit_with(data.rate, &data.multirates)
+        } else {
+            0
+        };
         let mut groups: Vec<StreamGroup> = Vec::new();
         for (cdn, line_name) in lines {
             let payload = if cdn == data.rtmp_cdn {
@@ -379,7 +406,13 @@ impl PlatformAdapter for DouyuAdapter {
                 continue;
             };
             if capped {
-                best_qn = best_qn.max(qn_for_rate(payload.rate));
+                let payload_bit = payload
+                    .multirates
+                    .iter()
+                    .find(|item| item.rate == payload.rate)
+                    .map(|item| item.bit)
+                    .unwrap_or(0);
+                best_cap_bit = best_cap_bit.max(effective_rate_bit(payload.rate, payload_bit));
             }
             let rate_name = payload
                 .multirates
@@ -395,11 +428,7 @@ impl PlatformAdapter for DouyuAdapter {
                 .map(|item| item.bit)
                 .unwrap_or(0);
 
-            let mut headers = BTreeMap::new();
-            headers.insert("Referer".to_string(), referer.clone());
-            headers.insert("Origin".to_string(), ROOM_HOST.to_string());
-            headers.insert("User-Agent".to_string(), http::USER_AGENT.to_string());
-            headers.insert("Cookie".to_string(), format!("dy_did={}", self.did));
+            let headers = candidate_headers(&referer, &did);
 
             let mut attrs = BTreeMap::new();
             attrs.insert("rate".to_string(), payload.rate.to_string());
@@ -434,47 +463,7 @@ impl PlatformAdapter for DouyuAdapter {
             return Err(PlatformError::Parse("斗鱼没有可用线路".into()));
         }
 
-        // multirates 就是平台当前房间的真实档位表；同一 qn 只保留码率更高的一条。
-        let mut quality_map: BTreeMap<u32, (i64, QualityInfo)> = BTreeMap::new();
-        for item in &data.multirates {
-            let qn = qn_for_rate(item.rate);
-            if qn == 0 {
-                continue;
-            }
-            let label = if item.name.is_empty() {
-                format!("rate{}", item.rate)
-            } else {
-                item.name.clone()
-            };
-            let available = quality_available(qn, best_qn);
-            // 不可用时不再展示码率，交给前端统一显示「当前不可用」；
-            // 否则用户只会看到「20176 kbps」而不知道这一档拿不到。
-            let hint = if available {
-                (item.bit > 0).then(|| format!("{} kbps", item.bit))
-            } else {
-                None
-            };
-            let info = QualityInfo {
-                qn,
-                label,
-                hint,
-                available,
-                codec: Some("h264".into()),
-            };
-            match quality_map.get(&qn) {
-                Some((bit, _)) if *bit >= item.bit => {}
-                _ => {
-                    quality_map.insert(qn, (item.bit, info));
-                }
-            }
-        }
-        let mut ranked: Vec<(i64, QualityInfo)> = quality_map.into_values().collect();
-        // 原画 (qn=10000) 恒置顶；其余档位按真实码率降序排列，避免未知 rate 的 1000+rate 排在蓝光 8M 之前。
-        ranked.sort_by_key(|(bit, quality)| {
-            std::cmp::Reverse((quality.qn == 10000, *bit, quality.qn))
-        });
-        let qualities: Vec<QualityInfo> = ranked.into_iter().map(|(_, quality)| quality).collect();
-
+        let qualities = quality_infos_from_multirates(&data.multirates, capped, best_cap_bit);
         Ok(StreamPlan { groups, qualities })
     }
 }
@@ -587,10 +576,6 @@ pub fn rate_for_qn(qn: u32) -> i64 {
 
 /// 平台实际返回的 rate 反推成统一 qn，供 UI 显示「已降级」。
 /// rate4/8 分别是蓝光4M/蓝光8M，不能合并。
-fn anonymous_cap(authed: bool, requested: i64, received: i64) -> bool {
-    !authed && (requested == 0 || qn_for_rate(received) < qn_for_rate(requested))
-}
-
 pub fn qn_for_rate(rate: i64) -> u32 {
     match rate {
         0 => 10000,
@@ -604,8 +589,150 @@ pub fn qn_for_rate(rate: i64) -> u32 {
     }
 }
 
+/// 已知档位的稳定优先级（仅用于真实码率并列时兜底，避免未知 rate 的 1000+rate 排到蓝光前）。
+fn known_rate_priority(rate: i64) -> u8 {
+    match rate {
+        0 => 6,
+        8 => 5,
+        4 => 4,
+        3 => 3,
+        2 => 2,
+        1 => 1,
+        _ => 0,
+    }
+}
+
+/// 没有真实码率时用于匿名封顶比较的安全档位：未知 rate 不得高于蓝光 8M/4M。
+fn rate_safe_rank(rate: i64) -> u32 {
+    match rate {
+        0 => 10_000,
+        8 => 800,
+        4 => 400,
+        3 => 300,
+        2 => 200,
+        1 => 100,
+        value if value > 0 => 10,
+        _ => 0,
+    }
+}
+
+fn effective_rate_bit(rate: i64, bit: i64) -> i64 {
+    if bit > 0 {
+        return bit;
+    }
+    match rate {
+        0 => i64::MAX / 2,
+        8 => 8000,
+        4 => 4000,
+        3 => 3000,
+        2 => 2000,
+        1 => 1000,
+        _ => 0,
+    }
+}
+
+fn multirate_bit(multirates: &[MultiRate], rate: i64) -> i64 {
+    multirates
+        .iter()
+        .find(|item| item.rate == rate)
+        .map(|item| item.bit)
+        .unwrap_or(0)
+}
+
+fn rate_effective_bit_with(rate: i64, multirates: &[MultiRate]) -> i64 {
+    effective_rate_bit(rate, multirate_bit(multirates, rate))
+}
+
+/// 实际返回的档位低于请求档位时判定匿名封顶；未知 rate 按安全档位比较。
+fn anonymous_cap(authed: bool, requested: i64, received: i64) -> bool {
+    !authed && (requested == 0 || rate_safe_rank(received) < rate_safe_rank(requested))
+}
+
+/// 优先用 multirates 里的真实码率比较请求/实际档位，避免未知 rate 的 1005 qn 被误判成高于蓝光。
+fn anonymous_cap_with_multirates(
+    authed: bool,
+    requested: i64,
+    received: i64,
+    multirates: &[MultiRate],
+) -> bool {
+    if authed {
+        return false;
+    }
+    if requested == 0 {
+        return true;
+    }
+    if requested == received {
+        return false;
+    }
+    let requested_bit = rate_effective_bit_with(requested, multirates);
+    let received_bit = rate_effective_bit_with(received, multirates);
+    if requested_bit > 0 && received_bit > 0 && requested_bit != received_bit {
+        return received_bit < requested_bit;
+    }
+    anonymous_cap(authed, requested, received)
+}
+
+fn quality_item_available(capped: bool, rate: i64, bit: i64, cap_bit: i64) -> bool {
+    !capped || effective_rate_bit(rate, bit) <= cap_bit
+}
+
+/// 从 multirates 构造画质菜单：原画恒置顶，其余按真实码率降序；封顶按真实码率判断。
+fn quality_infos_from_multirates(
+    multirates: &[MultiRate],
+    capped: bool,
+    cap_bit: i64,
+) -> Vec<QualityInfo> {
+    let mut quality_map: BTreeMap<u32, (i64, QualityInfo)> = BTreeMap::new();
+    for item in multirates {
+        let qn = qn_for_rate(item.rate);
+        if qn == 0 {
+            continue;
+        }
+        let label = if item.name.is_empty() {
+            format!("rate{}", item.rate)
+        } else {
+            item.name.clone()
+        };
+        let available = quality_item_available(capped, item.rate, item.bit, cap_bit);
+        // 不可用时不再展示码率，交给前端统一显示「当前不可用」；
+        // 否则用户只会看到「20176 kbps」而不知道这一档拿不到。
+        let hint = if available {
+            (item.bit > 0).then(|| format!("{} kbps", item.bit))
+        } else {
+            None
+        };
+        let info = QualityInfo {
+            qn,
+            label,
+            hint,
+            available,
+            codec: Some("h264".into()),
+        };
+        match quality_map.get(&qn) {
+            Some((bit, _)) if *bit >= item.bit => {}
+            _ => {
+                quality_map.insert(qn, (item.bit, info));
+            }
+        }
+    }
+    let mut ranked: Vec<(i64, QualityInfo)> = quality_map.into_values().collect();
+    // 展示顺序：原画 (rate=0) 恒置顶，其余按真实码率 bit 降序；
+    // 码率并列时已知蓝光等档位优先于未知 rate 的 1000+rate 伪编号。
+    ranked.sort_by(|(a_bit, a), (b_bit, b)| {
+        let a_rate = rate_for_qn(a.qn);
+        let b_rate = rate_for_qn(b.qn);
+        (b_rate == 0)
+            .cmp(&(a_rate == 0))
+            .then_with(|| b_bit.cmp(a_bit))
+            .then_with(|| known_rate_priority(b_rate).cmp(&known_rate_priority(a_rate)))
+            .then_with(|| b.qn.cmp(&a.qn))
+    });
+    ranked.into_iter().map(|(_, quality)| quality).collect()
+}
+
 /// 画质是否真的可选：平台实际返回的档位才是上限。
 /// `best_qn == 0` 表示平台没有给出可判定档位，此时不要误伤全部画质。
+#[cfg(test)]
 fn quality_available(qn: u32, best_qn: u32) -> bool {
     best_qn == 0 || qn <= best_qn
 }
@@ -666,7 +793,20 @@ fn extract_room_key(input: &str) -> Option<String> {
     if !(url.host_str()? == "douyu.com" || url.host_str()?.ends_with(".douyu.com")) {
         return None;
     }
-    let segment = url.path_segments()?.rfind(|part| !part.is_empty())?;
+    let segments: Vec<&str> = url
+        .path_segments()?
+        .filter(|part| !part.is_empty())
+        .collect();
+    // 赛事专题页：https://www.douyu.com/topic/<name>?rid=<digits>
+    if segments.first() == Some(&"topic") {
+        let rid = url
+            .query_pairs()
+            .find_map(|(key, value)| (key == "rid").then(|| value.into_owned()))?;
+        let rid = rid.trim();
+        return (!rid.is_empty() && rid.chars().all(|ch| ch.is_ascii_digit()))
+            .then(|| rid.to_string());
+    }
+    let segment = *segments.last()?;
     is_room_token(segment).then(|| segment.to_string())
 }
 
@@ -761,6 +901,99 @@ mod tests {
         assert!(adapter
             .resolve("https://live.bilibili.com/545068")
             .is_none());
+        assert_eq!(
+            adapter
+                .resolve("https://www.douyu.com/topic/lpl?rid=288016&dyshid=x")
+                .unwrap()
+                .room_key,
+            "288016"
+        );
+        assert!(adapter.resolve("https://www.douyu.com/topic/lpl").is_none());
+        assert!(adapter
+            .resolve("https://www.douyu.com/topic/lpl?rid=abc")
+            .is_none());
+    }
+
+    #[test]
+    fn effective_did_uses_login_only_and_candidate_headers_reuse_same_did() {
+        assert_eq!(
+            effective_did_for("fallback", true, Some("dy_did=login-did; acf_uid=1")),
+            "login-did"
+        );
+        assert_eq!(
+            effective_did_for("fallback", false, Some("dy_did=login-did")),
+            "fallback",
+            "过期态不能读取旧 Cookie 的 dy_did"
+        );
+        assert_eq!(
+            effective_did_for("fallback", true, Some("dy_did=  ")),
+            "fallback"
+        );
+        let did = effective_did_for("fallback", true, Some("dy_did=login-did"));
+        let headers = candidate_headers("https://www.douyu.com/9999", &did);
+        assert_eq!(
+            headers.get("Cookie").map(String::as_str),
+            Some("dy_did=login-did")
+        );
+        let expired = effective_did_for("fallback", false, Some("dy_did=login-did"));
+        let headers = candidate_headers("https://www.douyu.com/9999", &expired);
+        assert_eq!(
+            headers.get("Cookie").map(String::as_str),
+            Some("dy_did=fallback")
+        );
+    }
+
+    #[test]
+    fn multirate_display_keeps_unknown_low_rate_below_bluray_and_caps_by_bit() {
+        let multirates = vec![
+            MultiRate {
+                name: "原画".into(),
+                rate: 0,
+                bit: 0,
+            },
+            MultiRate {
+                name: "蓝光8M".into(),
+                rate: 8,
+                bit: 8000,
+            },
+            MultiRate {
+                name: "蓝光4M".into(),
+                rate: 4,
+                bit: 4000,
+            },
+            MultiRate {
+                name: "未知".into(),
+                rate: 5,
+                bit: 1500,
+            },
+        ];
+        let qualities = quality_infos_from_multirates(&multirates, false, 0);
+        let rates: Vec<i64> = qualities
+            .iter()
+            .map(|quality| rate_for_qn(quality.qn))
+            .collect();
+        assert_eq!(
+            rates,
+            vec![0, 8, 4, 5],
+            "未知低码率 rate=5 不能靠 qn=1005 排到蓝光 8M/4M 上面"
+        );
+        assert_eq!(qualities[0].qn, 10000);
+
+        // 匿名请求原画只拿到未知 rate=5(1500k) 时，封顶必须按码率而非伪编号 1005 判断。
+        assert!(anonymous_cap_with_multirates(false, 0, 5, &multirates));
+        assert!(anonymous_cap_with_multirates(false, 8, 5, &multirates));
+        assert!(!anonymous_cap_with_multirates(false, 5, 8, &multirates));
+        let cap_bit = rate_effective_bit_with(5, &multirates);
+        let capped = quality_infos_from_multirates(&multirates, true, cap_bit);
+        let available: Vec<i64> = capped
+            .iter()
+            .filter(|quality| quality.available)
+            .map(|quality| rate_for_qn(quality.qn))
+            .collect();
+        assert!(available.contains(&5));
+        assert!(!available.contains(&4));
+        assert!(!available.contains(&8));
+        assert!(!available.contains(&0));
     }
 
     #[test]

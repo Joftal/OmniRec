@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  MIN_CELL_WIDTH,
   applyRoomOpen,
   beginDragTrack,
   buildTree,
   clampRatio,
+  computeLayout,
+  countAxisLeaves,
   layoutVariant,
   moveDragTrack,
   parseLayout,
@@ -209,4 +212,45 @@ test("clampRatio centers at 0.5 when container is narrower than min bounds", () 
   assert.equal(clampRatio(0.1, "col", 200), 0.5);
   const normal = clampRatio(0.9, "row", 1200);
   assert.ok(normal > 0.5 && normal < 0.9);
+});
+
+test("F-55 portrait 3/4-column clampRatio reserves every leaf column in each subtree", () => {
+  const three = portraitTree(3);
+  assert.equal(countAxisLeaves(three, "row"), 3);
+  const layout3 = computeLayout(three, 1000, 700);
+  const root3 = layout3.dividers.find((divider) => divider.path === "");
+  assert.ok(root3);
+  assert.equal(root3.aLeaves, 1);
+  assert.equal(root3.bLeaves, 2);
+  const ratio3 = clampRatio(0.9, "row", root3.avail, root3.aLeaves, root3.bLeaves);
+  assert.ok(Number.isFinite(ratio3));
+  assert.ok(ratio3 <= 1 - (2 * MIN_CELL_WIDTH) / root3.avail + 1e-9);
+  const cells3 = computeLayout(updateRatio(three, "", ratio3), 1000, 700).cells;
+  for (const index of [1, 2]) {
+    assert.ok(cells3.get(index).width >= MIN_CELL_WIDTH - 1, `right cell ${index} too narrow: ${cells3.get(index).width}`);
+  }
+
+  const four = portraitTree(4);
+  assert.equal(countAxisLeaves(four, "row"), 4);
+  const layout4 = computeLayout(four, 1400, 800);
+  const root4 = layout4.dividers.find((divider) => divider.path === "");
+  assert.ok(root4);
+  assert.equal(root4.aLeaves, 1);
+  assert.equal(root4.bLeaves, 3);
+  const ratio4 = clampRatio(0.9, "row", root4.avail, root4.aLeaves, root4.bLeaves);
+  assert.ok(Number.isFinite(ratio4));
+  assert.ok(ratio4 <= 1 - (3 * MIN_CELL_WIDTH) / root4.avail + 1e-9);
+  const cells4 = computeLayout(updateRatio(four, "", ratio4), 1400, 800).cells;
+  for (const index of [1, 2, 3]) {
+    assert.ok(cells4.get(index).width >= MIN_CELL_WIDTH - 1, `right cell ${index} too narrow: ${cells4.get(index).width}`);
+  }
+
+  // 极窄容器放不下所有最小宽时按叶数比例优雅降级，不产生 NaN 或倒置区间。
+  const narrow = clampRatio(0.9, "row", 500, 1, 3);
+  assert.ok(Number.isFinite(narrow));
+  assert.equal(narrow, 0.25);
+  const invalid = clampRatio(Number.NaN, "row", 0, 1, 2);
+  assert.ok(Number.isFinite(invalid));
+  assert.ok(invalid > 0 && invalid < 1);
+  assert.equal(clampRatio(0.9, "row", 1000000, 1, 1) <= 0.8, true);
 });

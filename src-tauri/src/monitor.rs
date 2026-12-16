@@ -228,6 +228,7 @@ pub fn spawn(
         // 每个平台各自的批量节奏：拍点只决定「什么时候发」，
         // 不替代每个房间的排期展示，也互不影响。
         let mut batches: HashMap<&'static str, BatchState> = HashMap::new();
+        let disk_checks = Arc::new(DiskProbeState::default());
         batches.insert("bilibili", BatchState::new());
         batches.insert("douyu", BatchState::new());
         batches.insert("douyin", BatchState::new());
@@ -252,6 +253,7 @@ pub fn spawn(
                 &db,
                 &broker,
                 &recorder,
+                &disk_checks,
                 &mut schedule,
                 &tx,
                 &mut rooms_cache,
@@ -633,12 +635,53 @@ fn hash64(id: &str, salt: u64) -> u64 {
     hasher.finish()
 }
 
+/// 去重并限制同一目录的磁盘探测并发，避免慢盘/网络卷上每拍堆叠 blocking 任务。
+#[derive(Default)]
+struct DiskProbeState {
+    inflight: Mutex<HashSet<std::path::PathBuf>>,
+}
+
+impl DiskProbeState {
+    fn try_begin(&self, dir: &std::path::Path) -> bool {
+        let mut inflight = self
+            .inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inflight.insert(dir.to_path_buf())
+    }
+
+    fn finish(&self, dir: &std::path::Path) {
+        let mut inflight = self
+            .inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inflight.remove(dir);
+    }
+}
+
+/// 磁盘状态到停录原因的纯映射，便于单测覆盖 Ready/Low/Missing 三态。
+fn disk_stop_reason(status: disk::DiskStatus) -> Option<&'static str> {
+    match status {
+        disk::DiskStatus::Ready => None,
+        disk::DiskStatus::Low => Some("disk_full"),
+        disk::DiskStatus::Missing => Some("disk_lost"),
+    }
+}
+
+/// 在 blocking 线程里探测磁盘状态：statvfs/写探针/元数据操作可能卡住，不能占用 Tokio 工作线程。
+async fn probe_disk_status(dir: std::path::PathBuf) -> disk::DiskStatus {
+    tokio::task::spawn_blocking(move || disk::status(&dir))
+        .await
+        .unwrap_or(disk::DiskStatus::Missing)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn tick(
     app: &AppHandle,
     db: &Arc<Db>,
     broker: &Arc<StreamBroker>,
     recorder: &Arc<Recorder>,
+    disk_checks: &Arc<DiskProbeState>,
     schedule: &mut HashMap<String, Schedule>,
     tx: &mpsc::UnboundedSender<(String, Outcome)>,
     rooms_cache: &mut Option<(Instant, Vec<omnirec_ipc::RoomRecord>, bool)>,
@@ -684,41 +727,55 @@ fn tick(
     // 拿卷键判定会把掉线的盘当成系统盘——系统盘还有空间，于是守卫完全失明。
     // 同一个目录的多路只查一次，5 秒缓存另算。
     let media_root = recorder.media_root();
-    let mut dir_status: HashMap<std::path::PathBuf, disk::DiskStatus> = HashMap::new();
-    let mut to_stop: Vec<(String, String, std::path::PathBuf, &'static str)> = Vec::new();
+    // 先在内存里按目录归并并跳过已收尾的房间，再把去重目录交给 blocking 线程探测：
+    // 不在 tick 的 Tokio 调度线程上同步跑 disk::status(&dir)（F-32）。
+    let mut targets_by_dir: HashMap<std::path::PathBuf, Vec<(String, String)>> = HashMap::new();
     for (id, host, file) in recorder.active_targets() {
         // 已经在收尾的这路不用再查：ffmpeg 退出前每秒重复发一次 stop 只会刷日志（B6）。
         if recorder.stopping(&id) {
             continue;
         }
         let dir = target_dir(&file, &media_root);
-        let state = *dir_status
-            .entry(dir.clone())
-            .or_insert_with(|| disk::status(&dir));
-        match state {
-            disk::DiskStatus::Ready => {}
-            disk::DiskStatus::Low => to_stop.push((id, host, dir, "disk_full")),
-            disk::DiskStatus::Missing => to_stop.push((id, host, dir, "disk_lost")),
-        }
+        targets_by_dir.entry(dir).or_default().push((id, host));
     }
-    for (id, host, dir, reason) in to_stop {
-        if reason == "disk_lost" {
-            tracing::warn!(
-                room = %host,
-                dir = %dir.display(),
-                "录制目录不可用，停止录制"
-            );
-        } else {
-            tracing::warn!(
-                room = %host,
-                dir = %dir.display(),
-                "磁盘剩余空间低于红线，停止录制"
-            );
+    for (dir, targets) in targets_by_dir {
+        // 同一目录上一轮探测还没结束就跳过本拍，避免慢盘/网络卷上任务堆叠。
+        if !disk_checks.try_begin(&dir) {
+            continue;
         }
+        let disk_checks = disk_checks.clone();
         let app = app.clone();
         let recorder = recorder.clone();
         tokio::spawn(async move {
-            let _ = recorder.stop(&app, &id, reason).await;
+            let status = probe_disk_status(dir.clone()).await;
+            disk_checks.finish(&dir);
+            let Some(reason) = disk_stop_reason(status) else {
+                return;
+            };
+            for (id, host) in targets {
+                // 探测期间可能已经停录/开始收尾：重复 stop 只会刷日志。
+                if recorder.stopping(&id) {
+                    continue;
+                }
+                if reason == "disk_lost" {
+                    tracing::warn!(
+                        room = %host,
+                        dir = %dir.display(),
+                        "录制目录不可用，停止录制"
+                    );
+                } else {
+                    tracing::warn!(
+                        room = %host,
+                        dir = %dir.display(),
+                        "磁盘剩余空间低于红线，停止录制"
+                    );
+                }
+                let app = app.clone();
+                let recorder = recorder.clone();
+                tokio::spawn(async move {
+                    let _ = recorder.stop(&app, &id, reason).await;
+                });
+            }
         });
     }
 
@@ -2526,7 +2583,7 @@ async fn apply_room_info(
         }
         if recorder.is_recording(&room.id) {
             // 确认了吗，还要看文件是不是仍在增长（R2）。
-            if should_stop_for_offline(true, recorder.flowing(&room.id)) {
+            if should_stop_for_offline(true, recorder.flowing_async(&room.id).await) {
                 // 告诉录制侧「这次是平台确认离线」，它才不会把收尾
                 // 当成误停、也不会挡住紧接着的下一场开播（A8）。
                 recorder.note_offline_stop(&room.id);
@@ -2555,13 +2612,27 @@ async fn run_room_action(
     match action {
         RoomAction::Start(fresh_room) => {
             let media_root = recorder.media_root();
-            if !disk::can_start(&media_root) {
+            let disk_root = media_root.clone();
+            let (can_start, message, missing) = tokio::task::spawn_blocking(move || {
+                let can_start = disk::can_start(&disk_root);
+                if can_start {
+                    (true, String::new(), false)
+                } else {
+                    (
+                        false,
+                        disk::start_blocked_message(&disk_root),
+                        disk::status(&disk_root) == disk::DiskStatus::Missing,
+                    )
+                }
+            })
+            .await
+            .unwrap_or((false, "磁盘空间不足".to_string(), false));
+            if !can_start {
                 // 磁盘不够时以前是「静默不录」，用户只看到一直没开始。
                 // 现在把原因写进房间行内错误（同一个原因不重复刷）。
-                let message = disk::start_blocked_message(&media_root);
                 if recorder.last_error(&room.id).as_deref() != Some(message.as_str()) {
                     // 掉盘和真的没空间是两回事，日志前缀分开写。
-                    let reason = if disk::status(&media_root) == disk::DiskStatus::Missing {
+                    let reason = if missing {
                         "录制目录不可用，暂不自动开录"
                     } else {
                         "空间不足，暂不自动开录"
@@ -4033,6 +4104,40 @@ mod tests {
         assert!(!should_stop_for_offline(true, true));
         assert!(!should_stop_for_offline(false, false));
         assert!(!should_stop_for_offline(false, true));
+    }
+
+    #[test]
+    fn disk_probe_classifies_ready_low_and_missing() {
+        assert_eq!(disk_stop_reason(disk::DiskStatus::Ready), None);
+        assert_eq!(disk_stop_reason(disk::DiskStatus::Low), Some("disk_full"));
+        assert_eq!(
+            disk_stop_reason(disk::DiskStatus::Missing),
+            Some("disk_lost")
+        );
+    }
+
+    #[tokio::test]
+    async fn disk_probe_runs_in_blocking_task_and_dedupes_inflight_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            probe_disk_status(dir.path().to_path_buf()).await,
+            disk::DiskStatus::Ready
+        );
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        assert_eq!(
+            probe_disk_status(blocker.join("sub")).await,
+            disk::DiskStatus::Missing
+        );
+
+        let state = DiskProbeState::default();
+        assert!(state.try_begin(dir.path()));
+        assert!(
+            !state.try_begin(dir.path()),
+            "同一目录上一轮探测未结束前不能重复堆叠"
+        );
+        state.finish(dir.path());
+        assert!(state.try_begin(dir.path()));
     }
 
     #[test]

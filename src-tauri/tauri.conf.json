@@ -40,7 +40,7 @@
       "../assets/icons/app_icon/windows/omnirec.ico"
     ],
     "macOS": {
-      "minimumSystemVersion": "11.0"
+      "minimumSystemVersion": "13.3"
     }
   }
 }

@@ -205,7 +205,24 @@ where
     let mut page = 1u32;
     loop {
         // 批量只复核调用方要的房间，不能为页内每个在播关注都打一次页面。
-        let fetched = fetch_page(page).await?;
+        let fetched = match fetch_page(page).await {
+            Ok(fetched) => fetched,
+            Err(err)
+                if page >= 2
+                    && !err.is_rate_limited()
+                    && !err.is_risk_blocked()
+                    && !err.is_auth_expired()
+                    && !found.is_empty() =>
+            {
+                tracing::warn!(
+                    page,
+                    error = %err,
+                    "虎牙关注列表翻页失败，保留前面已获取的结果，其余房间回退单房检查"
+                );
+                break;
+            }
+            Err(err) => return Err(err),
+        };
         let page_count = fetched.page_count.max(1);
         for status in fetched.items {
             if required.contains(status.uid.as_str()) {
@@ -1111,5 +1128,79 @@ mod tests {
         );
         assert_eq!(statuses.len(), 1);
         assert_eq!(statuses[0].uid, "101");
+    }
+
+    #[tokio::test]
+    async fn second_page_transient_error_keeps_first_page_results() {
+        let statuses = fetch_live_statuses_with(
+            &["101".into(), "202".into()],
+            &[],
+            &[],
+            Duration::ZERO,
+            |page| {
+                let res = match page {
+                    1 => Ok(mock_huya_page(
+                        1,
+                        2,
+                        vec![mock_huya_status("101", "660000", None)],
+                    )),
+                    _ => Err(PlatformError::Network("connection reset".into())),
+                };
+                async move { res }
+            },
+        )
+        .await
+        .expect("第 2 页普通网络错误不应丢弃第 1 页结果");
+        let uids: HashSet<String> = statuses.into_iter().map(|s| s.uid).collect();
+        assert_eq!(uids, HashSet::from(["101".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn second_page_rate_limit_or_auth_error_still_fails() {
+        let throttled = fetch_live_statuses_with(
+            &["101".into(), "202".into()],
+            &[],
+            &[],
+            Duration::ZERO,
+            |page| {
+                let res = match page {
+                    1 => Ok(mock_huya_page(
+                        1,
+                        2,
+                        vec![mock_huya_status("101", "660000", None)],
+                    )),
+                    _ => Err(PlatformError::Throttled { retry_after: 45 }),
+                };
+                async move { res }
+            },
+        )
+        .await;
+        assert!(matches!(
+            throttled,
+            Err(PlatformError::Throttled { retry_after: 45 })
+        ));
+
+        let auth = fetch_live_statuses_with(
+            &["101".into(), "202".into()],
+            &[],
+            &[],
+            Duration::ZERO,
+            |page| {
+                let res = match page {
+                    1 => Ok(mock_huya_page(
+                        1,
+                        2,
+                        vec![mock_huya_status("101", "660000", None)],
+                    )),
+                    _ => Err(PlatformError::Upstream {
+                        code: 905,
+                        message: "登录态失效".into(),
+                    }),
+                };
+                async move { res }
+            },
+        )
+        .await;
+        assert!(matches!(auth, Err(err) if err.is_auth_expired()));
     }
 }

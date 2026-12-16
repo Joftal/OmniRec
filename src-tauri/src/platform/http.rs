@@ -26,12 +26,21 @@ pub fn client() -> &'static reqwest::Client {
     })
 }
 
-async fn read_body_capped(
-    mut response: reqwest::Response,
+pub(crate) async fn read_body_capped(
+    response: reqwest::Response,
     url: &str,
 ) -> Result<Vec<u8>, PlatformError> {
+    read_body_capped_limit(response, url, MAX_RESPONSE_BYTES).await
+}
+
+/// 与 [`read_body_capped`] 相同，但允许认证模块按自己的 `MAX_BODY` 边读边限流。
+pub(crate) async fn read_body_capped_limit(
+    mut response: reqwest::Response,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, PlatformError> {
     if let Some(len) = response.content_length() {
-        if len > MAX_RESPONSE_BYTES as u64 {
+        if len > max_bytes as u64 {
             return Err(PlatformError::Parse(format!(
                 "{} → 响应体超过上限（{} 字节）",
                 redact_url(url),
@@ -45,9 +54,9 @@ async fn read_body_capped(
         .await
         .map_err(|err| PlatformError::Parse(request_error(url, err)))?
     {
-        if buf.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
             return Err(PlatformError::Parse(format!(
-                "{} → 响应体超过上限（>{MAX_RESPONSE_BYTES} 字节）",
+                "{} → 响应体超过上限（>{max_bytes} 字节）",
                 redact_url(url)
             )));
         }
@@ -247,7 +256,7 @@ async fn send(
     request: reqwest::RequestBuilder,
     url: &str,
 ) -> Result<reqwest::Response, PlatformError> {
-    send_inner(request, url, true).await
+    send_inner(request, url, true, true).await
 }
 
 /// 发匿名请求：不注入本地登录 Cookie。
@@ -259,32 +268,66 @@ async fn send_anon(
     request: reqwest::RequestBuilder,
     url: &str,
 ) -> Result<reqwest::Response, PlatformError> {
-    send_inner(request, url, false).await
+    send_inner(request, url, false, true).await
+}
+
+/// 发请求时保留 HTTP 412 为普通 `Network` 错误（携带 `HTTP 412` 文案），
+/// 供需要区分 412 的调用方（如 B 站 correspond 续期页）判断公钥是否失效；
+/// 普通平台请求仍把 412 映射成 `Throttled`，不影响批量风控冷却。
+async fn send_preserving_precondition(
+    request: reqwest::RequestBuilder,
+    url: &str,
+) -> Result<reqwest::Response, PlatformError> {
+    send_inner(request, url, true, false).await
+}
+
+/// 把给定 Cookie 注入请求的纯辅助函数，不读取任何进程级全局状态。
+/// `inject_cookie` 为 false 时严格匿名；请求已有 Cookie 头时不覆盖。
+pub(crate) fn attach_cookie_header(
+    request: &mut reqwest::Request,
+    url: &str,
+    saved_cookie: Option<&str>,
+    inject_cookie: bool,
+) {
+    if !inject_cookie || request.headers().get(reqwest::header::COOKIE).is_some() {
+        return;
+    }
+    let Some(cookie) = saved_cookie else {
+        return;
+    };
+    match reqwest::header::HeaderValue::from_str(cookie) {
+        Ok(value) => {
+            request.headers_mut().insert(reqwest::header::COOKIE, value);
+        }
+        Err(_) => {
+            // Cookie 里有非法字节时宁可这次不带，也不要把整个请求打挂。
+            tracing::warn!(url = %redact_url(url), "Cookie 含非法字符，已跳过注入");
+        }
+    }
+}
+
+/// 把本地保存的平台 Cookie 注入请求；`inject_cookie` 为 false 时严格匿名。
+pub(crate) fn attach_saved_cookie(request: &mut reqwest::Request, url: &str, inject_cookie: bool) {
+    let saved = if inject_cookie {
+        crate::credential::cookie_for_url(url)
+    } else {
+        None
+    };
+    attach_cookie_header(request, url, saved.as_deref(), inject_cookie);
 }
 
 async fn send_inner(
     request: reqwest::RequestBuilder,
     url: &str,
     inject_cookie: bool,
+    throttle_precondition: bool,
 ) -> Result<reqwest::Response, PlatformError> {
     // 统一在这里挂登录态：调用方没显式给 Cookie（扫码校验、登录接口）才用本地存的，
     // 这样既不会把同一个 Cookie 头发两遍，也避免每个适配器都去查一次凭据。
     let mut request = request
         .build()
         .map_err(|err| PlatformError::Network(request_error(url, err)))?;
-    if inject_cookie && request.headers().get(reqwest::header::COOKIE).is_none() {
-        if let Some(cookie) = crate::credential::cookie_for_url(url) {
-            match reqwest::header::HeaderValue::from_str(&cookie) {
-                Ok(value) => {
-                    request.headers_mut().insert(reqwest::header::COOKIE, value);
-                }
-                Err(_) => {
-                    // Cookie 里有非法字节时宁可这次不带，也不要把整个请求打挂。
-                    tracing::warn!(url = %redact_url(url), "Cookie 含非法字符，已跳过注入");
-                }
-            }
-        }
-    }
+    attach_saved_cookie(&mut request, url, inject_cookie);
 
     tracing::debug!(target: "omnirec_lib::platform", url = %redact_url(url), "请求平台接口");
     let response = client()
@@ -309,7 +352,7 @@ async fn send_inner(
         // 429/412 是平台明确在说「慢一点」：映射成带秒数的 Throttled，
         // 批量检查才能整平台冷却，而不是把它当普通网络错误立刻重试。
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS
-            || status == reqwest::StatusCode::PRECONDITION_FAILED
+            || (throttle_precondition && status == reqwest::StatusCode::PRECONDITION_FAILED)
         {
             return Err(PlatformError::Throttled {
                 retry_after: retry_after.unwrap_or(30),
@@ -383,17 +426,40 @@ pub struct FetchedWithHeaders<T> {
     pub set_cookies: Vec<String>,
 }
 
+#[allow(dead_code)] // 保留显式注入 Cookie 的版本，扫码换号与弹幕已统一走匿名接口。
 pub async fn get_json_with_headers<T: DeserializeOwned>(
     url: &str,
     referer: &str,
     extra_headers: &[(&str, &str)],
+) -> Result<FetchedWithHeaders<T>, PlatformError> {
+    get_json_with_headers_fetched(url, referer, extra_headers, true).await
+}
+
+/// 匿名 JSON GET 并带回 Set-Cookie；B 站扫码轮询用它避免向 passport 注入旧账号 Cookie。
+pub async fn get_json_with_headers_anon<T: DeserializeOwned>(
+    url: &str,
+    referer: &str,
+    extra_headers: &[(&str, &str)],
+) -> Result<FetchedWithHeaders<T>, PlatformError> {
+    get_json_with_headers_fetched(url, referer, extra_headers, false).await
+}
+
+async fn get_json_with_headers_fetched<T: DeserializeOwned>(
+    url: &str,
+    referer: &str,
+    extra_headers: &[(&str, &str)],
+    inject_cookie: bool,
 ) -> Result<FetchedWithHeaders<T>, PlatformError> {
     let mut request = client().get(url).header("Referer", referer);
     for (name, value) in extra_headers {
         request = request.header(*name, *value);
     }
 
-    let response = send(request, url).await?;
+    let response = if inject_cookie {
+        send(request, url).await?
+    } else {
+        send_anon(request, url).await?
+    };
     let set_cookies = response
         .headers()
         .get_all(reqwest::header::SET_COOKIE)
@@ -413,12 +479,35 @@ pub async fn get_text(
     referer: &str,
     extra_headers: &[(&str, &str)],
 ) -> Result<(String, Option<i64>), PlatformError> {
+    get_text_fetched(url, referer, extra_headers, false).await
+}
+
+/// 取文本并把 HTTP 412 保留为 `Network`（文案含 `HTTP 412`），供 B 站续期 correspond 页
+/// 识别公钥失效；其他接口继续走 `Throttled` 冷却语义。
+pub async fn get_text_preserving_precondition(
+    url: &str,
+    referer: &str,
+    extra_headers: &[(&str, &str)],
+) -> Result<(String, Option<i64>), PlatformError> {
+    get_text_fetched(url, referer, extra_headers, true).await
+}
+
+async fn get_text_fetched(
+    url: &str,
+    referer: &str,
+    extra_headers: &[(&str, &str)],
+    preserve_precondition: bool,
+) -> Result<(String, Option<i64>), PlatformError> {
     let mut request = client().get(url).header("Referer", referer);
     for (name, value) in extra_headers {
         request = request.header(*name, *value);
     }
 
-    let response = send(request, url).await?;
+    let response = if preserve_precondition {
+        send_preserving_precondition(request, url).await?
+    } else {
+        send(request, url).await?
+    };
     let date = parse_date(response.headers());
     let bytes = read_body_capped(response, url).await?;
     let body = String::from_utf8_lossy(&bytes).into_owned();
@@ -468,10 +557,9 @@ pub async fn post_json<T: DeserializeOwned>(
 
     let response = send(request, url).await?;
     let date = parse_date(response.headers());
-    let data = response
-        .json::<T>()
-        .await
-        .map_err(|err| PlatformError::Parse(request_error(url, err)))?;
+    let bytes = read_body_capped(response, url).await?;
+    let data = serde_json::from_slice::<T>(&bytes)
+        .map_err(|err| PlatformError::Parse(format!("{} → {err}", redact_url(url))))?;
     Ok(Fetched { data, date })
 }
 
@@ -489,11 +577,7 @@ pub async fn post_octets(
         request = request.header(*name, *value);
     }
     let response = send_anon(request, url).await?;
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|err| PlatformError::Network(request_error(url, err)))?;
-    Ok(bytes.to_vec())
+    read_body_capped(response, url).await
 }
 
 /// 表单 POST，显式指定 Origin/Cookie，并读回 Set-Cookie（B 站 Cookie 续期走这条路）。
@@ -522,16 +606,15 @@ pub async fn post_form_json_with_headers<T: DeserializeOwned>(
         .filter_map(|value| value.to_str().ok())
         .map(|value| value.to_string())
         .collect();
-    let data = response
-        .json::<T>()
-        .await
-        .map_err(|err| PlatformError::Parse(request_error(url, err)))?;
+    let bytes = read_body_capped(response, url).await?;
+    let data = serde_json::from_slice::<T>(&bytes)
+        .map_err(|err| PlatformError::Parse(format!("{} → {err}", redact_url(url))))?;
     Ok(FetchedWithHeaders { data, set_cookies })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{redact_url, request_error};
+    use super::{client, read_body_capped_limit, redact_url, request_error};
 
     #[test]
     fn urls_in_logs_keep_keys_but_drop_secrets() {
@@ -641,5 +724,71 @@ mod tests {
         for secret in ["alice", "s3cr3t", "secret", "frag"] {
             assert!(!redacted.contains(secret), "泄露了 {secret}: {redacted}");
         }
+    }
+    #[tokio::test]
+    async fn read_body_capped_limit_rejects_oversized_content_length() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 1024];
+            let _ = socket.read(&mut req).await;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let url = format!("http://127.0.0.1:{}/too-large-length", addr.port());
+        let response = client().get(&url).send().await.unwrap();
+        let err = read_body_capped_limit(response, &url, 16)
+            .await
+            .expect_err("Content-Length 超过上限必须提前中止");
+        assert!(err.to_string().contains("超过上限"), "{err}");
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn read_body_capped_limit_aborts_oversized_chunked_stream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 1024];
+            let _ = socket.read(&mut req).await;
+            if socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let chunk = "0123456789abcdef";
+            for _ in 0..1000 {
+                let frame = format!("10\r\n{chunk}\r\n");
+                if socket.write_all(frame.as_bytes()).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        });
+        let url = format!("http://127.0.0.1:{}/too-large-chunks", addr.port());
+        let response = client().get(&url).send().await.unwrap();
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_body_capped_limit(response, &url, 16),
+        )
+        .await
+        .expect("无 Content-Length 的超限流式分块也必须边读边中止")
+        .expect_err("超限流式分块应返回错误");
+        assert!(err.to_string().contains("超过上限"), "{err}");
+        server.abort();
     }
 }

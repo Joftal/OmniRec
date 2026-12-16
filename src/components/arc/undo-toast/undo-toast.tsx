@@ -113,6 +113,7 @@ export function UndoToast({
         >
           <motion.div
             className={styles.card}
+            data-undo-toast=""
             role="status"
             aria-live="polite"
             aria-label={label}

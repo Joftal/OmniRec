@@ -21,8 +21,17 @@ import {
   isManifestStageError,
   MANIFEST_BOOT_TIMEOUT_MS,
   manifestRetryDelayMs,
+  stepPlaybackWatchdog,
+  type PlaybackWatchdogState,
 } from "./hlsRecovery";
 import { shouldIgnorePlayerHotkey } from "./playerHotkeys";
+import {
+  documentFullscreenElement,
+  exitDocumentFullscreen,
+  isElementDocumentFullscreen,
+  readVideoPlaybackQuality,
+  requestDocumentFullscreen,
+} from "../../lib/fullscreenCompat";
 import { formatDroppedFrames, type PlayerStats } from "./playerStats";
 import "./player-controls.css";
 
@@ -308,10 +317,14 @@ export default function Player({
 
   useEffect(() => {
     const syncFullscreen = () =>
-      setFullscreenActive(Boolean(shellRef.current && document.fullscreenElement === shellRef.current));
+      setFullscreenActive(Boolean(shellRef.current && isElementDocumentFullscreen(shellRef.current)));
     document.addEventListener("fullscreenchange", syncFullscreen);
+    document.addEventListener("webkitfullscreenchange", syncFullscreen);
     syncFullscreen();
-    return () => document.removeEventListener("fullscreenchange", syncFullscreen);
+    return () => {
+      document.removeEventListener("fullscreenchange", syncFullscreen);
+      document.removeEventListener("webkitfullscreenchange", syncFullscreen);
+    };
   }, []);
   const portalContainer = fullscreenActive ? shellRef.current : null;
   const chromeShown = chromeVisible || volOpen || prefsOpen || qualityOpen;
@@ -364,6 +377,8 @@ export default function Player({
   // 起播瞬间先静音：未静音的 play() 会被浏览器自动播放策略拒绝，
   // 表现就是"一直缓冲"。起播成功后再把音量恢复回去。
   const startingRef = useRef(false);
+  // 起播代数：换源/重起播后，旧 video.play() 的迟到回调或拒绝必须被忽略。
+  const playGenRef = useRef(0);
 
   const playingChangeRef = useRef(onPlayingChange);
   playingChangeRef.current = onPlayingChange;
@@ -372,19 +387,20 @@ export default function Player({
   startPausedRef.current = startPaused;
 
   const startPlayback = (video: HTMLVideoElement) => {
+    const gen = ++playGenRef.current;
     if (startPausedRef.current) return;
     startingRef.current = true;
     video.muted = true;
     void video
       .play()
       .then(() => {
-        if (video !== videoRef.current) return;
+        if (gen !== playGenRef.current || video !== videoRef.current) return;
         startingRef.current = false;
         video.muted = volumeRef.current === 0;
         video.volume = volumeRef.current;
       })
       .catch(() => {
-        if (video !== videoRef.current) return;
+        if (gen !== playGenRef.current || video !== videoRef.current) return;
         startingRef.current = false;
         // 自动播放被拒绝时 volume/muted 可能已被新 <video> 重置；还原到
         // 用户设置，避免手动点播时 100% 爆音或静音卡死。
@@ -408,7 +424,8 @@ export default function Player({
     const video = videoRef.current;
     if (!video) return;
     // 新 <video> 不继承旧元素的 volume；先解除上一个起播 promise 的占位，
-    // 让音量同步 effect 能把用户设置重新应用上去。
+    // 并递增起播代数使旧 play() 回调失效，让音量同步 effect 能把用户设置重新应用上去。
+    playGenRef.current += 1;
     startingRef.current = false;
     const initialStartSec = computeInitialStartPosition(vod, startAtRef.current, resumeAtSecRef.current);
     resumeAtSecRef.current = null;
@@ -433,7 +450,6 @@ export default function Player({
       let recovered = 0;
       let manifestRetries = 0;
       let manifestLoaded = false;
-      let stableTicks = 0;
       let destroyed = false;
       let fatalFired = false;
       let retryTimer: number | undefined;
@@ -445,6 +461,12 @@ export default function Player({
         window.clearInterval(wd);
         window.clearTimeout(retryTimer);
         window.clearTimeout(bootTimeout);
+        // 致命错误后停止继续无效拉分片，避免后台请求风暴。
+        try {
+          hls.stopLoad();
+        } catch {
+          // 已销毁的实例无需再停流。
+        }
         fatalRef.current?.(detail);
       };
       hlsRef.current = hls;
@@ -462,7 +484,6 @@ export default function Player({
       });
       hls.on(Hls.Events.ERROR, (_event, data) => {
         if (!data.fatal || destroyed || fatalFired) return;
-        stableTicks = 0;
         if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
           if (recovered < 3) {
             recovered += 1;
@@ -497,26 +518,33 @@ export default function Player({
         }
         reportFatal(data.details);
       });
-      // 卡死看门狗：直播流偶尔会停在分片边界，进度不动就拉回直播边缘，连续卡就报错让用户重试。
-      let lastTime = -1;
-      let stalls = 0;
+      // 卡死看门狗：直播流偶尔会停在分片边界，进度不动就拉回直播边缘，连续卡就报错让用户重试；
+      // 清单解析成功后首片长期 readyState < 2 也算卡死，不能等到 play 成功后才启动检查。
+      let watchdog: PlaybackWatchdogState = { lastTime: -1, stalls: 0, stableTicks: 0 };
       wd = window.setInterval(() => {
         if (destroyed || fatalFired) return;
-        if (video.paused || video.seeking || video.readyState < 2) return;
-        if (video.currentTime !== lastTime) {
-          lastTime = video.currentTime;
-          if (++stableTicks >= 5) { recovered = 0; reloadsRef.current = 0; }
-          stalls = 0;
-          return;
+        const step = stepPlaybackWatchdog(watchdog, {
+          manifestReady: manifestLoaded,
+          readyState: video.readyState,
+          paused: video.paused,
+          seeking: video.seeking,
+          currentTime: video.currentTime,
+          starting: startingRef.current,
+          startPaused: startPausedRef.current,
+        });
+        watchdog = step.state;
+        if (step.healthy) {
+          recovered = 0;
+          reloadsRef.current = 0;
         }
-        stableTicks = 0;
-        stalls += 1;
-        // 点播没有「直播边缘」可回，卡住只能重载分片。
-        const live = vod ? null : hls.liveSyncPosition;
-        if (stalls === 2 || stalls === 4) {
+        if (step.action === "nudge") {
           hls.startLoad();
-          if (live !== null && Math.abs(live - video.currentTime) > 2) video.currentTime = live;
-        } else if (stalls >= 6) {
+          if (!step.awaitingFirstFrame) {
+            // 点播没有「直播边缘」可回，卡住只能重载分片。
+            const live = vod ? null : hls.liveSyncPosition;
+            if (live !== null && Math.abs(live - video.currentTime) > 2) video.currentTime = live;
+          }
+        } else if (step.action === "reload") {
           if (reloadsRef.current < 2) {
             reloadsRef.current += 1;
             if (vod && Number.isFinite(video.currentTime) && video.currentTime > 0) {
@@ -531,6 +559,7 @@ export default function Player({
       }, 2000);
       return () => {
         destroyed = true;
+        playGenRef.current += 1;
         window.clearInterval(wd);
         window.clearTimeout(retryTimer);
         window.clearTimeout(bootTimeout);
@@ -553,6 +582,11 @@ export default function Player({
       window.clearInterval(wd);
       window.clearTimeout(bootTimeout);
       stopWaiting?.();
+      try {
+        hlsRef.current?.stopLoad();
+      } catch {
+        // 无 HLS 实例时无需停流。
+      }
       fatalRef.current?.(detail);
     };
     const bootTimeout = window.setTimeout(() => {
@@ -614,21 +648,21 @@ export default function Player({
       video.addEventListener("loadedmetadata", tryStart);
       tryStart();
     };
-    let lastNativeTime = -1;
-    let nativeStalls = 0;
-    let nativeStableTicks = 0;
+    let nativeWatchdog: PlaybackWatchdogState = { lastTime: -1, stalls: 0, stableTicks: 0 };
     wd = window.setInterval(() => {
       if (destroyed || fatalFired) return;
-      if (video.paused || video.seeking || video.readyState < 2) return;
-      if (video.currentTime !== lastNativeTime) {
-        lastNativeTime = video.currentTime;
-        if (++nativeStableTicks >= 5) reloadsRef.current = 0;
-        nativeStalls = 0;
-        return;
-      }
-      nativeStableTicks = 0;
-      nativeStalls += 1;
-      if (nativeStalls >= 6) {
+      const step = stepPlaybackWatchdog(nativeWatchdog, {
+        manifestReady: metadataLoaded,
+        readyState: video.readyState,
+        paused: video.paused,
+        seeking: video.seeking,
+        currentTime: video.currentTime,
+        starting: startingRef.current,
+        startPaused: startPausedRef.current,
+      });
+      nativeWatchdog = step.state;
+      if (step.healthy) reloadsRef.current = 0;
+      if (step.action === "reload") {
         if (reloadsRef.current < 2) {
           reloadsRef.current += 1;
           if (vod && Number.isFinite(video.currentTime) && video.currentTime > 0) {
@@ -646,6 +680,7 @@ export default function Player({
     video.src = url;
     return () => {
       destroyed = true;
+      playGenRef.current += 1;
       window.clearInterval(wd);
       window.clearTimeout(bootTimeout);
       stopWaiting?.();
@@ -709,10 +744,10 @@ export default function Player({
     const timer = window.setInterval(() => {
       const video = videoRef.current;
       if (!video) return;
-      const quality = video.getVideoPlaybackQuality();
+      const quality = readVideoPlaybackQuality(video);
       const level = hlsRef.current?.levels[hlsRef.current.currentLevel];
-      const dropped = quality?.droppedVideoFrames ?? 0;
-      const total = quality?.totalVideoFrames ?? 0;
+      const dropped = quality.droppedVideoFrames;
+      const total = quality.totalVideoFrames;
       const at = performance.now();
       const prev = lastQualityRef.current;
       let dropRate = 0;
@@ -816,8 +851,10 @@ export default function Player({
   const fullscreen = () => {
     const shell = shellRef.current;
     if (!shell) return;
-    const request = document.fullscreenElement ? document.exitFullscreen?.() : shell.requestFullscreen?.();
-    void request?.catch(() => undefined);
+    const request = documentFullscreenElement()
+      ? exitDocumentFullscreen()
+      : requestDocumentFullscreen(shell);
+    void request.catch(() => undefined);
   };
 
   // 剧院模式的键盘跳转：窗口内直接改 currentTime，窗口外交给外层重开。
@@ -1147,7 +1184,7 @@ export default function Player({
         onPointerLeave={wakeChrome}
         onPointerMove={(event) => event.stopPropagation()}
         className={cx(
-          "absolute inset-x-0 bottom-0 z-20 h-14 select-none bg-gradient-to-t from-black/70 to-transparent transition-[opacity,transform] duration-200",
+          "player-controls absolute inset-x-0 bottom-0 z-20 h-14 select-none bg-gradient-to-t from-black/70 to-transparent transition-[opacity,transform] duration-200",
           chromeShown ? "pointer-events-auto translate-y-0 opacity-100" : "pointer-events-none translate-y-1 opacity-0",
         )}
       >
@@ -1166,15 +1203,41 @@ export default function Player({
               max={durationMs ?? 0}
               step={1000}
               value={Math.round(Math.min(scrubMs ?? positionMs, durationMs ?? 0))}
-              onPointerDown={() => {
+              onPointerDown={(event) => {
                 scrubbingRef.current = true;
+                try {
+                  event.currentTarget.setPointerCapture?.(event.pointerId);
+                } catch {
+                  // 合成事件没有真实 pointerId，捕获失败时仍由普通事件收尾。
+                }
               }}
               onKeyDown={() => {
                 scrubbingRef.current = true;
               }}
               onChange={(event) => scrub(Number(event.target.value))}
-              onPointerUp={commitScrub}
-              onPointerCancel={commitScrub}
+              onPointerUp={(event) => {
+                try {
+                  if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+                    event.currentTarget.releasePointerCapture?.(event.pointerId);
+                  }
+                } catch {
+                  // 指针捕获释放失败不影响提交 scrub 结果。
+                }
+                commitScrub();
+              }}
+              onPointerCancel={(event) => {
+                try {
+                  if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+                    event.currentTarget.releasePointerCapture?.(event.pointerId);
+                  }
+                } catch {
+                  // 取消事件同样只需提交现有 scrub 值。
+                }
+                commitScrub();
+              }}
+              onLostPointerCapture={() => {
+                if (scrubbingRef.current) commitScrub();
+              }}
               onKeyUp={commitScrub}
               onBlur={commitScrub}
               aria-label={t("media.progress")}
@@ -1231,7 +1294,7 @@ export default function Player({
             </AnimatePresence>
           </div>
 
-          <span className="player-controls__time">
+          <span className="player-controls__time" data-vod={vod ? "" : undefined}>
             {vod
               ? clock(scrubMs ?? positionMs) + " / " + clock(durationMs ?? 0)
               : clock(elapsed * 1000)}
@@ -1249,7 +1312,7 @@ export default function Player({
                 items={qualityItems}
                 portalContainer={portalContainer}
                 morphLabel={false}
-                className="mx-0.5 w-[108px]"
+                className="player-controls__quality"
                 onOpenChange={(open) => {
                   setQualityOpen(open);
                   setLineMode(false);

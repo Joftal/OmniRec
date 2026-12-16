@@ -25,6 +25,8 @@ import {
 import { paintReplayEmote, ReplayEmotes, type ReplayEmote } from "./replayEmote";
 import { planReplayFrame, type ReplayCursorState } from "./replayCursor";
 import { superChatTier } from "./superChatStyle";
+import { createEmoteFailureCache } from "./emoteFailureCache";
+import { buildSuperChatCard, resolveRelayoutTop, splitScrollItemsForCard } from "./danmakuRelayout";
 
 type Props = {
   roomId?: string;
@@ -96,6 +98,8 @@ type ScQueueEntry = {
 };
 
 type Item = {
+  /** 原始消息：外观设置变化时用于重新度量片段与表情尺寸。 */
+  message: DanmakuMessage;
   /** 按顺序排好的文字/表情片段；混排不再整条二选一。 */
   segments: LaidSegment[];
   color: string;
@@ -115,6 +119,7 @@ type Item = {
 
 /** 一条待展示的 B 站 SC：平台样式 + 进入画布的时刻。 */
 type SuperChatItem = {
+  message: DanmakuMessage;
   card: SuperChatInfo;
   user: string;
   /** 原始 content，用于 card.message 为空时兜底。 */
@@ -124,6 +129,7 @@ type SuperChatItem = {
 
 /** B 站顶部/底部固定弹幕：水平居中、不滚动，显示 4.5s 后消失。 */
 type FixedItem = {
+  message: DanmakuMessage;
   segments: LaidSegment[];
   color: string;
   top: number;
@@ -377,7 +383,8 @@ export default function DanmakuCanvas({
     // B 站 SC 单独一条队列：礼物/上舰仍走滚动弹幕，只有带平台样式的 SC 才进卡片。
     const scQueue: ScQueueEntry[] = [];
     const scItems = scItemsRef.current;
-    const scSession = `${roomId ?? ""}|${prefsRef.current.scMode}`;
+    // SC 卡片生命周期只跟房间/会话绑定；改 SC 显示模式时保留当前屏幕卡片并立即重排重绘。
+    const scSession = roomId ?? "";
     if (scSessionRef.current !== scSession) {
       scItems.length = 0;
       scSessionRef.current = scSession;
@@ -397,10 +404,10 @@ export default function DanmakuCanvas({
     // 表情图集缓存跨 effect 存活；只有静态 <img> 缓存随绘制循环清理。
     const replayEmotes = ensureReplayEmotes();
     const images = new Map<string, HTMLImageElement>();
-    const failedEmotes = new Set<string>();
+    const failedEmotes = createEmoteFailureCache();
     const loadingEmotes = new Set<string>();
     const preloadEmote = (emote: Emote | null | undefined) => {
-      if (!emote || images.has(emote.url) || failedEmotes.has(emote.url) || loadingEmotes.has(emote.url)) return;
+      if (!emote || images.has(emote.url) || failedEmotes.isCoolingDown(emote.url) || loadingEmotes.has(emote.url)) return;
       loadingEmotes.add(emote.url);
       if (images.size >= 200) images.clear();
       const image = new Image();
@@ -415,7 +422,7 @@ export default function DanmakuCanvas({
       };
       image.onerror = () => {
         loadingEmotes.delete(emote.url);
-        if (!disposed) failedEmotes.add(emote.url);
+        if (!disposed) failedEmotes.markFailed(emote.url);
       };
       image.src = emote.url;
     };
@@ -425,7 +432,7 @@ export default function DanmakuCanvas({
 
     // 直播动图使用浏览器原生 img；回放按录像时钟绘制解码后的图集帧。
     const animatedNodes = new Map<LaidSegment, HTMLImageElement>();
-    const animatedFailed = new Set<string>();
+    const animatedFailed = createEmoteFailureCache();
     const clearAnimated = () => {
       for (const node of animatedNodes.values()) node.remove();
       animatedNodes.clear();
@@ -444,7 +451,7 @@ export default function DanmakuCanvas({
       if (replayRef.current) return;
       for (const segment of laid) {
         if (segment.kind !== "emote" || !segment.emote.animated) continue;
-        if (animatedFailed.has(segment.emote.url)) continue;
+        if (animatedFailed.isCoolingDown(segment.emote.url)) continue;
         let node = animatedNodes.get(segment);
         if (!node) {
           if (animatedNodes.size >= MAX_LIVE_ANIMATED_NODES) continue;
@@ -463,7 +470,7 @@ export default function DanmakuCanvas({
           node.style.userSelect = "none";
           node.style.willChange = "transform";
           node.onerror = () => {
-            animatedFailed.add(segment.emote.url);
+            animatedFailed.markFailed(segment.emote.url);
             node?.remove();
             animatedNodes.delete(segment);
           };
@@ -565,16 +572,27 @@ export default function DanmakuCanvas({
       if (disposed) return;
       const prefs = prefsRef.current;
       const nextTypoKey = `${prefs.fontScale}|${prefs.scaleWithScreen}|${prefs.fontFamily}|${prefs.bold}`;
+      let typographyChanged = false;
       if (nextTypoKey !== lastTypoKey) {
         refreshTypography();
         for (const entry of queue) entry.laid = undefined;
+        typographyChanged = true;
       }
       if (prefs.scMode !== lastScMode) {
+        const previousScMode = lastScMode;
         lastScMode = prefs.scMode;
-        scItems.length = 0;
-        scQueue.length = 0;
-        scSessionRef.current = `${roomId ?? ""}|${prefs.scMode}`;
+        // 回放：让下一帧重建游标与在屏队列，从而按新 scMode 完整重绘。
+        replayState.lastPos = -1;
+        replayState.lastSeekRevision = -1;
+        if (!replayRef.current) {
+          if (previousScMode === "card" && prefs.scMode === "scroll") {
+            convertScCardsToScroll(animClock);
+          } else if (previousScMode === "scroll" && prefs.scMode === "card") {
+            convertScrollSuperChatsToCards();
+          }
+        }
       }
+      if (typographyChanged) relayoutActive();
       if (pausedRef.current) redrawRef.current?.();
     };
 
@@ -717,6 +735,7 @@ export default function DanmakuCanvas({
           continue;
         }
         fixedItems.push({
+          message,
           segments: laid.segments,
           color: colorOf(message.color),
           top,
@@ -804,6 +823,7 @@ export default function DanmakuCanvas({
         }
 
         items.push({
+          message: entry.message,
           segments: laid,
           color: itemColor,
           top,
@@ -815,6 +835,137 @@ export default function DanmakuCanvas({
         });
         spawned += 1;
       }
+    };
+
+    /** 字号/字体变化后重新度量当前在屏滚动与固定弹幕，并重新堆叠固定弹幕避免重叠。 */
+    const relayoutActive = () => {
+      const duration = Math.max(1, currentDuration());
+      const replay = replayRef.current;
+      const frameNow = replay
+        ? (replay.readPositionMs?.() ?? replay.positionMs)
+        : (clock ? clock() : animClock);
+      const nextItems: Item[] = [];
+      const placedRects: Array<{ left: number; width: number; top: number; height: number }> = [];
+      const prefs = prefsRef.current;
+      const areaBottom = height * snapArea(prefs.area);
+      for (const item of items) {
+        const next = layout(item.message);
+        if (!next) continue;
+        const elapsed = Math.max(0, frameNow - item.bornAt);
+        const oldX = item.startX - elapsed * item.speed;
+        const speed = (width + next.width) / duration;
+        const top = resolveRelayoutTop(
+          { left: oldX, width: next.width, height: next.height, preferredTop: item.top },
+          placedRects,
+          { areaTop: AREA_TOP, areaBottom, itemGap: ITEM_GAP, overlap: prefs.overlap },
+        );
+        const nextItem: Item = {
+          ...item,
+          segments: next.segments,
+          color: next.color ?? item.color,
+          top,
+          width: next.width,
+          height: next.height,
+          speed,
+          startX: oldX + elapsed * speed,
+        };
+        nextItems.push(nextItem);
+        placedRects.push({ left: oldX, width: next.width, top, height: next.height });
+      }
+      items.length = 0;
+      items.push(...nextItems);
+
+      const previousFixed = [...fixedItems].sort((a, b) => a.bornAt - b.bornAt);
+      fixedItems.length = 0;
+      for (const item of previousFixed) {
+        const next = layout(item.message);
+        if (!next) continue;
+        const position = item.position;
+        const limit = height * FIXED_AREA;
+        if (next.height > limit) continue;
+        let top = position === "top" ? AREA_TOP : Math.floor(height - next.height - AREA_TOP);
+        let placed = false;
+        for (let guard = 0; guard <= fixedItems.length; guard += 1) {
+          let blocked = false;
+          for (const other of fixedItems) {
+            if (other.position !== position) continue;
+            if (top + next.height <= other.top || top >= other.top + other.height) continue;
+            blocked = true;
+            top =
+              position === "top"
+                ? Math.ceil(other.top + other.height + ITEM_GAP)
+                : Math.floor(other.top - next.height - ITEM_GAP);
+          }
+          if (!blocked) {
+            placed = true;
+            break;
+          }
+        }
+        if (!placed || (position === "top" ? top + next.height > limit : top < limit)) continue;
+        fixedItems.push({
+          ...item,
+          segments: next.segments,
+          color: next.color ?? item.color,
+          top,
+          width: next.width,
+          height: next.height,
+        });
+      }
+      clearAnimated();
+    };
+
+    /** card→scroll（直播）：按当前字号排版在屏 SC 卡片为滚动弹幕并清空卡片。 */
+    const convertScCardsToScroll = (now: number) => {
+      if (scItems.length === 0) return;
+      const cards = scItems.splice(0, scItems.length);
+      const prefs = prefsRef.current;
+      const duration = Math.max(1, currentDuration());
+      const areaBottom = height * snapArea(prefs.area);
+      for (const card of cards) {
+        const laid = layout(card.message);
+        if (!laid) continue;
+        const placedRects = items.map((item) => {
+          const itemElapsed = Math.max(0, now - item.bornAt);
+          return {
+            left: item.startX - itemElapsed * item.speed,
+            width: item.width,
+            top: item.top,
+            height: item.height,
+          };
+        });
+        const speed = (width + laid.width) / duration;
+        const age = Math.max(0, Math.min(now - card.bornAt, duration * 0.25));
+        const top = resolveRelayoutTop(
+          { left: width - age * speed, width: laid.width, height: laid.height, preferredTop: AREA_TOP },
+          placedRects,
+          { areaTop: AREA_TOP, areaBottom, itemGap: ITEM_GAP, overlap: prefs.overlap },
+        );
+        items.push({
+          message: card.message,
+          segments: laid.segments,
+          color: laid.color ?? colorOf(card.message.color),
+          top,
+          bornAt: now - age,
+          startX: width,
+          width: laid.width,
+          height: laid.height,
+          speed,
+        });
+      }
+      clearAnimated();
+    };
+
+    /** scroll→card（直播）：把在屏滚动 SC 迁回独立卡片并保留出生时刻。 */
+    const convertScrollSuperChatsToCards = () => {
+      const { scroll, cards } = splitScrollItemsForCard(items);
+      if (cards.length === 0) return;
+      items.length = 0;
+      items.push(...scroll);
+      for (const card of cards) scItems.push(card);
+      if (scItems.length > SC_MAX_HISTORY) {
+        scItems.splice(0, scItems.length - SC_MAX_HISTORY);
+      }
+      clearAnimated();
     };
 
     /** 把文字按宽度折行；中文逐字折，英文优先在空格处断，最多 SC_MAX_LINES 行。 */
@@ -1025,13 +1176,9 @@ export default function DanmakuCanvas({
       while (scQueue.length > 0) {
         const entry = scQueue.shift();
         const message = entry?.message;
-        if (!message?.superChat) continue;
-        scItems.push({
-          card: message.superChat,
-          user: message.user ?? "",
-          content: message.content,
-          bornAt: now,
-        });
+        const card = message ? buildSuperChatCard(message, now) : null;
+        if (!card) continue;
+        scItems.push(card);
         // 不按同屏数量截断；只保留最近 200 条作为内存安全阀。
         if (scItems.length > SC_MAX_HISTORY) {
           scItems.splice(0, scItems.length - SC_MAX_HISTORY);
@@ -1266,19 +1413,21 @@ export default function DanmakuCanvas({
       }
 
       // SC 卡片不设同屏数量上限：最新一张贴底，旧的按各自实际高度向上堆。
-      // 10 秒后销毁；堆到画面顶部之外就自然裁掉。
-      for (let index = scItems.length - 1; index >= 0; index -= 1) {
-        if (now - scItems[index].bornAt >= SC_HOLD) scItems.splice(index, 1);
-      }
-      let stackBottom = height - Math.max(44, SC_BOTTOM * (height < 420 ? 0.72 : 1));
-      for (let index = scItems.length - 1; index >= 0; index -= 1) {
-        const item = scItems[index];
-        const layout = scLayout(item);
-        const y = stackBottom - layout.cardH;
-        if (y + layout.cardH <= 0) break;
-        paintSuperChat(item, y, now);
-        stackBottom = y - SC_GAP * layout.scale;
-        if (stackBottom <= 0) break;
+      // 10 秒后销毁；堆到画面顶部之外就自然裁掉。scroll 模式只画滚动弹幕，不绘制卡片。
+      if (prefsRef.current.scMode === "card") {
+        for (let index = scItems.length - 1; index >= 0; index -= 1) {
+          if (now - scItems[index].bornAt >= SC_HOLD) scItems.splice(index, 1);
+        }
+        let stackBottom = height - Math.max(44, SC_BOTTOM * (height < 420 ? 0.72 : 1));
+        for (let index = scItems.length - 1; index >= 0; index -= 1) {
+          const item = scItems[index];
+          const layout = scLayout(item);
+          const y = stackBottom - layout.cardH;
+          if (y + layout.cardH <= 0) break;
+          paintSuperChat(item, y, now);
+          stackBottom = y - SC_GAP * layout.scale;
+          if (stackBottom <= 0) break;
+        }
       }
       if (!pausedRef.current) {
         raf = requestAnimationFrame(draw);
@@ -1336,6 +1485,7 @@ export default function DanmakuCanvas({
       clearAnimated();
       images.clear();
       failedEmotes.clear();
+      animatedFailed.clear();
       loadingEmotes.clear();
     };
   }, [enabled, roomId]);
