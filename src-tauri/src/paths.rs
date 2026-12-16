@@ -271,6 +271,12 @@ pub(crate) enum WriteProbe {
     Unavailable,
 }
 
+#[cfg(any(windows, test))]
+fn windows_storage_full_code(code: i32) -> bool {
+    // ERROR_DISK_FULL (112) and ERROR_HANDLE_DISK_FULL (39) both mean ENOSPC.
+    matches!(code, 39 | 112)
+}
+
 fn is_storage_full(err: &std::io::Error) -> bool {
     if err.kind() == std::io::ErrorKind::StorageFull {
         return true;
@@ -280,7 +286,7 @@ fn is_storage_full(err: &std::io::Error) -> bool {
         return true;
     }
     #[cfg(windows)]
-    if err.raw_os_error() == Some(112) {
+    if err.raw_os_error().is_some_and(windows_storage_full_code) {
         return true;
     }
     false
@@ -353,6 +359,14 @@ mod tests {
             .collect();
         assert!(leaked.is_empty(), "探测文件必须删除");
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn windows_storage_full_error_codes_cover_disk_and_handle_codes() {
+        assert!(windows_storage_full_code(112));
+        assert!(windows_storage_full_code(39));
+        assert!(!windows_storage_full_code(0));
+        assert!(!windows_storage_full_code(5));
     }
 
     #[test]

@@ -535,15 +535,23 @@ pub(crate) async fn drain_app_tasks(app: &tauri::AppHandle) {
                 // 先广播全局退出信号：合并/分片收尾/探测都会在下一个轮询点
                 // 杀子进程；再按顺序收尾。
                 crate::process::begin_shutdown();
+                state.recorder.begin_shutdown();
+                // 取消在途后处理必须早于等待 watcher 排空：否则 watcher 持有的
+                // post::run 会等 post::shutdown()，而 post::shutdown() 又排在
+                // shutdown_all 之后，形成退出环形死锁。
+                crate::post::begin_shutdown();
                 let drain = async {
-                    state.recorder.begin_shutdown();
+                    let post_shutdown = crate::post::shutdown();
+                    tokio::pin!(post_shutdown);
                     tokio::join!(
+                        async {
+                            post_shutdown.await;
+                        },
                         state.local.stop_all(),
                         state.recorder.shutdown_all(app),
                         state.view.shutdown_all(app),
                     );
                     state.danmaku.shutdown_all();
-                    crate::post::shutdown().await;
                     // A preflight can already have been admitted without a Jobs row yet.
                     // Once existing commands release their guards all media writes are finished.
                     if wait_media_idle(&state.media_commands, MEDIA_QUIESCE_TIMEOUT).await {

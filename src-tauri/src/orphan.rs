@@ -75,25 +75,27 @@ fn split_windows(command: &str) -> Option<Vec<String>> {
 }
 
 /// True when it is safe to finalize the session. An inaccessible process stays pending.
-#[cfg(windows)]
-pub fn stop_if_owned(pid: u32, path: &Path) -> bool {
-    use std::os::windows::io::{FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::{
-        Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
-        System::Threading::*,
+#[cfg(any(windows, test))]
+fn classify_denied_process(
+    name: Option<&str>,
+    args: Option<&[String]>,
+    path: &Path,
+    expected: &[String],
+) -> bool {
+    let Some(name) = name else {
+        return false;
     };
-    // Keep the handle through inspection, termination and wait. A reused numeric
-    // PID can never redirect TerminateProcess to a different process.
-    let handle = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid) };
-    if handle.is_null() {
-        return std::io::Error::last_os_error().raw_os_error()
-            == Some(ERROR_INVALID_PARAMETER as i32);
-    }
-    let _owner = unsafe { OwnedHandle::from_raw_handle(handle) };
-    let exited = |timeout| unsafe { WaitForSingleObject(handle, timeout) == WAIT_OBJECT_0 };
-    if exited(0) {
+    if !matches_executable(name, expected) {
         return true;
     }
+    let Some(args) = args else {
+        return false;
+    };
+    !recording_args(args, path)
+}
+
+#[cfg(windows)]
+fn windows_process_info(pid: u32) -> Option<(String, Option<String>)> {
     let script = format!(
         r#"[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); Get-CimInstance Win32_Process -Filter 'ProcessId={pid}' -ErrorAction Stop | Select-Object Name,CommandLine | ConvertTo-Json -Compress"#
     );
@@ -103,21 +105,63 @@ pub fn stop_if_owned(pid: u32, path: &Path) -> bool {
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok());
-    let Some(info) = info else {
-        return exited(0);
-    };
-    let Some(name) = info["Name"].as_str() else {
-        return exited(0);
-    };
-    if !same_executable(name) {
-        return true;
-    }
-    let Some(args) = info["CommandLine"]
+        .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())?;
+    let name = info["Name"].as_str()?.to_string();
+    let command_line = info["CommandLine"]
         .as_str()
         .filter(|c| !c.is_empty())
-        .and_then(split_windows)
-    else {
+        .map(str::to_string);
+    Some((name, command_line))
+}
+
+#[cfg(windows)]
+pub fn stop_if_owned(pid: u32, path: &Path) -> bool {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{
+        Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
+        System::Threading::*,
+    };
+    // Keep the handle through inspection, termination and wait. A reused numeric
+    // PID can never redirect TerminateProcess to a different process.
+    let handle = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        let code = std::io::Error::last_os_error().raw_os_error();
+        if code == Some(ERROR_INVALID_PARAMETER as i32) {
+            return true;
+        }
+        if code == Some(ERROR_ACCESS_DENIED as i32) {
+            // 目标可能是 SYSTEM/其他用户的高权限进程（含 PID 被系统进程复用的
+            // 场景）。只读查询 CIM 进程名与命令行：非 ffmpeg 直接判定安全；
+            // 查不到或仍是本应用命令行对应的 ffmpeg 时保持保守，继续延后恢复。
+            let Some((name, command_line)) = windows_process_info(pid) else {
+                return false;
+            };
+            let args = command_line.as_deref().and_then(split_windows);
+            let safe = classify_denied_process(
+                Some(name.as_str()),
+                args.as_deref(),
+                path,
+                &expected_executables(),
+            );
+            if !safe {
+                tracing::warn!(pid, name = %name, "无法打开或终止该 FFmpeg 进程，继续延后恢复");
+            }
+            return safe;
+        }
+        return false;
+    }
+    let _owner = unsafe { OwnedHandle::from_raw_handle(handle) };
+    let exited = |timeout| unsafe { WaitForSingleObject(handle, timeout) == WAIT_OBJECT_0 };
+    if exited(0) {
+        return true;
+    }
+    let Some((name, command_line)) = windows_process_info(pid) else {
+        return exited(0);
+    };
+    if !same_executable(&name) {
+        return true;
+    }
+    let Some(args) = command_line.as_deref().and_then(split_windows) else {
         return exited(0);
     };
     if !recording_args(&args, path) {
@@ -193,6 +237,48 @@ fn process_args(pid: i32) -> Option<Vec<String>> {
 }
 
 #[cfg(unix)]
+fn unix_pid_is_foreign(owner_uid: Option<u32>, current_uid: u32, kill_eperm: bool) -> bool {
+    kill_eperm || owner_uid.is_some_and(|uid| uid != current_uid)
+}
+
+#[cfg(unix)]
+fn pid_belongs_to_other_user(pid: i32) -> bool {
+    let current = unsafe { libc::getuid() };
+    #[cfg(target_os = "macos")]
+    {
+        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+        let ret = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if ret == size {
+            let info = unsafe { info.assume_init() };
+            if unix_pid_is_foreign(Some(info.pbi_uid), current, false) {
+                return true;
+            }
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = std::fs::metadata(format!("/proc/{pid}")) {
+            if unix_pid_is_foreign(Some(meta.uid()), current, false) {
+                return true;
+            }
+        }
+    }
+    let kill_eperm = unsafe { libc::kill(pid, 0) } != 0
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    unix_pid_is_foreign(None, current, kill_eperm)
+}
+
+#[cfg(unix)]
 pub fn stop_if_owned(pid: u32, path: &Path) -> bool {
     let Ok(pid) = i32::try_from(pid) else {
         return false;
@@ -201,6 +287,11 @@ pub fn stop_if_owned(pid: u32, path: &Path) -> bool {
         return false;
     }
     let verify = || {
+        // EPERM / UID 不符说明该 PID 属于其他用户（例如 launchd/WindowServer），
+        // 不可能是当前用户启动的 FFmpeg：返回 Some(false) 让调用方判为安全。
+        if pid_belongs_to_other_user(pid) {
+            return Some(false);
+        }
         let args = process_args(pid)?;
         Some(args.first().is_some_and(|s| same_executable(s)) && recording_args(&args, path))
     };
@@ -429,6 +520,72 @@ mod tests {
         let exit = child.wait().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
         assert!(unrelated && still_running && stopped && !exit.success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_foreign_pid_classification_handles_uid_mismatch_and_eperm() {
+        assert!(unix_pid_is_foreign(Some(0), 501, false));
+        assert!(unix_pid_is_foreign(None, 501, true));
+        assert!(!unix_pid_is_foreign(Some(501), 501, false));
+        assert!(!unix_pid_is_foreign(None, 501, false));
+        let current = std::process::id() as i32;
+        assert!(
+            !pid_belongs_to_other_user(current),
+            "当前用户自己的进程不能误判为其他用户"
+        );
+    }
+
+    #[test]
+    fn windows_denied_pid_classification_only_trusts_non_ffmpeg_processes() {
+        let path = std::env::temp_dir().join("omnirec-denied").join("a.flv");
+        let template = crate::segment::parts_pattern(&path);
+        let matching = vec![
+            "ffmpeg.exe".to_string(),
+            "-i".into(),
+            "x".into(),
+            "-f".into(),
+            "segment".into(),
+            template.clone(),
+        ];
+        let other_path = std::env::temp_dir()
+            .join("omnirec-denied")
+            .join("other.flv");
+        let other_template = crate::segment::parts_pattern(&other_path);
+        let unrelated = vec![
+            "ffmpeg.exe".to_string(),
+            "-i".into(),
+            "other".into(),
+            "-f".into(),
+            "segment".into(),
+            other_template,
+        ];
+        let ffmpeg = vec!["ffmpeg.exe".to_string()];
+        assert!(classify_denied_process(
+            Some("svchost.exe"),
+            None,
+            &path,
+            &ffmpeg
+        ));
+        assert!(!classify_denied_process(
+            Some("ffmpeg.exe"),
+            Some(&matching),
+            &path,
+            &ffmpeg
+        ));
+        assert!(classify_denied_process(
+            Some("ffmpeg.exe"),
+            Some(&unrelated),
+            &path,
+            &ffmpeg
+        ));
+        assert!(!classify_denied_process(
+            Some("ffmpeg.exe"),
+            None,
+            &path,
+            &ffmpeg
+        ));
+        assert!(!classify_denied_process(None, None, &path, &ffmpeg));
     }
 
     #[cfg(unix)]

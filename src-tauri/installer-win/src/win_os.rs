@@ -545,33 +545,104 @@ pub fn launch_app(exe_path: &Path) -> Result<(), String> {
         .map_err(|e| format!("无法启动 OmniRec：{e}"))
 }
 
-/// Remove the running uninstaller executable and remove `install_dir` ONLY if empty.
-pub fn schedule_self_cleanup(self_exe: &Path, install_dir: &Path) -> Result<(), String> {
+/// Remove the old uninstaller executable and remove `install_dir` ONLY if it is still
+/// the same empty directory. The old uninstaller has already been atomically renamed to
+/// a unique per-run path when possible, so a freshly reinstalled `uninstall.exe` at the
+/// original path can never be deleted. Falls back to strict file identity verification
+/// (length + SHA-256 + creation/modified timestamps) if the rename failed.
+pub fn schedule_self_cleanup(
+    plan: &crate::self_cleanup::SelfCleanupPlan,
+    install_dir: &Path,
+) -> Result<(), String> {
+    use crate::self_cleanup::{self, SelfCleanupTarget};
+
+    let self_exe = plan.delete_path();
+    let mode = match &plan.target {
+        SelfCleanupTarget::Renamed(_) => "renamed",
+        SelfCleanupTarget::Verified { path, identity } => {
+            // Re-check immediately before launching the delayed cleanup: if the original
+            // path no longer points to the exact old uninstaller (for example a reinstall
+            // just happened), skip cleanup entirely instead of risking deleting a new file.
+            let current = self_cleanup::file_identity(path)?;
+            if !self_cleanup::identity_matches(identity, &current) {
+                return Ok(());
+            }
+            "identity"
+        }
+    };
+
     // Wait for the actual uninstaller (GUI users can keep its completion screen open).
     // An unregistered nonempty directory cannot be reused by the installer until cleanup finishes.
     let script = r#"
 $parent = Get-Process -Id $env:OMNIREC_PARENT -ErrorAction SilentlyContinue
 if ($parent) { $parent.WaitForExit() }
-for ($i = 0; $i -lt 100; $i++) {
-    try { [IO.File]::Delete($env:OMNIREC_SELF); break } catch { Start-Sleep -Milliseconds 100 }
+$target = $env:OMNIREC_SELF
+$shouldDelete = $false
+if ($env:OMNIREC_SELF_MODE -eq 'identity') {
+    if (Test-Path -LiteralPath $target -PathType Leaf) {
+        $item = Get-Item -LiteralPath $target -ErrorAction SilentlyContinue
+        if ($item -and $item.Length -eq [int64]$env:OMNIREC_SELF_LEN) {
+            $hash = $null
+            try { $hash = (Get-FileHash -LiteralPath $target -Algorithm SHA256 -ErrorAction Stop).Hash } catch { $hash = $null }
+            $created = $item.CreationTimeUtc.ToFileTimeUtc().ToString()
+            $modified = $item.LastWriteTimeUtc.ToFileTimeUtc().ToString()
+            if ($hash -and $hash.ToLowerInvariant() -eq $env:OMNIREC_SELF_SHA256 -and $created -eq $env:OMNIREC_SELF_CREATED -and $modified -eq $env:OMNIREC_SELF_MODIFIED) {
+                $shouldDelete = $true
+            }
+        }
+    }
+} else {
+    $shouldDelete = $true
 }
-for ($i = 0; $i -lt 20; $i++) {
-    try {
-        [IO.Directory]::Delete($env:OMNIREC_CLEAN_DIR, $false)
-        break
-    } catch [IO.DirectoryNotFoundException] {
-        break
-    } catch {
-        Start-Sleep -Milliseconds 100
+if ($shouldDelete) {
+    for ($i = 0; $i -lt 100; $i++) {
+        if (-not [IO.File]::Exists($target)) { break }
+        try { [IO.File]::Delete($target); break } catch { Start-Sleep -Milliseconds 100 }
+    }
+}
+if ($env:OMNIREC_CLEAN_DIR_CREATED) {
+    for ($i = 0; $i -lt 20; $i++) {
+        try {
+            if (-not [IO.Directory]::Exists($env:OMNIREC_CLEAN_DIR)) { break }
+            $info = New-Object IO.DirectoryInfo($env:OMNIREC_CLEAN_DIR)
+            if ($info.CreationTimeUtc.ToFileTimeUtc().ToString() -ne $env:OMNIREC_CLEAN_DIR_CREATED) { break }
+            if ([IO.Directory]::GetFileSystemEntries($env:OMNIREC_CLEAN_DIR).Length -ne 0) { break }
+            [IO.Directory]::Delete($env:OMNIREC_CLEAN_DIR, $false)
+            break
+        } catch [IO.DirectoryNotFoundException] {
+            break
+        } catch {
+            Start-Sleep -Milliseconds 100
+        }
     }
 }
 "#;
-    Command::new(powershell_exe())
+    let mut command = Command::new(powershell_exe());
+    command
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .current_dir(std::env::temp_dir())
         .env("OMNIREC_PARENT", std::process::id().to_string())
         .env("OMNIREC_SELF", self_exe)
+        .env("OMNIREC_SELF_MODE", mode)
         .env("OMNIREC_CLEAN_DIR", install_dir)
+        .env(
+            "OMNIREC_CLEAN_DIR_CREATED",
+            plan.install_dir_created_ticks.as_deref().unwrap_or(""),
+        );
+    if let SelfCleanupTarget::Verified { identity, .. } = &plan.target {
+        command
+            .env("OMNIREC_SELF_LEN", identity.len.to_string())
+            .env("OMNIREC_SELF_SHA256", &identity.sha256)
+            .env(
+                "OMNIREC_SELF_CREATED",
+                identity.created_ticks.as_deref().unwrap_or(""),
+            )
+            .env(
+                "OMNIREC_SELF_MODIFIED",
+                identity.modified_ticks.as_deref().unwrap_or(""),
+            );
+    }
+    command
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

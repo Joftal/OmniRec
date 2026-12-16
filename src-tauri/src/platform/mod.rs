@@ -224,11 +224,15 @@ impl PlatformError {
     pub fn is_auth_expired(&self) -> bool {
         match self {
             PlatformError::Upstream { code, message } => {
-                // 905 是虎牙 WUP 的登录态无效/票据失效（实测无效 udb_uid 或过期 Cookie）。
-                matches!(*code, 8 | -101 | -1 | 905)
+                // 905 是虎牙 WUP 的登录态无效/票据失效（实测无效 udb_uid 或过期 Cookie）；
+                // 20003/401/403 是抖音直播关注在播接口的未登录/登录态失效。
+                let lower = message.to_ascii_lowercase();
+                matches!(*code, 8 | -101 | -1 | 905 | 20003 | 401 | 403)
                     || message.contains("未登录")
                     || message.contains("登录态失效")
-                    || message.to_ascii_lowercase().contains("not login")
+                    || message.contains("请登录")
+                    || lower.contains("not login")
+                    || lower.contains("doesn't login")
             }
             _ => false,
         }
@@ -354,6 +358,11 @@ mod tests {
             (-101, "账号未登录"),
             (-1, "未登录"),
             (905, ""),
+            (20003, ""),
+            (401, ""),
+            (403, ""),
+            (0, "User doesn't login"),
+            (0, "请登录后进入直播间"),
         ] {
             let err = PlatformError::Upstream {
                 code,

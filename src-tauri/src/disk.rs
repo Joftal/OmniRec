@@ -34,7 +34,7 @@ static CACHE: Mutex<Option<HashMap<PathBuf, Cached>>> = Mutex::new(None);
 
 struct ReadyCached {
     at: Instant,
-    ready: bool,
+    probe: crate::paths::WriteProbe,
 }
 
 /// 目录可用性缓存。键是目录路径本身，不是卷：外接卷掉线后卷号会退化到根盘，
@@ -66,9 +66,52 @@ pub fn volume_key(path: &Path) -> PathBuf {
     }
     #[cfg(windows)]
     {
-        if let Some(first) = path.components().next() {
-            return PathBuf::from(first.as_os_str());
+        windows_volume_key_with(path, query_windows_volume_path)
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
+/// Resolve the Windows volume root for a path, preferring `GetVolumePathNameW`
+/// so an NTFS folder mount point (`C:\Mounts\Ext`) does not alias the `C:`
+/// system volume. The query closure returns the volume path for an existing
+/// path, or `None` to trigger the drive-letter fallback.
+#[cfg(any(windows, test))]
+fn windows_volume_key_with(path: &Path, query: impl FnOnce(&Path) -> Option<PathBuf>) -> PathBuf {
+    let existing = path.ancestors().find(|candidate| candidate.exists());
+    if let Some(found) = existing {
+        if let Some(volume) = query(found) {
+            if !volume.as_os_str().is_empty() {
+                return crate::paths::path_key(&volume);
+            }
         }
+    }
+    windows_drive_fallback(path)
+}
+
+#[cfg(windows)]
+fn query_windows_volume_path(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut buffer = vec![0u16; 1024];
+    let ok = unsafe { GetVolumePathNameW(wide.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) };
+    if ok == 0 {
+        return None;
+    }
+    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    if len == 0 {
+        return None;
+    }
+    Some(PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len])))
+}
+
+#[cfg(any(windows, test))]
+fn windows_drive_fallback(path: &Path) -> PathBuf {
+    if let Some(first) = path.components().next() {
+        return PathBuf::from(first.as_os_str());
     }
     path.to_path_buf()
 }
@@ -96,60 +139,81 @@ pub fn cached_free_bytes(path: &Path) -> Option<u64> {
     }
 }
 
-/// 目录现在能不能写：能建出来、是目录且当前进程具备创建文件权限。
+/// 目录在线判断（不缓存）：能建出来、是目录且当前进程能创建探针文件。
+/// 仅因磁盘已满（ENOSPC / ERROR_DISK_FULL）无法建探针文件时仍视为在线，
+/// 避免启动回落逻辑把用户已配置的满盘录制卷永久改回默认目录；容量判定
+/// 由 `status` / `can_start` 保留三态给出 `Low`。
 ///
 /// 不依赖 `Permissions::readonly()`：Windows 标准目录（Videos/Desktop/Downloads/Documents）
 /// 与带自定义图标的文件夹均带 `FILE_ATTRIBUTE_READONLY` 但实际完全可写，而真只读 NTFS ACL
 /// 或 Unix root 属主 0755 目录反而不会置位 `readonly()`。
-/// 若仅因磁盘已满（ENOSPC / ERROR_DISK_FULL）无法建探针文件，仍视为目录在线（由 `status` 判为 `Low`）。
 pub fn root_ready(path: &Path) -> bool {
+    directory_online(crate::paths::probe_writable(path))
+}
+
+fn directory_online(probe: crate::paths::WriteProbe) -> bool {
     matches!(
-        crate::paths::probe_writable(path),
+        probe,
         crate::paths::WriteProbe::Writable | crate::paths::WriteProbe::StorageFull
     )
 }
 
-/// 带缓存的目录可用性：同一路径 5 秒内只判定一次。
+/// 带缓存的写探针三态结果：同一路径 5 秒内只判定一次。
 ///
-/// 录制中每秒一拍都要问，而 `create_dir_all` 是真实系统调用；
-/// 5 秒足够发现拔盘，又不会让监控循环每秒多做几次目录操作。
-pub fn cached_root_ready(path: &Path) -> bool {
+/// 不能把 `StorageFull` 折叠成 bool 的「可用」：配额耗尽时 statvfs 仍可能
+/// 报告足够空间，只有保留三态才能让 `status`/`can_start` 立即判 Low。
+pub(crate) fn cached_probe(path: &Path) -> crate::paths::WriteProbe {
+    use crate::paths::WriteProbe;
     let now = Instant::now();
-    let (previous, ready) = {
+    let (previous, probe) = {
         let mut guard = READY.lock().unwrap_or_else(|err| err.into_inner());
         let map = guard.get_or_insert_with(HashMap::new);
         if let Some(hit) = map.get(path) {
             if now.duration_since(hit.at) < CACHE_TTL {
-                return hit.ready;
+                return hit.probe;
             }
         }
-        let previous = map.get(path).map(|hit| hit.ready);
-        let ready = root_ready(path);
-        map.insert(path.to_path_buf(), ReadyCached { at: now, ready });
-        (previous, ready)
+        let previous = map.get(path).map(|hit| hit.probe);
+        let probe = crate::paths::probe_writable(path);
+        map.insert(path.to_path_buf(), ReadyCached { at: now, probe });
+        (previous, probe)
     };
     // 目录可用性每秒都会被问一次，只在状态真的翻转时记一条，避免刷屏。
-    match (previous, ready) {
-        (None, false) | (Some(true), false) => {
+    match (previous, probe) {
+        (None, WriteProbe::Unavailable)
+        | (Some(WriteProbe::Writable | WriteProbe::StorageFull), WriteProbe::Unavailable) => {
             tracing::warn!(path = %path.display(), "录制目录不可用（掉盘或权限变化）");
         }
-        (Some(false), true) => {
+        (Some(WriteProbe::Unavailable), WriteProbe::Writable | WriteProbe::StorageFull) => {
             tracing::info!(path = %path.display(), "录制目录已恢复");
         }
         _ => {}
     }
-    ready
+    probe
+}
+
+fn status_from_probe(probe: crate::paths::WriteProbe, free: Option<u64>) -> DiskStatus {
+    use crate::paths::WriteProbe;
+    match probe {
+        WriteProbe::Unavailable => DiskStatus::Missing,
+        WriteProbe::StorageFull => DiskStatus::Low,
+        WriteProbe::Writable => match free {
+            Some(free) if free < MIN_KEEP_FREE => DiskStatus::Low,
+            _ => DiskStatus::Ready,
+        },
+    }
 }
 
 /// 一次判定：目录不可用优先于空间不足——盘都掉线了，容量数字没有意义。
 pub fn status(path: &Path) -> DiskStatus {
-    if !cached_root_ready(path) {
+    let probe = cached_probe(path);
+    if matches!(probe, crate::paths::WriteProbe::Unavailable) {
         return DiskStatus::Missing;
     }
-    match cached_free_bytes(path) {
-        Some(free) if free < MIN_KEEP_FREE => DiskStatus::Low,
-        _ => DiskStatus::Ready,
+    if matches!(probe, crate::paths::WriteProbe::StorageFull) {
+        return DiskStatus::Low;
     }
+    status_from_probe(probe, cached_free_bytes(path))
 }
 
 /// 清空缓存（测试用，避免跨用例串味）。
@@ -165,12 +229,21 @@ pub fn human(free: u64) -> String {
     format!("{:.1} GB", free as f64 / (1024.0 * 1024.0 * 1024.0))
 }
 
+fn can_start_from_probe(probe: crate::paths::WriteProbe, free: Option<u64>) -> bool {
+    matches!(probe, crate::paths::WriteProbe::Writable)
+        && free.map(|free| free >= MIN_START_FREE).unwrap_or(true)
+}
+
 /// 够不够开录。取不到容量时放行：网络盘 / 特殊文件系统不该阻塞录制。
 pub fn can_start(path: &Path) -> bool {
-    cached_root_ready(path)
-        && cached_free_bytes(path)
-            .map(|free| free >= MIN_START_FREE)
-            .unwrap_or(true)
+    let probe = cached_probe(path);
+    if matches!(probe, crate::paths::WriteProbe::Unavailable) {
+        return false;
+    }
+    if matches!(probe, crate::paths::WriteProbe::StorageFull) {
+        return false;
+    }
+    can_start_from_probe(probe, cached_free_bytes(path))
 }
 
 /// 是否已经踩到红线（目录不可用不算红线，单独由 `status` 报 Missing）。
@@ -180,18 +253,28 @@ pub fn is_low(path: &Path) -> bool {
 
 /// 开录被拦时的说明文案（直接进 UI 行内错误）。
 pub fn start_blocked_message(path: &Path) -> String {
-    if !cached_root_ready(path) {
-        return if crate::i18n::is_english() {
-            format!(
-                "Recording folder is unavailable; the external drive may be disconnected ({}). Recording was blocked.",
-                path.display()
+    match cached_probe(path) {
+        crate::paths::WriteProbe::Unavailable => {
+            return if crate::i18n::is_english() {
+                format!(
+                    "Recording folder is unavailable; the external drive may be disconnected ({}). Recording was blocked.",
+                    path.display()
+                )
+            } else {
+                format!(
+                    "录制目录不可用，外接盘可能已断开（{}），已拒绝开录",
+                    path.display()
+                )
+            };
+        }
+        crate::paths::WriteProbe::StorageFull => {
+            return crate::i18n::text(
+                "磁盘空间已满（配额耗尽或写探针失败），已拒绝开录",
+                "The disk is full (quota exhausted or write probe failed); recording was blocked.",
             )
-        } else {
-            format!(
-                "录制目录不可用，外接盘可能已断开（{}），已拒绝开录",
-                path.display()
-            )
-        };
+            .to_string();
+        }
+        crate::paths::WriteProbe::Writable => {}
     }
     match cached_free_bytes(path) {
         Some(free) if crate::i18n::is_english() => format!(
@@ -216,6 +299,14 @@ pub fn start_blocked_message(path: &Path) -> String {
 mod tests {
     use super::*;
 
+    static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_cache_tests() -> std::sync::MutexGuard<'static, ()> {
+        CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[test]
     // 两个阈值都是常量，断言的是编译期常量关系，不是运行时输入。
     #[allow(clippy::assertions_on_constants)]
@@ -232,6 +323,7 @@ mod tests {
     /// 所以合成一个：先验证按卷共享，再验证与直查量级一致，最后验证掉线目录。
     #[test]
     fn cache_is_shared_per_volume_and_agrees_with_direct() {
+        let _serial = lock_cache_tests();
         clear_cache();
         let dir = std::env::temp_dir();
         // 还不存在的子目录同样落在同一个卷上（首次开录前媒体目录尚未创建）。
@@ -262,6 +354,77 @@ mod tests {
         assert!(start_blocked_message(&lost).contains("录制目录不可用"));
         let _ = std::fs::remove_file(&blocker);
         clear_cache();
+    }
+
+    #[test]
+    fn storage_full_probe_maps_to_low_and_blocks_start() {
+        use crate::paths::WriteProbe;
+        assert!(
+            directory_online(WriteProbe::StorageFull),
+            "满盘但目录仍在线，启动回落不能把它当成掉盘"
+        );
+        assert!(!directory_online(WriteProbe::Unavailable));
+        assert_eq!(
+            status_from_probe(WriteProbe::StorageFull, Some(u64::MAX)),
+            DiskStatus::Low
+        );
+        assert!(!can_start_from_probe(
+            WriteProbe::StorageFull,
+            Some(u64::MAX)
+        ));
+        assert_eq!(
+            status_from_probe(WriteProbe::Unavailable, Some(u64::MAX)),
+            DiskStatus::Missing
+        );
+        assert_eq!(
+            status_from_probe(WriteProbe::Writable, Some(MIN_KEEP_FREE - 1)),
+            DiskStatus::Low
+        );
+        assert_eq!(
+            status_from_probe(WriteProbe::Writable, Some(MIN_KEEP_FREE)),
+            DiskStatus::Ready
+        );
+        assert!(can_start_from_probe(
+            WriteProbe::Writable,
+            Some(MIN_START_FREE)
+        ));
+
+        // Exercise the cached probe path too: a stale 5s free-space value must
+        // not hide a StorageFull probe result.
+        let _serial = lock_cache_tests();
+        clear_cache();
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut guard = READY.lock().unwrap_or_else(|err| err.into_inner());
+            guard.get_or_insert_with(HashMap::new).insert(
+                dir.path().to_path_buf(),
+                ReadyCached {
+                    at: Instant::now(),
+                    probe: WriteProbe::StorageFull,
+                },
+            );
+        }
+        assert_eq!(status(dir.path()), DiskStatus::Low);
+        assert!(
+            root_ready(dir.path()),
+            "满盘在线目录的 root_ready 必须为 true"
+        );
+        assert!(!can_start(dir.path()), "满盘时必须拒绝开录");
+        assert!(is_low(dir.path()));
+        assert!(start_blocked_message(dir.path()).contains("磁盘空间已满"));
+        clear_cache();
+    }
+
+    #[test]
+    fn windows_volume_key_prefers_reported_mount_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = PathBuf::from(r"C:\Mounts\Ext");
+        let key = windows_volume_key_with(dir.path(), |_| Some(mount.clone()));
+        assert_eq!(key, crate::paths::path_key(&mount));
+        assert_ne!(key, crate::paths::path_key(Path::new(r"C:\")));
+        // A failed query must still produce a deterministic non-empty key.
+        let fallback = windows_volume_key_with(dir.path(), |_| None);
+        assert!(!fallback.as_os_str().is_empty());
     }
 
     #[cfg(windows)]

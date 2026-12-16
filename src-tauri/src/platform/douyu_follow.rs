@@ -10,6 +10,8 @@
 //! - 列表只覆盖「关注」的房间，未导入/已取关的房间要由调用方回退单房检查。
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::time::Duration;
 
 use serde::{Deserialize, Deserializer};
 
@@ -150,34 +152,76 @@ pub async fn fetch_follow_page(page: u32) -> Result<DouyuFollowingPage, Platform
     })
 }
 
-/// 批量查一组已导入的斗鱼房间状态。
+/// 批量查一组斗鱼房间状态，并顺带探测手动添加房是否已出现在关注列表里。
 ///
-/// 只返回在关注列表里找到的房间；调用方必须把没返回的房间回退到单房 betard，
-/// 不能把「没返回」当成离线。关注数超过 MAX_PAGES 页时也只读到上限。
-pub async fn fetch_live_statuses(room_ids: &[String]) -> Result<Vec<LiveStatus>, PlatformError> {
-    let wanted: HashSet<&str> = room_ids
+/// - `required_room_ids` 是已知的关注批量房（`batch_follow = true`）：决定翻页早停条件，
+///   找齐后立刻停翻，绝不因为未关注的手动房多翻一页。
+/// - `probe_room_ids` 是手动添加房（`batch_follow = false`）：
+///   - 当 `required_room_ids` 非空时，只免费搭便车匹配已翻过的页面（0 额外请求）；
+///   - 当 `required_room_ids` 为空（全是手动房）时，严格只拉第 1 页（前 120 条，在播置顶），
+///     绝不翻第 2..20 页。
+///
+/// 只返回在关注列表里找到的房间；没返回的由调用方回退到单房 betard，绝不当成离线。
+pub async fn fetch_live_statuses(
+    required_room_ids: &[String],
+    probe_room_ids: &[String],
+) -> Result<Vec<LiveStatus>, PlatformError> {
+    fetch_live_statuses_with(
+        required_room_ids,
+        probe_room_ids,
+        Duration::from_millis(80),
+        fetch_follow_page,
+    )
+    .await
+}
+
+async fn fetch_live_statuses_with<F, Fut>(
+    required_room_ids: &[String],
+    probe_room_ids: &[String],
+    inter_page_delay: Duration,
+    mut fetch_page: F,
+) -> Result<Vec<LiveStatus>, PlatformError>
+where
+    F: FnMut(u32) -> Fut,
+    Fut: Future<Output = Result<DouyuFollowingPage, PlatformError>>,
+{
+    let required: HashSet<&str> = required_room_ids
         .iter()
         .map(|id| id.trim())
         .filter(|id| !id.is_empty())
         .collect();
-    if wanted.is_empty() {
+    let probes: HashSet<&str> = probe_room_ids
+        .iter()
+        .map(|id| id.trim())
+        .filter(|id| !id.is_empty() && !required.contains(id))
+        .collect();
+    if required.is_empty() && probes.is_empty() {
         return Ok(Vec::new());
     }
+    let max_pages = if required.is_empty() { 1 } else { MAX_PAGES };
     let mut found: HashMap<String, LiveStatus> = HashMap::new();
+    let mut found_required: HashSet<String> = HashSet::new();
     let mut page = 1u32;
     let mut page_count = 1u32;
-    while page <= page_count && page <= MAX_PAGES {
-        let fetched = fetch_follow_page(page).await?;
+    while page <= page_count && page <= max_pages {
+        let fetched = fetch_page(page).await?;
         page_count = fetched.page_count.max(1);
         for status in fetched.items {
-            if wanted.contains(status.uid.as_str()) {
+            if required.contains(status.uid.as_str()) {
+                found_required.insert(status.uid.clone());
+                found.entry(status.uid.clone()).or_insert(status);
+            } else if probes.contains(status.uid.as_str()) {
                 found.entry(status.uid.clone()).or_insert(status);
             }
         }
-        if found.len() >= wanted.len() || page >= page_count {
+        let required_done = !required.is_empty() && found_required.len() >= required.len();
+        if required_done || page >= page_count || page >= max_pages {
             break;
         }
         page += 1;
+        if !inter_page_delay.is_zero() {
+            tokio::time::sleep(inter_page_delay).await;
+        }
     }
     Ok(found.into_values().collect())
 }
@@ -364,5 +408,93 @@ mod tests {
         assert!(statuses[0].is_live);
         assert_eq!(statuses[1].uid, "9418");
         assert!(!statuses[1].is_live);
+    }
+
+    fn mock_page(page: u32, page_count: u32, room_ids: &[&str]) -> DouyuFollowingPage {
+        DouyuFollowingPage {
+            total: u64::from(page_count) * u64::from(PAGE_SIZE),
+            page,
+            page_size: PAGE_SIZE,
+            page_count,
+            items: room_ids
+                .iter()
+                .map(|id| item(id, 1, 0).into_status().unwrap())
+                .collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_only_stops_after_first_page_even_when_manual_rooms_missing() {
+        let mut fetched_pages = Vec::new();
+        let statuses = fetch_live_statuses_with(
+            &[],
+            &["1001".into(), "9999".into()],
+            Duration::ZERO,
+            |page| {
+                fetched_pages.push(page);
+                let res = match page {
+                    1 => Ok(mock_page(1, 5, &["1001"])),
+                    _ => Ok(mock_page(page, 5, &["9999"])),
+                };
+                async move { res }
+            },
+        )
+        .await
+        .expect("探测不应失败");
+        assert_eq!(
+            fetched_pages,
+            vec![1],
+            "纯手动房探测严格只拉第 1 页，绝不翻第 2..5 页"
+        );
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].uid, "1001");
+    }
+
+    #[tokio::test]
+    async fn unfollowed_probe_never_forces_extra_pages_past_required_rooms() {
+        let mut fetched_pages = Vec::new();
+        let statuses = fetch_live_statuses_with(
+            &["1001".into()],
+            &["unfollowed-9999".into()],
+            Duration::ZERO,
+            |page| {
+                fetched_pages.push(page);
+                let res = Ok(mock_page(page, 5, if page == 1 { &["1001"] } else { &[] }));
+                async move { res }
+            },
+        )
+        .await
+        .expect("查询不应失败");
+        assert_eq!(
+            fetched_pages,
+            vec![1],
+            "关注房第 1 页找齐后必须立刻停翻，不能因未关注手动房继续翻页"
+        );
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].uid, "1001");
+    }
+
+    #[tokio::test]
+    async fn opportunistic_probe_hits_on_pages_already_scanned_for_required_rooms() {
+        let mut fetched_pages = Vec::new();
+        let statuses = fetch_live_statuses_with(
+            &["2001".into()],
+            &["2002".into(), "unfollowed".into()],
+            Duration::ZERO,
+            |page| {
+                fetched_pages.push(page);
+                let res = match page {
+                    1 => Ok(mock_page(1, 4, &["1000"])),
+                    2 => Ok(mock_page(2, 4, &["2001", "2002"])),
+                    _ => Ok(mock_page(page, 4, &[])),
+                };
+                async move { res }
+            },
+        )
+        .await
+        .expect("查询不应失败");
+        assert_eq!(fetched_pages, vec![1, 2]);
+        let ids: HashSet<String> = statuses.into_iter().map(|s| s.uid).collect();
+        assert_eq!(ids, HashSet::from(["2001".to_string(), "2002".to_string()]));
     }
 }

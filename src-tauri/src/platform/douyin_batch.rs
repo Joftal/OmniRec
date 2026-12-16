@@ -1,177 +1,11 @@
-//! 抖音关注页批量直播状态。
+//! 抖音房间 JSON 解析辅助函数。
 //!
-//! 抖音单房检查要「页面 GET 拿 ttwid + webcast/room/web/enter」两个请求；
-//! 关注列表里的房间可以走 follow/feed，一次带 20 个内部 room_id，只返回在播的。
-//! 这里只做状态发现：录制、画质、线路、弹幕仍然由各自房间独立请求。
-//!
-//! 边界：
-//! - 必须登录：匿名请求只会得到 blocked / 空 body；
-//! - 没返回的房间不能一律判离线：离线关注和取关都会缺失，调用方要结合
-//!   「上一轮是否在播」决定回退单房还是保持离线；
-//! - rawdata 可能只有 additional_stream_url，解析不出 id/status 时计入
-//!   unresolved，调用方不能拿这一批的缺失项做离线推断。
-
-use std::collections::{HashMap, HashSet};
+//! 旧的 `aweme/v1/web/follow/feed/` 批量请求已被 `webcast/web/feed/follow`
+//! 在播关注流取代；这里保留关注列表与在播流共用的纯 JSON 解析工具。
 
 use serde_json::Value;
 
 use omnirec_ipc::LiveStatus;
-
-use super::{abogus, http, PlatformError};
-use crate::credential;
-
-const FEED_API: &str = "https://www.douyin.com/aweme/v1/web/follow/feed/";
-const REFERER: &str = "https://www.douyin.com/follow";
-/// 实测 20 个 room_id 一批可接受；再多也没有收益，反而更容易触发风控。
-pub const BATCH_SIZE: usize = 20;
-
-#[derive(Debug, Default)]
-pub struct BatchStatuses {
-    pub statuses: Vec<LiveStatus>,
-    /// 返回项里无法解析出房间 ID/状态的个数。大于 0 时，缺失房间不能判离线。
-    pub unresolved: usize,
-}
-
-/// 批量查一组已导入的抖音关注房状态。
-///
-/// room_ids 是内部 19 位 room_id，不是 OmniRec 的 room_key（web_rid）。
-/// 只返回接口里出现的房间；调用方必须自己决定缺失项怎么处理。
-pub async fn fetch_live_statuses(room_ids: &[String]) -> Result<BatchStatuses, PlatformError> {
-    let cookie = credential::cookie_for_url(REFERER)
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| PlatformError::Upstream {
-            code: 0,
-            message: "抖音未登录，无法使用关注批量状态".into(),
-        })?;
-
-    let mut seen = HashSet::new();
-    let ids: Vec<String> = room_ids
-        .iter()
-        .map(|id| id.trim().to_string())
-        .filter(|id| !id.is_empty())
-        .filter(|id| seen.insert(id.clone()))
-        .collect();
-    if ids.is_empty() {
-        return Ok(BatchStatuses::default());
-    }
-
-    let mut by_id: HashMap<String, LiveStatus> = HashMap::new();
-    let mut unresolved = 0usize;
-    for chunk in ids.chunks(BATCH_SIZE) {
-        let fetched = fetch_chunk(chunk, &cookie).await?;
-        unresolved += fetched.unresolved;
-        for status in fetched.statuses {
-            by_id.entry(status.uid.clone()).or_insert(status);
-        }
-    }
-    Ok(BatchStatuses {
-        statuses: by_id.into_values().collect(),
-        unresolved,
-    })
-}
-
-async fn fetch_chunk(room_ids: &[String], cookie: &str) -> Result<BatchStatuses, PlatformError> {
-    let params = format!(
-        "device_platform=webapp&aid=6383&channel=channel_pc_web&cursor=0&level=3&count=20&pull_type=0&refresh_type=0&room_ids={}",
-        room_ids.join(",")
-    );
-    let signed = abogus::sign(&params, "", &abogus::SignOptions::now());
-    let url = format!("{FEED_API}?{signed}");
-    let cookie = reqwest::header::HeaderValue::from_str(cookie)
-        .map_err(|err| PlatformError::Network(format!("抖音 Cookie 头无效：{err}")))?;
-
-    let response = http::client()
-        .get(&url)
-        .header("User-Agent", abogus::SIGN_UA)
-        .header("Referer", REFERER)
-        .header("Accept-Language", "zh-CN,zh;q=0.9")
-        .header(reqwest::header::COOKIE, cookie)
-        .send()
-        .await
-        .map_err(|err| PlatformError::Network(format!("{FEED_API} → {}", err.without_url())))?;
-
-    if !response.status().is_success() {
-        let status = response.status().as_u16();
-        // 429/412 是平台明确的限流信号，交给监控做整平台冷却；
-        // 其他 5xx 只降级单房，不让整批停 30 秒。
-        if matches!(status, 412 | 429) {
-            return Err(PlatformError::Upstream {
-                code: status as i64,
-                message: format!("抖音关注批量状态 HTTP {status}"),
-            });
-        }
-        return Err(PlatformError::Network(format!(
-            "{FEED_API} → HTTP {status}"
-        )));
-    }
-
-    let body = response
-        .text()
-        .await
-        .map_err(|err| PlatformError::Parse(format!("{FEED_API} → {err}")))?;
-    if body.trim().is_empty() {
-        return Err(PlatformError::Upstream {
-            code: 0,
-            message: "抖音关注批量状态返回空响应（Cookie 或签名参数无效）".into(),
-        });
-    }
-    let root: Value = serde_json::from_str(&body)
-        .map_err(|err| PlatformError::Parse(format!("{FEED_API} → {err}")))?;
-    parse_feed_payload(&root)
-}
-
-fn parse_feed_payload(root: &Value) -> Result<BatchStatuses, PlatformError> {
-    let code = root.get("status_code").and_then(Value::as_i64).unwrap_or(0);
-    if code != 0 {
-        let message = root
-            .get("status_msg")
-            .and_then(Value::as_str)
-            .unwrap_or("抖音关注批量状态请求失败");
-        return Err(PlatformError::Upstream {
-            code,
-            message: message.to_string(),
-        });
-    }
-
-    let items = root
-        .get("data")
-        .and_then(|data| {
-            data.as_array()
-                .cloned()
-                .or_else(|| data.get("data").and_then(Value::as_array).cloned())
-                .or_else(|| data.get("rooms").and_then(Value::as_array).cloned())
-        })
-        .unwrap_or_default();
-
-    let mut statuses = Vec::new();
-    let mut unresolved = 0usize;
-    for item in &items {
-        let Some(raw) = room_rawdata(item) else {
-            unresolved += 1;
-            continue;
-        };
-        match parse_room(&raw) {
-            Some(status) => statuses.push(status),
-            None => unresolved += 1,
-        }
-    }
-    Ok(BatchStatuses {
-        statuses,
-        unresolved,
-    })
-}
-
-/// follow/feed 的一项可能是 {cell_room:{rawdata:"json"}}，也可能是已经展开的房间对象。
-fn room_rawdata(item: &Value) -> Option<Value> {
-    let cell = item.get("cell_room").unwrap_or(item);
-    let raw = cell.get("rawdata").unwrap_or(cell);
-    match raw {
-        Value::String(text) => serde_json::from_str(text).ok(),
-        Value::Object(_) => Some(raw.clone()),
-        _ => None,
-    }
-}
 
 pub(crate) fn parse_room(raw: &Value) -> Option<LiveStatus> {
     let room_id = text(raw, &["id_str", "id", "room_id"]).or_else(|| {
@@ -321,12 +155,8 @@ pub(crate) fn parse_count(raw: &str) -> Option<u64> {
 mod tests {
     use super::*;
 
-    fn envelope(data: Value) -> Value {
-        serde_json::json!({ "status_code": 0, "data": data })
-    }
-
     #[test]
-    fn parses_cell_room_rawdata_and_ignores_offline() {
+    fn parses_room_and_ignores_offline() {
         let raw = serde_json::json!({
             "id_str": "7708331906513767187",
             "status": 2,
@@ -340,13 +170,7 @@ mod tests {
             },
             "cover": { "url_list": ["https://example.com/c.jpg"] }
         });
-        let root = envelope(serde_json::json!([
-            { "cell_room": { "rawdata": raw.to_string() } }
-        ]));
-        let parsed = parse_feed_payload(&root).expect("解析");
-        assert_eq!(parsed.statuses.len(), 1);
-        assert_eq!(parsed.unresolved, 0);
-        let status = &parsed.statuses[0];
+        let status = parse_room(&raw).expect("解析");
         assert_eq!(status.uid, "7708331906513767187");
         assert_eq!(status.room_id.as_deref(), Some("7708331906513767187"));
         assert_eq!(status.uname, "不吃🍐");
@@ -356,26 +180,15 @@ mod tests {
     }
 
     #[test]
-    fn malformed_rawdata_is_counted_as_unresolved() {
-        let root = envelope(serde_json::json!([
-            { "cell_room": { "rawdata": "{\"additional_stream_url\":{}}" } }
-        ]));
-        let parsed = parse_feed_payload(&root).expect("解析");
-        assert!(parsed.statuses.is_empty());
-        assert_eq!(parsed.unresolved, 1);
+    fn malformed_room_without_id_is_skipped() {
+        let raw = serde_json::json!({ "additional_stream_url": {} });
+        assert!(parse_room(&raw).is_none());
     }
 
     #[test]
     fn timestamps_in_milliseconds_are_normalized() {
         assert_eq!(epoch_seconds(1_700_000_000), 1_700_000_000);
         assert_eq!(epoch_seconds(1_700_000_000_000), 1_700_000_000);
-    }
-
-    #[test]
-    fn non_zero_status_code_is_an_error_not_offline() {
-        let root = serde_json::json!({ "status_code": 10011, "status_msg": "blocked" });
-        let err = parse_feed_payload(&root).expect_err("应报错");
-        assert!(err.to_string().contains("blocked"));
     }
 
     #[test]
@@ -400,25 +213,11 @@ mod tests {
                 "web_rid": "938611933333"
             }
         });
-        let root = envelope(serde_json::json!([
-            { "cell_room": { "rawdata": offline_raw.to_string() } },
-            { "cell_room": { "rawdata": live_raw.to_string() } }
-        ]));
-        let parsed = parse_feed_payload(&root).expect("解析");
-        assert_eq!(parsed.statuses.len(), 2);
-        let offline = parsed
-            .statuses
-            .iter()
-            .find(|s| s.uid == "7708331906513767188")
-            .unwrap();
+        let offline = parse_room(&offline_raw).expect("解析离线房");
         assert!(!offline.is_live, "room_status=2 必须判离线");
         assert_eq!(offline.short_id.as_deref(), Some("938611933222"));
 
-        let live = parsed
-            .statuses
-            .iter()
-            .find(|s| s.uid == "7708331906513767189")
-            .unwrap();
+        let live = parse_room(&live_raw).expect("解析在播房");
         assert!(live.is_live, "room_status=0 必须判在播");
         assert_eq!(
             live.short_id.as_deref(),
@@ -428,10 +227,11 @@ mod tests {
     }
 
     #[test]
-    fn empty_data_means_no_live_rooms_not_an_error() {
-        let root = envelope(Value::Null);
-        let parsed = parse_feed_payload(&root).expect("解析");
-        assert!(parsed.statuses.is_empty());
-        assert_eq!(parsed.unresolved, 0);
+    fn parse_count_handles_chinese_units() {
+        assert_eq!(parse_count("1234"), Some(1234));
+        assert_eq!(parse_count("1.2万"), Some(12_000));
+        assert_eq!(parse_count("1.5亿"), Some(150_000_000));
+        assert_eq!(parse_count("隐藏"), None);
+        assert_eq!(parse_count(""), None);
     }
 }

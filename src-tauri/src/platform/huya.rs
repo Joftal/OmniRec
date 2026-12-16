@@ -148,12 +148,15 @@ impl PlatformAdapter for HuyaAdapter {
             .cloned()
             .unwrap_or_default();
         // 仅在请求 4K 及以上画质（>=20000）时才发 4K 探针，非 4K 请求直接跳过避免多余等待。
-        let cap_qn = if qn >= 20_000 {
-            probed_quality_cap(&stream).await
+        // 未探测时只把探针上限用于本次选流（避免误选 4K HEVC），但不能据此把房间已声明的
+        // 4K/4K HDR 标成不可用，否则默认画质或低档位会把 4K 菜单永久置灰。
+        let probed_cap = if qn >= 20_000 {
+            Some(probed_quality_cap(&stream).await)
         } else {
-            15_100
+            None
         };
-        let quality = pick_quality(&stream, qn, cap_qn);
+        let (selection_cap, availability_cap) = quality_caps_for_request(qn, probed_cap);
+        let quality = pick_quality(&stream, qn, selection_cap);
 
         let mut groups: Vec<StreamGroup> = Vec::new();
         for entry in &list {
@@ -233,79 +236,7 @@ impl PlatformAdapter for HuyaAdapter {
             group.priority = index as u32;
         }
 
-        // vMultiStreamInfo 是平台真实档位；当前兼容路径只列 H.264（iCodecType=0）。
-        let mut quality_map: BTreeMap<u32, (bool, u32, QualityInfo)> = BTreeMap::new();
-        if let Some(list) = stream.get("vMultiStreamInfo").and_then(Value::as_array) {
-            for item in list {
-                let codec_type = item.get("iCodecType").and_then(Value::as_i64).unwrap_or(0);
-                let bitrate = item.get("iBitRate").and_then(Value::as_u64).unwrap_or(0) as u32;
-                let name = item
-                    .get("sDisplayName")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                if name.is_empty() {
-                    continue;
-                }
-                let h264 = codec_type == 0;
-                let qn = if h264 {
-                    qn_for_bitrate(bitrate)
-                } else if bitrate >= 20_100 {
-                    30_000 // 4K HDR
-                } else if bitrate >= 20_000 {
-                    20_000 // 4K
-                } else if bitrate >= 14_100 {
-                    15_100 // 2K HDR
-                } else if bitrate >= 14_000 {
-                    15_000 // 2K
-                } else {
-                    continue;
-                };
-                if qn == 0 {
-                    continue;
-                }
-                let rank = if bitrate == 0 { u32::MAX } else { bitrate };
-                let hint = if !h264 {
-                    format!(
-                        "HEVC · {}",
-                        if bitrate == 0 {
-                            "源码率".to_string()
-                        } else {
-                            format!("{bitrate} kbps")
-                        }
-                    )
-                } else if bitrate == 0 {
-                    "源码率".to_string()
-                } else {
-                    format!("{bitrate} kbps")
-                };
-                let available = quality_available(qn, cap_qn);
-                let hint = if !available && qn >= 20_000 {
-                    format!("{hint} · 当前不可用")
-                } else {
-                    hint
-                };
-                let info = QualityInfo {
-                    qn,
-                    label: name,
-                    hint: Some(hint),
-                    available,
-                    codec: Some(if h264 { "h264" } else { "h265" }.into()),
-                };
-                match quality_map.get(&qn) {
-                    Some((current_available, current_rank, _))
-                        if (*current_available, *current_rank) >= (h264, rank) => {}
-                    _ => {
-                        quality_map.insert(qn, (h264, rank, info));
-                    }
-                }
-            }
-        }
-        let mut qualities: Vec<QualityInfo> = quality_map
-            .into_values()
-            .map(|(_, _, quality)| quality)
-            .collect();
-        qualities.sort_by_key(|quality| std::cmp::Reverse(quality.qn));
+        let qualities = quality_options(&stream, availability_cap);
 
         Ok(StreamPlan { groups, qualities })
     }
@@ -417,6 +348,95 @@ fn quality_cap(hdr: Option<bool>, uhd: Option<bool>) -> u32 {
 
 fn quality_available(qn: u32, cap_qn: u32) -> bool {
     qn <= cap_qn
+}
+
+/// 本次请求对应的 (选流上限, 画质菜单可用上限)。
+///
+/// 只有显式请求 4K/4K HDR（qn >= 20000）并完成探针时，才把探针结果用于菜单可用性；
+/// 默认画质 0 或低于 20000 的档位没有发过 4K 探针，房间声明的 4K/4K HDR 必须保持可选，
+/// 与 B 站「未证明不可用就不置灰」的策略一致。
+fn quality_caps_for_request(qn: u32, probed_cap: Option<u32>) -> (u32, u32) {
+    match probed_cap {
+        Some(cap) if qn >= 20_000 => (cap, cap),
+        _ => (15_100, 30_000),
+    }
+}
+
+/// 从房间 vMultiStreamInfo 生成画质菜单；当前兼容路径只列 H.264 与高码率 HEVC。
+fn quality_options(stream: &Value, availability_cap: u32) -> Vec<QualityInfo> {
+    let mut quality_map: BTreeMap<u32, (bool, u32, QualityInfo)> = BTreeMap::new();
+    if let Some(list) = stream.get("vMultiStreamInfo").and_then(Value::as_array) {
+        for item in list {
+            let codec_type = item.get("iCodecType").and_then(Value::as_i64).unwrap_or(0);
+            let bitrate = item.get("iBitRate").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let name = item
+                .get("sDisplayName")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let h264 = codec_type == 0;
+            let qn = if h264 {
+                qn_for_bitrate(bitrate)
+            } else if bitrate >= 20_100 {
+                30_000 // 4K HDR
+            } else if bitrate >= 20_000 {
+                20_000 // 4K
+            } else if bitrate >= 14_100 {
+                15_100 // 2K HDR
+            } else if bitrate >= 14_000 {
+                15_000 // 2K
+            } else {
+                continue;
+            };
+            if qn == 0 {
+                continue;
+            }
+            let rank = if bitrate == 0 { u32::MAX } else { bitrate };
+            let hint = if !h264 {
+                format!(
+                    "HEVC · {}",
+                    if bitrate == 0 {
+                        "源码率".to_string()
+                    } else {
+                        format!("{bitrate} kbps")
+                    }
+                )
+            } else if bitrate == 0 {
+                "源码率".to_string()
+            } else {
+                format!("{bitrate} kbps")
+            };
+            let available = quality_available(qn, availability_cap);
+            let hint = if !available && qn >= 20_000 {
+                format!("{hint} · 当前不可用")
+            } else {
+                hint
+            };
+            let info = QualityInfo {
+                qn,
+                label: name,
+                hint: Some(hint),
+                available,
+                codec: Some(if h264 { "h264" } else { "h265" }.into()),
+            };
+            match quality_map.get(&qn) {
+                Some((current_available, current_rank, _))
+                    if (*current_available, *current_rank) >= (h264, rank) => {}
+                _ => {
+                    quality_map.insert(qn, (h264, rank, info));
+                }
+            }
+        }
+    }
+    let mut qualities: Vec<QualityInfo> = quality_map
+        .into_values()
+        .map(|(_, _, quality)| quality)
+        .collect();
+    qualities.sort_by_key(|quality| std::cmp::Reverse(quality.qn));
+    qualities
 }
 
 /// HEVC 专用档位的 qn → 精确码率；普通 qn 仍走 H.264 档位表。
@@ -1039,6 +1059,70 @@ mod tests {
         assert!(quality_available(15_100, 15_100));
         assert!(!quality_available(20_000, 15_100));
         assert!(!quality_available(30_000, 15_100));
+    }
+
+    fn four_k_room_stream() -> Value {
+        serde_json::json!({
+            "vMultiStreamInfo": [
+                { "sDisplayName": "4K HDR", "iBitRate": 20100, "iCodecType": 1 },
+                { "sDisplayName": "4K", "iBitRate": 20000, "iCodecType": 1 },
+                { "sDisplayName": "2K HDR", "iBitRate": 14100, "iCodecType": 1 },
+                { "sDisplayName": "蓝光10M", "iBitRate": 0, "iCodecType": 0 },
+                { "sDisplayName": "蓝光4M", "iBitRate": 4000, "iCodecType": 0 }
+            ]
+        })
+    }
+
+    fn quality_available_by_qn(stream: &Value, cap: u32, qn: u32) -> bool {
+        quality_options(stream, cap)
+            .into_iter()
+            .find(|quality| quality.qn == qn)
+            .unwrap_or_else(|| panic!("缺少画质档 {qn}"))
+            .available
+    }
+
+    #[test]
+    fn unprobed_low_or_default_request_keeps_room_4k_available() {
+        let stream = four_k_room_stream();
+        for qn in [0, 4000, 15_100] {
+            let (selection_cap, availability_cap) = quality_caps_for_request(qn, None);
+            // 本次选流仍不会误选未探测的 4K HEVC。
+            assert_eq!(selection_cap, 15_100);
+            assert!(
+                quality_available_by_qn(&stream, availability_cap, 20_000),
+                "qn={qn} 未做 4K 探针时 4K 必须保持可选"
+            );
+            assert!(
+                quality_available_by_qn(&stream, availability_cap, 30_000),
+                "qn={qn} 未做 4K 探针时 4K HDR 必须保持可选"
+            );
+            assert!(quality_available_by_qn(&stream, availability_cap, 15_100));
+        }
+    }
+
+    #[test]
+    fn explicit_4k_probe_downgrade_marks_only_unavailable_tiers() {
+        let stream = four_k_room_stream();
+        // 显式请求 4K，但探针确认 4K/4K HDR 都不可用：两档置灰，2K HDR 仍可选。
+        let (selection_cap, availability_cap) =
+            quality_caps_for_request(20_000, Some(quality_cap(Some(false), Some(false))));
+        assert_eq!((selection_cap, availability_cap), (15_100, 15_100));
+        assert!(!quality_available_by_qn(&stream, availability_cap, 20_000));
+        assert!(!quality_available_by_qn(&stream, availability_cap, 30_000));
+        assert!(quality_available_by_qn(&stream, availability_cap, 15_100));
+
+        // 探针确认仅 4K 可用、4K HDR 不可用时，只置灰 4K HDR。
+        let (_, availability_cap) =
+            quality_caps_for_request(30_000, Some(quality_cap(Some(false), Some(true))));
+        assert!(quality_available_by_qn(&stream, availability_cap, 20_000));
+        assert!(!quality_available_by_qn(&stream, availability_cap, 30_000));
+        let unavailable_hint = quality_options(&stream, availability_cap)
+            .into_iter()
+            .find(|quality| quality.qn == 30_000)
+            .unwrap()
+            .hint
+            .unwrap_or_default();
+        assert!(unavailable_hint.contains("当前不可用"));
     }
 
     #[test]

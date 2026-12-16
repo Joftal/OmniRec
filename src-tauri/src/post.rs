@@ -159,10 +159,18 @@ pub fn session_active(session_id: &str) -> bool {
         .any(|slot| slot.session_id == session_id)
 }
 
-/// 退出前取消全部后处理，最多等 6 秒让执行方杀掉 ffmpeg、删掉临时文件。
-pub async fn shutdown() {
+/// 同步广播退出取消（不等待执行方收尾）。退出流程必须在等待录制 watcher
+/// 之前先调用它，否则 watcher 持有的最终 post::run 会阻塞 drain_watchers，
+/// 而后面的 post::shutdown 永远轮不到——形成环形死锁。
+pub fn begin_shutdown() -> usize {
     let cancelled = cancel_all();
     crate::process::stop_probes();
+    cancelled
+}
+
+/// 退出前取消全部后处理，最多等 6 秒让执行方杀掉 ffmpeg、删掉临时文件。
+pub async fn shutdown() {
+    let cancelled = begin_shutdown();
     if cancelled == 0 {
         return;
     }
@@ -2204,12 +2212,35 @@ const CROSS_VOLUME_TRASH_COPY_LIMIT: u64 = 64 * 1024 * 1024;
 const TRASH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// 异步把文件移入系统回收站（在阻塞线程池执行并带超时保护）。
+///
+/// `spawn_blocking` 无法被真正取消：超时后只是调用方不再等待，阻塞线程仍可能
+/// 完成或继续操作系统调用。因此超时分支标记取消，让后台任务在完成时补日志，
+/// 并返回「结果未确认」而不是谎称原文件一定还在。
 pub async fn trash_async(path: PathBuf) -> Result<(), String> {
-    let handle = tokio::task::spawn_blocking(move || trash(&path));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let worker_cancelled = cancelled.clone();
+    let worker_path = path.clone();
+    let handle = tokio::task::spawn_blocking(move || {
+        if worker_cancelled.load(Ordering::SeqCst) {
+            return Err("移入回收站已取消".to_string());
+        }
+        let result = trash(&worker_path);
+        if worker_cancelled.load(Ordering::SeqCst) {
+            tracing::warn!(
+                path = %worker_path.display(),
+                result = ?result,
+                "移入回收站超时后后台操作才结束，请核对源文件状态"
+            );
+        }
+        result
+    });
     match tokio::time::timeout(TRASH_TIMEOUT, handle).await {
         Ok(Ok(result)) => result,
         Ok(Err(err)) => Err(format!("移入回收站任务异常：{err}")),
-        Err(_) => Err("移入回收站超时，已保留原文件".into()),
+        Err(_) => {
+            cancelled.store(true, Ordering::SeqCst);
+            Err("移入回收站超时，操作结果未确认；请检查原文件是否仍在原处".into())
+        }
     }
 }
 
@@ -2261,16 +2292,621 @@ pub fn trash(path: &Path) -> Result<(), String> {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+const DRIVE_FIXED: u32 = 3;
+#[cfg(any(target_os = "windows", test))]
+const TSF_DELETE_RECYCLE_IF_POSSIBLE: u32 = 0x0080;
+
+#[cfg(any(target_os = "windows", test))]
+fn pre_delete_allows_recycle(dw_flags: u32) -> bool {
+    (dw_flags & TSF_DELETE_RECYCLE_IF_POSSIBLE) != 0
+}
+
+/// 确定性回收站策略预检：在调用 IFileOperation 之前拦下不可回收的卷/文件，
+/// 避免 Windows 在回收站不可用或配额不足时静默永久删除源文件。
+#[cfg(any(target_os = "windows", test))]
+fn check_windows_recycle_policy(
+    drive_type: u32,
+    recycle_bin_hr: i32,
+    nuke_on_delete: Option<u32>,
+    max_capacity_mb: Option<u32>,
+    file_len: u64,
+) -> Result<(), String> {
+    if drive_type != DRIVE_FIXED {
+        return Err("回收站仅支持本地固定磁盘卷，已保留原文件".into());
+    }
+    if recycle_bin_hr < 0 {
+        return Err("该卷不支持回收站，已保留原文件".into());
+    }
+    if nuke_on_delete.is_some_and(|value| value != 0) {
+        return Err("该卷已设置为跳过回收站直接永久删除，已保留原文件".into());
+    }
+    if let Some(max_capacity_mb) = max_capacity_mb {
+        let capacity_bytes = u64::from(max_capacity_mb).saturating_mul(1024 * 1024);
+        if max_capacity_mb == 0 || file_len >= capacity_bytes {
+            return Err("文件体积超过该卷回收站容量上限，已保留原文件".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "windows", test))]
+const TRASH_FLAG_SILENT: u32 = 0x0000_0004;
+#[cfg(any(target_os = "windows", test))]
+const TRASH_FLAG_NOCONFIRMATION: u32 = 0x0000_0010;
+#[cfg(any(target_os = "windows", test))]
+const TRASH_FLAG_ALLOWUNDO: u32 = 0x0000_0040;
+#[cfg(any(target_os = "windows", test))]
+const TRASH_FLAG_NOERRORUI: u32 = 0x0000_0400;
+#[cfg(any(target_os = "windows", test))]
+const TRASH_FLAG_RECYCLEONDELETE: u32 = 0x0008_0000;
+#[cfg(any(target_os = "windows", test))]
+const TRASH_FLAG_EARLYFAILURE: u32 = 0x0010_0000;
+
+#[cfg(any(target_os = "windows", test))]
+fn trash_operation_flags() -> u32 {
+    // FOFX_RECYCLEONDELETE makes IFileOperation fail instead of silently
+    // permanently deleting when the volume has no Recycle Bin or quota is
+    // exceeded; FOFX_EARLYFAILURE aborts on the first failed delete.
+    TRASH_FLAG_ALLOWUNDO
+        | TRASH_FLAG_NOCONFIRMATION
+        | TRASH_FLAG_NOERRORUI
+        | TRASH_FLAG_SILENT
+        | TRASH_FLAG_RECYCLEONDELETE
+        | TRASH_FLAG_EARLYFAILURE
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn classify_trash_result(
+    hr: i32,
+    aborted: bool,
+    source_exists: bool,
+    refused_non_recycle: bool,
+    recycled: bool,
+) -> Result<(), String> {
+    if refused_non_recycle {
+        return Err("该卷或文件无法移入回收站，已保留原文件".into());
+    }
+    if hr < 0 {
+        return Err(format!("移入回收站失败（HRESULT {hr:#x}）"));
+    }
+    if aborted {
+        return Err("移入回收站被取消".into());
+    }
+    if source_exists {
+        return Err("移入回收站未完成：源文件仍存在".into());
+    }
+    if !recycled {
+        return Err("文件未放入系统回收站，无法确认可恢复性".into());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+mod windows_trash_com {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+
+    use windows_sys::core::GUID;
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, E_ABORT, E_NOINTERFACE};
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeNameForVolumeMountPointW;
+    use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
+        REG_VALUE_TYPE,
+    };
+
+    pub(super) const IID_IFILE_OPERATION: GUID =
+        GUID::from_u128(0x947aab5f_0a5c_4c13_b4d6_4bf7836fc9f8);
+    pub(super) const IID_ISHELL_ITEM: GUID =
+        GUID::from_u128(0x43826d1e_e718_42ee_bc55_a1e261c37bfe);
+    const IID_IFILE_OPERATION_PROGRESS_SINK: GUID =
+        GUID::from_u128(0x04b0f1a7_9490_44bc_96e1_4296a31252e2);
+
+    pub(super) fn guid_eq(left: &GUID, right: &GUID) -> bool {
+        left.data1 == right.data1
+            && left.data2 == right.data2
+            && left.data3 == right.data3
+            && left.data4 == right.data4
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    pub(super) struct IUnknownVtbl {
+        pub(super) query_interface: usize,
+        pub(super) add_ref: usize,
+        pub(super) release: unsafe extern "system" fn(*mut c_void) -> u32,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    pub(super) struct IFileOperationVtbl {
+        // IUnknown
+        pub(super) query_interface: usize,
+        pub(super) add_ref: usize,
+        pub(super) release: unsafe extern "system" fn(*mut c_void) -> u32,
+        // IFileOperation (vtable order from shobjidl_core.h / windows metadata)
+        pub(super) advise: usize,
+        pub(super) unadvise: usize,
+        pub(super) set_operation_flags: unsafe extern "system" fn(*mut c_void, u32) -> i32,
+        pub(super) set_progress_message: usize,
+        pub(super) set_progress_dialog: usize,
+        pub(super) set_properties: usize,
+        pub(super) set_owner_window: usize,
+        pub(super) apply_properties_to_item: usize,
+        pub(super) apply_properties_to_items: usize,
+        pub(super) rename_item: usize,
+        pub(super) rename_items: usize,
+        pub(super) move_item: usize,
+        pub(super) move_items: usize,
+        pub(super) copy_item: usize,
+        pub(super) copy_items: usize,
+        pub(super) delete_item:
+            unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> i32,
+        pub(super) delete_items: usize,
+        pub(super) new_item: usize,
+        pub(super) perform_operations: unsafe extern "system" fn(*mut c_void) -> i32,
+        pub(super) get_any_operations_aborted:
+            unsafe extern "system" fn(*mut c_void, *mut i32) -> i32,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    pub(super) struct IFileOperationProgressSinkVtbl {
+        // IUnknown
+        pub(super) query_interface:
+            unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32,
+        pub(super) add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        pub(super) release: unsafe extern "system" fn(*mut c_void) -> u32,
+        // IFileOperationProgressSink (19 slots total including IUnknown)
+        pub(super) start_operations: unsafe extern "system" fn(*mut c_void) -> i32,
+        pub(super) finish_operations: unsafe extern "system" fn(*mut c_void, i32) -> i32,
+        pub(super) pre_rename_item:
+            unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *const u16) -> i32,
+        pub(super) post_rename_item: unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            *mut c_void,
+            *const u16,
+            i32,
+            *mut c_void,
+        ) -> i32,
+        pub(super) pre_move_item: unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            *mut c_void,
+            *mut c_void,
+            *const u16,
+        ) -> i32,
+        pub(super) post_move_item: unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            *mut c_void,
+            *mut c_void,
+            *const u16,
+            i32,
+            *mut c_void,
+        ) -> i32,
+        pub(super) pre_copy_item: unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            *mut c_void,
+            *mut c_void,
+            *const u16,
+        ) -> i32,
+        pub(super) post_copy_item: unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            *mut c_void,
+            *mut c_void,
+            *const u16,
+            i32,
+            *mut c_void,
+        ) -> i32,
+        pub(super) pre_delete_item: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) -> i32,
+        pub(super) post_delete_item:
+            unsafe extern "system" fn(*mut c_void, u32, *mut c_void, i32, *mut c_void) -> i32,
+        pub(super) pre_new_item:
+            unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *const u16) -> i32,
+        pub(super) post_new_item: unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            *mut c_void,
+            *const u16,
+            *const u16,
+            u32,
+            i32,
+            *mut c_void,
+        ) -> i32,
+        pub(super) update_progress: unsafe extern "system" fn(*mut c_void, u32, u32) -> i32,
+        pub(super) reset_timer: unsafe extern "system" fn(*mut c_void) -> i32,
+        pub(super) pause_timer: unsafe extern "system" fn(*mut c_void) -> i32,
+        pub(super) resume_timer: unsafe extern "system" fn(*mut c_void) -> i32,
+    }
+
+    #[repr(C)]
+    pub(super) struct TrashProgressSink {
+        vtbl: *const IFileOperationProgressSinkVtbl,
+        refs: AtomicU32,
+        refused_non_recycle: AtomicBool,
+        post_delete_called: AtomicBool,
+        recycled: AtomicBool,
+        post_delete_hr: AtomicI32,
+    }
+
+    impl TrashProgressSink {
+        pub(super) fn boxed() -> Box<Self> {
+            Box::new(Self {
+                vtbl: &SINK_VTBL,
+                refs: AtomicU32::new(1),
+                refused_non_recycle: AtomicBool::new(false),
+                post_delete_called: AtomicBool::new(false),
+                recycled: AtomicBool::new(false),
+                post_delete_hr: AtomicI32::new(0),
+            })
+        }
+
+        pub(super) fn as_com_ptr(&mut self) -> *mut c_void {
+            self as *mut Self as *mut c_void
+        }
+
+        pub(super) fn refused_non_recycle(&self) -> bool {
+            self.refused_non_recycle.load(Ordering::SeqCst)
+        }
+
+        pub(super) fn recycled(&self) -> bool {
+            self.recycled.load(Ordering::SeqCst)
+        }
+
+        pub(super) fn post_delete_hr(&self) -> Option<i32> {
+            self.post_delete_called
+                .load(Ordering::SeqCst)
+                .then(|| self.post_delete_hr.load(Ordering::SeqCst))
+        }
+    }
+
+    unsafe extern "system" fn sink_query_interface(
+        this: *mut c_void,
+        iid: *const GUID,
+        ppv: *mut *mut c_void,
+    ) -> i32 {
+        if ppv.is_null() {
+            return E_NOINTERFACE;
+        }
+        let matches = if iid.is_null() {
+            false
+        } else {
+            let iid = unsafe { &*iid };
+            guid_eq(iid, &windows_sys::core::IID_IUnknown)
+                || guid_eq(iid, &IID_IFILE_OPERATION_PROGRESS_SINK)
+        };
+        if matches && !this.is_null() {
+            let sink = unsafe { &*(this as *const TrashProgressSink) };
+            sink.refs.fetch_add(1, Ordering::SeqCst);
+            unsafe {
+                *ppv = this;
+            }
+            0
+        } else {
+            unsafe {
+                *ppv = std::ptr::null_mut();
+            }
+            E_NOINTERFACE
+        }
+    }
+
+    unsafe extern "system" fn sink_add_ref(this: *mut c_void) -> u32 {
+        if this.is_null() {
+            return 0;
+        }
+        let sink = unsafe { &*(this as *const TrashProgressSink) };
+        sink.refs.fetch_add(1, Ordering::SeqCst).saturating_add(1)
+    }
+
+    unsafe extern "system" fn sink_release(this: *mut c_void) -> u32 {
+        if this.is_null() {
+            return 0;
+        }
+        let sink = unsafe { &*(this as *const TrashProgressSink) };
+        let mut current = sink.refs.load(Ordering::SeqCst);
+        while current > 0 {
+            match sink.refs.compare_exchange_weak(
+                current,
+                current - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return current - 1,
+                Err(actual) => current = actual,
+            }
+        }
+        0
+    }
+
+    unsafe extern "system" fn sink_start_operations(_this: *mut c_void) -> i32 {
+        0
+    }
+    unsafe extern "system" fn sink_finish_operations(_this: *mut c_void, _hr: i32) -> i32 {
+        0
+    }
+    unsafe extern "system" fn sink_pre_rename_item(
+        _this: *mut c_void,
+        _flags: u32,
+        _item: *mut c_void,
+        _new_name: *const u16,
+    ) -> i32 {
+        0
+    }
+    unsafe extern "system" fn sink_post_rename_item(
+        _this: *mut c_void,
+        _flags: u32,
+        _item: *mut c_void,
+        _new_name: *const u16,
+        _hr: i32,
+        _new_item: *mut c_void,
+    ) -> i32 {
+        0
+    }
+    unsafe extern "system" fn sink_pre_move_item(
+        _this: *mut c_void,
+        _flags: u32,
+        _item: *mut c_void,
+        _destination: *mut c_void,
+        _new_name: *const u16,
+    ) -> i32 {
+        0
+    }
+    #[allow(clippy::too_many_arguments)]
+    unsafe extern "system" fn sink_post_move_item(
+        _this: *mut c_void,
+        _flags: u32,
+        _item: *mut c_void,
+        _destination: *mut c_void,
+        _new_name: *const u16,
+        _hr: i32,
+        _new_item: *mut c_void,
+    ) -> i32 {
+        0
+    }
+    unsafe extern "system" fn sink_pre_copy_item(
+        _this: *mut c_void,
+        _flags: u32,
+        _item: *mut c_void,
+        _destination: *mut c_void,
+        _new_name: *const u16,
+    ) -> i32 {
+        0
+    }
+    #[allow(clippy::too_many_arguments)]
+    unsafe extern "system" fn sink_post_copy_item(
+        _this: *mut c_void,
+        _flags: u32,
+        _item: *mut c_void,
+        _destination: *mut c_void,
+        _new_name: *const u16,
+        _hr: i32,
+        _new_item: *mut c_void,
+    ) -> i32 {
+        0
+    }
+    unsafe extern "system" fn sink_pre_delete_item(
+        this: *mut c_void,
+        flags: u32,
+        _item: *mut c_void,
+    ) -> i32 {
+        if !super::pre_delete_allows_recycle(flags) {
+            if !this.is_null() {
+                let sink = unsafe { &*(this as *const TrashProgressSink) };
+                sink.refused_non_recycle.store(true, Ordering::SeqCst);
+            }
+            return E_ABORT;
+        }
+        0
+    }
+    unsafe extern "system" fn sink_post_delete_item(
+        this: *mut c_void,
+        _flags: u32,
+        _item: *mut c_void,
+        hr_delete: i32,
+        psi_newly_created: *mut c_void,
+    ) -> i32 {
+        if !this.is_null() {
+            let sink = unsafe { &*(this as *const TrashProgressSink) };
+            sink.post_delete_hr.store(hr_delete, Ordering::SeqCst);
+            sink.post_delete_called.store(true, Ordering::SeqCst);
+            sink.recycled
+                .store(!psi_newly_created.is_null(), Ordering::SeqCst);
+        }
+        0
+    }
+    unsafe extern "system" fn sink_pre_new_item(
+        _this: *mut c_void,
+        _flags: u32,
+        _destination: *mut c_void,
+        _new_name: *const u16,
+    ) -> i32 {
+        0
+    }
+    #[allow(clippy::too_many_arguments)]
+    unsafe extern "system" fn sink_post_new_item(
+        _this: *mut c_void,
+        _flags: u32,
+        _destination: *mut c_void,
+        _new_name: *const u16,
+        _template_name: *const u16,
+        _attributes: u32,
+        _hr: i32,
+        _new_item: *mut c_void,
+    ) -> i32 {
+        0
+    }
+    unsafe extern "system" fn sink_update_progress(
+        _this: *mut c_void,
+        _total: u32,
+        _done: u32,
+    ) -> i32 {
+        0
+    }
+    unsafe extern "system" fn sink_reset_timer(_this: *mut c_void) -> i32 {
+        0
+    }
+    unsafe extern "system" fn sink_pause_timer(_this: *mut c_void) -> i32 {
+        0
+    }
+    unsafe extern "system" fn sink_resume_timer(_this: *mut c_void) -> i32 {
+        0
+    }
+
+    static SINK_VTBL: IFileOperationProgressSinkVtbl = IFileOperationProgressSinkVtbl {
+        query_interface: sink_query_interface,
+        add_ref: sink_add_ref,
+        release: sink_release,
+        start_operations: sink_start_operations,
+        finish_operations: sink_finish_operations,
+        pre_rename_item: sink_pre_rename_item,
+        post_rename_item: sink_post_rename_item,
+        pre_move_item: sink_pre_move_item,
+        post_move_item: sink_post_move_item,
+        pre_copy_item: sink_pre_copy_item,
+        post_copy_item: sink_post_copy_item,
+        pre_delete_item: sink_pre_delete_item,
+        post_delete_item: sink_post_delete_item,
+        pre_new_item: sink_pre_new_item,
+        post_new_item: sink_post_new_item,
+        update_progress: sink_update_progress,
+        reset_timer: sink_reset_timer,
+        pause_timer: sink_pause_timer,
+        resume_timer: sink_resume_timer,
+    };
+
+    fn query_registry_dword(hkey: HKEY, value_name: &str) -> Option<u32> {
+        let wide: Vec<u16> = value_name.encode_utf16().chain(Some(0)).collect();
+        let mut value_type: REG_VALUE_TYPE = 0;
+        let mut data: u32 = 0;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                wide.as_ptr(),
+                std::ptr::null(),
+                &mut value_type,
+                (&mut data as *mut u32).cast::<u8>(),
+                &mut size,
+            )
+        };
+        if status == ERROR_SUCCESS && value_type == REG_DWORD && size >= 4 {
+            Some(data)
+        } else {
+            None
+        }
+    }
+
+    /// Reads HKCU\...\Explorer\BitBucket\Volume\{GUID} NukeOnDelete / MaxCapacity.
+    /// Returns (None, None) when the volume GUID or registry key cannot be read.
+    pub(super) fn read_bitbucket_policy(volume_root_wide: &[u16]) -> (Option<u32>, Option<u32>) {
+        let mut volume_name = vec![0u16; 1024];
+        let ok = unsafe {
+            GetVolumeNameForVolumeMountPointW(
+                volume_root_wide.as_ptr(),
+                volume_name.as_mut_ptr(),
+                volume_name.len() as u32,
+            )
+        };
+        if ok == 0 {
+            return (None, None);
+        }
+        let len = volume_name
+            .iter()
+            .position(|&value| value == 0)
+            .unwrap_or(volume_name.len());
+        let name = String::from_utf16_lossy(&volume_name[..len]);
+        let Some(start) = name.find('{') else {
+            return (None, None);
+        };
+        let Some(relative_end) = name[start..].find('}') else {
+            return (None, None);
+        };
+        let guid = &name[start..start + relative_end + 1];
+        let subkey =
+            format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{guid}");
+        let subkey_wide: Vec<u16> = subkey.encode_utf16().chain(Some(0)).collect();
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_wide.as_ptr(),
+                0,
+                KEY_READ,
+                &mut hkey,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return (None, None);
+        }
+        let nuke_on_delete = query_registry_dword(hkey, "NukeOnDelete");
+        let max_capacity = query_registry_dword(hkey, "MaxCapacity");
+        unsafe {
+            RegCloseKey(hkey);
+        }
+        (nuke_on_delete, max_capacity)
+    }
+
+    pub(super) struct ComInit(pub(super) bool);
+
+    impl Drop for ComInit {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    pub(super) fn init_com() -> Result<ComInit, String> {
+        use windows_sys::Win32::Foundation::RPC_E_CHANGED_MODE;
+        use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+        let hr = unsafe {
+            CoInitializeEx(
+                std::ptr::null(),
+                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+            )
+        };
+        if hr >= 0 {
+            Ok(ComInit(true))
+        } else if hr == RPC_E_CHANGED_MODE {
+            // RPC_E_CHANGED_MODE: COM already initialized on this thread with
+            // another apartment model. It remains usable; we must not uninit.
+            Ok(ComInit(false))
+        } else {
+            Err(format!("初始化 COM 失败（HRESULT {hr:#x}）"))
+        }
+    }
+
+    pub(super) struct ComPtr(pub(super) *mut c_void);
+
+    impl Drop for ComPtr {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let vtbl = *(self.0 as *const *const IUnknownVtbl);
+                    ((*vtbl).release)(self.0);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn trash_windows_silent(path: &Path) -> Result<(), String> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::System::Com::{
-        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
-    };
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumePathNameW};
+    use windows_sys::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
     use windows_sys::Win32::UI::Shell::{
-        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
-        SHFILEOPSTRUCTW,
+        FileOperation, SHCreateItemFromParsingName, SHQueryRecycleBinW, SHQUERYRBINFO,
+    };
+    use windows_trash_com::{
+        init_com, read_bitbucket_policy, ComPtr, IFileOperationVtbl, TrashProgressSink,
+        IID_IFILE_OPERATION, IID_ISHELL_ITEM,
     };
 
     let absolute = std::fs::canonicalize(path)
@@ -2285,45 +2921,135 @@ fn trash_windows_silent(path: &Path) -> Result<(), String> {
         raw.into_owned()
     }
     .replace('/', "\\");
-
-    // SHFileOperationW 要求 pFrom 以双 NUL 结尾，且完全静默不弹交互窗口。
     let wide: Vec<u16> = OsStr::new(&normalized)
         .encode_wide()
-        .chain([0, 0])
+        .chain(Some(0))
         .collect();
 
-    #[allow(clippy::unnecessary_cast)]
-    let flags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT) as u16;
-    let mut op = SHFILEOPSTRUCTW {
-        hwnd: std::ptr::null_mut(),
-        wFunc: FO_DELETE,
-        pFrom: wide.as_ptr(),
-        pTo: std::ptr::null(),
-        fFlags: flags,
-        fAnyOperationsAborted: 0,
-        hNameMappings: std::ptr::null_mut(),
-        lpszProgressTitle: std::ptr::null(),
+    // Layer 1: preflight the volume and recycle-bin policy before touching COM.
+    let file_len = std::fs::metadata(path)
+        .map_err(|err| format!("读取源文件体积失败：{err}"))?
+        .len();
+    let mut volume_buffer = vec![0u16; 1024];
+    let ok = unsafe {
+        GetVolumePathNameW(
+            wide.as_ptr(),
+            volume_buffer.as_mut_ptr(),
+            volume_buffer.len() as u32,
+        )
     };
-
-    // SAFETY: wide lives across the call and is double-NUL terminated; COM initialized per-thread.
-    let (code, aborted) = unsafe {
-        let hr = CoInitializeEx(
-            std::ptr::null(),
-            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
-        );
-        let code = SHFileOperationW(&mut op);
-        if hr >= 0 {
-            CoUninitialize();
-        }
-        (code, op.fAnyOperationsAborted != 0)
-    };
-    if code == 0 && !aborted {
-        Ok(())
-    } else if aborted {
-        Err("移入回收站被取消".into())
-    } else {
-        Err(format!("移入回收站失败（Win32 错误码 {code:#x}）"))
+    if ok == 0 {
+        return Err("无法解析源文件所在卷，已保留原文件".into());
     }
+    let volume_len = volume_buffer
+        .iter()
+        .position(|&value| value == 0)
+        .unwrap_or(volume_buffer.len());
+    let volume_root = String::from_utf16_lossy(&volume_buffer[..volume_len]);
+    let volume_wide: Vec<u16> = OsStr::new(&volume_root)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let drive_type = unsafe { GetDriveTypeW(volume_wide.as_ptr()) };
+    let mut recycle_info = SHQUERYRBINFO {
+        cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+        i64Size: 0,
+        i64NumItems: 0,
+    };
+    let recycle_hr = unsafe { SHQueryRecycleBinW(volume_wide.as_ptr(), &mut recycle_info) };
+    let (nuke_on_delete, max_capacity_mb) = read_bitbucket_policy(&volume_wide);
+    check_windows_recycle_policy(
+        drive_type,
+        recycle_hr,
+        nuke_on_delete,
+        max_capacity_mb,
+        file_len,
+    )?;
+
+    let _com = init_com()?;
+    let mut operation: *mut std::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: FileOperation & IID are valid static GUIDs, and operation receives
+    // an AddRef'd COM interface pointer owned by ComPtr below.
+    let hr = unsafe {
+        CoCreateInstance(
+            &FileOperation,
+            std::ptr::null_mut(),
+            CLSCTX_ALL,
+            &IID_IFILE_OPERATION,
+            &mut operation,
+        )
+    };
+    if hr < 0 || operation.is_null() {
+        return Err(format!("创建 IFileOperation 失败（HRESULT {hr:#x}）"));
+    }
+    let operation = ComPtr(operation);
+
+    let mut item: *mut std::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: wide is NUL-terminated and alive for the call; item receives an
+    // owned IShellItem pointer wrapped by ComPtr.
+    let hr = unsafe {
+        SHCreateItemFromParsingName(
+            wide.as_ptr(),
+            std::ptr::null_mut(),
+            &IID_ISHELL_ITEM,
+            &mut item,
+        )
+    };
+    if hr < 0 || item.is_null() {
+        return Err(format!("解析源文件 Shell 项失败（HRESULT {hr:#x}）"));
+    }
+    let item = ComPtr(item);
+
+    // Layer 2/3: progress sink aborts non-recyclable deletes and records
+    // whether the item really created a Recycle Bin entry.
+    let mut sink = TrashProgressSink::boxed();
+    let sink_ptr = sink.as_com_ptr();
+
+    let mut aborted = false;
+    // SAFETY: both COM pointers and the pinned sink are valid and outlive the
+    // calls; the vtable layout matches IFileOperation from Windows metadata.
+    let result_hr = unsafe {
+        let vtbl = *(operation.0 as *const *const IFileOperationVtbl);
+        let vtbl = &*vtbl;
+        let hr = (vtbl.set_operation_flags)(operation.0, trash_operation_flags());
+        if hr < 0 {
+            hr
+        } else {
+            let hr = (vtbl.delete_item)(operation.0, item.0, sink_ptr);
+            if hr < 0 {
+                hr
+            } else {
+                let hr = (vtbl.perform_operations)(operation.0);
+                let mut aborted_flag: i32 = 0;
+                let get_hr = (vtbl.get_any_operations_aborted)(operation.0, &mut aborted_flag);
+                if get_hr < 0 {
+                    get_hr
+                } else {
+                    aborted = aborted_flag != 0;
+                    hr
+                }
+            }
+        }
+    };
+    // `drop` the COM objects (and release any sink references) before checking
+    // the filesystem; the Box sink stays alive until after operation drop.
+    drop(item);
+    drop(operation);
+    let refused_non_recycle = sink.refused_non_recycle();
+    let recycled = sink.recycled();
+    if let Some(post_hr) = sink.post_delete_hr() {
+        if post_hr < 0 {
+            tracing::warn!(hr = %format!("{post_hr:#x}"), "IFileOperation PostDeleteItem 报告失败");
+        }
+    }
+    let source_exists = path.exists();
+    classify_trash_result(
+        result_hr,
+        aborted,
+        source_exists,
+        refused_non_recycle,
+        recycled,
+    )
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -2468,6 +3194,113 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing.flv");
         super::trash_async(missing).await.unwrap();
+    }
+
+    #[test]
+    fn windows_trash_operation_flags_refuse_permanent_delete() {
+        let flags = super::trash_operation_flags();
+        assert_ne!(flags & super::TRASH_FLAG_RECYCLEONDELETE, 0);
+        assert_ne!(flags & super::TRASH_FLAG_EARLYFAILURE, 0);
+        assert_ne!(flags & super::TRASH_FLAG_ALLOWUNDO, 0);
+        assert_ne!(flags & super::TRASH_FLAG_NOCONFIRMATION, 0);
+        assert_ne!(flags & super::TRASH_FLAG_NOERRORUI, 0);
+        assert_ne!(flags & super::TRASH_FLAG_SILENT, 0);
+    }
+
+    #[test]
+    fn windows_recycle_policy_rejects_unsupported_and_oversized_files() {
+        assert!(super::check_windows_recycle_policy(2, 0, None, None, 1)
+            .unwrap_err()
+            .contains("固定磁盘"));
+        assert!(
+            super::check_windows_recycle_policy(3, 0x8007_0003u32 as i32, None, None, 1)
+                .unwrap_err()
+                .contains("不支持回收站")
+        );
+        assert!(super::check_windows_recycle_policy(3, 0, Some(1), None, 1)
+            .unwrap_err()
+            .contains("跳过回收站"));
+        assert!(
+            super::check_windows_recycle_policy(3, 0, Some(0), Some(10), 9 * 1024 * 1024).is_ok()
+        );
+        assert!(super::check_windows_recycle_policy(3, 0, None, Some(0), 0)
+            .unwrap_err()
+            .contains("容量上限"));
+        let capacity = 10u64 * 1024 * 1024;
+        assert!(
+            super::check_windows_recycle_policy(3, 0, None, Some(10), capacity)
+                .unwrap_err()
+                .contains("容量上限")
+        );
+        assert!(super::check_windows_recycle_policy(3, 0, None, Some(10), capacity - 1).is_ok());
+        assert!(super::check_windows_recycle_policy(3, 0, None, None, u64::MAX).is_ok());
+    }
+
+    #[test]
+    fn pre_delete_flags_require_recycle_if_possible() {
+        assert!(super::pre_delete_allows_recycle(0x282));
+        assert!(!super::pre_delete_allows_recycle(0x202));
+        assert!(super::pre_delete_allows_recycle(0x0080));
+        assert!(!super::pre_delete_allows_recycle(0));
+    }
+
+    #[test]
+    fn trash_result_classification_maps_hr_abort_and_remaining_source() {
+        assert!(
+            super::classify_trash_result(0x8000_4005u32 as i32, false, false, false, true)
+                .unwrap_err()
+                .contains("HRESULT")
+        );
+        assert!(super::classify_trash_result(0, true, false, false, true)
+            .unwrap_err()
+            .contains("取消"));
+        assert!(super::classify_trash_result(0, false, true, false, true)
+            .unwrap_err()
+            .contains("仍存在"));
+        assert!(super::classify_trash_result(0, false, true, true, false)
+            .unwrap_err()
+            .contains("无法移入回收站"));
+        assert!(super::classify_trash_result(0, false, false, false, false)
+            .unwrap_err()
+            .contains("回收站"));
+        super::classify_trash_result(0, false, false, false, true).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_trash_refuses_oversized_sparse_file_without_deleting() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("oversized_sparse.flv");
+        std::fs::File::create(&file).unwrap();
+        let status = crate::process::background("fsutil")
+            .args(["sparse", "setflag"])
+            .arg(&file)
+            .status()
+            .expect("启动 fsutil sparse setflag 失败");
+        assert!(status.success(), "fsutil sparse setflag 必须成功");
+        {
+            let handle = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+            handle
+                .set_len(200u64 * 1024 * 1024 * 1024)
+                .expect("设置稀疏文件长度失败");
+        }
+        let result = super::trash(&file);
+        assert!(
+            result.is_err(),
+            "超过回收站配额的稀疏文件必须被拒绝: {result:?}"
+        );
+        assert!(file.exists(), "被拒绝的稀疏源文件必须完整保留");
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_trash_roundtrip_removes_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("roundtrip.mp4");
+        std::fs::write(&file, b"fixture").unwrap();
+        super::trash(&file).unwrap();
+        assert!(!file.exists());
     }
 
     #[cfg(windows)]
@@ -3201,6 +4034,45 @@ mod tests {
             guard.remove("test:cancel:mine");
             guard.remove("test:cancel:other");
         }
+    }
+
+    #[test]
+    fn begin_shutdown_cancels_active_slot_before_drain() {
+        const CHILD_ENV: &str = "OMNIREC_BEGIN_SHUTDOWN_TEST_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            // 退出标志是进程级 OnceLock；放到子测试进程里验证，避免污染并行测试。
+            let status = crate::process::background(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "post::tests::begin_shutdown_cancels_active_slot_before_drain",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .status()
+                .expect("启动 begin_shutdown 子测试进程");
+            assert!(status.success(), "begin_shutdown 子测试进程失败");
+            return;
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        {
+            let mut guard = tasks().lock().expect("后处理任务表被污染");
+            guard.insert(
+                "test:begin-shutdown".into(),
+                TaskSlot {
+                    session_id: "session-begin-shutdown".into(),
+                    cancelled: cancelled.clone(),
+                },
+            );
+        }
+        let count = begin_shutdown();
+        assert!(count >= 1, "begin_shutdown 必须立即取消活跃后处理槽位");
+        assert!(cancelled.load(Ordering::SeqCst));
+        assert!(shutting_down().load(Ordering::SeqCst));
+        assert!(crate::process::probes_stopped());
+        tasks()
+            .lock()
+            .expect("后处理任务表被污染")
+            .remove("test:begin-shutdown");
     }
 
     #[tokio::test]

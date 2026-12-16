@@ -343,20 +343,19 @@ fn rotation_due(force: bool, before: &RefreshStatus, updated_at: i64, now: i64) 
     if force {
         return true;
     }
-    match before.outcome.as_str() {
-        // 无变化结果（fresh）不会推进 last_refreshed_at；必须同时参考 checked_at，
-        // 否则每 30 分钟维护循环都会把首页重新拉一遍。
-        "fresh" => {
-            now >= before
-                .checked_at
-                .max(before.last_refreshed_at)
-                .max(updated_at)
-                + REFRESH_EVERY
-        }
-        "refreshed" => now >= before.last_refreshed_at.max(updated_at) + REFRESH_EVERY,
-        "failed" => now >= before.checked_at + RETRY_FAILED,
-        _ => now >= updated_at + REFRESH_EVERY,
+    // 轮换失败按短期重试处理；其余状态只看「上一次轮换/凭据保存」时间。
+    // 不能使用 checked_at：revalidate 每 30 分钟更新一次 checked_at，会把 6 小时
+    // 轮换永久饿死。last_refreshed_at == 0 的首次轮换以凭据 updated_at 为基准，
+    // 成功轮换（即使 ttwid 没变化）会推进 last_refreshed_at，避免每轮维护循环重复请求。
+    if before.outcome == "failed" {
+        return now >= before.checked_at + RETRY_FAILED;
     }
+    let anchor = if before.last_refreshed_at > 0 {
+        before.last_refreshed_at
+    } else {
+        updated_at
+    };
+    now >= anchor + REFRESH_EVERY
 }
 
 /// 6 小时轮换一次：访问直播首页吸收新 ttwid，不重新登录、不改 sessionid。
@@ -483,11 +482,9 @@ async fn refresh_once(db: &Db, app: &AppHandle, force: bool) -> RefreshOutcome {
             "登录态有效".into()
         }),
         key_stale: false,
-        last_refreshed_at: if changed > 0 {
-            now_ts()
-        } else {
-            before.last_refreshed_at
-        },
+        // 即使本次首页没有下发新的 ttwid，也记录了本次轮换发生时间，
+        // 下一次轮换必须再等 6 小时，不能每 30 分钟维护循环重复请求首页。
+        last_refreshed_at: now_ts(),
     };
     {
         let _guard = crate::account::credential_write_guard();
@@ -757,25 +754,101 @@ mod tests {
     }
 
     #[test]
-    fn rotation_due_respects_fresh_checked_at_and_avoids_half_hour_loop() {
-        let now = 1_700_000_000;
-        let fresh = RefreshStatus {
-            checked_at: now - 30 * 60,
+    fn rotation_due_ignores_revalidate_checked_at_and_avoids_half_hour_loop() {
+        let start = 1_700_000_000;
+        let status = |checked_at: i64, last_refreshed_at: i64| RefreshStatus {
+            checked_at,
             outcome: "fresh".into(),
             message: None,
             key_stale: false,
-            last_refreshed_at: 0,
+            last_refreshed_at,
         };
+        // 已轮换过：轮换后 6 小时内即使 revalidate 每 30 分钟把 checked_at 推到最新，也不该轮换。
+        let fresh = status(start + 30 * 60, start);
         assert!(
-            !rotation_due(false, &fresh, now - 48 * 3600, now),
-            "fresh 距上次检查未满 6 小时不应每 30 分钟重复拉首页"
+            !rotation_due(false, &fresh, start, start + 30 * 60),
+            "fresh 距上次轮换未满 6 小时不应重复拉首页"
         );
-        let due_fresh = RefreshStatus {
-            checked_at: now - REFRESH_EVERY - 1,
-            ..fresh.clone()
+        assert!(!rotation_due(
+            false,
+            &status(start + REFRESH_EVERY - 1, start),
+            start,
+            start + REFRESH_EVERY - 1
+        ));
+        assert!(rotation_due(
+            false,
+            &status(start + REFRESH_EVERY, start),
+            start,
+            start + REFRESH_EVERY
+        ));
+        // 首次轮换 last_refreshed_at == 0：以凭据 updated_at 为基准，同样不能被 checked_at 拖延或饿死。
+        let initial = status(start + 30 * 60, 0);
+        assert!(!rotation_due(false, &initial, start, start + 30 * 60));
+        assert!(rotation_due(
+            false,
+            &status(start + REFRESH_EVERY, 0),
+            start,
+            start + REFRESH_EVERY
+        ));
+        assert!(rotation_due(true, &fresh, start, start));
+    }
+
+    #[test]
+    fn repeated_revalidate_probes_do_not_starve_six_hour_rotation() {
+        let start = 1_700_000_000;
+        let updated_at = start - 600;
+        let mut status = RefreshStatus {
+            checked_at: start,
+            outcome: "fresh".into(),
+            message: Some("登录态有效".into()),
+            key_stale: false,
+            last_refreshed_at: start,
         };
-        assert!(rotation_due(false, &due_fresh, now - 48 * 3600, now));
-        assert!(rotation_due(true, &fresh, now, now));
+        let mut rotated_at = None;
+        // 模拟 7 小时内每 30 分钟一次 revalidate：每次都刷新 checked_at 与 fresh 状态。
+        for step in 1..=(7 * 2) {
+            let now = start + step * 30 * 60;
+            status = RefreshStatus {
+                checked_at: now,
+                outcome: "fresh".into(),
+                message: Some("登录态有效".into()),
+                key_stale: false,
+                last_refreshed_at: status.last_refreshed_at,
+            };
+            if rotation_due(false, &status, updated_at, now) {
+                rotated_at = Some(now);
+                break;
+            }
+        }
+        assert_eq!(
+            rotated_at,
+            Some(start + REFRESH_EVERY),
+            "6 小时轮换必须在 30 分钟探活期间照常触发"
+        );
+
+        // 轮换成功（即使 ttwid 未变化）把 last_refreshed_at 推进到轮换时间，
+        // 之后 6 小时内不会再被每 30 分钟的 revalidate 触发重复轮换。
+        let rotated = RefreshStatus {
+            checked_at: start + REFRESH_EVERY,
+            outcome: "fresh".into(),
+            message: Some("已同步 1 个轮换 Cookie".into()),
+            key_stale: false,
+            last_refreshed_at: start + REFRESH_EVERY,
+        };
+        for step in 1..=11 {
+            let now = start + REFRESH_EVERY + step * 30 * 60;
+            assert!(
+                !rotation_due(false, &rotated, updated_at, now),
+                "轮换后 6 小时内（+{} 分钟）不应重复请求首页",
+                step * 30
+            );
+        }
+        assert!(rotation_due(
+            false,
+            &rotated,
+            updated_at,
+            start + 2 * REFRESH_EVERY
+        ));
     }
 
     #[test]

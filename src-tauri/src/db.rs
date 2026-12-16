@@ -816,6 +816,19 @@ impl Db {
         Ok(rows)
     }
 
+    /// 是否存在还没转成正式房间的关注项；走 idx_douyin_follow_pending 轻量判定。
+    pub fn has_pending_douyin_follows(&self) -> Result<bool, AppError> {
+        let conn = self.lock();
+        let exists: i64 = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM douyin_follow WHERE promoted_room_id IS NULL)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(db_err)?;
+        Ok(exists != 0)
+    }
+
     /// 还没转成正式房间的关注项；后台只扫描这些，已转正的交给 follow/feed。
     pub fn pending_douyin_follows(&self) -> Result<Vec<DouyinFollow>, AppError> {
         let conn = self.lock();
@@ -5369,6 +5382,31 @@ mod tests {
             db.delete_douyin_follow_for_room("room-1")
                 .expect("重复删除失败"),
             0
+        );
+    }
+
+    #[test]
+    fn has_pending_douyin_follows_tracks_unpromoted_rows() {
+        let (db, _path) = temp_db("douyin-has-pending");
+        assert!(
+            !db.has_pending_douyin_follows().expect("查询失败"),
+            "空表应为 false"
+        );
+        db.lock()
+            .execute(
+                "INSERT INTO douyin_follow (uid, created_at, updated_at) VALUES ('u-1', 0, 0)",
+                [],
+            )
+            .expect("写入关注池失败");
+        assert!(
+            db.has_pending_douyin_follows().expect("查询失败"),
+            "有待转正项应为 true"
+        );
+        db.mark_douyin_follow_promoted("u-1", "room-1")
+            .expect("标记转正失败");
+        assert!(
+            !db.has_pending_douyin_follows().expect("查询失败"),
+            "全部转正后应为 false"
         );
     }
 

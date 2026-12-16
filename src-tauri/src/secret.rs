@@ -37,7 +37,7 @@ impl Secret {
                 fresh_key(path)?
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => fresh_key(path)?,
-            Err(err) => return Err(io_err(path, err)),
+            Err(err) => return Err(key_read_err(path, err)),
         };
         let cipher = Aes256Gcm::new_from_slice(&key)
             .map_err(|_| AppError::User("凭据密钥初始化失败".into()))?;
@@ -84,6 +84,27 @@ fn io_err(path: &Path, err: std::io::Error) -> AppError {
     AppError::Path(format!("{}: {err}", path.display()))
 }
 
+fn key_read_err(path: &Path, err: std::io::Error) -> AppError {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        return AppError::Path(format!(
+            "无法读取凭据密钥 {}（权限不足）。请确认当前系统用户对该文件及所在数据目录有读写权限，或将其备份/移走后重新启动以生成新密钥（重置后需重新登录平台账号）",
+            path.display()
+        ));
+    }
+    io_err(path, err)
+}
+
+/// 只有系统配置目录里的 `secret.bin` 才收紧为当前用户单 SID ACL。
+/// 便携安装目录（Windows 安装目录优先模式）会跟随程序/移动硬盘跨机器与跨账号
+/// 迁移，保留继承 ACL 才能在新机器或另一 Windows 用户下正常读取。
+#[allow(dead_code)]
+fn should_harden_secret_acl(path: &Path, portable_root: Option<&Path>) -> bool {
+    match portable_root {
+        Some(root) => !crate::paths::path_key(path).starts_with(crate::paths::path_key(root)),
+        None => true,
+    }
+}
+
 fn read_key(path: &Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let mut file = std::fs::File::open(path)?;
@@ -119,17 +140,23 @@ fn fresh_key(path: &Path) -> Result<Vec<u8>, AppError> {
             harden_windows_secret_acl(path);
         }
         Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            return read_key(path).map_err(|e| io_err(path, e))
+            return read_key(path).map_err(|e| key_read_err(path, e))
         }
         Err(e) => return Err(io_err(path, e.error)),
     }
     Ok(bytes)
 }
 
-/// 在 Windows NTFS 上为便携/独立 `secret.bin` 收缩访问控制列表，仅允许当前用户访问；
+/// 在 Windows NTFS 上为系统配置目录的 `secret.bin` 收缩访问控制列表，仅允许当前用户访问；
+/// 便携安装目录不收紧 SID，避免跨机器/跨账号启动时 PermissionDenied。
 /// 对不支持 NTFS ACL 的 ExFAT/FAT32 卷静默降级并记录告警，不阻断启动。
 #[cfg(windows)]
 fn harden_windows_secret_acl(path: &Path) {
+    let portable_root = crate::paths::portable_root();
+    if !should_harden_secret_acl(path, portable_root.as_deref()) {
+        tracing::info!(path = %path.display(), "便携目录中的 secret.bin 保留继承 ACL，以保证跨机/跨账号可读");
+        return;
+    }
     let sid = crate::process::background("whoami")
         .args(["/user", "/fo", "csv", "/nh"])
         .output()
@@ -240,5 +267,58 @@ mod tests {
         let sealed = secret.seal("cookie").expect("加密失败");
         let again = Secret::load_or_create(&path).expect("重新加载失败");
         assert_eq!(again.open(&sealed).as_deref(), Some("cookie"));
+    }
+
+    #[test]
+    fn portable_secret_keeps_inherited_acl_while_system_profile_hardens() {
+        let root = Path::new("/portable/OmniRec");
+        let portable_key = root.join("data").join("secret.bin");
+        assert!(!should_harden_secret_acl(&portable_key, Some(root)));
+        let system_key = Path::new("/Users/other/AppData/Roaming/com.omnirec.desktop/secret.bin");
+        assert!(
+            should_harden_secret_acl(system_key, Some(root)),
+            "便携程序回落到系统配置目录时仍应收紧 ACL"
+        );
+        assert!(
+            should_harden_secret_acl(system_key, None),
+            "非便携安装的系统配置目录应收紧 ACL"
+        );
+    }
+
+    #[test]
+    fn permission_denied_key_read_is_actionable() {
+        let path = Path::new("/tmp/omnirec-denied/secret.bin");
+        let err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        let mapped = key_read_err(path, err);
+        let message = mapped.localized_message_for(false);
+        assert!(message.contains("secret.bin"), "{message}");
+        assert!(message.contains("权限不足"), "{message}");
+        let normal = key_read_err(
+            path,
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "bad"),
+        );
+        assert!(matches!(normal, AppError::Path(_)));
+        assert!(!format!("{normal:?}").contains("权限不足"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_key_file_returns_clear_error() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secret.bin");
+        std::fs::write(&path, [7u8; 32]).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let result = Secret::load_or_create(&path);
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        let err = match result {
+            Ok(_) => panic!("不可读密钥必须失败"),
+            Err(err) => err,
+        };
+        let message = err.localized_message_for(false);
+        assert!(message.contains("权限不足"), "{message}");
     }
 }

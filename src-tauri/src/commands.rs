@@ -385,19 +385,28 @@ pub async fn douyu_follow_page(page: Option<u32>) -> Result<DouyuFollowingPage, 
         .map_err(map_douyu_error)
 }
 
+/// 虎牙 WUP 关注列表的 905 或登录态相关错误统一翻译成友好的用户提示；其余错误保持原样。
+fn map_huya_error(err: crate::platform::PlatformError) -> AppError {
+    match err {
+        crate::platform::PlatformError::Upstream { code: 905, .. } => {
+            AppError::User("虎牙登录已失效，请重新扫码登录".into())
+        }
+        crate::platform::PlatformError::Upstream { code: -1, message }
+            if message.contains("登录") =>
+        {
+            AppError::User(message)
+        }
+        other if other.is_auth_expired() => AppError::User("虎牙登录已失效，请重新扫码登录".into()),
+        other => other.into(),
+    }
+}
+
 /// 虎牙关注列表的一页。
 #[tauri::command]
 pub async fn huya_follow_page(page: Option<u32>) -> Result<HuyaFollowingPage, AppError> {
     crate::platform::huya_follow::fetch_follow_page(page.unwrap_or(1))
         .await
-        .map_err(|err| match err {
-            crate::platform::PlatformError::Upstream { code: -1, message }
-                if message.contains("登录") =>
-            {
-                AppError::User(message)
-            }
-            other => other.into(),
-        })
+        .map_err(map_huya_error)
 }
 
 /// 抖音关注列表的一页；顺带标记哪些关注已经在关注池里。
@@ -4207,6 +4216,33 @@ mod tests {
             "轮播标记必须写进 extra，刷新后不能再当直播"
         );
         assert!(info.extra.get("uid").is_none(), "斗鱼没有账号 UID");
+    }
+
+    #[test]
+    fn map_huya_error_translates_905_and_login_failures() {
+        let expired = map_huya_error(crate::platform::PlatformError::Upstream {
+            code: 905,
+            message: "虎牙关注列表请求失败（bcode=905）".into(),
+        });
+        assert!(
+            matches!(expired, AppError::User(ref msg) if msg == "虎牙登录已失效，请重新扫码登录"),
+            "905 必须转为用户可理解的重新登录提示，实际：{expired:?}"
+        );
+
+        let missing_uid = map_huya_error(crate::platform::PlatformError::Upstream {
+            code: -1,
+            message: "虎牙登录态缺少 udb_uid，请重新扫码登录".into(),
+        });
+        assert!(
+            matches!(missing_uid, AppError::User(ref msg) if msg.contains("udb_uid")),
+            "-1 登录错误保留具体提示，实际：{missing_uid:?}"
+        );
+
+        let network = map_huya_error(crate::platform::PlatformError::Network("timeout".into()));
+        assert!(
+            !matches!(network, AppError::User(_)),
+            "网络错误不该被误翻译成登录失效：{network:?}"
+        );
     }
 
     #[test]

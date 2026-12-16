@@ -52,6 +52,8 @@ static QR_CONFIRM_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new((
 static QR_CONFIRMED: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 /// 内存里的复验时间。复用 DB 的 checked_at 会和 20 分钟轮换互相覆盖。
 static REVALIDATED_AT: AtomicI64 = AtomicI64::new(0);
+/// 新扫码或保存虎牙 Cookie 后立即唤醒保活循环，避免在未登录 30 分钟睡眠里干等。
+static MAINTENANCE_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// 扫码会话代际：手动粘贴 Cookie、退登或重新开码时递增，阻止延迟确认覆盖新凭据或复活已删账号。
 static QR_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -990,7 +992,16 @@ pub(crate) async fn prepare_cookie(cookie: &str) -> Result<(Account, String), Ap
 
 fn next_refresh_at(status: &RefreshStatus, updated_at: i64) -> i64 {
     match status.outcome.as_str() {
-        "refreshed" | "fresh" => status.checked_at.max(updated_at) + EXCHANGE_EVERY,
+        // 续期周期只看上一次续期/凭据保存时间，不看 checked_at：
+        // revalidate 写回 checked_at 不得把下一次 20 分钟 cookieExchange 往后推迟。
+        "refreshed" | "fresh" => {
+            let anchor = if status.last_refreshed_at > 0 {
+                status.last_refreshed_at
+            } else {
+                updated_at
+            };
+            anchor + EXCHANGE_EVERY
+        }
         "failed" | "not_refreshable" => {
             status.checked_at
                 + if status.key_stale {
@@ -999,7 +1010,7 @@ fn next_refresh_at(status: &RefreshStatus, updated_at: i64) -> i64 {
                     RETRY_TRANSIENT
                 }
         }
-        _ => updated_at.max(status.checked_at) + EXCHANGE_EVERY,
+        _ => updated_at.max(status.last_refreshed_at) + EXCHANGE_EVERY,
     }
 }
 
@@ -1306,8 +1317,9 @@ async fn refresh_once(db: &Db, app: &AppHandle, force: bool) -> RefreshOutcome {
         // 长期凭证与 Cookie 必须在同一把写锁内落库，避免扫码登录刚好插进来后
         // 本次旧结果把新账号的 udb_cred 覆盖掉。
     }
+    let refreshed_at = now_ts();
     let status = RefreshStatus {
-        checked_at: now_ts(),
+        checked_at: refreshed_at,
         outcome: if changed || rotated {
             "refreshed"
         } else {
@@ -1320,11 +1332,9 @@ async fn refresh_once(db: &Db, app: &AppHandle, force: bool) -> RefreshOutcome {
             "虎牙登录态有效".into()
         }),
         key_stale: false,
-        last_refreshed_at: if changed || rotated {
-            now_ts()
-        } else {
-            before.last_refreshed_at
-        },
+        // 无论本次 cookieExchange 是否下发新值，都推进 last_refreshed_at，
+        // 让下一次 20 分钟续期窗口以本次续期为锚点、不再依赖 checked_at。
+        last_refreshed_at: refreshed_at,
     };
     {
         // 保存 Cookie 与写续期状态之间不能插入一次新扫码登录，否则旧状态会覆盖
@@ -1410,26 +1420,41 @@ pub async fn refresh_now(db: &Db, app: &AppHandle) -> Result<RefreshStatus, AppE
     }
 }
 
-/// 每 20 分钟轮换一次；失败按 6 小时/24 小时退避，只在到期时才发请求。
+/// 虎牙单条保活循环：统一负责 6 小时 checkLogin 复验与 20 分钟 cookieExchange 续期，
+/// 失败按 6 小时/24 小时退避；新扫码或保存 Cookie 时立即唤醒，不再干等 30 分钟。
 pub async fn maintenance_loop(db: std::sync::Arc<Db>, app: AppHandle) {
+    // 留出前端挂载 app://notice 监听器的短暂缓冲窗口，避免启动首轮过期通知丢失。
+    tokio::time::sleep(Duration::from_secs(5)).await;
     loop {
+        // 先复验再续期：复验内置 6 小时节流与 10 分钟瞬态重试，失效且有长期 udb_cred 时
+        // 会立刻触发强制恢复；后续 refresh_once 按 last_refreshed_at 判断 20 分钟窗口。
+        revalidate(&db, &app).await;
         let outcome = refresh_once(&db, &app, false).await;
-        if outcome == RefreshOutcome::NoCredential || outcome == RefreshOutcome::NotRefreshable {
-            tokio::time::sleep(Duration::from_secs(30 * 60)).await;
+        let wait = if outcome == RefreshOutcome::NoCredential
+            || outcome == RefreshOutcome::NotRefreshable
+        {
+            Duration::from_secs(30 * 60)
         } else {
-            tokio::time::sleep(Duration::from_secs(EXCHANGE_EVERY as u64)).await;
+            Duration::from_secs(EXCHANGE_EVERY as u64)
+        };
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = MAINTENANCE_WAKE.notified() => {
+                tracing::info!(platform = "huya", "虎牙保活循环被唤醒，立即重新检查");
+            }
         }
     }
 }
 
-/// 新扫码/手动保存后重置复验计时，避免新账号沿用旧账号的 6 小时窗口。
+/// 新扫码/手动保存后重置复验计时并立即唤醒保活循环，避免新账号沿用旧窗口或干等 30 分钟。
 pub(crate) fn reset_revalidation_clock() {
     REVALIDATED_AT.store(0, Ordering::Relaxed);
+    MAINTENANCE_WAKE.notify_one();
 }
 
 /// 每 6 小时独立复验一次。cookieExchange 失败不一定代表登录失效，
 /// 所以用 checkLogin 单独判断，避免把网络问题写成「需要重新登录」。
-pub async fn revalidate(db: &Db, app: &AppHandle) {
+async fn revalidate(db: &Db, app: &AppHandle) {
     revalidate_inner(db, app, false).await;
 }
 
@@ -1681,12 +1706,26 @@ mod tests {
         let now = 1_000_000;
         let mut status = RefreshStatus {
             checked_at: now - 60,
+            last_refreshed_at: now - 60,
             outcome: "fresh".into(),
             ..RefreshStatus::default()
         };
         assert!(!refresh_due(false, false, &status, 0, now));
-        status.checked_at = now - EXCHANGE_EVERY - 1;
+        status.last_refreshed_at = now - EXCHANGE_EVERY - 1;
+        // 即使 revalidate 刚更新过 checked_at，也不能推迟已到期的 20 分钟续期窗口。
         assert!(refresh_due(false, false, &status, 0, now));
+
+        // 首次尚未续期（last_refreshed_at == 0）：以凭据 updated_at 为基准，同样不受 checked_at 影响。
+        status.last_refreshed_at = 0;
+        assert!(!refresh_due(false, false, &status, now - 60, now));
+        assert!(refresh_due(
+            false,
+            false,
+            &status,
+            now - EXCHANGE_EVERY - 1,
+            now
+        ));
+
         status.outcome = "failed".into();
         status.key_stale = false;
         status.checked_at = now - 60;

@@ -9,6 +9,7 @@
 //! 线路选择、弹幕 token 仍然必须逐房独立请求。
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
@@ -115,33 +116,117 @@ async fn fetch_follow_page_raw(page: u32) -> Result<HuyaFollowingPage, PlatformE
     })
 }
 
-/// 批量状态：按 lUid 取关注列表，只返回调用方要的房间。
+/// 批量状态：按 lUid 取关注列表，同时免费搭便车探测手动添加房是否已出现在已翻页面里。
 ///
-/// 关注列表可能因为取关、隐私设置或服务端缓存而缺项；缺项交给监控回退单房检查，
-/// 这里绝不把「没返回」解释成「已下播」。
-pub async fn fetch_live_statuses(keys: &[String]) -> Result<Vec<LiveStatus>, PlatformError> {
-    let wanted: HashSet<&str> = keys.iter().map(String::as_str).collect();
-    if wanted.is_empty() {
+/// - `required_uids` 是已知的关注批量房（`batch_follow = true` 且已有 `platform_uid`），
+///   决定翻页早停条件，找齐后立即停翻，绝不因为未关注的手动房多翻一页。
+/// - `probe_uids` / `probe_room_keys` 是手动添加房（或尚缺 `platform_uid` 的房间）：
+///   - 当 `required_uids` 非空时，只在已翻页面顺带匹配（0 额外 WUP 请求）；
+///   - 当 `required_uids` 为空（全是手动房）时，严格只拉第 1 页（前 120 条，在播置顶），
+///     绝不翻第 2..50 页。
+///
+/// 缺项交给监控回退单房检查，这里绝不把「没返回」解释成「已下播」。
+pub async fn fetch_live_statuses(
+    required_uids: &[String],
+    probe_uids: &[String],
+    probe_room_keys: &[String],
+) -> Result<Vec<LiveStatus>, PlatformError> {
+    fetch_live_statuses_with(
+        required_uids,
+        probe_uids,
+        probe_room_keys,
+        Duration::from_millis(150),
+        fetch_follow_page_raw,
+    )
+    .await
+}
+
+fn matches_probe(
+    status: &LiveStatus,
+    probe_uids: &HashSet<&str>,
+    probe_keys_lower: &HashSet<String>,
+) -> bool {
+    if probe_uids.contains(status.uid.as_str()) {
+        return true;
+    }
+    if let Some(room_id) = status
+        .room_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        if probe_keys_lower.contains(&room_id.to_ascii_lowercase()) {
+            return true;
+        }
+    }
+    if let Some(short_id) = status
+        .short_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        if probe_keys_lower.contains(&short_id.to_ascii_lowercase()) {
+            return true;
+        }
+    }
+    false
+}
+
+async fn fetch_live_statuses_with<F, Fut>(
+    required_uids: &[String],
+    probe_uids: &[String],
+    probe_room_keys: &[String],
+    inter_page_delay: Duration,
+    mut fetch_page: F,
+) -> Result<Vec<LiveStatus>, PlatformError>
+where
+    F: FnMut(u32) -> Fut,
+    Fut: Future<Output = Result<HuyaFollowingPage, PlatformError>>,
+{
+    let required: HashSet<&str> = required_uids
+        .iter()
+        .map(|uid| uid.trim())
+        .filter(|uid| !uid.is_empty())
+        .collect();
+    let probes: HashSet<&str> = probe_uids
+        .iter()
+        .map(|uid| uid.trim())
+        .filter(|uid| !uid.is_empty() && !required.contains(uid))
+        .collect();
+    let probe_keys_lower: HashSet<String> = probe_room_keys
+        .iter()
+        .map(|key| key.trim().to_ascii_lowercase())
+        .filter(|key| !key.is_empty())
+        .collect();
+    if required.is_empty() && probes.is_empty() && probe_keys_lower.is_empty() {
         return Ok(Vec::new());
     }
 
+    let max_pages = if required.is_empty() { 1 } else { MAX_PAGES };
     let mut found: HashMap<String, LiveStatus> = HashMap::new();
+    let mut found_required: HashSet<String> = HashSet::new();
     let mut page = 1u32;
     loop {
         // 批量只复核调用方要的房间，不能为页内每个在播关注都打一次页面。
-        let fetched = fetch_follow_page_raw(page).await?;
+        let fetched = fetch_page(page).await?;
         let page_count = fetched.page_count.max(1);
         for status in fetched.items {
-            if wanted.contains(status.uid.as_str()) {
+            if required.contains(status.uid.as_str()) {
+                found_required.insert(status.uid.clone());
+                found.entry(status.uid.clone()).or_insert(status);
+            } else if matches_probe(&status, &probes, &probe_keys_lower) {
                 found.entry(status.uid.clone()).or_insert(status);
             }
         }
-        if found.len() >= wanted.len() || page >= page_count || page >= MAX_PAGES {
+        let required_done = !required.is_empty() && found_required.len() >= required.len();
+        if required_done || page >= page_count || page >= max_pages {
             break;
         }
         page += 1;
         // 关注列表是登录态接口，翻页稍作停顿，避免一次性打满风控。
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        if !inter_page_delay.is_zero() {
+            tokio::time::sleep(inter_page_delay).await;
+        }
     }
     Ok(found.into_values().collect())
 }
@@ -930,5 +1015,104 @@ mod tests {
         assert_eq!(cookie_value(cookie, "guid").as_deref(), Some("abc"));
         assert_eq!(cookie_value(cookie, "udb_uid2").as_deref(), Some("1"));
         assert_eq!(cookie_value(cookie, "missing"), None);
+    }
+
+    fn mock_huya_status(uid: &str, room_id: &str, short_id: Option<&str>) -> LiveStatus {
+        LiveStatus {
+            uid: uid.to_string(),
+            room_id: Some(room_id.to_string()),
+            short_id: short_id.map(str::to_string),
+            uname: format!("主播-{uid}"),
+            title: "标题".to_string(),
+            avatar_url: None,
+            cover_url: None,
+            area_name: None,
+            is_live: true,
+            video_loop: false,
+            started_at: Some(1_793_000_000),
+            online: Some(100),
+        }
+    }
+
+    fn mock_huya_page(page: u32, page_count: u32, items: Vec<LiveStatus>) -> HuyaFollowingPage {
+        HuyaFollowingPage {
+            total: u64::from(page_count) * u64::from(PAGE_SIZE),
+            page,
+            page_size: PAGE_SIZE,
+            page_count,
+            items,
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_only_stops_after_first_page_and_matches_by_room_id_or_alias() {
+        let mut fetched_pages = Vec::new();
+        let statuses = fetch_live_statuses_with(
+            &[],
+            &[],
+            &["660000".into(), "LPL".into(), "999999".into()],
+            Duration::ZERO,
+            |page| {
+                fetched_pages.push(page);
+                let res = match page {
+                    1 => Ok(mock_huya_page(
+                        1,
+                        5,
+                        vec![
+                            mock_huya_status("101", "660000", None),
+                            mock_huya_status("102", "770000", Some("lpl")),
+                        ],
+                    )),
+                    _ => Ok(mock_huya_page(
+                        page,
+                        5,
+                        vec![mock_huya_status("999", "999999", None)],
+                    )),
+                };
+                async move { res }
+            },
+        )
+        .await
+        .expect("探测不应失败");
+        assert_eq!(
+            fetched_pages,
+            vec![1],
+            "纯手动房探测严格只拉第 1 页，绝不翻第 2..5 页"
+        );
+        let uids: HashSet<String> = statuses.into_iter().map(|s| s.uid).collect();
+        assert_eq!(uids, HashSet::from(["101".to_string(), "102".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn unfollowed_probe_never_extends_pagination_past_required_uids() {
+        let mut fetched_pages = Vec::new();
+        let statuses = fetch_live_statuses_with(
+            &["101".into()],
+            &[],
+            &["unfollowed-888".into()],
+            Duration::ZERO,
+            |page| {
+                fetched_pages.push(page);
+                let res = Ok(mock_huya_page(
+                    page,
+                    5,
+                    if page == 1 {
+                        vec![mock_huya_status("101", "660000", None)]
+                    } else {
+                        vec![]
+                    },
+                ));
+                async move { res }
+            },
+        )
+        .await
+        .expect("查询不应失败");
+        assert_eq!(
+            fetched_pages,
+            vec![1],
+            "关注房第 1 页找齐后必须立刻停翻，不能因未关注手动房继续翻页"
+        );
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].uid, "101");
     }
 }

@@ -353,7 +353,11 @@ pub(crate) fn perform_uninstall(install_dir: &Path, purge_data: bool) -> Result<
         if install::same_location(&exe, &uninstaller) {
             cleanup::finish(install_dir)?;
             win_os::delete_uninstall_registry()?;
-            return win_os::schedule_self_cleanup(&exe, install_dir);
+            // 先把正在运行的旧卸载程序改名到唯一的临时路径，再让清理脚本只删这个
+            // 唯一路径；这样即便用户停留在卸载完成页并在此期间重装，原路径上的新
+            // uninstall.exe 也绝不会被旧自删脚本误删。
+            let plan = self_cleanup::plan_self_cleanup(&exe, install_dir)?;
+            return win_os::schedule_self_cleanup(&plan, install_dir);
         }
     }
     if uninstaller.exists() {
@@ -370,6 +374,168 @@ pub(crate) fn perform_uninstall(install_dir: &Path, purge_data: bool) -> Result<
         fs::remove_dir(install_dir).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+mod self_cleanup {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const UNIQUE_PREFIX: &str = ".omnirec-uninstall-";
+    const WINDOWS_TO_UNIX_SECS: u64 = 11_644_473_600;
+    static CLEANUP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct SelfFileIdentity {
+        pub(crate) len: u64,
+        pub(crate) sha256: String,
+        pub(crate) created_ticks: Option<String>,
+        pub(crate) modified_ticks: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) enum SelfCleanupTarget {
+        /// 运行中的旧卸载器已成功改名到唯一路径，只删除这个唯一路径。
+        Renamed(PathBuf),
+        /// 改名失败时的兜底：只有内容哈希、长度与创建/修改时间戳全部一致才删除原路径。
+        Verified {
+            path: PathBuf,
+            identity: SelfFileIdentity,
+        },
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct SelfCleanupPlan {
+        pub(crate) target: SelfCleanupTarget,
+        pub(crate) install_dir_created_ticks: Option<String>,
+    }
+
+    impl SelfCleanupPlan {
+        pub(crate) fn delete_path(&self) -> &Path {
+            match &self.target {
+                SelfCleanupTarget::Renamed(path) => path,
+                SelfCleanupTarget::Verified { path, .. } => path,
+            }
+        }
+    }
+
+    fn system_time_to_filetime_ticks(time: SystemTime) -> Option<String> {
+        let since_unix = time.duration_since(UNIX_EPOCH).ok()?;
+        let ticks = since_unix
+            .as_secs()
+            .checked_add(WINDOWS_TO_UNIX_SECS)?
+            .checked_mul(10_000_000)?
+            .checked_add(u64::from(since_unix.subsec_nanos() / 100))?;
+        Some(ticks.to_string())
+    }
+
+    pub(crate) fn file_identity(path: &Path) -> Result<SelfFileIdentity, String> {
+        let meta = fs::metadata(path).map_err(|e| format!("读取文件元数据失败：{e}"))?;
+        let (len, sha256) =
+            crate::payload::sha256_file(path).map_err(|e| format!("读取文件摘要失败：{e}"))?;
+        Ok(SelfFileIdentity {
+            len,
+            sha256,
+            created_ticks: meta.created().ok().and_then(system_time_to_filetime_ticks),
+            modified_ticks: meta.modified().ok().and_then(system_time_to_filetime_ticks),
+        })
+    }
+
+    pub(crate) fn identity_matches(expected: &SelfFileIdentity, actual: &SelfFileIdentity) -> bool {
+        expected.len == actual.len
+            && expected.sha256 == actual.sha256
+            && expected.created_ticks == actual.created_ticks
+            && expected.modified_ticks == actual.modified_ticks
+    }
+
+    fn cleanup_nonce() -> String {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let sequence = CLEANUP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        format!("{}-{nanos}-{sequence}", process::id())
+    }
+
+    /// 同卷 rename 可以移动正在运行的 exe；优先移到 %TEMP%，再退到安装目录父目录，
+    /// 最后才放在安装目录内，避免残留文件挡住同目录重装。
+    pub(crate) fn self_cleanup_candidates(
+        self_exe: &Path,
+        install_dir: &Path,
+        nonce: &str,
+    ) -> Vec<PathBuf> {
+        let name = format!("{UNIQUE_PREFIX}{nonce}.exe");
+        let mut dirs = vec![std::env::temp_dir()];
+        if let Some(parent) = install_dir.parent() {
+            if !parent.as_os_str().is_empty() {
+                dirs.push(parent.to_path_buf());
+            }
+        }
+        dirs.push(install_dir.to_path_buf());
+        let mut candidates = Vec::new();
+        for dir in dirs {
+            let candidate = dir.join(&name);
+            if candidate != self_exe && !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
+        }
+        candidates
+    }
+
+    pub(crate) fn relocate_self_for_cleanup(
+        self_exe: &Path,
+        install_dir: &Path,
+        nonce: &str,
+    ) -> Result<PathBuf, String> {
+        let mut last_error = String::new();
+        for candidate in self_cleanup_candidates(self_exe, install_dir, nonce) {
+            if candidate.exists() {
+                continue;
+            }
+            match fs::rename(self_exe, &candidate) {
+                Ok(()) => return Ok(candidate),
+                Err(err) => {
+                    last_error =
+                        format!("{} -> {}: {err}", self_exe.display(), candidate.display());
+                }
+            }
+        }
+        Err(if last_error.is_empty() {
+            "没有可用的自删重命名目标".to_string()
+        } else {
+            format!("无法重命名旧卸载程序：{last_error}")
+        })
+    }
+
+    pub(crate) fn plan_self_cleanup(
+        self_exe: &Path,
+        install_dir: &Path,
+    ) -> Result<SelfCleanupPlan, String> {
+        let install_dir_created_ticks = fs::metadata(install_dir)
+            .ok()
+            .and_then(|meta| meta.created().ok())
+            .and_then(system_time_to_filetime_ticks);
+        let nonce = cleanup_nonce();
+        match relocate_self_for_cleanup(self_exe, install_dir, &nonce) {
+            Ok(path) => Ok(SelfCleanupPlan {
+                target: SelfCleanupTarget::Renamed(path),
+                install_dir_created_ticks,
+            }),
+            Err(_) => {
+                let identity = file_identity(self_exe)?;
+                Ok(SelfCleanupPlan {
+                    target: SelfCleanupTarget::Verified {
+                        path: self_exe.to_path_buf(),
+                        identity,
+                    },
+                    install_dir_created_ticks,
+                })
+            }
+        }
+    }
 }
 
 fn launch_gui(uninstall: bool) -> Result<(), String> {
@@ -411,5 +577,79 @@ mod tests {
                 install::validate_install_dir(raw).unwrap_err()
             );
         }
+    }
+
+    #[test]
+    fn self_cleanup_relocates_old_uninstaller_and_never_deletes_reinstalled_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let install_dir = root.path().join("OmniRec");
+        fs::create_dir_all(&install_dir).unwrap();
+        let original = install_dir.join("uninstall.exe");
+        fs::write(&original, b"old-uninstaller-binary").unwrap();
+        let before = self_cleanup::file_identity(&original).unwrap();
+
+        let plan = self_cleanup::plan_self_cleanup(&original, &install_dir).unwrap();
+        let delete_path = plan.delete_path().to_path_buf();
+        assert_ne!(
+            delete_path, original,
+            "自删目标绝不能仍是原 uninstall.exe 路径"
+        );
+        assert!(
+            matches!(plan.target, self_cleanup::SelfCleanupTarget::Renamed(_)),
+            "同卷应优先原子改名到唯一临时路径"
+        );
+        assert!(!original.exists(), "旧卸载器已从原路径移走");
+        assert_eq!(fs::read(&delete_path).unwrap(), b"old-uninstaller-binary");
+
+        // 模拟旧卸载完成页未关闭时重装到同一目录：原路径写入全新的 uninstall.exe。
+        fs::write(&original, b"new-uninstaller-binary").unwrap();
+        let after = self_cleanup::file_identity(&original).unwrap();
+        assert!(!self_cleanup::identity_matches(&before, &after));
+
+        // 旧清理脚本只删除唯一改名目标，新装的 uninstall.exe 保持不变。
+        fs::remove_file(&delete_path).unwrap();
+        assert_eq!(fs::read(&original).unwrap(), b"new-uninstaller-binary");
+    }
+
+    #[test]
+    fn self_cleanup_identity_guard_rejects_reinstalled_uninstaller() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("uninstall.exe");
+        fs::write(&file, b"old-uninstaller-binary").unwrap();
+        let expected = self_cleanup::file_identity(&file).unwrap();
+        let unchanged = self_cleanup::file_identity(&file).unwrap();
+        assert!(self_cleanup::identity_matches(&expected, &unchanged));
+
+        // 内容不同：必然拒绝删除。
+        fs::write(&file, b"new-uninstaller-binary").unwrap();
+        let replaced = self_cleanup::file_identity(&file).unwrap();
+        assert!(!self_cleanup::identity_matches(&expected, &replaced));
+
+        // 即使字节完全相同，重装产生的新文件修改时间不同也必须拒绝删除。
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        fs::write(&file, b"old-uninstaller-binary").unwrap();
+        let reinstalled_same_bytes = self_cleanup::file_identity(&file).unwrap();
+        assert!(
+            !self_cleanup::identity_matches(&expected, &reinstalled_same_bytes),
+            "哈希相同但创建/修改时间变化的新卸载器不能被旧清理脚本误删"
+        );
+    }
+
+    #[test]
+    fn self_cleanup_candidates_use_unique_names_outside_original_path() {
+        let root = tempfile::tempdir().unwrap();
+        let install_dir = root.path().join("OmniRec");
+        fs::create_dir_all(&install_dir).unwrap();
+        let original = install_dir.join("uninstall.exe");
+        let first = self_cleanup::self_cleanup_candidates(&original, &install_dir, "nonce-a");
+        let second = self_cleanup::self_cleanup_candidates(&original, &install_dir, "nonce-b");
+        assert!(!first.is_empty());
+        assert!(first.iter().all(|candidate| candidate != &original));
+        assert!(!first.iter().any(|candidate| second.contains(candidate)));
+        assert!(first.iter().all(|candidate| candidate
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(".omnirec-uninstall-")));
     }
 }

@@ -1,28 +1,23 @@
-//! 抖音关注列表与关注池。
+//! 抖音关注列表与关注在播流。
 //!
-//! 抖音关注项只有在播时才带 room_data，离线关注没有 web_rid，也没有可批量
-//! 查询的内部 room_id，因此不能直接建房。这里把关注项先放进 douyin_follow
-//! 池：在播且拿得到 web_rid 的立即转成正式房间；其余留在池里，由一个低频
-//! 后台任务顺序翻完关注列表，开播后自动转正。
+//! 按需导入弹窗仍然通过 `following/list` 翻页读取关注列表；而离线关注开播
+//! 转正与已转正关注房的批量状态统一交给 `webcast/web/feed/follow` 在播流，
+//! 由监控循环按用户设置的监控间隔调度，不再有独立的低频关注池循环。
 //!
 //! 关注列表分页靠 max_time = 上一页 min_time，不是 offset；每页固定 20 条。
-//! 全量扫描 1531 个关注约 77 个请求，只在还有待转正关注时执行；扫描节奏跟随
-//! 设置里的「监控检测间隔」，0（关闭自动检测）时一并暂停。
+//! 在播流单次请求直接返回当前全部正在开播的关注主播，无分页字段。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use anyhow::Context;
 use serde_json::Value;
 use tauri::{AppHandle, Emitter};
 
 use omnirec_ipc::{DouyinFollow, DouyinFollowingPage, RoomRecord};
 
-use super::douyin::DouyinAdapter;
-use super::douyin_batch;
-use super::{abogus, http, PlatformAdapter, PlatformError, RoomRef};
+use super::{abogus, douyin_batch, http, PlatformError, RoomInfo};
 use crate::credential;
 use crate::db::{now_ts, Db};
 use crate::recorder::EVENT_ROOMS_CHANGED;
@@ -30,17 +25,23 @@ use crate::recorder::EVENT_ROOMS_CHANGED;
 const FOLLOW_API: &str = "https://www.douyin.com/aweme/v1/web/user/following/list/";
 const PROFILE_API: &str = "https://www.douyin.com/aweme/v1/web/user/profile/self/?device_platform=webapp&aid=6383&channel=channel_pc_web&publish_video_strategy_type=2&source=channel_pc_web";
 const REFERER: &str = "https://www.douyin.com/follow";
-/// 设置变更的检查粒度：间隔改小或关闭后，不必等完旧的睡眠周期。
-const POOL_TICK: Duration = Duration::from_secs(2);
-/// 启动后的首次检查上限：监控间隔很长时也别让关注池干等一整个周期。
-const POOL_STARTUP_MAX: Duration = Duration::from_secs(25);
-const PROFILE_TTL: Duration = Duration::from_secs(600);
+pub(crate) const LIVE_FOLLOW_API: &str = "https://live.douyin.com/webcast/web/feed/follow/?aid=6383&app_name=douyin_web&live_id=1&device_platform=web&language=zh-CN&enter_from=web_live&cookie_enabled=true&scene=aweme_pc_follow_top";
+pub(crate) const LIVE_REFERER: &str = "https://live.douyin.com/";
+const PROFILE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 
-#[derive(Debug, Default)]
-pub(crate) struct PoolStats {
-    pages: usize,
-    matched: usize,
-    promoted: usize,
+#[derive(Debug, Clone)]
+pub(crate) struct DouyinLiveFollow {
+    pub uid: String,
+    pub sec_uid: String,
+    pub web_rid: String,
+    pub internal_room_id: String,
+    pub uname: String,
+    pub title: String,
+    pub avatar_url: Option<String>,
+    pub cover_url: Option<String>,
+    pub area_name: Option<String>,
+    pub online: Option<u64>,
+    pub started_at: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -319,152 +320,316 @@ fn number_text(value: &Value) -> Option<String> {
     }
 }
 
-/// 关注池后台刷新：只扫还没转正的项，开播且拿到 web_rid 就转成正式房间。
-pub async fn refresh_pool(db: &Db, app: &AppHandle) -> anyhow::Result<PoolStats> {
-    let pending = db.pending_douyin_follows().context("读取抖音关注池失败")?;
-    if pending.is_empty() {
-        tracing::trace!(
-            target: "omnirec_lib::douyin_follow",
-            "抖音关注池为空，跳过扫描"
-        );
-        return Ok(PoolStats::default());
-    }
-    let pending_total = pending.len();
-    let cookie = match login_cookie() {
-        Ok(cookie) => cookie,
-        Err(err) => {
-            tracing::debug!(
-                target: "omnirec_lib::douyin_follow",
-                pending = pending_total,
-                error = %err,
-                "抖音关注池有待转正关注，但登录态不可用，跳过扫描"
-            );
-            return Ok(PoolStats::default());
-        }
-    };
-    let _ = identity(&cookie).await?;
-    tracing::debug!(
-        target: "omnirec_lib::douyin_follow",
-        pending = pending_total,
-        "抖音关注池开始扫描待转正关注"
-    );
-    let pending_by_uid: HashMap<String, DouyinFollow> = pending
-        .into_iter()
-        .map(|item| (item.uid.clone(), item))
-        .collect();
-    let mut remaining: HashSet<String> = pending_by_uid.keys().cloned().collect();
-    let mut cursor: Option<String> = None;
-    let mut seen_cursors: HashSet<String> = HashSet::new();
-    const MAX_POOL_PAGES: usize = 100;
-    let mut stats = PoolStats::default();
-    let started = Instant::now();
-
-    loop {
-        if stats.pages >= MAX_POOL_PAGES {
-            tracing::warn!(
-                target: "omnirec_lib::douyin_follow",
-                pages = stats.pages,
-                "抖音关注池翻页达到安全上限，本轮提前结束"
-            );
-            break;
-        }
-        let page = fetch_follow_page(cursor.as_deref()).await?;
-        stats.pages += 1;
-        for item in page.items {
-            let Some(saved) = pending_by_uid.get(&item.uid) else {
-                continue;
-            };
-            remaining.remove(&item.uid);
-            stats.matched += 1;
-            db.update_douyin_follow_status(&item)
-                .context("写回抖音关注状态失败")?;
-            if item.is_live
-                && item
-                    .web_rid
-                    .as_deref()
-                    .is_some_and(|rid| !rid.trim().is_empty() && rid.trim() != "0")
-            {
-                match promote(db, app, &item, saved.monitor, saved.auto_record).await {
-                    Ok(Some(_)) => stats.promoted += 1,
-                    Ok(None) => {}
-                    Err(err) => {
-                        tracing::warn!(
-                            target: "omnirec_lib::douyin_follow",
-                            uid = %item.uid,
-                            error = %err,
-                            "抖音关注转正失败，保留在关注池下一轮重试"
-                        );
-                    }
-                }
-            }
-        }
-        if remaining.is_empty() || !page.has_more {
-            break;
-        }
-        let Some(next) = page.next_cursor else {
-            break;
-        };
-        if !seen_cursors.insert(next.clone()) {
-            tracing::warn!(
-                target: "omnirec_lib::douyin_follow",
-                cursor = %next,
-                "抖音关注池检测到重复游标环路，中止本轮翻页"
-            );
-            break;
-        }
-        cursor = Some(next);
-        // 页间留一点间隔，别把 77 页在一秒内打满。
-        tokio::time::sleep(Duration::from_millis(120)).await;
-    }
-
-    tracing::info!(
-        target: "omnirec_lib::douyin_follow",
-        pending = pending_total,
-        pages = stats.pages,
-        matched = stats.matched,
-        promoted = stats.promoted,
-        remaining = remaining.len(),
-        elapsed_ms = started.elapsed().as_millis() as u64,
-        "抖音关注池扫描完成"
-    );
-    Ok(stats)
+fn non_empty_str(value: Option<&Value>) -> Option<&str> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
 }
 
-async fn promote(
-    db: &Db,
-    app: &AppHandle,
-    item: &DouyinFollow,
-    monitor: bool,
-    auto_record: bool,
-) -> anyhow::Result<Option<String>> {
-    let Some(web_rid) = item
-        .web_rid
-        .clone()
-        .filter(|value| !value.trim().is_empty() && value.trim() != "0")
-    else {
-        return Ok(None);
-    };
-    let internal_room_id = item.internal_room_id.clone();
-    let canonical_url = format!("https://live.douyin.com/{web_rid}");
-    let reference = RoomRef {
-        platform: "douyin".to_string(),
-        room_key: web_rid.clone(),
-        canonical_url: canonical_url.clone(),
-        input: canonical_url.clone(),
-    };
-    let info = DouyinAdapter
-        .room_info(&reference)
-        .await
-        .with_context(|| format!("抖音房间 {web_rid} 信息请求失败"))?;
-    if !info.is_live {
-        return Ok(None);
+fn view_stats_online(room: &Value) -> Option<u64> {
+    let stats = room.get("room_view_stats")?;
+    if stats
+        .get("is_hidden")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    match stats.get("display_value")? {
+        Value::Number(number) => number.as_u64(),
+        Value::String(text) => {
+            let text = text.trim();
+            if text.is_empty() || text.contains("隐藏") {
+                return None;
+            }
+            douyin_batch::parse_count(text)
+        }
+        _ => None,
+    }
+}
+
+fn parse_online(room: &Value) -> Option<u64> {
+    view_stats_online(room)
+        .or_else(|| {
+            room.get("user_count").and_then(|value| match value {
+                Value::Number(number) => number.as_u64(),
+                Value::String(text) => douyin_batch::parse_count(text),
+                _ => None,
+            })
+        })
+        .or_else(|| {
+            room.get("stats")
+                .and_then(|stats| douyin_batch::text(stats, &["user_count_str"]))
+                .and_then(|text| douyin_batch::parse_count(&text))
+        })
+        .or_else(|| {
+            douyin_batch::text(room, &["user_count_str"])
+                .and_then(|text| douyin_batch::parse_count(&text))
+        })
+}
+
+/// 解析 `webcast/web/feed/follow` 在播关注流。
+///
+/// 实测该接口下所有在播项的 `room.status` 均为 0（不是 2），只有 `room.status == 4`
+/// 或 `room.room_status == 2` 才代表已下播。
+pub(crate) fn parse_live_follows(root: &Value) -> Result<Vec<DouyinLiveFollow>, PlatformError> {
+    let status_code = root.get("status_code").and_then(Value::as_i64).unwrap_or(0);
+    if status_code != 0 {
+        let message = non_empty_str(root.get("status_msg"))
+            .or_else(|| non_empty_str(root.get("data").and_then(|data| data.get("prompts"))))
+            .or_else(|| non_empty_str(root.get("data").and_then(|data| data.get("message"))))
+            .unwrap_or("抖音关注在播列表请求失败")
+            .to_string();
+        return Err(PlatformError::Upstream {
+            code: status_code,
+            message,
+        });
     }
 
+    let items = match root.get("data") {
+        Some(Value::Array(items)) => items.as_slice(),
+        Some(data) => match data.get("data") {
+            Some(Value::Array(items)) => items.as_slice(),
+            _ => return Ok(Vec::new()),
+        },
+        None => return Ok(Vec::new()),
+    };
+
+    let mut seen = HashSet::new();
+    let mut lives = Vec::new();
+    for item in items {
+        if item
+            .get("is_recommend")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            != 0
+        {
+            continue;
+        }
+        let Some(room) = item.get("room").filter(|room| room.is_object()) else {
+            continue;
+        };
+        if room.get("status").and_then(Value::as_i64) == Some(4)
+            || room.get("room_status").and_then(Value::as_i64) == Some(2)
+        {
+            continue;
+        }
+        let owner = room.get("owner");
+        let Some(web_rid) = douyin_batch::non_zero_text(item, &["web_rid"])
+            .or_else(|| owner.and_then(|owner| douyin_batch::non_zero_text(owner, &["web_rid"])))
+        else {
+            continue;
+        };
+        let Some(internal_room_id) =
+            douyin_batch::non_zero_text(room, &["id_str", "id", "room_id"])
+        else {
+            continue;
+        };
+        let Some(uid) = owner
+            .and_then(|owner| douyin_batch::non_zero_text(owner, &["id_str", "uid", "id"]))
+            .or_else(|| douyin_batch::non_zero_text(room, &["owner_user_id_str", "owner_user_id"]))
+        else {
+            continue;
+        };
+        if !seen.insert(web_rid.clone()) {
+            continue;
+        }
+        let sec_uid = owner
+            .and_then(|owner| douyin_batch::text(owner, &["sec_uid"]))
+            .unwrap_or_default();
+        let uname = owner
+            .and_then(|owner| douyin_batch::text(owner, &["nickname"]))
+            .unwrap_or_default();
+        let title = douyin_batch::text(room, &["title"]).unwrap_or_default();
+        let avatar_url = owner
+            .and_then(|owner| douyin_batch::first_url(owner.get("avatar_thumb")))
+            .or_else(|| {
+                owner.and_then(|owner| douyin_batch::first_url(owner.get("avatar_medium")))
+            });
+        let cover_url = douyin_batch::first_url(room.get("cover"));
+        let area_name = douyin_batch::text(room, &["area_name"]);
+        let online = parse_online(room);
+        let started_at = room
+            .get("start_time")
+            .or_else(|| room.get("create_time"))
+            .and_then(Value::as_i64)
+            .map(douyin_batch::epoch_seconds)
+            .filter(|value| *value > 0);
+        lives.push(DouyinLiveFollow {
+            uid,
+            sec_uid,
+            web_rid,
+            internal_room_id,
+            uname,
+            title,
+            avatar_url,
+            cover_url,
+            area_name,
+            online,
+            started_at,
+        });
+    }
+    Ok(lives)
+}
+
+/// 读取当前全部正在开播的关注主播。
+pub(crate) async fn fetch_live_follows() -> Result<Vec<DouyinLiveFollow>, PlatformError> {
+    let cookie = credential::cookie_for_url(LIVE_FOLLOW_API)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| PlatformError::Upstream {
+            code: 20003,
+            message: "抖音未登录，无法读取关注在播列表".into(),
+        })?;
+    let cookie = reqwest::header::HeaderValue::from_str(&cookie)
+        .map_err(|err| PlatformError::Network(format!("抖音 Cookie 头无效：{err}")))?;
+    let response = http::client()
+        .get(LIVE_FOLLOW_API)
+        .header("User-Agent", abogus::SIGN_UA)
+        .header("Referer", LIVE_REFERER)
+        .header("Accept-Language", "zh-CN,zh;q=0.9")
+        .header(reqwest::header::COOKIE, cookie)
+        .send()
+        .await
+        .map_err(|err| PlatformError::Network(http::request_error(LIVE_FOLLOW_API, err)))?;
+
+    let status = response.status();
+    if !status.is_success() {
+        let code = status.as_u16();
+        if matches!(code, 401 | 403) {
+            return Err(PlatformError::Upstream {
+                code: code as i64,
+                message: "抖音登录态已失效，请重新登录".into(),
+            });
+        }
+        if matches!(code, 412 | 429) {
+            return Err(PlatformError::Upstream {
+                code: code as i64,
+                message: format!("抖音关注在播列表请求被限流（HTTP {code}）"),
+            });
+        }
+        return Err(PlatformError::Network(format!(
+            "{} → HTTP {code}",
+            http::redact_url(LIVE_FOLLOW_API)
+        )));
+    }
+
+    let body = response
+        .text()
+        .await
+        .map_err(|err| PlatformError::Parse(http::request_error(LIVE_FOLLOW_API, err)))?;
+    if body.trim().is_empty() {
+        return Err(PlatformError::Upstream {
+            code: 0,
+            message: "抖音关注在播列表返回空响应（Cookie 或风控校验失败）".into(),
+        });
+    }
+    let root: Value = serde_json::from_str(&body).map_err(|err| {
+        PlatformError::Parse(format!("{} → {err}", http::redact_url(LIVE_FOLLOW_API)))
+    })?;
+    parse_live_follows(&root)
+}
+
+pub(crate) fn live_follow_to_room_info(
+    live: &DouyinLiveFollow,
+    existing: Option<&RoomRecord>,
+    fallback_uname: Option<&str>,
+    fallback_avatar: Option<&str>,
+) -> RoomInfo {
+    let non_empty = |value: &str| {
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    };
+    let host_name = non_empty(&live.uname)
+        .or_else(|| {
+            existing
+                .map(|room| room.host_name.clone())
+                .filter(|value| !value.trim().is_empty())
+        })
+        .or_else(|| fallback_uname.and_then(non_empty))
+        .unwrap_or_else(|| "抖音主播".to_string());
+    let room_name = non_empty(&live.title)
+        .or_else(|| existing.map(|room| room.title.clone()))
+        .unwrap_or_default();
+    let avatar_url = live
+        .avatar_url
+        .clone()
+        .or_else(|| existing.and_then(|room| room.avatar_url.clone()))
+        .or_else(|| fallback_avatar.and_then(non_empty));
+    let cover_url = live
+        .cover_url
+        .clone()
+        .or_else(|| existing.and_then(|room| room.cover_url.clone()));
+    let area_name = live
+        .area_name
+        .clone()
+        .or_else(|| existing.and_then(|room| room.area_name.clone()));
+    let started_at = live.started_at.or_else(|| {
+        existing
+            .filter(|room| room.is_live)
+            .and_then(|room| room.started_at)
+    });
+    RoomInfo {
+        host_name,
+        room_name,
+        avatar_url,
+        cover_url,
+        area_name,
+        is_live: true,
+        started_at,
+        online: live.online,
+        stable_id: Some(live.web_rid.clone()),
+        extra: serde_json::json!({
+            "roomId": live.internal_room_id,
+            "shortId": live.web_rid,
+            "uid": live.uid,
+            "secUid": live.sec_uid,
+            "liveStatus": 1,
+            "videoLoop": false,
+        }),
+    }
+}
+
+/// 零额外 HTTP 请求地把在播关注转为正式房间（纯 DB 部分，便于单测）。
+pub(crate) fn promote_live_in_db(
+    db: &Db,
+    live: &DouyinLiveFollow,
+    pending: &DouyinFollow,
+) -> anyhow::Result<Option<(String, RoomInfo)>> {
+    let info = live_follow_to_room_info(
+        live,
+        None,
+        Some(pending.uname.as_str()),
+        pending.avatar_url.as_deref(),
+    );
+    let mut updated = pending.clone();
+    if !live.sec_uid.trim().is_empty() {
+        updated.sec_uid = live.sec_uid.clone();
+    }
+    if !live.uname.trim().is_empty() {
+        updated.uname = live.uname.clone();
+    }
+    updated.avatar_url = live
+        .avatar_url
+        .clone()
+        .or_else(|| pending.avatar_url.clone());
+    updated.web_rid = Some(live.web_rid.clone());
+    updated.internal_room_id = Some(live.internal_room_id.clone());
+    updated.is_live = true;
+    updated.title = live.title.clone();
+    updated.cover_url = live.cover_url.clone();
+    updated.area_name = live.area_name.clone();
+    updated.online = live.online;
+    updated.started_at = live.started_at;
+    db.update_douyin_follow_status(&updated)?;
+
     let now = now_ts();
+    let canonical_url = format!("https://live.douyin.com/{}", live.web_rid);
     let draft = RoomRecord {
         id: uuid::Uuid::new_v4().to_string(),
         platform: "douyin".to_string(),
-        room_key: web_rid.clone(),
+        room_key: live.web_rid.clone(),
         canonical_url: canonical_url.clone(),
         title: info.room_name.clone(),
         host_name: info.host_name.clone(),
@@ -474,10 +639,10 @@ async fn promote(
         is_live: true,
         started_at: info.started_at,
         online: info.online,
-        auto_record,
-        monitor_paused: !monitor,
+        auto_record: pending.auto_record,
+        monitor_paused: !pending.monitor,
         record_qn: 0,
-        view_qn: 0,
+        view_qn: promoted_view_qn(db),
         record_line: None,
         last_checked_at: Some(now),
         last_session_id: None,
@@ -498,125 +663,42 @@ async fn promote(
         notify_error: None,
         created_at: now,
         updated_at: now,
-        platform_uid: Some(item.uid.clone()),
+        platform_uid: Some(live.uid.clone()),
         batch_follow: true,
-        internal_room_id,
+        internal_room_id: Some(live.internal_room_id.clone()),
     };
-    let Some(room_id) = db.promote_douyin_follow(&item.uid, draft, &info)? else {
+    let Some(room_id) = db.promote_douyin_follow(&pending.uid, draft, &info)? else {
+        return Ok(None);
+    };
+    Ok(Some((room_id, info)))
+}
+
+/// 把一条待转正的关注同步为正式房间，并通知前端刷新房间列表。
+pub(crate) fn promote_live(
+    db: &Db,
+    app: &AppHandle,
+    live: &DouyinLiveFollow,
+    pending: &DouyinFollow,
+) -> anyhow::Result<Option<(String, RoomInfo)>> {
+    let Some((room_id, info)) = promote_live_in_db(db, live, pending)? else {
         return Ok(None);
     };
     let _ = app.emit(EVENT_ROOMS_CHANGED, ());
     tracing::info!(
         target: "omnirec_lib::douyin_follow",
-        uid = %item.uid,
-        room = %web_rid,
+        uid = %pending.uid,
+        room = %live.web_rid,
         room_id = %room_id,
-        auto_record,
-        monitor,
+        auto_record = pending.auto_record,
+        monitor = pending.monitor,
         "抖音关注开播，已转成正式房间"
     );
-    Ok(Some(room_id))
+    Ok(Some((room_id, info)))
 }
 
-fn pool_interval_from_secs(secs: u32) -> Option<Duration> {
-    (secs > 0).then(|| Duration::from_secs(secs as u64))
-}
-
-fn pool_interval(db: &Db) -> Option<Duration> {
-    pool_interval_from_secs(crate::settings::load(db).monitor_interval_sec)
-}
-
-/// 首次检查最多等 25 秒；监控间隔更短时按用户的间隔来。
-fn pool_first_delay(interval: Duration) -> Duration {
-    interval.min(POOL_STARTUP_MAX)
-}
-
-/// 关注池扫描连续失败时按 2x 指数退避，最高不超过 15 分钟，避免限流期反复高频刷接口。
-fn pool_error_backoff(base: Duration, consecutive_errors: u32) -> Duration {
-    const MAX_BACKOFF: Duration = Duration::from_secs(15 * 60);
-    let shift = consecutive_errors.min(4);
-    let factor = 1u32 << shift;
-    base.saturating_mul(factor).min(MAX_BACKOFF).max(base)
-}
-
-/// 关注池后台循环：启动后先检查一次，之后跟随「监控检测间隔」。
-/// 间隔为 0（关闭自动检测）时暂停检查，改回正数后重新开始。
-pub async fn pool_loop(db: std::sync::Arc<Db>, app: AppHandle) {
-    let mut interval = pool_interval(&db);
-    let mut next_at = interval.map(|delay| Instant::now() + pool_first_delay(delay));
-    let mut consecutive_errors = 0u32;
-    match interval {
-        Some(delay) => tracing::info!(
-            target: "omnirec_lib::douyin_follow",
-            interval_sec = delay.as_secs(),
-            "抖音关注池后台检查已启动"
-        ),
-        None => tracing::info!(
-            target: "omnirec_lib::douyin_follow",
-            "监控检测已关闭，抖音关注池暂停检查"
-        ),
-    }
-    let mut settings_at = Instant::now();
-    loop {
-        if settings_at.elapsed() >= POOL_TICK {
-            let next = pool_interval(&db);
-            if next != interval {
-                match next {
-                    Some(delay) => {
-                        tracing::info!(
-                            target: "omnirec_lib::douyin_follow",
-                            interval_sec = delay.as_secs(),
-                            "抖音关注池检查间隔已更新"
-                        );
-                        next_at = Some(Instant::now() + delay);
-                    }
-                    None => {
-                        tracing::info!(
-                            target: "omnirec_lib::douyin_follow",
-                            "监控检测已关闭，抖音关注池暂停检查"
-                        );
-                        next_at = None;
-                    }
-                }
-                interval = next;
-            }
-            settings_at = Instant::now();
-        }
-        let mut sleep_for = POOL_TICK;
-        if let Some(delay) = interval {
-            let now = Instant::now();
-            let due = next_at.is_none_or(|at| now >= at);
-            if due {
-                let backoff_delay = match refresh_pool(&db, &app).await {
-                    Ok(_) => {
-                        consecutive_errors = 0;
-                        delay
-                    }
-                    Err(err) => {
-                        consecutive_errors = consecutive_errors.saturating_add(1);
-                        let backed_off = pool_error_backoff(delay, consecutive_errors);
-                        tracing::warn!(
-                            target: "omnirec_lib::douyin_follow",
-                            error = %err,
-                            consecutive_errors,
-                            next_retry_secs = backed_off.as_secs(),
-                            "抖音关注池扫描失败，已启用退避重试"
-                        );
-                        backed_off
-                    }
-                };
-                next_at = Some(Instant::now() + backoff_delay);
-            }
-            // 睡到下一个拍点，而不是固定 2 秒一跳：5 秒间隔不能被量化成 6 秒。
-            if let Some(at) = next_at {
-                let now = Instant::now();
-                if at > now {
-                    sleep_for = (at - now).min(POOL_TICK);
-                }
-            }
-        }
-        tokio::time::sleep(sleep_for).await;
-    }
+/// 转正房间继承用户在设置里配置的全局默认观看画质，而不是硬编码 0。
+fn promoted_view_qn(db: &Db) -> u32 {
+    crate::settings::load(db).default_view_qn
 }
 
 #[cfg(test)]
@@ -767,65 +849,308 @@ mod tests {
         assert!(err.to_string().contains("登录态失效"));
     }
 
-    #[test]
-    fn pool_interval_follows_monitor_setting_and_zero_disables() {
-        assert_eq!(pool_interval_from_secs(0), None);
-        assert_eq!(pool_interval_from_secs(45), Some(Duration::from_secs(45)));
-        assert_eq!(
-            pool_interval_from_secs(3600),
-            Some(Duration::from_secs(3600))
-        );
-    }
-
-    #[test]
-    fn filters_zero_web_rid_and_backs_off_pool_errors_with_cap() {
-        let root = serde_json::json!({
-            "status_code": 0,
-            "data": {
-                "followings": [{
-                    "uid": "456",
-                    "sec_uid": "MS4wLjAB456",
-                    "nickname": "零短号主播",
-                    "live_status": 1,
-                    "room_id": "7708405304424041099",
-                    "room_data": "{\"id_str\":\"7708405304424041099\",\"status\":2,\"owner\":{\"short_id\":0,\"web_rid\":\"0\"}}"
-                }],
-                "has_more": false
+    fn live_item(web_rid: &str, uid: &str, room_id: &str) -> Value {
+        serde_json::json!({
+            "is_recommend": 0,
+            "web_rid": web_rid,
+            "room": {
+                "id_str": room_id,
+                "status": 0,
+                "title": "直播标题",
+                "room_view_stats": { "display_value": "1.2万" },
+                "start_time": 1_700_000_000,
+                "owner": {
+                    "id_str": uid,
+                    "sec_uid": "MS4wLjAB-live",
+                    "nickname": "在播主播",
+                    "avatar_thumb": { "url_list": ["https://example.com/a.jpg"] }
+                },
+                "cover": { "url_list": ["https://example.com/c.jpg"] }
             }
-        });
-        let page = parse_follow_page(&root, None).expect("解析");
-        assert_eq!(page.items.len(), 1);
-        assert!(
-            page.items[0].web_rid.is_none(),
-            "\"0\" 不得被当成有效 web_rid 写入关注池"
-        );
+        })
+    }
+
+    fn live_root(items: Vec<Value>) -> Value {
+        serde_json::json!({
+            "status_code": 0,
+            "data": { "data": items }
+        })
+    }
+
+    #[test]
+    fn parses_live_follow_feed_with_status_zero_and_view_stats() {
+        let root = live_root(vec![live_item(
+            "938611933111",
+            "3250618555442916",
+            "7708331906513767187",
+        )]);
+        let lives = parse_live_follows(&root).expect("解析");
+        assert_eq!(lives.len(), 1);
+        let live = &lives[0];
+        assert_eq!(live.uid, "3250618555442916");
+        assert_eq!(live.web_rid, "938611933111");
+        assert_eq!(live.internal_room_id, "7708331906513767187");
+        assert_eq!(live.uname, "在播主播");
+        assert_eq!(live.title, "直播标题");
+        assert_eq!(live.sec_uid, "MS4wLjAB-live");
+        assert_eq!(live.online, Some(12_000));
+        assert_eq!(live.started_at, Some(1_700_000_000));
         assert_eq!(
-            pool_error_backoff(Duration::from_secs(30), 1),
-            Duration::from_secs(60)
+            live.avatar_url.as_deref(),
+            Some("https://example.com/a.jpg")
         );
+        assert_eq!(live.cover_url.as_deref(), Some("https://example.com/c.jpg"));
         assert_eq!(
-            pool_error_backoff(Duration::from_secs(30), 2),
-            Duration::from_secs(120)
-        );
-        assert_eq!(
-            pool_error_backoff(Duration::from_secs(600), 4),
-            Duration::from_secs(15 * 60)
+            live_follow_to_room_info(live, None, None, None)
+                .stable_id
+                .as_deref(),
+            Some("938611933111")
         );
     }
 
     #[test]
-    fn pool_first_scan_caps_long_intervals() {
+    fn live_follow_feed_filters_recommendations_ended_and_malformed_items() {
+        let mut recommend = live_item("111111111111", "u1", "r1");
+        recommend["is_recommend"] = serde_json::json!(1);
+        let mut ended = live_item("222222222222", "u2", "r2");
+        ended["room"]["status"] = serde_json::json!(4);
+        let mut offline = live_item("333333333333", "u3", "r3");
+        offline["room"]["room_status"] = serde_json::json!(2);
+        let zero_rid = live_item("0", "u4", "r4");
+        let mut missing_room_id = live_item("555555555555", "u5", "r5");
+        missing_room_id["room"]
+            .as_object_mut()
+            .unwrap()
+            .remove("id_str");
+        let mut missing_owner_id = live_item("666666666666", "u6", "r6");
+        missing_owner_id["room"]["owner"]
+            .as_object_mut()
+            .unwrap()
+            .remove("id_str");
+        let duplicate = live_item("777777777777", "u7", "r7");
+        let duplicate_again = live_item("777777777777", "u8", "r8");
+
+        let root = live_root(vec![
+            recommend,
+            ended,
+            offline,
+            zero_rid,
+            missing_room_id,
+            missing_owner_id,
+            duplicate,
+            duplicate_again,
+        ]);
+        let lives = parse_live_follows(&root).expect("解析");
+        assert_eq!(lives.len(), 1);
+        assert_eq!(lives[0].web_rid, "777777777777");
+        assert_eq!(lives[0].uid, "u7");
+    }
+
+    #[test]
+    fn live_follow_feed_null_or_empty_means_nobody_live() {
+        let null_root = serde_json::json!({
+            "status_code": 0,
+            "data": { "data": null }
+        });
+        assert!(parse_live_follows(&null_root).expect("解析").is_empty());
+        let empty_root = live_root(vec![]);
+        assert!(parse_live_follows(&empty_root).expect("解析").is_empty());
+    }
+
+    #[test]
+    fn live_follow_feed_auth_and_risk_errors_are_classified() {
+        let unauthorized = serde_json::json!({
+            "data": {
+                "message": "User doesn't login",
+                "prompts": "请登录后进入直播间"
+            },
+            "extra": { "now": 1_700_000_000_000i64 },
+            "status_code": 20003
+        });
+        let err = parse_live_follows(&unauthorized).expect_err("应报登录失效");
+        assert!(err.is_auth_expired(), "{err}");
+        assert!(!err.is_risk_blocked(), "{err}");
+        assert!(err.to_string().contains("请登录后进入直播间"));
+
+        let blocked = serde_json::json!({
+            "status_code": 10011,
+            "data": { "message": "blocked" }
+        });
+        let err = parse_live_follows(&blocked).expect_err("应报风控");
+        assert!(err.is_risk_blocked(), "{err}");
+        assert!(!err.is_auth_expired(), "{err}");
+    }
+
+    #[test]
+    fn promoted_room_inherits_configured_default_view_qn() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Db::open(&root.path().join("omnirec.db")).unwrap();
+        assert_eq!(promoted_view_qn(&db), 0);
+        db.set_setting("view.default_qn", "40000").unwrap();
         assert_eq!(
-            pool_first_delay(Duration::from_secs(5)),
-            Duration::from_secs(5)
+            promoted_view_qn(&db),
+            40_000,
+            "关注池转正房间必须继承用户设置的 default_view_qn"
         );
+    }
+
+    fn pending_follow(uid: &str, monitor: bool, auto_record: bool) -> DouyinFollow {
+        DouyinFollow {
+            uid: uid.to_string(),
+            sec_uid: format!("sec-{uid}"),
+            uname: format!("主播-{uid}"),
+            avatar_url: Some("https://example.com/fallback.jpg".into()),
+            is_live: false,
+            web_rid: None,
+            internal_room_id: None,
+            title: String::new(),
+            cover_url: None,
+            area_name: None,
+            online: None,
+            started_at: None,
+            in_pool: true,
+            monitor,
+            auto_record,
+            promoted_room_id: None,
+        }
+    }
+
+    fn live_follow(uid: &str, web_rid: &str, room_id: &str) -> DouyinLiveFollow {
+        DouyinLiveFollow {
+            uid: uid.to_string(),
+            sec_uid: format!("sec-{uid}"),
+            web_rid: web_rid.to_string(),
+            internal_room_id: room_id.to_string(),
+            uname: format!("在播-{uid}"),
+            title: "正在直播".into(),
+            avatar_url: Some("https://example.com/a.jpg".into()),
+            cover_url: Some("https://example.com/c.jpg".into()),
+            area_name: None,
+            online: Some(123),
+            started_at: Some(1_700_000_000),
+        }
+    }
+
+    #[test]
+    fn promote_live_creates_room_and_marks_follow_promoted() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Db::open(&root.path().join("omnirec.db")).unwrap();
+        db.set_setting("view.default_qn", "40000").unwrap();
+        let pending = pending_follow("u-1", true, true);
+        db.upsert_douyin_follow(&pending, true, true).unwrap();
+
+        let live = live_follow("u-1", "938611933111", "7708331906513767187");
+        let (room_id, info) = promote_live_in_db(&db, &live, &pending)
+            .unwrap()
+            .expect("应转正");
+        assert_eq!(info.host_name, "在播-u-1");
+        assert!(info.is_live);
+        assert_eq!(info.stable_id.as_deref(), Some("938611933111"));
+        let room = db.get_room(&room_id).unwrap().expect("房间应存在");
+        assert_eq!(room.platform, "douyin");
+        assert_eq!(room.room_key, "938611933111");
+        assert!(room.batch_follow);
+        assert_eq!(room.platform_uid.as_deref(), Some("u-1"));
         assert_eq!(
-            pool_first_delay(Duration::from_secs(30)),
-            Duration::from_secs(25)
+            room.internal_room_id.as_deref(),
+            Some("7708331906513767187")
         );
+        assert_eq!(room.view_qn, 40_000);
+        assert!(room.auto_record);
+        assert!(!room.monitor_paused);
+        assert_eq!(db.pending_douyin_follows().unwrap().len(), 0);
+        let follows = db.list_douyin_follows().unwrap();
         assert_eq!(
-            pool_first_delay(Duration::from_secs(3600)),
-            Duration::from_secs(25)
+            follows[0].promoted_room_id.as_deref(),
+            Some(room_id.as_str())
         );
+        assert!(follows[0].is_live);
+        assert_eq!(follows[0].web_rid.as_deref(), Some("938611933111"));
+    }
+
+    #[test]
+    fn promote_live_merges_into_existing_manual_room_preserving_rules() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Db::open(&root.path().join("omnirec.db")).unwrap();
+        let manual_info = RoomInfo {
+            host_name: "手动主播".into(),
+            room_name: "离线标题".into(),
+            avatar_url: None,
+            cover_url: None,
+            area_name: None,
+            is_live: false,
+            started_at: None,
+            online: None,
+            stable_id: Some("938611933111".into()),
+            extra: serde_json::Value::Null,
+        };
+        let now = now_ts();
+        let manual = RoomRecord {
+            id: "manual-room".into(),
+            platform: "douyin".into(),
+            room_key: "938611933111".into(),
+            canonical_url: "https://live.douyin.com/938611933111".into(),
+            title: "手动标题".into(),
+            host_name: "手动主播".into(),
+            avatar_url: None,
+            cover_url: None,
+            area_name: None,
+            is_live: false,
+            started_at: None,
+            online: None,
+            auto_record: false,
+            monitor_paused: true,
+            record_qn: 0,
+            view_qn: 25_000,
+            record_line: None,
+            last_checked_at: None,
+            last_session_id: None,
+            last_session_started_at: None,
+            last_session_duration_ms: 0,
+            last_session_status: None,
+            last_session_reason: None,
+            last_session_file_size: 0,
+            last_session_quality: None,
+            removed_at: None,
+            note: "我的备注".into(),
+            tags: "tag".into(),
+            title_include: None,
+            title_exclude: None,
+            split_max_duration_sec: None,
+            split_max_size_mb: None,
+            notify_live: None,
+            notify_error: None,
+            created_at: now,
+            updated_at: now,
+            platform_uid: None,
+            batch_follow: false,
+            internal_room_id: None,
+        };
+        db.insert_room(&manual, &manual_info).unwrap();
+        db.exec_batch_for_test(
+            "UPDATE room SET note = '我的备注', tags = 'tag' WHERE id = 'manual-room'",
+        )
+        .unwrap();
+
+        let pending = pending_follow("u-1", true, true);
+        db.upsert_douyin_follow(&pending, true, true).unwrap();
+        let live = live_follow("u-1", "938611933111", "7708331906513767187");
+        let (room_id, _info) = promote_live_in_db(&db, &live, &pending)
+            .unwrap()
+            .expect("应合并到已有房间");
+        assert_eq!(room_id, "manual-room");
+        let rooms = db.list_rooms().unwrap();
+        assert_eq!(rooms.len(), 1, "不得产生重复房间");
+        let room = &rooms[0];
+        assert!(room.batch_follow, "手动房应升级为关注批量房");
+        assert_eq!(room.platform_uid.as_deref(), Some("u-1"));
+        assert_eq!(
+            room.internal_room_id.as_deref(),
+            Some("7708331906513767187")
+        );
+        assert!(!room.auto_record, "保留原有自动录制规则");
+        assert!(room.monitor_paused, "保留原有暂停监控设置");
+        assert_eq!(room.view_qn, 25_000, "保留原有观看画质");
+        assert_eq!(room.note, "我的备注", "保留原有备注");
     }
 }
