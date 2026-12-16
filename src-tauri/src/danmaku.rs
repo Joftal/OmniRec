@@ -570,6 +570,88 @@ struct DanmuSession {
     buvid: String,
 }
 
+/// B 站弹幕连接状态机：记录缓存会话、失败计数、认证拒绝次数与凭据指纹。
+///
+/// 连续 op=8 认证被拒时临时回退匿名，避免 Cookie 已在外部失效但巡检尚未
+/// 标成 expired 的空窗期里反复撞墙；凭据变化后自动恢复登录态。
+struct BiliSessionState {
+    session: Option<DanmuSession>,
+    failures: u32,
+    auth_rejections: u32,
+    cred_fingerprint: Option<String>,
+}
+
+impl BiliSessionState {
+    fn new() -> Self {
+        Self {
+            session: None,
+            failures: 0,
+            auth_rejections: 0,
+            cred_fingerprint: None,
+        }
+    }
+
+    fn sync_credential(&mut self, next_fp: Option<String>) -> bool {
+        if self.cred_fingerprint != next_fp {
+            self.session = None;
+            self.failures = 0;
+            self.auth_rejections = 0;
+            self.cred_fingerprint = next_fp;
+            return true;
+        }
+        false
+    }
+
+    /// 连续被拒 2 次后临时跳过登录态，改走匿名弹幕连接。
+    fn prefer_authed(&self) -> bool {
+        self.auth_rejections < 2
+    }
+
+    /// op=8 返回 code=0 时调用；匿名兜底连接成功不能清零认证拒绝计数，
+    /// 否则下一次普通断流又会切回同一个已失效的旧 Cookie 反复撞墙。
+    fn note_auth_ok(&mut self, authed_session: bool) {
+        self.failures = 0;
+        if authed_session {
+            self.auth_rejections = 0;
+        }
+    }
+
+    fn note_failure(&mut self, err: &str) {
+        if should_invalidate_token(err) {
+            self.session = None;
+            self.failures = 0;
+            self.auth_rejections = self.auth_rejections.saturating_add(1);
+            return;
+        }
+        self.failures += 1;
+        if self.failures >= TOKEN_FAILURES {
+            self.session = None;
+            self.failures = 0;
+        }
+    }
+}
+
+/// 计算 B 站 Cookie 的 SHA-256 指纹；未登录、已过期或 Cookie 为空时返回 None。
+/// 指纹只用于检测凭据变化，绝不包含或记录原始 Cookie。
+fn bilibili_cred_fingerprint() -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
+    if !crate::credential::is_ok("bilibili") {
+        return None;
+    }
+    let cookie = crate::credential::get("bilibili")?;
+    if cookie.trim().is_empty() {
+        return None;
+    }
+    let digest = Sha256::digest(cookie.as_bytes());
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Some(hex)
+}
+
 #[derive(Deserialize)]
 struct Envelope<T> {
     code: i64,
@@ -694,7 +776,7 @@ async fn sign_url(raw: &str) -> Result<String, String> {
     Ok(format!("{signed}?{query}&w_rid={signature}"))
 }
 
-async fn fetch_session(room_key: &str) -> Result<DanmuSession, String> {
+async fn fetch_session(room_key: &str, prefer_authed: bool) -> Result<DanmuSession, String> {
     let init_url = format!("{API}/room/v1/Room/room_init?id={room_key}");
     let init: Envelope<RoomInitData> = http::get_json_anon(&init_url, REFERER, &[])
         .await
@@ -713,7 +795,7 @@ async fn fetch_session(room_key: &str) -> Result<DanmuSession, String> {
     // 再带上同一个 uid/buvid；WS 握手本身不需要 Cookie。
     // 过期 Cookie 仍能被 getDanmuInfo 换到 token，但 WS 认证后会被服务端
     // 立刻重置，形成每 30 秒重连一次的循环。状态为 expired 时直接走匿名。
-    if crate::credential::is_ok("bilibili") {
+    if prefer_authed && crate::credential::is_ok("bilibili") {
         if let Some(cookie) = crate::credential::get("bilibili") {
             if let Some(uid) = uid_from_cookie(&cookie) {
                 // 扫码登录写回的 Cookie 不一定带 buvid3；没有就向 B 站申请一个
@@ -744,7 +826,11 @@ async fn fetch_session(room_key: &str) -> Result<DanmuSession, String> {
             }
         }
     } else if crate::credential::get("bilibili").is_some() {
-        tracing::debug!("B 站登录态已过期，弹幕使用匿名连接");
+        if prefer_authed {
+            tracing::debug!("B 站登录态已过期，弹幕使用匿名连接");
+        } else {
+            tracing::debug!("B 站连续认证被拒，临时使用匿名弹幕连接");
+        }
     }
 
     // 匿名主接口：网页版 getDanmuInfo（需要 WBI 签名）。风控命中时会返回 -352，
@@ -941,17 +1027,22 @@ async fn run_room(app: AppHandle, conn: Arc<RoomConn>) {
         return;
     }
 
-    let mut session: Option<DanmuSession> = None;
-    let mut failures = 0u32;
+    let mut state = BiliSessionState::new();
     let mut backoff = Duration::from_secs(1);
 
     loop {
         if conn.closed.load(Ordering::SeqCst) {
             break;
         }
-        if session.is_none() {
-            match fetch_session(&conn.room.room_key).await {
-                Ok(found) => session = Some(found),
+        if state.sync_credential(bilibili_cred_fingerprint()) {
+            tracing::debug!(
+                room = %conn.room.room_key,
+                "检测到 B 站凭据变更，将刷新弹幕会话"
+            );
+        }
+        if state.session.is_none() {
+            match fetch_session(&conn.room.room_key, state.prefer_authed()).await {
+                Ok(found) => state.session = Some(found),
                 Err(err) => {
                     tracing::warn!(
                         room = %conn.room.room_key,
@@ -966,18 +1057,34 @@ async fn run_room(app: AppHandle, conn: Arc<RoomConn>) {
             }
         }
 
-        let current = session.as_ref().expect("刚赋值过").clone();
-        match run_once(&app, &conn, &current, &mut backoff).await {
+        let current = state.session.as_ref().expect("刚赋值过").clone();
+        match run_once(&app, &conn, &current, &mut backoff, &mut state).await {
             Ok(()) => break,
             Err(err) => {
-                tracing::warn!(room = %conn.room.room_key, %err, failures, "弹幕连接中断");
-                if should_invalidate_token(&err) {
-                    tracing::info!(
-                        room = %conn.room.room_key,
-                        "弹幕认证被拒，立即作废当前 token，下次重连重新申请"
-                    );
+                tracing::warn!(
+                    room = %conn.room.room_key,
+                    %err,
+                    failures = state.failures,
+                    auth_rejections = state.auth_rejections,
+                    "弹幕连接中断"
+                );
+                let auth_rejected = should_invalidate_token(&err);
+                state.note_failure(&err);
+                if auth_rejected {
+                    if state.auth_rejections >= 2 {
+                        tracing::warn!(
+                            room = %conn.room.room_key,
+                            auth_rejections = state.auth_rejections,
+                            "B 站弹幕连续认证被拒，临时回退匿名连接，待凭据更新后自动恢复登录态"
+                        );
+                    } else {
+                        tracing::info!(
+                            room = %conn.room.room_key,
+                            auth_rejections = state.auth_rejections,
+                            "B 站弹幕认证被拒，立即作废当前 token，下次重连重新申请登录态"
+                        );
+                    }
                 }
-                note_connection_failure(&mut session, &mut failures, &err);
                 conn.set_error(err);
                 sleep_interruptible(&conn, retry_delay(backoff, &conn.room.room_key)).await;
                 backoff = (backoff * 2).min(RETRY_MAX);
@@ -1003,19 +1110,6 @@ fn auth_code_result(code: i64) -> Result<(), String> {
         Err(format!(
             "{AUTH_REJECTED_PREFIX}（code={code}），token 可能已过期"
         ))
-    }
-}
-
-fn note_connection_failure(session: &mut Option<DanmuSession>, failures: &mut u32, err: &str) {
-    if should_invalidate_token(err) {
-        *session = None;
-        *failures = 0;
-        return;
-    }
-    *failures += 1;
-    if *failures >= TOKEN_FAILURES {
-        *session = None;
-        *failures = 0;
     }
 }
 
@@ -1046,9 +1140,10 @@ async fn run_once(
     conn: &Arc<RoomConn>,
     session: &DanmuSession,
     backoff: &mut Duration,
+    state: &mut BiliSessionState,
 ) -> Result<(), String> {
     let mut batch: Vec<DanmakuMessage> = Vec::new();
-    let result = run_once_inner(app, conn, session, backoff, &mut batch).await;
+    let result = run_once_inner(app, conn, session, backoff, &mut batch, state).await;
     // 任何退出路径（认证失败、服务端关闭、假死、主动 release）都先把
     // 最后一批已经解析出来的消息发给前端，避免 UI 丢掉最后 200ms 的弹幕。
     flush(app, conn, &mut batch);
@@ -1061,6 +1156,7 @@ async fn run_once_inner(
     session: &DanmuSession,
     backoff: &mut Duration,
     batch: &mut Vec<DanmakuMessage>,
+    state: &mut BiliSessionState,
 ) -> Result<(), String> {
     let mut ws = connect(session).await?;
     send_packet(&mut ws, 7, &auth_body(session)).await?;
@@ -1098,6 +1194,7 @@ async fn run_once_inner(
                         if let Some(code) = outcome.auth {
                             tracing::debug!(code, "弹幕认证回复");
                             auth_code_result(code)?;
+                            state.note_auth_ok(session.uid > 0);
                             *backoff = Duration::from_secs(1);
                         }
                         for message in outcome.messages {
@@ -1910,33 +2007,113 @@ mod tests {
         assert!(err.contains("弹幕认证被拒"));
         assert!(err.contains("code=-101"));
 
-        let mut session = Some(DanmuSession {
+        let mut state = BiliSessionState::new();
+        state.session = Some(DanmuSession {
             token: "old-token".into(),
             hosts: Vec::new(),
             room_id: 1,
             uid: 0,
             buvid: String::new(),
         });
-        let mut failures = 0u32;
-        note_connection_failure(&mut session, &mut failures, &err);
-        assert!(session.is_none(), "鉴权被拒后必须立即丢弃失效 token");
-        assert_eq!(failures, 0, "鉴权失败不应继续累计普通失败次数");
+        state.note_failure(&err);
+        assert!(state.session.is_none(), "鉴权被拒后必须立即丢弃失效 token");
+        assert_eq!(state.failures, 0, "鉴权失败不应继续累计普通失败次数");
+        assert_eq!(state.auth_rejections, 1);
 
         // code=0 是成功回包，不作废 token。
         let ok = auth_code_result(0);
         assert!(ok.is_ok());
         assert!(!should_invalidate_token("普通断流"));
-        let mut session = Some(DanmuSession {
+        let mut state = BiliSessionState::new();
+        state.session = Some(DanmuSession {
             token: "token".into(),
             hosts: Vec::new(),
             room_id: 1,
             uid: 0,
             buvid: String::new(),
         });
-        let mut failures = 0u32;
-        note_connection_failure(&mut session, &mut failures, "普通断流");
-        assert!(session.is_some());
-        assert_eq!(failures, 1);
+        state.note_failure("普通断流");
+        assert!(state.session.is_some());
+        assert_eq!(state.failures, 1);
+    }
+
+    fn test_bili_session(uid: u64) -> DanmuSession {
+        DanmuSession {
+            token: format!("token-{uid}"),
+            hosts: Vec::new(),
+            room_id: 1,
+            uid,
+            buvid: String::new(),
+        }
+    }
+
+    #[test]
+    fn bili_consecutive_auth_rejections_fallback_to_anonymous_until_credential_changes() {
+        let auth_err = format!("{AUTH_REJECTED_PREFIX}（code=-101），token 可能已过期");
+        let mut state = BiliSessionState::new();
+        assert!(state.prefer_authed(), "初始应优先申请登录态 token");
+
+        // 第 1 次 op=8 被拒：作废当前 token，但仍再给一次新登录态 token 机会。
+        state.session = Some(test_bili_session(42));
+        state.note_failure(&auth_err);
+        assert!(state.session.is_none());
+        assert!(state.prefer_authed());
+        assert_eq!(state.auth_rejections, 1);
+
+        // 连续第 2 次被拒：高度疑似 Cookie 外部失效，回退匿名弹幕连接。
+        state.session = Some(test_bili_session(42));
+        state.note_failure(&auth_err);
+        assert!(state.session.is_none());
+        assert!(!state.prefer_authed());
+        assert_eq!(state.auth_rejections, 2);
+
+        // 匿名连接成功不能清零认证拒绝计数，避免下次普通断流又切回坏 Cookie。
+        state.note_auth_ok(false);
+        assert!(!state.prefer_authed());
+        assert_eq!(state.auth_rejections, 2);
+
+        // 用户重新扫码或换号：指纹变化立即刷新会话并恢复登录态。
+        assert!(state.sync_credential(Some("new-fp".into())));
+        assert!(state.session.is_none());
+        assert_eq!(state.auth_rejections, 0);
+        assert_eq!(state.failures, 0);
+        assert!(state.prefer_authed());
+        assert!(!state.sync_credential(Some("new-fp".into())));
+
+        // 登录态连接成功（uid > 0）才清零认证拒绝计数。
+        state.note_failure(&auth_err);
+        assert_eq!(state.auth_rejections, 1);
+        state.session = Some(test_bili_session(42));
+        state.note_auth_ok(true);
+        assert_eq!(state.auth_rejections, 0);
+        assert_eq!(state.failures, 0);
+    }
+
+    #[test]
+    fn bili_credential_change_invalidates_cached_session_on_ordinary_reconnect() {
+        let mut state = BiliSessionState::new();
+        assert!(state.sync_credential(Some("old-fp".into())));
+        state.session = Some(test_bili_session(42));
+
+        // 普通断流一次不清缓存会话，仍可复用原 token。
+        state.note_failure("弹幕连接被服务端关闭");
+        assert!(state.session.is_some());
+        assert_eq!(state.failures, 1);
+
+        // 换号（新指纹）或退出/过期（None）都必须立刻刷新会话。
+        assert!(state.sync_credential(Some("new-fp".into())));
+        assert!(state.session.is_none());
+        assert_eq!(state.failures, 0);
+        assert_eq!(state.auth_rejections, 0);
+
+        state.session = Some(test_bili_session(7));
+        state.note_failure("弹幕连接结束");
+        assert!(state.session.is_some());
+        assert_eq!(state.failures, 1);
+        assert!(state.sync_credential(None));
+        assert!(state.session.is_none());
+        assert_eq!(state.failures, 0);
+        assert_eq!(state.auth_rejections, 0);
     }
 
     fn record_message(kind: &str) -> DanmakuMessage {
@@ -2386,7 +2563,7 @@ mod tests {
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(15);
-        let session = match fetch_session(&room).await {
+        let session = match fetch_session(&room, true).await {
             Ok(session) => session,
             Err(err) => panic!("fetch_session 失败：{err}"),
         };

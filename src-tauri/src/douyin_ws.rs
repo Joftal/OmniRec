@@ -196,8 +196,44 @@ pub async fn open(room_key: &str) -> Result<Stream, String> {
     // 登录态会让弹幕接口返回更完整的事件（尤其是礼物/进场），但 WS 只连
     // douyin.com，不会把 Cookie 带到 CDN。
     let saved = crate::credential::cookie_for_url(&page_url).unwrap_or_default();
+    let room = web_rid.clone();
+    open_with_anon_fallback(&web_rid, saved, move |cookie| {
+        let room = room.clone();
+        async move { open_resolved(&room, cookie).await }
+    })
+    .await
+}
+
+/// 优先用带 Cookie 的连接；失败时当场回退纯匿名 ttwid 重试一次。
+async fn open_with_anon_fallback<T, F, Fut>(
+    web_rid: &str,
+    saved_cookie: String,
+    attempt: F,
+) -> Result<T, String>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    if saved_cookie.trim().is_empty() {
+        return attempt(String::new()).await;
+    }
+    match attempt(saved_cookie).await {
+        Ok(value) => Ok(value),
+        Err(err) => {
+            tracing::warn!(
+                room = %web_rid,
+                %err,
+                "抖音带 Cookie 连接弹幕失败，回退匿名重试"
+            );
+            attempt(String::new()).await
+        }
+    }
+}
+
+async fn open_resolved(web_rid: &str, saved_cookie: String) -> Result<Stream, String> {
+    let page_url = format!("{HOME}/{web_rid}");
     // 无论匿名还是已登录 Cookie 缺 ttwid，都自动补齐匿名 ttwid 避免触发风控拦截。
-    let base = crate::platform::douyin::ensure_ttwid_cookie(&saved).await;
+    let base = crate::platform::douyin::ensure_ttwid_cookie(&saved_cookie).await;
     let mut page_request = http::client()
         .get(&page_url)
         .header("User-Agent", UA)
@@ -223,18 +259,15 @@ pub async fn open(room_key: &str) -> Result<Stream, String> {
             }
         }
     }
-    let body = page
-        .text()
-        .await
-        .map_err(|err| format!("读取直播间页面失败：{err}"))?;
+    let body = read_page_body(page, &page_url).await?;
     let cookie = websocket_cookie(&base, &cookies)?;
 
     // 真实 room_id 以 enter 接口为准；页面 SSR 兜底（拿到的是 "$undefined" 时直接跳过）。
-    let room_id = match crate::platform::douyin::live_room_id(&web_rid).await {
+    let room_id = match crate::platform::douyin::live_room_id(web_rid).await {
         Ok((id, _live)) => id,
         Err(err) => {
             tracing::warn!(room = %web_rid, %err, "取真实 room_id 失败，回退页面解析");
-            extract_room_id(&body).unwrap_or_else(|| web_rid.clone())
+            extract_room_id(&body).unwrap_or_else(|| web_rid.to_string())
         }
     };
     let unique_id = user_unique_id();
@@ -269,7 +302,7 @@ pub async fn open(room_key: &str) -> Result<Stream, String> {
     tracing::debug!(
         room_id,
         web_rid = %web_rid,
-        authed = !saved.is_empty(),
+        authed = !saved_cookie.trim().is_empty(),
         cookie_names = ?cookie_names(&cookie),
         "抖音弹幕连接建立"
     );
@@ -281,6 +314,14 @@ pub async fn open(room_key: &str) -> Result<Stream, String> {
         ack_error: None,
         last_rx: Instant::now(),
     })
+}
+
+/// 流式读取直播间页面 HTML，统一走 16 MiB 上限，避免异常响应撑爆内存。
+async fn read_page_body(page: reqwest::Response, page_url: &str) -> Result<String, String> {
+    let bytes = http::read_body_capped(page, page_url)
+        .await
+        .map_err(|err| format!("读取直播间页面失败：{err}"))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn websocket_cookie(base: &str, page_cookies: &[String]) -> Result<String, String> {
@@ -1083,5 +1124,92 @@ mod tests {
             true
         });
         assert_eq!(payload_type, "hb");
+    }
+
+    #[tokio::test]
+    async fn authed_open_failure_falls_back_to_anonymous_once() {
+        let attempts = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let record = attempts.clone();
+        let result = open_with_anon_fallback(
+            "123456",
+            "sessionid=fixture; ttwid=authed".into(),
+            move |cookie: String| {
+                let record = record.clone();
+                async move {
+                    record.lock().unwrap().push(cookie.clone());
+                    if cookie.is_empty() {
+                        Ok("anonymous")
+                    } else {
+                        Err("带 Cookie 握手失败".to_string())
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(result.unwrap(), "anonymous");
+        assert_eq!(
+            attempts.lock().unwrap().as_slice(),
+            &["sessionid=fixture; ttwid=authed".to_string(), String::new()]
+        );
+
+        let attempts = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let record = attempts.clone();
+        let result: Result<&str, String> =
+            open_with_anon_fallback("123456", String::new(), move |cookie: String| {
+                let record = record.clone();
+                async move {
+                    record.lock().unwrap().push(cookie);
+                    Err("匿名也失败".to_string())
+                }
+            })
+            .await;
+        assert!(result.is_err());
+        assert_eq!(attempts.lock().unwrap().as_slice(), &[String::new()]);
+
+        let attempts = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let record = attempts.clone();
+        let result = open_with_anon_fallback(
+            "123456",
+            "sessionid=fixture; ttwid=authed".into(),
+            move |cookie: String| {
+                let record = record.clone();
+                async move {
+                    record.lock().unwrap().push(cookie);
+                    Ok("authed")
+                }
+            },
+        )
+        .await;
+        assert_eq!(result.unwrap(), "authed");
+        assert_eq!(
+            attempts.lock().unwrap().as_slice(),
+            &["sessionid=fixture; ttwid=authed".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn capped_page_read_rejects_oversized_html() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 1024];
+            let _ = socket.read(&mut req).await;
+            let oversized = 16 * 1024 * 1024 + 1;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {oversized}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(header.as_bytes()).await;
+        });
+        let url = format!("http://127.0.0.1:{}/oversized-html", addr.port());
+        let page = http::client().get(&url).send().await.unwrap();
+        let err = read_page_body(page, &url)
+            .await
+            .expect_err("超过 16 MiB 的页面 HTML 必须提前中止");
+        assert!(err.contains("超过上限"), "{err}");
+        let _ = server.await;
     }
 }
