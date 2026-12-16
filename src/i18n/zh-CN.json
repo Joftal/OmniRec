@@ -857,7 +857,26 @@
       "doneBody": "新增 {{added}} 位，已存在 {{existing}} 位",
       "poolDoneBody": "关注池新增 {{added}} 位，更新 {{updated}} 位",
       "emptyFollows": "关注列表为空",
-      "emptyFilter": "没有匹配的主播"
+      "emptyFilter": "没有匹配的主播",
+      "pagePartial": "部分关注读取失败，已保留当前列表：{{message}}"
+    },
+    "pendingPool": {
+      "entry": "待首播关注 ({{n}})"
+    },
+    "pool": {
+      "title": "抖音待首播关注",
+      "description": "这些关注还没开播；开播后会自动加入监控列表。可以在这里调整自动录制或移出。",
+      "emptyTitle": "待首播关注已清空",
+      "emptyBody": "当前没有等待开播的抖音关注。",
+      "selectAll": "全选",
+      "selected": "已选 {{n}}",
+      "removeSelected": "移出选中 ({{n}})",
+      "remove": "移出",
+      "autoRecord": "开播自动录制",
+      "autoRecordAria": "{{name}} 开播自动录制",
+      "waiting": "等待首播",
+      "unnamed": "抖音主播",
+      "close": "关闭"
     },
     "added": "直播间已添加",
     "actualQuality": "实际画质",

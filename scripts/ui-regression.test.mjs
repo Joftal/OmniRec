@@ -25,6 +25,10 @@ import { countDeferredSettingChanges } from "../src/features/settings/settingsDi
 import { formatAppNotice, isAppNoticeAllowed } from "../src/lib/appNoticeFormat.ts";
 import { shouldAllowNativeContextMenu } from "../src/lib/contextMenuGuard.ts";
 import { parseTags } from "../src/features/monitor/roomRuleInput.ts";
+import {
+  canTriggerFollowImport,
+  mergeDouyinFollow,
+} from "../src/features/monitor/douyinFollowMerge.ts";
 import { activateFocusTrap, resolveFocusTrapTarget } from "../src/lib/focusTrap.ts";
 import {
   connectNoticeBridge,
@@ -468,6 +472,110 @@ test("desktop context menu allows editable inputs and non-empty text selection",
 
 test("parseTags trims and deduplicates tags case-insensitively while keeping order", () => {
   assert.deepEqual(parseTags("测试, 测试， foo, Foo, bar,  "), ["测试", "foo", "bar"]);
+});
+
+test("mergeDouyinFollow keeps live-feed metadata when following pages are offline or sparse", () => {
+  const live = {
+    uid: "u-1",
+    secUid: "",
+    uname: "",
+    avatarUrl: null,
+    isLive: true,
+    webRid: "938611933111",
+    internalRoomId: "7708331906513767187",
+    title: "正在直播的标题",
+    coverUrl: "https://example.com/cover.jpg",
+    areaName: "游戏",
+    online: 1234,
+    startedAt: 1_700_000_000,
+    inPool: false,
+    monitor: true,
+    autoRecord: false,
+    promotedRoomId: null,
+  };
+  const offline = {
+    uid: "u-1",
+    secUid: "MS4wLjAB-sec",
+    uname: "抖音主播昵称",
+    avatarUrl: "https://example.com/avatar.jpg",
+    isLive: false,
+    webRid: null,
+    internalRoomId: null,
+    title: "",
+    coverUrl: null,
+    areaName: null,
+    online: null,
+    startedAt: null,
+    inPool: true,
+    monitor: true,
+    autoRecord: false,
+    promotedRoomId: "room-promoted",
+  };
+
+  const merged = mergeDouyinFollow(live, offline);
+  assert.equal(merged.isLive, true);
+  assert.equal(merged.webRid, "938611933111");
+  assert.equal(merged.internalRoomId, "7708331906513767187");
+  assert.equal(merged.title, "正在直播的标题");
+  assert.equal(merged.coverUrl, "https://example.com/cover.jpg");
+  assert.equal(merged.areaName, "游戏");
+  assert.equal(merged.online, 1234);
+  assert.equal(merged.startedAt, 1_700_000_000);
+  assert.equal(merged.secUid, "MS4wLjAB-sec");
+  assert.equal(merged.uname, "抖音主播昵称");
+  assert.equal(merged.avatarUrl, "https://example.com/avatar.jpg");
+  assert.equal(merged.inPool, true);
+  assert.equal(merged.promotedRoomId, "room-promoted");
+
+  // 翻页项本身带完整在播信息时以它为主，同时保留首屏缺失的补充字段。
+  const liveFromPage = {
+    ...live,
+    uname: "翻页在播主播",
+    webRid: "111222333444",
+    title: "翻页标题",
+    online: 5678,
+  };
+  const promoted = mergeDouyinFollow(offline, liveFromPage);
+  assert.equal(promoted.isLive, true);
+  assert.equal(promoted.webRid, "111222333444");
+  assert.equal(promoted.uname, "翻页在播主播");
+  assert.equal(promoted.title, "翻页标题");
+  assert.equal(promoted.online, 5678);
+  assert.equal(promoted.avatarUrl, "https://example.com/avatar.jpg");
+});
+
+test("canTriggerFollowImport allows Douyin live-first import but keeps other platforms on ready", () => {
+  assert.equal(
+    canTriggerFollowImport({ phase: "follows", source: "douyin", userCount: 3, importing: false }),
+    true,
+  );
+  assert.equal(
+    canTriggerFollowImport({ phase: "ready", source: "douyin", userCount: 0, importing: false }),
+    true,
+  );
+  assert.equal(
+    canTriggerFollowImport({ phase: "follows", source: "douyin", userCount: 0, importing: false }),
+    false,
+  );
+  for (const source of ["bilibili", "douyu", "huya"]) {
+    assert.equal(
+      canTriggerFollowImport({ phase: "follows", source, userCount: 10, importing: false }),
+      false,
+      `${source} 仍需等 ready`,
+    );
+    assert.equal(
+      canTriggerFollowImport({ phase: "ready", source, userCount: 10, importing: false }),
+      true,
+    );
+  }
+  assert.equal(
+    canTriggerFollowImport({ phase: "ready", source: "huya", userCount: 10, importing: true }),
+    false,
+  );
+  assert.equal(
+    canTriggerFollowImport({ phase: "follows", source: "douyin", userCount: 10, importing: true }),
+    false,
+  );
 });
 
 test("monitor session failure reasons are localized in zh-CN and en-US", () => {

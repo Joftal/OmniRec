@@ -531,6 +531,33 @@ pub(crate) async fn fetch_live_follows() -> Result<Vec<DouyinLiveFollow>, Platfo
     parse_live_follows(&root)
 }
 
+/// 把在播关注流转成前端导入弹窗使用的关注项；web_rid 与内部房间号都保留。
+pub(crate) fn live_follow_to_douyin_follow(live: DouyinLiveFollow) -> DouyinFollow {
+    let uname = if live.uname.trim().is_empty() {
+        "抖音主播".to_string()
+    } else {
+        live.uname
+    };
+    DouyinFollow {
+        uid: live.uid,
+        sec_uid: live.sec_uid,
+        uname,
+        avatar_url: live.avatar_url,
+        is_live: true,
+        web_rid: Some(live.web_rid),
+        internal_room_id: Some(live.internal_room_id),
+        title: live.title,
+        cover_url: live.cover_url,
+        area_name: live.area_name,
+        online: live.online,
+        started_at: live.started_at,
+        in_pool: false,
+        monitor: true,
+        auto_record: false,
+        promoted_room_id: None,
+    }
+}
+
 pub(crate) fn live_follow_to_room_info(
     live: &DouyinLiveFollow,
     existing: Option<&RoomRecord>,
@@ -906,6 +933,35 @@ mod tests {
                 .as_deref(),
             Some("938611933111")
         );
+    }
+
+    #[test]
+    fn live_follow_to_douyin_follow_preserves_web_rid_and_live_metadata() {
+        let live = live_follow("u-live", "938611933111", "7708331906513767187");
+        let follow = live_follow_to_douyin_follow(live);
+        assert!(follow.is_live);
+        assert_eq!(follow.uid, "u-live");
+        assert_eq!(follow.web_rid.as_deref(), Some("938611933111"));
+        assert_eq!(
+            follow.internal_room_id.as_deref(),
+            Some("7708331906513767187")
+        );
+        assert_eq!(follow.uname, "在播-u-live");
+        assert_eq!(follow.title, "正在直播");
+        assert_eq!(follow.online, Some(123));
+        assert_eq!(follow.started_at, Some(1_700_000_000));
+        assert_eq!(
+            follow.cover_url.as_deref(),
+            Some("https://example.com/c.jpg")
+        );
+        assert!(!follow.in_pool);
+        assert!(follow.monitor);
+        assert!(!follow.auto_record);
+        assert!(follow.promoted_room_id.is_none());
+
+        let mut unnamed = live_follow("u-blank", "111222333444", "999888777666");
+        unnamed.uname = "   ".into();
+        assert_eq!(live_follow_to_douyin_follow(unnamed).uname, "抖音主播");
     }
 
     #[test]

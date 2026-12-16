@@ -9,7 +9,9 @@ import { useNotify } from "../../lib/notify";
 import {
   bilibiliFollowings,
   bilibiliFollowStatuses,
+  describeError,
   douyinFollowPage,
+  douyinLiveFollows,
   douyinPoolAdd,
   douyuFollowPage,
   huyaFollowPage,
@@ -22,6 +24,7 @@ import {
   type LiveStatus,
   type RoomView,
 } from "../../lib/ipc";
+import { canTriggerFollowImport, mergeDouyinFollow } from "./douyinFollowMerge";
 
 type Props = {
   open: boolean;
@@ -112,8 +115,10 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
   const [importing, setImporting] = useState(false);
   const [result, setResult] = useState<ImportRoomsResult | null>(null);
   const [poolResult, setPoolResult] = useState<DouyinPoolAddResult | null>(null);
+  const [followErrorMessage, setFollowErrorMessage] = useState("");
   const [reload, setReload] = useState(0);
   const activeLoad = useRef<{ retrying: boolean } | null>(null);
+  const pooledUids = useRef<Set<string>>(new Set());
 
   // 关闭时复位，下次打开直接从 B 站开始；切换平台由下面的加载 effect 负责重新拉取。
   useEffect(() => {
@@ -124,6 +129,7 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
     if (!open) return;
     const load = { retrying: false };
     activeLoad.current = load;
+    pooledUids.current = new Set();
     let cancelled = false;
     setPhase("follows");
     setUsers([]);
@@ -139,6 +145,7 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
     setImporting(false);
     setResult(null);
     setPoolResult(null);
+    setFollowErrorMessage("");
 
     void (async () => {
       if (source === "bilibili") {
@@ -167,8 +174,11 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
             setUsers(all);
             setPageProgress({ done: page, total: pages });
           }
-        } catch {
-          if (!cancelled) setPhase("followError");
+        } catch (err) {
+          if (!cancelled) {
+            setFollowErrorMessage(describeError(err));
+            setPhase("followError");
+          }
           return;
         }
         if (cancelled) return;
@@ -185,12 +195,18 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
       }
 
       if (source === "douyin") {
-        // 抖音：每页 20 条，cursor 是上一页的 min_time；关注池标记随列表一起下发。
+        // 抖音：先打一枪在播流，~0.3s 拿到全部正在开播的关注主播并立刻展示与可勾选；
+        // 随后后台按 20 条/页翻 following/list 补齐离线关注，不阻塞首屏导入。
         const meta = new Map<string, DouyinFollow>();
         const publish = () => {
           if (cancelled) return;
-          const items = Array.from(meta.values());
-          setDouyinMeta(new Map(meta));
+          const items = Array.from(meta.values()).map((item) =>
+            pooledUids.current.has(item.uid) && !item.inPool
+              ? { ...item, inPool: true }
+              : item,
+          );
+          for (const item of items) meta.set(item.uid, item);
+          setDouyinMeta(new Map(items.map((item) => [item.uid, item])));
           setUsers(
             items.map((item) => ({ uid: item.uid, uname: item.uname, avatarUrl: item.avatarUrl })),
           );
@@ -198,13 +214,28 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
           setTotal(items.length);
         };
         try {
+          const live = await douyinLiveFollows();
+          if (cancelled) return;
+          for (const item of live) meta.set(item.uid, item);
+          publish();
+          setPageProgress({ done: 0, total: 1 });
+        } catch (err) {
+          if (cancelled) return;
+          // 首屏在播流都失败（通常是登录失效）时直接早停，不再白翻 76 页。
+          setFollowErrorMessage(describeError(err));
+          setPhase("followError");
+          return;
+        }
+        try {
           let cursor: string | null = null;
           let pages = 0;
           for (;;) {
             const page = await douyinFollowPage(cursor);
             if (cancelled) return;
             pages += 1;
-            for (const item of page.items) meta.set(item.uid, item);
+            for (const item of page.items) {
+              meta.set(item.uid, mergeDouyinFollow(meta.get(item.uid), item));
+            }
             publish();
             setPageProgress({ done: pages, total: page.hasMore ? pages + 1 : pages });
             if (!page.hasMore || !page.nextCursor || page.nextCursor === cursor) break;
@@ -212,9 +243,15 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
             await wait(180);
             if (cancelled) return;
           }
-        } catch {
-          if (!cancelled) setPhase("followError");
-          return;
+        } catch (err) {
+          if (cancelled) return;
+          setFollowErrorMessage(describeError(err));
+          if (meta.size === 0) {
+            // 没有在播项兜底且第 1 页都失败：没有可展示的列表，进入错误态给出重试入口。
+            setPhase("followError");
+            return;
+          }
+          // 翻页中途失败不清空已拉到的在播与前序关注，保留列表可继续勾选导入。
         }
         if (!cancelled) setPhase("ready");
         return;
@@ -262,8 +299,11 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
           publish();
           setPageProgress({ done: page, total: pages });
         }
-      } catch {
-        if (!cancelled) setPhase("followError");
+      } catch (err) {
+        if (!cancelled) {
+          setFollowErrorMessage(describeError(err));
+          setPhase("followError");
+        }
         return;
       }
       if (!cancelled) setPhase("ready");
@@ -417,7 +457,13 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
 
   async function submit() {
     const load = activeLoad.current;
-    if (!load || importing || phase !== "ready") return;
+    if (
+      !load ||
+      importing ||
+      !canTriggerFollowImport({ phase, source, userCount: users.length, importing })
+    ) {
+      return;
+    }
     const chosen = users
       .filter((user) => selected.has(user.uid))
       .map((user) => ({
@@ -471,6 +517,7 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
 
         if (pending.length > 0) {
           pooled = await douyinPoolAdd(pending, monitor, autoRecord);
+          for (const item of pending) pooledUids.current.add(item.uid);
           if (activeLoad.current === load) {
             setPoolResult(pooled);
             setDouyinMeta((current) => {
@@ -647,13 +694,19 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
 
           {phase === "followError" ? (
             <InlineAlert tone="warning" className="mt-3">
-              {source === "douyin"
-                ? t("monitor.importFollow.followFailedDouyin")
-                : source === "douyu"
-                  ? t("monitor.importFollow.followFailedDouyu")
-                  : source === "huya"
-                    ? t("monitor.importFollow.followFailedHuya")
-                    : t("monitor.importFollow.followFailed")}
+              {followErrorMessage.trim() ||
+                (source === "douyin"
+                  ? t("monitor.importFollow.followFailedDouyin")
+                  : source === "douyu"
+                    ? t("monitor.importFollow.followFailedDouyu")
+                    : source === "huya"
+                      ? t("monitor.importFollow.followFailedHuya")
+                      : t("monitor.importFollow.followFailed"))}
+            </InlineAlert>
+          ) : null}
+          {phase === "ready" && followErrorMessage.trim() ? (
+            <InlineAlert tone="warning" className="mt-3">
+              {t("monitor.importFollow.pagePartial", { message: followErrorMessage.trim() })}
             </InlineAlert>
           ) : null}
           {phase === "statusError" ? (
@@ -728,7 +781,8 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
           </div>
 
           <div className="min-h-0 flex-1 overflow-auto py-1">
-            {phase === "follows" || phase === "status" ? (
+            {(phase === "follows" || phase === "status") &&
+            !(source === "douyin" && phase === "follows" && users.length > 0) ? (
               <div className="grid h-[190px] place-items-center text-body text-faint">
                 <span className="flex items-center gap-2">
                   <span className="h-3.5 w-3.5 animate-spin rounded-full border-[1.5px] border-line-strong border-t-accent" />
@@ -857,7 +911,11 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
               loading={importing}
               loadingLabel={t("monitor.importFollow.importing")}
               onClick={() => void submit()}
-              disabled={importing || selected.size === 0 || phase !== "ready"}
+              disabled={
+                importing ||
+                selected.size === 0 ||
+                !canTriggerFollowImport({ phase, source, userCount: users.length, importing })
+              }
             >
               {t("monitor.importFollow.action", { n: selected.size })}
             </Button>

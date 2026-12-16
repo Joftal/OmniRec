@@ -857,7 +857,26 @@
       "doneBody": "{{added}} added, {{existing}} already in the list",
       "poolDoneBody": "{{added}} added to the follow pool, {{updated}} updated",
       "emptyFollows": "Your follow list is empty",
-      "emptyFilter": "No matching hosts"
+      "emptyFilter": "No matching hosts",
+      "pagePartial": "Some follow pages could not be read; keeping the list loaded so far: {{message}}"
+    },
+    "pendingPool": {
+      "entry": "Pending follows ({{n}})"
+    },
+    "pool": {
+      "title": "Pending Douyin follows",
+      "description": "These follows have not gone live yet; they are added to the monitor list automatically when live. You can adjust auto-record or remove them here.",
+      "emptyTitle": "No pending follows left",
+      "emptyBody": "There are no Douyin follows waiting to go live right now.",
+      "selectAll": "Select all",
+      "selected": "{{n}} selected",
+      "removeSelected": "Remove selected ({{n}})",
+      "remove": "Remove",
+      "autoRecord": "Auto-record when live",
+      "autoRecordAria": "Auto-record {{name}} when live",
+      "waiting": "Waiting to go live",
+      "unnamed": "Douyin host",
+      "close": "Close"
     },
     "added": "Room added",
     "actualQuality": "Actual quality",

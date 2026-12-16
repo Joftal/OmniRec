@@ -327,6 +327,26 @@ pub async fn room_add(
     })
 }
 
+/// 纯函数校验平台登录态，便于单测而不触碰进程级凭据表。
+fn check_platform_login(platform: &str, logged_in: bool) -> Result<(), AppError> {
+    if logged_in {
+        return Ok(());
+    }
+    let message = match platform {
+        "bilibili" => "B 站登录已失效，请重新扫码登录",
+        "douyu" => "斗鱼登录已失效，请重新扫码登录",
+        "huya" => "虎牙登录已失效，请重新扫码登录",
+        "douyin" => "抖音登录已失效，请重新粘贴 Cookie",
+        _ => "登录已失效，请重新登录",
+    };
+    Err(AppError::User(message.into()))
+}
+
+/// 关注导入前台统一校验登录态，避免过期 Cookie 仍发出匿名请求撞上平台风控码。
+fn require_platform_login(platform: &str) -> Result<(), AppError> {
+    check_platform_login(platform, crate::credential::is_ok(platform))
+}
+
 /// 当前登录的 B 站账号 UID；关注列表只能用自己的账号拉。
 fn bilibili_uid(state: &AppState) -> Result<String, AppError> {
     state
@@ -338,14 +358,22 @@ fn bilibili_uid(state: &AppState) -> Result<String, AppError> {
         .ok_or_else(|| AppError::User("未登录 B 站，请先在设置中登录".into()))
 }
 
-/// B 站接口的 -101 统一翻译成「重新登录」，其余错误保持原样。
+/// B 站接口的 -101 / 登录态失效统一翻译成「重新登录」，22115 给出隐私/登录提示。
 fn map_bilibili_error(err: crate::platform::PlatformError) -> AppError {
-    match err {
-        crate::platform::PlatformError::Upstream { code: -101, .. } => {
-            AppError::User("B 站登录已失效，请重新扫码登录".into())
-        }
-        other => other.into(),
+    if matches!(
+        err,
+        crate::platform::PlatformError::Upstream { code: 22115, .. }
+    ) {
+        return AppError::User("B 站关注列表受隐私或登录态限制，请确认已登录本人账号后重试".into());
     }
+    if matches!(
+        err,
+        crate::platform::PlatformError::Upstream { code: -101, .. }
+    ) || err.is_auth_expired()
+    {
+        return AppError::User("B 站登录已失效，请重新扫码登录".into());
+    }
+    err.into()
 }
 
 #[tauri::command]
@@ -354,6 +382,8 @@ pub async fn bilibili_followings(
     page: Option<u32>,
 ) -> Result<FollowingPage, AppError> {
     // 关注列表的分页状态由前端持有，这里只负责转成稳定 ID。
+    // 先查登录态再看数据库 UID：过期态不能继续匿名请求撞上 22115。
+    require_platform_login("bilibili")?;
     let uid = bilibili_uid(&state)?;
     crate::platform::bilibili::fetch_followings(&uid, page.unwrap_or(1))
         .await
@@ -368,18 +398,21 @@ pub async fn bilibili_follow_statuses(uids: Vec<String>) -> Result<Vec<LiveStatu
         .map_err(map_bilibili_error)
 }
 
-/// 斗鱼接口的 -1 通常表示登录态失效；其余错误保持原样。
+/// 斗鱼接口的 -1 或其它登录态失效错误统一翻译成重新登录提示；其余错误保持原样。
 fn map_douyu_error(err: crate::platform::PlatformError) -> AppError {
-    match err {
-        crate::platform::PlatformError::Upstream { code: -1, .. } => {
-            AppError::User("斗鱼登录已失效，请重新扫码登录".into())
-        }
-        other => other.into(),
+    if matches!(
+        err,
+        crate::platform::PlatformError::Upstream { code: -1, .. }
+    ) || err.is_auth_expired()
+    {
+        return AppError::User("斗鱼登录已失效，请重新扫码登录".into());
     }
+    err.into()
 }
 
 #[tauri::command]
 pub async fn douyu_follow_page(page: Option<u32>) -> Result<DouyuFollowingPage, AppError> {
+    require_platform_login("douyu")?;
     crate::platform::douyu_follow::fetch_follow_page(page.unwrap_or(1))
         .await
         .map_err(map_douyu_error)
@@ -404,9 +437,19 @@ fn map_huya_error(err: crate::platform::PlatformError) -> AppError {
 /// 虎牙关注列表的一页。
 #[tauri::command]
 pub async fn huya_follow_page(page: Option<u32>) -> Result<HuyaFollowingPage, AppError> {
+    require_platform_login("huya")?;
     crate::platform::huya_follow::fetch_follow_page(page.unwrap_or(1))
         .await
         .map_err(map_huya_error)
+}
+
+/// 抖音接口登录态失效（8/20003/401/403 等）统一翻译成重新粘贴 Cookie 提示。
+fn map_douyin_error(err: crate::platform::PlatformError) -> AppError {
+    if err.is_auth_expired() {
+        AppError::User("抖音登录已失效，请重新粘贴 Cookie".into())
+    } else {
+        err.into()
+    }
 }
 
 /// 抖音关注列表的一页；顺带标记哪些关注已经在关注池里。
@@ -415,7 +458,10 @@ pub async fn douyin_follow_page(
     state: State<'_, AppState>,
     cursor: Option<String>,
 ) -> Result<DouyinFollowingPage, AppError> {
-    let mut page = crate::platform::douyin_follow::fetch_follow_page(cursor.as_deref()).await?;
+    require_platform_login("douyin")?;
+    let mut page = crate::platform::douyin_follow::fetch_follow_page(cursor.as_deref())
+        .await
+        .map_err(map_douyin_error)?;
     let pool = state.db.list_douyin_follows()?;
     let by_uid: std::collections::HashMap<&str, &DouyinFollow> =
         pool.iter().map(|item| (item.uid.as_str(), item)).collect();
@@ -426,6 +472,59 @@ pub async fn douyin_follow_page(
         }
     }
     Ok(page)
+}
+
+/// 抖音当前正在开播的关注主播；首屏快速返回，随后再由关注列表补齐离线项。
+#[tauri::command]
+pub async fn douyin_live_follows(
+    state: State<'_, AppState>,
+) -> Result<Vec<DouyinFollow>, AppError> {
+    require_platform_login("douyin")?;
+    let lives = crate::platform::douyin_follow::fetch_live_follows()
+        .await
+        .map_err(map_douyin_error)?;
+    let mut items: Vec<DouyinFollow> = lives
+        .into_iter()
+        .map(crate::platform::douyin_follow::live_follow_to_douyin_follow)
+        .collect();
+    let pool = state.db.list_douyin_follows()?;
+    let by_uid: std::collections::HashMap<&str, &DouyinFollow> =
+        pool.iter().map(|item| (item.uid.as_str(), item)).collect();
+    for item in &mut items {
+        if let Some(saved) = by_uid.get(item.uid.as_str()) {
+            item.in_pool = true;
+            item.promoted_room_id = saved.promoted_room_id.clone();
+        }
+    }
+    Ok(items)
+}
+
+/// 待首播关注池列表：只返回尚未转成正式房间的抖音关注。
+#[tauri::command]
+pub fn douyin_pool_list(state: State<'_, AppState>) -> Result<Vec<DouyinFollow>, AppError> {
+    state.db.pending_douyin_follows()
+}
+
+/// 修改待首播关注项的监控与自动录制开关。
+#[tauri::command]
+pub fn douyin_pool_update(
+    state: State<'_, AppState>,
+    uid: String,
+    monitor: bool,
+    auto_record: bool,
+) -> Result<bool, AppError> {
+    state
+        .db
+        .update_douyin_follow_flags(&uid, monitor, auto_record)
+}
+
+/// 从待首播关注池移除指定项，返回实际删除条数。
+#[tauri::command]
+pub fn douyin_pool_remove(state: State<'_, AppState>, uids: Vec<String>) -> Result<u32, AppError> {
+    state
+        .db
+        .remove_douyin_follows(&uids)
+        .map(|removed| removed as u32)
 }
 
 /// 把暂时没有直播间的抖音关注放进关注池，开播后由后台扫描自动转成房间。
@@ -577,6 +676,68 @@ fn fold_import_alias(
     }
     Ok((merged, rekeyed))
 }
+/// 找出勾选导入的虎牙在播房间，按房间号去重；只对这些真正要入库的项排重播。
+fn collect_huya_live_confirm_targets(items: &[ImportRoomInput]) -> Vec<LiveStatus> {
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
+    for item in items {
+        if item.platform.as_deref() != Some("huya") || !item.is_live {
+            continue;
+        }
+        let room_id = item.room_id.trim();
+        if room_id.is_empty() || !seen.insert(room_id.to_string()) {
+            continue;
+        }
+        targets.push(LiveStatus {
+            uid: item.uid.trim().to_string(),
+            room_id: Some(room_id.to_string()),
+            short_id: item.short_id.clone(),
+            uname: item.uname.clone(),
+            title: item.title.clone(),
+            avatar_url: item.avatar_url.clone(),
+            cover_url: item.cover_url.clone(),
+            area_name: item.area_name.clone(),
+            is_live: true,
+            video_loop: item.video_loop.unwrap_or(false),
+            started_at: item.started_at,
+            online: item.online,
+        });
+    }
+    targets
+}
+
+/// 把虎牙逐房复核结果写回待导入项；重播判为未开播，真直播补齐开播时间与在线人数。
+fn apply_huya_import_confirmations(items: &mut [ImportRoomInput], confirmed: &[LiveStatus]) {
+    let by_room: std::collections::HashMap<&str, &LiveStatus> = confirmed
+        .iter()
+        .filter_map(|status| {
+            status
+                .room_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|room_id| !room_id.is_empty())
+                .map(|room_id| (room_id, status))
+        })
+        .collect();
+    for item in items {
+        if item.platform.as_deref() != Some("huya") || !item.is_live {
+            continue;
+        }
+        let Some(status) = by_room.get(item.room_id.trim()) else {
+            continue;
+        };
+        if status.is_live {
+            item.is_live = true;
+            item.started_at = status.started_at;
+            item.online = status.online;
+        } else {
+            item.is_live = false;
+            item.started_at = None;
+            item.online = None;
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn rooms_import(
     app: AppHandle,
@@ -585,6 +746,12 @@ pub async fn rooms_import(
     monitor: Option<bool>,
     auto_record: Option<bool>,
 ) -> Result<ImportRoomsResult, AppError> {
+    let mut items = items;
+    let huya_targets = collect_huya_live_confirm_targets(&items);
+    if !huya_targets.is_empty() {
+        let (confirmed, _) = crate::platform::huya_follow::confirm_live(huya_targets).await;
+        apply_huya_import_confirmations(&mut items, &confirmed);
+    }
     let monitor = monitor.unwrap_or(true);
     let auto_record = monitor && auto_record.unwrap_or(false);
     let settings = crate::settings::load(&state.db);
@@ -4243,6 +4410,177 @@ mod tests {
             !matches!(network, AppError::User(_)),
             "网络错误不该被误翻译成登录失效：{network:?}"
         );
+    }
+
+    #[test]
+    fn map_bilibili_error_translates_auth_and_22115() {
+        let expired = map_bilibili_error(crate::platform::PlatformError::Upstream {
+            code: -101,
+            message: "账号未登录".into(),
+        });
+        assert!(
+            matches!(expired, AppError::User(ref msg) if msg == "B 站登录已失效，请重新扫码登录"),
+            "实际：{expired:?}"
+        );
+
+        let expired_by_flag = map_bilibili_error(crate::platform::PlatformError::Upstream {
+            code: 500,
+            message: "登录态失效".into(),
+        });
+        assert!(
+            matches!(expired_by_flag, AppError::User(ref msg) if msg == "B 站登录已失效，请重新扫码登录"),
+            "实际：{expired_by_flag:?}"
+        );
+
+        let privacy = map_bilibili_error(crate::platform::PlatformError::Upstream {
+            code: 22115,
+            message: "failed".into(),
+        });
+        assert!(
+            matches!(
+                privacy,
+                AppError::User(ref msg)
+                    if msg == "B 站关注列表受隐私或登录态限制，请确认已登录本人账号后重试"
+            ),
+            "实际：{privacy:?}"
+        );
+
+        let network = map_bilibili_error(crate::platform::PlatformError::Network("timeout".into()));
+        assert!(
+            !matches!(network, AppError::User(_)),
+            "网络错误不该被误翻译成登录失效：{network:?}"
+        );
+    }
+
+    #[test]
+    fn map_douyin_error_translates_auth_expiry() {
+        for code in [8, 20003, 401, 403] {
+            let err = map_douyin_error(crate::platform::PlatformError::Upstream {
+                code,
+                message: "failed".into(),
+            });
+            assert!(
+                matches!(err, AppError::User(ref msg) if msg == "抖音登录已失效，请重新粘贴 Cookie"),
+                "code {code} 实际：{err:?}"
+            );
+        }
+        let blocked = map_douyin_error(crate::platform::PlatformError::Upstream {
+            code: 10011,
+            message: "blocked".into(),
+        });
+        assert!(
+            !matches!(blocked, AppError::User(_)),
+            "风控错误不该被误翻译成登录失效：{blocked:?}"
+        );
+    }
+
+    #[test]
+    fn require_platform_login_rejects_expired_credentials() {
+        for (platform, expected) in [
+            ("bilibili", "B 站登录已失效，请重新扫码登录"),
+            ("douyu", "斗鱼登录已失效，请重新扫码登录"),
+            ("huya", "虎牙登录已失效，请重新扫码登录"),
+            ("douyin", "抖音登录已失效，请重新粘贴 Cookie"),
+        ] {
+            assert!(
+                check_platform_login(platform, true).is_ok(),
+                "已登录平台 {platform} 应放行"
+            );
+            let err = check_platform_login(platform, false).expect_err("未登录必须被前置拦截");
+            assert!(
+                matches!(err, AppError::User(ref msg) if msg == expected),
+                "平台 {platform} 实际：{err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_huya_import_confirmations_demotes_replays_to_offline() {
+        let huya_item = |room_id: &str, is_live: bool| ImportRoomInput {
+            platform: Some("huya".into()),
+            uid: format!("uid-{room_id}"),
+            room_id: room_id.into(),
+            short_id: Some(format!("alias-{room_id}")),
+            uname: "虎牙主播".into(),
+            title: "标题".into(),
+            avatar_url: None,
+            cover_url: None,
+            area_name: None,
+            is_live,
+            started_at: is_live.then_some(1_700_000_000),
+            online: is_live.then_some(100),
+            video_loop: Some(false),
+            internal_room_id: None,
+        };
+        let mut items = vec![
+            huya_item("660000", true),
+            huya_item("660000", true),
+            huya_item("770000", true),
+            ImportRoomInput {
+                platform: Some("bilibili".into()),
+                uid: "bili".into(),
+                room_id: "123".into(),
+                short_id: None,
+                uname: "B 站主播".into(),
+                title: "标题".into(),
+                avatar_url: None,
+                cover_url: None,
+                area_name: None,
+                is_live: true,
+                started_at: Some(1_600_000_000),
+                online: Some(10),
+                video_loop: None,
+                internal_room_id: None,
+            },
+        ];
+
+        let targets = collect_huya_live_confirm_targets(&items);
+        assert_eq!(targets.len(), 2, "按房间号去重且只收集虎牙在播项");
+        assert_eq!(targets[0].room_id.as_deref(), Some("660000"));
+
+        let confirmed = vec![
+            LiveStatus {
+                uid: "uid-660000".into(),
+                room_id: Some("660000".into()),
+                short_id: Some("alias-660000".into()),
+                uname: "虎牙主播".into(),
+                title: "标题".into(),
+                avatar_url: None,
+                cover_url: None,
+                area_name: None,
+                is_live: false,
+                video_loop: false,
+                started_at: None,
+                online: None,
+            },
+            LiveStatus {
+                uid: "uid-770000".into(),
+                room_id: Some("770000".into()),
+                short_id: Some("alias-770000".into()),
+                uname: "虎牙主播".into(),
+                title: "标题".into(),
+                avatar_url: None,
+                cover_url: None,
+                area_name: None,
+                is_live: true,
+                video_loop: false,
+                started_at: Some(1_793_000_000),
+                online: Some(99_999),
+            },
+        ];
+        apply_huya_import_confirmations(&mut items, &confirmed);
+
+        for replay in &items[..2] {
+            assert!(!replay.is_live, "重播必须改判为未开播");
+            assert_eq!(replay.started_at, None);
+            assert_eq!(replay.online, None);
+        }
+        assert!(items[2].is_live, "真直播保持开播");
+        assert_eq!(items[2].started_at, Some(1_793_000_000));
+        assert_eq!(items[2].online, Some(99_999));
+        assert!(items[3].is_live, "其他平台项不受影响");
+        assert_eq!(items[3].started_at, Some(1_600_000_000));
+        assert_eq!(items[3].online, Some(10));
     }
 
     #[test]

@@ -203,6 +203,31 @@ export async function douyinFollowPage(cursor?: string | null): Promise<DouyinFo
   return invoke<DouyinFollowingPage>("douyin_follow_page", { cursor: cursor ?? null });
 }
 
+/** 抖音当前正在开播的关注主播；首屏快速返回，随后再由关注列表补齐离线项。 */
+export async function douyinLiveFollows(): Promise<DouyinFollow[]> {
+  return invoke<DouyinFollow[]>("douyin_live_follows");
+}
+
+/** 抖音待首播关注池：只包含尚未转成正式房间的关注项。 */
+export async function douyinPoolList(): Promise<DouyinFollow[]> {
+  if (!isTauri()) return [];
+  return invoke<DouyinFollow[]>("douyin_pool_list");
+}
+
+/** 修改待首播关注项的监控/自动录制开关。 */
+export async function douyinPoolUpdate(
+  uid: string,
+  monitor: boolean,
+  autoRecord: boolean,
+): Promise<boolean> {
+  return invoke<boolean>("douyin_pool_update", { uid, monitor, autoRecord });
+}
+
+/** 从待首播关注池移除指定项；返回实际删除条数。 */
+export async function douyinPoolRemove(uids: string[]): Promise<number> {
+  return invoke<number>("douyin_pool_remove", { uids });
+}
+
 /** 把暂时没有直播间的抖音关注放进关注池，开播后自动转成房间。 */
 export async function douyinPoolAdd(
   items: DouyinFollow[],

@@ -54,6 +54,12 @@ const FOLLOW_MISS_DEGRADE_AFTER: u32 = 3;
 /// 抖音关注房在关注在播流里连续缺失、但单房确认仍在播这么多拍后降级为单房监控。
 /// 取 2 兼顾 1 拍接口缓存抖动与较快发现取关。
 const DOUYIN_UNFOLLOW_DEGRADE_AFTER: u32 = 2;
+/// 离线且未在录制的抖音关注房，每这么多拍才做一次单房抽查。
+/// 30 秒监控间隔下约 5 分钟抽查一次离线取关兜底；正常开播 30 秒内已由
+/// `webcast/web/feed/follow` 发现。
+const DOUYIN_OFFLINE_PROBE_EVERY: u32 = 10;
+/// 单个批量拍最多对这么多个离线抖音关注房做单房抽查，避免齐步共振尖峰。
+const DOUYIN_OFFLINE_PROBE_MAX_PER_TICK: usize = 3;
 
 /// 每个房间的下次检测时间与失败计数。
 #[derive(Clone, Copy)]
@@ -105,6 +111,41 @@ fn batch_room_ready(entry: &Schedule, batch_due: bool, batch_inflight: bool, now
     batch_due && !batch_inflight && !entry.inflight && (!entry.backoff || entry.next_at <= now)
 }
 
+/// 平台内存关注快照的数据部分。
+///
+/// 抖音来自 `webcast/web/feed/follow` 的在播关注流；斗鱼/虎牙来自关注列表
+/// 批量拍（含免费搭便车探测到的手动房）。手动房在自己的错峰单房拍点到达时
+/// 直接消费这份快照，命中即零请求晋升为批量房。
+#[derive(Clone)]
+enum FollowSnapshotData {
+    Douyin {
+        by_web_rid: HashMap<String, crate::platform::douyin_follow::DouyinLiveFollow>,
+        by_uid: HashMap<String, crate::platform::douyin_follow::DouyinLiveFollow>,
+        by_internal: HashMap<String, crate::platform::douyin_follow::DouyinLiveFollow>,
+    },
+    FollowList {
+        by_uid: HashMap<String, omnirec_ipc::LiveStatus>,
+        by_room_id: HashMap<String, omnirec_ipc::LiveStatus>,
+        by_short_id: HashMap<String, omnirec_ipc::LiveStatus>,
+    },
+}
+
+#[derive(Clone)]
+struct FollowSnapshot {
+    fetched_at: Instant,
+    data: FollowSnapshotData,
+}
+
+/// 纯手动房低频探测的退避状态：记住上次探测时机与房间集合指纹。
+///
+/// 新增手动房或重新登录会让指纹变化，立即清零并安排一次新鲜探测。
+#[derive(Debug, Default)]
+struct ManualProbeState {
+    misses: u32,
+    next_at: Option<Instant>,
+    fingerprint: u64,
+}
+
 /// 一个平台的批量状态节奏。
 ///
 /// 每个平台各自持有拍点、间隔、在途标记与限流冷却：斗鱼的关注列表接口
@@ -119,6 +160,10 @@ struct BatchState {
     /// 抖音取关降级计数：关注在播流里缺失但单房确认仍在播的连续拍数，
     /// 与 missing 离线抽查计数彻底隔离，互不干扰。
     unfollow_misses: Arc<Mutex<HashMap<String, u32>>>,
+    /// 最近一次成功关注接口的内存快照，供手动房在错峰拍点零请求晋升。
+    follow_snapshot: Arc<Mutex<Option<FollowSnapshot>>>,
+    /// 纯手动房低频探测（5m→15m→30m）的退避与指纹状态。
+    manual_probe: Arc<Mutex<ManualProbeState>>,
 }
 
 impl BatchState {
@@ -130,6 +175,8 @@ impl BatchState {
             not_before: Arc::new(Mutex::new(None)),
             missing: Arc::new(Mutex::new(HashMap::new())),
             unfollow_misses: Arc::new(Mutex::new(HashMap::new())),
+            follow_snapshot: Arc::new(Mutex::new(None)),
+            manual_probe: Arc::new(Mutex::new(ManualProbeState::default())),
         }
     }
 }
@@ -256,26 +303,63 @@ fn is_batchable(room: &omnirec_ipc::RoomRecord) -> bool {
             .is_some_and(|uid| !uid.trim().is_empty())
 }
 
-/// 抖音是否启用统一关注在播流：登录后只要有待首播关注、已转正关注房，
-/// 或至少 2 个手动抖音房（合并成一次请求避免双查），就在监控同一拍统一分发。
-fn douyin_follow_feed_enabled(
-    douyin_ready: bool,
-    has_pending_follows: bool,
-    batch_follow_rooms: usize,
-    manual_rooms: usize,
-) -> bool {
-    douyin_ready && (has_pending_follows || batch_follow_rooms > 0 || manual_rooms >= 2)
+/// 关注快照是否仍在 TTL 内：基础监控间隔 + 5 秒容忍。
+fn snapshot_is_fresh(fetched_at: Instant, now: Instant, base_secs: i64) -> bool {
+    now.saturating_duration_since(fetched_at) <= Duration::from_secs(base_secs.max(1) as u64 + 5)
 }
 
-/// 斗鱼/虎牙是否启用关注列表批量（含手动房自动晋升）：
-/// 登录后只要有 ≥1 个关注批量房（零额外页搭便车探测手动房），或 ≥2 个手动房
-/// （仅拉第 1 页前 120 条发现已关注主播，绝不翻后续页），就启用本拍批量分发。
-fn follow_list_batch_enabled(
+/// 纯手动房低频探测的退避时长：5m → 15m → 30m 封顶。
+fn manual_probe_backoff(misses: u32) -> Duration {
+    if misses <= 1 {
+        Duration::from_secs(5 * 60)
+    } else if misses == 2 {
+        Duration::from_secs(15 * 60)
+    } else {
+        Duration::from_secs(30 * 60)
+    }
+}
+
+/// 手动房集合与登录态指纹：新增/删除手动房或重新登录都会变化。
+fn manual_probe_fingerprint(logged_in: bool, manual_room_ids: &[&str]) -> u64 {
+    let mut ids: Vec<&str> = manual_room_ids.to_vec();
+    ids.sort_unstable();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    logged_in.hash(&mut hasher);
+    ids.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// 同步手动房探测状态：未登录或指纹变化（新增手动房/重新登录）时清零退避，
+/// 让下一拍立刻做一次新鲜探测。
+fn sync_manual_probe_state(
+    state: &mut ManualProbeState,
     logged_in: bool,
-    batch_follow_rooms: usize,
+    manual_room_ids: &[&str],
+) {
+    let fingerprint = manual_probe_fingerprint(logged_in, manual_room_ids);
+    if !logged_in || fingerprint != state.fingerprint {
+        state.misses = 0;
+        state.next_at = None;
+        state.fingerprint = fingerprint;
+    }
+}
+
+/// 纯手动房探测是否该发车：已登录、没有必须处理的关注/待首播工作、
+/// 至少 2 个手动房，并且已过退避截止时间。
+fn should_run_manual_probe(
+    logged_in: bool,
+    has_required_work: bool,
     manual_rooms: usize,
+    next_at: Option<Instant>,
+    now: Instant,
 ) -> bool {
-    logged_in && (batch_follow_rooms > 0 || manual_rooms >= 2)
+    logged_in
+        && !has_required_work
+        && manual_rooms >= 2
+        && match next_at {
+            None => true,
+            Some(at) => now >= at,
+        }
 }
 
 /// 虎牙房间是否已具备完整的关注批量身份（`batch_follow = true` 且已有 `platform_uid`）。
@@ -288,36 +372,73 @@ fn is_huya_required_batch_room(room: &omnirec_ipc::RoomRecord) -> bool {
             .is_some_and(|uid| !uid.trim().is_empty())
 }
 
-/// 这个房间这一拍该走哪个平台的批量状态；None 表示单房间检查。
+/// 一批关注接口成功返回后更新纯手动房探测退避：
+/// - 命中 ≥1 个手动房：立刻重置（`misses = 0, next_at = None`）；
+/// - 纯探测批 0 命中：累加失败并按 5m → 15m → 30m 推后下次探测；
+/// - 常规批 0 命中不影响探测节奏；失败/限流路径不会调用这里。
+fn update_manual_probe_after_batch(
+    manual_probe: &Mutex<ManualProbeState>,
+    manual_probe_only: bool,
+    probe_count: usize,
+    probe_hits: usize,
+) {
+    if probe_count == 0 && !manual_probe_only {
+        return;
+    }
+    let mut state = manual_probe
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if probe_hits > 0 {
+        state.misses = 0;
+        state.next_at = None;
+    } else if manual_probe_only {
+        state.misses = state.misses.saturating_add(1);
+        state.next_at = Some(Instant::now() + manual_probe_backoff(state.misses));
+    }
+}
+
+/// 纯手动房探测遇到登录态失效或常规网络错误时，按最短 5 分钟冷却重试；
+/// 不递增 `misses`，避免一次网络抖动把探测退避误升级到 15m/30m。
+fn defer_manual_probe_on_error(manual_probe: &Mutex<ManualProbeState>, manual_probe_only: bool) {
+    if !manual_probe_only {
+        return;
+    }
+    let mut state = manual_probe
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.next_at = Some(Instant::now() + manual_probe_backoff(1));
+}
+
+/// 启用关注批量后，只有 `batch_follow = true` 的房间进平台批量拍。
+/// 所有手动房（`batch_follow == false` 以及尚缺 `platform_uid` 的虎牙房）
+/// 返回 `None`，全部回归各自独立的 `schedule` 错峰单房排期：
+/// 1) 按 room.id 哈希均匀散开，不在批量拍点集中并发突刺；
+/// 2) 关注接口触发限流/风控冷却时，手动房完全不受连坐。
 fn batchable_platform(
     room: &omnirec_ipc::RoomRecord,
-    douyu_feed_enabled: bool,
-    douyin_feed_enabled: bool,
-    huya_feed_enabled: bool,
+    douyu_ready: bool,
+    douyin_ready: bool,
+    huya_ready: bool,
 ) -> Option<&'static str> {
     if is_batchable(room) {
         return Some("bilibili");
     }
-    // 斗鱼启用关注列表批量时，手动房一并纳入同一拍分发：命中的自动晋升 batch_follow=true，
-    // 未命中的回退单房 betard，且不会因未关注手动房多翻页；仅 1 个手动房时直接走单房。
-    if douyu_feed_enabled && room.platform == "douyu" && !room.room_key.trim().is_empty() {
+    if douyu_ready
+        && room.platform == "douyu"
+        && room.batch_follow
+        && !room.room_key.trim().is_empty()
+    {
         return Some("douyu");
     }
-    // 抖音统一关注在播流不再要求 internal_room_id，手动房也纳入同一拍分发，
-    // 命中关注在播即可自动升级为批量状态，未命中再走单房检查。
-    if douyin_feed_enabled && room.platform == "douyin" && !room.room_key.trim().is_empty() {
+    // 抖音统一关注在播流仍不要求 internal_room_id，但必须是关注批量房。
+    if douyin_ready
+        && room.platform == "douyin"
+        && room.batch_follow
+        && !room.room_key.trim().is_empty()
+    {
         return Some("douyin");
     }
-    // 虎牙启用关注列表批量时，手动房与尚缺 platform_uid 的房间一并纳入同一拍分发：
-    // 命中关注列表即自动晋升 batch_follow=true 并补齐 platform_uid，未命中安全回退单房。
-    if huya_feed_enabled
-        && room.platform == "huya"
-        && (!room.room_key.trim().is_empty()
-            || room
-                .platform_uid
-                .as_deref()
-                .is_some_and(|uid| !uid.trim().is_empty()))
-    {
+    if huya_ready && is_huya_required_batch_room(room) {
         return Some("huya");
     }
     None
@@ -604,9 +725,14 @@ fn tick(
     if base <= 0 {
         // 关闭自动检测时丢掉所有批量节奏；重新开启后按新间隔重新散开，
         // 不沿用关闭前的旧拍点。在途批量仍会回传，inflight 标记照常清。
+        // 同时清掉内存关注快照，避免关闭/重开或登出后残留过期数据。
         for state in batches.values_mut() {
             state.interval = None;
             state.at = None;
+            *state
+                .follow_snapshot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         }
         return;
     }
@@ -616,12 +742,80 @@ fn tick(
     schedule.retain(|id, _| alive.contains(id.as_str()));
 
     let now = Instant::now();
+    let douyu_ready = douyu_batch_ready(crate::credential::is_ok("douyu"));
+    let douyin_ready = douyin_batch_ready(crate::credential::is_ok("douyin"));
+    let huya_ready = huya_batch_ready(crate::credential::is_ok("huya"));
+    // 未登录（登出后）立即清掉对应平台的关注快照，避免残留旧关注数据。
+    for (platform, ready) in [
+        ("douyu", douyu_ready),
+        ("douyin", douyin_ready),
+        ("huya", huya_ready),
+    ] {
+        if !ready {
+            if let Some(state) = batches.get(platform) {
+                *state
+                    .follow_snapshot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            }
+        }
+    }
+    // 本拍活跃（未暂停）的手动房：只作为关注批量接口的免费探测对象，
+    // 不进入 batch_rooms、不标记 inflight，仍按自己的错峰单房排期运行。
+    let mut manual_rooms_by_platform: HashMap<&'static str, Vec<omnirec_ipc::RoomRecord>> =
+        HashMap::new();
+    for room in rooms {
+        if room.monitor_paused {
+            continue;
+        }
+        match room.platform.as_str() {
+            "douyu" if !room.room_key.trim().is_empty() && !room.batch_follow => {
+                manual_rooms_by_platform
+                    .entry("douyu")
+                    .or_default()
+                    .push(room.clone());
+            }
+            "douyin" if !room.room_key.trim().is_empty() && !room.batch_follow => {
+                manual_rooms_by_platform
+                    .entry("douyin")
+                    .or_default()
+                    .push(room.clone());
+            }
+            "huya"
+                if (!room.room_key.trim().is_empty()
+                    || room
+                        .platform_uid
+                        .as_deref()
+                        .is_some_and(|uid| !uid.trim().is_empty()))
+                    && !is_huya_required_batch_room(room) =>
+            {
+                manual_rooms_by_platform
+                    .entry("huya")
+                    .or_default()
+                    .push(room.clone());
+            }
+            _ => {}
+        }
+    }
     // 批量节奏独立于单房间排期：每个平台首次按哈希散开，之后严格每间隔一次。
     // 间隔被用户改过（30s → 5m 或反过来）时不能继续按旧节奏：否则调大后
     // 仍会按旧间隔打接口，调小后房间要等旧的长间隔才被查。
     let mut batch_due: HashMap<&'static str, bool> = HashMap::new();
     for platform in ["bilibili", "douyu", "douyin", "huya"] {
         let state = batches.get_mut(platform).expect("批量状态表缺少平台");
+        if matches!(platform, "douyin" | "douyu" | "huya") {
+            let logged_in = crate::credential::is_ok(platform);
+            let manual = manual_rooms_by_platform
+                .get(platform)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let ids: Vec<&str> = manual.iter().map(|room| room.id.as_str()).collect();
+            let mut probe_state = state
+                .manual_probe
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            sync_manual_probe_state(&mut probe_state, logged_in, &ids);
+        }
         if state.interval != Some(base) {
             state.interval = Some(base);
             state.at =
@@ -649,60 +843,6 @@ fn tick(
         }
         batch_due.insert(platform, due);
     }
-    let douyu_ready = douyu_batch_ready(crate::credential::is_ok("douyu"));
-    let douyin_ready = douyin_batch_ready(crate::credential::is_ok("douyin"));
-    let huya_ready = huya_batch_ready(crate::credential::is_ok("huya"));
-    let mut douyu_batch_rooms = 0usize;
-    let mut douyu_manual_rooms = 0usize;
-    let mut douyin_batch_rooms = 0usize;
-    let mut douyin_manual_rooms = 0usize;
-    let mut huya_batch_rooms = 0usize;
-    let mut huya_manual_rooms = 0usize;
-    for room in rooms {
-        if room.monitor_paused {
-            continue;
-        }
-        match room.platform.as_str() {
-            "douyu" if !room.room_key.trim().is_empty() => {
-                if room.batch_follow {
-                    douyu_batch_rooms += 1;
-                } else {
-                    douyu_manual_rooms += 1;
-                }
-            }
-            "douyin" if !room.room_key.trim().is_empty() => {
-                if room.batch_follow {
-                    douyin_batch_rooms += 1;
-                } else {
-                    douyin_manual_rooms += 1;
-                }
-            }
-            "huya"
-                if !room.room_key.trim().is_empty()
-                    || room
-                        .platform_uid
-                        .as_deref()
-                        .is_some_and(|uid| !uid.trim().is_empty()) =>
-            {
-                if is_huya_required_batch_room(room) {
-                    huya_batch_rooms += 1;
-                } else {
-                    huya_manual_rooms += 1;
-                }
-            }
-            _ => {}
-        }
-    }
-    let douyu_feed_enabled =
-        follow_list_batch_enabled(douyu_ready, douyu_batch_rooms, douyu_manual_rooms);
-    let douyin_feed_enabled = douyin_follow_feed_enabled(
-        douyin_ready,
-        has_pending_douyin,
-        douyin_batch_rooms,
-        douyin_manual_rooms,
-    );
-    let huya_feed_enabled =
-        follow_list_batch_enabled(huya_ready, huya_batch_rooms, huya_manual_rooms);
     let mut batch_rooms: HashMap<&'static str, Vec<omnirec_ipc::RoomRecord>> = HashMap::new();
 
     for room in rooms {
@@ -742,12 +882,7 @@ fn tick(
         // 可批量房间走平台批量状态：每个批量拍检查全部可批量房间，
         // 而不是「谁刚好在拍点上到期才带谁」。后一种做法会让拍点前几秒
         // 到期的房间白等一个完整间隔，实测 30 秒会拖成 60 秒。
-        if let Some(platform) = batchable_platform(
-            room,
-            douyu_feed_enabled,
-            douyin_feed_enabled,
-            huya_feed_enabled,
-        ) {
+        if let Some(platform) = batchable_platform(room, douyu_ready, douyin_ready, huya_ready) {
             // 上一批还在路上时整批跳过；不要在每一拍把拍点往后推，
             // 否则长批次结束后的下一批会被硬生生拖过一个完整间隔。
             let due = batch_due.get(platform).copied().unwrap_or(false);
@@ -772,13 +907,46 @@ fn tick(
         let recorder = recorder.clone();
         let tx = tx.clone();
         let id = room.id.clone();
+        // 手动房（含尚缺 platform_uid 的虎牙房）到达自己的错峰拍点时，
+        // 先尝试消费对应平台的关注内存快照：命中即零单房请求自动晋升。
+        let platform_manual_snapshot =
+            matches!(room.platform.as_str(), "douyin" | "douyu" | "huya")
+                && (!room.batch_follow
+                    || (room.platform == "huya" && !is_huya_required_batch_room(room)));
+        let follow_snapshot = platform_manual_snapshot
+            .then(|| {
+                batches
+                    .get(room.platform.as_str())
+                    .map(|state| state.follow_snapshot.clone())
+            })
+            .flatten();
         // 快照是借来的（缓存里的切片），扔进后台任务要自己的副本。
         let room = room.clone();
         tokio::spawn(async move {
             // 再套一层 spawn：检测任务 panic 时也要把结果发回去，否则 inflight
             // 永远清不掉，这个房间从此不再被检测（B8）。
-            let check =
-                tokio::spawn(async move { run_check(&app, &db, &broker, &recorder, &room).await });
+            let check = tokio::spawn(async move {
+                if let Some(snapshot) = follow_snapshot {
+                    let matched = {
+                        let guard = snapshot
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        try_match_follow_snapshot(&db, &room, &guard, base, Instant::now())
+                    };
+                    if let Some(info) = matched {
+                        return check_room_info(
+                            &app,
+                            &db,
+                            &broker,
+                            &recorder,
+                            &room,
+                            Arc::new(info),
+                        )
+                        .await;
+                    }
+                }
+                run_check(&app, &db, &broker, &recorder, &room).await
+            });
             let outcome = match check.await {
                 Ok(outcome) => outcome,
                 Err(err) => {
@@ -803,13 +971,47 @@ fn tick(
         state.at = Some((now + Duration::from_secs(base as u64)).max(now + Duration::from_secs(1)));
         let rooms = batch_rooms.remove(platform).unwrap_or_default();
         let douyin_pending_only = platform == "douyin" && douyin_ready && has_pending_douyin;
-        if rooms.is_empty() && !douyin_pending_only {
+        let has_required_work = !rooms.is_empty() || douyin_pending_only;
+        let probe_platform = matches!(platform, "douyin" | "douyu" | "huya");
+        let manual_rooms = if probe_platform {
+            manual_rooms_by_platform
+                .get(platform)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut manual_probe_only = false;
+        if probe_platform && !has_required_work {
+            let next_at = state
+                .manual_probe
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .next_at;
+            if !should_run_manual_probe(
+                crate::credential::is_ok(platform),
+                has_required_work,
+                manual_rooms.len(),
+                next_at,
+                now,
+            ) {
+                continue;
+            }
+            manual_probe_only = true;
+        } else if rooms.is_empty() && !douyin_pending_only {
             continue;
         }
+        let probe_rooms = if probe_platform {
+            manual_rooms
+        } else {
+            Vec::new()
+        };
         tracing::debug!(
             target: "omnirec_lib::monitor",
             platform,
             rooms = rooms.len(),
+            probes = probe_rooms.len(),
+            manual_probe_only,
             interval_sec = base,
             "批量状态检查开始"
         );
@@ -825,6 +1027,8 @@ fn tick(
         let not_before = state.not_before.clone();
         let missing_streaks = state.missing.clone();
         let unfollow_misses = state.unfollow_misses.clone();
+        let follow_snapshot = state.follow_snapshot.clone();
+        let manual_probe = state.manual_probe.clone();
         inflight.store(true, Ordering::Release);
         tokio::spawn(async move {
             // 整批 panic 也要给每个房间回结果，否则 inflight 会卡死；
@@ -836,11 +1040,15 @@ fn tick(
                 recorder,
                 platform,
                 rooms,
+                probe_rooms,
+                manual_probe_only,
                 tx.clone(),
                 completed_for_task,
                 not_before,
                 missing_streaks,
                 unfollow_misses,
+                follow_snapshot,
+                manual_probe,
             ));
             if let Err(err) = guard.await {
                 tracing::warn!(%err, platform, "批量检测任务异常退出");
@@ -888,11 +1096,15 @@ async fn run_douyin_follow_cycle(
     broker: Arc<StreamBroker>,
     recorder: Arc<Recorder>,
     rooms: Vec<omnirec_ipc::RoomRecord>,
+    probe_rooms: Vec<omnirec_ipc::RoomRecord>,
+    manual_probe_only: bool,
     tx: mpsc::UnboundedSender<(String, Outcome)>,
     completed: Arc<Mutex<HashSet<String>>>,
     not_before: Arc<Mutex<Option<Instant>>>,
     missing_streaks: Arc<Mutex<HashMap<String, u32>>>,
     unfollow_misses: Arc<Mutex<HashMap<String, u32>>>,
+    follow_snapshot: Arc<Mutex<Option<FollowSnapshot>>>,
+    manual_probe: Arc<Mutex<ManualProbeState>>,
 ) {
     use crate::platform::douyin_follow;
 
@@ -921,6 +1133,62 @@ async fn run_douyin_follow_cycle(
                         .or_insert_with(|| live.clone());
                 }
             }
+            // 成功拉到在播关注流后立即写入内存快照：手动房到达自己的错峰
+            // 单房拍点时可零请求命中并自动晋升为批量状态。
+            *follow_snapshot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(FollowSnapshot {
+                fetched_at: Instant::now(),
+                data: FollowSnapshotData::Douyin {
+                    by_web_rid: by_web_rid.clone(),
+                    by_uid: by_uid.clone(),
+                    by_internal: by_internal_room_id.clone(),
+                },
+            });
+
+            // 免费搭便车探测到的手动房：命中即立即晋升，并统计命中数维护探测退避。
+            let mut probe_hits = 0usize;
+            for room in &probe_rooms {
+                if let Some(live) =
+                    match_douyin_live_follow(room, &by_web_rid, &by_uid, &by_internal_room_id)
+                {
+                    probe_hits += 1;
+                    let uid_changed = room.platform_uid.as_deref() != Some(live.uid.as_str());
+                    let internal_changed =
+                        room.internal_room_id.as_deref() != Some(live.internal_room_id.as_str());
+                    if !room.batch_follow || uid_changed || internal_changed {
+                        match db.mark_douyin_batch_room(
+                            &room.id,
+                            Some(&live.uid),
+                            Some(&live.internal_room_id),
+                        ) {
+                            Ok(()) => {
+                                if !room.batch_follow {
+                                    tracing::info!(
+                                        target: "omnirec_lib::monitor",
+                                        room_id = %room.id,
+                                        room_key = %room.room_key,
+                                        uid = %live.uid,
+                                        "抖音手动房命中关注在播列表，自动加入批量状态"
+                                    );
+                                }
+                            }
+                            Err(err) => tracing::warn!(
+                                target: "omnirec_lib::monitor",
+                                room_id = %room.id,
+                                error = %err,
+                                "抖音房间补齐批量标记失败"
+                            ),
+                        }
+                    }
+                }
+            }
+            update_manual_probe_after_batch(
+                &manual_probe,
+                manual_probe_only,
+                probe_rooms.len(),
+                probe_hits,
+            );
             let existing_room_ids: HashSet<String> =
                 rooms.iter().map(|room| room.id.clone()).collect();
 
@@ -979,9 +1247,9 @@ async fn run_douyin_follow_cycle(
                 ),
             }
 
-            // 步骤 B：本拍监控中的全部抖音房间。
-            let mut missing_rooms: Vec<omnirec_ipc::RoomRecord> = Vec::new();
-            let mut unfollow_candidates: HashSet<String> = HashSet::new();
+            // 步骤 B：先处理命中在播关注流的房间，再把未命中房收集起来由
+            // 两遍批量选择器决定本拍哪些单房抽查、哪些合成离线保持。
+            let mut missed_rooms: Vec<omnirec_ipc::RoomRecord> = Vec::new();
             for room in &rooms {
                 match match_douyin_live_follow(room, &by_web_rid, &by_uid, &by_internal_room_id) {
                     Some(live) => {
@@ -1026,27 +1294,29 @@ async fn run_douyin_follow_cycle(
                                 .await;
                         send_batch_outcome(&tx, &completed, room.id.clone(), outcome);
                     }
-                    None => {
-                        if !room.batch_follow {
-                            // 手动房不在关注在播流里，绝不按离线处理，直接单房检查。
-                            missing_rooms.push(room.clone());
-                            continue;
-                        }
-                        if keep_douyin_offline(
-                            room,
-                            recorder.is_recording(&room.id),
-                            &missing_streaks,
-                        ) {
-                            let info = Arc::new(offline_room_info(room));
-                            let outcome =
-                                check_room_info_deferred(&app, &db, &broker, &recorder, room, info)
-                                    .await;
-                            send_batch_outcome(&tx, &completed, room.id.clone(), outcome);
-                        } else {
-                            unfollow_candidates.insert(room.id.clone());
-                            missing_rooms.push(room.clone());
-                        }
+                    None => missed_rooms.push(room.clone()),
+                }
+            }
+
+            let to_probe = select_douyin_offline_probes(
+                &missed_rooms,
+                |id| recorder.is_recording(id),
+                &missing_streaks,
+                DOUYIN_OFFLINE_PROBE_MAX_PER_TICK,
+            );
+            let mut missing_rooms: Vec<omnirec_ipc::RoomRecord> = Vec::new();
+            let mut unfollow_candidates: HashSet<String> = HashSet::new();
+            for room in missed_rooms {
+                if to_probe.contains(&room.id) {
+                    if room.batch_follow {
+                        unfollow_candidates.insert(room.id.clone());
                     }
+                    missing_rooms.push(room);
+                } else {
+                    let info = Arc::new(offline_room_info(&room));
+                    let outcome =
+                        check_room_info_deferred(&app, &db, &broker, &recorder, &room, info).await;
+                    send_batch_outcome(&tx, &completed, room.id.clone(), outcome);
                 }
             }
 
@@ -1107,6 +1377,7 @@ async fn run_douyin_follow_cycle(
             }
         }
         Err(err) if err.is_auth_expired() => {
+            defer_manual_probe_on_error(&manual_probe, manual_probe_only);
             tracing::warn!(
                 error = %err,
                 platform = "douyin",
@@ -1135,6 +1406,7 @@ async fn run_douyin_follow_cycle(
             }
         }
         Err(err) => {
+            defer_manual_probe_on_error(&manual_probe, manual_probe_only);
             tracing::warn!(
                 error = %err,
                 platform = "douyin",
@@ -1235,11 +1507,15 @@ async fn run_batch_check(
     recorder: Arc<Recorder>,
     platform: &'static str,
     rooms: Vec<omnirec_ipc::RoomRecord>,
+    probe_rooms: Vec<omnirec_ipc::RoomRecord>,
+    manual_probe_only: bool,
     tx: mpsc::UnboundedSender<(String, Outcome)>,
     completed: Arc<Mutex<HashSet<String>>>,
     not_before: Arc<Mutex<Option<Instant>>>,
     missing_streaks: Arc<Mutex<HashMap<String, u32>>>,
     unfollow_misses: Arc<Mutex<HashMap<String, u32>>>,
+    follow_snapshot: Arc<Mutex<Option<FollowSnapshot>>>,
+    manual_probe: Arc<Mutex<ManualProbeState>>,
 ) {
     if platform == "douyin" {
         run_douyin_follow_cycle(
@@ -1248,11 +1524,15 @@ async fn run_batch_check(
             broker,
             recorder,
             rooms,
+            probe_rooms,
+            manual_probe_only,
             tx,
             completed,
             not_before,
             missing_streaks,
             unfollow_misses,
+            follow_snapshot,
+            manual_probe,
         )
         .await;
         return;
@@ -1277,12 +1557,18 @@ async fn run_batch_check(
                     probes.push(key.to_string());
                 }
             }
+            for room in &probe_rooms {
+                let key = room.room_key.trim();
+                if !key.is_empty() && !probes.iter().any(|probe| probe == key) {
+                    probes.push(key.to_string());
+                }
+            }
             (required, probes, Vec::new())
         } else if platform == "huya" {
             let mut required = Vec::new();
             let mut p_uids = Vec::new();
             let mut p_keys = Vec::new();
-            for room in &rooms {
+            for room in rooms.iter().chain(probe_rooms.iter()) {
                 let uid = room
                     .platform_uid
                     .as_deref()
@@ -1385,6 +1671,42 @@ async fn run_batch_check(
                 }
                 by_key.entry(status.uid.clone()).or_insert(status);
             }
+            // 斗鱼/虎牙：把本拍关注列表结果写入内存快照，供手动房在各自
+            // 错峰单房拍点零请求命中晋升；同时立即晋升本拍免费探测命中的手动房。
+            let mut probe_hits = 0usize;
+            if matches!(platform, "douyu" | "huya") {
+                let snapshot = FollowSnapshot {
+                    fetched_at: Instant::now(),
+                    data: FollowSnapshotData::FollowList {
+                        by_uid: by_key.clone(),
+                        by_room_id: huya_by_room_id.clone(),
+                        by_short_id: huya_by_short_id.clone(),
+                    },
+                };
+                if !probe_rooms.is_empty() {
+                    if let FollowSnapshotData::FollowList {
+                        by_uid,
+                        by_room_id,
+                        by_short_id,
+                    } = &snapshot.data
+                    {
+                        for room in &probe_rooms {
+                            let matched = if platform == "huya" {
+                                match_huya_follow_status(room, by_uid, by_room_id, by_short_id)
+                            } else {
+                                by_uid.get(room.room_key.trim())
+                            };
+                            if let Some(status) = matched {
+                                maybe_promote_follow_room(&db, platform, room, status);
+                                probe_hits += 1;
+                            }
+                        }
+                    }
+                }
+                *follow_snapshot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(snapshot);
+            }
             for room in rooms {
                 let matched = if platform == "huya" {
                     match_huya_follow_status(&room, &by_key, &huya_by_room_id, &huya_by_short_id)
@@ -1458,6 +1780,12 @@ async fn run_batch_check(
                 &completed,
             )
             .await;
+            update_manual_probe_after_batch(
+                &manual_probe,
+                manual_probe_only,
+                probe_rooms.len(),
+                probe_hits,
+            );
             tracing::debug!(
                 target: "omnirec_lib::monitor",
                 platform,
@@ -1500,6 +1828,7 @@ async fn run_batch_check(
             // 登录态失效不是风控：批量接口不能再用当前 Cookie，但单房匿名
             // 接口通常还能查。先降级让这一拍的状态继续更新，账号维护循环
             // 会复验/轮换 Cookie，恢复后批量自动重新生效。
+            defer_manual_probe_on_error(&manual_probe, manual_probe_only);
             tracing::warn!(
                 error = %err,
                 platform,
@@ -1530,6 +1859,7 @@ async fn run_batch_check(
             }
         }
         Err(err) => {
+            defer_manual_probe_on_error(&manual_probe, manual_probe_only);
             tracing::warn!(
                 error = %err,
                 platform,
@@ -1650,6 +1980,93 @@ fn maybe_promote_follow_room(
     }
 }
 
+/// 手动房到达自己的错峰单房拍点时，尝试用对应平台的内存关注快照零请求晋升。
+///
+/// 快照过期或平台数据不匹配时返回 `None`（调用方回退常规单房检查）；
+/// 命中时立即把房间写库晋升为 `batch_follow = true` 并返回命中项的 `RoomInfo`。
+fn try_match_follow_snapshot(
+    db: &Db,
+    room: &omnirec_ipc::RoomRecord,
+    snapshot: &Option<FollowSnapshot>,
+    base_secs: i64,
+    now: Instant,
+) -> Option<RoomInfo> {
+    let snapshot = snapshot.as_ref()?;
+    if !snapshot_is_fresh(snapshot.fetched_at, now, base_secs) {
+        return None;
+    }
+    match (&snapshot.data, room.platform.as_str()) {
+        (
+            FollowSnapshotData::Douyin {
+                by_web_rid,
+                by_uid,
+                by_internal,
+            },
+            "douyin",
+        ) => {
+            let live = match_douyin_live_follow(room, by_web_rid, by_uid, by_internal)?;
+            let current = db.get_room(&room.id).ok().flatten();
+            let target = current.as_ref().unwrap_or(room);
+            let uid_changed = target.platform_uid.as_deref() != Some(live.uid.as_str());
+            let internal_changed =
+                target.internal_room_id.as_deref() != Some(live.internal_room_id.as_str());
+            if !target.batch_follow || uid_changed || internal_changed {
+                match db.mark_douyin_batch_room(
+                    &target.id,
+                    Some(&live.uid),
+                    Some(&live.internal_room_id),
+                ) {
+                    Ok(()) => {
+                        if !target.batch_follow {
+                            tracing::info!(
+                                target: "omnirec_lib::monitor",
+                                room_id = %target.id,
+                                room_key = %target.room_key,
+                                uid = %live.uid,
+                                "抖音手动房命中关注快照，自动加入批量状态"
+                            );
+                        }
+                    }
+                    Err(err) => tracing::warn!(
+                        target: "omnirec_lib::monitor",
+                        room_id = %target.id,
+                        error = %err,
+                        "抖音房间补齐批量标记失败"
+                    ),
+                }
+            }
+            Some(crate::platform::douyin_follow::live_follow_to_room_info(
+                live,
+                Some(target),
+                None,
+                None,
+            ))
+        }
+        (FollowSnapshotData::FollowList { by_uid, .. }, "douyu") => {
+            let status = by_uid.get(room.room_key.trim())?;
+            let current = db.get_room(&room.id).ok().flatten();
+            let target = current.as_ref().unwrap_or(room);
+            maybe_promote_follow_room(db, "douyu", target, status);
+            Some(batch_room_info(status, target, "douyu"))
+        }
+        (
+            FollowSnapshotData::FollowList {
+                by_uid,
+                by_room_id,
+                by_short_id,
+            },
+            "huya",
+        ) => {
+            let status = match_huya_follow_status(room, by_uid, by_room_id, by_short_id)?;
+            let current = db.get_room(&room.id).ok().flatten();
+            let target = current.as_ref().unwrap_or(room);
+            maybe_promote_follow_room(db, "huya", target, status);
+            Some(batch_room_info(status, target, "huya"))
+        }
+        _ => None,
+    }
+}
+
 /// 这一拍在批量里命中了：清掉连续缺项计数。
 fn clear_batch_missing(streaks: &Mutex<HashMap<String, u32>>, room_id: &str) {
     streaks
@@ -1706,27 +2123,60 @@ fn note_batch_missing(
     misses
 }
 
-/// 抖音关注房在关注在播流缺失时能否直接保持离线。
+/// 抖音离线关注房两遍批量选择：决定本拍哪些未命中房需要单房抽查。
 ///
-/// 必须确实来自关注导入、上一轮已经离线且当前没有在录；前两拍直接合成离线，
-/// 第三拍归零并回退单房抽查（防止离线期间取关后永久漏播）。正在直播或正在录制
-/// 必须立刻单房确认，绝不因关注流缺项误停录制。
-fn keep_douyin_offline(
-    room: &omnirec_ipc::RoomRecord,
-    is_recording: bool,
+/// 第一遍：
+/// - 非抖音、非关注批量、上一轮在播或正在录制：直接加入返回集合立即单房确认，
+///   不消耗离线配额，也不写入 `streaks`；
+/// - 其余离线关注房先清理 `streaks` 里已删除/暂停/在播/降级等无关旧条目，
+///   再按确定性哈希错峰初始化并递增缺失计数。
+///
+/// 第二遍：把所有到期（`count >= DOUYIN_OFFLINE_PROBE_EVERY`）的候选按
+/// `(count DESC, id ASC)` 排序，取前 `max_probes` 个加入返回集合并把计数归零；
+/// 未获配额的到期房保留递增后的计数，下一拍自然最高优先，不会浪费单拍配额。
+fn select_douyin_offline_probes<F>(
+    missed_rooms: &[omnirec_ipc::RoomRecord],
+    is_recording: F,
     streaks: &Mutex<HashMap<String, u32>>,
-) -> bool {
-    if room.platform != "douyin" || !room.batch_follow || room.is_live || is_recording {
-        return false;
+    max_probes: usize,
+) -> HashSet<String>
+where
+    F: Fn(&str) -> bool,
+{
+    let mut to_probe: HashSet<String> = HashSet::new();
+    let mut offline_ids: HashSet<&str> = HashSet::new();
+    let mut candidates: Vec<&omnirec_ipc::RoomRecord> = Vec::new();
+    for room in missed_rooms {
+        if room.platform != "douyin" || !room.batch_follow || room.is_live || is_recording(&room.id)
+        {
+            to_probe.insert(room.id.clone());
+        } else {
+            offline_ids.insert(room.id.as_str());
+            candidates.push(room);
+        }
     }
-    let mut guard = streaks.lock().unwrap_or_else(|e| e.into_inner());
-    let misses = guard.entry(room.id.clone()).or_default();
-    *misses += 1;
-    if *misses >= 3 {
-        guard.remove(&room.id);
-        return false;
+    let mut guard = streaks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // 清理所有已删除、暂停、在播、手动或已取关降级的旧条目，彻底杜绝旧计数污染。
+    guard.retain(|id, _| offline_ids.contains(id.as_str()));
+    let mut due: Vec<(u32, String)> = Vec::new();
+    for room in candidates {
+        let initial = (hash64(&room.id, 1) % u64::from(DOUYIN_OFFLINE_PROBE_EVERY)) as u32;
+        let misses = guard.entry(room.id.clone()).or_insert(initial);
+        *misses = misses.saturating_add(1);
+        if *misses >= DOUYIN_OFFLINE_PROBE_EVERY {
+            due.push((*misses, room.id.clone()));
+        }
     }
-    true
+    due.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+    for (_, id) in due.into_iter().take(max_probes) {
+        if let Some(value) = guard.get_mut(&id) {
+            *value = 0;
+        }
+        to_probe.insert(id);
+    }
+    to_probe
 }
 
 /// 抖音批量没返回、且上一轮已经离线的关注房：合成一条离线状态。
@@ -2261,10 +2711,15 @@ mod tests {
         );
         assert_eq!(
             batchable_platform(&room, true, false, false),
-            Some("douyu"),
-            "启用斗鱼关注列表批量后，手动房也纳入本拍统一分发以支持免费自动晋升"
+            None,
+            "手动斗鱼房即使已登录也走独立错峰单房排期，不受关注批量冷却连坐"
         );
         room.batch_follow = true;
+        assert_eq!(
+            batchable_platform(&room, false, false, false),
+            None,
+            "未登录时不能进斗鱼批量"
+        );
         assert_eq!(
             batchable_platform(&room, true, false, false),
             Some("douyu"),
@@ -2284,12 +2739,12 @@ mod tests {
         assert_eq!(
             batchable_platform(&room, false, false, false),
             None,
-            "仅 1 个手动房（未启用统一在播流）时走单房检查"
+            "未登录且未启用统一在播流时走单房检查"
         );
         assert_eq!(
             batchable_platform(&room, false, true, false),
-            Some("douyin"),
-            "启用统一在播流后手动房也进本拍批量，且不要求 internal_room_id"
+            None,
+            "手动抖音房即使已登录也始终走独立错峰单房排期，靠关注快照自动晋升"
         );
 
         room.batch_follow = true;
@@ -2320,16 +2775,7 @@ mod tests {
     }
 
     #[test]
-    fn douyin_follow_feed_enabled_matrix() {
-        assert!(!douyin_follow_feed_enabled(false, true, 1, 5));
-        assert!(!douyin_follow_feed_enabled(true, false, 0, 1));
-        assert!(douyin_follow_feed_enabled(true, false, 0, 2));
-        assert!(douyin_follow_feed_enabled(true, true, 0, 0));
-        assert!(douyin_follow_feed_enabled(true, false, 1, 0));
-    }
-
-    #[test]
-    fn huya_batch_requires_login_and_supports_manual_auto_promotion() {
+    fn huya_batch_requires_login_and_uid_for_batch_follow_rooms() {
         let mut room = batch_room();
         room.platform = "huya".into();
         room.room_key = "660000".into();
@@ -2347,28 +2793,154 @@ mod tests {
             "启用后关注导入房按 lUid 进批量"
         );
         room.batch_follow = false;
-        room.platform_uid = None;
-        assert_eq!(
-            batchable_platform(&room, false, false, true),
-            Some("huya"),
-            "启用后无 platform_uid 的手动虎牙房也可按 room_key 参与免费探测与自动晋升"
-        );
-        room.room_key = "   ".into();
         assert_eq!(
             batchable_platform(&room, false, false, true),
             None,
-            "既无 room_key 又无 platform_uid 的虎牙房不能进批量"
+            "手动虎牙房即使已登录且带 UID 也走独立错峰单房排期，不受关注批量冷却连坐"
+        );
+        room.platform_uid = None;
+        assert_eq!(
+            batchable_platform(&room, false, false, true),
+            None,
+            "无 platform_uid 的手动虎牙房不满足批量身份，走独立单房排期"
+        );
+        room.batch_follow = true;
+        assert_eq!(
+            batchable_platform(&room, false, false, true),
+            None,
+            "batch_follow 但尚缺 platform_uid 的虎牙房也不能进批量"
+        );
+        room.platform_uid = Some("   ".into());
+        assert_eq!(
+            batchable_platform(&room, false, false, true),
+            None,
+            "空白 platform_uid 不能进虎牙批量"
+        );
+        room.room_key = "   ".into();
+        room.platform_uid = Some("1346609715".into());
+        assert_eq!(
+            batchable_platform(&room, false, false, true),
+            Some("huya"),
+            "虎牙批量按 platform_uid 判定，不依赖 room_key"
         );
     }
 
     #[test]
-    fn follow_list_batch_enabled_matrix_for_douyu_and_huya() {
-        assert!(!follow_list_batch_enabled(false, 2, 5));
-        assert!(!follow_list_batch_enabled(true, 0, 0));
-        assert!(!follow_list_batch_enabled(true, 0, 1));
-        assert!(follow_list_batch_enabled(true, 0, 2));
-        assert!(follow_list_batch_enabled(true, 1, 0));
-        assert!(follow_list_batch_enabled(true, 1, 1));
+    fn manual_probe_backoff_and_reset_on_new_room_or_relogin() {
+        assert_eq!(manual_probe_backoff(0), secs(300));
+        assert_eq!(manual_probe_backoff(1), secs(300));
+        assert_eq!(manual_probe_backoff(2), secs(900));
+        assert_eq!(manual_probe_backoff(3), secs(1800));
+        assert_eq!(manual_probe_backoff(4), secs(1800));
+
+        let mut state = ManualProbeState::default();
+        sync_manual_probe_state(&mut state, true, &["r1", "r2"]);
+        assert_eq!(
+            state.fingerprint,
+            manual_probe_fingerprint(true, &["r1", "r2"])
+        );
+        assert_eq!(state.misses, 0);
+        assert!(state.next_at.is_none());
+
+        // 已有退避状态时，成员顺序变化不应刷新指纹；新增手动房立即清零。
+        let next_at = Instant::now() + secs(1800);
+        state.misses = 3;
+        state.next_at = Some(next_at);
+        sync_manual_probe_state(&mut state, true, &["r2", "r1"]);
+        assert_eq!(state.misses, 3, "同一手动房集合不应重置探测退避");
+        assert_eq!(state.next_at, Some(next_at));
+        sync_manual_probe_state(&mut state, true, &["r1", "r2", "r3"]);
+        assert_eq!(state.misses, 0, "新增手动房后指纹变化必须清零 misses");
+        assert!(state.next_at.is_none(), "新增手动房后下一拍立即新鲜探测");
+
+        // 未登录清空；重新登录（即使同一房间集合）指纹变化也必须清零。
+        state.misses = 2;
+        state.next_at = Some(Instant::now() + secs(900));
+        sync_manual_probe_state(&mut state, false, &["r1", "r2", "r3"]);
+        assert_eq!(state.misses, 0);
+        assert!(state.next_at.is_none());
+        state.misses = 3;
+        state.next_at = Some(Instant::now() + secs(1800));
+        sync_manual_probe_state(&mut state, true, &["r1", "r2", "r3"]);
+        assert_eq!(state.misses, 0, "重新登录后必须清零旧退避");
+        assert!(state.next_at.is_none(), "重新登录后下一拍立即新鲜探测");
+
+        // 触发条件矩阵：未登录、手动房不足 2 个、已有必做工作、未到 next_at 均不探测。
+        let now = Instant::now();
+        assert!(!should_run_manual_probe(false, false, 2, None, now));
+        assert!(!should_run_manual_probe(true, false, 0, None, now));
+        assert!(!should_run_manual_probe(true, false, 1, None, now));
+        assert!(!should_run_manual_probe(true, true, 2, None, now));
+        assert!(!should_run_manual_probe(
+            true,
+            false,
+            2,
+            Some(now + secs(1)),
+            now
+        ));
+        assert!(should_run_manual_probe(true, false, 2, None, now));
+        assert!(should_run_manual_probe(true, false, 2, Some(now), now));
+        assert!(should_run_manual_probe(true, false, 5, Some(now), now));
+
+        // 纯探测批 0 命中按 5m → 15m → 30m 推后；任一命中立即重置。
+        let probe = Mutex::new(ManualProbeState::default());
+        for expected in [300u64, 900, 1800, 1800] {
+            let before = Instant::now();
+            update_manual_probe_after_batch(&probe, true, 2, 0);
+            let state = probe.lock().unwrap();
+            let wait = state
+                .next_at
+                .expect("0 命中必须设置下次探测时间")
+                .saturating_duration_since(before);
+            assert!(
+                wait >= secs(expected) && wait <= secs(expected + 2),
+                "期望退避约 {expected}s，实际 {wait:?}"
+            );
+        }
+        assert_eq!(probe.lock().unwrap().misses, 4);
+        update_manual_probe_after_batch(&probe, true, 2, 1);
+        let state = probe.lock().unwrap();
+        assert_eq!(state.misses, 0);
+        assert!(state.next_at.is_none());
+        drop(state);
+        // 常规批 0 命中不惩罚探测退避。
+        let regular = Mutex::new(ManualProbeState {
+            misses: 2,
+            next_at: Some(Instant::now() + secs(900)),
+            fingerprint: 1,
+        });
+        update_manual_probe_after_batch(&regular, false, 2, 0);
+        assert_eq!(regular.lock().unwrap().misses, 2);
+
+        // 纯探测批遇到登录态失效/网络错误：设置约 5 分钟冷却且不递增 misses。
+        let error_state = Mutex::new(ManualProbeState {
+            misses: 2,
+            next_at: None,
+            fingerprint: 7,
+        });
+        let before = Instant::now();
+        defer_manual_probe_on_error(&error_state, true);
+        let state = error_state.lock().unwrap();
+        assert_eq!(state.misses, 2, "错误冷却不得递增 misses");
+        let wait = state
+            .next_at
+            .expect("纯探测错误后必须设置重试冷却")
+            .saturating_duration_since(before);
+        assert!(
+            wait >= secs(300) && wait <= secs(302),
+            "错误冷却应约 300s，实际 {wait:?}"
+        );
+        drop(state);
+        // 非纯探测批无副作用。
+        let untouched = Mutex::new(ManualProbeState {
+            misses: 1,
+            next_at: None,
+            fingerprint: 9,
+        });
+        defer_manual_probe_on_error(&untouched, false);
+        let state = untouched.lock().unwrap();
+        assert_eq!(state.misses, 1);
+        assert!(state.next_at.is_none());
     }
 
     #[test]
@@ -2487,6 +3059,223 @@ mod tests {
     }
 
     #[test]
+    fn try_match_follow_snapshot_promotes_manual_rooms_and_respects_ttl() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("omnirec.db")).unwrap();
+        db.exec_batch_for_test(
+            "INSERT INTO room (id, platform, room_key, canonical_url, host_name, title, batch_follow, created_at, updated_at)
+             VALUES
+               ('dy-m', 'douyin', '938611933111', 'https://live.douyin.com/938611933111', '抖音主播', '标题', 0, 0, 0),
+               ('dyu-m', 'douyu', '9999', 'https://www.douyu.com/9999', '斗鱼主播', '标题', 0, 0, 0),
+               ('hy-m', 'huya', '660000', 'https://www.huya.com/660000', '虎牙主播', '标题', 0, 0, 0)",
+        )
+        .unwrap();
+        let make_status = |uid: &str, room_id: &str| omnirec_ipc::LiveStatus {
+            uid: uid.into(),
+            room_id: Some(room_id.into()),
+            short_id: None,
+            uname: format!("主播-{uid}"),
+            title: "标题".into(),
+            avatar_url: None,
+            cover_url: None,
+            area_name: None,
+            is_live: true,
+            video_loop: false,
+            started_at: None,
+            online: None,
+        };
+        let live = live_follow_for("U1", "938611933111", "ROOM-1");
+        let douyu_status = make_status("9999", "9999");
+        let huya_status = make_status("1346609715", "660000");
+        let fetched_at = Instant::now();
+        let douyin_snapshot = FollowSnapshot {
+            fetched_at,
+            data: FollowSnapshotData::Douyin {
+                by_web_rid: HashMap::from([("938611933111".to_string(), live.clone())]),
+                by_uid: HashMap::from([("U1".to_string(), live.clone())]),
+                by_internal: HashMap::from([("ROOM-1".to_string(), live.clone())]),
+            },
+        };
+        let douyu_snapshot = FollowSnapshot {
+            fetched_at,
+            data: FollowSnapshotData::FollowList {
+                by_uid: HashMap::from([("9999".to_string(), douyu_status.clone())]),
+                by_room_id: HashMap::new(),
+                by_short_id: HashMap::new(),
+            },
+        };
+        let huya_snapshot = FollowSnapshot {
+            fetched_at,
+            data: FollowSnapshotData::FollowList {
+                by_uid: HashMap::from([("1346609715".to_string(), huya_status.clone())]),
+                by_room_id: HashMap::from([("660000".to_string(), huya_status.clone())]),
+                by_short_id: HashMap::from([("lpl".to_string(), huya_status.clone())]),
+            },
+        };
+        let douyin_snapshot_reuse = douyin_snapshot.clone();
+        let douyu_snapshot_reuse = douyu_snapshot.clone();
+        let huya_snapshot_reuse = huya_snapshot.clone();
+
+        assert!(snapshot_is_fresh(fetched_at, fetched_at + secs(35), 30));
+        assert!(!snapshot_is_fresh(
+            fetched_at,
+            fetched_at + secs(35) + Duration::from_millis(1),
+            30
+        ));
+
+        // 过期快照（超过 base + 5s）：全部返回 None 且绝不改 DB。
+        let stale_now = fetched_at + secs(36);
+        let dy_room = db.get_room("dy-m").unwrap().unwrap();
+        let dyu_room = db.get_room("dyu-m").unwrap().unwrap();
+        let hy_room = db.get_room("hy-m").unwrap().unwrap();
+        assert!(try_match_follow_snapshot(
+            &db,
+            &dy_room,
+            &Some(douyin_snapshot.clone()),
+            30,
+            stale_now
+        )
+        .is_none());
+        assert!(try_match_follow_snapshot(
+            &db,
+            &dyu_room,
+            &Some(douyu_snapshot.clone()),
+            30,
+            stale_now
+        )
+        .is_none());
+        assert!(try_match_follow_snapshot(
+            &db,
+            &hy_room,
+            &Some(huya_snapshot.clone()),
+            30,
+            stale_now
+        )
+        .is_none());
+        assert!(try_match_follow_snapshot(&db, &dy_room, &None, 30, Instant::now()).is_none());
+        for (id, platform_uid) in [("dy-m", None::<&str>), ("dyu-m", None), ("hy-m", None)] {
+            let room = db.get_room(id).unwrap().unwrap();
+            assert!(!room.batch_follow, "{id} 过期快照不得晋升");
+            assert_eq!(room.platform_uid.as_deref(), platform_uid);
+            assert_eq!(room.internal_room_id.as_deref(), None);
+        }
+
+        // 新鲜快照：手动房零请求命中并自动晋升。
+        let fresh_now = Instant::now();
+        let info = try_match_follow_snapshot(
+            &db,
+            &dy_room,
+            &Some(FollowSnapshot {
+                fetched_at: fresh_now,
+                ..douyin_snapshot
+            }),
+            30,
+            fresh_now,
+        )
+        .expect("抖音手动房应命中新鲜快照");
+        assert!(info.is_live);
+        let promoted_dy = db.get_room("dy-m").unwrap().unwrap();
+        assert!(promoted_dy.batch_follow);
+        assert_eq!(promoted_dy.platform_uid.as_deref(), Some("U1"));
+        assert_eq!(
+            promoted_dy.internal_room_id.as_deref(),
+            Some("ROOM-1"),
+            "抖音晋升需补齐 platform_uid 与 internal_room_id"
+        );
+
+        let info = try_match_follow_snapshot(
+            &db,
+            &dyu_room,
+            &Some(FollowSnapshot {
+                fetched_at: fresh_now,
+                ..douyu_snapshot
+            }),
+            30,
+            fresh_now,
+        )
+        .expect("斗鱼手动房应命中新鲜快照");
+        assert!(info.is_live);
+        let promoted_dyu = db.get_room("dyu-m").unwrap().unwrap();
+        assert!(promoted_dyu.batch_follow);
+        assert_eq!(
+            promoted_dyu.platform_uid, None,
+            "斗鱼晋升不得写入 platform_uid"
+        );
+
+        let info = try_match_follow_snapshot(
+            &db,
+            &hy_room,
+            &Some(FollowSnapshot {
+                fetched_at: fresh_now,
+                ..huya_snapshot
+            }),
+            30,
+            fresh_now,
+        )
+        .expect("虎牙手动房应命中新鲜快照");
+        assert!(info.is_live);
+        let promoted_hy = db.get_room("hy-m").unwrap().unwrap();
+        assert!(promoted_hy.batch_follow);
+        assert_eq!(
+            promoted_hy.platform_uid.as_deref(),
+            Some("1346609715"),
+            "虎牙晋升必须补齐 platform_uid"
+        );
+
+        // 二次调用：仍传入陈旧的 batch_follow=false room，验证仍命中新鲜快照
+        // 返回 RoomInfo，但不会重复写库晋升或破坏已晋升状态。
+        let second_now = Instant::now();
+        let info = try_match_follow_snapshot(
+            &db,
+            &dy_room,
+            &Some(FollowSnapshot {
+                fetched_at: second_now,
+                ..douyin_snapshot_reuse
+            }),
+            30,
+            second_now,
+        )
+        .expect("已晋升抖音房仍应返回快照命中的 RoomInfo");
+        assert!(info.is_live);
+        let again_dy = db.get_room("dy-m").unwrap().unwrap();
+        assert!(again_dy.batch_follow);
+        assert_eq!(again_dy.platform_uid.as_deref(), Some("U1"));
+        assert_eq!(again_dy.internal_room_id.as_deref(), Some("ROOM-1"));
+
+        let info = try_match_follow_snapshot(
+            &db,
+            &dyu_room,
+            &Some(FollowSnapshot {
+                fetched_at: second_now,
+                ..douyu_snapshot_reuse
+            }),
+            30,
+            second_now,
+        )
+        .expect("已晋升斗鱼房仍应返回快照命中的 RoomInfo");
+        assert!(info.is_live);
+        let again_dyu = db.get_room("dyu-m").unwrap().unwrap();
+        assert!(again_dyu.batch_follow);
+        assert_eq!(again_dyu.platform_uid, None);
+
+        let info = try_match_follow_snapshot(
+            &db,
+            &hy_room,
+            &Some(FollowSnapshot {
+                fetched_at: second_now,
+                ..huya_snapshot_reuse
+            }),
+            30,
+            second_now,
+        )
+        .expect("已晋升虎牙房仍应返回快照命中的 RoomInfo");
+        assert!(info.is_live);
+        let again_hy = db.get_room("hy-m").unwrap().unwrap();
+        assert!(again_hy.batch_follow);
+        assert_eq!(again_hy.platform_uid.as_deref(), Some("1346609715"));
+    }
+
+    #[test]
     fn huya_and_douyu_missing_degrade_only_after_three_misses() {
         for platform in ["huya", "douyu"] {
             assert!(!should_clear_batch_follow(platform, 1, true));
@@ -2504,30 +3293,224 @@ mod tests {
         room.platform = "douyin".into();
         room.room_key = "7708331906513767187".into();
         room.batch_follow = true;
-
-        // 上一轮已离线：前两拍保持离线，第三拍归零并回退单房抽查。
         room.is_live = false;
+
+        // 上一轮在播：批量漏项不能直接判离线，必须立刻单房确认且不写入离线计数。
+        let mut live = room.clone();
+        live.is_live = true;
         let streaks = Mutex::new(HashMap::new());
-        assert!(keep_douyin_offline(&room, false, &streaks));
-        assert!(keep_douyin_offline(&room, false, &streaks));
-        assert!(!keep_douyin_offline(&room, false, &streaks));
+        let selected = select_douyin_offline_probes(&[live.clone()], |_: &str| false, &streaks, 3);
+        assert_eq!(selected, HashSet::from([live.id.clone()]));
+        assert!(streaks.lock().unwrap().is_empty());
 
-        // 上一轮在播：批量漏项不能直接判离线，必须单房确认。
-        room.is_live = true;
-        assert!(!keep_douyin_offline(&room, false, &streaks));
+        // 正在录制时即使快照 is_live=false 也绝不跳过单房确认，且不写入离线计数。
+        let selected = select_douyin_offline_probes(
+            std::slice::from_ref(&room),
+            |id: &str| id == room.id,
+            &streaks,
+            3,
+        );
+        assert!(selected.contains(&room.id));
+        assert!(streaks.lock().unwrap().is_empty());
 
-        // 正在录制时即使快照 is_live=false 也绝不跳过单房确认，且不消耗离线计数。
-        room.is_live = false;
-        room.batch_follow = true;
-        let recording_streaks = Mutex::new(HashMap::new());
-        assert!(!keep_douyin_offline(&room, true, &recording_streaks));
-        assert!(keep_douyin_offline(&room, false, &recording_streaks));
-        assert!(keep_douyin_offline(&room, false, &recording_streaks));
-        assert!(!keep_douyin_offline(&room, false, &recording_streaks));
+        // 非抖音或手动房同样立即进入抽查集合，不写离线计数。
+        let mut other = room.clone();
+        other.platform = "douyu".into();
+        let selected = select_douyin_offline_probes(&[other.clone()], |_: &str| false, &streaks, 3);
+        assert!(selected.contains(&other.id));
+        let mut manual = room.clone();
+        manual.batch_follow = false;
+        let selected =
+            select_douyin_offline_probes(&[manual.clone()], |_: &str| false, &streaks, 3);
+        assert!(selected.contains(&manual.id));
+        assert!(streaks.lock().unwrap().is_empty());
 
-        // 手动添加的抖音房根本不在关注列表，不能拿批量缺失当离线。
-        room.batch_follow = false;
-        assert!(!keep_douyin_offline(&room, false, &streaks));
+        // 离线关注房按哈希错峰计数，每 10 拍只抽查一次。
+        let streaks = Mutex::new(HashMap::new());
+        let mut probes = 0;
+        for _ in 0..DOUYIN_OFFLINE_PROBE_EVERY {
+            let selected = select_douyin_offline_probes(
+                std::slice::from_ref(&room),
+                |_: &str| false,
+                &streaks,
+                DOUYIN_OFFLINE_PROBE_MAX_PER_TICK,
+            );
+            if selected.contains(&room.id) {
+                probes += 1;
+            }
+        }
+        assert_eq!(probes, 1, "每 10 拍只抽查一次");
+    }
+
+    #[test]
+    fn douyin_offline_probe_selection_cleans_stale_and_uses_full_budget() {
+        // 旧条目（已删除/暂停/取关降级）高计数必须被清理，绝不能阻塞活跃房到阈值 10 的抽查。
+        let mut active = batch_room();
+        active.id = "active-room".into();
+        active.platform = "douyin".into();
+        active.room_key = "938611933111".into();
+        active.batch_follow = true;
+        active.is_live = false;
+        let streaks = Mutex::new(HashMap::from([
+            ("deleted-room".to_string(), 25u32),
+            (active.id.clone(), DOUYIN_OFFLINE_PROBE_EVERY),
+        ]));
+        let selected = select_douyin_offline_probes(
+            std::slice::from_ref(&active),
+            |_: &str| false,
+            &streaks,
+            DOUYIN_OFFLINE_PROBE_MAX_PER_TICK,
+        );
+        assert_eq!(selected, HashSet::from([active.id.clone()]));
+        {
+            let guard = streaks.lock().unwrap();
+            assert!(
+                !guard.contains_key("deleted-room"),
+                "已删除/暂停/降级的旧条目必须被清理"
+            );
+            assert_eq!(guard.get(&active.id).copied(), Some(0));
+        }
+
+        // [R0(9), R1(9), R2(9), R3(10)] 递增后为 [10,10,10,11]，
+        // max_probes=3 时必须恰好抽查 3 个（含 R3），不能浪费单拍配额。
+        let rooms: Vec<omnirec_ipc::RoomRecord> = (0..4)
+            .map(|index| {
+                let mut room = batch_room();
+                room.id = format!("r{index}");
+                room.platform = "douyin".into();
+                room.room_key = format!("77083319065{:06}", index);
+                room.batch_follow = true;
+                room.is_live = false;
+                room
+            })
+            .collect();
+        let streaks = Mutex::new(HashMap::new());
+        {
+            let mut guard = streaks.lock().unwrap();
+            for (index, room) in rooms.iter().enumerate() {
+                let count = if index == 3 {
+                    DOUYIN_OFFLINE_PROBE_EVERY
+                } else {
+                    DOUYIN_OFFLINE_PROBE_EVERY - 1
+                };
+                guard.insert(room.id.clone(), count);
+            }
+        }
+        let selected = select_douyin_offline_probes(
+            &rooms,
+            |_: &str| false,
+            &streaks,
+            DOUYIN_OFFLINE_PROBE_MAX_PER_TICK,
+        );
+        assert_eq!(
+            selected.len(),
+            DOUYIN_OFFLINE_PROBE_MAX_PER_TICK,
+            "应恰好用满 3 个抽查配额，不能有空转浪费"
+        );
+        assert!(selected.contains("r3"), "count 11 的 R3 必须优先命中");
+        assert!(selected.contains("r0") && selected.contains("r1"));
+        {
+            let guard = streaks.lock().unwrap();
+            assert_eq!(guard.get("r0").copied(), Some(0));
+            assert_eq!(guard.get("r1").copied(), Some(0));
+            assert_eq!(guard.get("r3").copied(), Some(0));
+            assert_eq!(
+                guard.get("r2").copied(),
+                Some(DOUYIN_OFFLINE_PROBE_EVERY),
+                "未获配额的到期房保留递增后的计数"
+            );
+        }
+        let next = select_douyin_offline_probes(
+            &rooms,
+            |_: &str| false,
+            &streaks,
+            DOUYIN_OFFLINE_PROBE_MAX_PER_TICK,
+        );
+        assert_eq!(
+            next,
+            HashSet::from(["r2".to_string()]),
+            "余下的到期房下一拍应最高优先被抽查"
+        );
+        {
+            let guard = streaks.lock().unwrap();
+            assert_eq!(guard.get("r2").copied(), Some(0));
+            assert_eq!(guard.get("r0").copied(), Some(1));
+        }
+    }
+
+    #[test]
+    fn douyin_offline_probe_staggers_and_caps_per_tick() {
+        let rooms: Vec<omnirec_ipc::RoomRecord> = (0..60)
+            .map(|index| {
+                let mut room = batch_room();
+                room.id = format!("douyin-offline-{index}");
+                room.platform = "douyin".into();
+                room.room_key = format!("77083319065{:06}", index);
+                room.batch_follow = true;
+                room.is_live = false;
+                room
+            })
+            .collect();
+        let offsets: HashSet<u32> = rooms
+            .iter()
+            .map(|room| (hash64(&room.id, 1) % u64::from(DOUYIN_OFFLINE_PROBE_EVERY)) as u32)
+            .collect();
+        assert!(
+            offsets.len() >= 5,
+            "初始哈希偏移应把 60 个房间散在多个相位：{offsets:?}"
+        );
+        let streaks = Mutex::new(HashMap::new());
+        let mut probed = HashSet::new();
+        let mut max_per_tick = 0usize;
+        let mut saw_capped_tick = false;
+
+        for tick in 0..25 {
+            let selected = select_douyin_offline_probes(
+                &rooms,
+                |_: &str| false,
+                &streaks,
+                DOUYIN_OFFLINE_PROBE_MAX_PER_TICK,
+            );
+            let tick_probes = selected.len();
+            assert!(
+                tick_probes <= DOUYIN_OFFLINE_PROBE_MAX_PER_TICK,
+                "第 {tick} 拍单房抽查 {tick_probes} 个，超过单拍上限"
+            );
+            max_per_tick = max_per_tick.max(tick_probes);
+            if tick_probes == DOUYIN_OFFLINE_PROBE_MAX_PER_TICK {
+                saw_capped_tick = true;
+            }
+            for id in selected {
+                probed.insert(id);
+            }
+        }
+        assert_eq!(max_per_tick, DOUYIN_OFFLINE_PROBE_MAX_PER_TICK);
+        assert!(saw_capped_tick, "应有拍点恰好用满单拍配额");
+        assert_eq!(probed.len(), rooms.len(), "所有房间应在合理拍数内轮到抽查");
+
+        // 在播/在录房间直接进入单房确认集合，不占用配额也不写入离线计数。
+        let live = omnirec_ipc::RoomRecord {
+            is_live: true,
+            ..rooms[0].clone()
+        };
+        let immediate_streaks = Mutex::new(HashMap::new());
+        let selected = select_douyin_offline_probes(
+            std::slice::from_ref(&live),
+            |_: &str| false,
+            &immediate_streaks,
+            0,
+        );
+        assert_eq!(selected, HashSet::from([live.id.clone()]));
+        assert!(immediate_streaks.lock().unwrap().is_empty());
+        let recording = rooms[0].clone();
+        let selected = select_douyin_offline_probes(
+            std::slice::from_ref(&recording),
+            |id: &str| id == recording.id,
+            &immediate_streaks,
+            0,
+        );
+        assert_eq!(selected, HashSet::from([recording.id.clone()]));
+        assert!(immediate_streaks.lock().unwrap().is_empty());
     }
 
     fn live_follow_for(
@@ -2657,8 +3640,8 @@ mod tests {
         );
         assert_eq!(
             batchable_platform(&room, true, false, false),
-            Some("douyu"),
-            "启用斗鱼关注列表批量后，手动房也纳入同一拍分发以支持自动晋升"
+            None,
+            "手动斗鱼房即使已登录也走独立错峰单房排期"
         );
         room.batch_follow = true;
         assert_eq!(

@@ -19,12 +19,14 @@ import TagBadge from "../../components/ui/TagBadge";
 import { FilterChip, PageChip, PageSearch, PageShell, PageToolbar } from "../../components/ui/PageShell";
 import { LayoutGlyph, type LayoutKind } from "../../components/ui/LayoutGlyph";
 import AddRoomDialog from "./AddRoomDialog";
+import DouyinPoolDialog from "./DouyinPoolDialog";
 import ImportFollowsDialog from "./ImportFollowsDialog";
 import RoomRules from "./RoomRules";
 import InlineNote from "./InlineNote";
 import InlineTags from "./InlineTags";
 import { parseTags } from "./roomRuleInput";
 import {
+  douyinPoolList,
   isTauri,
   mediaReveal,
   monitorStatus,
@@ -48,6 +50,7 @@ import {
   roomsList,
   sessionSummary,
   viewOpen,
+  type DouyinFollow,
   type LineInfo,
   type MonitorStatus,
   type QualityInfo,
@@ -582,6 +585,8 @@ export default function MonitorPage({
   const [onlyRecording, setOnlyRecording] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
+  const [pendingPool, setPendingPool] = useState<DouyinFollow[]>([]);
+  const [poolOpen, setPoolOpen] = useState(false);
   const [removed, setRemoved] = useState<RemovedRoom[]>([]);
   const [removedOpen, setRemovedOpen] = useState(false);
   const [removedBusy, setRemovedBusy] = useState<string | null>(null);
@@ -669,9 +674,22 @@ export default function MonitorPage({
     }
   }, [notify]);
 
+  const refreshPendingPool = useCallback(async () => {
+    if (!isTauri()) {
+      setPendingPool([]);
+      return;
+    }
+    try {
+      setPendingPool(await douyinPoolList());
+    } catch {
+      // 待首播关注入口只做轻量提示；刷新失败不打断主列表加载。
+    }
+  }, []);
+
   // 单飞：同一时刻只有一条 rooms_list 在路上；期间的刷新请求合并成一次尾随刷新。
   const load = useCallback(async () => {
     if (!isTauri()) {
+      setPendingPool([]);
       setLoaded(true);
       return;
     }
@@ -692,6 +710,7 @@ export default function MonitorPage({
             if (!next.some((view) => view.room.id === id)) rowCache.current.delete(id);
           }
           setRemoved(await removedRooms());
+          await refreshPendingPool();
           loadErrorShown.current = false;
           setLoadFailed(false);
         } catch (err) {
@@ -706,7 +725,7 @@ export default function MonitorPage({
       loadInFlight.current = false;
       setLoaded(true);
     }
-  }, [notify]);
+  }, [notify, refreshPendingPool]);
 
   const retryLoad = () => {
     setLoadFailed(false);
@@ -734,6 +753,7 @@ export default function MonitorPage({
     let alive = true;
     onRoomsChanged(() => {
       requestReload();
+      void refreshPendingPool();
     })
       .then((fn) => {
         if (alive) unlistenAll = fn;
@@ -761,7 +781,7 @@ export default function MonitorPage({
       if (unlistenAll) unlistenAll();
       if (unlistenOne) unlistenOne();
     };
-  }, [load, requestReload]);
+  }, [load, requestReload, refreshPendingPool]);
 
   useLayoutEffect(() => {
     setLines(null);
@@ -1935,7 +1955,16 @@ export default function MonitorPage({
         open={importOpen}
         onOpenChange={setImportOpen}
         rooms={views}
-        onImported={() => load()}
+        onImported={async () => {
+          await load();
+          await refreshPendingPool();
+        }}
+      />
+      <DouyinPoolDialog
+        open={poolOpen}
+        onOpenChange={setPoolOpen}
+        items={pendingPool}
+        onChanged={refreshPendingPool}
       />
 
       <PageToolbar className="pt-4">
@@ -1998,6 +2027,15 @@ export default function MonitorPage({
             placeholder={t("monitor.searchPlaceholder")}
             clearLabel={t("common.clear")}
           />
+          {pendingPool.length > 0 ? (
+            <Button
+              size="lg"
+              variant="secondary"
+              onClick={() => setPoolOpen(true)}
+            >
+              {t("monitor.pendingPool.entry", { n: pendingPool.length })}
+            </Button>
+          ) : null}
           <Button
             size="lg"
             variant="secondary"

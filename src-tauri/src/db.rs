@@ -889,6 +889,43 @@ impl Db {
         Ok(())
     }
 
+    /// 修改待首播关注项的监控与自动录制开关；已转正的记录不受影响。
+    pub fn update_douyin_follow_flags(
+        &self,
+        uid: &str,
+        monitor: bool,
+        auto_record: bool,
+    ) -> Result<bool, AppError> {
+        let now = now_ts();
+        let changed = self
+            .lock()
+            .execute(
+                "UPDATE douyin_follow
+                    SET monitor = ?2, auto_record = ?3, updated_at = ?4
+                  WHERE uid = ?1 AND promoted_room_id IS NULL",
+                params![uid, monitor as i64, (monitor && auto_record) as i64, now],
+            )
+            .map_err(db_err)?;
+        Ok(changed > 0)
+    }
+
+    /// 从待首播关注池移除指定关注项；只删未转正的行，返回实际删除条数。
+    pub fn remove_douyin_follows(&self, uids: &[String]) -> Result<usize, AppError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(db_err)?;
+        let mut removed = 0usize;
+        for uid in uids {
+            removed += tx
+                .execute(
+                    "DELETE FROM douyin_follow WHERE uid = ?1 AND promoted_room_id IS NULL",
+                    params![uid.as_str()],
+                )
+                .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(removed)
+    }
+
     /// 关注池项已转成正式房间，后续不再扫描它。
     #[cfg(test)]
     pub fn mark_douyin_follow_promoted(
@@ -5383,6 +5420,68 @@ mod tests {
                 .expect("重复删除失败"),
             0
         );
+    }
+
+    #[test]
+    fn douyin_follow_update_and_remove_only_touch_pending_rows() {
+        let (db, _path) = temp_db("douyin-follow-pool-manage");
+        let item = |uid: &str| DouyinFollow {
+            uid: uid.into(),
+            sec_uid: String::new(),
+            uname: format!("主播-{uid}"),
+            avatar_url: None,
+            is_live: false,
+            web_rid: None,
+            internal_room_id: None,
+            title: String::new(),
+            cover_url: None,
+            area_name: None,
+            online: None,
+            started_at: None,
+            in_pool: true,
+            monitor: true,
+            auto_record: true,
+            promoted_room_id: None,
+        };
+        db.upsert_douyin_follow(&item("pending"), true, true)
+            .expect("写入待首播项失败");
+        db.upsert_douyin_follow(&item("promoted"), true, true)
+            .expect("写入已转正项失败");
+        db.mark_douyin_follow_promoted("promoted", "room-1")
+            .expect("标记转正失败");
+
+        assert!(db
+            .update_douyin_follow_flags("pending", false, true)
+            .expect("更新待首播开关失败"));
+        let rows = db.list_douyin_follows().expect("读取关注池失败");
+        let pending = rows
+            .iter()
+            .find(|row| row.uid == "pending")
+            .expect("待首播项缺失");
+        assert!(!pending.monitor);
+        assert!(!pending.auto_record, "关闭监控时必须同时关闭自动录制");
+
+        assert!(
+            !db.update_douyin_follow_flags("promoted", false, false)
+                .expect("更新已转正项失败"),
+            "已转正项不能被待首播开关修改"
+        );
+        let rows = db.list_douyin_follows().expect("读取关注池失败");
+        let promoted = rows
+            .iter()
+            .find(|row| row.uid == "promoted")
+            .expect("已转正项缺失");
+        assert!(promoted.monitor);
+        assert!(promoted.auto_record);
+
+        let removed = db
+            .remove_douyin_follows(&["pending".to_string(), "promoted".to_string()])
+            .expect("移除待首播项失败");
+        assert_eq!(removed, 1, "只能删除未转正的关注项");
+        let rows = db.list_douyin_follows().expect("读取关注池失败");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].uid, "promoted");
+        assert_eq!(rows[0].promoted_room_id.as_deref(), Some("room-1"));
     }
 
     #[test]

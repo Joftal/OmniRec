@@ -45,13 +45,10 @@ const T_SIMPLE_LIST: u8 = 13;
 /// 拉取一页关注。
 ///
 /// page 从 1 开始（协议里 iPageIndex 从 0 开始，这里在内部减一）。
+/// 弹窗翻页不再逐房复核在播项，避免打开导入时卡住；勾选导入后在
+/// `commands::rooms_import` 里只对真正要导入的在播项调用 `confirm_live` 排重播。
 pub async fn fetch_follow_page(page: u32) -> Result<HuyaFollowingPage, PlatformError> {
-    let mut fetched = fetch_follow_page_raw(page).await?;
-    // 导入弹窗也直接读这个接口：重播在关注列表里同样标「在播」，
-    // 这里先复核，避免把回放展示成直播、并在导入时误触发自动录制。
-    let (items, _) = confirm_live(fetched.items).await;
-    fetched.items = items;
-    Ok(fetched)
+    fetch_follow_page_raw(page).await
 }
 
 async fn fetch_follow_page_raw(page: u32) -> Result<HuyaFollowingPage, PlatformError> {
