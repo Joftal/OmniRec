@@ -55,12 +55,149 @@ export function danmakuFontOf(
   return `${bold ? 700 : 400} ${size}px ${DANMAKU_FONT_FAMILIES[family]}`;
 }
 
+/** 有界离屏精灵缓存：高密度弹幕下把每帧 5 次带模糊重绘降为 1 次位图拷贝。 */
+export const MAX_DANMAKU_SPRITE_CACHE = 256;
+const MAX_DANMAKU_SPRITE_SIDE = 4096;
+
+type HeavySprite = {
+  canvas: HTMLCanvasElement;
+  originX: number;
+  originY: number;
+  width: number;
+  height: number;
+};
+
+const heavySpriteCache = new Map<string, HeavySprite>();
+
+export function clearDanmakuSpriteCache(): void {
+  heavySpriteCache.clear();
+}
+
+export function danmakuSpriteCacheSize(): number {
+  return heavySpriteCache.size;
+}
+
+function drawHeavyFallback(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  x: number,
+  y: number,
+): void {
+  ctx.save();
+  ctx.lineJoin = "round";
+  ctx.strokeStyle = "rgba(0, 0, 0, 0.78)";
+  ctx.lineWidth = 2.5;
+  ctx.strokeText(text, x, y);
+  ctx.fillText(text, x, y);
+  ctx.restore();
+}
+
+function heavySpriteFor(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  shadowScale: number,
+): HeavySprite | null {
+  if (typeof document === "undefined" || typeof document.createElement !== "function") return null;
+  if (typeof ctx.fillText !== "function" || typeof ctx.drawImage !== "function") return null;
+  if (typeof ctx.measureText !== "function" || !text) return null;
+  if (typeof ctx.font !== "string" || typeof ctx.fillStyle !== "string") return null;
+  // 只缓存默认左对齐/字母基线的绘制；其他对齐方式保持直接绘制，避免偏移错位。
+  if (ctx.textAlign && ctx.textAlign !== "left" && ctx.textAlign !== "start") return null;
+  if (ctx.textBaseline && ctx.textBaseline !== "alphabetic") return null;
+  const shadowColor = "#000000";
+  const key = [ctx.font, ctx.fillStyle, shadowColor, shadowScale, text].join("|");
+  const cached = heavySpriteCache.get(key);
+  if (cached) {
+    // LRU：命中后移到队尾，超限时先淘汰最久未用的条目。
+    heavySpriteCache.delete(key);
+    heavySpriteCache.set(key, cached);
+    return cached;
+  }
+  let metrics: TextMetrics;
+  try {
+    metrics = ctx.measureText(text);
+  } catch {
+    return null;
+  }
+  const fontMatch = /(\d+(?:\.\d+)?)px/.exec(ctx.font);
+  const fontSize = fontMatch ? Number(fontMatch[1]) : 25;
+  const ascent =
+    metrics.fontBoundingBoxAscent ?? metrics.actualBoundingBoxAscent ?? fontSize * 0.9;
+  const descent =
+    metrics.fontBoundingBoxDescent ?? metrics.actualBoundingBoxDescent ?? fontSize * 0.25;
+  const textWidth = metrics.width;
+  if (
+    !Number.isFinite(textWidth) ||
+    textWidth <= 0 ||
+    !Number.isFinite(ascent) ||
+    !Number.isFinite(descent)
+  ) {
+    return null;
+  }
+  const actualLeft = Number.isFinite(metrics.actualBoundingBoxLeft) ? metrics.actualBoundingBoxLeft : 0;
+  const actualRight = Number.isFinite(metrics.actualBoundingBoxRight) ? metrics.actualBoundingBoxRight : textWidth;
+  const leftOverhang = Math.max(0, actualLeft);
+  const rightExtent = Math.max(textWidth, actualRight);
+  const pad = Math.ceil(2 * shadowScale + 2);
+  const width = Math.ceil(leftOverhang + rightExtent + pad * 2);
+  const height = Math.ceil(Math.max(0, ascent) + Math.max(0, descent) + pad * 2);
+  const pixelWidth = Math.ceil(width * shadowScale);
+  const pixelHeight = Math.ceil(height * shadowScale);
+  if (
+    width <= 0 ||
+    height <= 0 ||
+    pixelWidth <= 0 ||
+    pixelHeight <= 0 ||
+    pixelWidth > MAX_DANMAKU_SPRITE_SIDE ||
+    pixelHeight > MAX_DANMAKU_SPRITE_SIDE
+  ) {
+    return null;
+  }
+  const canvas = document.createElement("canvas");
+  canvas.width = pixelWidth;
+  canvas.height = pixelHeight;
+  const spriteCtx = canvas.getContext("2d");
+  if (!spriteCtx || typeof spriteCtx.fillText !== "function") return null;
+  spriteCtx.setTransform?.(shadowScale, 0, 0, shadowScale, 0, 0);
+  spriteCtx.font = ctx.font;
+  spriteCtx.fillStyle = ctx.fillStyle;
+  spriteCtx.textAlign = "left";
+  spriteCtx.textBaseline = "alphabetic";
+  spriteCtx.shadowColor = shadowColor;
+  spriteCtx.shadowBlur = 1 * shadowScale;
+  const originX = pad + leftOverhang;
+  const originY = pad + Math.max(0, ascent);
+  for (const [dx, dy] of [
+    [1, 0],
+    [0, 1],
+    [0, -1],
+    [-1, 0],
+  ] as const) {
+    spriteCtx.shadowOffsetX = dx * shadowScale;
+    spriteCtx.shadowOffsetY = dy * shadowScale;
+    spriteCtx.fillText(text, originX, originY);
+  }
+  spriteCtx.shadowColor = "transparent";
+  spriteCtx.shadowBlur = 0;
+  spriteCtx.shadowOffsetX = 0;
+  spriteCtx.shadowOffsetY = 0;
+  spriteCtx.fillText(text, originX, originY);
+  const sprite = { canvas, originX, originY, width, height };
+  if (heavySpriteCache.size >= MAX_DANMAKU_SPRITE_CACHE) {
+    const oldest = heavySpriteCache.keys().next().value;
+    if (oldest !== undefined) heavySpriteCache.delete(oldest);
+  }
+  heavySpriteCache.set(key, sprite);
+  return sprite;
+}
+
 /**
  * 绘制一条弹幕文字；Canvas 与设置面板预览共用，避免两处观感不一致。
  *
  * 重墨不是 4px 描边：B 站实测是四向各 1px、模糊 1px 的黑色投影
  * （text-shadow: 1px 0 1px, 0 1px 1px, 0 -1px 1px, -1px 0 1px）。
  * 用 strokeText 会把字压成一圈很粗的黑边，和 B 站差很远。
+ * 首次按字体/颜色/阴影/DPR/文本在离屏 Canvas 绘制一次重影并缓存，之后直接贴图。
  */
 export function drawDanmakuText(
   ctx: CanvasRenderingContext2D,
@@ -72,21 +209,18 @@ export function drawDanmakuText(
 ): void {
   const shadowScale = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
   if (outline === "heavy") {
-    ctx.save();
-    ctx.shadowColor = "#000000";
-    ctx.shadowBlur = 1 * shadowScale;
-    for (const [dx, dy] of [
-      [1, 0],
-      [0, 1],
-      [0, -1],
-      [-1, 0],
-    ] as const) {
-      ctx.shadowOffsetX = dx * shadowScale;
-      ctx.shadowOffsetY = dy * shadowScale;
-      ctx.fillText(text, x, y);
+    const sprite = heavySpriteFor(ctx, text, shadowScale);
+    if (sprite) {
+      ctx.drawImage(
+        sprite.canvas,
+        x - sprite.originX,
+        y - sprite.originY,
+        sprite.width,
+        sprite.height,
+      );
+      return;
     }
-    ctx.restore();
-    ctx.fillText(text, x, y);
+    drawHeavyFallback(ctx, text, x, y);
     return;
   }
 

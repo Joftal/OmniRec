@@ -53,7 +53,7 @@ pub fn build(
     let finished_ids: HashSet<&str> = history_tasks.iter().map(|task| task.id.as_str()).collect();
     running_tasks.retain(|task| !finished_ids.contains(task.id.as_str()));
     for task in running_tasks.iter_mut().chain(&mut history_tasks) {
-        crate::i18n::localize_burn_message(&task.kind, &mut task.message);
+        crate::i18n::localize_task_message(&mut task.message);
     }
     let mut session_cache: HashMap<&str, &RecordSession> = HashMap::new();
     // 分割录制的一场直播会写成多条 record_session；任务中心必须按 group_id
@@ -598,7 +598,7 @@ fn finish_run(mut draft: RunDraft, now: i64) -> RunView {
         synthetic_tasks.push(TaskView {
             id: format!("post:{}", member.id),
             kind: "post".into(),
-            title: "后处理".into(),
+            title: crate::i18n::text("后处理", "Post-processing").into(),
             detail: Some(member.post_mode.clone()).filter(|mode| !mode.is_empty()),
             state: "failed".into(),
             stage: Some("post".into()),
@@ -632,7 +632,7 @@ fn finish_run(mut draft: RunDraft, now: i64) -> RunView {
             state: "failed".into(),
             stage: Some("burn".into()),
             percent: 0,
-            message: member.burn_error.as_deref().map(crate::i18n::translate),
+            message: member.burn_error.clone(),
             session_id: Some(member.id.clone()),
             room_id: Some(member.room_id.clone()),
             started_at: member.ended_at.unwrap_or(member.started_at),
@@ -644,6 +644,9 @@ fn finish_run(mut draft: RunDraft, now: i64) -> RunView {
         });
     }
 
+    for task in &mut synthetic_tasks {
+        crate::i18n::localize_task_message(&mut task.message);
+    }
     draft.tasks.extend(synthetic_tasks);
 
     // 收尾可能失败后重试：只认最新一条收尾任务。若用「或」合并，重试成功后
@@ -1217,16 +1220,20 @@ fn build_stages(
         "skipped"
     };
     let burn_detail = match burn_state {
-        "failed" | "cancelled" => members
-            .iter()
-            .filter(|member| member.burn_state == burn_state)
-            .find_map(|member| member.burn_error.as_deref().map(crate::i18n::translate))
-            .or_else(|| {
-                burn_tasks
-                    .iter()
-                    .filter(|task| task.state == burn_state)
-                    .find_map(|task| task.message.clone())
-            }),
+        "failed" | "cancelled" => {
+            let mut detail = members
+                .iter()
+                .filter(|member| member.burn_state == burn_state)
+                .find_map(|member| member.burn_error.clone())
+                .or_else(|| {
+                    burn_tasks
+                        .iter()
+                        .filter(|task| task.state == burn_state)
+                        .find_map(|task| task.message.clone())
+                });
+            crate::i18n::localize_task_message(&mut detail);
+            detail
+        }
         "done" => members
             .iter()
             .filter(|member| member.burn_state == "done")
@@ -1449,6 +1456,8 @@ fn build_incidents(
             if let Some(session_id) = task.session_id.as_deref() {
                 failed_task_sessions.insert(session_id.to_string());
             }
+            let mut detail = task.message.clone();
+            crate::i18n::localize_task_message(&mut detail);
             incidents.push(Incident {
                 id: format!("task:{}", task.id),
                 code: "task_failed".into(),
@@ -1458,7 +1467,7 @@ fn build_incidents(
                 room_id: task.room_id.clone(),
                 task_id: Some(task.id.clone()),
                 title: task.title.clone(),
-                detail: task.message.clone(),
+                detail,
                 at,
                 action: if task.kind == "finalize"
                     && task.session_id.is_some()
@@ -1499,6 +1508,8 @@ fn build_incidents(
         {
             continue;
         }
+        let mut detail = session.error.clone();
+        crate::i18n::localize_task_message(&mut detail);
         incidents.push(Incident {
             id: format!("record:{}", session.id),
             code: "record_failed".into(),
@@ -1513,7 +1524,7 @@ fn build_incidents(
                 .quality
                 .clone()
                 .unwrap_or_else(|| session.id.clone()),
-            detail: session.error.clone(),
+            detail,
             at: session.ended_at.unwrap_or(session.started_at),
             action: "open_room".into(),
         });
@@ -1531,6 +1542,8 @@ fn build_incidents(
         if now - at > DAY_SECS {
             continue;
         }
+        let mut detail = status.last_outcome.clone();
+        crate::i18n::localize_task_message(&mut detail);
         incidents.push(Incident {
             id: format!("backoff:{}", status.room_id),
             code: "monitor_backoff".into(),
@@ -1540,7 +1553,7 @@ fn build_incidents(
             room_id: Some(status.room_id.clone()),
             task_id: None,
             title: String::new(),
-            detail: status.last_outcome.clone(),
+            detail,
             at,
             action: "open_room".into(),
         });
@@ -1630,6 +1643,8 @@ fn task_view(task: &omnirec_ipc::TaskRecord) -> TaskView {
     } else {
         task.kind.as_str()
     };
+    let mut message = task.message.clone();
+    crate::i18n::localize_task_message(&mut message);
     TaskView {
         id: task.id.clone(),
         kind: kind.into(),
@@ -1638,7 +1653,7 @@ fn task_view(task: &omnirec_ipc::TaskRecord) -> TaskView {
         state: task.state.clone(),
         stage: task.stage.clone(),
         percent: task.percent,
-        message: task.message.clone(),
+        message,
         session_id: task.session_id.clone(),
         room_id: task.room_id.clone(),
         started_at: task.started_at,

@@ -130,26 +130,65 @@ pub fn translate_to_english(message: &str) -> String {
     message.to_string()
 }
 
-/// A read-side projection for burn task history. Stored diagnostics stay in their original form.
-pub fn localize_burn_message(kind: &str, message: &mut Option<String>) {
-    if kind == "burn" && is_english() {
-        if let Some(value) = message {
-            *value = translate_to_english(value);
+/// 清理旧版本写入任务历史的英文技术前缀并按目标语言本地化（F-57）。
+///
+/// 历史 `AppError::Display` 会留下 `"ffmpeg failed: ..."` / `"io error: ..."`
+/// 等前缀；这里先拆掉并递归清理，再按 `english` 翻译，所有任务类型共用。
+pub fn localize_task_message_for(message: &str, english: bool) -> String {
+    let trimmed = message.trim();
+    if trimmed == "ffmpeg not found in PATH" {
+        return if english {
+            "ffmpeg was not found. Install it or set its path in Settings later.".to_string()
+        } else {
+            "未找到 ffmpeg，请检查安装或稍后在设置中指定路径。".to_string()
+        };
+    }
+    for (prefix, en_prefix, zh_prefix) in [
+        ("ffmpeg failed: ", Some("FFmpeg failed: "), Some("")),
+        (
+            "io error: ",
+            Some("File I/O error: "),
+            Some("文件读写失败："),
+        ),
+        (
+            "path is not accessible: ",
+            Some("Path is not accessible: "),
+            Some("路径不可访问："),
+        ),
+        ("internal error: ", Some("Internal error: "), Some("")),
+        (
+            "database error: ",
+            Some("Database error: "),
+            Some("数据库读写失败："),
+        ),
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let inner = localize_task_message_for(rest, english);
+            return match if english { en_prefix } else { zh_prefix } {
+                Some(prefix) => format!("{prefix}{inner}"),
+                None => inner,
+            };
         }
+    }
+    if english {
+        translate_to_english(trimmed)
+    } else {
+        trimmed.to_string()
     }
 }
 
-/// 按显式传入的导出语言（未传时回退当前界面语言）本地化烧录任务诊断文案。
-pub fn localize_burn_message_for(lang: Option<&str>, kind: &str, message: &mut Option<String>) {
-    let english = match lang {
-        Some(value) if !value.trim().is_empty() => crate::labels::is_english(Some(value)),
-        _ => is_english(),
-    };
-    if kind == "burn" && english {
-        if let Some(value) = message {
-            *value = translate_to_english(value);
-        }
+/// 按当前界面语言本地化任务消息；所有任务类型（不只 burn）统一走这里。
+pub fn localize_task_message(message: &mut Option<String>) {
+    let english = is_english();
+    if let Some(value) = message {
+        *value = localize_task_message_for(value, english);
     }
+}
+
+/// A read-side projection for legacy burn callers. All task types share the
+/// same localization rules now; keep the entry point for existing callers.
+pub fn localize_burn_message(_kind: &str, message: &mut Option<String>) {
+    localize_task_message(message);
 }
 
 /// 固定短句。
@@ -407,6 +446,74 @@ fn exact(msg: &str) -> Option<&'static str> {
             "Recording failed repeatedly; automatic retry is paused for 5 minutes."
         }
         "链接包含非法控制字符" => "The link contains invalid control characters.",
+        "请填写 ffmpeg 的绝对路径" => "Enter the absolute path to ffmpeg.",
+        "虎牙登录已失效，请重新扫码登录" => "Huya login has expired. Scan the QR code again.",
+        "抖音登录已失效，请重新粘贴 Cookie" => "Douyin login has expired. Paste the cookie again.",
+        "登录已失效，请重新登录" => "Your login has expired. Sign in again.",
+        "B 站关注列表受隐私或登录态限制，请确认已登录本人账号后重试" => {
+            "The Bilibili following list is restricted by privacy or sign-in state. Confirm you are signed in to your own account and try again."
+        }
+        "没有可用的直播间" => "No rooms are available.",
+        "这段录像有待登记的后处理成品，请先重试后处理" => {
+            "This recording has pending post-processing output. Retry post-processing first."
+        }
+        "至少选两段不同的录像才能合并" => "Select at least two different recordings to merge.",
+        "无法核对旧登记单的成品时长，请检查 ffprobe 后重试" => {
+            "Could not verify the output duration in the old merge manifest. Check ffprobe and try again."
+        }
+        "成品时长超限" => "The output duration exceeds the limit.",
+        "比预期略短" => "Shorter than expected.",
+        "成品已登记，清理登记单失败" => {
+            "The output was registered, but cleaning up the registration manifest failed."
+        }
+        "清理过期合并登记单失败" => "Failed to clear expired merge registration manifests.",
+        "已清理无法恢复的废弃合并登记单" => {
+            "Cleared unrecoverable abandoned merge registration manifests."
+        }
+        "清理取消的合并暂存失败" => "Failed to clean up the cancelled merge staging files.",
+        "合并暂存已失效，清理后重新合并" => {
+            "The staged merge has expired. Clean it up and merge again."
+        }
+        "合并视频已完成，部分弹幕文件处理失败" => {
+            "The merged video is ready, but some danmaku files failed to process."
+        }
+        "合并已取消" => "The merge was cancelled.",
+        "后处理重试已将源移入回收站但更新数据库失败" => {
+            "Post-processing retry moved the source to Trash, but updating the database failed."
+        }
+        "后处理重试移入回收站失败，保留源文件" => {
+            "Post-processing retry failed to move the source to Trash; the source file was kept."
+        }
+        "录像列表已变化，请刷新媒体库后重试" => {
+            "The recording list changed. Refresh the media library and try again."
+        }
+        "房间已移除" => "The room has been removed.",
+        "本场已手动停止录制" => "Recording was stopped manually for this session.",
+        "直播标题不符合自动录制规则" => {
+            "The stream title does not match the automatic recording rules."
+        }
+        "登录状态正在变更，请稍后重试录制" => {
+            "The sign-in state is changing. Try recording again shortly."
+        }
+        "重试录制收尾" => "Retry recording finalization",
+        "重新合并分片并执行后处理" => "Merge segments again and run post-processing",
+        "收尾完成" => "Finalization complete.",
+        "开始弹幕烧录" => "Starting danmaku burn-in",
+        "弹幕烧录完成，已生成派生版本" => {
+            "Danmaku burn-in is complete; a derived copy was generated."
+        }
+        "仍有未完成任务，请稍候再试" => "Tasks are still running. Try again shortly.",
+        "合并临时目录清理失败" => "Failed to clean up the merge temporary folder.",
+        "转封装失败" => "Transcoding failed.",
+        "手动转封装完成并切换主文件" => {
+            "Manual transcoding finished and switched the main file."
+        }
+        "已转封装为 MP4，源封装已保留" => "Transcoded to MP4; the source container was kept.",
+        "后处理未完成" => "Post-processing did not finish.",
+        "已把源封装移入回收站" => "Moved the source container to Trash.",
+        "录制没有产生任何数据" => "The recording did not produce any data.",
+        "分段弹幕缺少起点" => "The split danmaku is missing a start point.",
+        "缺少已完成片段" => "Completed clips are missing.",
         _ => return None,
     })
 }
@@ -500,7 +607,100 @@ fn dynamic(msg: &str) -> Option<String> {
         return Some(format!("Filename template unavailable: {value}"));
     }
     if let Some(value) = after(msg, "ffmpeg 路径不可用：") {
-        return Some(format!("ffmpeg path unavailable: {value}"));
+        return Some(format!(
+            "ffmpeg path unavailable: {}",
+            translate_to_english(value)
+        ));
+    }
+    if let Some(value) = after(msg, "弹幕外观序列化失败：") {
+        return Some(format!(
+            "Failed to serialize the danmaku appearance: {value}"
+        ));
+    }
+    if let Some(value) = after(msg, "媒体目录必须是绝对路径，请填写完整路径：")
+    {
+        return Some(format!(
+            "The media folder must be an absolute path. Enter the full path: {value}"
+        ));
+    }
+    if let Some(value) = after(msg, "媒体目录不可写，请检查目录权限：") {
+        return Some(format!(
+            "The media folder is not writable. Check its permissions: {value}"
+        ));
+    }
+    if let Some(value) = after(msg, "无法访问数据目录：") {
+        return Some(format!("Failed to access the data folder: {value}"));
+    }
+    if let Some(value) = after(msg, "导出 ASS 任务失败：") {
+        return Some(format!("Failed to export ASS: {value}"));
+    }
+    if let Some(value) = after(msg, "录像路径尚未定位：") {
+        return Some(format!("Recording path has not been located yet: {value}"));
+    }
+    if let Some(value) = after(msg, "打开回收站失败：") {
+        return Some(format!("Failed to open the Trash: {value}"));
+    }
+    if let Some(value) = after(msg, "读取合并登记单失败：") {
+        return Some(format!("Failed to read the merge manifest: {value}"));
+    }
+    if let Some(value) = after(
+        msg,
+        "旧合并登记单缺少内容校验值，请保留文件备份并移走后重试：",
+    ) {
+        return Some(format!(
+            "The old merge manifest is missing a content checksum. Keep a file backup, move it away, and try again: {value}"
+        ));
+    }
+    if let Some(value) = after(msg, "待登记的合并文件内容已改变，请核对文件：")
+    {
+        return Some(format!(
+            "The pending merge file's content has changed. Check the file: {value}"
+        ));
+    }
+    if let Some(value) = between(msg, "已按 ", " 生成烧录版，主文件保持不变") {
+        return Some(format!(
+            "Generated a burned-in copy at {value}. The main file is unchanged."
+        ));
+    }
+    for (label_zh, label_en) in [
+        ("单房切分时长", "Room split duration"),
+        ("单房切分体积", "Room split size"),
+    ] {
+        if let Some(rest) = msg.strip_prefix(label_zh) {
+            if let Some(rest) = rest.strip_prefix("需在 ") {
+                if let Some((range, value)) = rest.split_once(" 之间（0 表示单房关闭切分）：")
+                {
+                    if let Some((min, max)) = range.split_once(" 到 ") {
+                        return Some(format!(
+                            "{label_en} must be between {min} and {max} (0 disables splitting for this room): {value}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(value) = msg.strip_suffix(" 不存在") {
+        return Some(format!("{value} does not exist."));
+    }
+    if let Some(value) = msg.strip_suffix(" 不是文件") {
+        return Some(format!("{value} is not a file."));
+    }
+    if let Some(value) = msg.strip_suffix(" 无法运行 -version") {
+        return Some(format!("{value} could not run -version."));
+    }
+    if let Some(value) = msg.strip_suffix(" 不是 FFmpeg 可执行文件") {
+        return Some(format!("{value} is not an FFmpeg executable."));
+    }
+    if let Some(rest) = msg.strip_prefix("无法启动 ") {
+        if let Some((path, detail)) = rest.split_once("：") {
+            return Some(format!("Failed to start {path}: {detail}"));
+        }
+    }
+    if let Some((path, detail)) = msg.split_once(" 不是可用的 ffmpeg：") {
+        return Some(format!("{path} is not a usable ffmpeg: {detail}"));
+    }
+    if let Some(value) = msg.strip_suffix("（无文件路径）") {
+        return Some(format!("{value} (no file path)"));
     }
     if let Some(value) = msg.strip_suffix(" 不是目录") {
         return Some(format!("{value} is not a folder."));
@@ -590,9 +790,18 @@ fn dynamic(msg: &str) -> Option<String> {
         if let Some((count, paths)) =
             rest.split_once(" 段录像文件不存在、为空或无法读取，已停止合并：")
         {
-            let paths = paths.trim_end_matches(['。', '、']);
+            let (paths, extra) = match paths.rsplit_once(" 等 ") {
+                Some((head, tail)) if tail.ends_with(" 段") => {
+                    let total = tail.strip_suffix(" 段").unwrap_or(tail);
+                    (
+                        head.trim_end_matches(['。', '、']),
+                        format!(" (total {total} segments)"),
+                    )
+                }
+                _ => (paths.trim_end_matches(['。', '、']), String::new()),
+            };
             return Some(format!(
-                "{count} recording files are missing, empty, or unreadable; merge stopped: {paths}"
+                "{count} recording files are missing, empty, or unreadable; merge stopped: {paths}{extra}"
             ));
         }
     }
@@ -751,5 +960,130 @@ mod tests {
         localize_burn_message("burn", &mut chinese);
         assert_eq!(chinese.as_deref(), Some("上次烧录已取消"));
         set_effective(if previous { "en-US" } else { "zh-CN" });
+    }
+
+    #[test]
+    fn localize_task_message_cleans_legacy_prefixes_and_translates_all_kinds() {
+        assert_eq!(
+            localize_task_message_for("ffmpeg failed: 启动 ffmpeg 失败：权限不足", false),
+            "启动 ffmpeg 失败：权限不足"
+        );
+        assert_eq!(
+            localize_task_message_for("io error: No such file", false),
+            "文件读写失败：No such file"
+        );
+        let english = localize_task_message_for("ffmpeg failed: 启动 ffmpeg 失败：权限不足", true);
+        assert!(english.starts_with("FFmpeg failed: "));
+        assert!(english.contains("Failed to start FFmpeg"));
+        assert!(!english.contains("ffmpeg failed:"));
+        assert_eq!(
+            localize_task_message_for("io error: denied", true),
+            "File I/O error: denied"
+        );
+        assert_eq!(
+            localize_task_message_for("path is not accessible: /tmp/x", true),
+            "Path is not accessible: /tmp/x"
+        );
+        assert_eq!(
+            localize_task_message_for("ffmpeg not found in PATH", true),
+            "ffmpeg was not found. Install it or set its path in Settings later."
+        );
+        assert_eq!(
+            localize_task_message_for("房间已移除", true),
+            "The room has been removed."
+        );
+        // 不再限定 burn：收尾/合并/弹幕导出等任意任务消息都按同一规则翻译。
+        assert_eq!(
+            localize_task_message_for("收尾完成", true),
+            "Finalization complete."
+        );
+        assert_eq!(
+            localize_task_message_for("合并已取消", true),
+            "The merge was cancelled."
+        );
+    }
+
+    #[test]
+    fn translates_settings_command_merge_recorder_and_ffmpeg_messages() {
+        for (source, expected) in [
+            (
+                "媒体目录必须是绝对路径，请填写完整路径：/tmp/media",
+                "The media folder must be an absolute path. Enter the full path: /tmp/media",
+            ),
+            (
+                "媒体目录不可写，请检查目录权限：/tmp/media",
+                "The media folder is not writable. Check its permissions: /tmp/media",
+            ),
+            (
+                "ffmpeg 路径不可用：/opt/ffmpeg 不存在",
+                "ffmpeg path unavailable: /opt/ffmpeg does not exist.",
+            ),
+            (
+                "ffmpeg 路径不可用：/opt/ffmpeg 不是文件",
+                "ffmpeg path unavailable: /opt/ffmpeg is not a file.",
+            ),
+            (
+                "ffmpeg 路径不可用：/opt/ffmpeg 无法运行 -version",
+                "ffmpeg path unavailable: /opt/ffmpeg could not run -version.",
+            ),
+            (
+                "ffmpeg 路径不可用：/opt/ffmpeg 不是 FFmpeg 可执行文件",
+                "ffmpeg path unavailable: /opt/ffmpeg is not an FFmpeg executable.",
+            ),
+            (
+                "ffmpeg 路径不可用：无法启动 /opt/ffmpeg：权限不足",
+                "ffmpeg path unavailable: Failed to start /opt/ffmpeg: 权限不足",
+            ),
+            (
+                "虎牙登录已失效，请重新扫码登录",
+                "Huya login has expired. Scan the QR code again.",
+            ),
+            (
+                "抖音登录已失效，请重新粘贴 Cookie",
+                "Douyin login has expired. Paste the cookie again.",
+            ),
+            (
+                "房间已移除",
+                "The room has been removed.",
+            ),
+            (
+                "本场已手动停止录制",
+                "Recording was stopped manually for this session.",
+            ),
+            (
+                "登录状态正在变更，请稍后重试录制",
+                "The sign-in state is changing. Try recording again shortly.",
+            ),
+            (
+                "读取合并登记单失败：bad json",
+                "Failed to read the merge manifest: bad json",
+            ),
+            (
+                "旧合并登记单缺少内容校验值，请保留文件备份并移走后重试：/tmp/a.json",
+                "The old merge manifest is missing a content checksum. Keep a file backup, move it away, and try again: /tmp/a.json",
+            ),
+            (
+                "待登记的合并文件内容已改变，请核对文件：/tmp/out.mp4",
+                "The pending merge file's content has changed. Check the file: /tmp/out.mp4",
+            ),
+            (
+                "已按 1080p 生成烧录版，主文件保持不变",
+                "Generated a burned-in copy at 1080p. The main file is unchanged.",
+            ),
+            (
+                "单房切分时长需在 60 到 86400 之间（0 表示单房关闭切分）：1",
+                "Room split duration must be between 60 and 86400 (0 disables splitting for this room): 1",
+            ),
+            (
+                "有 3 段录像文件不存在、为空或无法读取，已停止合并：a、b 等 3 段",
+                "3 recording files are missing, empty, or unreadable; merge stopped: a、b (total 3 segments)",
+            ),
+            (
+                "session-1（无文件路径）",
+                "session-1 (no file path)",
+            ),
+        ] {
+            assert_eq!(translate_to_english(source), expected, "source={source}");
+        }
     }
 }

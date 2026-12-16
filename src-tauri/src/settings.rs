@@ -719,9 +719,13 @@ pub fn apply_ffmpeg_path(raw: &str) {
     crate::ffmpeg::set_configured_path(path);
 }
 
-/// 应用到运行时对象：目录立即生效，语言由前端负责。
-pub fn apply(settings: &Settings, recorder: &Recorder) {
-    apply_ffmpeg_path(&settings.ffmpeg_path);
+fn apply_validated_ffmpeg_path(raw: &str) {
+    let raw = raw.trim();
+    let path = (!raw.is_empty()).then(|| PathBuf::from(raw));
+    crate::ffmpeg::set_validated_configured_path(path);
+}
+
+fn apply_runtime(settings: &Settings, recorder: &Recorder) {
     recorder.set_media_root(PathBuf::from(&settings.media_root));
     recorder.set_naming(
         settings.media_filename_template.clone(),
@@ -735,6 +739,20 @@ pub fn apply(settings: &Settings, recorder: &Recorder) {
     );
     // 电源断言由后台同步任务按「开关 + 当前是否在录制/观看」计算；
     // 这里不能直接按开关置位，否则空闲挂着也会阻止系统休眠。
+}
+
+/// 应用到运行时对象：目录立即生效，语言由前端负责。
+pub fn apply(settings: &Settings, recorder: &Recorder) {
+    apply_ffmpeg_path(&settings.ffmpeg_path);
+    apply_runtime(settings, recorder);
+}
+
+/// 保存设置后的运行时应用：`ffmpeg_path` 已经在 `save` 中通过
+/// `validate_selection` 验证，直接同步已验证路径，避免异步工作线程再跑一次
+/// 同步子进程（F-59）。只能用于刚刚由 `save` 校验过的设置。
+pub fn apply_validated(settings: &Settings, recorder: &Recorder) {
+    apply_validated_ffmpeg_path(&settings.ffmpeg_path);
+    apply_runtime(settings, recorder);
 }
 
 /// 校验日志目录：必须是绝对路径、不能是根目录、不能塞进 macOS .app 包内，
@@ -906,6 +924,53 @@ mod tests {
     fn validate_log_dir_rejects_relative_and_root() {
         assert!(validate_log_dir("relative/logs").is_err());
         assert!(validate_log_dir("/").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_validated_skips_second_ffmpeg_probe_and_syncs_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = crate::ffmpeg::CONFIG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("probe.log");
+        let script = dir.path().join("ffmpeg");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\nif [ \"$1\" = \"-version\" ]; then echo 'ffmpeg version 9.9'; fi\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        let probes = || {
+            std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        let validated =
+            crate::ffmpeg::validate_selection(&script.to_string_lossy()).expect("校验假 ffmpeg");
+        assert_eq!(probes(), 1);
+        let db = std::sync::Arc::new(Db::open(Path::new(":memory:")).unwrap());
+        let media = dir.path().join("media");
+        let recorder = crate::recorder::Recorder::new(db, media.clone(), None);
+        let mut settings = defaults();
+        settings.media_root = media.display().to_string();
+        settings.ffmpeg_path = validated.display().to_string();
+        apply_validated(&settings, &recorder);
+        assert_eq!(crate::ffmpeg::configured_path(), Some(validated));
+        assert_eq!(probes(), 1, "apply_validated 不得再次同步探测 ffmpeg");
+        assert_eq!(recorder.media_root(), media);
+        settings.ffmpeg_path.clear();
+        apply_validated(&settings, &recorder);
+        assert_eq!(crate::ffmpeg::configured_path(), None);
+        assert_eq!(probes(), 1);
+        crate::ffmpeg::set_validated_configured_path(None);
     }
 
     #[test]

@@ -19,9 +19,35 @@ const report = (file, line, message) => {
   console.log(file.replace(root + "/", "") + ":" + line + " " + message);
 };
 
+// CommonMark fenced code block state machine: opening fence is up to three
+// spaces followed by at least three backticks or tildes; closing fence must use
+// the same character and be at least as long as the opening fence.
+function fenceMask(lines) {
+  const mask = new Array(lines.length).fill(false);
+  let fence = null;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].replace(/\r$/, "");
+    if (!fence) {
+      const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+      if (open && !(open[1][0] === "`" && open[2].includes("`"))) {
+        fence = { char: open[1][0], length: open[1].length };
+        mask[i] = true;
+      }
+      continue;
+    }
+    mask[i] = true;
+    const closeRe = new RegExp(
+      `^ {0,3}${fence.char === "`" ? "`" : "~"}{${fence.length},}[ \\t]*$`,
+    );
+    if (closeRe.test(line)) fence = null;
+  }
+  return { mask, unclosed: fence !== null };
+}
+
 for (const file of files) {
   const text = readFileSync(file, "utf8");
   const lines = text.split("\n");
+  const { mask: inFence, unclosed } = fenceMask(lines);
 
   // 字面控制字符会静默破坏路径/命令（例如 Windows 的 \f、\b 被写成 FF/BS）。
   lines.forEach((line, index) => {
@@ -30,13 +56,9 @@ for (const file of files) {
     }
   });
 
-  let fence = false;
-  lines.forEach((line) => {
-    if (line.trimStart().startsWith("```")) fence = !fence;
-  });
-  if (fence) report(file, lines.length, "代码围栏未闭合");
+  if (unclosed) report(file, lines.length, "代码围栏未闭合");
 
-  // 表格：连续以 | 开头的行视为一个表，列数必须一致
+  // 表格：连续以 | 开头的行视为一个表，列数必须一致（跳过围栏代码块）。
   let block = [];
   const flush = () => {
     if (block.length >= 2) {
@@ -49,7 +71,7 @@ for (const file of files) {
   };
   lines.forEach((line, index) => {
     const trimmed = line.trim();
-    if (trimmed.startsWith("|")) {
+    if (!inFence[index] && trimmed.startsWith("|")) {
       const cells = trimmed.replace(/\\\|/g, "").replace(/^\||\|$/g, "").split("|").length;
       block.push({ line: index + 1, cells });
     } else {
@@ -58,38 +80,50 @@ for (const file of files) {
   });
   flush();
 
-  // 内链：只查相对路径与图片
+  // 内链：只查相对路径与图片（跳过围栏代码块中的示例）。
   const linkRe = /!?\[[^\]]*\]\(([^)\s]+)\)/g;
-  let match;
-  while ((match = linkRe.exec(text)) !== null) {
-    const target = match[1];
-    if (/^(https?:|mailto:|#)/.test(target)) continue;
-    const clean = decodeURIComponent(target.split("#")[0]);
-    if (!clean) continue;
-    const path = resolve(dirname(file), clean);
-    if (!existsSync(path) || !statSync(path).isFile()) {
-      const line = text.slice(0, match.index).split("\n").length;
-      report(file, line, "内链文件不存在: " + target);
+  lines.forEach((line, index) => {
+    if (inFence[index]) return;
+    linkRe.lastIndex = 0;
+    let match;
+    while ((match = linkRe.exec(line)) !== null) {
+      const target = match[1];
+      if (/^(https?:|mailto:|#)/.test(target)) continue;
+      const clean = decodeURIComponent(target.split("#")[0]);
+      if (!clean) continue;
+      const path = resolve(dirname(file), clean);
+      if (!existsSync(path) || !statSync(path).isFile()) {
+        report(file, index + 1, "内链文件不存在: " + target);
+      }
     }
-  }
+  });
 
-  // 反引号里写 docs/xxx.md 时也要求文件存在，避免文档名漂移。
+  // 反引号里写 docs/xxx.md 时也要求文件存在，避免文档名漂移（跳过围栏代码块）。
   const codeRefRe = /`(docs\/[^`\s]+\.md)`/g;
-  while ((match = codeRefRe.exec(text)) !== null) {
-    const path = resolve(root, match[1]);
-    if (!existsSync(path) || !statSync(path).isFile()) {
-      const line = text.slice(0, match.index).split("\n").length;
-      report(file, line, "反引号文档引用不存在: " + match[1]);
+  lines.forEach((line, index) => {
+    if (inFence[index]) return;
+    codeRefRe.lastIndex = 0;
+    let match;
+    while ((match = codeRefRe.exec(line)) !== null) {
+      const path = resolve(root, match[1]);
+      if (!existsSync(path) || !statSync(path).isFile()) {
+        report(file, index + 1, "反引号文档引用不存在: " + match[1]);
+      }
     }
-  }
+  });
 }
 
-// README 必须索引 docs/ 下每一篇 Markdown。
+// README 必须索引 docs/ 下每一篇 Markdown（围栏代码块里的示例链接不算索引）。
 {
   const readme = readFileSync(join(root, "README.md"), "utf8");
-  const linked = new Set(
-    [...readme.matchAll(/\(docs\/([^)#]+\.md)\)/g)].map((item) => item[1]),
-  );
+  const { mask: inFence } = fenceMask(readme.split("\n"));
+  const linked = new Set();
+  readme.split("\n").forEach((line, index) => {
+    if (inFence[index]) return;
+    for (const match of line.matchAll(/\(docs\/([^)#]+\.md)\)/g)) {
+      linked.add(match[1]);
+    }
+  });
   for (const name of readdirSync(docsDir).filter((name) => name.endsWith(".md"))) {
     if (!linked.has(name)) report(join(root, "README.md"), 1, "README 未索引 docs/" + name);
   }

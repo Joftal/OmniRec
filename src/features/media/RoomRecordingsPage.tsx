@@ -1161,7 +1161,12 @@ export default function RoomRecordingsPage({
           setBurnPreflighting(false);
           if (preflight.blockedCode) {
             const key = burnBlockKey(preflight.blockedCode) ?? "burn.blockGeneric";
-            notify.error(t(key));
+            const base = t(key);
+            notify.error(
+              preflight.blockedDetail
+                ? t("burn.withDetail", { message: base, detail: preflight.blockedDetail })
+                : base,
+            );
             return;
           }
           void postOne("burn", item, options);
@@ -1395,7 +1400,10 @@ export default function RoomRecordingsPage({
       const result = await sessionsMerge(ordered.map((clip) => clip.id));
       const size = formatSize(result.size);
       const completed = result.shortfallMs != null
-        ? t("media.mergeDoneShort", { size, seconds: result.shortfallMs / 1000 })
+        ? t("media.mergeDoneShort", {
+            size,
+            seconds: Math.max(1, Math.round(result.shortfallMs / 1000)),
+          })
         : t("media.mergeDone", { size });
       if (result.warning) {
         notify.warning(completed + " · " + t("media.mergeChatWarning"), result.warning);
@@ -1921,6 +1929,7 @@ export default function RoomRecordingsPage({
                       startMs={playing.playback.startMs}
                       windowMs={playing.playback.windowMs}
                       startAtSec={playing.playback.offsetMs / 1000}
+                      seekRevision={seekRevision}
                       startPaused={playing.startPaused}
                       onSeek={(positionMs, options) => void seekTo(playing.item, positionMs, options)}
                       onPositionChange={setPlayPosition}
@@ -2245,7 +2254,7 @@ export default function RoomRecordingsPage({
                       <div className="mt-3 border-t border-white/10 pt-3">
                         <button
                           type="button"
-                          disabled={busy === playing.item.id}
+                          disabled={busy !== null}
                           onClick={() => {
                             if (!confirmGroupDelete) {
                               setConfirmGroupDelete(true);

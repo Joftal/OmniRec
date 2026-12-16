@@ -11,6 +11,7 @@
 
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 
 const REPO = process.env.GITHUB_REPOSITORY || "Joftal/OmniRec";
 const API_URL = `https://api.github.com/repos/${REPO}/releases?per_page=100`;
@@ -83,13 +84,27 @@ function classifyNote(text, fallbackKind = "other") {
   return { kind: fallbackKind, text };
 }
 
-function parseReleaseNotes(body) {
+export function parseReleaseNotes(body) {
   if (!body || typeof body !== "string") return [];
   const notes = [];
   let guideDepth = 0;
   let sectionKind = "other";
+  let fence = null;
   for (const rawLine of body.split(/\r?\n/)) {
-    const line = rawLine.trim();
+    const raw = rawLine.replace(/\r$/, "");
+    if (fence) {
+      const closeRe = new RegExp(
+        `^ {0,3}${fence.char === "`" ? "`" : "~"}{${fence.length},}[ \\t]*$`,
+      );
+      if (closeRe.test(raw)) fence = null;
+      continue;
+    }
+    const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(raw);
+    if (open && !(open[1][0] === "`" && open[2].includes("`"))) {
+      fence = { char: open[1][0], length: open[1].length };
+      continue;
+    }
+    const line = raw.trim();
     if (!line) continue;
     if (line.startsWith("#")) {
       const [, marks, title] = /^(#+)\s*(.*)$/.exec(line);
@@ -1522,7 +1537,9 @@ async function main() {
   );
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

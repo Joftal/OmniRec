@@ -122,7 +122,20 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
     orderRef.current = next;
     renderOrder(next);
   }, []);
-
+  const clearRoomPrefs = useCallback((roomId: string) => {
+    setVolumes((prev) => {
+      if (!(roomId in prev)) return prev;
+      const next = { ...prev };
+      delete next[roomId];
+      return next;
+    });
+    setDanmaku((prev) => {
+      if (!(roomId in prev)) return prev;
+      const next = { ...prev };
+      delete next[roomId];
+      return next;
+    });
+  }, []);
 
   const [panelOpen, setPanelOpen] = useState(false);
   const [layoutOpen, setLayoutOpen] = useState(false);
@@ -324,11 +337,19 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
   useEffect(() => {
     if (!booted || !roomsLoaded) return;
     const alive = new Set(rooms.map((view) => view.room.id));
+    const removedIds = orderRef.current.filter(
+      (id): id is string => typeof id === "string" && !alive.has(id),
+    );
+    if (removedIds.length === 0) return;
     setOrder((prev) => {
       if (!prev.some((id) => id && !alive.has(id))) return prev;
       return prev.filter((id) => id && alive.has(id));
     });
-  }, [rooms, booted, roomsLoaded]);
+    // 只在它已不在任何剩余槽位时清掉旧音量/弹幕状态，避免误清仍在别处的房间。
+    for (const roomId of removedIds) {
+      if (!orderRef.current.includes(roomId)) clearRoomPrefs(roomId);
+    }
+  }, [rooms, booted, roomsLoaded, clearRoomPrefs]);
 
   // 切 Tab 会卸载本页，防抖还没到点就先把布局落库。
   useEffect(() => {
@@ -360,20 +381,6 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
     setVolumes((prev) => ({ ...prev, [roomId]: volume }));
   const toggleDanmaku = (roomId: string) =>
     setDanmaku((prev) => ({ ...prev, [roomId]: !(prev[roomId] ?? true) }));
-  const clearRoomPrefs = useCallback((roomId: string) => {
-    setVolumes((prev) => {
-      if (!(roomId in prev)) return prev;
-      const next = { ...prev };
-      delete next[roomId];
-      return next;
-    });
-    setDanmaku((prev) => {
-      if (!(roomId in prev)) return prev;
-      const next = { ...prev };
-      delete next[roomId];
-      return next;
-    });
-  }, []);
 
   // 多路同时发声只提醒一次；音量由各播放器自己调，不再提供全局静音。
   useEffect(() => {
@@ -406,9 +413,14 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
   /** 从监控页多选进入：先摆好格子与版式，再按差异复用/新开槽位，不整页重建。 */
   async function applySeed(ids: string[], kind: LayoutKind | undefined, disposed: () => boolean) {
     const wanted = ids.slice(0, MAX_SLOTS);
+    const previousRooms = orderRef.current.filter((id): id is string => Boolean(id));
     const layout = treeFor(kind, wanted.length);
     setOrder(wanted);
     setTree(layout);
+    // seed 覆盖布局后，被挤出槽位的旧房间不再保留音量/弹幕状态。
+    for (const oldRoomId of previousRooms) {
+      if (!orderRef.current.includes(oldRoomId)) clearRoomPrefs(oldRoomId);
+    }
     if (isTauri()) {
       persistOk.current = true;
       latestLayout.current = serializeLayout(wanted.length, layout, wanted);
@@ -484,6 +496,9 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
         if (session) await viewReplace(session.slot, roomId);
         else await viewOpen(roomId);
         setOrder((latest) => applyRoomOpen(latest, roomId, previous, target));
+        if (previous && previous !== roomId && !orderRef.current.includes(previous)) {
+          clearRoomPrefs(previous);
+        }
         await load();
       });
     } catch (err) {
@@ -507,7 +522,7 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
         const session = (await viewSlots()).find((item) => item.roomId === roomId);
         if (session) await viewClose(session.slot);
         setOrder((latest) => latest.filter((id) => id !== roomId));
-        clearRoomPrefs(roomId);
+        if (!orderRef.current.includes(roomId)) clearRoomPrefs(roomId);
         await load();
       });
     } catch (err) {
@@ -565,7 +580,7 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
   /** 占位格移除：立即移除格子并在事务内清理任何刚被并发打开的后端槽位。 */
   async function removePlaceholder(roomId: string) {
     setOrder((prev) => prev.filter((id) => id !== roomId));
-    clearRoomPrefs(roomId);
+    if (!orderRef.current.includes(roomId)) clearRoomPrefs(roomId);
     try {
       await runViewTransition(async () => {
         const opened = (await viewSlots()).find((item) => item.roomId === roomId);

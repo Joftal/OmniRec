@@ -75,7 +75,7 @@ pub fn active_tasks(state: &AppState) -> Vec<ActiveTask> {
             id: format!("record:starting:{room_id}"),
             kind: "record".into(),
             title,
-            detail: Some("开录中".into()),
+            detail: Some(crate::i18n::text("开录中", "Starting recording").into()),
         });
     }
     tasks.extend(state.jobs.list());

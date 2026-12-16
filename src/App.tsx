@@ -263,15 +263,20 @@ export default function App() {
     };
   }, []);
 
+  const closeDialogOpen = closeTasks !== null;
+  // 关闭动画期间继续展示最近一次任务快照，避免内容瞬间闪空。
+  const closeSnapshotRef = useRef<ActiveTask[]>([]);
+  if (closeTasks !== null) closeSnapshotRef.current = closeTasks;
+
   // 后端重启 / 事件漏收时兜底拉一次任务表。
   useEffect(() => {
-    if (!isTauri() || !closeTasks) return;
+    if (!isTauri() || !closeDialogOpen) return;
     let alive = true;
     const timer = window.setInterval(() => {
       void activeTasks().then((tasks) => { if (alive) setCloseTasks(tasks); }).catch(() => undefined);
     }, 2500);
     return () => { alive = false; window.clearInterval(timer); };
-  }, [closeTasks]);
+  }, [closeDialogOpen]);
 
   const cancelClose = () => {
     setCloseTasks(null);
@@ -576,18 +581,17 @@ export default function App() {
 
       {isWin ? <ResizeHandles /> : null}
 
-      {closeTasks ? (
-        <CloseDialog
-          tasks={closeTasks}
-          armed={closeArmed}
-          busy={closeBusy}
-          onDismiss={() => { if (closeArmed) setCloseTasks(null); else cancelClose(); }}
-          onCancel={cancelClose}
-          onArm={armClose}
-          onDisarm={disarmClose}
-          onQuitNow={quitClose}
-        />
-      ) : null}
+      <CloseDialog
+        open={closeDialogOpen}
+        tasks={closeTasks ?? closeSnapshotRef.current}
+        armed={closeArmed}
+        busy={closeBusy}
+        onDismiss={() => { if (closeArmed) setCloseTasks(null); else cancelClose(); }}
+        onCancel={cancelClose}
+        onArm={armClose}
+        onDisarm={disarmClose}
+        onQuitNow={quitClose}
+      />
 
       <ToastStack position="top-center" label={t("toast.region")} />
 

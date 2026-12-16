@@ -68,7 +68,7 @@ async fn fetch_follow_page_raw(page: u32) -> Result<HuyaFollowingPage, PlatformE
         })?;
     let guid = cookie_value(&cookie, "guid").unwrap_or_default();
 
-    let request = build_request(uid, &guid, &cookie, page - 1);
+    let request = build_request(uid, &guid, &cookie, page - 1)?;
     let url = format!("{WUP_HOST}?baseinfo=default&timestamp={}", now_millis());
     let body = http::post_octets(
         &url,
@@ -92,9 +92,9 @@ async fn fetch_follow_page_raw(page: u32) -> Result<HuyaFollowingPage, PlatformE
         });
     }
 
-    let total = parsed.total.max(0) as u64;
+    let total = u64::try_from(parsed.total).unwrap_or(0);
     let page_size = if parsed.page_size > 0 {
-        parsed.page_size as u32
+        u32::try_from(parsed.page_size).map_err(|_| protocol_error("分页大小超出 u32 范围"))?
     } else {
         PAGE_SIZE
     };
@@ -319,7 +319,8 @@ fn page_count(total: u64, page_size: u32) -> u32 {
     if total == 0 || page_size == 0 {
         return 1;
     }
-    total.div_ceil(page_size as u64) as u32
+    let pages = total.div_ceil(u64::from(page_size));
+    u32::try_from(pages).unwrap_or(u32::MAX)
 }
 
 fn now_millis() -> u128 {
@@ -350,48 +351,65 @@ fn cookie_value(cookie: &str, name: &str) -> Option<String> {
 // 请求编码
 // ---------------------------------------------------------------------------
 
-fn build_request(uid: i64, guid: &str, cookie: &str, page_index: u32) -> Vec<u8> {
+fn build_request(
+    uid: i64,
+    guid: &str,
+    cookie: &str,
+    page_index: u32,
+) -> Result<Vec<u8>, PlatformError> {
+    let page_index_i32 =
+        i32::try_from(page_index).map_err(|_| protocol_error("page_index 超出 i32 范围"))?;
+    let request_id = 9000i32
+        .checked_add(page_index_i32)
+        .ok_or_else(|| protocol_error("page_index 过大导致请求号溢出"))?;
     // GetUserSubscribeToInfoListReq：tId tag0、iPageIndex tag1。
     let mut req = Writer::default();
     req.struct_begin(0);
     req.struct_begin(0); // UserId
     req.int64(0, uid);
-    req.string(1, guid);
-    req.string(2, "");
-    req.string(3, http::USER_AGENT);
-    req.string(4, cookie);
+    req.string(1, guid)?;
+    req.string(2, "")?;
+    req.string(3, http::USER_AGENT)?;
+    req.string(4, cookie)?;
     req.int32(5, 0);
-    req.string(6, "");
-    req.string(7, "");
+    req.string(6, "")?;
+    req.string(7, "")?;
     req.end_struct();
-    req.int32(1, page_index as i32);
+    req.int32(1, page_index_i32);
     req.end_struct();
 
     // WUP newdata：map<string, BinBuffer>{"tReq": req}。
     let mut sbuf = Writer::default();
     sbuf.map(0, 1);
-    sbuf.string(0, "tReq");
-    sbuf.bytes(1, &req.out);
-    encode_wup(&sbuf.out, 9000 + page_index as i32)
+    sbuf.string(0, "tReq")?;
+    sbuf.bytes(1, &req.out)?;
+    encode_wup(&sbuf.out, request_id)
 }
 
-fn encode_wup(sbuffer: &[u8], request_id: i32) -> Vec<u8> {
+fn encode_wup(sbuffer: &[u8], request_id: i32) -> Result<Vec<u8>, PlatformError> {
     let mut header = Writer::default();
     header.int16(1, 3); // iVersion：v3 的 sBuffer 是 map<string, BinBuffer>
     header.int8(2, 0); // cPacketType
     header.int32(3, 0); // iMessageType
     header.int32(4, request_id);
-    header.string(5, SERVANT);
-    header.string(6, FUNC);
-    header.bytes(7, sbuffer);
+    header.string(5, SERVANT)?;
+    header.string(6, FUNC)?;
+    header.bytes(7, sbuffer)?;
     header.int32(8, 0); // iTimeout：0 表示用服务端默认
     header.map(9, 0);
     header.map(10, 0);
 
-    let mut out = Vec::with_capacity(header.out.len() + 4);
-    out.extend_from_slice(&((header.out.len() + 4) as u32).to_be_bytes());
+    let total_len = header
+        .out
+        .len()
+        .checked_add(4)
+        .ok_or_else(|| protocol_error("WUP 请求长度溢出"))?;
+    let prefix =
+        u32::try_from(total_len).map_err(|_| protocol_error("WUP 请求长度超过 u32 上限"))?;
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&prefix.to_be_bytes());
     out.extend_from_slice(&header.out);
-    out
+    Ok(out)
 }
 
 #[derive(Default)]
@@ -429,27 +447,33 @@ impl Writer {
         self.out.extend_from_slice(&value.to_be_bytes());
     }
 
-    fn string(&mut self, tag: u8, value: &str) {
+    fn string(&mut self, tag: u8, value: &str) -> Result<(), PlatformError> {
         // JCE 的字符串长度是裸 u8/u32，不带 tag/type；按长度选 STRING1/STRING4。
         let bytes = value.as_bytes();
-        if bytes.len() < 256 {
+        let len =
+            u32::try_from(bytes.len()).map_err(|_| protocol_error("字符串长度超过 u32 上限"))?;
+        if len < 256 {
+            let short =
+                u8::try_from(len).map_err(|_| protocol_error("短字符串长度超过 u8 上限"))?;
             self.head(tag, T_STRING1);
-            self.out.push(bytes.len() as u8);
+            self.out.push(short);
         } else {
             self.head(tag, T_STRING4);
-            self.out
-                .extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+            self.out.extend_from_slice(&len.to_be_bytes());
         }
         self.out.extend_from_slice(bytes);
+        Ok(())
     }
 
-    fn bytes(&mut self, tag: u8, value: &[u8]) {
+    fn bytes(&mut self, tag: u8, value: &[u8]) -> Result<(), PlatformError> {
+        let len =
+            i32::try_from(value.len()).map_err(|_| protocol_error("字节数组长度超过 i32 上限"))?;
         self.head(tag, T_SIMPLE_LIST);
         self.head(0, T_INT8); // 元素类型：byte
         self.head(0, T_INT32);
-        self.out
-            .extend_from_slice(&(value.len() as i32).to_be_bytes());
+        self.out.extend_from_slice(&len.to_be_bytes());
         self.out.extend_from_slice(value);
+        Ok(())
     }
 
     fn struct_begin(&mut self, tag: u8) {
@@ -490,15 +514,15 @@ struct ParsedResponse {
 #[derive(Default)]
 struct LiveItem {
     uid: i64,
-    room_id: i32,
+    room_id: i64,
     nick: String,
     private_host: String,
     avatar: String,
-    is_live: i32,
+    is_live: i64,
     game_name: String,
     live_desc: String,
-    attendee_count: i32,
-    start_time: i32,
+    attendee_count: i64,
+    start_time: i64,
 }
 
 impl LiveItem {
@@ -519,8 +543,10 @@ impl LiveItem {
             is_live,
             // 虎牙关注列表没有轮播标记；是否重播由单房房间页的 is_replay 判断。
             video_loop: false,
-            started_at: (is_live && self.start_time > 0).then_some(self.start_time as i64),
-            online: (self.attendee_count > 0).then_some(self.attendee_count as u64),
+            started_at: (is_live && self.start_time > 0).then_some(self.start_time),
+            online: (self.attendee_count > 0)
+                .then(|| u64::try_from(self.attendee_count).ok())
+                .flatten(),
         })
     }
 }
@@ -645,12 +671,12 @@ fn parse_item(reader: &mut Reader<'_>) -> Result<LiveItem, PlatformError> {
             2 => item.nick = reader.string_value(kind)?,
             3 => item.private_host = reader.string_value(kind)?,
             4 => item.avatar = reader.string_value(kind)?,
-            5 => item.room_id = reader.int_value(kind)? as i32,
-            9 => item.is_live = reader.int_value(kind)? as i32,
+            5 => item.room_id = reader.int_value(kind)?,
+            9 => item.is_live = reader.int_value(kind)?,
             11 => item.game_name = reader.string_value(kind)?,
             12 => item.live_desc = reader.string_value(kind)?,
-            14 => item.attendee_count = reader.int_value(kind)? as i32,
-            15 => item.start_time = reader.int_value(kind)? as i32,
+            14 => item.attendee_count = reader.int_value(kind)?,
+            15 => item.start_time = reader.int_value(kind)?,
             _ => reader.skip(kind)?,
         }
     }
@@ -700,7 +726,34 @@ impl<'a> Reader<'a> {
 
     fn read_i32_field(&mut self) -> Result<i32, PlatformError> {
         let (_, kind) = self.head()?;
-        Ok(self.int_value(kind)? as i32)
+        let value = self.int_value(kind)?;
+        i32::try_from(value).map_err(|_| protocol_error("整数字段超出 i32 范围"))
+    }
+
+    /// 读取必为非负且不超过剩余缓冲的长度字段。
+    ///
+    /// 同时支持 JCE 整型长度（T_ZERO/T_INT8/T_INT16/T_INT32/T_INT64）和字符串的
+    /// 裸长度前缀（T_STRING1 为 u8、T_STRING4 为 u32）；负数、窄化溢出或越界都
+    /// 直接报协议错误，绝不静默 `.max(0)` 截断。
+    fn read_len(&mut self, kind: u8) -> Result<usize, PlatformError> {
+        let len: i64 = match kind {
+            T_STRING1 => i64::from(self.u8()?),
+            T_STRING4 => {
+                let bytes = self.take(4)?;
+                i64::from(u32::from_be_bytes(bytes.try_into().expect("4 字节")))
+            }
+            _ => self.int_value(kind)?,
+        };
+        let len = usize::try_from(len).map_err(|_| protocol_error("字段长度为负"))?;
+        if len > self.remaining() {
+            return Err(protocol_error("字段长度越过响应末尾"));
+        }
+        Ok(len)
+    }
+
+    fn read_len_field(&mut self) -> Result<usize, PlatformError> {
+        let (_, kind) = self.head()?;
+        self.read_len(kind)
     }
 
     fn int_value(&mut self, kind: u8) -> Result<i64, PlatformError> {
@@ -726,11 +779,7 @@ impl<'a> Reader<'a> {
     fn string_value(&mut self, kind: u8) -> Result<String, PlatformError> {
         let len = match kind {
             T_ZERO => 0,
-            T_STRING1 => self.u8()? as usize,
-            T_STRING4 => {
-                let bytes = self.take(4)?;
-                u32::from_be_bytes(bytes.try_into().expect("4 字节")) as usize
-            }
+            T_STRING1 | T_STRING4 => self.read_len(kind)?,
             _ => return Err(protocol_error("期望字符串")),
         };
         let bytes = self.take(len)?;
@@ -744,7 +793,7 @@ impl<'a> Reader<'a> {
                 if tag != 0 || inner != T_INT8 {
                     return Err(protocol_error("字节数组元素类型异常"));
                 }
-                let len = self.read_i32_field()?.max(0) as usize;
+                let len = self.read_len_field()?;
                 self.take(len)
             }
             _ => Err(protocol_error("期望字节数组")),
@@ -775,13 +824,8 @@ impl<'a> Reader<'a> {
             T_INT64 | T_DOUBLE => {
                 self.take(8)?;
             }
-            T_STRING1 => {
-                let len = self.u8()? as usize;
-                self.take(len)?;
-            }
-            T_STRING4 => {
-                let bytes = self.take(4)?;
-                let len = u32::from_be_bytes(bytes.try_into().expect("4 字节")) as usize;
+            T_STRING1 | T_STRING4 => {
+                let len = self.read_len(kind)?;
                 self.take(len)?;
             }
             T_MAP => {
@@ -807,15 +851,12 @@ impl<'a> Reader<'a> {
                 }
             }
             T_SIMPLE_LIST => {
-                let (_, inner) = self.head()?;
-                if inner != T_INT8 {
+                let (tag, inner) = self.head()?;
+                if tag != 0 || inner != T_INT8 {
                     return Err(protocol_error("简单数组元素类型异常"));
                 }
-                let len = self.read_i32_field()?;
-                if len < 0 {
-                    return Err(protocol_error("简单数组长度为负"));
-                }
-                self.take(len as usize)?;
+                let len = self.read_len_field()?;
+                self.take(len)?;
             }
             T_STRUCT_BEGIN => loop {
                 let (_, field_kind) = self.head()?;
@@ -841,18 +882,20 @@ mod tests {
     fn sample_rsp() -> Vec<u8> {
         let mut rsp = Writer::default();
         rsp.struct_begin(0);
-        rsp.string(0, "");
+        rsp.string(0, "").unwrap();
         rsp.list(1, 1);
         rsp.struct_begin(0);
         rsp.int64(0, 1_346_609_715);
         rsp.int64(1, 1_486_578_378);
-        rsp.string(2, "虎牙英雄联盟赛事");
-        rsp.string(3, "lpl");
-        rsp.string(4, "https://huyaimg.msstatic.com/avatar/1.jpg");
+        rsp.string(2, "虎牙英雄联盟赛事").unwrap();
+        rsp.string(3, "lpl").unwrap();
+        rsp.string(4, "https://huyaimg.msstatic.com/avatar/1.jpg")
+            .unwrap();
         rsp.int32(5, 660_000);
         rsp.int32(9, 1);
-        rsp.string(11, "英雄联盟");
-        rsp.string(12, "恭喜BLG获得2026英雄联盟全球总决赛冠军");
+        rsp.string(11, "英雄联盟").unwrap();
+        rsp.string(12, "恭喜BLG获得2026英雄联盟全球总决赛冠军")
+            .unwrap();
         rsp.int32(14, 1_015_322);
         rsp.int32(15, 1_793_092_036);
         rsp.end_struct();
@@ -866,19 +909,19 @@ mod tests {
     fn sample_body() -> Vec<u8> {
         let mut sbuf = Writer::default();
         sbuf.map(0, 2);
-        sbuf.string(0, "");
+        sbuf.string(0, "").unwrap();
         let mut bcode = Writer::default();
         bcode.int32(0, 0);
-        sbuf.bytes(1, &bcode.out);
-        sbuf.string(0, "tRsp");
-        sbuf.bytes(1, &sample_rsp());
+        sbuf.bytes(1, &bcode.out).unwrap();
+        sbuf.string(0, "tRsp").unwrap();
+        sbuf.bytes(1, &sample_rsp()).unwrap();
 
         let mut header = Writer::default();
         header.int16(1, 3);
         header.int32(4, 9000);
-        header.string(5, SERVANT);
-        header.string(6, FUNC);
-        header.bytes(7, &sbuf.out);
+        header.string(5, SERVANT).unwrap();
+        header.string(6, FUNC).unwrap();
+        header.bytes(7, &sbuf.out).unwrap();
         header.int32(8, 0);
         header.map(9, 0);
         header.map(10, 0);
@@ -991,14 +1034,105 @@ mod tests {
     #[test]
     fn jce_string_uses_raw_length_prefix() {
         let mut short = Writer { out: Vec::new() };
-        short.string(3, "abc");
+        short.string(3, "abc").unwrap();
         assert_eq!(short.out, vec![0x36, 0x03, b'a', b'b', b'c']);
 
         let long = "x".repeat(300);
         let mut wide = Writer { out: Vec::new() };
-        wide.string(3, &long);
+        wide.string(3, &long).unwrap();
         assert_eq!(&wide.out[..7], &[0x37, 0x00, 0x00, 0x01, 0x2c, b'x', b'x']);
         assert_eq!(wide.out.len(), 5 + 300);
+    }
+
+    #[test]
+    fn item_fields_beyond_i32_are_preserved_without_truncation() {
+        let mut rsp = Writer::default();
+        rsp.struct_begin(0);
+        rsp.string(0, "").unwrap();
+        rsp.list(1, 1);
+        rsp.struct_begin(0);
+        rsp.int64(0, 1);
+        rsp.int64(5, 5_000_000_000);
+        rsp.int64(9, 1);
+        rsp.string(11, "分区").unwrap();
+        rsp.string(12, "标题").unwrap();
+        rsp.int64(14, 5_000_000_000);
+        // 2040 年时间戳，大于 i32::MAX，不能被截断成负数或过去时间。
+        rsp.int64(15, 2_209_000_000);
+        rsp.end_struct();
+        rsp.end_struct();
+
+        let (_, _, _, items) = parse_rsp(&rsp.out).expect("解析应成功");
+        let status = items
+            .into_iter()
+            .next()
+            .unwrap()
+            .into_status()
+            .expect("uid 有效应产出状态");
+        assert_eq!(status.room_id.as_deref(), Some("5000000000"));
+        assert_eq!(status.online, Some(5_000_000_000));
+        assert_eq!(status.started_at, Some(2_209_000_000));
+    }
+
+    #[test]
+    fn negative_or_oversized_jce_lengths_return_errors() {
+        // 字节数组长度为负：旧实现 .max(0) 会静默当成空数组。
+        let mut negative = Writer::default();
+        negative.head(0, T_INT8);
+        negative.head(0, T_INT32);
+        negative.out.extend_from_slice(&(-1i32).to_be_bytes());
+        let mut reader = Reader::new(&negative.out);
+        let err = reader
+            .bytes_value(T_SIMPLE_LIST)
+            .expect_err("负长度必须报错");
+        assert!(
+            err.to_string().contains("负") || err.to_string().contains("长度"),
+            "{err}"
+        );
+
+        // 长度远超剩余缓冲：直接协议错误而不是 panic/OOM。
+        let mut oversized = Writer::default();
+        oversized.head(0, T_INT8);
+        oversized.head(0, T_INT32);
+        oversized.out.extend_from_slice(&10_000i32.to_be_bytes());
+        oversized.out.extend_from_slice(&[0u8; 4]);
+        let mut reader = Reader::new(&oversized.out);
+        let err = reader
+            .bytes_value(T_SIMPLE_LIST)
+            .expect_err("超长字节数组必须报错");
+        assert!(
+            err.to_string().contains("长度") || err.to_string().contains("末尾"),
+            "{err}"
+        );
+
+        // 字符串 u32 长度超过剩余缓冲。
+        let raw = [0u8, 0, 0, 10];
+        let mut reader = Reader::new(&raw);
+        let err = reader
+            .string_value(T_STRING4)
+            .expect_err("超长字符串必须报错");
+        assert!(
+            err.to_string().contains("长度") || err.to_string().contains("末尾"),
+            "{err}"
+        );
+
+        // 整型字段超出 i32 范围时不能静默截断。
+        let mut wide = Writer::default();
+        wide.head(0, T_INT64);
+        wide.out.extend_from_slice(&(i64::MAX).to_be_bytes());
+        let mut reader = Reader::new(&wide.out);
+        let err = reader.read_i32_field().expect_err("超出 i32 范围必须报错");
+        assert!(err.to_string().contains("i32"), "{err}");
+    }
+
+    #[test]
+    fn page_count_and_request_index_are_bounded() {
+        assert_eq!(page_count(u64::MAX, 120), u32::MAX);
+        assert!(
+            build_request(1, "guid", "cookie", u32::MAX).is_err(),
+            "超大 page_index 不能静默截断为负数请求号"
+        );
+        assert!(build_request(1, "guid", "cookie", 0).is_ok());
     }
 
     #[test]

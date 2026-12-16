@@ -65,6 +65,31 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
+/// 持锁重查得到的最新会话决定实际生成用的文件与时长：
+/// 排队等待期间手动转封装/时长校准可能已更新 `file_path` / `duration_ms`，
+/// 不能继续使用入队时的旧快照。路径口径与媒体库一致：优先 `file_path`，
+/// 缺失时回落到未删除的源封装 `source_path`。
+fn refreshed_thumbnail_target(session: &omnirec_ipc::RecordSession) -> Option<(PathBuf, i64)> {
+    let file_path = session
+        .file_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty());
+    let source_path = if session.source_deleted {
+        None
+    } else {
+        session
+            .source_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+    };
+    file_path
+        .or(source_path)
+        .map(PathBuf::from)
+        .map(|path| (path, session.duration_ms.max(0)))
+}
+
 pub(crate) fn remove_image(dir: &Path, session_id: &str) {
     if !crate::session_cache::session_id(session_id) {
         return;
@@ -123,7 +148,7 @@ impl Thumbs {
         items: Vec<(String, String, i64)>,
         tracked: bool,
     ) {
-        for (session_id, source, duration_ms) in items {
+        for (session_id, queued_source, queued_duration_ms) in items {
             if self.url_for(&session_id).is_some() {
                 if tracked {
                     self.jobs.emit_session(
@@ -143,7 +168,12 @@ impl Thumbs {
                     continue;
                 }
             }
-            tracing::debug!(id = %session_id, duration_ms, "缩略图已排队");
+            tracing::debug!(
+                id = %session_id,
+                source = %queued_source,
+                duration_ms = queued_duration_ms,
+                "缩略图已排队"
+            );
             if tracked {
                 self.jobs.emit_session(
                     &session_id,
@@ -202,14 +232,23 @@ impl Thumbs {
                     return;
                 };
                 let _media = group.read_owned().await;
-                if !matches!(state.db.get_session(&session_id), Ok(Some(_))) {
-                    emit_early_terminal("cancelled", Some("录像已移除"));
+                let session = match state.db.get_session(&session_id) {
+                    Ok(Some(session)) => session,
+                    Ok(None) => {
+                        emit_early_terminal("cancelled", Some("录像已移除"));
+                        return;
+                    }
+                    Err(err) => {
+                        tracing::warn!(id = %session_id, error = %err, "缩略图：持锁后重查录像记录失败");
+                        emit_early_terminal("failed", Some("无法读取录像记录"));
+                        return;
+                    }
+                };
+                let Some((source, duration_ms)) = refreshed_thumbnail_target(&session) else {
+                    emit_early_terminal("cancelled", Some("录像文件不存在"));
                     return;
-                }
-                match this
-                    .generate(&session_id, Path::new(&source), duration_ms)
-                    .await
-                {
+                };
+                match this.generate(&session_id, &source, duration_ms).await {
                     Ok(_) => {
                         if tracked {
                             this.jobs.emit_session(
@@ -241,7 +280,7 @@ impl Thumbs {
                                 "thumbnail",
                                 "failed",
                                 0,
-                                Some(&err.to_string()),
+                                Some(&err.localized_message()),
                             );
                         }
                         tracing::warn!(id = %session_id, error = %err, "缩略图生成失败");
@@ -437,6 +476,43 @@ mod tests {
         assert!(
             filter.contains("0_0|324_0|648_0|0_184|324_184|648_184|0_368|324_368|648_368"),
             "{filter}"
+        );
+    }
+
+    #[test]
+    fn refreshed_session_after_lock_uses_latest_path_and_duration() {
+        let db = crate::db::Db::open(Path::new(":memory:")).expect("内存库");
+        db.exec_batch_for_test(
+            "INSERT INTO room (id,platform,room_key,canonical_url,created_at,updated_at)
+             VALUES ('r','bilibili','1','fixture',0,0);
+             INSERT INTO record_session (id,room_id,started_at,status,file_path,duration_ms)
+             VALUES ('s','r',1,'finished','/tmp/old.flv',5000);",
+        )
+        .expect("播种失败");
+        let stale = db.get_session("s").expect("查询失败").expect("会话存在");
+        let (stale_path, stale_duration) =
+            refreshed_thumbnail_target(&stale).expect("旧快照应有路径");
+        assert_eq!(stale_path, PathBuf::from("/tmp/old.flv"));
+        assert_eq!(stale_duration, 5_000);
+
+        // 等锁期间后处理完成转封装并校准时长：持锁后重查必须选用新路径与新时长。
+        db.exec_batch_for_test(
+            "UPDATE record_session SET file_path='/tmp/new.mp4', duration_ms=93000 WHERE id='s';",
+        )
+        .expect("更新失败");
+        let latest = db.get_session("s").expect("重查失败").expect("会话存在");
+        let (path, duration_ms) = refreshed_thumbnail_target(&latest).expect("最新会话应有路径");
+        assert_eq!(path, PathBuf::from("/tmp/new.mp4"));
+        assert_eq!(duration_ms, 93_000);
+        assert_ne!(path, stale_path, "不能继续传陈旧路径给 generate");
+
+        let mut fallback = latest;
+        fallback.file_path = Some("   ".into());
+        fallback.source_path = Some("/tmp/source.flv".into());
+        fallback.source_deleted = false;
+        assert_eq!(
+            refreshed_thumbnail_target(&fallback).map(|(path, _)| path),
+            Some(PathBuf::from("/tmp/source.flv"))
         );
     }
 

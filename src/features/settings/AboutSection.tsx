@@ -60,8 +60,8 @@ const CREDITS_LIST: Array<{ name: string; license: string; url: string }> = [
   { name: "Lucide Icons", license: "ISC", url: "https://lucide.dev" },
 ];
 
-function formatPlatformLabel(platform?: string): string {
-  if (!platform) return "Desktop";
+function formatPlatformLabel(platform: string | undefined, desktopLabel: string): string {
+  if (!platform) return desktopLabel;
   const lower = platform.toLowerCase();
   if (lower.includes("mac") || lower.includes("darwin")) return "macOS";
   if (lower.includes("win")) return "Windows";
@@ -88,7 +88,7 @@ export function AboutSection({ info, ffmpeg, highlighted }: AboutSectionProps) {
   const [creditsOpen, setCreditsOpen] = useState(false);
 
   const version = info?.version || "0.1.0";
-  const platformLabel = formatPlatformLabel(info?.platform);
+  const platformLabel = formatPlatformLabel(info?.platform, t("settings.aboutPlatformDesktop"));
   const archLabel = info?.arch || "";
 
   const runCheckUpdate = useCallback(
@@ -154,8 +154,8 @@ export function AboutSection({ info, ffmpeg, highlighted }: AboutSectionProps) {
     const ffText = ffmpegShortVersion
       ? `FFmpeg ${ffmpegShortVersion}`
       : ffmpegFound
-        ? "FFmpeg detected"
-        : "FFmpeg missing";
+        ? t("settings.aboutCopyFfmpegDetected")
+        : t("settings.aboutCopyFfmpegMissing");
     const summary = `OmniRec v${version} | ${platformLabel}${archLabel ? " " + archLabel : ""} | ${ffText}`;
     try {
       await navigator.clipboard.writeText(summary);
@@ -391,30 +391,30 @@ export function AboutSection({ info, ffmpeg, highlighted }: AboutSectionProps) {
             className="hidden w-[216px] shrink-0 rounded-panel border border-line bg-surface/95 p-2.5 shadow-[var(--shadow-card)] sm:block"
           >
             <div className="mb-2 flex items-center justify-between text-meta text-faint">
-              <span className="font-semibold text-ink-soft">LIVE STUDIO</span>
+              <span className="font-semibold text-ink-soft">{t("settings.aboutStudioTitle")}</span>
               <span className="inline-flex items-center gap-1 rounded-full bg-rec/12 px-1.5 py-0.5 text-micro font-bold text-rec">
                 <span className="h-1.5 w-1.5 rounded-full bg-rec" />
-                REC
+                {t("settings.aboutStudioRec")}
               </span>
             </div>
             <div className="mb-2 grid grid-cols-2 gap-1.5">
               <div className="flex h-11 flex-col justify-between rounded-card border border-accent-line bg-accent-soft p-1.5">
-                <span className="text-micro font-bold text-accent-text">Bilibili · 4K</span>
+                <span className="text-micro font-bold text-accent-text">{t("settings.aboutStudioBilibili4k")}</span>
                 <div className="h-1 w-3/4 rounded-full bg-accent/60" />
               </div>
               <div className="flex h-11 flex-col justify-between rounded-card border border-line bg-raised p-1.5">
-                <span className="text-micro font-semibold text-muted">Douyu · 60fps</span>
+                <span className="text-micro font-semibold text-muted">{t("settings.aboutStudioDouyu60fps")}</span>
                 <div className="h-1 w-1/2 rounded-full bg-line-strong" />
               </div>
             </div>
             <div className="space-y-1 rounded-card bg-raised px-2 py-1.5 text-micro text-muted">
               <div className="flex items-center gap-1.5">
                 <span className="h-1 w-3.5 shrink-0 rounded-full bg-accent" />
-                <span className="truncate">FLV / TS · Danmaku Sync</span>
+                <span className="truncate">{t("settings.aboutStudioDanmakuSync")}</span>
               </div>
               <div className="flex items-center gap-1.5">
                 <span className="h-1 w-3.5 shrink-0 rounded-full bg-ok" />
-                <span className="truncate">MP4 Remux · Local Only</span>
+                <span className="truncate">{t("settings.aboutStudioMp4RemuxLocal")}</span>
               </div>
             </div>
           </div>
@@ -760,7 +760,7 @@ export function AboutSection({ info, ffmpeg, highlighted }: AboutSectionProps) {
               )}
             />
             {ffmpegFound
-              ? t("settings.aboutFfmpegReady", { version: ffmpegShortVersion || "OK" })
+              ? t("settings.aboutFfmpegReady", { version: ffmpegShortVersion || t("settings.aboutFfmpegVersionFallback") })
               : t("settings.aboutFfmpegMissing")}
           </StatusBadge>
           <StatusBadge size="md">SQLite</StatusBadge>
@@ -846,8 +846,8 @@ export function AboutSection({ info, ffmpeg, highlighted }: AboutSectionProps) {
           </div>
         </div>
         <div className="text-right">
-          <div>Copyright © 2026 OmniRec</div>
-          <div className="opacity-80">OmniRec · Capture Every Live Moment</div>
+          <div>{t("settings.aboutCopyright")}</div>
+          <div className="opacity-80">{t("settings.aboutFooterTagline")}</div>
         </div>
       </footer>
 

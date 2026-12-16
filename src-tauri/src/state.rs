@@ -200,7 +200,11 @@ impl AppState {
         let recovery_jobs = jobs.clone();
         let (recovery_done_tx, recovery_done_rx) = tokio::sync::oneshot::channel::<()>();
         tauri::async_runtime::spawn(async move {
-            let _recovery_job = recovery_jobs.begin_silent("finalize", "恢复上次录制", None);
+            let _recovery_job = recovery_jobs.begin_silent(
+                "finalize",
+                crate::i18n::text("恢复上次录制", "Recovering previous recordings"),
+                None,
+            );
             let (recovered, recovered_bytes) =
                 crate::recorder::recover_parts(&recovery_db, &deferred).await;
             if recovered > 0 {

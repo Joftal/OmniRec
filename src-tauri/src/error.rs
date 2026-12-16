@@ -184,4 +184,65 @@ mod tests {
             "ffmpeg was not found. Install it or set its path in Settings later."
         );
     }
+
+    #[test]
+    fn localized_errors_have_no_raw_prefixes_in_either_language() {
+        let io = || {
+            AppError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "denied",
+            ))
+        };
+        let variants: Vec<(&str, AppError)> = vec![
+            (
+                "ffmpeg",
+                AppError::Ffmpeg("启动 ffmpeg 失败：权限不足".into()),
+            ),
+            ("io", io()),
+            ("path", AppError::Path("/tmp/test (denied)".into())),
+            ("internal", AppError::Internal("内部错误".into())),
+            ("db", AppError::Db("locked".into())),
+            ("user", AppError::User("房间已移除".into())),
+            ("ffmpeg_missing", AppError::FfmpegMissing),
+        ];
+        let raw_prefixes = [
+            "ffmpeg failed:",
+            "io error:",
+            "path is not accessible:",
+            "internal error:",
+            "database error:",
+        ];
+        for (name, error) in &variants {
+            for english in [false, true] {
+                let message = error.localized_message_for(english);
+                assert!(!message.trim().is_empty(), "{name} ({english}) 不应为空");
+                for prefix in raw_prefixes {
+                    if english && name == &"ffmpeg" && prefix == "ffmpeg failed:" {
+                        assert!(
+                            !message.contains(prefix),
+                            "{name} ({english}) 泄漏小写原始前缀: {message}"
+                        );
+                        continue;
+                    }
+                    assert!(
+                        !message.contains(prefix),
+                        "{name} ({english}) 泄漏原始前缀 {prefix}: {message}"
+                    );
+                }
+                if !english {
+                    assert!(
+                        !message.contains("未找到 ffmpeg，请检查安装") || name == &"ffmpeg_missing",
+                        "{name} 中文不应保留英文 Finder 文案"
+                    );
+                }
+            }
+        }
+        let ffmpeg_zh =
+            AppError::Ffmpeg("启动 ffmpeg 失败：权限不足".into()).localized_message_for(false);
+        assert_eq!(ffmpeg_zh, "启动 ffmpeg 失败：权限不足");
+        let ffmpeg_en =
+            AppError::Ffmpeg("启动 ffmpeg 失败：权限不足".into()).localized_message_for(true);
+        assert!(ffmpeg_en.starts_with("FFmpeg failed: "));
+        assert!(ffmpeg_en.contains("Failed to start FFmpeg"));
+    }
 }

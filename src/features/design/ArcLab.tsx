@@ -109,6 +109,8 @@ export default function ArcLab() {
                 <HoldToConfirm
                   label="按住移除直播间"
                   confirmedLabel="已移除"
+                  holdHint="按住 1.4 秒以确认；使用键盘时可按住空格键或回车键。"
+                  locale="zh-CN"
                   tone="danger"
                   duration={1400}
                   confirmed={confirmRemove}

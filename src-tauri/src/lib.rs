@@ -226,12 +226,15 @@ pub fn run() {
                         .flatten()
                         .as_deref()
                         == Some("true");
-                    let busy = state.recorder.active_count() > 0
-                        || state.recorder.starting_count() > 0
-                        || !state.view.snapshot().is_empty()
-                        || crate::post::active_count() > 0
-                        || !state.jobs.list().is_empty();
-                    if let Err(err) = crate::power::apply(wanted && busy) {
+                    let busy = prevent_sleep_busy(
+                        state.recorder.active_count() > 0,
+                        state.recorder.starting_count() > 0,
+                        !state.view.snapshot().is_empty(),
+                        state.local.is_active(),
+                        crate::post::active_count() > 0,
+                        !state.jobs.list().is_empty(),
+                    );
+                    if let Err(err) = crate::power::apply(should_prevent_sleep(wanted, busy)) {
                         tracing::warn!(error = %err, "设置防休眠失败");
                     }
                 }
@@ -578,6 +581,23 @@ pub(crate) async fn drain_app_tasks(app: &tauri::AppHandle) {
         .await;
 }
 
+/// 防休眠轮询的活跃判定：录制、开录、观看、本地回放、后处理、任务中心
+/// 任一在跑都必须保活，避免仅本地回放录像时系统进入空闲休眠（F-58）。
+fn prevent_sleep_busy(
+    recording: bool,
+    starting: bool,
+    viewing: bool,
+    local_playback: bool,
+    post: bool,
+    jobs: bool,
+) -> bool {
+    recording || starting || viewing || local_playback || post || jobs
+}
+
+fn should_prevent_sleep(wanted: bool, busy: bool) -> bool {
+    wanted && busy
+}
+
 async fn wait_media_idle(lock: &tokio::sync::RwLock<()>, timeout: std::time::Duration) -> bool {
     tokio::time::timeout(timeout, lock.write()).await.is_ok()
 }
@@ -585,6 +605,26 @@ async fn wait_media_idle(lock: &tokio::sync::RwLock<()>, timeout: std::time::Dur
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_playback_alone_keeps_system_awake() {
+        assert!(
+            prevent_sleep_busy(false, false, false, true, false, false),
+            "仅本地回放活跃也属于忙碌状态"
+        );
+        assert!(should_prevent_sleep(
+            true,
+            prevent_sleep_busy(false, false, false, true, false, false)
+        ));
+        assert!(!prevent_sleep_busy(
+            false, false, false, false, false, false
+        ));
+        assert!(
+            !should_prevent_sleep(false, true),
+            "关闭防休眠时不能持有断言"
+        );
+        assert!(!should_prevent_sleep(true, false), "空闲时不能持有断言");
+    }
 
     #[tokio::test]
     async fn media_quiesce_never_waits_forever_for_a_stuck_reader() {

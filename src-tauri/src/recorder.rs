@@ -750,6 +750,35 @@ impl Recorder {
         }
     }
 
+    /// 记录用户手动停录：同一场直播不再自动拉起（S3）。
+    fn record_manual_stop(&self, room_id: &str, live_started: Option<i64>) {
+        self.suppressed
+            .lock()
+            .expect("停录标记被污染")
+            .insert(room_id.to_string(), live_started);
+        // 用户亲自停的：之前若刚被标记成「确认下播」，以用户操作为准。
+        self.offline_stops
+            .lock()
+            .expect("离线停录标记被污染")
+            .remove(room_id);
+    }
+
+    /// 自动开录路径复查用户手动停录标记（F-63.2）。
+    ///
+    /// 返回 `AppError::User`，不计入连续开录失败，也不清除 `suppressed`。
+    fn reject_suppressed_auto_start(
+        &self,
+        room_id: &str,
+        live_started: Option<i64>,
+        recheck: bool,
+    ) -> Result<(), AppError> {
+        if recheck && self.auto_suppressed(room_id, live_started) {
+            tracing::info!(room_id, "拒绝自动开录：本场已手动停止录制");
+            return Err(AppError::User("本场已手动停止录制".into()));
+        }
+        Ok(())
+    }
+
     /// 上一场刚自然结束、平台却还显示在播：先别自动开录（S2）。
     ///
     /// 解除条件（任一）：成功看到一次离线（resume_auto）、平台给出新的开播时间、
@@ -1127,11 +1156,105 @@ impl Recorder {
     }
 
     pub(crate) async fn mark_room_removed(&self, room_id: &str) -> Result<usize, AppError> {
-        let gate = self.room_start_gate(room_id);
-        let _commit = gate.commit.lock().await;
-        let follow_removed = self.db.delete_room(room_id)?;
-        gate.removed_generation.fetch_add(1, Ordering::SeqCst);
+        let follow_removed = {
+            let gate = self.room_start_gate(room_id);
+            let _commit = gate.commit.lock().await;
+            let follow_removed = self.db.delete_room(room_id)?;
+            gate.removed_generation.fetch_add(1, Ordering::SeqCst);
+            follow_removed
+        };
+        self.purge_room_state(room_id);
         Ok(follow_removed)
+    }
+
+    /// 房间被移除后清理该房间在录制侧的全部内存状态（F-63.3）。
+    ///
+    /// 仍在录制 / 开录 / 收尾中的房间不能动；锁只在 map 独自持有
+    /// （`Arc::strong_count == 1`）时移除，避免打断正在等待的互斥锁。
+    pub fn purge_room_state(&self, room_id: &str) {
+        let active = {
+            self.inner
+                .lock()
+                .expect("录制状态被污染")
+                .contains_key(room_id)
+        };
+        let starting = {
+            self.starting
+                .lock()
+                .expect("开录标记被污染")
+                .contains(room_id)
+        };
+        let finalizing = {
+            self.finalizing
+                .lock()
+                .expect("收尾标记被污染")
+                .contains(room_id)
+        };
+        if active || starting || finalizing {
+            return;
+        }
+        self.failures
+            .lock()
+            .expect("失败状态被污染")
+            .remove(room_id);
+        self.errors.lock().expect("错误状态被污染").remove(room_id);
+        self.detect_errors
+            .lock()
+            .expect("检测错误状态被污染")
+            .remove(room_id);
+        self.suppressed
+            .lock()
+            .expect("停录标记被污染")
+            .remove(room_id);
+        self.ended.lock().expect("结束标记被污染").remove(room_id);
+        self.offline_stops
+            .lock()
+            .expect("离线停录标记被污染")
+            .remove(room_id);
+        self.offline.lock().expect("离线确认被污染").remove(room_id);
+        self.offline_seen
+            .lock()
+            .expect("离线标记被污染")
+            .remove(room_id);
+        self.hard_failures
+            .lock()
+            .expect("硬失败状态被污染")
+            .remove(room_id);
+        self.start_failures
+            .lock()
+            .expect("开录失败状态被污染")
+            .remove(room_id);
+        self.start_cancelled
+            .lock()
+            .expect("开录取消标记被污染")
+            .remove(room_id);
+        self.pending_stop
+            .lock()
+            .expect("停录标记被污染")
+            .remove(room_id);
+        self.upgrading_rooms
+            .lock()
+            .expect("升级标记被污染")
+            .remove(room_id);
+        {
+            let mut start_locks = self.start_locks.lock().expect("开录锁被污染");
+            if start_locks
+                .get(room_id)
+                .is_some_and(|gate| Arc::strong_count(gate) == 1)
+            {
+                start_locks.remove(room_id);
+            }
+        }
+        {
+            let mut upgrade_locks = self.upgrade_locks.lock().expect("升级锁被污染");
+            if upgrade_locks
+                .get(room_id)
+                .is_some_and(|lock| Arc::strong_count(lock) == 1)
+            {
+                upgrade_locks.remove(room_id);
+            }
+        }
+        tracing::debug!(room_id, "已清理房间录制内存状态");
     }
 
     fn check_room_start(
@@ -1216,6 +1339,7 @@ impl Recorder {
         // 的 RoomRecord 驱动命名、Active 初始化、live_started_at 与单房规则。
         let fresh_room = self.check_room_start(&room.id, &gate, generation, recheck)?;
         let room = &fresh_room;
+        self.reject_suppressed_auto_start(&room.id, room.started_at, recheck)?;
 
         if let Some(existing) = self.active(&room.id) {
             tracing::debug!(room_id = %room.id, session_id = %existing.session_id, "房间已在录制，复用现有会话");
@@ -1255,6 +1379,7 @@ impl Recorder {
         if self.is_shutting_down() {
             return Err(AppError::User("应用正在退出".into()));
         }
+        self.reject_suppressed_auto_start(&room.id, room.started_at, recheck)?;
 
         // begin_start 之前的一瞬用户可能刚好关掉自动录制：cancel_start 看到
         // 还没进入 starting，不会留下标记。进入在途后立刻再读一次库，
@@ -1362,6 +1487,7 @@ impl Recorder {
             let launch = self.child_launches.read().await;
             let commit = gate.commit.lock().await;
             self.check_room_start(&room.id, &gate, generation, recheck)?;
+            self.reject_suppressed_auto_start(&room.id, room.started_at, recheck)?;
             if self.is_start_cancelled(&room.id) {
                 return Err(AppError::User("自动录制已关闭".into()));
             }
@@ -1374,6 +1500,8 @@ impl Recorder {
                 if credential_generation != crate::credential::generation(&room.platform) {
                     continue;
                 }
+                // stop() 写入 suppressed 不经过 commit 锁：拉起 ffmpeg 前最后复查一次（F-63.2）。
+                self.reject_suppressed_auto_start(&room.id, room.started_at, recheck)?;
                 let path = crate::filename::reserve_unique_path(&path)
                     .map_err(|err| AppError::from_io(err, &path))?;
                 let headers = candidate
@@ -1713,15 +1841,7 @@ impl Recorder {
                 .ok()
                 .flatten()
                 .and_then(|room| room.started_at);
-            self.suppressed
-                .lock()
-                .expect("停录标记被污染")
-                .insert(room_id.to_string(), live);
-            // 用户亲自停的：之前若刚被标记成「确认下播」，以用户操作为准。
-            self.offline_stops
-                .lock()
-                .expect("离线停录标记被污染")
-                .remove(room_id);
+            self.record_manual_stop(room_id, live);
         }
         {
             let mut inner = self.inner.lock().expect("录制状态被污染");
@@ -3342,7 +3462,8 @@ impl Recorder {
         {
             Ok(lease) => lease,
             Err(err) => {
-                let msg = fail_before_merge(err.to_string());
+                tracing::warn!(%err, "占用收尾清单失败");
+                let msg = fail_before_merge(err.localized_message());
                 drop(finalizing_guard);
                 drop(media);
                 post_job.finish("failed", Some(&msg));
@@ -3369,7 +3490,8 @@ impl Recorder {
                     match clip_output_path(&source_path, index) {
                         Ok(path) => path,
                         Err(err) => {
-                            let msg = fail_before_merge(err.to_string());
+                            tracing::warn!(%err, "生成分割片段路径失败");
+                            let msg = fail_before_merge(AppError::from(err).localized_message());
                             drop(finalizing_guard);
                             drop(media);
                             post_job.finish("failed", Some(&msg));
@@ -3420,6 +3542,7 @@ impl Recorder {
             };
             let file = manifest_path(&source_path);
             if let Err(err) = write_manifest(&file, &manifest) {
+                tracing::warn!(error = %err, "写入分割清单失败");
                 let msg = fail_before_merge(err);
                 drop(finalizing_guard);
                 drop(media);
@@ -3433,7 +3556,8 @@ impl Recorder {
                 &active.recording.session_id,
                 Some(&file.display().to_string()),
             ) {
-                let msg = fail_before_merge(err.to_string());
+                tracing::warn!(%err, "登记分割清单失败");
+                let msg = fail_before_merge(err.localized_message());
                 drop(finalizing_guard);
                 drop(media);
                 post_job.finish("failed", Some(&msg));
@@ -4102,6 +4226,12 @@ impl Recorder {
     }
 }
 
+/// 正常的用户停录 / 关闭自动录制导致的拒绝：不是故障（F-63.2）。
+pub(crate) fn auto_start_stopped(err: &AppError) -> bool {
+    matches!(err, AppError::User(message)
+        if message == "本场已手动停止录制" || message == "自动录制已关闭")
+}
+
 /// 这次开录失败该不该计入连续失败（G5）。
 ///
 /// 用户意图 / 房间已移除这类失败，重试也不会变好，每拍重试只是刷日志；
@@ -4116,6 +4246,8 @@ fn start_failure_is_counted(err: &AppError) -> bool {
             "上一场正在收尾",
             "该房间连续录制失败",
             "连续开录失败",
+            "自动录制已关闭",
+            "本场已手动停止录制",
         ]
         .iter()
         .any(|prefix| message.starts_with(prefix)),
@@ -8879,5 +9011,255 @@ mod tests {
                 assert_eq!(row.clip_index, expected_index, "{id} 片段号应连续");
             }
         }
+    }
+    #[test]
+    fn auto_start_rejected_after_manual_stop_without_counting_failure() {
+        let recorder = test_recorder("f63-2");
+        recorder
+            .db
+            .exec_batch_for_test(
+                "INSERT INTO room(id,platform,room_key,canonical_url,title,host_name,auto_record,started_at,created_at,updated_at)
+                 VALUES('r1','bilibili','1','fixture','标题','主播',1,100,1,1);",
+            )
+            .unwrap();
+        let room = recorder.db.get_room("r1").unwrap().unwrap();
+        assert_eq!(room.started_at, Some(100));
+
+        // 模拟 stop(..., "stopped") 在 start_inner 的 begin_start 之前落入：
+        // 只写 suppressed，还没登记 starting/active。
+        recorder.record_manual_stop("r1", room.started_at);
+        assert!(recorder.auto_suppressed("r1", Some(100)));
+
+        let err = recorder
+            .reject_suppressed_auto_start("r1", room.started_at, true)
+            .expect_err("自动开录必须被手动停录标记拦截");
+        assert_eq!(err.localized_message_for(false), "本场已手动停止录制");
+        assert!(auto_start_stopped(&err));
+        assert!(
+            !start_failure_is_counted(&err),
+            "用户手动停录不能计入连续开录失败"
+        );
+        assert!(
+            recorder.auto_suppressed("r1", Some(100)),
+            "拒绝自动开录后必须保留 suppressed"
+        );
+        assert!(!recorder.is_recording("r1"));
+        assert!(!recorder.in_start_cooldown("r1"));
+
+        // begin_start 之后、拉起 ffmpeg 之前的复查同样拦住，并清掉在途标记。
+        {
+            let _slot = recorder.begin_start("r1");
+            let err = recorder
+                .reject_suppressed_auto_start("r1", room.started_at, true)
+                .expect_err("begin_start 之后仍须拦住");
+            assert!(!start_failure_is_counted(&err));
+            assert!(recorder.auto_suppressed("r1", Some(100)));
+        }
+        assert!(recorder.starting_rooms().is_empty());
+        assert!(recorder.pending_stop.lock().unwrap().is_empty());
+        assert!(!recorder.is_recording("r1"));
+
+        // 新场次（开播时间变化）放行。
+        assert!(recorder
+            .reject_suppressed_auto_start("r1", Some(200), true)
+            .is_ok());
+
+        // 手动开录（recheck = false）不受上一场停录标记阻拦。
+        recorder.record_manual_stop("r1", Some(100));
+        assert!(recorder
+            .reject_suppressed_auto_start("r1", Some(100), false)
+            .is_ok());
+        assert!(recorder.auto_suppressed("r1", Some(100)));
+    }
+
+    #[test]
+    fn auto_start_cancel_error_is_not_counted_as_failure() {
+        let cancelled = AppError::User("自动录制已关闭".into());
+        assert!(auto_start_stopped(&cancelled));
+        assert!(!start_failure_is_counted(&cancelled));
+    }
+
+    #[test]
+    fn finalize_failure_text_uses_localized_message_instead_of_raw_display() {
+        let err = AppError::Ffmpeg("启动 ffmpeg 失败：权限不足".into());
+        assert!(err.to_string().contains("ffmpeg failed:"));
+        let zh = err.localized_message_for(false);
+        assert_eq!(zh, "启动 ffmpeg 失败：权限不足");
+        assert!(!zh.contains("ffmpeg failed:"));
+        let en = err.localized_message_for(true);
+        assert!(!en.contains("ffmpeg failed:"));
+    }
+
+    #[test]
+    fn purge_room_state_clears_room_maps_and_keeps_held_locks() {
+        let recorder = test_recorder("f63-3");
+        let now = Instant::now();
+        let populate = |room: &str| {
+            recorder
+                .failures
+                .lock()
+                .unwrap()
+                .insert(room.to_string(), (2, now));
+            recorder
+                .errors
+                .lock()
+                .unwrap()
+                .insert(room.to_string(), "错误".into());
+            recorder
+                .detect_errors
+                .lock()
+                .unwrap()
+                .insert(room.to_string(), "检测错误".into());
+            recorder
+                .suppressed
+                .lock()
+                .unwrap()
+                .insert(room.to_string(), Some(100));
+            recorder
+                .ended
+                .lock()
+                .unwrap()
+                .insert(room.to_string(), (now, Some(100), false));
+            recorder
+                .offline_stops
+                .lock()
+                .unwrap()
+                .insert(room.to_string());
+            recorder.offline.lock().unwrap().insert(room.to_string(), 1);
+            recorder
+                .offline_seen
+                .lock()
+                .unwrap()
+                .insert(room.to_string());
+            recorder
+                .hard_failures
+                .lock()
+                .unwrap()
+                .insert(room.to_string(), (1, now));
+            recorder
+                .start_failures
+                .lock()
+                .unwrap()
+                .insert(room.to_string(), (1, now));
+            recorder
+                .start_cancelled
+                .lock()
+                .unwrap()
+                .insert(room.to_string());
+            recorder
+                .pending_stop
+                .lock()
+                .unwrap()
+                .insert(room.to_string(), "stopped".into());
+            recorder
+                .upgrading_rooms
+                .lock()
+                .unwrap()
+                .insert(room.to_string());
+            let _ = recorder.room_start_gate(room);
+            recorder
+                .upgrade_locks
+                .lock()
+                .unwrap()
+                .insert(room.to_string(), Arc::new(AsyncMutex::new(())));
+        };
+        let has_room_state = |room: &str| {
+            recorder.failures.lock().unwrap().contains_key(room)
+                || recorder.errors.lock().unwrap().contains_key(room)
+                || recorder.detect_errors.lock().unwrap().contains_key(room)
+                || recorder.suppressed.lock().unwrap().contains_key(room)
+                || recorder.ended.lock().unwrap().contains_key(room)
+                || recorder.offline_stops.lock().unwrap().contains(room)
+                || recorder.offline.lock().unwrap().contains_key(room)
+                || recorder.offline_seen.lock().unwrap().contains(room)
+                || recorder.hard_failures.lock().unwrap().contains_key(room)
+                || recorder.start_failures.lock().unwrap().contains_key(room)
+                || recorder.start_cancelled.lock().unwrap().contains(room)
+                || recorder.pending_stop.lock().unwrap().contains_key(room)
+                || recorder.upgrading_rooms.lock().unwrap().contains(room)
+                || recorder.start_locks.lock().unwrap().contains_key(room)
+                || recorder.upgrade_locks.lock().unwrap().contains_key(room)
+        };
+        populate("r1");
+        populate("r2");
+        assert!(has_room_state("r1"));
+
+        // 仍有调用方持有锁：清理不能移除 map 项或换成一把新锁。
+        let held_start = recorder.room_start_gate("r1");
+        let held_upgrade = Arc::new(AsyncMutex::new(()));
+        recorder
+            .upgrade_locks
+            .lock()
+            .unwrap()
+            .insert("r1".to_string(), held_upgrade.clone());
+        recorder.purge_room_state("r1");
+        assert!(
+            !recorder.failures.lock().unwrap().contains_key("r1")
+                && !recorder.errors.lock().unwrap().contains_key("r1")
+                && !recorder.detect_errors.lock().unwrap().contains_key("r1")
+                && !recorder.suppressed.lock().unwrap().contains_key("r1")
+                && !recorder.ended.lock().unwrap().contains_key("r1")
+                && !recorder.offline_stops.lock().unwrap().contains("r1")
+                && !recorder.offline.lock().unwrap().contains_key("r1")
+                && !recorder.offline_seen.lock().unwrap().contains("r1")
+                && !recorder.hard_failures.lock().unwrap().contains_key("r1")
+                && !recorder.start_failures.lock().unwrap().contains_key("r1")
+                && !recorder.start_cancelled.lock().unwrap().contains("r1")
+                && !recorder.pending_stop.lock().unwrap().contains_key("r1")
+                && !recorder.upgrading_rooms.lock().unwrap().contains("r1"),
+            "非锁状态必须清干净"
+        );
+        assert!(Arc::ptr_eq(&held_start, &recorder.room_start_gate("r1")));
+        assert!(Arc::ptr_eq(
+            &held_upgrade,
+            recorder.upgrade_locks.lock().unwrap().get("r1").unwrap()
+        ));
+        assert!(has_room_state("r2"), "清理 r1 不得误伤 r2 的状态");
+        drop(held_start);
+        drop(held_upgrade);
+        recorder.purge_room_state("r1");
+        assert!(!recorder.start_locks.lock().unwrap().contains_key("r1"));
+        assert!(!recorder.upgrade_locks.lock().unwrap().contains_key("r1"));
+
+        // 在途开录/收尾中的房间完全不清理，避免破坏收尾链路。
+        populate("r3");
+        {
+            let _slot = recorder.begin_start("r3");
+            recorder.purge_room_state("r3");
+            assert!(recorder.errors.lock().unwrap().contains_key("r3"));
+            assert!(recorder.suppressed.lock().unwrap().contains_key("r3"));
+        }
+        recorder.finalizing.lock().unwrap().insert("r3".to_string());
+        recorder.purge_room_state("r3");
+        assert!(recorder.errors.lock().unwrap().contains_key("r3"));
+        recorder.finalizing.lock().unwrap().remove("r3");
+        recorder.purge_room_state("r3");
+        assert!(!recorder.errors.lock().unwrap().contains_key("r3"));
+    }
+
+    #[tokio::test]
+    async fn mark_room_removed_purges_inactive_room_state() {
+        let recorder = test_recorder("f63-3-remove");
+        recorder
+            .db
+            .exec_batch_for_test(
+                "INSERT INTO room(id,platform,room_key,canonical_url,title,created_at,updated_at)
+                 VALUES('rm','bilibili','1','fixture','标题',1,1);",
+            )
+            .unwrap();
+        recorder
+            .suppressed
+            .lock()
+            .unwrap()
+            .insert("rm".to_string(), Some(1));
+        recorder
+            .start_failures
+            .lock()
+            .unwrap()
+            .insert("rm".to_string(), (2, Instant::now()));
+        recorder.mark_room_removed("rm").await.unwrap();
+        assert!(!recorder.suppressed.lock().unwrap().contains_key("rm"));
+        assert!(!recorder.start_failures.lock().unwrap().contains_key("rm"));
+        assert!(!recorder.start_locks.lock().unwrap().contains_key("rm"));
     }
 }

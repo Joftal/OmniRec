@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
+import { parseReleaseNotes } from "./generate-changelog-site.mjs";
 import { reconcileLabels } from "./issue-labels.mjs";
 import { buildReleaseNotes, selectPreviousTag, shouldMarkLatest } from "./generate-release-notes.mjs";
 
@@ -231,4 +232,125 @@ test("release workflow aligns macOS deployment target and checks bindings drift"
     "bindings check must run before Rust tests and macOS build",
   );
   assert.match(release, /git status --porcelain -- src\/lib\/bindings/);
+});
+
+test("check-docs skips fenced code blocks for tables, links and docs references", t => {
+  const dir = mkdtempSync(join(tmpdir(), "omnirec-docs-fence-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, "scripts"));
+  mkdirSync(join(dir, "docs"));
+  copyFileSync("scripts/check-docs.mjs", join(dir, "scripts/check-docs.mjs"));
+  writeFileSync(
+    join(dir, "README.md"),
+    ["# Fixture", "", "[Guide](docs/guide.md)", "", "```md", "[fake](docs/missing-example.md)", "```", ""].join("\n"),
+  );
+  writeFileSync(
+    join(dir, "docs/guide.md"),
+    [
+      "# Guide",
+      "",
+      "| col a | col b |",
+      "| --- | --- |",
+      "| 1 | 2 |",
+      "",
+      "```markdown",
+      "| only one column |",
+      "| mismatch | row |",
+      "[broken example](does-not-exist.md)",
+      "`docs/not-a-real-file.md`",
+      "```",
+      "",
+      "~~~",
+      "| tilde table |",
+      "[broken tilde](still-missing.md)",
+      "`docs/another-ghost.md`",
+      "~~~",
+      "",
+    ].join("\n"),
+  );
+  const output = execFileSync(process.execPath, [join(dir, "scripts/check-docs.mjs")], {
+    encoding: "utf8",
+  });
+  assert.match(output, /docs ok: 2 files/);
+  assert.doesNotMatch(output, /表格列数|内链文件不存在|反引号文档引用不存在/);
+});
+
+test("parseReleaseNotes ignores headings and bullets inside fenced code blocks", () => {
+  const body = [
+    "## 更新内容",
+    "### ✨ 新增功能",
+    "- feat: 真实功能",
+    "````markdown",
+    "# 注释标题",
+    "## 修复",
+    "- fix: 假修复",
+    "```",
+    "- fake: 仍未闭合超长围栏",
+    "````",
+    "~~~",
+    "# 井号注释",
+    "- 命令参数 --verbose",
+    "~~~",
+    "## 修复",
+    "- fix: 真实修复",
+  ].join("\n");
+  const notes = parseReleaseNotes(body);
+  assert.deepEqual(
+    notes.map(note => ({ kind: note.kind, text: note.text })),
+    [
+      { kind: "feat", text: "真实功能" },
+      { kind: "fix", text: "真实修复" },
+    ],
+  );
+});
+
+test("workflow governance uses strict design, dependency audit, safe push auth and no stale pnpm exemptions", () => {
+  const release = readFileSync(new URL("../../.github/workflows/build-release.yml", import.meta.url), "utf8");
+  assert.match(release, /pnpm check:design:strict/);
+  assert.doesNotMatch(release, /pnpm check:design(?:\r?\n|[ \t]*$)/m);
+
+  const ci = readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8");
+  const auditIndex = ci.indexOf("  audit:");
+  assert.ok(auditIndex >= 0, "ci.yml must define an audit job");
+  const audit = ci.slice(auditIndex);
+  assert.match(audit, /runs-on: ubuntu-24\.04/);
+  assert.match(audit, /timeout-minutes: 15/);
+  assert.match(audit, /actions\/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1/);
+  assert.match(audit, /pnpm\/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115/);
+  assert.match(audit, /actions\/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1/);
+  assert.match(audit, /actions-rust-lang\/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30/);
+  assert.match(audit, /pnpm install --frozen-lockfile --ignore-scripts/);
+  assert.match(audit, /pnpm audit/);
+  assert.match(audit, /cargo install cargo-audit/);
+  assert.match(audit, /src-tauri\/installer-win/);
+  assert.match(audit, /cargo audit --target-os/);
+  assert.match(audit, /for target_os in macos windows/);
+
+  const deploy = readFileSync(new URL("../../.github/workflows/deploy-changelog.yml", import.meta.url), "utf8");
+  assert.doesNotMatch(deploy, /x-access-token:\$\{GH_TOKEN\}@/);
+  assert.match(deploy, /base64 -w0/);
+  assert.match(deploy, /git -c "http\.https:\/\/github\.com\/\.extraheader=AUTHORIZATION: basic \$\{AUTH\}" push --force "https:\/\/github\.com\/\$\{GH_REPO\}\.git" gh-pages/);
+
+  const workspace = readFileSync(new URL("../../pnpm-workspace.yaml", import.meta.url), "utf8");
+  assert.doesNotMatch(workspace, /minimumReleaseAgeExclude/);
+  assert.match(workspace, /^packages:/);
+  assert.match(workspace, /^allowBuilds:/m);
+});
+
+test("Windows installer manifests embed long path awareness and Windows 10/11 compatibility", () => {
+  for (const manifestPath of [
+    "../../src-tauri/installer-win/windows.manifest",
+    "../../src-tauri/windows.manifest",
+  ]) {
+    const manifest = readFileSync(new URL(manifestPath, import.meta.url), "utf8");
+    assert.match(manifest, /requestedExecutionLevel level="asInvoker"/);
+    assert.match(manifest, /<longPathAware[^>]*>true<\/longPathAware>/);
+    assert.match(manifest, /Microsoft\.Windows\.Common-Controls/);
+    assert.match(manifest, /PerMonitorV2/);
+    assert.match(manifest, /<compatibility/);
+    assert.match(manifest, /<supportedOS Id="\{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a\}"\/>/);
+  }
+  const build = readFileSync(new URL("../../src-tauri/installer-win/build.rs", import.meta.url), "utf8");
+  assert.match(build, /set_manifest_file\("windows\.manifest"\)/);
+  assert.match(build, /rerun-if-changed=windows\.manifest/);
 });

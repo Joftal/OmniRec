@@ -150,7 +150,7 @@ impl SessionDir {
             use std::os::fd::{AsRawFd, FromRawFd};
             let mut file = self.directory.try_clone()?;
             for component in name.split('/') {
-                if component.is_empty() || component == "." {
+                if !safe_component(component) {
                     return Err(ErrorKind::InvalidInput.into());
                 }
                 let component = std::ffi::CString::new(component)?;
@@ -181,6 +181,9 @@ impl SessionDir {
             };
             let mut path = self.root.clone();
             for component in name.split('/') {
+                if !safe_component(component) {
+                    return Err(ErrorKind::InvalidInput.into());
+                }
                 path.push(component);
                 if path.symlink_metadata()?.file_attributes() & 0x400 != 0 {
                     return Err(ErrorKind::PermissionDenied.into());
@@ -328,6 +331,11 @@ fn allowed_extension(path: &str) -> bool {
     )
 }
 
+/// 单个路径段守卫：拒绝空段与 `.` / `..`，Unix 与 Windows 共用同一口径。
+fn safe_component(component: &str) -> bool {
+    !component.is_empty() && component != "." && component != ".."
+}
+
 fn safe_relative_path(path: &str) -> Option<&str> {
     if path.is_empty()
         || path.contains("..")
@@ -340,7 +348,10 @@ fn safe_relative_path(path: &str) -> Option<&str> {
     let ok = path
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'));
-    ok.then_some(path)
+    if !ok || !path.split('/').all(safe_component) {
+        return None;
+    }
+    Some(path)
 }
 
 async fn preflight(State(state): State<Arc<StreamServer>>, headers: HeaderMap) -> Response {
@@ -506,6 +517,35 @@ mod tests {
             std::os::unix::fs::symlink("init.mp4", root.path().join("link.mp4")).unwrap();
             assert!(dir.open_file("link.mp4").is_err());
         }
+    }
+
+    #[test]
+    fn safe_relative_path_rejects_dot_and_empty_segments_on_both_platforms() {
+        for bad in [
+            "./index.m3u8",
+            "a/./b.ts",
+            "a//b.ts",
+            "../x",
+            ".",
+            "..",
+            "/index.m3u8",
+            "a\\b.ts",
+            "seg/",
+            "",
+        ] {
+            assert!(safe_relative_path(bad).is_none(), "{bad:?} 应被统一拒绝");
+        }
+        for good in ["index.m3u8", "seg/001.ts"] {
+            assert_eq!(safe_relative_path(good), Some(good));
+        }
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("index.m3u8"), b"#EXTM3U").unwrap();
+        let dir = SessionDir::open(root.path()).unwrap();
+        assert!(dir.open_file("index.m3u8").is_ok());
+        assert!(dir.open_file("./index.m3u8").is_err());
+        assert!(dir.open_file("a/./b.ts").is_err());
+        assert!(dir.open_file("a//b.ts").is_err());
+        assert!(dir.open_file("../x").is_err());
     }
 
     #[test]

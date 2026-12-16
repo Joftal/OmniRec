@@ -85,6 +85,20 @@ fn index(file: &File, path: &Path) -> io::Result<Arc<Index>> {
     Ok(new)
 }
 
+fn sanitize_emote(mut emote: DanmakuEmote) -> Option<DanmakuEmote> {
+    emote.url = crate::danmaku::bilibili_asset_url(&emote.url)?;
+    Some(emote)
+}
+
+fn sanitize_super_chat(mut card: SuperChatInfo) -> SuperChatInfo {
+    let asset = |raw: &str| crate::danmaku::bilibili_asset_url(raw).unwrap_or_default();
+    card.background_image = asset(&card.background_image);
+    card.background_icon = asset(&card.background_icon);
+    card.face = asset(&card.face);
+    card.face_frame = asset(&card.face_frame);
+    card
+}
+
 pub fn read(path: &Path, from: Option<i64>, to: Option<i64>) -> io::Result<Vec<DanmakuMessage>> {
     let mut file = File::open(path)?;
     let idx = index(&file, path)?;
@@ -114,9 +128,11 @@ pub fn read(path: &Path, from: Option<i64>, to: Option<i64>) -> io::Result<Vec<D
                 Some(serde_json::Value::Array(items)) => items
                     .iter()
                     .filter_map(|item| serde_json::from_value::<DanmakuEmote>(item.clone()).ok())
+                    .filter_map(sanitize_emote)
                     .collect::<Vec<_>>(),
                 Some(value) => serde_json::from_value::<DanmakuEmote>(value.clone())
                     .ok()
+                    .and_then(sanitize_emote)
                     .into_iter()
                     .collect(),
                 None => Vec::new(),
@@ -128,7 +144,8 @@ pub fn read(path: &Path, from: Option<i64>, to: Option<i64>) -> io::Result<Vec<D
             let super_chat = row
                 .get("sc")
                 .cloned()
-                .and_then(|value| serde_json::from_value::<SuperChatInfo>(value).ok());
+                .and_then(|value| serde_json::from_value::<SuperChatInfo>(value).ok())
+                .map(sanitize_super_chat);
             messages.push(DanmakuMessage {
                 offset_ms: t,
                 content: content.into(),
@@ -222,6 +239,55 @@ mod tests {
         assert_eq!(card.background_bottom_color, "#1565C0");
         assert_eq!(card.face, "https://i0.hdslb.com/bfs/face/avatar.jpg");
         assert_eq!(card.name_color, "#FFD700");
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn replay_upgrades_and_filters_emote_and_super_chat_asset_urls() {
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut file = File::create(&path).unwrap();
+        writeln!(
+            file,
+            r#"{{"t":1,"k":"chat","c":"[a][b][bad]","col":16777215,"e":[{{"url":"http://i0.hdslb.com/bfs/live/a.png","width":10,"height":10,"alt":"a","animated":false}},{{"url":"//i0.hdslb.com/bfs/live/b.png","width":10,"height":10,"alt":"b","animated":false}},{{"url":"javascript:alert(1)","width":10,"height":10,"alt":"bad","animated":false}},{{"url":"https://evil.example/c.png","width":10,"height":10,"alt":"bad2","animated":false}}]}}"#
+        )
+        .unwrap();
+        writeln!(
+            file,
+            r#"{{"t":2,"k":"super_chat","c":"[30 元] hi","col":3061728,"sc":{{"price":30,"message":"hi","backgroundImage":"http://i0.hdslb.com/bfs/live/bg.png","backgroundIcon":"//i0.hdslb.com/bfs/live/icon.png","face":"javascript:alert(1)","faceFrame":"https://evil.example/frame.png"}}}}"#
+        )
+        .unwrap();
+        let rows = read(&path, None, None).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].emotes.len(), 2, "非白名单表情必须过滤");
+        assert_eq!(rows[0].emotes[0].url, "https://i0.hdslb.com/bfs/live/a.png");
+        assert_eq!(rows[0].emotes[1].url, "https://i0.hdslb.com/bfs/live/b.png");
+        let card = rows[1].super_chat.as_ref().expect("sc style");
+        assert_eq!(
+            card.background_image,
+            "https://i0.hdslb.com/bfs/live/bg.png"
+        );
+        assert_eq!(
+            card.background_icon,
+            "https://i0.hdslb.com/bfs/live/icon.png"
+        );
+        assert_eq!(card.face, "");
+        assert_eq!(card.face_frame, "");
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn replay_filters_single_legacy_emote_with_disallowed_url() {
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut file = File::create(&path).unwrap();
+        writeln!(
+            file,
+            r#"{{"t":3,"k":"chat","c":"","col":16777215,"e":{{"url":"javascript:alert(1)","width":10,"height":10,"alt":"表情","animated":false}}}}"#
+        )
+        .unwrap();
+        let rows = read(&path, None, None).unwrap();
+        assert!(rows.is_empty(), "仅含非法表情且正文为空的旧行应跳过");
         drop(file);
         std::fs::remove_file(path).unwrap();
     }

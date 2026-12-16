@@ -226,10 +226,10 @@ pub fn run(mode: GuiMode, version: String) -> Result<(), String> {
         *control_flow = ControlFlow::Wait;
         match event {
             Event::LoopDestroyed => {
-                // 先释放 WebView2 与上下文，再清理本次安装器在 %TEMP% 下创建的临时目录。
+                // 先释放 WebView2 与上下文，再对本次安装器在 %TEMP% 下创建的临时目录做有界重试清理。
                 drop(webview.take());
                 drop(web_context.take());
-                let _ = std::fs::remove_dir_all(&wv2_dir);
+                let _ = crate::cleanup::remove_installer_temp_dir(&wv2_dir);
             }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
@@ -353,7 +353,9 @@ pub fn run(mode: GuiMode, version: String) -> Result<(), String> {
                                     let mut payload = serde_json::json!(error);
                                     if !is_zh {
                                         if let Some(msg) = payload["message"].as_str().map(str::to_owned) {
-                                            payload["message"] = serde_json::Value::String(localize_error_en(&msg));
+                                            payload["message"] = serde_json::Value::String(
+                                                crate::i18n::localize_error_en(&msg),
+                                            );
                                         }
                                     }
                                     let _ = worker_proxy.send_event(AppEvent::EmitJs(payload));
@@ -400,7 +402,7 @@ pub fn run(mode: GuiMode, version: String) -> Result<(), String> {
                         let target = match install::validate_install_dir(&dir) {
                             Ok(p) => p,
                             Err(msg) => {
-                                let localized = if is_zh { msg } else { localize_error_en(&msg) };
+                                let localized = crate::i18n::localize_error(&msg, is_zh);
                                 let _ = proxy.send_event(AppEvent::EmitJs(
                                     serde_json::json!({ "type": "error", "message": localized }),
                                 ));
@@ -422,7 +424,7 @@ pub fn run(mode: GuiMode, version: String) -> Result<(), String> {
                                 ));
                             }
                             Err(msg) => {
-                                let localized = if is_zh { msg } else { localize_error_en(&msg) };
+                                let localized = crate::i18n::localize_error(&msg, is_zh);
                                 let _ = worker_proxy.send_event(AppEvent::EmitJs(
                                     serde_json::json!({ "type": "error", "message": localized }),
                                 ));
@@ -434,31 +436,4 @@ pub fn run(mode: GuiMode, version: String) -> Result<(), String> {
             _ => {}
         }
     });
-}
-
-/// 在英文界面下将安装器后端常见中文提示转为英文，避免中英混杂。
-fn localize_error_en(msg: &str) -> String {
-    if msg.contains("无法确认") {
-        return "Unable to verify whether OmniRec is running. Please close it and try again."
-            .into();
-    }
-    if msg.contains("正在运行") {
-        return "OmniRec is currently running. Please close it first and try again.".into();
-    }
-    if msg.contains("不能为空") {
-        return "Install folder cannot be empty.".into();
-    }
-    if msg.contains("必须是包含盘符的绝对路径") || msg.contains("绝对路径") {
-        return "Please choose an absolute path with a drive letter.".into();
-    }
-    if msg.contains("系统目录") || msg.contains("根目录") {
-        return "Cannot install into a drive root or Windows system directory.".into();
-    }
-    if msg.contains("其他程序") || msg.contains("非空") {
-        return "The chosen folder is not empty and does not belong to OmniRec. Choose an empty folder or a subfolder.".into();
-    }
-    if msg.contains("权限") || msg.contains("拒绝访问") {
-        return format!("Permission denied: {msg}");
-    }
-    msg.to_string()
 }

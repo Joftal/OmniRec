@@ -14,6 +14,111 @@
 #       scripts/build-dmg.sh --target universal-apple-darwin --no-build
 set -euo pipefail
 
+# Submit an artifact for Apple notarization and require an Accepted result.
+# On failure (or any non-Accepted status) fetch and print Apple's detailed
+# notary log for the submission ID before returning non-zero.
+notary_submit() {
+  local artifact="$1"
+  shift
+  local notary=("$@")
+  local output rc id status
+  set +e
+  output="$(xcrun notarytool submit "$artifact" "${notary[@]}" --output-format json --wait)"
+  rc=$?
+  set -e
+  id="$(printf '%s' "$output" | python3 -c 'import json, sys
+try:
+    print(json.load(sys.stdin).get("id", ""))
+except Exception:
+    print("")' 2>/dev/null || true)"
+  status="$(printf '%s' "$output" | python3 -c 'import json, sys
+try:
+    print(json.load(sys.stdin).get("status", ""))
+except Exception:
+    print("")' 2>/dev/null || true)"
+  if (( rc != 0 )) || [[ "$status" != "Accepted" ]]; then
+    if [[ -n "$id" ]]; then
+      xcrun notarytool log "$id" "${notary[@]}" >&2 || true
+    fi
+    printf '%s\n' "$output" >&2
+    if (( rc != 0 )); then
+      return "$rc"
+    fi
+    return 1
+  fi
+  printf '%s\n' "$output"
+}
+
+# Store notarytool credentials in a temporary keychain without exposing
+# APPLE_PASSWORD on the command line. Uses a PTY with a bounded total runtime.
+store_notary_credentials() {
+  local profile="$1"
+  local keychain="$2"
+  NOTARY_PROFILE="$profile" NOTARY_KEYCHAIN="$keychain" \
+  APPLE_ID="${APPLE_ID:-}" APPLE_TEAM_ID="${APPLE_TEAM_ID:-}" APPLE_PASSWORD="${APPLE_PASSWORD:-}" \
+  python3 - <<'PY'
+import os, pty, select, subprocess, sys, time
+cmd = [
+    "xcrun", "notarytool", "store-credentials", os.environ["NOTARY_PROFILE"],
+    "--apple-id", os.environ["APPLE_ID"],
+    "--team-id", os.environ["APPLE_TEAM_ID"],
+    "--keychain", os.environ["NOTARY_KEYCHAIN"],
+    "--no-validate",
+]
+master, slave = pty.openpty()
+proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+os.close(slave)
+sent = False
+buf = b""
+deadline = time.monotonic() + float(os.environ.get("OMNIREC_NOTARY_PTY_TIMEOUT", "60"))
+timed_out = False
+try:
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            timed_out = True
+            break
+        r, _, _ = select.select([master], [], [], min(0.2, remaining))
+        if r:
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += chunk
+            if not sent and b"password" in buf.lower():
+                os.write(master, (os.environ["APPLE_PASSWORD"] + "\n").encode("utf-8"))
+                sent = True
+        if proc.poll() is not None and not r:
+            break
+finally:
+    os.close(master)
+if timed_out:
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    sys.stderr.write(buf.decode("utf-8", errors="replace"))
+    sys.stderr.write("notarytool store-credentials timed out\n")
+    sys.exit(1)
+try:
+    rc = proc.wait(timeout=15)
+except subprocess.TimeoutExpired:
+    proc.kill()
+    proc.wait()
+    sys.stderr.write(buf.decode("utf-8", errors="replace"))
+    sys.stderr.write("notarytool store-credentials did not exit after completion\n")
+    sys.exit(1)
+if rc != 0:
+    sys.stderr.write(buf.decode("utf-8", errors="replace"))
+    sys.exit(rc)
+PY
+}
+
+main() {
 cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
 
@@ -149,47 +254,11 @@ if [[ "$PUBLIC" == true ]]; then
     fi
     notary_profile="omnirec-notary-$$"
     # 通过伪终端写入临时钥匙串配置，避免在命令行参数中暴露 APPLE_PASSWORD。
-    NOTARY_PROFILE="$notary_profile" NOTARY_KEYCHAIN="$KEYCHAIN" python3 - <<'PY'
-import os, pty, select, subprocess, sys
-cmd = [
-    "xcrun", "notarytool", "store-credentials", os.environ["NOTARY_PROFILE"],
-    "--apple-id", os.environ["APPLE_ID"],
-    "--team-id", os.environ["APPLE_TEAM_ID"],
-    "--keychain", os.environ["NOTARY_KEYCHAIN"],
-    "--no-validate",
-]
-master, slave = pty.openpty()
-proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
-os.close(slave)
-sent = False
-buf = b""
-try:
-    while True:
-        r, _, _ = select.select([master], [], [], 0.2)
-        if r:
-            try:
-                chunk = os.read(master, 4096)
-            except OSError:
-                break
-            if not chunk:
-                break
-            buf += chunk
-            if not sent and b"password" in buf.lower():
-                os.write(master, (os.environ["APPLE_PASSWORD"] + "\n").encode("utf-8"))
-                sent = True
-        if proc.poll() is not None and not r:
-            break
-finally:
-    os.close(master)
-rc = proc.wait()
-if rc != 0:
-    sys.stderr.write(buf.decode("utf-8", errors="replace"))
-    sys.exit(rc)
-PY
+    store_notary_credentials "$notary_profile" "$KEYCHAIN"
     notary=(--keychain-profile "$notary_profile" --keychain "$KEYCHAIN")
   fi
   ditto -c -k --keepParent "$APP_COPY" "$STAGE/app.zip"
-  xcrun notarytool submit "$STAGE/app.zip" "${notary[@]}" --wait
+  notary_submit "$STAGE/app.zip" "${notary[@]}"
   xcrun stapler staple "$APP_COPY"
   xcrun stapler validate "$APP_COPY"
   spctl --assess --type execute "$APP_COPY"
@@ -245,7 +314,7 @@ MOUNT_DIR=""
 hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 -ov -o "$DMG" >/dev/null
 if [[ "$PUBLIC" == true ]]; then
   codesign "${signing_args[@]}" "$DMG"
-  xcrun notarytool submit "$DMG" "${notary[@]}" --wait
+  notary_submit "$DMG" "${notary[@]}"
   xcrun stapler staple "$DMG"
   xcrun stapler validate "$DMG"
   spctl --assess --type open --context context:primary-signature "$DMG"
@@ -253,3 +322,8 @@ fi
 hdiutil verify "$DMG" >/dev/null
 echo "dmg: $DMG"
 du -h "$DMG" | awk '{print "size:", $1}'
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

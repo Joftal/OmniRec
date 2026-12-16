@@ -1,6 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod cleanup;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod i18n;
 mod install;
 #[path = "../../src/install_receipt.rs"]
 mod install_receipt;
@@ -21,6 +23,17 @@ use std::process;
 
 use crate::install::CliAction;
 
+fn system_zh() -> bool {
+    #[cfg(windows)]
+    {
+        win_os::is_system_zh()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let current_exe = env::current_exe().ok();
@@ -34,16 +47,17 @@ fn main() {
     let action = match install::parse_cli_for_exe(uninstall_stub, has_payload, &args) {
         Ok(action) => action,
         Err(err) => {
+            let localized = i18n::localize_error(&err, system_zh());
             #[cfg(windows)]
             {
                 let non_interactive = args
                     .iter()
                     .any(|a| matches!(a.as_str(), "--silent" | "/S" | "--pack" | "--self-test"));
                 if !non_interactive {
-                    win_os::show_package_error(&err);
+                    win_os::show_package_error(&localized);
                 }
             }
-            eprintln!("{err}");
+            eprintln!("{localized}");
             process::exit(1);
         }
     };
@@ -78,11 +92,12 @@ fn main() {
     };
 
     if let Err(err) = result {
+        let localized = i18n::localize_error(&err, system_zh());
         #[cfg(windows)]
         if interactive {
-            win_os::show_package_error(&err);
+            win_os::show_package_error(&localized);
         }
-        eprintln!("Error: {err}");
+        eprintln!("Error: {localized}");
         process::exit(1);
     }
 }

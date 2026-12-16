@@ -17,7 +17,12 @@ import {
   pruneStaleLiveEntries,
   pruneStaleLiveScrollQueue,
 } from "../src/features/watch/danmakuLiveGuard.ts";
-import { drawDanmakuText } from "../src/features/watch/danmakuStyle.ts";
+import {
+  clearDanmakuSpriteCache,
+  danmakuSpriteCacheSize,
+  drawDanmakuText,
+  MAX_DANMAKU_SPRITE_CACHE,
+} from "../src/features/watch/danmakuStyle.ts";
 import { ReplayEmotes } from "../src/features/watch/replayEmote.ts";
 import { DEFAULT_PREFS, resolveLoadedGlobalPrefs } from "../src/lib/danmakuPrefsCore.ts";
 import { videoCodecSupported } from "../src/lib/codecSupport.ts";
@@ -240,8 +245,9 @@ test("background live danmaku burst drops stale backlog and rebases fresh entrie
   assert.deepEqual(fixed.map((entry) => entry.wallAt), [9000]);
 });
 
-test("danmaku text shadows scale with DPR", () => {
+test("danmaku heavy falls back to outline+fill without document and shadow45 scales with DPR", () => {
   const shadows = [];
+  let strokes = 0;
   const ctx = {
     shadowColor: "",
     shadowBlur: 0,
@@ -255,18 +261,163 @@ test("danmaku text shadows scale with DPR", () => {
     fillText() {
       shadows.push({ blur: this.shadowBlur, x: this.shadowOffsetX, y: this.shadowOffsetY });
     },
-    strokeText() {},
+    strokeText() {
+      strokes += 1;
+    },
   };
   drawDanmakuText(ctx, "hi", 0, 0, "heavy", 2);
-  assert.deepEqual(shadows.slice(0, 4), [
-    { blur: 2, x: 2, y: 0 },
-    { blur: 2, x: 0, y: 2 },
-    { blur: 2, x: 0, y: -2 },
-    { blur: 2, x: -2, y: 0 },
-  ]);
+  assert.equal(strokes, 1);
+  assert.deepEqual(shadows, [{ blur: 0, x: 0, y: 0 }]);
   shadows.length = 0;
+  strokes = 0;
   drawDanmakuText(ctx, "hi", 0, 0, "shadow45", 2);
   assert.deepEqual(shadows, [{ blur: 0, x: 3, y: 3 }]);
+  assert.equal(strokes, 1);
+});
+
+test("F-66 heavy danmaku reuses a bounded offscreen sprite cache per frame", (t) => {
+  const originalDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
+  const spriteCalls = [];
+  const spriteCtx = {
+    font: "",
+    fillStyle: "",
+    textAlign: "",
+    textBaseline: "",
+    shadowColor: "",
+    shadowBlur: 0,
+    shadowOffsetX: 0,
+    shadowOffsetY: 0,
+    setTransform() {},
+    measureText(text) {
+      return {
+        width: text.length * 14,
+        fontBoundingBoxAscent: 20,
+        fontBoundingBoxDescent: 5,
+        actualBoundingBoxLeft: 1,
+        actualBoundingBoxRight: text.length * 14,
+      };
+    },
+    fillText(text, x, y) {
+      spriteCalls.push({
+        text,
+        x,
+        y,
+        blur: this.shadowBlur,
+        offsetX: this.shadowOffsetX,
+        offsetY: this.shadowOffsetY,
+        color: this.fillStyle,
+      });
+    },
+  };
+  const canvases = [];
+  Object.defineProperty(globalThis, "document", {
+    configurable: true,
+    value: {
+      createElement(tag) {
+        assert.equal(tag, "canvas");
+        const canvas = {
+          width: 0,
+          height: 0,
+          getContext(kind) {
+            assert.equal(kind, "2d");
+            return spriteCtx;
+          },
+        };
+        canvases.push(canvas);
+        return canvas;
+      },
+    },
+  });
+  t.after(() => {
+    clearDanmakuSpriteCache();
+    if (originalDocument) Object.defineProperty(globalThis, "document", originalDocument);
+    else delete globalThis.document;
+  });
+  clearDanmakuSpriteCache();
+  const draws = [];
+  let mainFills = 0;
+  const mainCtx = {
+    font: "700 25px Arial",
+    fillStyle: "#ffffff",
+    textAlign: "left",
+    textBaseline: "alphabetic",
+    shadowColor: "",
+    shadowBlur: 0,
+    shadowOffsetX: 0,
+    shadowOffsetY: 0,
+    measureText(text) {
+      return {
+        width: text.length * 14,
+        fontBoundingBoxAscent: 20,
+        fontBoundingBoxDescent: 5,
+        actualBoundingBoxLeft: 1,
+        actualBoundingBoxRight: text.length * 14,
+      };
+    },
+    drawImage(canvas, x, y, width, height) {
+      draws.push({ canvas, x, y, width, height });
+    },
+    save() {},
+    restore() {},
+    fillText() {
+      mainFills += 1;
+    },
+    strokeText() {},
+  };
+
+  drawDanmakuText(mainCtx, "hi", 100, 50, "heavy", 2);
+  assert.equal(mainFills, 0);
+  assert.equal(draws.length, 1);
+  assert.equal(canvases.length, 1);
+  assert.ok(canvases[0].width > 0 && canvases[0].height > 0);
+  // 首次离屏绘制保留四向 1px 模糊阴影，再补一次正常填充。
+  assert.deepEqual(
+    spriteCalls.slice(0, 4).map((call) => ({ blur: call.blur, x: call.offsetX, y: call.offsetY })),
+    [
+      { blur: 2, x: 2, y: 0 },
+      { blur: 2, x: 0, y: 2 },
+      { blur: 2, x: 0, y: -2 },
+      { blur: 2, x: -2, y: 0 },
+    ],
+  );
+  assert.equal(spriteCalls.length, 5);
+  assert.equal(spriteCalls[4].blur, 0);
+  assert.equal(spriteCalls[4].offsetX, 0);
+  assert.equal(spriteCalls[4].offsetY, 0);
+
+  drawDanmakuText(mainCtx, "hi", 160, 80, "heavy", 2);
+  assert.equal(draws.length, 2);
+  assert.equal(canvases.length, 1);
+  assert.equal(spriteCalls.length, 5, "repeated frame must reuse the cached bitmap without repainting");
+  assert.equal(danmakuSpriteCacheSize(), 1);
+
+  // 颜色变化使用新的缓存键，不复用旧颜色精灵。
+  mainCtx.fillStyle = "#ff0000";
+  drawDanmakuText(mainCtx, "hi", 0, 0, "heavy", 2);
+  assert.equal(draws.length, 3);
+  assert.equal(spriteCalls.length, 10);
+  assert.equal(danmakuSpriteCacheSize(), 2);
+
+  // 缓存有界：超过上限时淘汰最久未用条目。
+  mainCtx.fillStyle = "#00ff00";
+  for (let index = 0; index < MAX_DANMAKU_SPRITE_CACHE + 3; index += 1) {
+    drawDanmakuText(mainCtx, `t${index}`, 0, 0, "heavy", 2);
+  }
+  assert.equal(danmakuSpriteCacheSize(), MAX_DANMAKU_SPRITE_CACHE);
+  assert.equal(MAX_DANMAKU_SPRITE_CACHE, 256);
+
+  // 尺寸超限时回落为单次描边 + 填充。
+  clearDanmakuSpriteCache();
+  const hugeCtx = { ...mainCtx, measureText: () => ({ width: 10000, fontBoundingBoxAscent: 20, fontBoundingBoxDescent: 5 }) };
+  let hugeStrokes = 0;
+  let hugeFills = 0;
+  hugeCtx.strokeText = () => { hugeStrokes += 1; };
+  hugeCtx.fillText = () => { hugeFills += 1; };
+  hugeCtx.drawImage = () => { assert.fail("oversized sprite must not be drawn"); };
+  drawDanmakuText(hugeCtx, "wide", 0, 0, "heavy", 2);
+  assert.equal(hugeStrokes, 1);
+  assert.equal(hugeFills, 1);
+  assert.equal(danmakuSpriteCacheSize(), 0);
 });
 
 test("danmaku global load preserves migrated legacy localStorage prefs when DB is empty", () => {
@@ -1575,4 +1726,212 @@ test("F-55 SC mode transitions convert live items and font relayout avoids verti
   assert.match(canvas, /resolveRelayoutTop\(/);
   assert.match(canvas, /placedRects\.push\(/);
   assert.match(canvas, /scItems\.push\(card\)/);
+});
+
+test("F-66 CloseDialog stays mounted for exit animation and App polling depends on boolean open state", () => {
+  const close = readFileSync(new URL("../src/features/close/CloseDialog.tsx", import.meta.url), "utf8");
+  assert.match(close, /type Props = \{\s*open: boolean;/);
+  assert.match(close, /<Dialog open=\{open\} onOpenChange=/);
+  assert.doesNotMatch(close, /<Dialog open onOpenChange=/);
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.match(app, /const closeDialogOpen = closeTasks !== null;/);
+  assert.match(app, /if \(!isTauri\(\) \|\| !closeDialogOpen\) return;/);
+  assert.match(app, /void activeTasks\(\)[\s\S]{0,400}\}, \[closeDialogOpen\]\);/);
+  assert.doesNotMatch(app, /\}, \[closeTasks\]\);/);
+  assert.match(app, /<CloseDialog\s+open=\{closeDialogOpen\}\s+tasks=\{closeTasks \?\? closeSnapshotRef\.current\}/);
+  assert.doesNotMatch(app, /\{closeTasks \? \(\s*<CloseDialog/);
+});
+
+test("F-66 MonitorPage propagates preload errors on double 404 and clears stale selectedId after load", () => {
+  const monitor = readFileSync(new URL("../src/features/monitor/MonitorPage.tsx", import.meta.url), "utf8");
+  const stable = monitor.slice(monitor.indexOf("function StableImage("), monitor.indexOf("function Avatar("));
+  assert.match(stable, /let cancelled = false;/);
+  assert.match(stable, /image\.onerror = \(\) => \{\s*if \(!cancelled\) onError\?\.\(\);\s*\};/);
+  assert.doesNotMatch(stable, /image\.onerror = \(\) => undefined/);
+  assert.match(stable, /return \(\) => \{\s*cancelled = true;\s*\};/);
+  assert.match(monitor, /const failedUrls|failedUrls/);
+
+  assert.match(monitor, /const hasSelectedRoom = selectedId !== null && views\.some\(\(view\) => view\.room\.id === selectedId\);/);
+  assert.match(
+    monitor,
+    /if \(!loaded \|\| loadFailed \|\| !selectedId \|\| hasSelectedRoom\) return;[\s\S]{0,180}pendingSettingsScroll\.current = null;[\s\S]{0,100}setSelectedId\(null\);[\s\S]{0,80}setDrawerSummary\(null\);/,
+  );
+  assert.match(
+    monitor,
+    /if \(!selectedId \|\| !hasSelectedRoom \|\| !isTauri\(\)\) return;\s*void loadDrawerSummary\(selectedId\);/,
+  );
+  const guardedShortcuts = monitor.match(/if \(!selectedId \|\| !hasSelectedRoom\) return;/g) ?? [];
+  assert.ok(guardedShortcuts.length >= 2, "Escape and W/R/F shortcut listeners must ignore stale selectedId");
+  assert.match(monitor, /\}, \[selectedId, hasSelectedRoom\]\);/);
+  assert.match(monitor, /\}, \[selectedId, hasSelectedRoom, views, openWatch, refreshRoom\]\);/);
+});
+
+test("F-66 ErrorBoundary uses accent-ink contrast with selectable stack and SettingsView has one main landmark", () => {
+  const boundary = readFileSync(new URL("../src/components/ErrorBoundary.tsx", import.meta.url), "utf8");
+  assert.match(boundary, /<pre className="[^"]*\bselect-text\b[^"]*">/);
+  assert.match(boundary, /bg-accent px-3 py-1\.5 text-body font-medium text-accent-ink/);
+  assert.doesNotMatch(boundary, /text-white/);
+
+  const settings = readFileSync(new URL("../src/features/settings/SettingsView.tsx", import.meta.url), "utf8");
+  assert.doesNotMatch(settings, /<main\b/);
+  assert.match(settings, /<section className="flex min-w-0 flex-1 flex-col bg-surface">/);
+  const indexStart = settings.indexOf("const SEARCH_INDEX");
+  const indexEnd = settings.indexOf("const FIELD", indexStart);
+  const searchIndex = settings.slice(indexStart, indexEnd);
+  assert.match(searchIndex, /id: "set-monitor-backoff-cap"[\s\S]*?退避上限[\s\S]*?backoff cap/);
+  assert.match(searchIndex, /id: "set-trash"[\s\S]*?回收站[\s\S]*?recycle bin[\s\S]*?trash/);
+});
+
+test("F-66 RoomRecordingsPage rounds shortfall, keeps blockedDetail and gates delete on global busy", () => {
+  const media = readFileSync(new URL("../src/features/media/RoomRecordingsPage.tsx", import.meta.url), "utf8");
+  assert.match(media, /seconds: Math\.max\(1, Math\.round\(result\.shortfallMs \/ 1000\)\)/);
+  assert.doesNotMatch(media, /seconds: result\.shortfallMs \/ 1000/);
+  assert.match(media, /const base = t\(key\);/);
+  assert.match(
+    media,
+    /preflight\.blockedDetail\s*\?\s*t\("burn\.withDetail", \{ message: base, detail: preflight\.blockedDetail \}\)/,
+  );
+  assert.doesNotMatch(media, /disabled=\{busy === playing\.item\.id\}/);
+  assert.match(media, /disabled=\{busy !== null\}\s*onClick=\{\(\) => \{\s*if \(!confirmGroupDelete\) \{/);
+});
+
+test("F-66 Player syncs dimensions on first frame, re-seeks on seekRevision, and SplitStage ignores non-primary drags", () => {
+  const player = readFileSync(new URL("../src/features/watch/Player.tsx", import.meta.url), "utf8");
+  assert.match(player, /seekRevision\?: number;/);
+  assert.match(player, /const syncVideoDimensions = useCallback\(\(\) => \{/);
+  assert.match(player, /if \(current\.width === width && current\.height === height\) return;/);
+  assert.match(player, /const events = \["loadedmetadata", "loadeddata", "playing", "resize"\] as const;/);
+  assert.match(player, /for \(const name of events\) video\.addEventListener\(name, onEvent\);/);
+  assert.match(player, /\}, \[url, reloadKey, syncVideoDimensions\]\);/);
+  assert.match(player, /\}, \[startAtSec, seekRevision, vod, url\]\);/);
+  assert.match(player, /syncVideoDimensions\(\);/);
+  // 窗内 seek 触发的 onSeeked 不能反过来把视频拉回窗口起点。
+  assert.match(player, /skipRevisionSeekRef/);
+  assert.match(player, /if \(skipRevisionOnly\) return;/);
+
+  const media = readFileSync(new URL("../src/features/media/RoomRecordingsPage.tsx", import.meta.url), "utf8");
+  assert.match(media, /startAtSec=\{playing\.playback\.offsetMs \/ 1000\}\s*seekRevision=\{seekRevision\}/);
+
+  const split = readFileSync(new URL("../src/features/watch/SplitStage.tsx", import.meta.url), "utf8");
+  const start = split.indexOf("const startDragDivider");
+  const end = split.indexOf("const moveDivider", start);
+  const block = split.slice(start, end);
+  assert.match(block, /if \(event\.button !== 0\) return;/);
+  assert.ok(block.indexOf("event.button !== 0") < block.indexOf("event.preventDefault()"));
+});
+
+test("F-66 WatchPage clears displaced room preferences only when no remaining slot owns the room", () => {
+  const watch = readFileSync(new URL("../src/features/watch/WatchPage.tsx", import.meta.url), "utf8");
+  const seedStart = watch.indexOf("async function applySeed");
+  const seedEnd = watch.indexOf("async function restore", seedStart);
+  const seed = watch.slice(seedStart, seedEnd);
+  assert.match(seed, /const previousRooms = orderRef\.current\.filter/);
+  assert.match(seed, /for \(const oldRoomId of previousRooms\) \{[\s\S]{0,140}!orderRef\.current\.includes\(oldRoomId\)[\s\S]{0,80}clearRoomPrefs\(oldRoomId\)/);
+
+  const watchRoomStart = watch.indexOf("async function watchRoom");
+  const watchRoomEnd = watch.indexOf("async function handleRoomAdded", watchRoomStart);
+  const watchRoom = watch.slice(watchRoomStart, watchRoomEnd);
+  assert.match(watchRoom, /setOrder\(\(latest\) => applyRoomOpen\(latest, roomId, previous, target\)\);/);
+  assert.match(watchRoom, /if \(previous && previous !== roomId && !orderRef\.current\.includes\(previous\)\) \{\s*clearRoomPrefs\(previous\);\s*\}/);
+
+  const effectStart = watch.indexOf("房间被移除后");
+  const effectEnd = watch.indexOf("切 Tab 会卸载本页", effectStart);
+  const effect = watch.slice(effectStart, effectEnd);
+  assert.match(effect, /const removedIds = orderRef\.current\.filter/);
+  assert.match(effect, /for \(const roomId of removedIds\) \{[\s\S]{0,120}!orderRef\.current\.includes\(roomId\)[\s\S]{0,80}clearRoomPrefs\(roomId\)/);
+});
+
+test("F-57 F-66 new copy is localized in both locales and business callers pass localized a11y text", () => {
+  const en = JSON.parse(readFileSync(new URL("../src/i18n/en-US.json", import.meta.url), "utf8"));
+  const zh = JSON.parse(readFileSync(new URL("../src/i18n/zh-CN.json", import.meta.url), "utf8"));
+  const at = (obj, path) => path.split(".").reduce((value, key) => value?.[key], obj);
+  assert.equal(at(en, "tasks.runState"), "Run · {{state}}");
+  assert.equal(at(zh, "tasks.runState"), "本次运行 · {{state}}");
+  for (const [path, enValue, zhValue] of [
+    ["settings.aboutPlatformDesktop", "Desktop", "桌面端"],
+    ["settings.aboutCopyFfmpegDetected", "FFmpeg detected", "已检测到 FFmpeg"],
+    ["settings.aboutCopyFfmpegMissing", "FFmpeg missing", "未找到 FFmpeg"],
+    ["settings.aboutStudioTitle", "LIVE STUDIO", "直播工作室"],
+    ["settings.aboutStudioDanmakuSync", "FLV / TS · Danmaku Sync", "FLV / TS · 弹幕同步"],
+    ["settings.aboutStudioMp4RemuxLocal", "MP4 Remux · Local Only", "MP4 转封装 · 仅本地"],
+    ["settings.aboutFfmpegVersionFallback", "OK", "正常"],
+    ["settings.aboutCopyright", "Copyright © 2026 OmniRec", "版权所有 © 2026 OmniRec"],
+    ["settings.aboutFooterTagline", "OmniRec · Capture Every Live Moment", "OmniRec · 留住每一场直播"],
+    ["monitor.tagRemove", "Remove {{tag}}", "移除 {{tag}}"],
+    ["monitor.tagSelectedHint", "{{tag}} selected. Press Backspace to remove it.", "已选中 {{tag}}，按退格键移除。"],
+    ["monitor.tagDuplicateHint", "{{tag}} is already added", "{{tag}} 已存在"],
+    ["monitor.tagAddedHint", "Added {{tag}}", "已添加 {{tag}}"],
+    ["monitor.tagRemovedHint", "Removed {{tag}}", "已移除 {{tag}}"],
+  ]) {
+    assert.equal(at(en, path), enValue, `en-US ${path}`);
+    assert.equal(at(zh, path), zhValue, `zh-CN ${path}`);
+  }
+  assert.match(at(en, "monitor.holdRemoveHint"), /\{\{seconds\}\}/);
+  assert.match(at(zh, "monitor.holdRemoveHint"), /\{\{seconds\}\}/);
+
+  const tasks = readFileSync(new URL("../src/features/tasks/TasksPage.tsx", import.meta.url), "utf8");
+  assert.doesNotMatch(tasks, /run · \{stateLabel/);
+  assert.match(tasks, /t\("tasks\.runState", \{ state: stateLabel\(t, run\.state\) \}\)/);
+
+  const about = readFileSync(new URL("../src/features/settings/AboutSection.tsx", import.meta.url), "utf8");
+  for (const literal of [
+    '"Desktop"',
+    '"FFmpeg detected"',
+    '"FFmpeg missing"',
+    '"OK"',
+    "LIVE STUDIO",
+    "Danmaku Sync",
+    "MP4 Remux",
+    "Capture Every Live Moment",
+    "Copyright © 2026 OmniRec",
+  ]) {
+    assert.ok(!about.includes(literal), `AboutSection still hardcodes ${literal}`);
+  }
+  for (const key of [
+    "settings.aboutPlatformDesktop",
+    "settings.aboutCopyFfmpegDetected",
+    "settings.aboutCopyFfmpegMissing",
+    "settings.aboutStudioTitle",
+    "settings.aboutFfmpegVersionFallback",
+    "settings.aboutCopyright",
+    "settings.aboutFooterTagline",
+  ]) {
+    assert.ok(about.includes(`t("${key}"`), `AboutSection must use ${key}`);
+  }
+
+  const hold = readFileSync(new URL("../src/components/arc/hold-to-confirm/hold-to-confirm.tsx", import.meta.url), "utf8");
+  assert.match(hold, /holdHint\?: string;/);
+  assert.match(hold, /locale\?: string;/);
+  assert.match(hold, /toLocaleString\(locale, \{ maximumFractionDigits: 1 \}\)/);
+  assert.match(hold, /const hint = holdHint \?\?/);
+  assert.match(hold, /<span id=\{hintId\} className=\{styles\.srOnly\}>\{hint\}<\/span>/);
+  const monitor = readFileSync(new URL("../src/features/monitor/MonitorPage.tsx", import.meta.url), "utf8");
+  assert.match(monitor, /holdHint=\{t\("monitor\.holdRemoveHint", \{ seconds:/);
+  assert.match(monitor, /locale=\{i18n\.language\}/);
+
+  const tag = readFileSync(new URL("../src/components/arc/tag-input/tag-input.tsx", import.meta.url), "utf8");
+  for (const prop of [
+    "formatRemoveLabel",
+    "formatSelectedHint",
+    "formatDuplicateHint",
+    "formatAddedHint",
+    "formatRemovedHint",
+  ]) {
+    assert.ok(tag.includes(`${prop}?: (tag: string) => string;`), `TagInput missing ${prop} prop`);
+  }
+  assert.match(tag, /say\(selectedHint\(tag\)\)/);
+  assert.match(tag, /say\(duplicateHint\(existing\)\)/);
+  assert.match(tag, /say\(addedHint\(tag\)\)/);
+  assert.match(tag, /say\(removedHint\(tag\)\)/);
+  assert.match(tag, /aria-label=\{removeLabel\(tag\)\}/);
+  const inline = readFileSync(new URL("../src/features/monitor/InlineTags.tsx", import.meta.url), "utf8");
+  for (const key of [
+    "monitor.tagRemove",
+    "monitor.tagSelectedHint",
+    "monitor.tagDuplicateHint",
+    "monitor.tagAddedHint",
+    "monitor.tagRemovedHint",
+  ]) {
+    assert.ok(inline.includes(`t("${key}"`), `InlineTags must pass ${key}`);
+  }
 });

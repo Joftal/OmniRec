@@ -26,6 +26,9 @@ const ROOM_HOST: &str = "https://www.douyu.com";
 const REFERER_HOME: &str = "https://www.douyu.com/";
 const ENC_API: &str = "https://www.douyu.com/wgapi/livenc/liveweb/websec/getEncryption";
 const PLAY_API: &str = "https://www.douyu.com/lapi/live/getH5PlayV1";
+/// 斗鱼加密参数里的迭代次数上限：线上通常只有 1~10，异常响应返回超大值
+/// 时直接拒绝，避免在 Tokio 工作线程上无上限做 MD5 空转。
+const MAX_ENC_TIME: u32 = 128;
 
 pub struct DouyuAdapter {
     /// 设备号：斗鱼按 did 认设备，必须固定（见 docs/06 §5）。
@@ -330,7 +333,7 @@ impl PlatformAdapter for DouyuAdapter {
             enc_data.is_special,
             &room_key,
             ts,
-        );
+        )?;
 
         let first = request_play(
             &room_key,
@@ -521,7 +524,7 @@ async fn request_play(
         ("ive", "0".to_string()),
     ];
     let fetched: http::Fetched<PlayResponse> =
-        http::post_form_json(&url, referer, &form, &[]).await?;
+        http::post_form_json(&url, referer, Some(ROOM_HOST), &form, &[]).await?;
     Ok(PlayFetched {
         error: fetched.data.error,
         msg: fetched.data.msg,
@@ -537,7 +540,12 @@ fn sign_auth(
     is_special: i64,
     room_key: &str,
     ts: i64,
-) -> String {
+) -> Result<String, PlatformError> {
+    if enc_time > MAX_ENC_TIME {
+        return Err(PlatformError::Parse(format!(
+            "斗鱼加密参数 enc_time={enc_time} 超过安全上限 {MAX_ENC_TIME}"
+        )));
+    }
     let mut f = rand_str.to_string();
     for _ in 0..enc_time {
         f = md5_hex(&format!("{f}{key}"));
@@ -547,7 +555,7 @@ fn sign_auth(
     } else {
         format!("{room_key}{ts}")
     };
-    md5_hex(&format!("{f}{key}{suffix}"))
+    Ok(md5_hex(&format!("{f}{key}{suffix}")))
 }
 
 fn md5_hex(value: &str) -> String {
@@ -1001,13 +1009,27 @@ mod tests {
         // 固定输入下的期望值由算法本身推导：先确认 f 的迭代与后缀拼接没有抄错。
         let rand_str = "AXBY1OzrrABZDsPK";
         let key = "8sQ3dR1NfvdZfB5ds4eT465672";
-        let auth = sign_auth(rand_str, key, 1, 0, "9999", 1_800_000_000);
+        let auth = sign_auth(rand_str, key, 1, 0, "9999", 1_800_000_000).unwrap();
         let once = md5_hex(&format!("{rand_str}{key}"));
         assert_eq!(auth, md5_hex(&format!("{once}{key}99991800000000")));
 
         // is_special=1 时没有 rid+ts 后缀
-        let special = sign_auth(rand_str, key, 1, 1, "9999", 1_800_000_000);
+        let special = sign_auth(rand_str, key, 1, 1, "9999", 1_800_000_000).unwrap();
         assert_eq!(special, md5_hex(&format!("{once}{key}")));
+
+        // 上限本身可用，正常范围 1~10 自然通过。
+        assert!(sign_auth(rand_str, key, 10, 0, "9999", 1_800_000_000).is_ok());
+        assert!(sign_auth(rand_str, key, MAX_ENC_TIME, 0, "9999", 1_800_000_000).is_ok());
+    }
+
+    #[test]
+    fn oversized_enc_time_is_rejected_before_md5_loop() {
+        let err = sign_auth("rand", "key", MAX_ENC_TIME + 1, 0, "9999", 0)
+            .expect_err("超过上限的 enc_time 必须拒绝");
+        let text = err.to_string();
+        assert!(text.contains("enc_time"), "{text}");
+        assert!(text.contains("上限"), "{text}");
+        assert!(matches!(err, PlatformError::Parse(_)));
     }
 
     #[test]

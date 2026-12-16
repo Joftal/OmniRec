@@ -28,6 +28,9 @@ const ASS_SCAN_TIMEOUT: Duration = Duration::from_secs(15);
 const PROBE_CACHE_TTL: Duration = Duration::from_secs(10);
 #[cfg(test)]
 static ASS_FILTER_CALLS: AtomicUsize = AtomicUsize::new(0);
+/// 跨模块测试串行化对全局 CONFIGURED 的读写，避免并发测试互相关掉路径。
+#[cfg(test)]
+pub(crate) static CONFIG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn configured_slot() -> &'static RwLock<Option<PathBuf>> {
     CONFIGURED.get_or_init(|| RwLock::new(None))
@@ -81,6 +84,29 @@ pub fn set_configured_path(path: Option<PathBuf>) {
     *slot = normalized;
     // 写入新路径后必须再次递增代际并清缓存：否则在 is_runnable 阻塞期间启动的
     // cached_probe 可能按旧 CONFIGURED 探出旧结果并写进新代际缓存。
+    clear_probe_caches();
+}
+
+/// 写入已经过 `validate_selection` 验证的路径（设置保存路径专用，F-59）。
+///
+/// 不再重复启动 `ffmpeg -version` 子进程，只同步内存配置并清理探测缓存；
+/// 空路径同样恢复自动检测。未经校验的启动加载仍必须走 `set_configured_path`。
+pub fn set_validated_configured_path(path: Option<PathBuf>) {
+    let seq = CONFIG_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    clear_probe_caches();
+    let normalized = path.map(|path| selection_candidate(&path));
+    if let Some(candidate) = normalized.as_ref() {
+        tracing::info!(path = %candidate.display(), "使用已验证的手动 ffmpeg");
+    }
+    let mut slot = configured_slot()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if CONFIG_SEQ.load(Ordering::SeqCst) != seq {
+        tracing::debug!("ffmpeg 配置已被更新的设置覆盖，丢弃本次验证结果");
+        return;
+    }
+    *slot = normalized;
+    // 写入新路径后同步递增代际并清缓存，避免并发 cached_probe 回写旧路径结果。
     clear_probe_caches();
 }
 
@@ -594,6 +620,9 @@ mod tests {
 
     #[test]
     fn ass_filter_resolution_is_cached() {
+        let _guard = CONFIG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         set_configured_path(None);
         ASS_FILTER_CALLS.store(0, Ordering::Relaxed);
         let first = resolve_for_ass();
@@ -605,6 +634,61 @@ mod tests {
             first_calls, second_calls,
             "第二次 resolve_for_ass 必须命中缓存，不能重新探测"
         );
+    }
+
+    #[test]
+    fn validated_configured_path_syncs_empty_and_valid_state() {
+        let _guard = CONFIG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join(if cfg!(windows) {
+            "ffmpeg.exe"
+        } else {
+            "ffmpeg"
+        });
+        std::fs::write(&exe, b"placeholder").unwrap();
+        set_validated_configured_path(Some(exe.clone()));
+        assert_eq!(configured_path(), Some(exe));
+        set_validated_configured_path(None);
+        assert_eq!(configured_path(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_then_validated_configured_path_does_not_probe_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = CONFIG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("probe.log");
+        let script = dir.path().join("ffmpeg");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\nif [ \"$1\" = \"-version\" ]; then echo 'ffmpeg version 9.9'; fi\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        let probes = || {
+            std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        let validated = validate_selection(&script.to_string_lossy()).expect("校验假 ffmpeg");
+        assert_eq!(probes(), 1);
+        set_validated_configured_path(Some(validated.clone()));
+        assert_eq!(configured_path(), Some(validated));
+        assert_eq!(probes(), 1, "预校验路径应用后不得再起一次 -version");
+        set_validated_configured_path(None);
+        assert_eq!(configured_path(), None);
+        assert_eq!(probes(), 1);
     }
 
     #[test]

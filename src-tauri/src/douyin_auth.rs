@@ -152,7 +152,11 @@ async fn probe(cookie: &str) -> Probe {
     let response = match request.send().await {
         Ok(response) => response,
         Err(err) => {
-            tracing::warn!(platform = "douyin", error = %err, "抖音登录态复验请求失败");
+            tracing::warn!(
+                platform = "douyin",
+                error = %crate::platform::http::request_error(PROFILE, err),
+                "抖音登录态复验请求失败"
+            );
             return Probe::Transient;
         }
     };
@@ -379,7 +383,11 @@ async fn refresh_once(db: &Db, app: &AppHandle, force: bool) -> RefreshOutcome {
     let response = match request.send().await {
         Ok(response) => response,
         Err(err) => {
-            tracing::warn!(platform = "douyin", error = %err, "抖音 Cookie 轮换请求失败");
+            tracing::warn!(
+                platform = "douyin",
+                error = %crate::platform::http::request_error(HOME, err),
+                "抖音 Cookie 轮换请求失败"
+            );
             let status = RefreshStatus {
                 checked_at: now_ts(),
                 outcome: "failed".into(),
@@ -534,6 +542,7 @@ async fn revalidate_inner(db: &Db, app: &AppHandle, force: bool) {
                         now_ts(),
                     );
                     credential::set_status("douyin", "ok");
+                    crate::account::clear_platform_stream_cache(app, "douyin");
                     crate::account::emit_account_refresh(app);
                     tracing::info!("抖音登录态复验通过");
                     recovered = true;
@@ -828,6 +837,47 @@ mod tests {
             updated_at,
             start + 2 * REFRESH_EVERY
         ));
+    }
+
+    #[test]
+    fn request_failures_redact_urls_and_are_not_logged_raw() {
+        let source = include_str!("douyin_auth.rs");
+        for marker in ["抖音登录态复验请求失败", "抖音 Cookie 轮换请求失败"] {
+            let block_start = source.find(marker).expect("缺少请求失败日志");
+            let block = &source[block_start.saturating_sub(400)..block_start];
+            assert!(
+                block.contains("request_error(") || block.contains("without_url()"),
+                "{marker} 必须脱敏 reqwest 错误 URL"
+            );
+            assert!(
+                !block.contains("error = %err"),
+                "{marker} 仍直接记录原始 reqwest 错误"
+            );
+        }
+    }
+
+    #[test]
+    fn revalidate_recovery_clears_douyin_stream_cache() {
+        let source = include_str!("douyin_auth.rs");
+        let revalidate = source
+            .split("async fn revalidate_inner")
+            .nth(1)
+            .unwrap()
+            .split("pub async fn refresh_now")
+            .next()
+            .unwrap();
+        let recovered = revalidate
+            .split("if row.status == \"expired\"")
+            .nth(1)
+            .unwrap()
+            .split("} else if row.account_name != account.name")
+            .next()
+            .unwrap();
+        assert!(recovered.contains("credential::set_status(\"douyin\", \"ok\")"));
+        assert!(
+            recovered.contains("clear_platform_stream_cache(app, \"douyin\")"),
+            "expired -> ok 恢复必须清理 douyin 的流缓存与 platform_epochs"
+        );
     }
 
     #[test]

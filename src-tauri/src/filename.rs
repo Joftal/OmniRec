@@ -176,18 +176,20 @@ pub fn sanitize(input: &str, fallback: &str, max_chars: usize, strip_emoji: bool
     if result.is_empty() {
         result = truncate_utf16(fallback, max_chars);
     }
-    // Windows 保留名：CON、PRN、AUX、NUL、COM1-9、LPT1-9（不区分大小写，带扩展名也算）。
+    // Windows 保留名：CON、PRN、AUX、NUL、CONIN$、CONOUT$、COM1-9、LPT1-9（不区分大小写，带扩展名也算）。
     let base = result
         .split('.')
         .next()
         .unwrap_or("")
         .trim()
         .to_ascii_uppercase();
-    let reserved = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (base.len() == 4
-            && (base.starts_with("COM") || base.starts_with("LPT"))
-            && base.as_bytes()[3].is_ascii_digit()
-            && base.as_bytes()[3] != b'0');
+    let reserved = matches!(
+        base.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || (base.len() == 4
+        && (base.starts_with("COM") || base.starts_with("LPT"))
+        && base.as_bytes()[3].is_ascii_digit()
+        && base.as_bytes()[3] != b'0');
     if reserved {
         result.insert(0, '_');
     }
@@ -424,6 +426,10 @@ mod tests {
         assert_eq!(sanitize("CON", "x", 40, false), "_CON");
         assert_eq!(sanitize("com1.txt", "x", 40, false), "_com1.txt");
         assert_eq!(sanitize("console", "x", 40, false), "console");
+        assert_eq!(sanitize("CONIN$", "x", 40, false), "_CONIN$");
+        assert_eq!(sanitize("conout$.txt", "x", 40, false), "_conout$.txt");
+        assert_eq!(sanitize("CONIN$.mp4", "x", 40, false), "_CONIN$.mp4");
+        assert_eq!(sanitize("conin$-room", "x", 40, false), "conin$-room");
     }
 
     #[test]

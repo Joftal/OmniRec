@@ -287,6 +287,15 @@ fn qr_error(message: impl Into<String>) -> QrPoll {
     }
 }
 
+fn qr_cancelled() -> QrPoll {
+    QrPoll {
+        state: "expired".into(),
+        message: "二维码已取消，请刷新".into(),
+        expires_in: 0,
+        credential: None,
+    }
+}
+
 /// 让扫码状态可单测，也避免把任意字符直接拼进 URL。
 fn valid_code(code: &str) -> bool {
     let len = code.len();
@@ -378,9 +387,20 @@ pub async fn qr_start() -> Result<QrTicket, AppError> {
     })
 }
 
-pub async fn qr_poll(db: &Db, app: &AppHandle, code: &str) -> Result<QrPoll, AppError> {
+/// 轮询入口的本地前置检查：格式非法或已取消时直接返回终态，不发任何 HTTP 请求。
+fn qr_poll_preflight(code: &str) -> Option<QrPoll> {
     if !valid_code(code) {
-        return Ok(qr_error("二维码参数无效，请刷新"));
+        return Some(qr_error("二维码参数无效，请刷新"));
+    }
+    if !operation().owns(code) {
+        return Some(qr_cancelled());
+    }
+    None
+}
+
+pub async fn qr_poll(db: &Db, app: &AppHandle, code: &str) -> Result<QrPoll, AppError> {
+    if let Some(poll) = qr_poll_preflight(code) {
+        return Ok(poll);
     }
     let url = format!("{POLL}?time={}&code={}", now_ms(), code);
     let (status, headers, value) = send_json(
@@ -428,6 +448,9 @@ pub async fn qr_poll(db: &Db, app: &AppHandle, code: &str) -> Result<QrPoll, App
         .filter(|url| !url.trim().is_empty())
         .ok_or_else(|| AppError::User("斗鱼已确认登录，但没有返回回调地址".into()))?;
     let callback = resolve_callback(PASSPORT, callback)?;
+    if !operation().owns(code) {
+        return Ok(qr_cancelled());
+    }
 
     let mut jar = BTreeMap::new();
     absorb_cookies(&headers, &mut jar);
@@ -473,7 +496,7 @@ pub async fn qr_poll(db: &Db, app: &AppHandle, code: &str) -> Result<QrPoll, App
         crate::account::store_account_locked(db, "douyu", &merged, &account, secret.as_ref())
     })?
     else {
-        return Ok(qr_error("二维码已取消，请刷新"));
+        return Ok(qr_cancelled());
     };
     remember_confirmed(code);
     crate::account::emit_account_refresh(app);
@@ -1384,6 +1407,52 @@ mod tests {
         assert_eq!(
             crate::account::load_refresh_status(&db, "douyu").outcome,
             "not_refreshable"
+        );
+    }
+
+    #[test]
+    fn cancelled_qr_poll_short_circuits_before_network_or_callback_chain() {
+        let generation = operation().replace();
+        let code = "unit-cancel-poll-code-0001";
+        assert!(operation().set_ticket(generation, code));
+        qr_cancel(code);
+        assert!(!operation().owns(code));
+
+        let poll = qr_poll_preflight(code).expect("取消后必须在发请求前直接短路");
+        assert_eq!(poll.state, "expired");
+        assert!(poll.message.contains("取消"), "{}", poll.message);
+        assert!(poll.credential.is_none());
+
+        // 源码顺序断言：入口 owns 检查在第一次 POLL 请求前；调用 follow_chain 前再次检查 owns。
+        let source = include_str!("douyu_auth.rs");
+        let region = source
+            .split("fn qr_poll_preflight")
+            .nth(1)
+            .unwrap()
+            .split("fn merge_login_cookies")
+            .next()
+            .unwrap();
+        let first_owns = region
+            .find("operation().owns(code)")
+            .expect("入口缺少 owns 检查");
+        let first_send = region.find("send_json(").expect("缺少 POLL 请求");
+        assert!(
+            first_owns < first_send,
+            "取消扫码后不能在入口检查前继续发 POLL 请求"
+        );
+        let follow = region.find("follow_chain(").expect("缺少登录回调链调用");
+        let before_follow = &region[..follow];
+        let last_owns = before_follow
+            .rfind("operation().owns(code)")
+            .expect("调用回调链前缺少 owns 检查");
+        assert!(last_owns < follow, "取消扫码后不能继续执行登录回调链");
+        let body = region
+            .split("pub async fn qr_poll")
+            .nth(1)
+            .expect("缺少 qr_poll");
+        assert!(
+            body.contains("qr_poll_preflight(code)"),
+            "qr_poll 入口必须使用本地预检"
         );
     }
 

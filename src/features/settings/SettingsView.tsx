@@ -222,6 +222,8 @@ const SEARCH_INDEX: SearchEntry[] = [
     { page: "storage", id: "set-log-retention", titleKey: "settings.logRetention", descKey: "settings.logRetentionHint", extra: "日志 log 保留 清理 retention" },
   { page: "record", id: "set-monitor-interval", titleKey: "settings.monitorInterval", descKey: "settings.monitorIntervalHint", extra: "监控 间隔 轮询 monitor interval poll" },
   { page: "record", id: "set-monitor-backoff", titleKey: "settings.monitorBackoff", descKey: "settings.monitorBackoffHint", extra: "退避 限流 失败 backoff throttle" },
+  { page: "record", id: "set-monitor-backoff-cap", titleKey: "settings.monitorBackoffCap", descKey: "settings.monitorBackoffCapHint", extra: "退避上限 最大间隔 backoff cap maximum interval" },
+  { page: "storage", id: "set-trash", titleKey: "settings.trashTitle", descKey: "settings.trashHint", extra: "回收站 删除文件 recycle bin trash" },
   { page: "storage", id: "set-filename-template", titleKey: "settings.filenameTemplate", descKey: "settings.filenameTemplateHint", extra: "文件名 模板 命名 filename template naming" },
   { page: "storage", id: "set-strip-emoji", titleKey: "settings.stripEmoji", descKey: "settings.stripEmojiHint", extra: "emoji 特殊符号 文件名 symbol" },
   { page: "storage", id: "set-group-dirs", titleKey: "settings.groupDirs", descKey: "settings.groupDirsHint", extra: "目录 分目录 平台 主播 folder group" },
@@ -1910,13 +1912,13 @@ export default function SettingsView({
 
       </aside>
 
-      <main className="flex min-w-0 flex-1 flex-col bg-surface">
+      <section className="flex min-w-0 flex-1 flex-col bg-surface">
         <div className="min-h-0 flex-1 overflow-auto px-8 py-6">
           <div className={cx("mx-auto w-full max-w-[780px]", dirty ? "pb-24" : "pb-6")}>
             <div className="space-y-7">{renderBody()}</div>
           </div>
         </div>
-      </main>
+      </section>
 
       {/* 有未保存修改时，保存/撤销浮在内容之上，不占布局；离开设置时同一套保存函数由 App 调用。 */}
       <AnimatePresence>

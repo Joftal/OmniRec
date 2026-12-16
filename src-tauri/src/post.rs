@@ -209,13 +209,8 @@ impl Ctx {
             jobs.progress(&self.id, percent, stage, state, message);
         }
         let Some(app) = self.app.as_ref() else { return };
-        let event_message = message.map(|value| {
-            if task_kind(&self.id) == "burn" {
-                crate::i18n::translate(value)
-            } else {
-                value.to_string()
-            }
-        });
+        // 任务中心所有任务都按当前语言本地化进度/错误文案，不再只限 burn（F-57）。
+        let event_message = message.map(localized_progress_message);
         let _ = app.emit(
             EVENT_POST_PROGRESS,
             PostProgress {
@@ -419,7 +414,9 @@ async fn run_inner(
                 preserve_done_manual_remux,
             );
             if let Err(err) = update {
-                outcome = PostOutcome::source_only(src, STATE_FAILED, Some(err.to_string()));
+                tracing::warn!(%err, "同步手动后处理状态失败");
+                outcome =
+                    PostOutcome::source_only(src, STATE_FAILED, Some(err.localized_message()));
             }
         }
     }
@@ -497,8 +494,9 @@ async fn execute_with_recovery(src: &Path, cfg: &PostConfig, ctx: &Ctx) -> PostO
                 return published_post_failure(src, path, message, false)
             }
             Err(err) => {
+                tracing::warn!(%err, "恢复后处理成品失败");
                 let mut outcome =
-                    PostOutcome::source_only(src, STATE_FAILED, Some(err.to_string()));
+                    PostOutcome::source_only(src, STATE_FAILED, Some(err.localized_message()));
                 outcome.published = true;
                 return outcome;
             }
@@ -562,6 +560,19 @@ fn task_kind(id: &str) -> &'static str {
     }
 }
 
+/// 任务中心进度/错误文案统一本地化；所有任务类型都走同一套规则（F-57）。
+fn localized_progress_message(value: &str) -> String {
+    localized_progress_message_for(value, crate::i18n::is_english())
+}
+
+fn localized_progress_message_for(value: &str, english: bool) -> String {
+    if english {
+        crate::i18n::translate_to_english(value)
+    } else {
+        value.to_string()
+    }
+}
+
 fn emit_one(
     app: Option<&AppHandle>,
     id: &str,
@@ -580,13 +591,7 @@ fn emit_one(
             percent,
             stage: stage.to_string(),
             state: state.to_string(),
-            message: message.map(|value| {
-                if task_kind(id) == "burn" {
-                    crate::i18n::translate(value)
-                } else {
-                    value.to_owned()
-                }
-            }),
+            message: message.map(localized_progress_message),
         },
     );
 }
@@ -4019,6 +4024,27 @@ mod tests {
         assert_eq!(task_kind("manual:session-1"), "remux");
         assert_eq!(task_kind("auto:session-1"), "post");
         assert_eq!(task_kind("merge:session-1"), "merge");
+    }
+
+    #[test]
+    fn progress_and_error_messages_hide_raw_ffmpeg_prefix_for_all_task_kinds() {
+        // 非 burn 任务也必须本地化进度文案，不再原样透传。
+        assert_eq!(
+            localized_progress_message_for("源文件不存在", false),
+            "源文件不存在"
+        );
+        assert_eq!(
+            localized_progress_message_for("源文件不存在", true),
+            "Source file not found."
+        );
+        // 写入任务中心/历史的错误统一走 localized_message，中文下不露英文前缀。
+        let err = crate::error::AppError::Ffmpeg("启动 ffmpeg 失败：权限不足".into());
+        assert_eq!(
+            err.localized_message_for(false),
+            "启动 ffmpeg 失败：权限不足"
+        );
+        assert!(!err.localized_message_for(false).contains("ffmpeg failed:"));
+        assert!(!err.localized_message_for(true).contains("ffmpeg failed:"));
     }
 
     #[test]

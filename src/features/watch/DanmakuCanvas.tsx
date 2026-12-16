@@ -7,6 +7,7 @@ import type { SuperChatInfo } from "../../lib/bindings/SuperChatInfo";
 import {
   DANMAKU_LARGE_EMOTE_SCALE,
   bilibiliFontSize,
+  clearDanmakuSpriteCache,
   danmakuFontOf,
   drawDanmakuText,
 } from "./danmakuStyle";
@@ -1487,6 +1488,7 @@ export default function DanmakuCanvas({
       failedEmotes.clear();
       animatedFailed.clear();
       loadingEmotes.clear();
+      clearDanmakuSpriteCache();
     };
   }, [enabled, roomId]);
 

@@ -2861,7 +2861,16 @@ impl Db {
                     AND task_id NOT LIKE 'phase:%'",
             [],
         )?;
-        pruned.events += tx.execute("DELETE FROM task_event WHERE at < ?1", params![cutoff])?;
+        pruned.events += tx.execute(
+            // 早于 cutoff 的事件若属于仍保留在 task_history 的任务（含 keep_recent
+            // 刻意保留的 500 条历史任务），必须保留其时间线；只清理真正孤立的旧事件。
+            "DELETE FROM task_event
+                  WHERE at < ?1
+                    AND NOT EXISTS (
+                        SELECT 1 FROM task_history h WHERE h.id = task_event.task_id
+                    )",
+            params![cutoff],
+        )?;
         pruned.events += tx.execute(
             "DELETE FROM task_event
                   WHERE id NOT IN (
@@ -3202,10 +3211,11 @@ impl Db {
                         .is_ok_and(|tail| root.join("Recording").join(tail).is_file())
                 })
         });
-        if let Some(old_root) = previous
-            .as_deref()
-            .or_else(|| inferred.and_then(Path::parent))
-        {
+        let old_root = previous
+            .clone()
+            .or_else(|| inferred.and_then(Path::parent).map(Path::to_path_buf));
+        let mut manifests_to_relocate = Vec::new();
+        if let Some(old_root) = old_root.as_deref() {
             for old in paths.into_iter().flatten() {
                 if let Some(new) = crate::paths::relocated(Path::new(&old), old_root, root) {
                     Self::replace_media_path(&tx, &old, &new)?;
@@ -3252,14 +3262,18 @@ impl Db {
                     .map_err(db_err)?;
                 }
             }
-            let mut manifests = tx.prepare("SELECT DISTINCT split_manifest FROM record_session WHERE split_manifest IS NOT NULL").map_err(db_err)?;
+            let mut manifests = tx
+                .prepare(
+                    "SELECT DISTINCT split_manifest FROM record_session WHERE split_manifest IS NOT NULL",
+                )
+                .map_err(db_err)?;
             for file in manifests
                 .query_map([], |r| r.get::<_, String>(0))
                 .map_err(db_err)?
             {
                 let file = std::path::PathBuf::from(file.map_err(db_err)?);
                 if file.starts_with(root) && file.is_file() {
-                    crate::recorder::relocate_manifest(&file, old_root, root)?;
+                    manifests_to_relocate.push(file);
                 }
             }
         }
@@ -3268,7 +3282,21 @@ impl Db {
             params![key, root.to_string_lossy(), now_ts()],
         )
         .map_err(db_err)?;
-        tx.commit().map_err(db_err)
+        tx.commit().map_err(db_err)?;
+        // 数据库事务提交成功后才改写磁盘清单：事务回滚时磁盘清单保持 0 改动；
+        // 个别清单写失败只记录日志，不破坏已经提交一致的数据库。
+        if let Some(old_root) = old_root.as_deref() {
+            for file in manifests_to_relocate {
+                if let Err(err) = crate::recorder::relocate_manifest(&file, old_root, root) {
+                    tracing::warn!(
+                        manifest = %file.display(),
+                        error = %err,
+                        "便携迁移：改写收尾清单失败"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     /// 老库回填：之前只记了 file_path/source_path，启动时补进登记表。
@@ -3594,23 +3622,24 @@ impl Db {
     }
 
     pub fn delete_credential(&self, platform: &str) -> Result<(), AppError> {
-        let conn = self.lock();
-        conn.execute(
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(db_err)?;
+        tx.execute(
             "DELETE FROM credential WHERE platform = ?1",
             params![platform],
         )
         .map_err(db_err)?;
-        conn.execute(
+        tx.execute(
             "DELETE FROM credential_refresh WHERE platform = ?1",
             params![platform],
         )
         .map_err(db_err)?;
-        conn.execute(
+        tx.execute(
             "DELETE FROM credential_secret WHERE platform = ?1",
             params![platform],
         )
         .map_err(db_err)?;
-        Ok(())
+        tx.commit().map_err(db_err)
     }
 
     /// 读取平台长期凭证（LTP0 / 设备号）；解密失败时当作没有，避免拿坏值去换票。
@@ -3802,6 +3831,13 @@ pub struct CredentialRefreshRow {
 /// 不用 migration 框架——目前只有两张表，直接按 PRAGMA 检查足够，
 /// 失败时保留旧数据比重建表更安全。
 fn migrate(conn: &Connection) -> Result<(), AppError> {
+    let tx = conn.unchecked_transaction().map_err(db_err)?;
+    migrate_in(&tx)?;
+    tx.commit().map_err(db_err)
+}
+
+/// 迁移主体，由 `migrate` 包在同一个事务里保证中途失败原子回滚。
+fn migrate_in(conn: &Connection) -> Result<(), AppError> {
     let mut stmt = conn
         .prepare("PRAGMA table_info(record_session)")
         .map_err(db_err)?;
@@ -6264,7 +6300,7 @@ mod tests {
             .prune_task_data(1_000, 1, 10, 2)
             .expect("prune task data");
         assert_eq!(pruned.history, 1);
-        assert_eq!(pruned.events, 3);
+        assert_eq!(pruned.events, 2);
 
         let history = db.task_history(10).expect("read history");
         let ids: Vec<&str> = history.iter().map(|task| task.id.as_str()).collect();
@@ -6282,7 +6318,156 @@ mod tests {
             .lock()
             .query_row("SELECT COUNT(*) FROM task_event", [], |row| row.get(0))
             .expect("read events");
-        assert_eq!(events, 1);
+        assert_eq!(events, 2, "保留任务的旧事件线不能被时间窗口误删");
+    }
+
+    #[test]
+    fn prune_keeps_five_hundred_recent_history_task_timelines() {
+        let (db, _path) = temp_db("task-prune-keep-500");
+        let conn = db.lock();
+        let tx = conn.unchecked_transaction().unwrap();
+        for i in 1..=501 {
+            tx.execute(
+                "INSERT INTO task_history (id, kind, title, state, started_at, finished_at)
+                 VALUES (?1, 'post', 'clip', 'done', ?2, ?2)",
+                params![format!("t{i}"), i],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO task_event (task_id, run_id, kind, stage, state, percent, message, at)
+                 VALUES (?1, 'session:1', 'post', 'post', 'done', 100, NULL, ?2)",
+                params![format!("t{i}"), i],
+            )
+            .unwrap();
+        }
+        // 真孤儿事件（已不在 task_history 且早于 cutoff）仍应清掉。
+        tx.execute(
+            "INSERT INTO task_event (task_id, run_id, kind, stage, state, percent, message, at)
+             VALUES ('gone', 'session:1', 'post', 'post', 'done', 100, NULL, 10)",
+            [],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        drop(conn);
+
+        let pruned = db
+            .prune_task_data(1_000, 500, 1_000, 1_000)
+            .expect("prune task data");
+        assert_eq!(pruned.history, 1);
+        let conn = db.lock();
+        let kept: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM task_event WHERE task_id LIKE 't%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, 500, "keep_recent 保留历史任务的事件线必须完整保留");
+        let oldest_removed: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM task_event WHERE task_id = 't1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(oldest_removed, 0);
+        let newest_kept: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM task_event WHERE task_id = 't501'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(newest_kept, 1);
+        let gone: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM task_event WHERE task_id = 'gone'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(gone, 0, "孤立旧事件仍应清理");
+    }
+
+    #[test]
+    fn migrate_rolls_back_all_columns_when_backfill_fails() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE record_session (
+                id TEXT PRIMARY KEY,
+                room_id TEXT,
+                started_at INTEGER,
+                duration_ms INTEGER,
+                status TEXT,
+                reason TEXT,
+                file_size INTEGER,
+                quality TEXT
+             );
+             CREATE TABLE task_history (id TEXT PRIMARY KEY);
+             CREATE TABLE room (id TEXT PRIMARY KEY);
+             INSERT INTO room (id) VALUES ('rm');
+             CREATE TRIGGER block_backfill BEFORE UPDATE ON room BEGIN
+                 SELECT RAISE(ABORT, 'boom');
+             END;",
+        )
+        .unwrap();
+        let err = migrate(&conn).expect_err("回填失败应回滚全部迁移");
+        assert!(err.to_string().contains("boom"), "{err}");
+        let has_column = |table: &str, column: &str| {
+            let mut stmt = conn
+                .prepare(&format!("PRAGMA table_info({table})"))
+                .unwrap();
+            let names = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .unwrap()
+                .filter_map(Result::ok)
+                .collect::<Vec<_>>();
+            names.iter().any(|name| name == column)
+        };
+        assert!(!has_column("record_session", "danmaku_path"));
+        assert!(!has_column("record_session", "burn_state"));
+        assert!(!has_column("task_history", "queued_at"));
+        assert!(!has_column("room", "last_session_id"));
+        assert!(!has_column("room", "title_include"));
+    }
+
+    #[test]
+    fn delete_credential_rolls_back_all_tables_on_failure() {
+        let (db, _path) = temp_db("credential-delete-tx");
+        db.lock()
+            .execute_batch(
+                "INSERT INTO credential (platform, cookie, updated_at)
+                 VALUES ('douyu', 'cookie', 1);
+                 INSERT INTO credential_refresh (platform, checked_at, outcome)
+                 VALUES ('douyu', 1, 'ok');
+                 INSERT INTO credential_secret (platform, refresh_token, device_id, updated_at)
+                 VALUES ('douyu', 'rt', 'did', 1);
+                 CREATE TRIGGER block_secret_delete BEFORE DELETE ON credential_secret
+                 WHEN OLD.platform = 'douyu' BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+            )
+            .unwrap();
+        let err = db
+            .delete_credential("douyu")
+            .expect_err("删除长期凭据失败时整个删除必须回滚");
+        assert!(err.to_string().contains("boom"), "{err}");
+        let count = |table: &str| -> i64 {
+            db.lock()
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(count("credential"), 1);
+        assert_eq!(count("credential_refresh"), 1);
+        assert_eq!(count("credential_secret"), 1);
+
+        db.lock()
+            .execute_batch("DROP TRIGGER block_secret_delete;")
+            .unwrap();
+        db.delete_credential("douyu").unwrap();
+        assert_eq!(count("credential"), 0);
+        assert_eq!(count("credential_refresh"), 0);
+        assert_eq!(count("credential_secret"), 0);
     }
 
     #[test]
@@ -6894,5 +7079,109 @@ mod tests {
         let room = db.get_room("r-sync").unwrap().unwrap();
         assert_eq!(room.last_session_duration_ms, 9_500);
         assert_eq!(room.last_session_file_size, 4096);
+    }
+
+    #[test]
+    fn relocate_portable_library_only_rewrites_manifest_after_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old-root");
+        let new = dir.path().join("new-root");
+        let manifest_dir = new.join("Recording");
+        std::fs::create_dir_all(&manifest_dir).unwrap();
+        let manifest_file = manifest_dir.join("clip.split.json");
+        let old_clip = old.join("Recording").join("clip.mp4");
+        let new_clip = new.join("Recording").join("clip.mp4");
+        let manifest = serde_json::json!({
+            "version": 1,
+            "session_id": "s",
+            "room_id": "r",
+            "source": old_clip.to_string_lossy(),
+            "status": "finished",
+            "reason": "",
+            "error": null,
+            "quality": null,
+            "line": null,
+            "clips": [{
+                "id": "c1",
+                "output": old_clip.to_string_lossy(),
+                "path": old_clip.to_string_lossy(),
+                "start": 0,
+                "end": null,
+                "reason": null,
+                "started_at": 1,
+                "ended_at": 2
+            }],
+            "rendered": 1,
+            "completed": true
+        });
+        let initial = serde_json::to_vec(&manifest).unwrap();
+        std::fs::write(&manifest_file, &initial).unwrap();
+
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        db.set_setting("install.portable_root", &old.to_string_lossy())
+            .unwrap();
+        db.set_setting(
+            crate::settings::KEY_MEDIA_ROOT,
+            &old.join("Recording").to_string_lossy(),
+        )
+        .unwrap();
+        db.exec_batch_for_test(&format!(
+            "INSERT INTO room(id,platform,room_key,canonical_url,created_at,updated_at)
+             VALUES('r','test','1','test',1,1);
+             INSERT INTO record_session(id,room_id,started_at,status,file_path,split_manifest)
+             VALUES('s','r',1,'finished','{}','{}');",
+            old_clip.display(),
+            manifest_file.display()
+        ))
+        .unwrap();
+        db.backfill_media_files().unwrap();
+
+        // 让事务在最后写已知根标记时失败：数据库与磁盘清单都必须保持原样。
+        db.lock()
+            .execute_batch(
+                "CREATE TRIGGER block_portable_marker BEFORE INSERT ON app_setting
+                 WHEN NEW.key = 'install.portable_root' BEGIN
+                     SELECT RAISE(ABORT, 'boom');
+                 END;",
+            )
+            .unwrap();
+        let err = db
+            .relocate_portable_library(&new)
+            .expect_err("事务失败应返回错误");
+        assert!(err.to_string().contains("boom"), "{err}");
+        let untouched = std::fs::read(&manifest_file).unwrap();
+        assert_eq!(untouched, initial, "事务回滚时磁盘清单必须 0 改动");
+        assert_eq!(
+            db.get_setting(crate::settings::KEY_MEDIA_ROOT)
+                .unwrap()
+                .as_deref(),
+            Some(old.join("Recording").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            db.media_files("s").unwrap()[0].path,
+            old_clip.to_string_lossy()
+        );
+
+        db.lock()
+            .execute_batch("DROP TRIGGER block_portable_marker;")
+            .unwrap();
+        db.relocate_portable_library(&new).unwrap();
+        let rewritten = std::fs::read_to_string(&manifest_file).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&rewritten).unwrap();
+        let expected = new_clip.to_string_lossy();
+        assert_eq!(parsed["source"].as_str(), Some(expected.as_ref()));
+        assert_eq!(
+            parsed["clips"][0]["output"].as_str(),
+            Some(expected.as_ref())
+        );
+        assert_eq!(parsed["clips"][0]["path"].as_str(), Some(expected.as_ref()));
+        assert_eq!(
+            db.media_files("s").unwrap()[0].path,
+            new_clip.to_string_lossy()
+        );
+        assert_eq!(
+            db.get_setting("install.portable_root").unwrap().as_deref(),
+            Some(new.to_string_lossy().as_ref())
+        );
     }
 }

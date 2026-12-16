@@ -403,17 +403,19 @@ function StableImage({
   const [shown, setShown] = useState(src);
   useEffect(() => {
     if (src === shown) return;
-    let alive = true;
+    let cancelled = false;
     const image = new Image();
     image.referrerPolicy = "no-referrer";
     image.onload = () => {
-      if (alive) setShown(src);
+      if (!cancelled) setShown(src);
     };
-    // 新地址失败时保留旧图，总比把已有封面清成空白好。
-    image.onerror = () => undefined;
+    // 新地址失败时保留旧图，并通知调用方把失败地址换掉（双图都 404 时退回首字母占位）。
+    image.onerror = () => {
+      if (!cancelled) onError?.();
+    };
     image.src = src;
     return () => {
-      alive = false;
+      cancelled = true;
     };
   }, [src, shown]);
   return (
@@ -629,13 +631,21 @@ export default function MonitorPage({
   }, [seed?.nonce]);
   const selectedIdRef = useRef<string | null>(null);
   selectedIdRef.current = selectedId;
+  const hasSelectedRoom = selectedId !== null && views.some((view) => view.room.id === selectedId);
   const drawerRef = useRef<HTMLElement | null>(null);
   // 分屏观看多选：勾在缩略图右上角，最多 4 个在播房间。
   const [picked, setPicked] = useState<Set<string>>(() => new Set());
   const pickedRef = useRef(picked);
   pickedRef.current = picked;
+  // 跳转目标可能已被删除：等列表首次加载完成后再校验，避免首屏 views 为空时误清。
   useEffect(() => {
-    if (!selectedId) return;
+    if (!loaded || loadFailed || !selectedId || hasSelectedRoom) return;
+    pendingSettingsScroll.current = null;
+    setSelectedId(null);
+    setDrawerSummary(null);
+  }, [loaded, loadFailed, selectedId, hasSelectedRoom]);
+  useEffect(() => {
+    if (!selectedId || !hasSelectedRoom) return;
     const onKey = (event: KeyboardEvent) => {
       if (layerHandlesKey(event, drawerRef.current)) return;
       if (event.key === "Escape") {
@@ -647,7 +657,7 @@ export default function MonitorPage({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [selectedId]);
+  }, [selectedId, hasSelectedRoom]);
   // 点画质打开抽屉后，等内容挂载再滚到「面板设置」，避免弹窗先停在顶部。
   useEffect(() => {
     if (!selectedId || pendingSettingsScroll.current !== selectedId) return;
@@ -799,9 +809,9 @@ export default function MonitorPage({
   useEffect(() => {
     setRemoveDone(false);
     setDrawerSummary(null);
-    if (!selectedId || !isTauri()) return;
+    if (!selectedId || !hasSelectedRoom || !isTauri()) return;
     void loadDrawerSummary(selectedId);
-  }, [selectedId, loadDrawerSummary]);
+  }, [selectedId, hasSelectedRoom, loadDrawerSummary]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setQuery(queryInput.trim()), 120);
@@ -1156,7 +1166,7 @@ export default function MonitorPage({
 
   // 抽屉打开时的快捷键：W 观看、R 开录/停录、F 刷新；输入框里不抢键。
   useEffect(() => {
-    if (!selectedId) return;
+    if (!selectedId || !hasSelectedRoom) return;
     const onKey = (event: KeyboardEvent) => {
       if (layerHandlesKey(event, drawerRef.current)) return;
       if (busyRef.current[selectedId] || event.metaKey || event.ctrlKey || event.altKey) return;
@@ -1177,7 +1187,7 @@ export default function MonitorPage({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [selectedId, views, openWatch, refreshRoom]);
+  }, [selectedId, hasSelectedRoom, views, openWatch, refreshRoom]);
 
   const togglePick = (view: RoomView) => {
     const room = view.room;
@@ -1408,6 +1418,8 @@ export default function MonitorPage({
               <HoldToConfirm
                 label={t("monitor.holdRemove")}
                 confirmedLabel={t("monitor.removeDone")}
+                holdHint={t("monitor.holdRemoveHint", { seconds: (1.4).toLocaleString(i18n.language, { maximumFractionDigits: 1 }) })}
+                locale={i18n.language}
                 duration={1400}
                 tone="danger"
                 confirmed={removeDone}

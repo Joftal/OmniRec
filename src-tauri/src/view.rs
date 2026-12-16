@@ -40,6 +40,9 @@ const READY_TIMEOUT_MESSAGE: &str = "起播超时（12 秒内没有输出分片�
 /// ffmpeg.log 尾行排查上限：最多 20 行 / 2 KiB。
 const FFMPEG_LOG_TAIL_LINES: usize = 20;
 const FFMPEG_LOG_TAIL_BYTES: usize = 2 * 1024;
+/// 临时目录删除失败后的有界后台重试次数与间隔（Windows 在途 HTTP 句柄释放需要一点时间）。
+const CLEANUP_RETRIES: usize = 8;
+const CLEANUP_RETRY_DELAY: Duration = Duration::from_millis(200);
 
 struct SlotState {
     status: String,
@@ -92,6 +95,18 @@ impl SlotState {
         true
     }
 
+    /// 监督循环已退出且槽位未关闭时，重置为可重新拉起的状态。
+    fn revive_dead_slot(&mut self) -> bool {
+        if self.alive || self.closed {
+            return false;
+        }
+        self.generation += 1;
+        self.status = "starting".into();
+        self.error = None;
+        self.retry_at = None;
+        true
+    }
+
     fn publish_failure(&mut self, generation: u64, attempts: u32, message: &str) -> bool {
         if self.closed || self.generation != generation {
             return false;
@@ -123,6 +138,24 @@ impl SlotState {
             retry_at: self.retry_at,
         }
     }
+}
+
+/// `replace` 命中同房间时的状态迁移：活槽保持幂等，死槽复活并需要重新拉起监督器。
+fn prepare_same_room_replace(state: &mut SlotState) -> bool {
+    state.revive_dead_slot()
+}
+
+/// `set_line` 的状态迁移：`None` 表示同线路且保持幂等无需重启；
+/// `Some(needs_spawn)` 表示参数已变更或死槽已复活，按需拉起监督器。
+fn prepare_line_update(state: &mut SlotState, line: Option<String>) -> Option<bool> {
+    if state.preferred_line == line {
+        return state.revive_dead_slot().then_some(true);
+    }
+    state.preferred_line = line;
+    state.generation += 1;
+    state.status = "starting".into();
+    state.error = None;
+    Some(!state.alive)
 }
 
 struct Slot {
@@ -186,6 +219,62 @@ pub struct ViewManager {
     closed: tokio::sync::Mutex<bool>,
     /// 弹幕扇出：槽位存在期间持有引用，关掉最后一个消费者才断 WS。
     danmaku: Arc<DanmakuHub>,
+}
+
+/// 有界重试删除：按 `attempts` 次、间隔 `delay` 调用 `attempt`，NotFound 视为已删净。
+async fn retry_remove_dir<F, Fut>(
+    dir: &Path,
+    attempts: usize,
+    delay: Duration,
+    mut attempt: F,
+) -> std::io::Result<()>
+where
+    F: FnMut(&Path) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<()>>,
+{
+    let mut last_error = None;
+    for _ in 0..attempts {
+        tokio::time::sleep(delay).await;
+        match attempt(dir).await {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => last_error = Some(err),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| std::io::Error::other("没有执行目录清理重试")))
+}
+
+/// 立即尝试删除一次目录；成功返回。失败时在后台做有界重试，不阻塞切窗响应。
+async fn cleanup_dir(dir: PathBuf, context: &'static str) {
+    match tokio::fs::remove_dir_all(&dir).await {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            tracing::debug!(
+                context,
+                dir = %dir.display(),
+                error = %err,
+                "删除临时目录失败，转后台有限重试"
+            );
+            tokio::spawn(async move {
+                let target = dir.clone();
+                let result =
+                    retry_remove_dir(&target, CLEANUP_RETRIES, CLEANUP_RETRY_DELAY, |path| {
+                        let path = path.to_path_buf();
+                        async move { tokio::fs::remove_dir_all(path).await }
+                    })
+                    .await;
+                if let Err(err) = result {
+                    tracing::debug!(
+                        context,
+                        dir = %dir.display(),
+                        error = %err,
+                        "重试删除临时目录仍失败"
+                    );
+                }
+            });
+        }
+    }
 }
 
 impl ViewManager {
@@ -280,7 +369,20 @@ impl ViewManager {
                     .lock()
                     .expect("观看槽位被污染")
                     .insert(slot, old.clone());
-                tracing::debug!(room_id = %room.id, slot, "观看替换目标与当前一致，保持原槽位");
+                let needs_spawn = {
+                    let mut state = old.lock();
+                    if !prepare_same_room_replace(&mut state) {
+                        tracing::debug!(room_id = %room.id, slot, "观看替换目标与当前一致，保持原槽位");
+                        return Ok(state.info(slot, &old.room.id));
+                    }
+                    old.changed.notify_one();
+                    tracing::info!(room_id = %room.id, slot, "观看槽位已退出，替换时重新拉起监督循环");
+                    true
+                };
+                self.emit(app);
+                if needs_spawn {
+                    self.restart_supervisor(app, broker, slot, old.clone(), room.clone());
+                }
                 return Ok(old.info(slot));
             }
             tracing::info!(room_id = %old.room.id, slot, "观看替换：摘掉旧房间");
@@ -394,16 +496,19 @@ impl ViewManager {
         let handle = self.handle(slot)?;
         let needs_spawn = {
             let mut state = handle.lock();
-            if state.preferred_line == line {
-                return Ok(state.info(slot, &handle.room.id));
+            let changed = state.preferred_line != line;
+            match prepare_line_update(&mut state, line) {
+                None => return Ok(state.info(slot, &handle.room.id)),
+                Some(needs_spawn) => {
+                    if changed {
+                        tracing::info!(slot, room_id = %handle.room.id, line = ?state.preferred_line, "切换观看线路");
+                    } else {
+                        tracing::info!(slot, room_id = %handle.room.id, "观看槽位已退出，重新拉起监督循环");
+                    }
+                    handle.changed.notify_one();
+                    needs_spawn
+                }
             }
-            tracing::info!(slot, room_id = %handle.room.id, line = ?line, "切换观看线路");
-            state.preferred_line = line;
-            state.generation += 1;
-            handle.changed.notify_one();
-            state.status = "starting".into();
-            state.error = None;
-            !state.alive
         };
         self.emit(app);
         if needs_spawn {
@@ -919,9 +1024,7 @@ impl ViewManager {
                     "观看转封装 ffmpeg.log 尾行"
                 );
             }
-            if let Err(err) = tokio::fs::remove_dir_all(&dir).await {
-                tracing::debug!(room_id = handle.room.id, dir = %dir.display(), error = %err, "删除观看分片目录失败");
-            }
+            cleanup_dir(dir, "观看分片目录").await;
         }
 
         let mut state = handle.lock();
@@ -1242,6 +1345,118 @@ mod tests {
         assert!(state.publish_failure(1, MAX_RETRIES + 1, "current"));
         assert!(!state.alive);
         assert!(state.claim_supervisor());
+    }
+
+    #[test]
+    fn replace_same_room_revives_dead_slot_and_keeps_live_slot_idempotent() {
+        let mut dead = SlotState::new(10000);
+        dead.alive = false;
+        dead.closed = false;
+        dead.generation = 4;
+        dead.status = "error".into();
+        dead.error = Some("拉流失败".into());
+        dead.retry_at = Some(123);
+        assert!(
+            prepare_same_room_replace(&mut dead),
+            "死槽 replace(同房) 应触发复活"
+        );
+        assert_eq!(dead.generation, 5);
+        assert_eq!(dead.status, "starting");
+        assert!(dead.error.is_none());
+        assert!(dead.retry_at.is_none());
+        assert!(dead.claim_supervisor(), "复活后应能重新拉起监督器");
+
+        dead.alive = true;
+        dead.status = "playing".into();
+        let generation = dead.generation;
+        assert!(!prepare_same_room_replace(&mut dead), "活槽应保持幂等");
+        assert_eq!(dead.generation, generation);
+        assert!(dead.alive);
+        assert!(!dead.claim_supervisor(), "活槽不应重复拉起监督器");
+    }
+
+    #[test]
+    fn set_line_same_line_revives_dead_slot_and_keeps_live_slot_idempotent() {
+        let mut dead = SlotState::new(10000);
+        dead.preferred_line = Some("line-a".into());
+        dead.alive = false;
+        dead.closed = false;
+        dead.generation = 7;
+        dead.status = "error".into();
+        dead.error = Some("线路失败".into());
+        assert_eq!(
+            prepare_line_update(&mut dead, Some("line-a".into())),
+            Some(true)
+        );
+        assert_eq!(dead.generation, 8);
+        assert_eq!(dead.status, "starting");
+        assert!(dead.error.is_none());
+        assert!(dead.claim_supervisor(), "复活后应能重新拉起监督器");
+
+        dead.alive = true;
+        dead.status = "playing".into();
+        let generation = dead.generation;
+        assert_eq!(
+            prepare_line_update(&mut dead, Some("line-a".into())),
+            None,
+            "同线路活槽应保持幂等"
+        );
+        assert_eq!(dead.generation, generation);
+        assert!(dead.alive);
+        assert_eq!(
+            prepare_line_update(&mut dead, Some("line-b".into())),
+            Some(false),
+            "活槽切换线路交给现有监督器按新 generation 重启"
+        );
+        assert_eq!(dead.generation, generation + 1);
+        assert_eq!(dead.preferred_line.as_deref(), Some("line-b"));
+    }
+
+    #[tokio::test]
+    async fn cleanup_retry_recovers_from_transient_failures_and_stays_bounded() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("slot-cache");
+        std::fs::create_dir_all(target.join("nested")).unwrap();
+        std::fs::write(target.join("nested/seg.m4s"), b"x").unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let result = retry_remove_dir(&target, CLEANUP_RETRIES, Duration::from_millis(1), {
+            let attempts = attempts.clone();
+            move |path| {
+                let path = path.to_path_buf();
+                let attempts = attempts.clone();
+                async move {
+                    let count = attempts.fetch_add(1, Ordering::SeqCst);
+                    if count < 3 {
+                        return Err(std::io::Error::other("ERROR_DIR_NOT_EMPTY"));
+                    }
+                    tokio::fs::remove_dir_all(path).await
+                }
+            }
+        })
+        .await;
+        assert!(result.is_ok(), "临时失败后应在有限重试内删净目录");
+        assert_eq!(attempts.load(Ordering::SeqCst), 4);
+        assert!(!target.exists());
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let bounded = tokio::time::timeout(
+            Duration::from_secs(1),
+            retry_remove_dir(&target, CLEANUP_RETRIES, Duration::from_millis(1), {
+                let attempts = attempts.clone();
+                move |_path| {
+                    let attempts = attempts.clone();
+                    async move {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        Err(std::io::Error::other("still busy"))
+                    }
+                }
+            }),
+        )
+        .await
+        .expect("重试必须有界，不能无限挂起");
+        assert!(bounded.is_err());
+        assert_eq!(attempts.load(Ordering::SeqCst), CLEANUP_RETRIES);
     }
 
     #[test]

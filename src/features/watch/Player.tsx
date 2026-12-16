@@ -1,7 +1,7 @@
 import Hls from "hls.js";
 import { Check, ChevronLeft, ChevronRight, Expand, Maximize2, Minimize2, Scan } from "lucide-react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { DropdownMenu, type DropdownItem } from "../../components/arc/dropdown-menu/dropdown-menu";
 import { cx } from "../../components/ui/Controls";
@@ -55,6 +55,8 @@ type Props = {
   windowMs?: number;
   /** 新窗口应该从流内第几秒开始播（不传就从头播）。 */
   startAtSec?: number;
+  /** 同 URL 复用窗口时由外层递增；startAtSec 同值也能重新定位一次。 */
+  seekRevision?: number;
   /** 恢复之前暂停的录像时，定位到原位置后等待用户点播放。 */
   startPaused?: boolean;
   /** 请求跳到整段的某个位置；落在窗口外由外层重开一个窗口。 */
@@ -236,6 +238,7 @@ export default function Player({
   startMs = 0,
   windowMs,
   startAtSec,
+  seekRevision,
   startPaused = false,
   onSeek,
   onPositionChange,
@@ -268,8 +271,22 @@ export default function Player({
 
   const [playing, setPlaying] = useState(false);
   const [stats, setStats] = useState<PlayerStats>(EMPTY_STATS);
+  const statsRef = useRef<PlayerStats>(EMPTY_STATS);
   const statsChangeRef = useRef(onStatsChange);
   statsChangeRef.current = onStatsChange;
+  // 首帧出画时立刻同步视频尺寸，避免 stats.width === 0 的缓冲遮罩多挡最多 1 秒。
+  const syncVideoDimensions = useCallback(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    const width = video.videoWidth;
+    const height = video.videoHeight;
+    const current = statsRef.current;
+    if (current.width === width && current.height === height) return;
+    const next = { ...current, width, height };
+    statsRef.current = next;
+    setStats(next);
+    statsChangeRef.current?.(next);
+  }, []);
   // 丢帧数与总帧数都是累计值；保存上一秒采样，换算成每秒增量与窗口占比。
   const lastQualityRef = useRef<{ dropped: number; total: number; at: number } | null>(null);
   useEffect(() => () => statsChangeRef.current?.(null), []);
@@ -433,6 +450,7 @@ export default function Player({
     setMediaDuration(0);
     setPlaying(false);
     playingChangeRef.current?.(false);
+    statsRef.current = EMPTY_STATS;
     setStats(EMPTY_STATS);
     statsChangeRef.current?.(null);
 
@@ -695,9 +713,21 @@ export default function Player({
   // 必须由 startAtSec 变化把 local currentTime 拉到新位置。
   // 仅在 url 未变时触发，避免新 url 首次起播时与 hls.js / Safari onLoaded 竞态。
   const lastStartUrlRef = useRef<string | undefined>(undefined);
+  const lastSeekTargetRef = useRef<{ url: string; startAtSec: number | undefined } | null>(null);
+  const localSeekTargetRef = useRef<number | null>(null);
+  const skipRevisionSeekRef = useRef(false);
   useEffect(() => {
     const sameUrl = lastStartUrlRef.current === url;
     lastStartUrlRef.current = url;
+    const previousTarget = lastSeekTargetRef.current;
+    const sameTarget = previousTarget?.url === url && previousTarget.startAtSec === startAtSec;
+    lastSeekTargetRef.current = { url, startAtSec };
+    if (!sameTarget) localSeekTargetRef.current = null;
+    // 窗内拖动/快进退会触发 onSeeked 并顺带推进 seekRevision；那次定位已经由本地完成，
+    // 不能因为同值 startAtSec 又把视频拉回窗口起点。
+    const skipRevisionOnly = sameUrl && sameTarget && skipRevisionSeekRef.current;
+    skipRevisionSeekRef.current = false;
+    if (skipRevisionOnly) return;
     const video = videoRef.current;
     if (!sameUrl || !video || !vod || startAtSec === undefined || startAtSec < 0) return;
     const target = startAtSec;
@@ -737,7 +767,7 @@ export default function Player({
       }, 8_000);
     }
     return cleanup;
-  }, [startAtSec, vod, url]);
+  }, [startAtSec, seekRevision, vod, url]);
 
   // 统计信息每秒刷新一次，不参与 React 的高频路径。
   useEffect(() => {
@@ -769,11 +799,24 @@ export default function Player({
         dropRate,
         dropRatio,
       };
+      statsRef.current = next;
       setStats(next);
       statsChangeRef.current?.(next);
     }, 1000);
     return () => window.clearInterval(timer);
   }, []);
+
+  // 元数据/首帧/播放/尺寸变化时立刻同步，不等每秒统计轮询。
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    const events = ["loadedmetadata", "loadeddata", "playing", "resize"] as const;
+    const onEvent = () => syncVideoDimensions();
+    for (const name of events) video.addEventListener(name, onEvent);
+    return () => {
+      for (const name of events) video.removeEventListener(name, onEvent);
+    };
+  }, [url, reloadKey, syncVideoDimensions]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -810,6 +853,7 @@ export default function Player({
 
   const seekWithinWindow = (video: HTMLVideoElement, targetMs: number) => {
     seekFloorRef.current = Math.max(0, (targetMs - startMs) / 1000);
+    localSeekTargetRef.current = seekFloorRef.current;
     video.currentTime = seekFloorRef.current;
   };
 
@@ -1054,6 +1098,14 @@ export default function Player({
           const current = event.currentTarget.currentTime;
           if (Number.isFinite(current) && current + 0.25 < seekFloorRef.current) {
             seekFloorRef.current = current;
+          }
+          if (
+            localSeekTargetRef.current !== null &&
+            Number.isFinite(current) &&
+            Math.abs(current - localSeekTargetRef.current) < 0.5
+          ) {
+            localSeekTargetRef.current = null;
+            skipRevisionSeekRef.current = true;
           }
           const position = readPositionMs(event.currentTarget);
           if (position === undefined) return;

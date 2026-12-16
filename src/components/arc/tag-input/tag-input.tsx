@@ -25,6 +25,16 @@ export interface TagInputProps {
   limitMessage?: string;
   /** OmniRec: 达到上限时由调用方展示可见提示。 */
   onLimit?: () => void;
+  /** 本地化：标签删除按钮的无障碍文案。 */
+  formatRemoveLabel?: (tag: string) => string;
+  /** 本地化：选中标签后的读屏提示。 */
+  formatSelectedHint?: (tag: string) => string;
+  /** 本地化：重复标签的提示。 */
+  formatDuplicateHint?: (tag: string) => string;
+  /** 本地化：新增标签后的提示。 */
+  formatAddedHint?: (tag: string) => string;
+  /** 本地化：移除标签后的提示。 */
+  formatRemovedHint?: (tag: string) => string;
 }
 
 /** Changed words rise in and unblur while unchanged words hold still. Assistive tech reads the plain copy. */
@@ -65,7 +75,12 @@ function MessageRow({ id, text, className }: { id?: string; text: string; classN
  * leaves its slot and the rest glide in, and the shell follows wrapped rows on a spring. Backspace or the arrow keys
  * pick a tag first, a ring glides to it, and the next Backspace removes it.
  */
-export function TagInput({ label, value, defaultValue = [], onValueChange, placeholder = "Add a tag", description, id, compact = false, autoFocus = false, maxTags, limitMessage, onLimit }: TagInputProps) {
+export function TagInput({ label, value, defaultValue = [], onValueChange, placeholder = "Add a tag", description, id, compact = false, autoFocus = false, maxTags, limitMessage, onLimit, formatRemoveLabel, formatSelectedHint, formatDuplicateHint, formatAddedHint, formatRemovedHint }: TagInputProps) {
+  const removeLabel = formatRemoveLabel ?? ((tag: string) => `Remove ${tag}`);
+  const selectedHint = formatSelectedHint ?? ((tag: string) => `${tag} selected. Press Backspace to remove it.`);
+  const duplicateHint = formatDuplicateHint ?? ((tag: string) => `${tag} is already added`);
+  const addedHint = formatAddedHint ?? ((tag: string) => `Added ${tag}`);
+  const removedHint = formatRemovedHint ?? ((tag: string) => `Removed ${tag}`);
   const generatedId = useId();
   const inputId = id ?? generatedId;
   const hintId = description ? `${inputId}-description` : undefined;
@@ -107,17 +122,17 @@ export function TagInput({ label, value, defaultValue = [], onValueChange, place
   });
   function say(message: string) { setNotice(previous => previous === message ? `${message}\u00a0` : message); }
   function update(next: string[]) { if (value === undefined) setInternal(next); onValueChange?.(next); }
-  function pick(tag: string | null) { setPicked(tag); if (tag !== null) say(`${tag} selected. Press Backspace to remove it.`); }
+  function pick(tag: string | null) { setPicked(tag); if (tag !== null) say(selectedHint(tag)); }
   function add() {
     const tag = draft.trim(); if (!tag) return;
     const existing = tags.find(item => item.toLowerCase() === tag.toLowerCase());
     // A duplicate pulses the tag that already exists, so the ignored Enter still gets an answer.
-    if (existing) { const node = scope.current?.querySelector(`[data-tag="${CSS.escape(existing)}"]`); if (node && !reduced) animate(node, { scale: [1, 1.06, 1] }, { duration: motionTokens.duration.standard + motionTokens.duration.instant, ease: [...motionTokens.ease.inOut] }); say(`${existing} is already added`); return; }
+    if (existing) { const node = scope.current?.querySelector(`[data-tag="${CSS.escape(existing)}"]`); if (node && !reduced) animate(node, { scale: [1, 1.06, 1] }, { duration: motionTokens.duration.standard + motionTokens.duration.instant, ease: [...motionTokens.ease.inOut] }); say(duplicateHint(existing)); return; }
     // The draft is cleared so the next blur does not repeat the same limit warning.
     if (maxTags !== undefined && tags.length >= maxTags) { setDraft(""); if (limitMessage) say(limitMessage); onLimit?.(); return; }
-    update([...tags, tag]); setDraft(""); setPicked(null); say(`Added ${tag}`);
+    update([...tags, tag]); setDraft(""); setPicked(null); say(addedHint(tag));
   }
-  function remove(tag: string) { update(tags.filter(item => item !== tag)); setPicked(null); say(`Removed ${tag}`); inputRef.current?.focus(); }
+  function remove(tag: string) { update(tags.filter(item => item !== tag)); setPicked(null); say(removedHint(tag)); inputRef.current?.focus(); }
   function onKeyDown(event: KeyboardEvent<HTMLInputElement>) {
     if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     const { key, currentTarget: input } = event;
@@ -153,7 +168,7 @@ export function TagInput({ label, value, defaultValue = [], onValueChange, place
           onMouseDown={event => onTagPointer(event)} onClick={event => onTagPointer(event, tag)}
           initial={reduced ? { opacity: 0 } : { opacity: 0, scale: .9, filter: `blur(${motionTokens.blur.soft}px)` }} animate={{ opacity: 1, scale: 1, filter: "blur(0px)", transitionEnd: { filter: "none" } }}
           exit={reduced ? { opacity: 0, transition: { duration: 0 } } : { opacity: 0, scale: .9, filter: `blur(${motionTokens.blur.subtle}px)`, transition: { duration: motionTokens.duration.instant, ease: [...motionTokens.ease.standard] } }}
-          transition={reduced ? { duration: motionTokens.duration.instant } : { ...motionTokens.spring.morph, layout: move, opacity: { duration: motionTokens.duration.fast, ease: [...motionTokens.ease.enter] }, filter: { duration: motionTokens.duration.standard, ease: [...motionTokens.ease.enter] } }}><span className={styles.tagLabel}>{tag}</span><button type="button" onClick={() => remove(tag)} aria-label={`Remove ${tag}`}><Xmark width={14} height={14} aria-hidden="true" /></button></motion.span>)}</AnimatePresence>
+          transition={reduced ? { duration: motionTokens.duration.instant } : { ...motionTokens.spring.morph, layout: move, opacity: { duration: motionTokens.duration.fast, ease: [...motionTokens.ease.enter] }, filter: { duration: motionTokens.duration.standard, ease: [...motionTokens.ease.enter] } }}><span className={styles.tagLabel}>{tag}</span><button type="button" onClick={() => remove(tag)} aria-label={removeLabel(tag)}><Xmark width={14} height={14} aria-hidden="true" /></button></motion.span>)}</AnimatePresence>
         <motion.input layout={reduced ? false : "position"} transition={{ layout: move }} ref={inputRef} id={inputId} autoFocus={autoFocus} value={draft} onChange={event => { setDraft(event.currentTarget.value); setPicked(null); }} onKeyDown={onKeyDown} onBlur={() => { add(); setPicked(null); }} placeholder={tags.length ? "" : placeholder} aria-describedby={hintId} />
       </div>
     </motion.div>

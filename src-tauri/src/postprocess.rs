@@ -877,18 +877,37 @@ pub(crate) fn merge_danmaku(
                 continue;
             }
         };
-        for line in BufReader::new(file).lines() {
-            let line = match line {
-                Ok(line) => line,
+        let mut reader = BufReader::new(file);
+        let mut raw = Vec::new();
+        let mut line_no = 0u64;
+        let mut first_bad_utf8 = None;
+        let mut bad_utf8_count = 0u64;
+        loop {
+            raw.clear();
+            match reader.read_until(b'\n', &mut raw) {
+                Ok(0) => break,
+                Ok(_) => {}
                 Err(err) => {
                     warnings.push(format!("{} ({err})", track.display()));
                     break;
                 }
+            }
+            line_no += 1;
+            let line = match std::str::from_utf8(&raw) {
+                Ok(line) => line.trim(),
+                Err(_) => {
+                    // 单行坏字节只跳过这一行，不能中止该文件剩余有效弹幕。
+                    if first_bad_utf8.is_none() {
+                        first_bad_utf8 = Some(line_no);
+                    }
+                    bad_utf8_count += 1;
+                    continue;
+                }
             };
-            if line.trim().is_empty() {
+            if line.is_empty() {
                 continue;
             }
-            let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&line) else {
+            let Ok(mut value) = serde_json::from_str::<serde_json::Value>(line) else {
                 bad_line = true;
                 continue;
             };
@@ -899,6 +918,18 @@ pub(crate) fn merge_danmaku(
             value["t"] = serde_json::json!(t.saturating_add(start));
             writeln!(writer, "{value}")?;
             count += 1;
+        }
+        if let Some(line_no) = first_bad_utf8 {
+            let label =
+                crate::i18n::text("跳过非法 UTF-8 弹幕行", "skipped invalid UTF-8 chat line");
+            if bad_utf8_count > 1 {
+                warnings.push(format!(
+                    "{}:{line_no} ({label} ×{bad_utf8_count})",
+                    track.display()
+                ));
+            } else {
+                warnings.push(format!("{}:{line_no} ({label})", track.display()));
+            }
         }
         if bad_line {
             warnings.push(format!(
@@ -2309,6 +2340,41 @@ mod tests {
         let empty = dir.join("empty.mp4");
         assert!(merge_danmaku(&[], &empty).unwrap().path.is_none());
         assert!(!empty.with_extension("jsonl").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merges_danmaku_after_invalid_utf8_line_without_dropping_rest() {
+        let dir = std::env::temp_dir().join(format!("omnirec-merge-bad-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let track = dir.join("mixed.jsonl");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice("{\"t\":10,\"k\":\"chat\",\"c\":\"before\"}\n".as_bytes());
+        bytes.extend_from_slice(b"{\"t\":20,\"k\":\"chat\",\"c\":\"bad\xff\xfe\"}\n");
+        bytes.extend_from_slice("{\"t\":30,\"k\":\"chat\",\"c\":\"after\"}\n".as_bytes());
+        std::fs::write(&track, bytes).unwrap();
+        let sources = vec![DanmakuSource {
+            jsonl: Some(track.clone()),
+            duration_ms: 1_000,
+        }];
+        let out = dir.join("merged.mp4");
+        let merged = merge_danmaku(&sources, &out).unwrap();
+        let jsonl = merged.path.expect("应生成合并弹幕");
+        let text = std::fs::read_to_string(&jsonl).unwrap();
+        assert!(text.contains("before"), "坏行之前的有效行丢失：{text}");
+        assert!(text.contains("after"), "坏行之后的有效行丢失：{text}");
+        assert!(!text.contains("bad"), "非法 UTF-8 行不应写入：{text}");
+        assert_eq!(text.lines().count(), 2);
+        assert!(
+            merged
+                .warnings
+                .iter()
+                .any(|warning| warning.contains(&track.display().to_string())
+                    && warning.contains(":2")
+                    && warning.contains("UTF-8")),
+            "应记录带文件名与行号的坏行 warning：{:?}",
+            merged.warnings
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

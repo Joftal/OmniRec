@@ -1558,7 +1558,7 @@ fn parse_gift_v2(data: &Value) -> Option<DanmakuMessage> {
 ///
 /// 协议里的 url 可能是 `//i0.hdslb.com/...` 或 `http://i0.hdslb.com/...`；
 /// 统一升级成 https 后再校验，避免把任意远端地址写进录像或交给 webview 加载。
-pub(crate) fn bilibili_emote_url(raw: &str) -> Option<String> {
+pub(crate) fn bilibili_asset_url(raw: &str) -> Option<String> {
     let raw = raw.trim();
     if raw.is_empty() {
         return None;
@@ -1590,6 +1590,11 @@ pub(crate) fn bilibili_emote_url(raw: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// 兼容旧调用名；与 `bilibili_asset_url` 规则完全一致。
+pub(crate) fn bilibili_emote_url(raw: &str) -> Option<String> {
+    bilibili_asset_url(raw)
 }
 
 fn emote_dimension(value: Option<&Value>) -> u32 {
@@ -1648,7 +1653,7 @@ fn bilibili_emote_from(
     let url = options
         .get("url")
         .and_then(Value::as_str)
-        .and_then(bilibili_emote_url)?;
+        .and_then(bilibili_asset_url)?;
     let unique = options
         .get("emoticon_unique")
         .and_then(Value::as_str)
@@ -1776,32 +1781,35 @@ fn u64_at(value: &Value, path: &str) -> u64 {
 /// 这里原样透传，前端才能按 B 站原版绘制，而不是自己猜一套配色。
 fn bilibili_super_chat(data: &Value, price: u64, message: String) -> SuperChatInfo {
     let string = |path: &str| string_at(data, path);
+    let asset = |path: &str| bilibili_asset_url(&string(path)).unwrap_or_default();
     SuperChatInfo {
         price,
         message,
-        background_image: string("/background_image"),
+        background_image: asset("/background_image"),
         background_color: string("/background_color"),
         background_color_start: string("/background_color_start"),
         background_color_end: string("/background_color_end"),
         background_bottom_color: string("/background_bottom_color"),
         background_price_color: string("/background_price_color"),
-        background_icon: string("/background_icon"),
+        background_icon: asset("/background_icon"),
         message_font_color: string("/message_font_color"),
         face: {
             let face = string("/uinfo/base/face");
-            if face.is_empty() {
+            let raw = if face.is_empty() {
                 string("/user_info/face")
             } else {
                 face
-            }
+            };
+            bilibili_asset_url(&raw).unwrap_or_default()
         },
         face_frame: {
             let frame = string("/uinfo/uhead_frame/frame_img");
-            if frame.is_empty() {
+            let raw = if frame.is_empty() {
                 string("/user_info/face_frame")
             } else {
                 frame
-            }
+            };
+            bilibili_asset_url(&raw).unwrap_or_default()
         },
         name_color: {
             let color = string("/uinfo/base/name_color_str");
@@ -2378,20 +2386,42 @@ mod tests {
     #[test]
     fn rejects_emote_urls_outside_bilibili_cdn() {
         assert_eq!(
-            bilibili_emote_url("//i0.hdslb.com/bfs/live/emote.png").as_deref(),
+            bilibili_asset_url("//i0.hdslb.com/bfs/live/emote.png").as_deref(),
             Some("https://i0.hdslb.com/bfs/live/emote.png")
         );
         assert_eq!(
-            bilibili_emote_url("http://i0.hdslb.com/bfs/live/emote.png").as_deref(),
+            bilibili_asset_url("http://i0.hdslb.com/bfs/live/emote.png").as_deref(),
             Some("https://i0.hdslb.com/bfs/live/emote.png")
         );
-        assert!(bilibili_emote_url("http://evil.example/emote.png").is_none());
-        assert!(bilibili_emote_url("http://i0.hdslb.com@evil.example/emote.png").is_none());
-        assert!(bilibili_emote_url("https://evil.example/emote.png").is_none());
-        assert!(bilibili_emote_url("https://i0.hdslb.com.evil.example/emote.png").is_none());
-        assert!(bilibili_emote_url("https://evil.example#@i0.hdslb.com/emote.png").is_none());
-        assert!(bilibili_emote_url("https://i0.hdslb.com@evil.example/emote.png").is_none());
-        assert!(bilibili_emote_url("https://user@i0.hdslb.com/emote.png").is_none());
+        assert!(bilibili_asset_url("http://evil.example/emote.png").is_none());
+        assert!(bilibili_asset_url("http://i0.hdslb.com@evil.example/emote.png").is_none());
+        assert!(bilibili_asset_url("https://evil.example/emote.png").is_none());
+        assert!(bilibili_asset_url("https://i0.hdslb.com.evil.example/emote.png").is_none());
+        assert!(bilibili_asset_url("https://evil.example#@i0.hdslb.com/emote.png").is_none());
+        assert!(bilibili_asset_url("https://i0.hdslb.com@evil.example/emote.png").is_none());
+        assert!(bilibili_asset_url("https://user@i0.hdslb.com/emote.png").is_none());
+        assert!(bilibili_asset_url("javascript:alert(1)").is_none());
+        assert!(bilibili_asset_url("data:image/png;base64,AAAA").is_none());
+    }
+
+    #[test]
+    fn super_chat_asset_urls_are_whitelisted_and_upgraded() {
+        let sc = r##"{"cmd":"SUPER_CHAT_MESSAGE","data":{"message":"加油","price":"30","background_image":"http://i0.hdslb.com/bfs/live/bg.png","background_icon":"//i0.hdslb.com/bfs/live/icon.png","uinfo":{"base":{"name":"乙","face":"javascript:alert(1)"}},"uhead_frame":{"frame_img":"https://evil.example/frame.png"}}}"##;
+        let outcome = parse_frame(&danmu_packet(sc));
+        let card = outcome.messages[0]
+            .super_chat
+            .as_ref()
+            .expect("super chat style");
+        assert_eq!(
+            card.background_image,
+            "https://i0.hdslb.com/bfs/live/bg.png"
+        );
+        assert_eq!(
+            card.background_icon,
+            "https://i0.hdslb.com/bfs/live/icon.png"
+        );
+        assert_eq!(card.face, "", "javascript: 头像地址必须清空");
+        assert_eq!(card.face_frame, "", "非白名单头像框地址必须清空");
     }
 
     #[test]

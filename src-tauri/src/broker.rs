@@ -393,6 +393,28 @@ impl StreamBroker {
         tracing::debug!("账号凭据变更，已清空取流与房间信息缓存");
     }
 
+    /// 房间被移除后清理该房间在 broker 侧的全部缓存与冷却状态（F-63.3）。
+    ///
+    /// 只清目标房间的 `groups` / `infos` / `failures` / `gates`；
+    /// 在途闸门仍被请求持有时保留共享项，避免换成新锁打破互斥。
+    pub fn purge_room(&self, platform: &str, room_key: &str) {
+        let gate_key = format!("{platform}:{room_key}");
+        let mut inner = self.inner.lock().expect("broker 状态被污染");
+        inner
+            .groups
+            .retain(|key, _| !(key.platform == platform && key.room_key == room_key));
+        inner.group_inflight.retain(|key, weak| {
+            !(key.platform == platform && key.room_key == room_key) || weak.strong_count() > 0
+        });
+        inner.infos.remove(&gate_key);
+        inner
+            .info_inflight
+            .retain(|key, weak| key != &gate_key || weak.strong_count() > 0);
+        inner.gates.remove(&gate_key);
+        inner.failures.remove(&gate_key);
+        tracing::debug!(platform, room_key, "已清理房间流缓存");
+    }
+
     /// 仅清空单个平台的取流与房间信息缓存，不影响其他三个平台的预热缓存。
     pub fn clear_platform_groups(&self, platform: &str) {
         let mut inner = self.inner.lock().expect("broker 状态被污染");
@@ -815,5 +837,133 @@ mod tests {
             capped <= 600,
             "极端 retry_after 必须限制在 600s 上限内，实际={capped}"
         );
+    }
+    #[test]
+    fn purge_room_removes_only_target_room_and_keeps_held_gates() {
+        let broker = StreamBroker::new();
+        let target = RoomRef {
+            platform: "bilibili".into(),
+            room_key: "100".into(),
+            canonical_url: String::new(),
+            input: String::new(),
+        };
+        let other = RoomRef {
+            platform: "bilibili".into(),
+            room_key: "200".into(),
+            canonical_url: String::new(),
+            input: String::new(),
+        };
+        let target_key = StreamKey::new(&target, 10_000);
+        let target_high = StreamKey::new(&target, 40_000);
+        let other_key = StreamKey::new(&other, 10_000);
+        let plan = || {
+            Arc::new(StreamPlan {
+                groups: Vec::new(),
+                qualities: Vec::new(),
+            })
+        };
+        let info = || {
+            Arc::new(RoomInfo {
+                host_name: "主播".into(),
+                room_name: "房间".into(),
+                avatar_url: None,
+                cover_url: None,
+                area_name: None,
+                is_live: true,
+                started_at: Some(1),
+                online: None,
+                stable_id: None,
+                extra: serde_json::Value::Null,
+            })
+        };
+        let held_group_gate = broker.group_gate(&target_key);
+        let held_info_gate = broker.info_gate(&room_gate(&target));
+        {
+            let mut inner = broker.inner.lock().unwrap();
+            inner.groups.insert(
+                target_key.clone(),
+                Cached {
+                    at: Instant::now(),
+                    value: plan(),
+                },
+            );
+            inner.groups.insert(
+                target_high.clone(),
+                Cached {
+                    at: Instant::now(),
+                    value: plan(),
+                },
+            );
+            inner.groups.insert(
+                other_key.clone(),
+                Cached {
+                    at: Instant::now(),
+                    value: plan(),
+                },
+            );
+            inner.infos.insert(
+                room_gate(&target),
+                Cached {
+                    at: Instant::now(),
+                    value: info(),
+                },
+            );
+            inner.infos.insert(
+                room_gate(&other),
+                Cached {
+                    at: Instant::now(),
+                    value: info(),
+                },
+            );
+            inner.failures.insert(
+                room_gate(&target),
+                Failure {
+                    attempts: 1,
+                    until: Instant::now(),
+                },
+            );
+            inner.failures.insert(
+                room_gate(&other),
+                Failure {
+                    attempts: 1,
+                    until: Instant::now(),
+                },
+            );
+            inner.gates.insert(room_gate(&target), Instant::now());
+            inner.gates.insert(room_gate(&other), Instant::now());
+        }
+
+        broker.purge_room("bilibili", "100");
+        {
+            let inner = broker.inner.lock().unwrap();
+            assert!(!inner.groups.contains_key(&target_key));
+            assert!(!inner.groups.contains_key(&target_high));
+            assert!(inner.groups.contains_key(&other_key));
+            assert!(!inner.infos.contains_key(&room_gate(&target)));
+            assert!(inner.infos.contains_key(&room_gate(&other)));
+            assert!(!inner.failures.contains_key(&room_gate(&target)));
+            assert!(inner.failures.contains_key(&room_gate(&other)));
+            assert!(!inner.gates.contains_key(&room_gate(&target)));
+            assert!(inner.gates.contains_key(&room_gate(&other)));
+            assert!(inner.group_inflight.contains_key(&target_key));
+            assert!(inner.info_inflight.contains_key(&room_gate(&target)));
+        }
+        // 在途闸门仍被持有时必须复用同一把锁。
+        assert!(Arc::ptr_eq(
+            &held_group_gate,
+            &broker.group_gate(&target_key)
+        ));
+        assert!(Arc::ptr_eq(
+            &held_info_gate,
+            &broker.info_gate(&room_gate(&target))
+        ));
+
+        // 释放后再清一次：无人持有的 gate 项也要移除，不残留弱引用。
+        drop(held_group_gate);
+        drop(held_info_gate);
+        broker.purge_room("bilibili", "100");
+        let inner = broker.inner.lock().unwrap();
+        assert!(!inner.group_inflight.contains_key(&target_key));
+        assert!(!inner.info_inflight.contains_key(&room_gate(&target)));
     }
 }

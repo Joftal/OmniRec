@@ -11,6 +11,47 @@ const WEBVIEW_MARKER: &str = ".omnirec-webview";
 const WEBVIEW_MARKER_CONTENT: &[u8] = b"OmniRec WebView2 v1";
 const WEBVIEW_REMOVE_ATTEMPTS: usize = 75;
 const WEBVIEW_REMOVE_DELAY: Duration = Duration::from_millis(200);
+/// Bounded retry window for the installer's per-process WebView2 temp folder at exit.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const INSTALLER_TEMP_REMOVE_ATTEMPTS: usize = 15;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const INSTALLER_TEMP_REMOVE_DELAY: Duration = Duration::from_millis(100);
+
+/// Remove the installer's `%TEMP%\omnirec-installer-wv2-*` folder, retrying briefly
+/// while WebView2 child processes release their file handles. Immediate success and
+/// `NotFound` both return `Ok(())` without sleeping.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn remove_installer_temp_dir(path: &Path) -> io::Result<()> {
+    remove_installer_temp_dir_with(
+        path,
+        INSTALLER_TEMP_REMOVE_ATTEMPTS,
+        INSTALLER_TEMP_REMOVE_DELAY,
+        |path| fs::remove_dir_all(path),
+    )
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn remove_installer_temp_dir_with(
+    path: &Path,
+    max_attempts: usize,
+    delay: Duration,
+    mut remove: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut last = None;
+    for attempt in 0..max_attempts {
+        match remove(path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                last = Some(err);
+                if attempt + 1 < max_attempts && !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| io::Error::other("删除安装器临时目录失败")))
+}
 
 fn regular(path: &Path, directory: bool) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| {
@@ -671,6 +712,60 @@ mod tests {
         let protected = vec![normalize_compare_path(&missing_clip)];
         clean_runtime(root.path(), Some(&protected)).unwrap();
         assert!(profile.join("State").exists());
+    }
+
+    #[test]
+    fn installer_temp_cleanup_retries_transient_locks_until_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("omnirec-installer-wv2-1234");
+        fs::create_dir_all(dir.join("EBWebView")).unwrap();
+        fs::write(dir.join("EBWebView/Local State"), b"locked").unwrap();
+        let mut calls = 0;
+        remove_installer_temp_dir_with(
+            &dir,
+            INSTALLER_TEMP_REMOVE_ATTEMPTS,
+            Duration::from_millis(1),
+            |path| {
+                calls += 1;
+                if calls < 4 {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "still locked by WebView2",
+                    ))
+                } else {
+                    fs::remove_dir_all(path)
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 4);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn installer_temp_cleanup_bounds_retries_and_treats_missing_as_success() {
+        let window_ms =
+            INSTALLER_TEMP_REMOVE_ATTEMPTS as u128 * INSTALLER_TEMP_REMOVE_DELAY.as_millis();
+        assert_eq!(INSTALLER_TEMP_REMOVE_ATTEMPTS, 15);
+        assert!(window_ms >= 1_500, "retry window was {window_ms}ms");
+
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("missing");
+        remove_installer_temp_dir(&missing).unwrap();
+
+        let dir = root.path().join("locked");
+        fs::create_dir(&dir).unwrap();
+        let mut calls = 0;
+        let err = remove_installer_temp_dir_with(&dir, 5, Duration::from_millis(1), |_| {
+            calls += 1;
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "still locked",
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(calls, 5);
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[test]

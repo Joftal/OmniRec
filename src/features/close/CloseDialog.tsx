@@ -5,6 +5,7 @@ import type { ActiveTask } from "../../lib/ipc";
 import { qualityText } from "../../lib/platformText";
 
 type Props = {
+  open: boolean;
   tasks: ActiveTask[];
   armed: boolean;
   busy: boolean;
@@ -25,6 +26,7 @@ const KIND_KEY: Record<string, string> = {
 
 /// 退出被任务拦下时的提示；任务清空后同一块面板切成「可以安全退出」。
 export default function CloseDialog({
+  open,
   tasks,
   armed,
   busy,
@@ -38,7 +40,7 @@ export default function CloseDialog({
   const ready = tasks.length === 0;
 
   return (
-    <Dialog open onOpenChange={(next) => { if (!next && !busy) onDismiss(); }}>
+    <Dialog open={open} onOpenChange={(next) => { if (!next && !busy) onDismiss(); }}>
       <DialogContent
         title={ready ? t("close.readyTitle") : t("close.title")}
         description={ready ? t("close.readyBody") : t("close.body", { n: tasks.length })}

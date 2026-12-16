@@ -18,6 +18,10 @@ export interface HoldToConfirmProps extends Omit<ButtonHTMLAttributes<HTMLButton
   label: string;
   /** Shown once the hold completes, for example “Deleted”. */
   confirmedLabel?: string;
+  /** Localized screen-reader instructions; callers should pass copy in the active language. */
+  holdHint?: string;
+  /** BCP 47 locale used to format the hold duration in the default hint. */
+  locale?: string;
   /** Called once when the hold completes. */
   onConfirm: () => void;
   /** Hold length in milliseconds. */
@@ -95,7 +99,7 @@ function useLabelWidth(reduced: boolean) {
   return [width, setNode] as const;
 }
 
-export function HoldToConfirm({ label, confirmedLabel = "Done", onConfirm, duration = 1200, icon = <Trash2 strokeWidth={1.75} />, tone = "accent", confirmed, onHoldChange, className, disabled, ...props }: HoldToConfirmProps) {
+export function HoldToConfirm({ label, confirmedLabel = "Done", holdHint, locale = "en-US", onConfirm, duration = 1200, icon = <Trash2 strokeWidth={1.75} />, tone = "accent", confirmed, onHoldChange, className, disabled, ...props }: HoldToConfirmProps) {
   const reduced = useReducedMotion() ?? false;
   const hintId = useId();
   const [ownDone, setOwnDone] = useState(false);
@@ -112,7 +116,8 @@ export function HoldToConfirm({ label, confirmedLabel = "Done", onConfirm, durat
   const press = useRef<AnimationPlaybackControls | null>(null);
   const button = useRef<HTMLButtonElement>(null);
   const text = done ? confirmedLabel : label;
-  const seconds = (duration / 1000).toLocaleString("en-US", { maximumFractionDigits: 1 });
+  const seconds = (duration / 1000).toLocaleString(locale, { maximumFractionDigits: 1 });
+  const hint = holdHint ?? `Press and hold for ${seconds} seconds to confirm. With a keyboard, hold Space or Enter.`;
 
   function pressTo(pressed: boolean) {
     press.current?.stop();
@@ -201,7 +206,7 @@ export function HoldToConfirm({ label, confirmedLabel = "Done", onConfirm, durat
         <Face icon={icon} text={text} done={done} width={width} reduced={reduced} />
       </motion.span>
     </motion.button>
-    <span id={hintId} className={styles.srOnly}>{`Press and hold for ${seconds} seconds to confirm. With a keyboard, hold Space or Enter.`}</span>
+    <span id={hintId} className={styles.srOnly}>{hint}</span>
     <span className={styles.srOnly} role="status">{done ? confirmedLabel : ""}</span>
   </>;
 }

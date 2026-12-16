@@ -39,6 +39,9 @@ pub const LEAD_MS: i64 = 45_000;
 /// 尾窗给 ffmpeg `-t` 的余量：避免 `-ss` 往前贴齐关键帧或容器尾差把最后几帧截断，
 /// 同时仍对损坏文件保持上限约束。
 const TAIL_WINDOW_MARGIN_MS: i64 = 10_000;
+/// 临时目录删除失败后的有界后台重试次数与间隔（Windows 在途 HTTP 句柄释放需要一点时间）。
+const CLEANUP_RETRIES: usize = 8;
+const CLEANUP_RETRY_DELAY: Duration = Duration::from_millis(200);
 
 /// 本地回放的三个独立版本：主文件、源封装、烧录派生版。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,12 +72,66 @@ impl PlaybackVariant {
     }
 }
 
+/// 可提前回收的子进程句柄：窗口转封装（带 `-t`）几秒即可自然退出，
+/// 不等到停播就清理，避免 Unix 下长期残留 `<defunct>` 僵尸进程。
+struct ManagedChild {
+    inner: Arc<tokio::sync::Mutex<Option<Child>>>,
+}
+
+impl ManagedChild {
+    fn new(child: Child) -> Self {
+        let handle = Self {
+            inner: Arc::new(tokio::sync::Mutex::new(Some(child))),
+        };
+        handle.spawn_reaper();
+        handle
+    }
+
+    /// 轻量轮询回收自然退出的子进程；只短暂持锁，不阻塞 teardown 的停止/等待。
+    fn spawn_reaper(&self) {
+        let inner = self.inner.clone();
+        tokio::spawn(async move {
+            loop {
+                {
+                    let mut guard = inner.lock().await;
+                    let Some(child) = guard.as_mut() else {
+                        return;
+                    };
+                    match child.try_wait() {
+                        Ok(Some(_status)) => {
+                            *guard = None;
+                            return;
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            tracing::debug!(error = %err, "回收本地回放 ffmpeg 退出状态失败");
+                            *guard = None;
+                            return;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        });
+    }
+
+    /// 取走子进程所有权；若已被后台回收则返回 None，teardown 直接跳过。
+    async fn take(&self) -> Option<Child> {
+        self.inner.lock().await.take()
+    }
+
+    #[cfg(test)]
+    async fn is_reaped(&self) -> bool {
+        self.inner.lock().await.is_none()
+    }
+}
+
 struct Active {
     key: String,
     /// 该回放所属会话的媒体锁组（分割录制同组共享同一个读锁）。
     group_id: String,
     dir: PathBuf,
-    child: Child,
+    child: ManagedChild,
     /// 打开时的实际文件；转封装/二次烧录后路径可能变化，命中缓存前必须比对。
     path: PathBuf,
     duration_ms: i64,
@@ -88,7 +145,7 @@ struct Active {
 
 impl Active {
     fn contains(&self, position_ms: i64) -> bool {
-        contains(self.start_ms, self.window_ms, position_ms)
+        window_contains(self.start_ms, self.window_ms, self.duration_ms, position_ms)
     }
 }
 
@@ -140,6 +197,18 @@ impl LocalPlayer {
         let gate = Arc::new(tokio::sync::Mutex::new(()));
         gates.insert(session_id.to_string(), Arc::downgrade(&gate));
         gate
+    }
+
+    /// 当前是否有本地录像在回放或正在起播；防休眠轮询据此判断是否需要保持唤醒。
+    pub fn is_active(&self) -> bool {
+        self.active_count() > 0
+    }
+
+    /// 活跃回放数：已就绪的在放槽位 + 正在启动转封装的槽位。
+    pub fn active_count(&self) -> usize {
+        let current = self.current.lock().expect("本地回放状态被污染").len();
+        let in_flight = self.in_flight.lock().expect("本地回放在途槽位被污染").len();
+        current + in_flight
     }
 
     /// 打开一条录像的某个位置；已在放且位置落在当前窗口里就直接复用。
@@ -421,6 +490,7 @@ impl LocalPlayer {
             .group_id
             .clone()
             .unwrap_or_else(|| session.id.clone());
+        let child = ManagedChild::new(child);
         {
             let mut guard = self.current.lock().expect("本地回放状态被污染");
             guard.insert(
@@ -551,8 +621,23 @@ impl LocalPlayer {
 }
 
 /// 左闭右开的窗口判定。
+#[allow(dead_code)]
 pub fn contains(start_ms: i64, window_ms: i64, position_ms: i64) -> bool {
     position_ms >= start_ms && position_ms < start_ms + window_ms
+}
+
+/// 播放器窗口命中判定：普通窗口保持左闭右开 `[start, start+window)`；
+/// 已覆盖到片尾的尾窗右端闭合，允许精准 seek 到 `duration_ms` 时复用现有转封装。
+pub fn window_contains(start_ms: i64, window_ms: i64, duration_ms: i64, position_ms: i64) -> bool {
+    if position_ms < start_ms {
+        return false;
+    }
+    let end_ms = start_ms.saturating_add(window_ms);
+    if end_ms >= duration_ms {
+        position_ms <= end_ms
+    } else {
+        position_ms < end_ms
+    }
 }
 
 /// 算出窗口：比播放点提前 LEAD_MS，窗口长度 WINDOW_MS，末尾贴住录像结尾。
@@ -757,16 +842,73 @@ fn playback(
     }
 }
 
+/// 有界重试删除：按 `attempts` 次、间隔 `delay` 调用 `attempt`，NotFound 视为已删净。
+async fn retry_remove_dir<F, Fut>(
+    dir: &Path,
+    attempts: usize,
+    delay: Duration,
+    mut attempt: F,
+) -> std::io::Result<()>
+where
+    F: FnMut(&Path) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<()>>,
+{
+    let mut last_error = None;
+    for _ in 0..attempts {
+        tokio::time::sleep(delay).await;
+        match attempt(dir).await {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => last_error = Some(err),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| std::io::Error::other("没有执行目录清理重试")))
+}
+
+/// 立即尝试删除一次目录；成功返回。失败时在后台做有界重试，不阻塞切窗/停播响应。
+async fn cleanup_dir(dir: PathBuf, context: &'static str) {
+    match tokio::fs::remove_dir_all(&dir).await {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            tracing::debug!(
+                context,
+                dir = %dir.display(),
+                error = %err,
+                "删除临时目录失败，转后台有限重试"
+            );
+            tokio::spawn(async move {
+                let target = dir.clone();
+                let result =
+                    retry_remove_dir(&target, CLEANUP_RETRIES, CLEANUP_RETRY_DELAY, |path| {
+                        let path = path.to_path_buf();
+                        async move { tokio::fs::remove_dir_all(path).await }
+                    })
+                    .await;
+                if let Err(err) = result {
+                    tracing::debug!(
+                        context,
+                        dir = %dir.display(),
+                        error = %err,
+                        "重试删除临时目录仍失败"
+                    );
+                }
+            });
+        }
+    }
+}
+
 /// 收尾一个回放：先礼后兵，再注销 URL、删掉分片目录。
-async fn teardown(server: &StreamServer, mut active: Active) {
-    send_graceful(&mut active.child);
-    if wait_exit(&mut active.child, STOP_TIMEOUT).await.is_none() {
-        tracing::debug!(session = %active.key, timeout_secs = STOP_TIMEOUT.as_secs(), "等待本地回放 ffmpeg 退出超时，继续清理");
+async fn teardown(server: &StreamServer, active: Active) {
+    let child = active.child.take().await;
+    if let Some(mut child) = child {
+        send_graceful(&mut child);
+        if wait_exit(&mut child, STOP_TIMEOUT).await.is_none() {
+            tracing::debug!(session = %active.key, timeout_secs = STOP_TIMEOUT.as_secs(), "等待本地回放 ffmpeg 退出超时，继续清理");
+        }
     }
     server.unregister(&active.key);
-    if let Err(err) = tokio::fs::remove_dir_all(&active.dir).await {
-        tracing::debug!(session = %active.key, dir = %active.dir.display(), error = %err, "删除本地回放分片目录失败");
-    }
+    cleanup_dir(active.dir, "本地回放分片目录").await;
 }
 
 fn now_ms() -> i64 {
@@ -837,6 +979,92 @@ mod tests {
         assert!(contains(255_000, WINDOW_MS, 434_999));
         assert!(!contains(255_000, WINDOW_MS, 435_000));
         assert!(!contains(255_000, WINDOW_MS, 254_999));
+    }
+
+    #[test]
+    fn tail_window_reuses_exact_duration_while_mid_window_keeps_half_open_boundary() {
+        // 10 分钟录像：尾窗 [420_000, 600_000] 覆盖到片尾，精准 seek 到 duration_ms 应命中复用。
+        assert!(window_contains(420_000, WINDOW_MS, 600_000, 600_000));
+        assert!(window_contains(420_000, WINDOW_MS, 600_000, 599_999));
+        assert!(!window_contains(420_000, WINDOW_MS, 600_000, 419_999));
+        // 中间窗口 [255_000, 435_000) 未到片尾，右边界仍触发切窗重建。
+        assert!(window_contains(255_000, WINDOW_MS, 600_000, 434_999));
+        assert!(!window_contains(255_000, WINDOW_MS, 600_000, 435_000));
+        // 短片整窗覆盖到片尾，同样允许右端闭区间。
+        assert!(window_contains(0, 42_000, 42_000, 42_000));
+    }
+
+    #[tokio::test]
+    async fn managed_child_reaps_natural_exit_without_teardown() {
+        #[cfg(windows)]
+        let child = Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .spawn()
+            .unwrap();
+        #[cfg(unix)]
+        let child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let managed = ManagedChild::new(child);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if managed.is_reaped().await {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("自然退出的子进程应在后台被及时回收，无需等待 teardown");
+        assert!(managed.take().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn cleanup_retry_recovers_from_transient_failures_and_stays_bounded() {
+        use std::sync::atomic::AtomicUsize;
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("fragments");
+        std::fs::create_dir_all(target.join("nested")).unwrap();
+        std::fs::write(target.join("nested/seg.ts"), b"x").unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let result = retry_remove_dir(&target, CLEANUP_RETRIES, Duration::from_millis(1), {
+            let attempts = attempts.clone();
+            move |path| {
+                let path = path.to_path_buf();
+                let attempts = attempts.clone();
+                async move {
+                    let count = attempts.fetch_add(1, Ordering::SeqCst);
+                    if count < 3 {
+                        return Err(std::io::Error::other("ERROR_DIR_NOT_EMPTY"));
+                    }
+                    tokio::fs::remove_dir_all(path).await
+                }
+            }
+        })
+        .await;
+        assert!(result.is_ok(), "临时失败后应在有限重试内删净目录");
+        assert_eq!(attempts.load(Ordering::SeqCst), 4);
+        assert!(!target.exists(), "重试成功后目录应不存在");
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let bounded = tokio::time::timeout(
+            Duration::from_secs(1),
+            retry_remove_dir(&target, CLEANUP_RETRIES, Duration::from_millis(1), {
+                let attempts = attempts.clone();
+                move |_path| {
+                    let attempts = attempts.clone();
+                    async move {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        Err(std::io::Error::other("still busy"))
+                    }
+                }
+            }),
+        )
+        .await
+        .expect("重试必须有界，不能无限挂起");
+        assert!(bounded.is_err());
+        assert_eq!(attempts.load(Ordering::SeqCst), CLEANUP_RETRIES);
     }
 
     #[test]
@@ -1234,7 +1462,7 @@ mod tests {
                 key: "play-first".into(),
                 group_id: "first".into(),
                 dir: play_dir,
-                child,
+                child: ManagedChild::new(child),
                 path: PathBuf::from("/tmp/a.mp4"),
                 duration_ms: 1,
                 autorotate: false,
@@ -1258,5 +1486,58 @@ mod tests {
                 .is_ok(),
             "停止同组回放后写锁必须立即可获取"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reports_active_replay_state_for_sleep_inhibit_polling() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Db::open(&root.path().join("test.db")).unwrap();
+        db.exec_batch_for_test(
+            "INSERT INTO room (id,platform,room_key,canonical_url,host_name,title,created_at,updated_at)
+             VALUES ('r','bilibili','1','https://live.bilibili.com/1','t','t',0,0);
+             INSERT INTO record_session(id,room_id,started_at,status,file_path,file_size)
+             VALUES ('s','r',1,'finished','/tmp/s.mp4',1);",
+        )
+        .unwrap();
+        let player = LocalPlayer::new(
+            root.path().join("cache"),
+            StreamServer::start().await.unwrap(),
+        );
+        assert!(!player.is_active());
+        assert_eq!(player.active_count(), 0);
+
+        player.in_flight.lock().unwrap().insert("s:main".into());
+        assert!(player.is_active(), "有在途转封装也应视为活跃");
+        assert_eq!(player.active_count(), 1);
+        player.in_flight.lock().unwrap().clear();
+        assert!(!player.is_active(), "清空在途槽位后应恢复非活跃");
+
+        let child = Command::new("/bin/sh")
+            .args(["-c", "sleep 30"])
+            .spawn()
+            .unwrap();
+        let play_dir = root.path().join("play");
+        std::fs::create_dir_all(&play_dir).unwrap();
+        player.current.lock().unwrap().insert(
+            "s:main".into(),
+            Active {
+                key: "play-s".into(),
+                group_id: "s".into(),
+                dir: play_dir,
+                child: ManagedChild::new(child),
+                path: PathBuf::from("/tmp/s.mp4"),
+                duration_ms: 1,
+                autorotate: false,
+                start_ms: 0,
+                window_ms: 1,
+                _media: db.use_media("s").unwrap(),
+            },
+        );
+        assert!(player.is_active(), "有在放槽位应视为活跃");
+        assert_eq!(player.active_count(), 1);
+        player.stop("s").await;
+        assert!(!player.is_active());
+        assert_eq!(player.active_count(), 0);
     }
 }

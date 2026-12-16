@@ -275,6 +275,14 @@ fn export_ass_sidecars(track: &Path) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
+/// 空白字符串或纯空白路径不能变成 `PathBuf::from("")`：那会被
+/// `remove_owned_files` 判为相对路径，导致整场录像无法清理/删除。
+fn non_empty_path(path: Option<&str>) -> Option<&Path> {
+    path.map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(Path::new)
+}
+
 /// Only the original recording owns recorder sidecars and segments. A published
 /// derivative owns its exact file, regardless of what another recording calls itself.
 pub(crate) fn owned_files(
@@ -284,22 +292,21 @@ pub(crate) fn owned_files(
     // A failed registration can have appeared after the retention candidate scan.
     db.recover_burn_output(&session.id)?;
     let mut files = Vec::new();
-    let source_base = session
-        .source_path
-        .as_deref()
-        .filter(|path| !path.is_empty())
-        .map(Path::new);
+    let source_base = non_empty_path(session.source_path.as_deref());
+    let file_base = non_empty_path(session.file_path.as_deref());
     let original = match source_base {
         Some(source) if !session.source_deleted => Some(source),
-        None => session.file_path.as_deref().map(Path::new),
+        None => file_base,
         _ => None,
     };
-    files.extend(session.file_path.iter().map(std::path::PathBuf::from));
+    files.extend(file_base.map(std::path::PathBuf::from));
     files.extend(original.map(std::path::PathBuf::from));
-    files.extend(session.burn_path.iter().map(std::path::PathBuf::from));
+    files.extend(non_empty_path(session.burn_path.as_deref()).map(std::path::PathBuf::from));
     for file in db.media_files(&session.id)? {
         if file.state != "deleted" {
-            files.push(file.path.into());
+            if let Some(path) = non_empty_path(Some(file.path.as_str())) {
+                files.push(path.to_path_buf());
+            }
         }
     }
     for (path, size, sha256) in db.recovery_copies(&session.id)? {
@@ -335,9 +342,7 @@ pub(crate) fn owned_files(
         );
         files.extend(crate::segment::collect_parts(path));
     }
-    if let Some(track) = session
-        .danmaku_path
-        .as_deref()
+    if let Some(track) = non_empty_path(session.danmaku_path.as_deref())
         .map(std::path::PathBuf::from)
         .or_else(|| source_base.or(original).map(|p| p.with_extension("jsonl")))
     {
@@ -823,5 +828,46 @@ mod tests {
             files.contains(&lock),
             "删除/清理场次时必须一并清理 split.json.lock"
         );
+    }
+
+    #[test]
+    fn owned_files_skips_blank_paths_without_blocking_cleanup() {
+        let db = Db::open(Path::new(":memory:")).expect("内存库");
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let source = dir.path().join("valid-source.flv");
+        let track = dir.path().join("valid-source.jsonl");
+        let main = dir.path().join("valid-main.mp4");
+        for path in [&source, &track, &main] {
+            std::fs::write(path, b"x").expect("写测试文件失败");
+        }
+        let sql_path = |path: &Path| path.to_string_lossy().replace('\'', "''");
+        db.exec_batch_for_test(&format!(
+            "INSERT INTO room (id, platform, room_key, canonical_url, host_name, title, created_at, updated_at)
+             VALUES ('r', 'bilibili', '1', 'fixture', 'host', 'title', 0, 0);
+             INSERT INTO record_session (id, room_id, started_at, status, file_path, file_size, source_path, post_mode, post_state, burn_path, danmaku_path)
+             VALUES ('s', 'r', 1, 'finished', '', 1, '{}', 'source', 'done', '', '   ');
+             INSERT INTO media_file (session_id, path, role, size, state, created_at)
+             VALUES ('s', '', 'derived', 0, 'present', 0),
+                    ('s', '   ', 'derived', 0, 'present', 0),
+                    ('s', '{}', 'derived', 1, 'present', 0);",
+            sql_path(&source),
+            sql_path(&main),
+        ))
+        .expect("播种失败");
+
+        let session = db.get_session("s").expect("查询失败").expect("会话存在");
+        let files = owned_files(&db, &session).expect("收集文件清单");
+        assert!(
+            files
+                .iter()
+                .all(|path| !path.as_os_str().is_empty() && path.is_absolute()),
+            "不应产生空路径或相对旁挂路径：{files:?}"
+        );
+        assert!(files.contains(&source), "有效源母带应进入清理清单");
+        assert!(files.contains(&main), "有效登记派生文件应进入清理清单");
+        assert!(files.contains(&track), "有效派生的弹幕侧车应进入清理清单");
+        let removed = remove_owned_files(&files).expect("空串路径不应阻断正常删除");
+        assert!(removed > 0);
+        assert!(!source.exists() && !track.exists() && !main.exists());
     }
 }

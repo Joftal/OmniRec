@@ -101,6 +101,7 @@ const SplitStage = forwardRef<SplitStageHandle, Props>(function SplitStage(
     event: React.PointerEvent<HTMLDivElement>,
     divider: Divider,
   ) => {
+    if (event.button !== 0) return;
     event.preventDefault();
     event.stopPropagation();
     event.currentTarget.setPointerCapture(event.pointerId);

@@ -77,6 +77,8 @@ struct Schedule {
     inflight: bool,
     /// 当前 next_at 是不是退避算出来的（退避不跟随间隔设置收缩）。
     backoff: bool,
+    /// 关闭自动检测期间遗留的排期；恢复后按新间隔重新散开，避免同一拍齐发（F-63.1）。
+    paused: bool,
     /// 算出当前 next_at 时用的基础间隔（秒）。用来识别「用户把间隔调小了」，
     /// 不能拿 next_at 和 now+interval 直接比：成功排期里带着 +10% 抖动，
     /// 正抖动会让长间隔每次都被误判成「旧排期太远」而被重置（G7）。
@@ -95,6 +97,7 @@ impl Default for Schedule {
             error_count: 0,
             inflight: false,
             backoff: false,
+            paused: false,
             interval_secs: 0,
             last_checked_at: None,
             last_outcome: None,
@@ -190,6 +193,44 @@ pub type MonitorStatusMap = Arc<Mutex<HashMap<String, omnirec_ipc::MonitorStatus
 /// 照样得等完（H8）。
 fn needs_reschedule(entry: &Schedule, base: i64, now: Instant) -> bool {
     base > 0 && base < entry.interval_secs && entry.next_at > now
+}
+
+/// 关闭自动检测（`base <= 0`）时标记非在途排期为暂停遗留；
+/// 在途条目保持原样，结果仍照常回收（F4）。
+fn mark_paused_schedule(schedule: &mut HashMap<String, Schedule>) {
+    for entry in schedule.values_mut() {
+        if !entry.inflight {
+            entry.paused = true;
+        }
+    }
+}
+
+/// 恢复到 `base > 0` 后重新散开暂停遗留或休眠过久的排期，避免同一拍齐发（F-63.1）。
+///
+/// 退避条目未过期时继续遵守退避；从暂停恢复或已过期的排期（含退避）按
+/// `spread(&room.id, base)` 均匀散落到 `[now, now + base)`。
+fn resume_schedule(schedule: &mut HashMap<String, Schedule>, base: i64, now: Instant) {
+    if base <= 0 {
+        return;
+    }
+    let base_dur = Duration::from_secs(base as u64);
+    for (id, entry) in schedule.iter_mut() {
+        // 仍在途的请求会自己回传结果并更新排期，不要替它清掉或重排。
+        if entry.inflight {
+            continue;
+        }
+        let overdue = now.saturating_duration_since(entry.next_at);
+        // 只有暂停遗留或明显过期超过一个完整 base 周期（休眠唤醒）才重排；
+        // 正常到期的退避房间（overdue 0..1s）必须保留原时刻，让 tick 准点重试。
+        if entry.paused || overdue > base_dur {
+            let first = now + Duration::from_secs(spread(id, base) as u64);
+            entry.grid_at = first;
+            entry.next_at = first;
+            entry.interval_secs = base;
+            entry.backoff = false;
+            entry.paused = false;
+        }
+    }
 }
 
 /// 一次检测的结果分类，决定下一拍怎么排期。
@@ -512,6 +553,7 @@ fn apply(
 ) {
     let now = Instant::now();
     entry.inflight = false;
+    entry.paused = false;
     entry.interval_secs = base.as_secs() as i64;
     entry.last_checked_at = Some(crate::db::now_ts());
     entry.last_outcome = Some(match outcome {
@@ -783,6 +825,7 @@ fn tick(
         // 关闭自动检测时丢掉所有批量节奏；重新开启后按新间隔重新散开，
         // 不沿用关闭前的旧拍点。在途批量仍会回传，inflight 标记照常清。
         // 同时清掉内存关注快照，避免关闭/重开或登出后残留过期数据。
+        mark_paused_schedule(schedule);
         for state in batches.values_mut() {
             state.interval = None;
             state.at = None;
@@ -799,6 +842,7 @@ fn tick(
     schedule.retain(|id, _| alive.contains(id.as_str()));
 
     let now = Instant::now();
+    resume_schedule(schedule, base, now);
     let douyu_ready = douyu_batch_ready(crate::credential::is_ok("douyu"));
     let douyin_ready = douyin_batch_ready(crate::credential::is_ok("douyin"));
     let huya_ready = huya_batch_ready(crate::credential::is_ok("huya"));
@@ -927,11 +971,13 @@ fn tick(
                 entry.grid_at = first;
                 entry.next_at = first;
                 entry.backoff = false;
+                entry.paused = false;
                 entry.interval_secs = base;
             } else {
                 let first = now + Duration::from_secs(spread(&room.id, base) as u64);
                 entry.grid_at = first;
                 entry.next_at = first;
+                entry.paused = false;
                 entry.interval_secs = base;
             }
         }
@@ -2650,6 +2696,16 @@ async fn run_room_action(
                 return;
             }
             if let Err(err) = recorder.start_checked(app, broker, &fresh_room).await {
+                // 用户刚手动停录或关闭自动录制：是正常操作，不该写房间行错误或弹 WARN（F-63.2）。
+                if crate::recorder::auto_start_stopped(&err) {
+                    tracing::debug!(
+                        room = %fresh_room.host_name,
+                        room_id = %fresh_room.id,
+                        %err,
+                        "自动开录已按用户操作取消"
+                    );
+                    return;
+                }
                 // 自动开录可能每个检测周期失败一次：只在原因变化时告警 + 推送，
                 // 否则间隔 10 秒就是每 10 秒一条 WARN（C7）。
                 let message = err.localized_message();
@@ -4229,5 +4285,189 @@ mod tests {
         assert!(s.inflight);
         apply("rm-b6", &mut s, Outcome::Ok, secs(30), secs(120), true);
         assert!(!s.inflight);
+    }
+    #[test]
+    fn resume_from_pause_respreads_schedules_instead_of_bursting() {
+        for (resume_base, label) in [(30i64, "same"), (60i64, "larger")] {
+            let start = Instant::now();
+            let mut schedule: HashMap<String, Schedule> = ["r1", "r2", "r3", "r4"]
+                .iter()
+                .map(|id| {
+                    (
+                        id.to_string(),
+                        Schedule {
+                            grid_at: start,
+                            next_at: start,
+                            interval_secs: 30,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect();
+            // base = 0 一拍：全部非在途条目标记为暂停遗留。
+            mark_paused_schedule(&mut schedule);
+            assert!(schedule.values().all(|entry| entry.paused));
+            let resumed_at = start + Duration::from_secs(125);
+            resume_schedule(&mut schedule, resume_base, resumed_at);
+            let mut offsets = HashSet::new();
+            for (id, entry) in &schedule {
+                let offset = entry.next_at.saturating_duration_since(resumed_at);
+                assert!(
+                    offset < Duration::from_secs(resume_base as u64),
+                    "{label} {id} 应散落在 [now, now+base) 内，实际 {offset:?}"
+                );
+                assert_eq!(entry.grid_at, entry.next_at);
+                assert_eq!(entry.interval_secs, resume_base);
+                assert!(!entry.paused && !entry.backoff);
+                offsets.insert(offset);
+            }
+            assert!(
+                offsets.len() > 1,
+                "{label} 单查房不应全部落在同一拍：{offsets:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pause_keeps_inflight_entries_and_resume_does_not_drop_them() {
+        let start = Instant::now();
+        let mut schedule: HashMap<String, Schedule> = HashMap::new();
+        schedule.insert(
+            "idle".into(),
+            Schedule {
+                grid_at: start,
+                next_at: start,
+                interval_secs: 30,
+                ..Default::default()
+            },
+        );
+        schedule.insert(
+            "inflight".into(),
+            Schedule {
+                grid_at: start,
+                next_at: start,
+                interval_secs: 30,
+                inflight: true,
+                ..Default::default()
+            },
+        );
+        mark_paused_schedule(&mut schedule);
+        assert!(schedule["idle"].paused);
+        assert!(!schedule["inflight"].paused);
+        assert!(schedule["inflight"].inflight);
+        let resumed_at = start + Duration::from_secs(125);
+        resume_schedule(&mut schedule, 30, resumed_at);
+        assert!(
+            schedule.contains_key("inflight"),
+            "在途排期不能在恢复时被丢掉"
+        );
+        assert!(schedule["inflight"].inflight);
+        assert_eq!(
+            schedule["inflight"].next_at, start,
+            "在途条目由结果回收更新，恢复阶段不应重排"
+        );
+        assert!(!schedule["idle"].paused);
+        assert!(schedule["idle"].next_at >= resumed_at);
+    }
+
+    #[test]
+    fn resume_only_respreads_clearly_stale_or_expired_entries() {
+        let now = Instant::now();
+        let mut schedule: HashMap<String, Schedule> = HashMap::new();
+        schedule.insert(
+            "due".into(),
+            Schedule {
+                grid_at: now - Duration::from_secs(2),
+                next_at: now - Duration::from_secs(2),
+                interval_secs: 30,
+                ..Default::default()
+            },
+        );
+        schedule.insert(
+            "sleep".into(),
+            Schedule {
+                grid_at: now - Duration::from_secs(100),
+                next_at: now - Duration::from_secs(100),
+                interval_secs: 30,
+                ..Default::default()
+            },
+        );
+        let expiring_at = now - Duration::from_millis(500);
+        schedule.insert(
+            "backoff_expired".into(),
+            Schedule {
+                grid_at: expiring_at,
+                next_at: expiring_at,
+                interval_secs: 30,
+                backoff: true,
+                ..Default::default()
+            },
+        );
+        let paused_at = now - Duration::from_secs(1);
+        schedule.insert(
+            "paused".into(),
+            Schedule {
+                grid_at: paused_at,
+                next_at: paused_at,
+                interval_secs: 30,
+                paused: true,
+                ..Default::default()
+            },
+        );
+        let stale_backoff_at = now - Duration::from_secs(100);
+        schedule.insert(
+            "stale_backoff".into(),
+            Schedule {
+                grid_at: stale_backoff_at,
+                next_at: stale_backoff_at,
+                interval_secs: 30,
+                backoff: true,
+                ..Default::default()
+            },
+        );
+        schedule.insert(
+            "backoff".into(),
+            Schedule {
+                grid_at: now + Duration::from_secs(20),
+                next_at: now + Duration::from_secs(20),
+                interval_secs: 30,
+                backoff: true,
+                ..Default::default()
+            },
+        );
+        resume_schedule(&mut schedule, 30, now);
+        assert_eq!(
+            schedule["due"].next_at,
+            now - Duration::from_secs(2),
+            "正常到期 1 秒内的房间应照常在本拍检测"
+        );
+        assert_eq!(
+            schedule["backoff_expired"].next_at, expiring_at,
+            "刚到期（overdue 0..1s）的退避房间不能被推后一整轮"
+        );
+        assert!(schedule["backoff_expired"].backoff);
+        assert!(
+            schedule["sleep"].next_at >= now
+                && schedule["sleep"].next_at < now + Duration::from_secs(30),
+            "休眠过久的排期应重新散开"
+        );
+        assert!(
+            schedule["stale_backoff"].next_at >= now
+                && schedule["stale_backoff"].next_at < now + Duration::from_secs(30),
+            "过期超过完整 base 的退避房间应重新散开"
+        );
+        assert!(!schedule["stale_backoff"].backoff);
+        assert!(
+            schedule["paused"].next_at >= now
+                && schedule["paused"].next_at < now + Duration::from_secs(30),
+            "暂停恢复的排期应重新散开"
+        );
+        assert!(!schedule["paused"].paused);
+        assert_eq!(
+            schedule["backoff"].next_at,
+            now + Duration::from_secs(20),
+            "未过期退避继续遵守退避"
+        );
+        assert!(schedule["backoff"].backoff);
     }
 }

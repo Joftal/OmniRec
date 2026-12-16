@@ -86,6 +86,11 @@ export default function InlineTags({ room }: { room: RoomRecord }) {
           limitMessage={tagLimit}
           onLimit={warnTagLimit}
           placeholder={t("monitor.addTag")}
+          formatRemoveLabel={(tag) => t("monitor.tagRemove", { tag })}
+          formatSelectedHint={(tag) => t("monitor.tagSelectedHint", { tag })}
+          formatDuplicateHint={(tag) => t("monitor.tagDuplicateHint", { tag })}
+          formatAddedHint={(tag) => t("monitor.tagAddedHint", { tag })}
+          formatRemovedHint={(tag) => t("monitor.tagRemovedHint", { tag })}
           compact
           autoFocus
         />

@@ -80,50 +80,7 @@ impl PlatformAdapter for HuyaAdapter {
             )));
         }
 
-        let banned = body.contains("该主播涉嫌违规");
-        let nick = field(&body, "nick")
-            .map(unescape)
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| format!("主播 {}", room.room_key));
-        let introduction = field(&body, "introduction")
-            .map(unescape)
-            .filter(|text| !text.is_empty());
-        let room_name = field(&body, "roomName")
-            .map(unescape)
-            .filter(|text| !text.is_empty())
-            .or_else(|| introduction.clone())
-            .unwrap_or_default();
-
-        let is_on = parse_is_on(&body);
-        let replay = parse_is_replay(&body);
-        let started_at = number_field::<i64>(&body, "startTime").filter(|value| *value > 0);
-        let online = number_field::<u64>(&body, "totalCount");
-
-        Ok(RoomInfo {
-            host_name: nick,
-            room_name: if banned {
-                "该主播涉嫌违规，正在整改中".to_string()
-            } else {
-                room_name
-            },
-            avatar_url: field(&body, "avatar180").map(unescape),
-            cover_url: field(&body, "screenshot").map(unescape),
-            area_name: field(&body, "gameFullName").map(unescape),
-            // 封禁房间返回「未开播」而不是错误，避免监控每轮都重试（docs/07 §5.5）。
-            // 重播房间的 `isOn` 仍是 true，但 `is_replay=1`；按未开播处理，
-            // 否则会把一段回放当成直播去录制，且回放源不提供 4K。
-            is_live: is_on && !banned && !replay,
-            started_at,
-            online,
-            // 用页面里的数字房号做稳定 ID：别名（如 lpl）和数字房号
-            // 是同一个直播间，添加/导入时必须归一到同一行。
-            stable_id: stable_room_id(&body),
-            extra: serde_json::json!({
-                "roomKey": room.room_key,
-                "banned": banned,
-                "replay": replay,
-            }),
-        })
+        Ok(parse_room_info_body(&body, &room.room_key))
     }
 
     async fn stream_plan(&self, room: &RoomRef, qn: u32) -> Result<StreamPlan, PlatformError> {
@@ -239,6 +196,61 @@ impl PlatformAdapter for HuyaAdapter {
         let qualities = quality_options(&stream, availability_cap);
 
         Ok(StreamPlan { groups, qualities })
+    }
+}
+
+/// 从房间页正文解析 RoomInfo；未开播（含封禁、重播）时不能带上一场的旧开播时间与在线人数。
+fn parse_room_info_body(body: &str, room_key: &str) -> RoomInfo {
+    let banned = body.contains("该主播涉嫌违规");
+    let nick = field(body, "nick")
+        .map(unescape)
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| format!("主播 {room_key}"));
+    let introduction = field(body, "introduction")
+        .map(unescape)
+        .filter(|text| !text.is_empty());
+    let room_name = field(body, "roomName")
+        .map(unescape)
+        .filter(|text| !text.is_empty())
+        .or_else(|| introduction.clone())
+        .unwrap_or_default();
+
+    let is_on = parse_is_on(body);
+    let replay = parse_is_replay(body);
+    // 封禁房间返回「未开播」而不是错误，避免监控每轮都重试（docs/07 §5.5）。
+    // 重播房间的 `isOn` 仍是 true，但 `is_replay=1`；按未开播处理，
+    // 否则会把一段回放当成直播去录制，且回放源不提供 4K。
+    let is_live = is_on && !banned && !replay;
+    let started_at = is_live
+        .then(|| number_field::<i64>(body, "startTime").filter(|value| *value > 0))
+        .flatten();
+    let online = if is_live {
+        number_field::<u64>(body, "totalCount")
+    } else {
+        Some(0)
+    };
+
+    RoomInfo {
+        host_name: nick,
+        room_name: if banned {
+            "该主播涉嫌违规，正在整改中".to_string()
+        } else {
+            room_name
+        },
+        avatar_url: field(body, "avatar180").map(unescape),
+        cover_url: field(body, "screenshot").map(unescape),
+        area_name: field(body, "gameFullName").map(unescape),
+        is_live,
+        started_at,
+        online,
+        // 用页面里的数字房号做稳定 ID：别名（如 lpl）和数字房号
+        // 是同一个直播间，添加/导入时必须归一到同一行。
+        stable_id: stable_room_id(body),
+        extra: serde_json::json!({
+            "roomKey": room_key,
+            "banned": banned,
+            "replay": replay,
+        }),
     }
 }
 
@@ -1188,6 +1200,33 @@ mod tests {
             Some(42)
         );
         assert_eq!(number_field::<u64>(body, "missing"), None);
+    }
+
+    #[test]
+    fn offline_and_replay_rooms_drop_stale_start_time_and_online() {
+        let offline = r#"{"nick":"主播","roomName":"标题","isOn":false,"startTime":1793092036,"totalCount":12345,"profileRoom":660000}"#;
+        let info = parse_room_info_body(offline, "660000");
+        assert!(!info.is_live);
+        assert_eq!(info.started_at, None, "离线房间不能带上一场的旧开播时间");
+        assert_eq!(info.online, Some(0), "离线房间在线人数应归零");
+
+        let replay = r#"{"nick":"主播","roomName":"重播","isOn":true,"is_replay":"1","startTime":1793092036,"totalCount":12345,"profileRoom":660000}"#;
+        let info = parse_room_info_body(replay, "660000");
+        assert!(!info.is_live);
+        assert_eq!(info.started_at, None, "重播房间不能带上一场的旧开播时间");
+        assert_eq!(info.online, Some(0), "重播房间在线人数应归零");
+
+        let banned = r#"该主播涉嫌违规 {"nick":"主播","roomName":"标题","isOn":true,"startTime":1793092036,"totalCount":12345}"#;
+        let info = parse_room_info_body(banned, "660000");
+        assert!(!info.is_live);
+        assert_eq!(info.started_at, None);
+        assert_eq!(info.online, Some(0));
+
+        let live = r#"{"nick":"主播","roomName":"标题","isOn":true,"startTime":1793092036,"totalCount":12345,"profileRoom":660000}"#;
+        let info = parse_room_info_body(live, "660000");
+        assert!(info.is_live);
+        assert_eq!(info.started_at, Some(1793092036));
+        assert_eq!(info.online, Some(12345));
     }
 
     #[test]

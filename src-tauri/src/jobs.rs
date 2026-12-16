@@ -162,13 +162,14 @@ impl Jobs {
         room_id: Option<String>,
     ) {
         let title = title.into();
-        let exists = self
-            .inner
-            .lock()
-            .map(|guard| guard.iter().any(|job| job.id == id))
-            .unwrap_or(false);
-        if exists {
-            return;
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(job) = guard.iter_mut().find(|job| job.id == id) {
+                if job.title != title {
+                    tracing::debug!(id, old = %job.title, new = %title, "外部任务重复登记，刷新标题");
+                    job.title = title;
+                }
+                return;
+            }
         }
         self.insert(
             Job {
@@ -529,6 +530,44 @@ mod tests {
         assert_eq!(jobs.board(10).running[0].percent, 42);
         jobs.finish_external("manual:s1", "done", None);
         assert!(jobs.list().is_empty());
+    }
+
+    #[test]
+    fn repeated_external_start_refreshes_title_without_duplicate_entry() {
+        let jobs = Jobs::new();
+        jobs.start_external(
+            "manual:s1",
+            "remux",
+            "旧标题",
+            None,
+            Some("s1".into()),
+            None,
+        );
+        jobs.start_external(
+            "manual:s1",
+            "remux",
+            "新标题",
+            None,
+            Some("s1".into()),
+            None,
+        );
+        let list = jobs.list();
+        assert_eq!(list.len(), 1, "重复调用不能新增重复条目");
+        assert_eq!(list[0].title, "新标题");
+        let running = jobs.running_records();
+        assert_eq!(running.len(), 1);
+        assert_eq!(running[0].title, "新标题");
+
+        jobs.start_external(
+            "manual:s1",
+            "remux",
+            "新标题",
+            None,
+            Some("s1".into()),
+            None,
+        );
+        assert_eq!(jobs.list().len(), 1);
+        assert_eq!(jobs.list()[0].title, "新标题");
     }
 
     #[test]

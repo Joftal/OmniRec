@@ -797,7 +797,7 @@ function DetailDrawer({
         <div className="flex items-start justify-between gap-3 border-b border-line px-5 py-4">
           <div className="min-w-0">
             <div className="font-mono text-meta uppercase tracking-[0.14em] text-faint">
-              run · {stateLabel(t, run.state)}
+              {t("tasks.runState", { state: stateLabel(t, run.state) })}
             </div>
             <h2 className="mt-1 truncate text-heading font-semibold text-ink">
               {run.room?.hostName || run.room?.title || t("tasks.detailNoRoom")}

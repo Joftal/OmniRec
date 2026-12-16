@@ -514,18 +514,22 @@ async fn get_text_fetched(
     Ok((body, date))
 }
 
-/// 以表单 POST 并解析 JSON（斗鱼 getH5PlayV1 走这条路）。
+/// 以表单 POST 并解析 JSON。
+///
+/// 公共助手不硬编码任何平台的 Origin；需要携带 Origin 的调用方显式传入
+/// `origin`（例如斗鱼 getH5PlayV1 传 `https://www.douyu.com`）。
 pub async fn post_form_json<T: DeserializeOwned>(
     url: &str,
     referer: &str,
+    origin: Option<&str>,
     form: &[(&str, String)],
     extra_headers: &[(&str, &str)],
 ) -> Result<Fetched<T>, PlatformError> {
-    let mut request = client()
-        .post(url)
-        .header("Referer", referer)
-        .header("Origin", "https://www.douyu.com")
-        .form(form);
+    let mut request = client().post(url).header("Referer", referer);
+    if let Some(origin) = origin {
+        request = request.header("Origin", origin);
+    }
+    let mut request = request.form(form);
     for (name, value) in extra_headers {
         request = request.header(*name, *value);
     }
@@ -582,7 +586,7 @@ pub async fn post_octets(
 
 /// 表单 POST，显式指定 Origin/Cookie，并读回 Set-Cookie（B 站 Cookie 续期走这条路）。
 ///
-/// 与 post_form_json 的区别：不硬编码斗鱼的 Origin，也不依赖全局凭据注入；
+/// 与 post_form_json 的区别：不需要先单独传 Origin/Cookie 参数，返回值带 Set-Cookie；
 /// 续期必须用调用方刚刚轮换出来的 Cookie，不能被内存里的旧值覆盖。
 pub async fn post_form_json_with_headers<T: DeserializeOwned>(
     url: &str,
@@ -790,5 +794,69 @@ mod tests {
         .expect_err("超限流式分块应返回错误");
         assert!(err.to_string().contains("超过上限"), "{err}");
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn post_form_json_only_sends_explicit_origin() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn capture_request(origin: Option<&str>) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf);
+                    if let Some(head_end) = text.find("\r\n\r\n") {
+                        let content_length = text[..head_end]
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= head_end + 4 + content_length {
+                            break;
+                        }
+                    }
+                }
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .await;
+                String::from_utf8_lossy(&buf).into_owned()
+            });
+            let url = format!("http://127.0.0.1:{}/form", addr.port());
+            let form = vec![("a", "b".to_string())];
+            let _: super::Fetched<serde_json::Value> =
+                super::post_form_json(&url, "https://example.com/", origin, &form, &[])
+                    .await
+                    .expect("本地表单 POST 应成功");
+            server.await.unwrap()
+        }
+
+        let plain = capture_request(None).await.to_ascii_lowercase();
+        assert!(
+            !plain.contains("\r\norigin:") && !plain.starts_with("origin:"),
+            "普通 post_form_json 不应自带斗鱼 Origin：{plain}"
+        );
+        let with_origin = capture_request(Some("https://www.douyu.com"))
+            .await
+            .to_ascii_lowercase();
+        assert!(
+            with_origin.contains("\r\norigin: https://www.douyu.com"),
+            "显式传入的 Origin 必须保留：{with_origin}"
+        );
     }
 }

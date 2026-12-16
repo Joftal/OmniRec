@@ -43,8 +43,8 @@ pub async fn app_info(state: State<'_, AppState>) -> Result<AppInfo, AppError> {
 pub fn app_open_data_dir(state: State<'_, AppState>) -> Result<(), AppError> {
     let dir = std::path::PathBuf::from(&state.info.data_dir);
     std::fs::create_dir_all(&dir)
-        .map_err(|err| AppError::Internal(format!("无法访问数据目录：{err}")))?;
-    open_directory(&dir)
+        .map_err(|err| open_directory_error("数据目录", "data directory", err))?;
+    open_directory(&dir, "数据目录", "data directory")
 }
 
 /// 多源检查新版本并拉取近期更新日志（jsDelivr CDN -> GitHub Pages -> GitHub API）。
@@ -169,6 +169,12 @@ fn canonical_reference(reference: &RoomRef, info: &RoomInfo) -> RoomRef {
 }
 
 /// 添加房间：先解析稳定 ID，再查重；同一直播间只保留一条记录。
+/// 新增房间时是否立即自动开录：除了开播与自动录制开关，还必须遵守该房间
+/// 之前保存的标题包含/排除规则（F-60，软删重加也不能绕过）。
+fn room_auto_start_on_add(room: &RoomRecord) -> bool {
+    room.is_live && room.auto_record && crate::monitor::auto_record_allowed(room, &room.title)
+}
+
 #[tauri::command]
 pub async fn room_add(
     app: AppHandle,
@@ -312,8 +318,14 @@ pub async fn room_add(
     );
     let _ = app.emit(EVENT_ROOMS_CHANGED, ());
 
-    if room.is_live && room.auto_record {
-        if let Err(err) = state.recorder.start(&app, &state.broker, &room).await {
+    if room_auto_start_on_add(&room) {
+        // 走 start_checked：拿锁后重新读库复查移除/暂停/自动录制与失败冷却，
+        // 与监控路径完全同构。
+        if let Err(err) = state
+            .recorder
+            .start_checked(&app, &state.broker, &room)
+            .await
+        {
             tracing::warn!(target: "omnirec_lib::commands", room_id = %room.id, error = %err, "添加房间后自动开录失败");
             state.recorder.set_error(&room.id, err.localized_message());
         }
@@ -1188,6 +1200,29 @@ fn import_rooms_batch(
         started,
     })
 }
+fn room_broker_target(
+    db: &crate::db::Db,
+    room_id: &str,
+) -> Result<Option<(String, String)>, AppError> {
+    Ok(db
+        .get_room(room_id)?
+        .map(|room| (room.platform, room.room_key)))
+}
+
+/// 房间移除后清理录制侧与 broker 侧的内存缓存（F-63.3）。
+/// 目标 `(platform, room_key)` 必须在软删前读取，避免清理时已经丢失定位信息。
+fn purge_removed_room(
+    recorder: &crate::recorder::Recorder,
+    broker: &crate::broker::StreamBroker,
+    room_id: &str,
+    target: Option<&(String, String)>,
+) {
+    recorder.purge_room_state(room_id);
+    if let Some((platform, room_key)) = target {
+        broker.purge_room(platform, room_key);
+    }
+}
+
 #[tauri::command]
 pub async fn room_remove(
     app: AppHandle,
@@ -1195,6 +1230,8 @@ pub async fn room_remove(
     id: String,
 ) -> Result<(), AppError> {
     tracing::info!(target: "omnirec_lib::commands", room_id = %id, "移除房间");
+    // 先记下 broker 清理所需的平台/房间键；mark_room_removed 之后房间行已被软删。
+    let target = room_broker_target(&state.db, &id)?;
     // 先使正在取流或排队的旧开录失效。已实际启动的录制再走正常停录收尾。
     let follow_removed = state.recorder.mark_room_removed(&id).await?;
     if state.recorder.is_recording(&id) {
@@ -1203,6 +1240,7 @@ pub async fn room_remove(
         }
     }
     state.view.close_room(&app, &id).await;
+    purge_removed_room(&state.recorder, &state.broker, &id, target.as_ref());
     // 停止录制会顺手打上「手动停录」标记；房间都移除了，别让它跨到下次重新添加。
     state.recorder.resume_auto(&id);
     // 关注池项一起删掉：只解绑会让池扫描把刚移除的房间重新转正。
@@ -1573,7 +1611,7 @@ pub async fn sessions_list(
         offset.unwrap_or(0) as usize,
     )?;
     for session in &mut sessions {
-        crate::i18n::localize_burn_message("burn", &mut session.burn_error);
+        crate::i18n::localize_task_message(&mut session.burn_error);
     }
     Ok(sessions)
 }
@@ -2255,7 +2293,7 @@ pub async fn finalize_retry(
             Ok(())
         }
         Err(err) => {
-            job.finish("failed", Some(&err.to_string()));
+            job.finish("failed", Some(&err.localized_message()));
             Err(err)
         }
     }
@@ -2972,7 +3010,7 @@ async fn run_merge_with_cancel(
     } else {
         match &result {
             Ok(merged) => job.finish("done", merged.warning.as_deref()),
-            Err(e) => job.finish("failed", Some(&e.to_string())),
+            Err(e) => job.finish("failed", Some(&e.localized_message())),
         }
     }
     // 不要在 drop(lock) 后立即 unlink 锁文件：Unix flock 绑定在 inode 上，
@@ -4228,6 +4266,132 @@ mod tests {
         let db = crate::db::Db::open(Path::new(":memory:")).unwrap();
         db.exec_batch_for_test("INSERT INTO room (id,platform,room_key,canonical_url,host_name,title,created_at,updated_at) VALUES ('room','bilibili','1','test','','',1,1)").unwrap();
         db
+    }
+
+    fn filtered_room(title: &str, include: Option<&str>, exclude: Option<&str>) -> RoomRecord {
+        RoomRecord {
+            id: "room".into(),
+            platform: "bilibili".into(),
+            room_key: "100".into(),
+            canonical_url: "https://live.bilibili.com/100".into(),
+            title: title.into(),
+            host_name: "主播".into(),
+            avatar_url: None,
+            cover_url: None,
+            area_name: None,
+            is_live: true,
+            started_at: Some(1),
+            online: None,
+            auto_record: true,
+            monitor_paused: false,
+            record_qn: 0,
+            view_qn: 0,
+            record_line: None,
+            last_checked_at: None,
+            last_session_id: None,
+            last_session_started_at: None,
+            last_session_duration_ms: 0,
+            last_session_status: None,
+            last_session_reason: None,
+            last_session_file_size: 0,
+            last_session_quality: None,
+            note: String::new(),
+            tags: String::new(),
+            title_include: include.map(str::to_string),
+            title_exclude: exclude.map(str::to_string),
+            split_max_duration_sec: None,
+            split_max_size_mb: None,
+            notify_live: None,
+            notify_error: None,
+            created_at: 1,
+            updated_at: 1,
+            platform_uid: None,
+            batch_follow: false,
+            internal_room_id: None,
+            removed_at: None,
+        }
+    }
+
+    #[test]
+    fn room_add_restoration_respects_stored_title_filters() {
+        let db = crate::db::Db::open(Path::new(":memory:")).unwrap();
+        db.exec_batch_for_test(
+            "INSERT INTO room (id, platform, room_key, canonical_url, title, host_name,
+                               is_live, auto_record, created_at, updated_at, title_include, title_exclude)
+             VALUES ('rm', 'bilibili', '100', 'https://live.bilibili.com/100', '录播回放', '主播',
+                     1, 1, 1, 1, '新番', '录播');",
+        )
+        .unwrap();
+        db.delete_room("rm").unwrap();
+        let existing = db.find_room("bilibili", "100").unwrap().unwrap();
+        assert_eq!(existing.title_include.as_deref(), Some("新番"));
+        assert!(existing.removed_at.is_some());
+        let info = |name: &str| RoomInfo {
+            room_name: name.into(),
+            host_name: "主播".into(),
+            avatar_url: None,
+            cover_url: None,
+            area_name: None,
+            is_live: true,
+            started_at: Some(2),
+            online: None,
+            stable_id: None,
+            extra: serde_json::Value::Null,
+        };
+        let mut draft = existing.clone();
+        draft.id = "new-id".into();
+        draft.auto_record = true;
+        draft.monitor_paused = false;
+        draft.removed_at = None;
+
+        let mismatch = db.insert_room(&draft, &info("录播回放")).unwrap();
+        assert_eq!(mismatch.removed_at, None, "重加必须恢复软删房间");
+        assert_eq!(mismatch.title_include.as_deref(), Some("新番"));
+        assert_eq!(mismatch.title_exclude.as_deref(), Some("录播"));
+        assert!(
+            !room_auto_start_on_add(&mismatch),
+            "不满足标题包含规则时重加不得自动开录"
+        );
+        let excluded = db.insert_room(&draft, &info("新番 录播")).unwrap();
+        assert!(
+            !room_auto_start_on_add(&excluded),
+            "命中标题排除规则时重加不得自动开录"
+        );
+        let matched = db.insert_room(&draft, &info("新番 第1集")).unwrap();
+        assert!(
+            room_auto_start_on_add(&matched),
+            "标题满足原保存规则时才允许自动开录"
+        );
+    }
+
+    #[tokio::test]
+    async fn room_remove_purges_recorder_and_broker_state_after_soft_delete() {
+        let db = std::sync::Arc::new(crate::db::Db::open(Path::new(":memory:")).unwrap());
+        db.exec_batch_for_test(
+            "INSERT INTO room (id, platform, room_key, canonical_url, host_name, title, created_at, updated_at)
+             VALUES ('rm', 'bilibili', '100', 'https://live.bilibili.com/100', '主播', '房间', 1, 1);",
+        )
+        .unwrap();
+        let recorder = crate::recorder::Recorder::new(db.clone(), PathBuf::from("/tmp"), None);
+        let broker = crate::broker::StreamBroker::new();
+        let target = room_broker_target(&db, "rm").unwrap();
+        assert_eq!(
+            target,
+            Some(("bilibili".to_string(), "100".to_string())),
+            "必须在软删前读到平台与房间键"
+        );
+        assert_eq!(recorder.mark_room_removed("rm").await.unwrap(), 0);
+        assert!(db.room_removed("rm").unwrap());
+        // 模拟 stop/close 阶段又写入了房间状态，最后一步清理必须清干净。
+        recorder.set_error("rm", "stop failed");
+        assert!(recorder.last_error("rm").is_some());
+        purge_removed_room(&recorder, &broker, "rm", target.as_ref());
+        assert!(recorder.last_error("rm").is_none());
+        assert_eq!(room_broker_target(&db, "missing").unwrap(), None);
+        assert!(
+            room_auto_start_on_add(&filtered_room("任意标题", None, None)),
+            "辅助构造器保持基本自动开录条件"
+        );
     }
 
     #[tokio::test]
@@ -5706,7 +5870,9 @@ pub async fn settings_update(
         }
     };
     crate::i18n::set_preference(&saved.language);
-    crate::settings::apply(&saved, &state.recorder);
+    // save 已在 spawn_blocking 里完成 ffmpeg -version 校验，这里直接同步结果，
+    // 不在 Tokio 工作线程上再同步起一次子进程（F-59）。
+    crate::settings::apply_validated(&saved, &state.recorder);
     let log_dir = saved.log_dir.clone();
     let log_retention_days = saved.log_retention_days;
     let log_apply = tokio::task::spawn_blocking(move || {
@@ -5770,10 +5936,10 @@ pub fn logs_open() -> Result<(), AppError> {
     let dir = std::path::PathBuf::from(crate::logging::status().dir);
     std::fs::create_dir_all(&dir).map_err(|err| {
         tracing::warn!(target: "omnirec_lib::commands", dir = %dir.display(), error = %err, "创建日志目录失败");
-        AppError::from_io(err, &dir)
+        open_directory_error("日志目录", "log directory", err)
     })?;
     tracing::info!(target: "omnirec_lib::commands", dir = %dir.display(), "打开日志目录");
-    open_directory(&dir)
+    open_directory(&dir, "日志目录", "log directory")
 }
 
 /// 前端未捕获错误兜底。截断到 4 KiB，避免把整块 React 树塞进日志。
@@ -5872,31 +6038,56 @@ fn available_space(path: &std::path::Path) -> Option<u64> {
     (ok == 0).then_some(stat.f_bavail as u64 * stat.f_frsize as u64)
 }
 
+fn open_directory_error(
+    label_zh: &'static str,
+    label_en: &'static str,
+    err: std::io::Error,
+) -> AppError {
+    let label = crate::i18n::text(label_zh, label_en);
+    if crate::i18n::is_english() {
+        AppError::Internal(format!("Failed to open {label}: {err}"))
+    } else {
+        AppError::Internal(format!("无法打开{label}：{err}"))
+    }
+}
+
 #[cfg(target_os = "macos")]
-fn open_directory(path: &std::path::Path) -> Result<(), AppError> {
+fn open_directory(
+    path: &std::path::Path,
+    label_zh: &'static str,
+    label_en: &'static str,
+) -> Result<(), AppError> {
     std::process::Command::new("open")
         .arg(path)
         .status()
-        .map_err(|err| AppError::Internal(format!("无法打开日志目录：{err}")))?;
+        .map_err(|err| open_directory_error(label_zh, label_en, err))?;
     Ok(())
 }
 
 #[cfg(target_os = "windows")]
-fn open_directory(path: &std::path::Path) -> Result<(), AppError> {
+fn open_directory(
+    path: &std::path::Path,
+    label_zh: &'static str,
+    label_en: &'static str,
+) -> Result<(), AppError> {
     let normalized = normalize_windows_shell_path(&path.to_string_lossy());
     std::process::Command::new("explorer")
         .arg(normalized)
         .status()
-        .map_err(|err| AppError::Internal(format!("无法打开日志目录：{err}")))?;
+        .map_err(|err| open_directory_error(label_zh, label_en, err))?;
     Ok(())
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn open_directory(path: &std::path::Path) -> Result<(), AppError> {
+fn open_directory(
+    path: &std::path::Path,
+    label_zh: &'static str,
+    label_en: &'static str,
+) -> Result<(), AppError> {
     std::process::Command::new("xdg-open")
         .arg(path)
         .status()
-        .map_err(|err| AppError::Internal(format!("无法打开日志目录：{err}")))?;
+        .map_err(|err| open_directory_error(label_zh, label_en, err))?;
     Ok(())
 }
 
@@ -6112,7 +6303,7 @@ pub async fn media_list(
     .map_err(|err| AppError::Internal(err.to_string()))??;
     let mut pending = Vec::new();
     for item in &mut items {
-        crate::i18n::localize_burn_message("burn", &mut item.burn_error);
+        crate::i18n::localize_task_message(&mut item.burn_error);
         item.thumbnail_url = state.thumbs.url_for(&item.id);
         // 还在录的文件不抽帧：ffmpeg 边写边读会拿到半张图。
         if item.thumbnail_url.is_none() && item.has_file && item.status != "recording" {
@@ -6142,7 +6333,7 @@ pub async fn media_group_clips(
         .map_err(|err| AppError::Internal(err.to_string()))??;
     let mut pending = Vec::new();
     for item in &mut items {
-        crate::i18n::localize_burn_message("burn", &mut item.burn_error);
+        crate::i18n::localize_task_message(&mut item.burn_error);
         item.thumbnail_url = state.thumbs.url_for(&item.id);
         if item.thumbnail_url.is_none() && item.has_file && item.status != "recording" {
             pending.push((item.id.clone(), item.path.clone(), item.duration_ms));
@@ -6204,7 +6395,7 @@ pub async fn session_export_danmaku(
             Ok(result)
         }
         Err(err) => {
-            job.finish("failed", Some(&err.to_string()));
+            job.finish("failed", Some(&err.localized_message()));
             Err(err)
         }
     }
@@ -6641,7 +6832,7 @@ pub fn task_run_events(
         None => state.db.task_event_page(&event_run_ids, before, limit)?,
     };
     for event in &mut page.events {
-        crate::i18n::localize_burn_message(&event.kind, &mut event.message);
+        crate::i18n::localize_task_message(&mut event.message);
     }
     Ok(page)
 }
@@ -6662,7 +6853,7 @@ pub fn task_event_search(
         limit.unwrap_or(200),
     )?;
     for hit in &mut result.hits {
-        crate::i18n::localize_burn_message(&hit.kind, &mut hit.message);
+        crate::i18n::localize_task_message(&mut hit.message);
     }
     Ok(result)
 }
@@ -6783,7 +6974,13 @@ fn write_task_events_csv(
         let time = crate::clock::format_local_opt(hit.at, "%Y-%m-%d %H:%M:%S")
             .unwrap_or_else(|| hit.at.to_string());
         let mut message = hit.message.clone();
-        crate::i18n::localize_burn_message_for(lang.as_deref(), &hit.kind, &mut message);
+        let english = match lang.as_deref() {
+            Some(value) if !value.trim().is_empty() => crate::labels::is_english(Some(value)),
+            _ => crate::i18n::is_english(),
+        };
+        if let Some(value) = &mut message {
+            *value = crate::i18n::localize_task_message_for(value, english);
+        }
         writeln!(
             file,
             "{},{},{},{},{},{},{},{},{},{},{}",
@@ -6876,7 +7073,7 @@ pub fn task_board(state: State<'_, AppState>, limit: Option<usize>) -> TaskBoard
             id: format!("record:starting:{room_id}"),
             kind: "record".into(),
             title,
-            detail: Some("开录中".into()),
+            detail: Some(crate::i18n::text("开录中", "Starting recording").into()),
             state: "running".into(),
             percent: 0,
             stage: Some("starting".into()),

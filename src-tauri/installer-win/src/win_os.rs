@@ -129,10 +129,11 @@ pub fn has_description(path: &Path, expected: &str) -> bool {
 }
 
 pub fn show_package_error(message: &str) {
+    let localized = crate::i18n::localize_error(message, is_system_zh());
     unsafe {
         MessageBoxW(
             std::ptr::null_mut(),
-            to_wide(message).as_ptr(),
+            to_wide(&localized).as_ptr(),
             to_wide("OmniRec Setup").as_ptr(),
             windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
         );
