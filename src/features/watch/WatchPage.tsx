@@ -19,16 +19,21 @@ import WatchSkeleton from "./WatchSkeleton";
 import { formatDroppedFrames } from "./playerStats";
 import SplitStage, { type DragPayload, type DropZone, type SplitStageHandle } from "./SplitStage";
 import {
+  beginDragTrack,
   buildTree,
   computeLayout,
   layoutVariant,
   leafCount,
+  moveDragTrack,
   parseLayout,
   portraitTree,
+  resolveDragSwap,
   serializeLayout,
+  type DragTrack,
   type LayoutVariant,
   type SplitNode,
 } from "./split";
+import { startWatchMountSync } from "./watchMount";
 import { Button, cx } from "../../components/ui/Controls";
 import { LayoutGlyph, type LayoutKind } from "../../components/ui/LayoutGlyph";
 import {
@@ -124,7 +129,7 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
   const [drag, setDrag] = useState<{ payload: DragPayload; x: number; y: number } | null>(null);
   const [drop, setDrop] = useState<DropZone | null>(null);
   const stageRef = useRef<SplitStageHandle | null>(null);
-  const dragRef = useRef<{ payload: DragPayload; x: number; y: number; moved: boolean } | null>(null);
+  const dragRef = useRef<{ payload: DragPayload } & DragTrack | null>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const dropRef = useRef<DropZone | null>(null);
   // 悬停候选时浮出的「放到哪一格」选择器。
@@ -133,6 +138,12 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
   const [query, setQuery] = useState("");
 
   const seedRef = useRef(0);
+  const seedPropRef = useRef(seed);
+  seedPropRef.current = seed;
+  const isSeedActive = useCallback(
+    () => Boolean(seedPropRef.current) || seedRef.current !== 0,
+    [],
+  );
   const latestLayout = useRef("");
   // 存下来的布局解析不出来时不要再写回去，否则一次脏数据就把用户布局抹成空。
   const persistOk = useRef(true);
@@ -167,58 +178,95 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
       }
     };
 
-    void (async () => {
-      // 先等上一次「离开观看页」的挂起跑完，避免读到还没清掉的旧槽位。
-      await Promise.all([whenViewsIdle(), whenWatchLayoutSaved()]);
+    void keepListener(onRoomsChanged(() => {
       if (disposed) return;
-      let canPersist = true;
-      try {
-        const [raw, nextRooms, nextSlots] = await Promise.all([layoutGet(), roomsList(), viewSlots()]);
+      // 集合级变化（添加/移除/导入）仍然整表重拉；单房间变化走下面的增量事件。
+      if (roomsTimer !== undefined) window.clearTimeout(roomsTimer);
+      roomsTimer = window.setTimeout(() => {
+        void roomsList().then((next) => { if (!disposed) setRooms(next); }).catch(() => undefined);
+      }, 200);
+    }));
+    void keepListener(onRoomChanged((view) => {
+      if (!disposed) setRooms((prev) => patchRoomView(prev, view) ?? prev);
+    }));
+
+    // 先订阅 onViewChanged，订阅生效后才拉取初始快照；期间若收到视图事件会重新拉取，
+    // 且 seed 激活时快照绝不覆写 slots/布局。
+    const mount = startWatchMountSync<RoomView>({
+      subscribeViews: onViewChanged,
+      fetchSnapshot: async () => {
+        // 先等上一次「离开观看页」的挂起跑完，避免读到还没清掉的旧槽位。
+        await Promise.all([whenViewsIdle(), whenWatchLayoutSaved()]);
+        const [rawLayout, rooms, slots] = await Promise.all([layoutGet(), roomsList(), viewSlots()]);
+        return { rawLayout, rooms, slots };
+      },
+      isSeedActive,
+      onViewEvent: (next) => {
+        if (!disposed) setSlots(next);
+      },
+      onReady: async ({ rawLayout: raw, rooms: nextRooms, slots: nextSlots }, meta) => {
         if (disposed) return;
         setRooms(nextRooms);
-        setSlots(nextSlots);
         setRoomsLoaded(true);
-        const savedLayout = parseLayout(raw);
-        if (raw && !savedLayout) canPersist = false;
-        if (seed || seedRef.current !== 0) {
+        if (meta.seedActive || isSeedActive()) {
           // 监控指定的布局已由 applySeed 应用，启动快照不能覆盖它。
-          canPersist = true;
-        } else if (nextSlots.length > 0) {
-          // 已有会话（例如开发时热更新）：以会话为准，只套用同路数的版式。
-          const ids = [...nextSlots].sort((a, b) => a.slot - b.slot).map((session) => session.roomId);
-          if (savedLayout && savedLayout.count === ids.length) setTree(savedLayout.tree);
-          setOrder(ids);
-        } else if (savedLayout && savedLayout.rooms.some(Boolean)) {
-          // 上次离开时的布局：先摆好格子（离线房间保留占位），再逐路拉起。
-          setOrder(savedLayout.rooms);
-          setTree(savedLayout.tree);
-          await runViewTransition(async () => {
-            if (!disposed && seedRef.current === 0) await restore(savedLayout.rooms);
-          });
+          persistOk.current = true;
+          setBooted(true);
+          return;
         }
-      } catch (err) {
-        if (!disposed) notify.error(err);
-      }
-      if (disposed) return;
-      persistOk.current = canPersist;
-      setBooted(true);
-      void keepListener(onViewChanged((next) => { if (!disposed) setSlots(next); }));
-      void keepListener(onRoomsChanged(() => {
+        const savedLayout = parseLayout(raw);
+        // 快照拉取期间有更新的视图事件时，不能再用旧 slots 覆盖当前状态；
+        // 但布局初始化仍应使用最新事件 slots，避免跳过 order/tree/restore。
+        const effectiveSlots = meta.slotsFresh
+          ? nextSlots
+          : (meta.latestEventSlots ?? nextSlots);
+        let canPersist = true;
+        if (raw && !savedLayout) canPersist = false;
+        await runViewTransition(async () => {
+          if (disposed) return;
+          if (isSeedActive()) {
+            canPersist = true;
+            return;
+          }
+          if (meta.slotsFresh) setSlots(nextSlots);
+          if (isSeedActive()) {
+            canPersist = true;
+            return;
+          }
+          if (effectiveSlots.length > 0) {
+            // 已有会话（例如开发时热更新）：以会话为准，只套用同路数的版式。
+            const ids = [...effectiveSlots].sort((a, b) => a.slot - b.slot).map((session) => session.roomId);
+            if (savedLayout && savedLayout.count === ids.length) setTree(savedLayout.tree);
+            setOrder(ids);
+          } else if (savedLayout && savedLayout.rooms.some(Boolean)) {
+            // 上次离开时的布局：先摆好格子（离线房间保留占位），再逐路拉起。
+            setOrder(savedLayout.rooms);
+            setTree(savedLayout.tree);
+            if (!disposed && !isSeedActive()) await restore(savedLayout.rooms);
+          }
+        });
         if (disposed) return;
-        // 集合级变化（添加/移除/导入）仍然整表重拉；单房间变化走下面的增量事件。
-        if (roomsTimer !== undefined) window.clearTimeout(roomsTimer);
-        roomsTimer = window.setTimeout(() => {
-          void roomsList().then((next) => { if (!disposed) setRooms(next); }).catch(() => undefined);
-        }, 200);
-      }));
-      void keepListener(onRoomChanged((view) => {
-        if (!disposed) setRooms((prev) => patchRoomView(prev, view) ?? prev);
-      }));
-    })();
+        persistOk.current = canPersist;
+        setBooted(true);
+      },
+      onError: (stage, err) => {
+        if (!disposed) {
+          console.warn(`watch mount ${stage} unavailable`, err);
+          notify.error(err);
+        }
+      },
+    });
+    void mount.ready.catch((err) => {
+      if (disposed) return;
+      notify.error(err);
+      persistOk.current = true;
+      setBooted(true);
+    });
 
     return () => {
       disposed = true;
       if (roomsTimer !== undefined) window.clearTimeout(roomsTimer);
+      mount.dispose();
       for (const off of listeners) off();
     };
     // 只在挂载时跑一次；seed 变化由下面的 effect 处理
@@ -388,6 +436,8 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
         }
       }),
     );
+    // 恢复途中若 seed 已激活，后续 load 不能覆盖 applySeed 的会话。
+    if (isSeedActive()) return;
     await load();
   }
 
@@ -559,7 +609,7 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
     } catch {
       // 合成事件没有真实 pointerId，捕获会抛错；window 上的监听已经足够收尾。
     }
-    dragRef.current = { payload, x: event.clientX, y: event.clientY, moved: false };
+    dragRef.current = { payload, ...beginDragTrack(event.clientX, event.clientY) };
     dropRef.current = null;
     setDrag({ payload, x: event.clientX, y: event.clientY });
     setDrop(null);
@@ -567,11 +617,10 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
     const move = (moveEvent: PointerEvent) => {
       const current = dragRef.current;
       if (!current) return;
-      if (Math.abs(moveEvent.clientX - current.x) + Math.abs(moveEvent.clientY - current.y) > 4) {
-        current.moved = true;
-      }
-      current.x = moveEvent.clientX;
-      current.y = moveEvent.clientY;
+      const next = moveDragTrack(current, moveEvent.clientX, moveEvent.clientY);
+      current.x = next.x;
+      current.y = next.y;
+      current.moved = next.moved;
       setDrag({ payload: current.payload, x: moveEvent.clientX, y: moveEvent.clientY });
       const hit = stageRef.current?.hitTest(moveEvent.clientX, moveEvent.clientY) ?? null;
       // 拖回自己身上不画落点，避免「看起来能放，松手却没变化」。
@@ -589,8 +638,9 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
       dragRef.current = null;
       const zone = dropRef.current;
       dropRef.current = null;
-      if (current && current.moved && zone && zone.index !== current.payload.index) {
-        swapRef.current(current.payload.index, zone.index);
+      if (current) {
+        const target = resolveDragSwap(current.payload.index, zone?.index ?? null, current.moved);
+        if (target !== null) swapRef.current(current.payload.index, target);
       }
       setDrag(null);
       setDrop(null);

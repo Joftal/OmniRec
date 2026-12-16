@@ -1070,6 +1070,9 @@ export default function RoomRecordingsPage({
       // IPC 的 positionMs 是 i64；播放器上报的是毫秒浮点数，直接传会被拒绝。
       const playback = await requestPlayback(item.id, Math.round(positionMs), variant);
       if (!acceptPlayback(item, variant, seq)) return;
+      // 跨窗 seek 到新窗口起点（如 0ms）时新窗口可能不触发 onSeeked，
+      // 必须在提交时立刻推进 seekRevision，让弹幕清屏并重建游标。
+      setSeekRevision((value) => value + 1);
       setPlaying({ item, playback, variant, startPaused });
     } catch (err) {
       notify.error(err, t("media.playFailed"));

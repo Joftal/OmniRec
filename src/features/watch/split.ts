@@ -276,6 +276,53 @@ export function serializeLayout(count: number, tree: SplitNode, rooms: (string |
   return JSON.stringify({ version: 1, count, tree, rooms: rooms.slice(0, count) });
 }
 
+export const DRAG_SWAP_THRESHOLD_PX = 4;
+
+export type DragTrack = {
+  startX: number;
+  startY: number;
+  x: number;
+  y: number;
+  moved: boolean;
+};
+
+/** 记录 pointerdown 起点；后续 move 只更新当前位置，起点永不覆写。 */
+export function beginDragTrack(x: number, y: number): DragTrack {
+  return { startX: x, startY: y, x, y, moved: false };
+}
+
+/** 用相对 pointerdown 起点的累计曼哈顿位移判断是否已开始拖拽。 */
+export function moveDragTrack(
+  track: DragTrack,
+  x: number,
+  y: number,
+  threshold = DRAG_SWAP_THRESHOLD_PX,
+): DragTrack {
+  const moved =
+    track.moved || Math.abs(x - track.startX) + Math.abs(y - track.startY) > threshold;
+  return { ...track, x, y, moved };
+}
+
+/** 落点换位：只有累计移动超过阈值且目标格不同于源格才交换。 */
+export function resolveDragSwap(
+  fromIndex: number,
+  targetIndex: number | null,
+  moved: boolean,
+): number | null {
+  if (
+    !moved ||
+    targetIndex === null ||
+    targetIndex === fromIndex ||
+    !Number.isInteger(fromIndex) ||
+    !Number.isInteger(targetIndex) ||
+    fromIndex < 0 ||
+    targetIndex < 0
+  ) {
+    return null;
+  }
+  return targetIndex;
+}
+
 /** Apply a completed backend command to the layout that exists when it finishes. */
 export function applyRoomOpen(
   rooms: (string | null)[], room: string, previous: string | null | undefined, target: number,

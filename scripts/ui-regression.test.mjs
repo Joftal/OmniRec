@@ -26,6 +26,16 @@ import { formatAppNotice, isAppNoticeAllowed } from "../src/lib/appNoticeFormat.
 import { shouldAllowNativeContextMenu } from "../src/lib/contextMenuGuard.ts";
 import { parseTags } from "../src/features/monitor/roomRuleInput.ts";
 import { activateFocusTrap, resolveFocusTrapTarget } from "../src/lib/focusTrap.ts";
+import {
+  connectNoticeBridge,
+  DEFAULT_NOTICE_PREFS,
+  resolveNoticePreferences,
+} from "../src/lib/appNotices.ts";
+import { planReplayFrame } from "../src/features/watch/replayCursor.ts";
+import {
+  resolveStageClickAction,
+  shouldCloseDanmakuPanelOnEscape,
+} from "../src/features/watch/danmakuPanel.ts";
 import { runDesignCheck, scanCssText, scanTsxText, toPosixPath } from "./check-design-system.mjs";
 import { translationKeys } from "./translation-keys.mjs";
 
@@ -558,6 +568,265 @@ test("focus trap cycles Tab within container, marks background inert, and yields
   deactivate();
   assert.equal(root.inert, false);
   assert.equal(listeners.size, 0);
+});
+
+test("media theater inert boundary keeps toast, undo toast and resize handles interactive", (t) => {
+  const listeners = new Map();
+  const win = {
+    addEventListener(type, fn) {
+      listeners.set(type, fn);
+    },
+    removeEventListener(type) {
+      listeners.delete(type);
+    },
+  };
+  const toast = { inert: false, contains: () => false };
+  const undo = { inert: false, contains: () => false };
+  const resize = { inert: false, contains: () => false };
+  const shell = { inert: false, contains: () => false };
+  const root = {
+    inert: false,
+    querySelector: (selector) => (selector === "[data-app-shell]" ? shell : null),
+    contains: (node) => node === shell || node === toast || node === undo || node === resize,
+  };
+  const container = { focus() {}, contains: () => false, querySelectorAll: () => [] };
+  const doc = {
+    activeElement: null,
+    getElementById: () => root,
+    querySelectorAll: () => [container],
+  };
+  const oldWin = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const oldDoc = Object.getOwnPropertyDescriptor(globalThis, "document");
+  Object.defineProperty(globalThis, "window", { configurable: true, value: win });
+  Object.defineProperty(globalThis, "document", { configurable: true, value: doc });
+  t.after(() => {
+    if (oldWin) Object.defineProperty(globalThis, "window", oldWin);
+    else delete globalThis.window;
+    if (oldDoc) Object.defineProperty(globalThis, "document", oldDoc);
+    else delete globalThis.document;
+  });
+
+  const deactivate = activateFocusTrap(container);
+  assert.equal(root.inert, false);
+  assert.equal(shell.inert, true);
+  assert.equal(shell.contains(toast), false);
+  assert.equal(shell.contains(undo), false);
+  assert.equal(shell.contains(resize), false);
+  assert.equal(toast.inert, false);
+  assert.equal(undo.inert, false);
+  assert.equal(resize.inert, false);
+  deactivate();
+  assert.equal(root.inert, false);
+  assert.equal(shell.inert, false);
+
+  // App 结构：三个高层级浮层必须渲染在 inert 应用主壳之外。
+  const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.match(appSource, /data-app-shell/);
+  const mainEnd = appSource.indexOf("</motion.main>");
+  assert.ok(mainEnd > 0);
+  const tail = appSource.slice(mainEnd);
+  assert.ok(tail.includes("</div>"));
+  for (const component of ["<ToastStack", "<UndoToast", "<ResizeHandles"]) {
+    const index = appSource.indexOf(component);
+    assert.ok(index > mainEnd, `${component} must render outside the inert app shell`);
+  }
+});
+
+test("nested focus traps restore shell inert after parent-first out-of-order cleanup", (t) => {
+  const listeners = new Map();
+  const win = {
+    addEventListener(type, fn) {
+      listeners.set(type, fn);
+    },
+    removeEventListener(type) {
+      listeners.delete(type);
+    },
+  };
+  const shell = { inert: false, contains: () => false };
+  const parentContainer = { contains: () => false, querySelectorAll: () => [] };
+  const childContainer = { contains: () => false, querySelectorAll: () => [] };
+  const oldWin = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", { configurable: true, value: win });
+  t.after(() => {
+    if (oldWin) Object.defineProperty(globalThis, "window", oldWin);
+    else delete globalThis.window;
+  });
+
+  const releaseParent = activateFocusTrap(parentContainer, shell);
+  assert.equal(shell.inert, true);
+  const releaseChild = activateFocusTrap(childContainer, shell);
+  assert.equal(shell.inert, true);
+
+  // 父级（剧院）先卸载、子级（弹幕设置面板）后卸载也不能把 shell 永久留在 inert。
+  releaseParent();
+  assert.equal(shell.inert, true);
+  releaseChild();
+  assert.equal(shell.inert, false);
+  // 重复 cleanup 不能把引用计数减成负数或破坏状态。
+  releaseChild();
+  assert.equal(shell.inert, false);
+});
+
+test("app notice subscription runs before and survives system notification permission failures", async () => {
+  const order = [];
+  const errors = [];
+  let deliver = null;
+  const received = [];
+  const bridge = connectNoticeBridge({
+    subscribe: (handler) => {
+      order.push("subscribe");
+      deliver = handler;
+      return Promise.resolve(() => order.push("unlisten"));
+    },
+    onNotice: (notice, sendSystem) => {
+      received.push(notice);
+      sendSystem("title", "body");
+    },
+    requestSystemNotifier: () => {
+      order.push("permission");
+      return Promise.reject(new Error("denied"));
+    },
+    onError: (stage, err) => errors.push([stage, err.message]),
+  });
+  assert.deepEqual(order, ["subscribe", "permission"]);
+  deliver({ kind: "disk_full", hostName: "host", suppress: false });
+  assert.equal(received.length, 1);
+  assert.deepEqual(resolveNoticePreferences(null), DEFAULT_NOTICE_PREFS);
+  assert.equal(resolveNoticePreferences(null).notifyEnabled, true);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(errors, [["permission", "denied"]]);
+  bridge.dispose();
+
+  // 权限接口同步抛错同样不能阻止应用内通知监听。
+  let deliverSyncError = null;
+  const bridgeWithThrow = connectNoticeBridge({
+    subscribe: (handler) => {
+      deliverSyncError = handler;
+      return Promise.resolve(() => undefined);
+    },
+    onNotice: (notice) => received.push(notice),
+    requestSystemNotifier: () => {
+      throw new Error("plugin import failed");
+    },
+    onError: (stage, err) => errors.push([stage, err.message]),
+  });
+  deliverSyncError({ kind: "started", hostName: "host2", suppress: false });
+  assert.equal(received.length, 2);
+  assert.ok(errors.some(([stage, message]) => stage === "permission" && message === "plugin import failed"));
+  bridgeWithThrow.dispose();
+
+  const appSource = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.match(appSource, /connectNoticeBridge<AppNotice>/);
+  assert.match(appSource, /resolveNoticePreferences\(notifyRef\.current\)/);
+});
+
+test("paused cross-window replay seek resets cursor, clears fixed items, and resumes from zero", () => {
+  const messages = [0, 30_000, 90_000, 120_000, 150_000].map((offsetMs) => ({ offsetMs }));
+  let state = {
+    cursor: 4,
+    lastPos: 120_000,
+    lastMessages: messages,
+    lastSeekRevision: 0,
+    waitingForWindow: false,
+  };
+
+  // 暂停态小幅 currentTime 漂移不清屏，也不覆写 lastPos。
+  const drift = planReplayFrame({
+    messages,
+    pos: 120_001,
+    oldest: 110_001,
+    paused: true,
+    seekRevision: 0,
+    state,
+  });
+  assert.equal(drift.rebuild, false);
+  assert.equal(drift.updateLastPos, false);
+
+  // 暂停态从 120000ms 跨窗 seek 回 0ms：seekRevision 递增立即触发重建与游标归零。
+  const seek = planReplayFrame({
+    messages,
+    pos: 0,
+    oldest: 0,
+    paused: true,
+    seekRevision: 1,
+    state,
+  });
+  assert.equal(seek.jumped, true);
+  assert.equal(seek.rebuild, true);
+  assert.equal(seek.outside, false);
+  assert.equal(seek.cursor, 0);
+  assert.equal(seek.updateLastPos, true);
+
+  // 即使调用方漏递增 seekRevision，暂停态大跨度回退也能防御性重建。
+  const defensive = planReplayFrame({
+    messages,
+    pos: 0,
+    oldest: 0,
+    paused: true,
+    seekRevision: 0,
+    state,
+  });
+  assert.equal(defensive.rebuild, true);
+  assert.equal(defensive.cursor, 0);
+
+  // 重置游标后从 0 续播，00:00–02:00 的消息按序渲染。
+  let cursor = seek.cursor;
+  state = {
+    cursor,
+    lastPos: 0,
+    lastMessages: messages,
+    lastSeekRevision: 1,
+    waitingForWindow: seek.waitingForWindow,
+  };
+  const rendered = [];
+  for (let pos = 0; pos <= 120_000; pos += 1000) {
+    const plan = planReplayFrame({
+      messages,
+      pos,
+      oldest: Math.max(0, pos - 10_000),
+      paused: false,
+      seekRevision: 1,
+      state,
+    });
+    assert.equal(plan.rebuild, false);
+    while (cursor < messages.length && messages[cursor].offsetMs <= pos) {
+      rendered.push(messages[cursor++].offsetMs);
+    }
+    state = {
+      cursor,
+      lastPos: plan.updateLastPos ? pos : state.lastPos,
+      lastMessages: messages,
+      lastSeekRevision: 1,
+      waitingForWindow: plan.waitingForWindow,
+    };
+  }
+  assert.deepEqual(rendered, [0, 30_000, 90_000, 120_000]);
+});
+
+test("danmaku settings panel consumes Escape and backdrop click dismisses overlays without playback", (t) => {
+  const panel = { contains: () => false };
+  let layers = [panel];
+  const original = Object.getOwnPropertyDescriptor(globalThis, "document");
+  Object.defineProperty(globalThis, "document", {
+    configurable: true,
+    value: { querySelectorAll: () => layers },
+  });
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, "document", original);
+    else delete globalThis.document;
+  });
+
+  assert.equal(shouldCloseDanmakuPanelOnEscape({ key: "Escape", defaultPrevented: false }, panel), true);
+  assert.equal(shouldCloseDanmakuPanelOnEscape({ key: "Escape", defaultPrevented: true }, panel), false);
+  assert.equal(shouldCloseDanmakuPanelOnEscape({ key: "Enter", defaultPrevented: false }, panel), false);
+
+  // 嵌套菜单优先处理 Escape，不直接关闭设置面板。
+  layers = [panel, { contains: () => false }];
+  assert.equal(shouldCloseDanmakuPanelOnEscape({ key: "Escape", defaultPrevented: false }, panel), false);
+
+  assert.equal(resolveStageClickAction({ prefsOpen: true, qualityOpen: false }), "dismiss-overlays");
+  assert.equal(resolveStageClickAction({ prefsOpen: false, qualityOpen: true }), "dismiss-overlays");
+  assert.equal(resolveStageClickAction({ prefsOpen: false, qualityOpen: false }), "toggle-play");
 });
 
 test("design system check catches arbitrary typography, radius, color, and shadow classes", () => {

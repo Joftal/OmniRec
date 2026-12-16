@@ -1,9 +1,11 @@
 import { ChevronLeft, ChevronRight } from "lucide-react";
-import { useEffect, useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { useTranslation } from "react-i18next";
 import { Checkbox } from "../../components/arc/checkbox/checkbox";
 import { Button, Segmented, cx } from "../../components/ui/Controls";
 import { SelectMenu } from "../../components/ui/SelectMenu";
+import { activateFocusTrap } from "../../lib/focusTrap";
+import { shouldCloseDanmakuPanelOnEscape } from "./danmakuPanel";
 import DanmakuFontPreview from "./DanmakuFontPreview";
 import {
   flushPendingDanmakuSave,
@@ -94,16 +96,49 @@ type Props = {
   embedded?: boolean;
   /** 全屏容器：传给内部 SelectMenu Portal，避免被浏览器 Top Layer 盖住。 */
   portalContainer?: HTMLElement | null;
+  /** 非嵌入的浮层面板：Escape 关闭时通知外层收起，不能在剧院/全屏里死锁。 */
+  onClose?: () => void;
 };
 
 export default function DanmakuSettingsPanel({
   scope = "session",
   embedded = false,
   portalContainer = null,
+  onClose,
 }: Props) {
   const { t } = useTranslation();
   const prefs = useDanmakuPrefs();
   const [advanced, setAdvanced] = useState(false);
+  const panelRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  // 浮层面板：接管焦点循环、Escape 关闭与关闭后的焦点归还；Escape 在捕获阶段
+  // 消费并阻止传播，保证剧院/全屏本身不会跟着退出或形成死锁。
+  useEffect(() => {
+    if (embedded) return;
+    const panel = panelRef.current;
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    panel?.focus({ preventScroll: true });
+    const trap = panel ? activateFocusTrap(panel, null) : null;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!onCloseRef.current) return;
+      if (!shouldCloseDanmakuPanelOnEscape(event, panel)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
+      onCloseRef.current();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      trap?.();
+      const active = document.activeElement;
+      const restore =
+        !active || active === document.body || (panel ? panel.contains(active) : false);
+      if (restore && previous?.isConnected) previous.focus({ preventScroll: true });
+    };
+  }, [embedded]);
   useEffect(
     () => (scope === "global" ? () => flushPendingDanmakuSave() : undefined),
     [scope],
@@ -126,7 +161,9 @@ export default function DanmakuSettingsPanel({
   if (advanced) {
     return (
       <section
-        className={cx("dm-settings", embedded && "dm-settings--embedded")}
+        ref={panelRef}
+        tabIndex={embedded ? undefined : -1}
+        className={cx("dm-settings outline-none", embedded && "dm-settings--embedded")}
         role={embedded ? "group" : "dialog"}
         aria-label={t("watch.danmakuAdvancedTitle")}
       >
@@ -197,7 +234,9 @@ export default function DanmakuSettingsPanel({
 
   return (
     <section
-      className={cx("dm-settings", embedded && "dm-settings--embedded")}
+      ref={panelRef}
+      tabIndex={embedded ? undefined : -1}
+      className={cx("dm-settings outline-none", embedded && "dm-settings--embedded")}
       role={embedded ? "group" : "dialog"}
       aria-label={t("watch.danmakuSettings")}
     >

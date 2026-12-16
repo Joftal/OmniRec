@@ -54,18 +54,45 @@ export function resolveFocusTrapTarget(
   return null;
 }
 
+export const APP_SHELL_SELECTOR = "[data-app-shell]";
+
+type InertState = { count: number; initialInert: boolean };
+const inertStates = new WeakMap<HTMLElement, InertState>();
+
+/**
+ * Resolve the element that should become inert while a modal is open.
+ * Overlays such as ToastStack, UndoToast and Windows ResizeHandles live in
+ * `#root` as siblings of the app shell, so marking only the shell inert keeps
+ * them interactive without disabling the whole document root.
+ */
+export function resolveFocusTrapBackground(
+  root: HTMLElement | null = document.getElementById("root"),
+): HTMLElement | null {
+  if (!root) return null;
+  if (typeof root.matches === "function" && root.matches(APP_SHELL_SELECTOR)) return root;
+  return root.querySelector?.<HTMLElement>(APP_SHELL_SELECTOR) ?? root;
+}
+
 /**
  * Trap keyboard Tab navigation inside a custom modal container (such as the
- * portaled media theater) and mark `#root` inert while active so background
- * controls cannot receive focus or pointer interaction. Nested Radix dialogs
- * and menus portaled to `document.body` stay interactive via `layerHandlesKey`.
+ * portaled media theater) and mark the app shell inert while active so
+ * background controls cannot receive focus or pointer interaction. Overlays
+ * outside the shell stay interactive; nested Radix dialogs and menus portaled
+ * to `document.body` stay interactive via `layerHandlesKey`.
  */
 export function activateFocusTrap(
   container: HTMLElement,
-  backgroundRoot: HTMLElement | null = document.getElementById("root"),
+  backgroundRoot: HTMLElement | null = resolveFocusTrapBackground(),
 ): () => void {
-  const previousInert = backgroundRoot ? backgroundRoot.inert : false;
+  let inertRoot: HTMLElement | null = null;
   if (backgroundRoot && !backgroundRoot.contains(container)) {
+    let state = inertStates.get(backgroundRoot);
+    if (!state) {
+      state = { count: 0, initialInert: backgroundRoot.inert };
+      inertStates.set(backgroundRoot, state);
+    }
+    state.count += 1;
+    inertRoot = backgroundRoot;
     backgroundRoot.inert = true;
   }
 
@@ -80,10 +107,18 @@ export function activateFocusTrap(
   };
 
   window.addEventListener("keydown", onKeyDown, true);
+  let released = false;
   return () => {
+    if (released) return;
+    released = true;
     window.removeEventListener("keydown", onKeyDown, true);
-    if (backgroundRoot && !backgroundRoot.contains(container)) {
-      backgroundRoot.inert = previousInert;
+    if (!inertRoot) return;
+    const state = inertStates.get(inertRoot);
+    if (!state) return;
+    state.count = Math.max(0, state.count - 1);
+    if (state.count === 0) {
+      inertRoot.inert = state.initialInert;
+      inertStates.delete(inertRoot);
     }
   };
 }

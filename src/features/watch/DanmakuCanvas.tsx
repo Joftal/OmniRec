@@ -23,6 +23,7 @@ import {
   pruneStaleLiveScrollQueue,
 } from "./danmakuLiveGuard";
 import { paintReplayEmote, ReplayEmotes, type ReplayEmote } from "./replayEmote";
+import { planReplayFrame, type ReplayCursorState } from "./replayCursor";
 import { superChatTier } from "./superChatStyle";
 
 type Props = {
@@ -180,16 +181,7 @@ function isFixedMessage(message: DanmakuMessage): boolean {
   return message.position === "top" || message.position === "bottom";
 }
 
-function lowerBound(messages: DanmakuMessage[], positionMs: number): number {
-  let low = 0;
-  let high = messages.length;
-  while (low < high) {
-    const mid = (low + high) >> 1;
-    if (messages[mid].offsetMs < positionMs) low = mid + 1;
-    else high = mid;
-  }
-  return low;
-}
+
 
 /** B 站：内联小表情高 1em，大表情/表情包高 1.8em；宽度都按原图比例。 */
 function emoteSizeOf(emote: Emote, fontSize: number): { width: number; height: number } {
@@ -497,11 +489,13 @@ export default function DanmakuCanvas({
       }
     };
     // 回放游标：只按播放位置单调推进，seek 时重置。
-    let replayCursor = 0;
-    let replayMessages: DanmakuMessage[] | null = null;
-    let replayLastPos: number | null = null;
-    let replaySeek = -1;
-    let waitingForWindow = false;
+    let replayState: ReplayCursorState = {
+      cursor: 0,
+      lastPos: null,
+      lastMessages: null,
+      lastSeekRevision: -1,
+      waitingForWindow: false,
+    };
     const currentDuration = () => DURATION / prefsRef.current.speedScale;
     const refreshTypography = () => {
       const prefs = prefsRef.current;
@@ -540,7 +534,7 @@ export default function DanmakuCanvas({
       items.length = 0;
       fixedItems.length = 0;
       for (const entry of queue) entry.laid = undefined;
-      replayLastPos = null;
+      replayState = { ...replayState, lastPos: null };
       clearAnimated();
     };
 
@@ -1178,30 +1172,28 @@ export default function DanmakuCanvas({
       if (replay) {
         const pos = now;
         const oldest = Math.max(0, pos - Math.max(duration, FIXED_DURATION, SC_HOLD));
-        // 播放中 clock 倒退或大跳才重建；暂停期间 currentTime 可能因等待缓冲
-        // 前进 1ms，不能把它当成 seek 清屏，否则所有在屏弹幕会瞬间跳轨。
-        // 真正的暂停拖动由 onSeeked -> seekRevision 触发。
-        const jumped = replayLastPos === null || replay.seekRevision !== replaySeek ||
-          (!pausedRef.current && (pos < replayLastPos || pos > replayLastPos + 2500));
-        // 重建时，窗左缘之前的消息也可能还在显示。连续播放只需覆盖当前位置。
-        const from = jumped || waitingForWindow ? oldest : pos;
-        const outside = replay.bounds && (from < replay.bounds.from || pos > replay.bounds.to);
-        if (jumped || waitingForWindow || outside) {
-          if (!waitingForWindow || !outside) {
-            queue.length = items.length = fixedQueue.length = fixedItems.length = scQueue.length = scItems.length = 0;
-            clearAnimated();
-          }
-          waitingForWindow = Boolean(outside);
-          if (!outside) {
-            // 重建仍在显示期的历史消息；使用原始时刻计算位置、SC 寿命和动图帧。
-            replayCursor = lowerBound(replay.messages, oldest);
-          }
-        } else if (replay.messages !== replayMessages) {
-          // 切换重叠窗口从上一次已消费的时间之后开始，包括同毫秒的所有独立消息。
-          replayCursor = lowerBound(replay.messages, Math.floor(replayLastPos!) + 1);
+        // 暂停期间 currentTime 可能因等待缓冲前进 1ms，不能把它当成 seek；
+        // 真正的拖动由 seekRevision（onSeeked / 跨窗 seekTo）与暂停态位置变化触发。
+        const plan = planReplayFrame({
+          messages: replay.messages,
+          pos,
+          oldest,
+          bounds: replay.bounds,
+          paused: pausedRef.current,
+          seekRevision: replay.seekRevision,
+          state: replayState,
+        });
+        if (plan.rebuild) {
+          queue.length = items.length = fixedQueue.length = fixedItems.length = scQueue.length = scItems.length = 0;
+          clearAnimated();
         }
-        while (!outside && replayCursor < replay.messages.length && replay.messages[replayCursor].offsetMs <= pos) {
-          const message = replay.messages[replayCursor++];
+        let cursor = plan.cursor;
+        while (
+          !plan.outside &&
+          cursor < replay.messages.length &&
+          replay.messages[cursor].offsetMs <= pos
+        ) {
+          const message = replay.messages[cursor++];
           const card = prefsRef.current.scMode === "card" && message.kind === "super_chat" && message.superChat;
           const lifetime = card ? SC_HOLD : isFixedMessage(message) ? FIXED_DURATION : duration;
           if (pos - message.offsetMs >= lifetime) continue;
@@ -1210,9 +1202,13 @@ export default function DanmakuCanvas({
           spawn(message.offsetMs);
           spawnSuperChat(message.offsetMs);
         }
-        replayLastPos = pos;
-        replayMessages = replay.messages;
-        replaySeek = replay.seekRevision;
+        replayState = {
+          cursor,
+          lastPos: plan.updateLastPos ? pos : replayState.lastPos,
+          lastMessages: replay.messages,
+          lastSeekRevision: replay.seekRevision,
+          waitingForWindow: plan.waitingForWindow,
+        };
       }
 
       // 先移除离场项，再上屏新弹幕。固定弹幕在 4Hz 低帧率下可能刚好过期，

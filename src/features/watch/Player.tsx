@@ -6,6 +6,7 @@ import { useTranslation } from "react-i18next";
 import { DropdownMenu, type DropdownItem } from "../../components/arc/dropdown-menu/dropdown-menu";
 import { cx } from "../../components/ui/Controls";
 import DanmakuSettingsPanel from "./DanmakuSettingsPanel";
+import { resolveStageClickAction } from "./danmakuPanel";
 import {
   DanmakuSwitchIcon,
   DanmakuToggleIcon,
@@ -794,6 +795,20 @@ export default function Player({
     else video.pause();
   };
 
+  const dismissOverlays = () => {
+    setPrefsOpen(false);
+    setQualityOpen(false);
+  };
+
+  /** 画面/起播遮罩点击：有浮层时只收浮层，即使暂停也不触发播放。 */
+  const handleStageClick = () => {
+    if (resolveStageClickAction({ prefsOpen, qualityOpen }) === "dismiss-overlays") {
+      dismissOverlays();
+      return;
+    }
+    toggle();
+  };
+
   const toggleMute = () => {
     onVolumeChange(volume > 0 ? 0 : 0.8);
   };
@@ -1038,16 +1053,14 @@ export default function Player({
           }
           onPlayingChange?.(false);
         }}
-        onClick={() => {
-          // 设置浮层/画质菜单打开时，点画面只负责收起，不要顺带暂停或播放。
-          if (prefsOpen || qualityOpen) {
-            setPrefsOpen(false);
-            setQualityOpen(false);
+        onClick={handleStageClick}
+        onDoubleClick={() => {
+          if (resolveStageClickAction({ prefsOpen, qualityOpen }) === "dismiss-overlays") {
+            dismissOverlays();
             return;
           }
-          toggle();
+          fullscreen();
         }}
-        onDoubleClick={fullscreen}
       />
 
       {/* 弹幕层在视频之上、控件之下：不拦截点击，全屏时也保留；只覆盖画面本身。 */}
@@ -1065,6 +1078,10 @@ export default function Player({
         <button
           type="button"
           onClick={() => {
+            if (resolveStageClickAction({ prefsOpen, qualityOpen }) === "dismiss-overlays") {
+              dismissOverlays();
+              return;
+            }
             toggle();
             wakeChrome();
           }}
@@ -1113,7 +1130,10 @@ export default function Player({
             exit={{ opacity: 0, y: 3, scale: 0.985, transition: { duration: 0.16 } }}
             transition={reducedMotion ? { duration: 0 } : { type: "spring", stiffness: 520, damping: 44 }}
           >
-            <DanmakuSettingsPanel portalContainer={portalContainer} />
+            <DanmakuSettingsPanel
+              portalContainer={portalContainer}
+              onClose={() => setPrefsOpen(false)}
+            />
           </motion.div>
         ) : null}
       </AnimatePresence>

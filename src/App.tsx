@@ -14,6 +14,7 @@ import type { WatchSeed } from "./features/watch/WatchPage";
 import WatchSkeleton from "./features/watch/WatchSkeleton";
 import { detectSystemLanguage, setLanguage, setLanguagePreference, type Language } from "./i18n";
 import { formatAppNotice, isAppNoticeAllowed } from "./lib/appNoticeFormat";
+import { connectNoticeBridge, createSystemNotifier, resolveNoticePreferences } from "./lib/appNotices";
 import { qualityText } from "./lib/platformText";
 import BrandWordmark from "./components/BrandWordmark";
 import CloseDialog from "./features/close/CloseDialog";
@@ -32,6 +33,7 @@ import {
   settingsPreferences,
   type Preferences,
   type ActiveTask,
+  type AppNotice,
   type RoomRecord,
   type Settings,
 } from "./lib/ipc";
@@ -364,47 +366,32 @@ export default function App() {
     }, 320);
   };
 
-  // 录制播报走系统通知；文案在前端 i18n，切语言即时生效。
+  // 录制播报：应用内 Toast 立即订阅，系统通知权限探测独立异步执行，互不阻塞。
+  // 文案在前端 i18n，切语言即时生效；settingsGet 未返回前先按默认全开处理早期事件。
   useEffect(() => {
     if (!isTauri()) return;
-    let unlisten: (() => void) | undefined;
-    let disposed = false;
-
-    void (async () => {
-      try {
-        const { isPermissionGranted, requestPermission, sendNotification } = await import(
-          "@tauri-apps/plugin-notification"
+    const bridge = connectNoticeBridge<AppNotice>({
+      subscribe: onAppNotice,
+      onNotice: (notice, sendSystem) => {
+        if (notice.suppress) return;
+        const current = resolveNoticePreferences(notifyRef.current);
+        if (!isAppNoticeAllowed(notice.kind, current)) return;
+        const { title, body, toastType } = formatAppNotice(
+          notice,
+          (key, params) => (params ? tRef.current(key, params) : tRef.current(key)),
+          (value) => qualityText(value),
         );
-        let granted = await isPermissionGranted();
-        if (!granted) granted = (await requestPermission()) === "granted";
-
-        const off = await onAppNotice((notice) => {
-          if (notice.suppress) return;
-          const current = notifyRef.current;
-          if (!current || !isAppNoticeAllowed(notice.kind, current)) return;
-          const { title, body, toastType } = formatAppNotice(
-            notice,
-            (key, params) => (params ? tRef.current(key, params) : tRef.current(key)),
-            (value) => qualityText(value),
-          );
-          if (granted) sendNotification({ title, body });
-          notify.toast({
-            type: toastType,
-            title,
-            description: body,
-          });
+        sendSystem(title, body);
+        notify.toast({
+          type: toastType,
+          title,
+          description: body,
         });
-        if (disposed) off();
-        else unlisten = off;
-      } catch (err) {
-        console.warn("notification unavailable", err);
-      }
-    })();
-
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
+      },
+      requestSystemNotifier: createSystemNotifier,
+      onError: (stage, err) => console.warn(`notification ${stage} unavailable`, err),
+    });
+    return () => bridge.dispose();
   }, [notify]);
 
   const dark = appearance === "dark";
@@ -414,8 +401,9 @@ export default function App() {
   const isWin = isTauri() && /Windows/.test(navigator.userAgent);
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-canvas text-ink">
-      {isWin ? <ResizeHandles /> : null}
+    <>
+      {/* 模态焦点陷阱只把应用主壳置 inert；Toast/UndoToast/缩放手柄留在壳外保持可交互。 */}
+      <div data-app-shell="" className="flex h-full min-h-0 flex-col bg-canvas text-ink">
       {tab === "watch" && immersive ? null : (
       <header
         data-tauri-drag-region
@@ -577,6 +565,9 @@ export default function App() {
           />
         )}
       </motion.main>
+      </div>
+
+      {isWin ? <ResizeHandles /> : null}
 
       {closeTasks ? (
         <CloseDialog
@@ -608,6 +599,6 @@ export default function App() {
         onUndo={() => void undoSettingsSave()}
         onDismiss={dismissSettingsUndo}
       />
-    </div>
+    </>
   );
 }
