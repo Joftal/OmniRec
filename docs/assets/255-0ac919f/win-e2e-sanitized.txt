@@ -1,0 +1,80 @@
+2026-12-15 22:24:21.923 +08:00 DEBUG omnirec_lib::jobs: �ǼǺ�̨���� id=job:9190bcc4-d3af-46ad-bf19-0fc76e18ee61 kind=finalize title=�ָ��ϴ�¼��
+2026-12-15 22:24:21.958 +08:00  INFO omnirec_lib: Ӧ��������� version="0.1.0" portable_install_dir=true data_dir=C:\Temp\omnirec-win-e2e\data cache_dir=C:\Temp\omnirec-win-e2e\cache media_root=C:\Temp\omnirec-win-e2e\Recording log_dir=C:\Temp\omnirec-win-e2e\logs
+2026-12-15 22:24:25.466 +08:00  WARN omnirec_lib: OmniRec �������У������������˳�
+2026-12-15 22:24:42.309 +08:00  INFO omnirec_lib::commands: �û�ȷ�������˳�
+2026-12-15 22:24:42.309 +08:00  INFO omnirec_lib::lifecycle: Ӧ���˳�
+2026-12-15 22:24:42.310 +08:00 DEBUG omnirec_lib::recorder: �˳���β��û�н����е�¼�ƻỰ
+2026-12-15 22:24:42.310 +08:00  INFO omnirec_lib: �˳�ǰ��̨��������β
+2026-12-15 22:24:42.311 +08:00  INFO omnirec_lib: �˳�������У���ȷ��ǿ���˳�
+2026-12-15 22:24:42.311 +08:00  INFO omnirec_lib: Ӧ�ÿ�ʼ�˳���β
+2026-12-15 22:24:42.311 +08:00  INFO omnirec_lib: Ӧ���˳���β���
+2026-12-15 22:24:42.639 +08:00 DEBUG omnirec_lib::jobs: �ǼǺ�̨���� id=job:ade5f59f-53f7-4e76-aa12-788d7203119f kind=finalize title=�ָ��ϴ�¼��
+2026-12-15 22:24:42.719 +08:00  INFO omnirec_lib: Ӧ��������� version="0.1.0" portable_install_dir=true data_dir=C:\Temp\omnirec-win-e2e\data cache_dir=C:\Temp\omnirec-win-e2e\cache media_root=C:\Temp\omnirec-win-e2e\Recording log_dir=C:\Temp\omnirec-win-e2e\logs
+2026-12-15 22:24:51.174 +08:00  INFO omnirec_lib::commands: �ָ����� room_id=ed786a30-a128-4e9a-9143-9cbd7fa91eb5
+2026-12-15 22:25:09.942 +08:00  INFO omnirec_lib::view: �뿪�ۿ�ҳ����βȫ����λ count=4
+2026-12-15 22:25:12.999 +08:00  INFO omnirec_lib::commands: �û�ȷ�������˳�
+2026-12-15 22:25:12.999 +08:00  INFO omnirec_lib::lifecycle: Ӧ���˳�
+2026-12-15 22:25:12.999 +08:00 DEBUG omnirec_lib::recorder: �˳���β��û�н����е�¼�ƻỰ
+2026-12-15 22:25:12.999 +08:00  INFO omnirec_lib: �˳�ǰ��̨��������β
+2026-12-15 22:25:12.999 +08:00  INFO omnirec_lib: �˳�������У���ȷ��ǿ���˳�
+2026-12-15 22:25:13.000 +08:00  INFO omnirec_lib: Ӧ�ÿ�ʼ�˳���β
+2026-12-15 22:25:13.000 +08:00  INFO omnirec_lib: Ӧ���˳���β���
+2026-12-15 22:25:56.299 +08:00 DEBUG omnirec_lib::jobs: �ǼǺ�̨���� id=job:61ecab5e-1b7e-4b09-937a-ceb014bd6088 kind=finalize title=�ָ��ϴ�¼��
+2026-12-15 22:25:56.367 +08:00  INFO omnirec_lib: Ӧ��������� version="0.1.0" portable_install_dir=true data_dir=C:\Temp\omnirec-win-e2e\data cache_dir=C:\Temp\omnirec-win-e2e\cache media_root=C:\Temp\omnirec-win-e2e\Recording log_dir=C:\Temp\omnirec-win-e2e\logs
+2026-12-15 22:26:31.894 +08:00 DEBUG omnirec_lib::view: �뿪�ۿ�ҳ��û����Ҫ��β�Ĳ�λ
+2026-12-15 22:26:36.480 +08:00  INFO omnirec_lib::commands: �ֶ���ʼ¼�� room_id=ed786a30-a128-4e9a-9143-9cbd7fa91eb5
+2026-12-15 22:26:36.624 +08:00  INFO omnirec_lib::recorder: ��ʼ¼�� room_id=ed786a30-a128-4e9a-9143-9cbd7fa91eb5 session_id=6b6a07b9-b07d-425d-a382-c87d418f4a14 room=����������Ա�� file=C:\Temp\omnirec-win-e2e\Recording\��������\����������Ա��\��������-����������Ա��-��ʱ�ջ�ҹ�����£��ƹ�Ů���ڳ￪����-2026-12-15_22-26-36.flv quality=ԭ�� �� FLV �� H.264 requested_qn=40000 actual_qn=10000 line=d1--cn-gotcha07b.bilivideo.com split_on_title=false split_max_duration_sec=0 split_max_size_mb=0
+2026-12-15 22:26:36.669 +08:00  INFO omnirec_lib::commands: �ֶ���ʼ¼�� room_id=dff98dab-ec31-476e-a185-029a17efb08f
+2026-12-15 22:26:36.913 +08:00  INFO omnirec_lib::recorder: ��ʼ¼�� room_id=dff98dab-ec31-476e-a185-029a17efb08f session_id=b3e7253f-12b6-4891-b555-6ae05a9bd634 room=�𹾹��𹾹�doinb file=C:\Temp\omnirec-win-e2e\Recording\����\�𹾹�������doinb\����-�𹾹��𹾹�doinb-����ֱ�� !!!!!!!!!!!!!!!-2026-12-15_22-26-36.flv quality=ԭ��1080P60 �� FLV requested_qn=40000 actual_qn=10000 line=��·7 split_on_title=false split_max_duration_sec=0 split_max_size_mb=0
+2026-12-15 22:26:36.951 +08:00  INFO omnirec_lib::commands: �ֶ���ʼ¼�� room_id=c816bb58-ae71-4e9f-8b45-9788063b78b6
+2026-12-15 22:26:38.013 +08:00  INFO omnirec_lib::recorder: ��ʼ¼�� room_id=c816bb58-ae71-4e9f-8b45-9788063b78b6 session_id=a8f611cb-b71d-4256-a538-c46fe86c3010 room=kRYST4L file=C:\Temp\omnirec-win-e2e\Recording\����\kRYST4L\����-kRYST4L-��ս��ͷ��-2026-12-15_22-26-37.flv quality=����20M �� FLV requested_qn=40000 actual_qn=10000 line=��Ѷ�� split_on_title=false split_max_duration_sec=0 split_max_size_mb=0
+2026-12-15 22:26:38.048 +08:00  INFO omnirec_lib::commands: �ֶ���ʼ¼�� room_id=858f4f80-e7fb-4c06-942e-d884d41ba0ca
+2026-12-15 22:26:39.536 +08:00  INFO omnirec_lib::recorder: ��ʼ¼�� room_id=858f4f80-e7fb-4c06-942e-d884d41ba0ca session_id=30f55c65-a516-4cab-8dd8-71910f856393 room=��С�� file=C:\Temp\omnirec-win-e2e\Recording\����\��С��\����-��С��-��С������ֱ��-2026-12-15_22-26-39.flv quality=���� �� FLV requested_qn=40000 actual_qn=10000 line=q13 FLV split_on_title=false split_max_duration_sec=0 split_max_size_mb=0
+2026-12-15 22:26:57.722 +08:00  INFO omnirec_lib::commands: �ֶ�ֹͣ¼�� room_id=ed786a30-a128-4e9a-9143-9cbd7fa91eb5
+2026-12-15 22:26:57.722 +08:00  INFO omnirec_lib::recorder: ����ֹͣ¼�� room_id="ed786a30-a128-4e9a-9143-9cbd7fa91eb5" reason="stopped"
+2026-12-15 22:26:57.724 +08:00  INFO omnirec_lib::commands: �ֶ�ֹͣ¼�� room_id=dff98dab-ec31-476e-a185-029a17efb08f
+2026-12-15 22:26:57.724 +08:00  INFO omnirec_lib::recorder: ����ֹͣ¼�� room_id="dff98dab-ec31-476e-a185-029a17efb08f" reason="stopped"
+2026-12-15 22:26:57.731 +08:00  INFO omnirec_lib::commands: �ֶ�ֹͣ¼�� room_id=c816bb58-ae71-4e9f-8b45-9788063b78b6
+2026-12-15 22:26:57.731 +08:00  INFO omnirec_lib::recorder: ����ֹͣ¼�� room_id="c816bb58-ae71-4e9f-8b45-9788063b78b6" reason="stopped"
+2026-12-15 22:26:57.736 +08:00  INFO omnirec_lib::commands: �ֶ�ֹͣ¼�� room_id=858f4f80-e7fb-4c06-942e-d884d41ba0ca
+2026-12-15 22:26:57.736 +08:00  INFO omnirec_lib::recorder: ����ֹͣ¼�� room_id="858f4f80-e7fb-4c06-942e-d884d41ba0ca" reason="stopped"
+2026-12-15 22:26:58.111 +08:00 DEBUG omnirec_lib::segment: ��ʼ�ϲ���Ƭ path=C:\Temp\omnirec-win-e2e\Recording\����\�������𹾹�doinb\����-�𹾹��𹾹�doinb-����ֱ�� !!!!!!!!!!!!!!!-2026-12-15_22-26-36.flv parts=1 bytes=15624492
+2026-12-15 22:26:58.202 +08:00 DEBUG omnirec_lib::segment: ��ʼ�ϲ���Ƭ path=C:\Temp\omnirec-win-e2e\Recording\����\kRYST4L\����-kRYST4L-��ս��ͷ��-2026-12-15_22-26-37.flv parts=1 bytes=24031476
+2026-12-15 22:26:58.299 +08:00  INFO omnirec_lib::segment: ��Ƭ�ϲ���� path=C:\Temp\omnirec-win-e2e\Recording\����\�������𹾹�doinb\����-�𹾹��𹾹�doinb-����ֱ�� !!!!!!!!!!!!!!!-2026-12-15_22-26-36.flv parts=1 bytes=15040047 elapsed_ms=188
+2026-12-15 22:26:58.301 +08:00  INFO omnirec_lib::recorder: �����ɣ��ͷ���β��ǲ�ת���̨���� room_id="dff98dab-ec31-476e-a185-029a17efb08f" session_id=b3e7253f-12b6-4891-b555-6ae05a9bd634 clips=1
+2026-12-15 22:26:58.371 +08:00  INFO omnirec_lib::segment: ��Ƭ�ϲ���� path=C:\Temp\omnirec-win-e2e\Recording\����\kRYST4L\����-kRYST4L-��ս��ͷ��-2026-12-15_22-26-37.flv parts=1 bytes=23269363 elapsed_ms=169
+2026-12-15 22:26:58.374 +08:00  INFO omnirec_lib::recorder: �����ɣ��ͷ���β��ǲ�ת���̨���� room_id="c816bb58-ae71-4e9f-8b45-9788063b78b6" session_id=a8f611cb-b71d-4256-a538-c46fe86c3010 clips=1
+2026-12-15 22:26:58.710 +08:00  INFO omnirec_lib::recorder: ¼�ƽ��� room_id="dff98dab-ec31-476e-a185-029a17efb08f" session_id=b3e7253f-12b6-4891-b555-6ae05a9bd634 status="finished" reason="stopped" file_size=15040047 restarts=0 elapsed_ms=21797
+2026-12-15 22:26:58.749 +08:00 DEBUG omnirec_lib::segment: ��ʼ�ϲ���Ƭ path=C:\Temp\omnirec-win-e2e\Recording\����\��С��\����-��С��-��С������ֱ��-2026-12-15_22-26-39.flv parts=1 bytes=4215524
+2026-12-15 22:26:58.764 +08:00  INFO omnirec_lib::recorder: ¼�ƽ��� room_id="c816bb58-ae71-4e9f-8b45-9788063b78b6" session_id=a8f611cb-b71d-4256-a538-c46fe86c3010 status="finished" reason="stopped" file_size=23269363 restarts=0 elapsed_ms=20750
+2026-12-15 22:26:58.813 +08:00 DEBUG omnirec_lib::segment: ��ʼ�ϲ���Ƭ path=C:\Temp\omnirec-win-e2e\Recording\��������\����������Ա��\��������-����������Ա��-��ʱ�ջ�ҹ�����£��ƹ�Ů���ڳ￪����-2026-12-15_22-26-36.flv parts=1 bytes=5618380
+2026-12-15 22:26:58.893 +08:00  INFO omnirec_lib::segment: ��Ƭ�ϲ���� path=C:\Temp\omnirec-win-e2e\Recording\����\��С��\����-��С��-��С������ֱ��-2026-12-15_22-26-39.flv parts=1 bytes=4021234 elapsed_ms=143
+2026-12-15 22:26:58.895 +08:00  INFO omnirec_lib::recorder: �����ɣ��ͷ���β��ǲ�ת���̨���� room_id="858f4f80-e7fb-4c06-942e-d884d41ba0ca" session_id=30f55c65-a516-4cab-8dd8-71910f856393 clips=1
+2026-12-15 22:26:59.026 +08:00  INFO omnirec_lib::segment: ��Ƭ�ϲ���� path=C:\Temp\omnirec-win-e2e\Recording\��������\����������Ա��\��������-����������Ա��-��ʱ�ջ�ҹ�����£��ƹ�Ů���ڳ￪����-2026-12-15_22-26-36.flv parts=1 bytes=5215116 elapsed_ms=213
+2026-12-15 22:26:59.029 +08:00  INFO omnirec_lib::recorder: �����ɣ��ͷ���β��ǲ�ת���̨���� room_id="ed786a30-a128-4e9a-9143-9cbd7fa91eb5" session_id=6b6a07b9-b07d-425d-a382-c87d418f4a14 clips=1
+2026-12-15 22:26:59.031 +08:00  INFO omnirec_lib::recorder: ¼�ƽ��� room_id="858f4f80-e7fb-4c06-942e-d884d41ba0ca" session_id=30f55c65-a516-4cab-8dd8-71910f856393 status="finished" reason="stopped" file_size=4021234 restarts=0 elapsed_ms=19494
+2026-12-15 22:26:59.197 +08:00  INFO omnirec_lib::recorder: ¼�ƽ��� room_id="ed786a30-a128-4e9a-9143-9cbd7fa91eb5" session_id=6b6a07b9-b07d-425d-a382-c87d418f4a14 status="finished" reason="stopped" file_size=5215116 restarts=0 elapsed_ms=22573
+2026-12-15 22:27:11.146 +08:00  INFO omnirec_lib::commands: �ֶ���ʼ¼�� room_id=ed786a30-a128-4e9a-9143-9cbd7fa91eb5
+2026-12-15 22:27:11.197 +08:00  INFO omnirec_lib::recorder: ��ʼ¼�� room_id=ed786a30-a128-4e9a-9143-9cbd7fa91eb5 session_id=04f7bb62-bccc-4f3c-9e79-2087ea975608 room=����������Ա�� file=C:\Temp\omnirec-win-e2e\Recording\��������\����������Ա��\��������-����������Ա��-��ʱ�ջ�ҹ�����£��ƹ�Ů���ڳ￪����-2026-12-15_22-27-11.flv quality=ԭ�� �� FLV �� H.264 requested_qn=40000 actual_qn=10000 line=d1--cn-gotcha07b.bilivideo.com split_on_title=false split_max_duration_sec=0 split_max_size_mb=0
+2026-12-15 22:27:31.075 +08:00  INFO omnirec_lib::state: ��β�ϴ��쳣�˳���¼�Ƽ�¼ count=1
+2026-12-15 22:27:31.076 +08:00 DEBUG omnirec_lib::jobs: �ǼǺ�̨���� id=job:1912072a-6542-4686-a5ec-9608c6cd8a0c kind=finalize title=�ָ��ϴ�¼��
+2026-12-15 22:27:31.153 +08:00  INFO omnirec_lib: Ӧ��������� version="0.1.0" portable_install_dir=true data_dir=C:\Temp\omnirec-win-e2e\data cache_dir=C:\Temp\omnirec-win-e2e\cache media_root=C:\Temp\omnirec-win-e2e\Recording log_dir=C:\Temp\omnirec-win-e2e\logs
+2026-12-15 22:27:35.346 +08:00  WARN omnirec_lib::segment: �ѻָ��ɲ���βƬ���������ж�ԭ�� path=C:\Temp\omnirec-win-e2e\Recording\��������\����������Ա��\��������-����������Ա��-��ʱ�ջ�ҹ�����£��ƹ�Ů���ڳ￪����-2026-12-15_22-27-11.part0000.recovery-source.ts
+2026-12-15 22:27:35.346 +08:00 DEBUG omnirec_lib::segment: ��ʼ�ϲ���Ƭ path=C:\Temp\omnirec-win-e2e\Recording\��������\����������Ա��\��������-����������Ա��-��ʱ�ջ�ҹ�����£��ƹ�Ů���ڳ￪����-2026-12-15_22-27-11.flv parts=1 bytes=2985440
+2026-12-15 22:27:35.504 +08:00  INFO omnirec_lib::segment: ��Ƭ�ϲ���� path=C:\Temp\omnirec-win-e2e\Recording\��������\����������Ա��\��������-����������Ա��-��ʱ�ջ�ҹ�����£��ƹ�Ů���ڳ￪����-2026-12-15_22-27-11.flv parts=1 bytes=2769216 elapsed_ms=158
+2026-12-15 22:27:35.762 +08:00  INFO omnirec_lib::recorder: ���ָ��嵥�ָ�������β session=04f7bb62-bccc-4f3c-9e79-2087ea975608 clips=1 total=1 bytes=2769216 db_ok=true
+2026-12-15 22:27:35.762 +08:00  INFO omnirec_lib::state: �ָ��ϴα���������¼�� recovered=1 recovered_bytes=2769216
+2026-12-15 22:27:49.873 +08:00  INFO omnirec_lib::commands: ��ʼת��װ session_id=6b6a07b9-b07d-425d-a382-c87d418f4a14 file=C:\Temp\omnirec-win-e2e\Recording\��������\����������Ա��\��������-����������Ա��-��ʱ�ջ�ҹ�����£��ƹ�Ů���ڳ￪����-2026-12-15_22-26-36.flv
+2026-12-15 22:27:50.335 +08:00  INFO omnirec_lib::commands: �ֶ�ת��װ��ɲ��л����ļ� session_id=6b6a07b9-b07d-425d-a382-c87d418f4a14 out=C:\Temp\omnirec-win-e2e\Recording\��������\����������Ա��\��������-����������Ա��-��ʱ�ջ�ҹ���������ƹ�Ů���ڳ￪����-2026-12-15_22-26-36.mp4 source=C:\Temp\omnirec-win-e2e\Recording\��������\����������Ա��\��������-����������Ա��-��ʱ�ջ�ҹ�����£��ƹ�Ů���ڳ￪����-2026-12-15_22-26-36.flv
+2026-12-15 22:27:52.791 +08:00  INFO omnirec_lib::commands: ��ʼ��Ļ��¼ session_id=b3e7253f-12b6-4891-b555-6ae05a9bd634 source=C:\Temp\omnirec-win-e2e\Recording\����\�𹾹��𹾹�doinb\����-�𹾹��𹾹�doinb-����ֱ�� !!!!!!!!!!!!!!!-2026-12-15_22-26-36.flv options=720p �� CRF24 �� ���� �� ������Ƶ task="manual:burn:b3e7253f-12b6-4891-b555-6ae05a9bd634:e7f585ae-70dc-45dd-953e-57c9cb5cbef8"
+2026-12-15 22:27:59.747 +08:00  INFO omnirec_lib::commands: ��Ļ��¼��ɣ������������汾 session_id=b3e7253f-12b6-4891-b555-6ae05a9bd634 out=C:\Temp\omnirec-win-e2e\Recording\����\�𹾹��𹾹�doinb\����-�𹾹��𹾹�doinb-����ֱ�� !!!!!!!!!!!!!!!-2026-12-15_22-26-36.danmaku.mp4 source=C:\Temp\omnirec-win-e2e\Recording\����\�𹾹��𹾹�doinb\����-�𹾹�����doinb-����ֱ�� !!!!!!!!!!!!!!!-2026-12-15_22-26-36.flv
+2026-12-15 22:28:03.743 +08:00  INFO omnirec_lib::commands: �ֶ���ʼ¼�� room_id=ed786a30-a128-4e9a-9143-9cbd7fa91eb5
+2026-12-15 22:28:03.856 +08:00  INFO omnirec_lib::recorder: ��ʼ¼�� room_id=ed786a30-a128-4e9a-9143-9cbd7fa91eb5 session_id=d098bcc7-80b2-448d-a82e-ea07bc082f51 room=����������Ա�� file=C:\Temp\omnirec-win-e2e\Recording\��������\����������Ա��\��������-����������Ա��-��ʱ�ջ�ҹ�����£��ƹ�Ů���ڳ￪����-2026-12-15_22-28-03.flv quality=ԭ�� �� FLV �� H.264 requested_qn=40000 actual_qn=10000 line=d1--cn-gotcha07b.bilivideo.com split_on_title=false split_max_duration_sec=0 split_max_size_mb=0
+2026-12-15 22:28:08.883 +08:00  INFO omnirec_lib::lifecycle: �˳���δ����������� tasks=1
+2026-12-15 22:28:11.056 +08:00  INFO omnirec_lib::commands: �û�ѡ��������ɺ��Զ��˳�
+2026-12-15 22:28:11.059 +08:00  INFO omnirec_lib::commands: �ֶ�ֹͣ¼�� room_id=ed786a30-a128-4e9a-9143-9cbd7fa91eb5
+2026-12-15 22:28:11.059 +08:00  INFO omnirec_lib::recorder: ����ֹͣ¼�� room_id="ed786a30-a128-4e9a-9143-9cbd7fa91eb5" reason="stopped"
+2026-12-15 22:28:11.932 +08:00 DEBUG omnirec_lib::segment: ��ʼ�ϲ���Ƭ path=C:\Temp\omnirec-win-e2e\Recording\��������\����������Ա��\��������-����������Ա��-��ʱ�ջ�ҹ�����£��ƹ�Ů���ڳ￪����-2026-12-15_22-28-03.flv parts=1 bytes=3250332
+2026-12-15 22:28:12.086 +08:00  INFO omnirec_lib::segment: ��Ƭ�ϲ���� path=C:\Temp\omnirec-win-e2e\Recording\��������\����������Ա��\��������-����������Ա��-��ʱ�ջ�ҹ�����£��ƹ�Ů���ڳ￪����-2026-12-15_22-28-03.flv parts=1 bytes=3051449 elapsed_ms=154
+2026-12-15 22:28:12.090 +08:00  INFO omnirec_lib::recorder: �����ɣ��ͷ���β��ǲ�ת���̨���� room_id="ed786a30-a128-4e9a-9143-9cbd7fa91eb5" session_id=d098bcc7-80b2-448d-a82e-ea07bc082f51 clips=1
+2026-12-15 22:28:12.301 +08:00  INFO omnirec_lib::recorder: ¼�ƽ��� room_id="ed786a30-a128-4e9a-9143-9cbd7fa91eb5" session_id=d098bcc7-80b2-448d-a82e-ea07bc082f51 status="finished" reason="stopped" file_size=3051449 restarts=0 elapsed_ms=8444
