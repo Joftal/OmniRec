@@ -938,6 +938,95 @@ fn cleanup_dir(dir: &Path, retention_days: u32, current: Option<&Path>) -> io::R
     }
 }
 
+/// 脱敏非完整 URL 位置的凭据片段：`Cookie:`/`Authorization:` 等头部到行尾，`token=...`/`sign=...` 等到分隔符。
+pub(crate) fn redact_sensitive_fragments(text: &str) -> String {
+    let bytes = text.as_bytes();
+    // ASCII 小写化不改变长度与字节位置，便于在原文上按同一索引切片。
+    let lower = text.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if boundary {
+            if let Some(key) = SENSITIVE_LOG_KEYS
+                .iter()
+                .find(|key| lower_bytes[i..].starts_with(key.as_bytes()))
+            {
+                let mut j = i + key.len();
+                while matches!(bytes.get(j), Some(b' ' | b'\t' | b'"' | b'\'')) {
+                    j += 1;
+                }
+                if let Some(&sep) = bytes.get(j) {
+                    if sep == b'=' || sep == b':' {
+                        out.push_str(&text[cursor..j]);
+                        out.push(sep as char);
+                        let (value_end, replacement) = if sep == b'='
+                            && !matches!(
+                                *key,
+                                "cookie" | "authorization" | "proxy-authorization" | "set-cookie"
+                            ) {
+                            let mut end = j + 1;
+                            while matches!(bytes.get(end), Some(b' ' | b'\t')) {
+                                end += 1;
+                            }
+                            while end < bytes.len() {
+                                let b = bytes[end];
+                                if b.is_ascii_whitespace()
+                                    || matches!(
+                                        b,
+                                        b'&' | b',' | b';' | b')' | b']' | b'}' | b'<' | b'>'
+                                    )
+                                {
+                                    break;
+                                }
+                                end += 1;
+                            }
+                            (end, "***")
+                        } else {
+                            (bytes.len(), " ***")
+                        };
+                        out.push_str(replacement);
+                        cursor = value_end;
+                        i = value_end;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+/// 敏感键按长到短排列，先匹配完整键名（如 proxy-authorization 先于 authorization）。
+const SENSITIVE_LOG_KEYS: &[&str] = &[
+    "proxy-authorization",
+    "authorization",
+    "set-cookie",
+    "access_token",
+    "refresh_token",
+    "session_id",
+    "qrcode_key",
+    "signature",
+    "sessionid",
+    "sessdata",
+    "bili_jct",
+    "password",
+    "cookie",
+    "passwd",
+    "secret",
+    "session",
+    "ticket",
+    "token",
+    "sign",
+    "auth",
+    "sig",
+    "key",
+];
+
 /// 脱敏任意文本（例如 FFmpeg stderr）中的流地址鉴权参数与 userinfo，防止签名/令牌明文落盘。
 pub(crate) fn redact_url_secrets(text: &str) -> String {
     const SCHEMES: [&str; 6] = [
@@ -968,7 +1057,7 @@ pub(crate) fn redact_url_secrets(text: &str) -> String {
             let b = bytes[url_end];
             if b.is_ascii_whitespace()
                 || b.is_ascii_control()
-                || matches!(b, b'\'' | b'"' | b'<' | b'>' | b')' | b']' | b',')
+                || matches!(b, b'\'' | b'"' | b'<' | b'>' | b')' | b',')
             {
                 break;
             }
@@ -982,7 +1071,7 @@ pub(crate) fn redact_url_secrets(text: &str) -> String {
         out.push_str(&redact_single_url(raw_url));
         cursor = url_end;
     }
-    out
+    redact_sensitive_fragments(&out)
 }
 
 fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
@@ -1000,7 +1089,10 @@ fn redact_single_url(raw: &str) -> String {
         let has_userinfo = !parsed.username().is_empty() || parsed.password().is_some();
         let has_query = parsed.query().is_some();
         let has_fragment = parsed.fragment().is_some();
-        if !has_userinfo && !has_query && !has_fragment {
+        let path = crate::platform::http::log_path(&parsed);
+        if path != parsed.path() {
+            parsed.set_path(&path);
+        } else if !has_userinfo && !has_query && !has_fragment {
             return raw.to_string();
         }
         if has_userinfo {
@@ -1498,6 +1590,29 @@ mod tests {
         assert!(dir.join("omnirec-2020-01-01.log.bak").exists());
         assert!(dir.join("omnirec-2020-01-02.log").is_dir());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redact_headers_and_local_media_paths_before_logging() {
+        for text in [
+            "Cookie: sid=MARK; name=MARK",
+            "proxy-AUTHORIZATION: Basic MARK",
+            "Authorization = Bearer MARK",
+            "Set-Cookie: sessionid=MARK; Path=/",
+            r#"{"Cookie":"sid=MARK"}"#,
+            "token = MARK",
+            "http://127.0.0.1:56123/MARK/resource/stream.flv",
+            "http://127.0.0.1:56123/s/MARK/room/index.m3u8",
+            "http://127.0.0.1:56123/i/MARK/avatar",
+            "http://[::1]:56123/MARK/stream.flv?sign=MARK",
+            "Opening https://example.org/path/sign=MARK/hls.m3u8?q=MARK",
+        ] {
+            assert!(!redact_url_secrets(text).contains("MARK"), "{text}");
+        }
+        assert_eq!(
+            redact_url_secrets("HTTP error 403 Forbidden"),
+            "HTTP error 403 Forbidden"
+        );
     }
 
     #[test]

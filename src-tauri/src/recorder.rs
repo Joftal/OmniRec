@@ -276,14 +276,28 @@ fn segment_for_duration_between(limit: Duration, min: u32, max: u32) -> u32 {
     best.0
 }
 
-struct RespawnChange {
-    changed: bool,
-    quality_changed: bool,
+/// 兼容续录/升级已拉起新进程，但要等本次进程真正写出有效新增后才提交画质/线路。
+struct PendingRespawnChange {
+    actual_qn: u32,
+    candidate_name: String,
+    group_name: String,
+    notice_kind: &'static str,
+}
+
+/// 有效新增确认后的待落库/通知结果；在释放 inner 锁后统一提交。
+#[derive(Debug)]
+struct RespawnCommit {
+    session_id: String,
+    actual_qn: u32,
     previous_qn: u32,
     previous_quality: String,
+    quality: String,
+    line: String,
+    quality_changed: bool,
     history: Vec<QualitySegment>,
     host_name: String,
     notify_live: bool,
+    notice_kind: &'static str,
 }
 
 struct RespawnSpawn<'a> {
@@ -297,6 +311,7 @@ struct RespawnSpawn<'a> {
     actual_qn: u32,
     count_restart: bool,
     count_upgrade: bool,
+    notice_kind: &'static str,
     restarts: u32,
     requested_qn: u32,
     /// 受控下载输入；测试在拉起进程前就中止时可缺省。
@@ -391,7 +406,7 @@ enum RespawnOutcome {
 }
 
 enum ReplaceOutcome {
-    Installed(Option<RespawnChange>),
+    Installed,
     Cancelled,
     Failed,
 }
@@ -668,9 +683,9 @@ type ProxyRevision = (u64, u64, u64);
 fn proxy_revision_tuple(platform: &str) -> ProxyRevision {
     let manager = crate::proxy::manager();
     (
-        manager.revision(platform, crate::proxy::Purpose::Room),
-        manager.revision(platform, crate::proxy::Purpose::Stream),
-        manager.revision(platform, crate::proxy::Purpose::Media),
+        manager.wait_revision(platform, crate::proxy::Purpose::Room),
+        manager.wait_revision(platform, crate::proxy::Purpose::Stream),
+        manager.wait_revision(platform, crate::proxy::Purpose::Media),
     )
 }
 
@@ -698,7 +713,7 @@ fn wait_retry_allowed(
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Default)]
 struct MediaObservation {
     /// 当前进程首次确认写出有效音视频。
     confirmed_now: bool,
@@ -706,6 +721,8 @@ struct MediaObservation {
     wait_cleared: bool,
     /// 本次观测到截止前的有效写入：应撤销旧离线证据。
     wrote: bool,
+    /// 本次有效写入提交了一次待确认的续录画质/线路变化（锁外落库与通知）。
+    respawn_commit: Option<RespawnCommit>,
 }
 
 /// 有效媒体 = FFmpeg 报告非零媒体进度 且 本次进程启动后分片确实增长。
@@ -783,6 +800,48 @@ pub(crate) enum FileGrowth {
     Growing,
     Stopped,
     Unknown,
+}
+
+/// 首次确认有效新增后，把 install_respawn_child 暂存的画质/线路变更落到内存状态；
+/// 只在锁内改内存，返回的提交结果由调用方在锁外写库和发通知。
+fn commit_pending_respawn(active: &mut Active) -> Option<RespawnCommit> {
+    let pending = active.pending_respawn.take()?;
+    let previous_qn = active.qn;
+    let previous_quality = active.recording.quality.clone();
+    let quality_changed = actual_quality_changed(
+        previous_qn,
+        &previous_quality,
+        pending.actual_qn,
+        &pending.candidate_name,
+    );
+    let line_changed = active.recording.line != pending.group_name;
+    if !quality_changed && !line_changed {
+        return None;
+    }
+    if quality_changed {
+        active.qn = pending.actual_qn;
+        active.recording.quality = pending.candidate_name.clone();
+        active.quality_history.push(QualitySegment {
+            at: crate::db::now_ts(),
+            qn: pending.actual_qn,
+            quality: pending.candidate_name.clone(),
+            line: pending.group_name.clone(),
+        });
+    }
+    active.recording.line = pending.group_name.clone();
+    Some(RespawnCommit {
+        session_id: active.recording.session_id.clone(),
+        actual_qn: pending.actual_qn,
+        previous_qn,
+        previous_quality,
+        quality: pending.candidate_name,
+        line: pending.group_name,
+        quality_changed,
+        history: active.quality_history.clone(),
+        host_name: active.host_name.clone(),
+        notify_live: active.notify_live,
+        notice_kind: pending.notice_kind,
+    })
 }
 
 /// 有效媒体 = FFmpeg 报告非零媒体进度 且 本次进程启动后分片确实增长。
@@ -897,6 +956,9 @@ fn observe_active_media(
             active.process_media = true;
             obs.confirmed_now = true;
         }
+        if active.pending_respawn.is_some() {
+            obs.respawn_commit = commit_pending_respawn(active);
+        }
         if active.wait.take().is_some() {
             obs.wait_cleared = true;
         }
@@ -980,8 +1042,7 @@ fn record_active_diagnostic(
     let diagnostic = boundary::ProcessDiagnostic::from_fields(boundary::DiagnosticFields {
         seq: active.process_seq.max(1),
         media_seq,
-        cdn_label: &active.recording.line,
-
+        cdn_label: active.process_line(),
         codec: active.codec.map_or("unknown", |codec| codec.as_str()),
         format: active.format.as_str(),
         start_part: active.first_part,
@@ -998,7 +1059,7 @@ fn record_active_diagnostic(
     });
     tracing::info!(
         seq = diagnostic.seq,
-        qn = active.qn,
+        qn = active.pending_respawn.as_ref().map_or(active.qn, |pending| pending.actual_qn),
         codec = %diagnostic.codec,
         format = %diagnostic.format,
         restarts = diagnostic.restarts,
@@ -1206,7 +1267,7 @@ async fn acquire_media_once(
                     // 每次候选准备都保留房间归属，使拒绝/不兼容记账进入正确的通知上下文。
                     crate::proxy::notice::with_rooms(rooms, async {
                         if route.platform == "huya" && route.endpoint.is_some() {
-                            crate::proxy::media::prepare_recording(
+                            crate::proxy::media::prepare_with_rejection(
                                 route,
                                 &candidate,
                                 |status, delay| {
@@ -1365,6 +1426,8 @@ struct Active {
     boundary: Option<boundary::Tracker>,
     /// 仅在等待期间试启动时设置，截止前有效写入或确认整段重复后解除。
     waiting_trial: Option<u32>,
+    /// 兼容续录/升级待提交的新画质与线路：首次有效新增后提交一次。
+    pending_respawn: Option<PendingRespawnChange>,
     /// 本场已确认的重叠裁剪决定，用于时间轴及合并清单。
     cuts: Vec<overlap::Cut>,
     /// 本场已确认纯重复、合并时应跳过的分片号。
@@ -1476,6 +1539,7 @@ impl ActiveAssemble {
             wait: self.wait,
             boundary: None,
             waiting_trial: None,
+            pending_respawn: None,
             cuts: Vec::new(),
             duplicate_parts: Vec::new(),
             #[cfg(test)]
@@ -1531,6 +1595,16 @@ fn apply_respawn_growth_baseline(active: &mut Active, baseline_bytes: u64, now: 
 }
 
 impl Active {
+    /// 当前进程尝试的线路可能还未写出有效媒体。诊断和失败降权必须归给该次尝试，
+    /// 界面与历史则继续展示上一段确认过的线路。
+    fn process_line(&self) -> &str {
+        self.pending_respawn
+            .as_ref()
+            .map_or(self.recording.line.as_str(), |pending| {
+                pending.group_name.as_str()
+            })
+    }
+
     fn request_stop(&mut self) {
         #[cfg(windows)]
         {
@@ -2524,7 +2598,7 @@ impl Recorder {
         if active.platform != "huya" {
             return;
         }
-        let line = active.recording.line.clone();
+        let line = active.process_line().to_owned();
         let manual = active.line.is_some();
         let delay = active.huya.note_exit(&line, kind, manual, now_ms);
         tracing::info!(
@@ -3719,7 +3793,7 @@ impl Recorder {
                 let reason = self
                     .stop_reason(&id)
                     .or_else(|| Some("app_exit".to_string()));
-                self.settle_tail_before_stop(&id).await;
+                self.settle_tail_before_stop(Some(app), &id).await;
                 self.finalize(app, &id, std::process::ExitStatus::default(), reason, true)
                     .await;
                 continue;
@@ -3754,7 +3828,7 @@ impl Recorder {
                     })
                 }
             };
-            self.settle_tail_before_stop(&id).await;
+            self.settle_tail_before_stop(Some(app), &id).await;
             self.finalize(app, &id, status.0, status.1, true).await;
         }
         tracing::info!(count = total, "录制会话收尾完成");
@@ -3938,6 +4012,50 @@ impl Recorder {
             .expect("录制状态被污染")
             .get(room_id)
             .is_some_and(|active| active.process_media)
+    }
+
+    /// 有效新增确认后提交续录画质/线路：锁外写库、记日志并通知，整次变化只提交一次。
+    fn apply_respawn_commit(
+        &self,
+        app: Option<&AppHandle>,
+        room_id: &str,
+        commit: Option<RespawnCommit>,
+    ) {
+        let Some(commit) = commit else {
+            return;
+        };
+        if commit.quality_changed {
+            tracing::warn!(
+                room_id,
+                previous_qn = commit.previous_qn,
+                actual_qn = commit.actual_qn,
+                previous_quality = %commit.previous_quality,
+                quality = %commit.quality,
+                "续录实际画质发生变化"
+            );
+        }
+        if let Err(err) = self.db.update_session_quality(
+            &commit.session_id,
+            &commit.quality,
+            &commit.line,
+            &commit.history,
+        ) {
+            tracing::warn!(%err, room_id, "续录画质/线路写回数据库失败");
+        }
+        if commit.quality_changed && commit.notify_live {
+            if let Some(app) = app {
+                emit_notice(
+                    app,
+                    commit.notice_kind,
+                    room_id,
+                    &commit.host_name,
+                    Some(format!("{} → {}", commit.previous_quality, commit.quality)),
+                );
+            }
+        }
+        if let Some(app) = app {
+            self.broadcast_room(app, room_id);
+        }
     }
 
     /// 只同步等待窗口的补查标记与节奏；离线计数/去重/令牌全部由共享证据维护。
@@ -4200,12 +4318,13 @@ impl Recorder {
 
     /// 手动停止/房间移除/应用退出前收束在途边界并登记尾部：限时等待闭合比对、不重启、
     /// 不改停止原因，也不清除等待通知状态；已就绪结果照用，未就绪则保守退回旧判定。
-    async fn settle_tail_before_stop(&self, room_id: &str) {
+    async fn settle_tail_before_stop(&self, app: Option<&AppHandle>, room_id: &str) {
         let should = {
             let inner = self.inner.lock().expect("录制状态被污染");
             inner.get(room_id).is_some_and(|active| {
-                active.platform == "huya"
-                    && (active.boundary.is_some() || active.progress.snapshot().elapsed_ms > 0)
+                active.pending_respawn.is_some()
+                    || (active.platform == "huya"
+                        && (active.boundary.is_some() || active.progress.snapshot().elapsed_ms > 0))
             })
         };
         if !should {
@@ -4228,36 +4347,42 @@ impl Recorder {
             .and_then(Result::ok);
         let now = Instant::now();
         let wall = crate::clock::now_ms();
-        let mut inner = self.inner.lock().expect("录制状态被污染");
-        let Some(active) = inner.get_mut(room_id) else {
-            return;
+        let commit = {
+            let mut inner = self.inner.lock().expect("录制状态被污染");
+            let Some(active) = inner.get_mut(room_id) else {
+                return;
+            };
+            let saved_wait = active.wait.clone();
+            match scan {
+                Some(scan) => {
+                    let progress = active.progress.snapshot();
+                    let baseline = active.media_baseline_bytes;
+                    let last_part = scan.part_or(active.first_part);
+                    if let Some(tracker) = active.boundary.as_mut() {
+                        tracker.settle_stop(progress, scan.bytes, baseline, last_part, now, wall);
+                    }
+                    let obs = observe_active_media(active, &path, scan.bytes, last_part);
+                    active.wait = saved_wait;
+                    if active.wait.is_some() {
+                        active.set_waiting_phase();
+                    }
+                    obs.respawn_commit
+                }
+                None => {
+                    if let Some(tracker) = active.boundary.as_mut() {
+                        tracker.force_fallback();
+                    }
+                    None
+                }
+            }
         };
-        let saved_wait = active.wait.clone();
-        match scan {
-            Some(scan) => {
-                let progress = active.progress.snapshot();
-                let baseline = active.media_baseline_bytes;
-                let last_part = scan.part_or(active.first_part);
-                if let Some(tracker) = active.boundary.as_mut() {
-                    tracker.settle_stop(progress, scan.bytes, baseline, last_part, now, wall);
-                }
-                let _ = observe_active_media(active, &path, scan.bytes, last_part);
-                active.wait = saved_wait;
-                if active.wait.is_some() {
-                    active.set_waiting_phase();
-                }
-            }
-            None => {
-                if let Some(tracker) = active.boundary.as_mut() {
-                    tracker.force_fallback();
-                }
-            }
-        }
+        self.apply_respawn_commit(app, room_id, commit);
     }
 
     /// 进程退出/卡死后读取本次中转的结构化失败码，并记录最后一次有效进度与缺口。
     async fn observe_process_end(
         &self,
+        app: Option<&AppHandle>,
         room_id: &str,
         status: std::process::ExitStatus,
     ) -> (Option<&'static str>, bool) {
@@ -4270,6 +4395,7 @@ impl Recorder {
         };
         let mut wait_cleared = false;
         let mut wrote = false;
+        let mut respawn_commit = None;
         let now_ms = self.mono_now_ms();
         let code = {
             let mut inner = self.inner.lock().expect("录制状态被污染");
@@ -4281,6 +4407,7 @@ impl Recorder {
                     observe_active_media(active, path, scan.bytes, scan.part_or(active.first_part));
                 wait_cleared = obs.wait_cleared;
                 wrote = obs.wrote && scan.bytes > active.flow_bytes;
+                respawn_commit = obs.respawn_commit;
                 // 虎牙退出前最后一拍确有真实新增、进度推进且文件继续增长：同样计入稳定观测，
                 // 让刚好满 60 秒的连接在次数保护判定前一起重置两项预算。
                 let progress_ms = if active.platform == "huya" {
@@ -4308,6 +4435,7 @@ impl Recorder {
                 .and_then(|input| input.failure())
                 .map(static_proxy_code)
         };
+        self.apply_respawn_commit(app, room_id, respawn_commit);
         if wrote {
             crate::monitor::evidence::revoke_offline(room_id);
         }
@@ -5107,7 +5235,7 @@ impl Recorder {
     ) -> WatchStep {
         let Some((status, stop_reason)) = self.poll_exit(room_id) else {
             let had_wait = self.has_wait(room_id);
-            let stalled = self.stalled(room_id).await;
+            let stalled = self.stalled(Some(app), room_id).await;
             if had_wait && !self.has_wait(room_id) {
                 self.broadcast_room(app, room_id);
                 *reroute_left = true;
@@ -5139,7 +5267,7 @@ impl Recorder {
             if let Some(reason) = self.stop_reason(room_id) {
                 tracing::info!(room_id, reason = %reason, "已有停录请求，不再重启 ffmpeg，直接收尾");
                 let killed = self.kill_and_wait(room_id).await;
-                self.settle_tail_before_stop(room_id).await;
+                self.settle_tail_before_stop(Some(app), room_id).await;
                 return WatchStep::Finalize {
                     status: killed.unwrap_or_default(),
                     reason: Some(reason),
@@ -5198,7 +5326,7 @@ impl Recorder {
         if self.boundary_exit_pending(room_id).await {
             return WatchStep::Continue;
         }
-        let (failure, wait_cleared) = self.observe_process_end(room_id, status).await;
+        let (failure, wait_cleared) = self.observe_process_end(Some(app), room_id, status).await;
         if wait_cleared {
             self.broadcast_room(app, room_id);
         }
@@ -5482,7 +5610,7 @@ impl Recorder {
             } else {
                 std::process::ExitStatus::default()
             };
-            self.settle_tail_before_stop(room_id).await;
+            self.settle_tail_before_stop(Some(app), room_id).await;
             tracing::info!(room_id, "房间已删除，结束本次录制");
             return WatchStep::Finalize {
                 status,
@@ -5500,7 +5628,7 @@ impl Recorder {
                 None if self.has_child(room_id) => return WatchStep::Continue,
                 None => std::process::ExitStatus::default(),
             };
-            self.settle_tail_before_stop(room_id).await;
+            self.settle_tail_before_stop(Some(app), room_id).await;
             return WatchStep::Finalize {
                 status,
                 reason: Some(reason),
@@ -5671,7 +5799,7 @@ impl Recorder {
     }
 
     /// 文件是否已经 STALL_TIMEOUT 没有增长；活着且正常写入时顺便刷新基线。
-    async fn stalled(&self, room_id: &str) -> bool {
+    async fn stalled(&self, app: Option<&AppHandle>, room_id: &str) -> bool {
         let Some(path) = self.active_file_path(room_id) else {
             return false;
         };
@@ -5692,6 +5820,8 @@ impl Recorder {
         };
         let progress_ms = active.progress.elapsed_ms();
         let obs = observe_active_media(active, &path, bytes, scan.part_or(active.first_part));
+        let respawn_commit = obs.respawn_commit;
+        let wait_cleared = obs.wait_cleared;
         let grew = bytes > active.last_bytes;
         let wrote = grew && obs.wrote;
         if grew {
@@ -5721,11 +5851,12 @@ impl Recorder {
         }
         let stalled = !grew && active.last_growth.elapsed() >= STALL_TIMEOUT;
         drop(inner);
+        self.apply_respawn_commit(app, room_id, respawn_commit);
         if wrote {
             // 只有真实新增的有效写入才撤销旧离线证据；假死/无新增不能洗掉离线证据。
             crate::monitor::evidence::revoke_offline(room_id);
         }
-        if obs.wait_cleared {
+        if wait_cleared {
             let _ = self.waiting_notice_by_room(room_id, false);
         }
         stalled
@@ -6009,7 +6140,7 @@ impl Recorder {
         } else {
             Vec::new()
         };
-        let change = match self
+        match self
             .replace_respawn_child(
                 room_id,
                 &session_id,
@@ -6024,6 +6155,7 @@ impl Recorder {
                     actual_qn,
                     count_restart: spec.budget == RespawnBudget::Restart,
                     count_upgrade: spec.budget == RespawnBudget::Upgrade,
+                    notice_kind: spec.notice_kind,
                     restarts,
                     requested_qn,
                     media_input: Some(&acquired.media),
@@ -6034,47 +6166,15 @@ impl Recorder {
             )
             .await
         {
-            ReplaceOutcome::Installed(change) => change.unwrap_or(RespawnChange {
-                changed: false,
-                quality_changed: false,
-                previous_qn: actual_qn,
-                previous_quality: String::new(),
-                history: Vec::new(),
-                host_name: String::new(),
-                notify_live: false,
-            }),
+            ReplaceOutcome::Installed => {}
             ReplaceOutcome::Cancelled => return RespawnOutcome::Cancelled,
             ReplaceOutcome::Failed => return RespawnOutcome::Failed,
-        };
-        if change.changed {
-            if change.quality_changed {
-                tracing::warn!(
-                    room_id,
-                    previous_qn = change.previous_qn,
-                    actual_qn,
-                    previous_quality = %change.previous_quality,
-                    quality = %candidate.name,
-                    "续录实际画质发生变化"
-                );
-            }
-            if let Err(err) = self.db.update_session_quality(
-                &session_id,
-                &candidate.name,
-                &group_name,
-                &change.history,
-            ) {
-                tracing::warn!(%err, room_id, "续录画质/线路写回数据库失败");
-            }
-            if change.quality_changed && change.notify_live {
-                emit_notice(
-                    app,
-                    spec.notice_kind,
-                    room_id,
-                    &change.host_name,
-                    Some(format!("{} → {}", change.previous_quality, candidate.name)),
-                );
-            }
         }
+        tracing::debug!(
+            room_id,
+            notice_kind = spec.notice_kind,
+            "续录进程已接管，等待有效媒体后提交状态"
+        );
         self.broadcast_room(app, room_id);
         RespawnOutcome::Resumed
     }
@@ -6109,7 +6209,9 @@ impl Recorder {
 
     /// 把刚启动的新子进程接管进 Active，并刷新增长基线（F-31）。
     ///
-    /// 调用方必须持有 inner 锁；本函数只改内存状态，不做任何文件系统 I/O。
+    /// 画质/线路/会话历史/通知先记到 pending_respawn，等本次进程真正写出有效新增
+    /// 后再由 commit_pending_respawn 提交；调用方必须持有 inner 锁，本函数只改内存状态，
+    /// 不做任何文件系统 I/O。
     #[allow(clippy::too_many_arguments)]
     fn install_respawn_child(
         &self,
@@ -6120,7 +6222,7 @@ impl Recorder {
         req: &RespawnSpawn<'_>,
         baseline_bytes: u64,
         now: Instant,
-    ) -> Option<RespawnChange> {
+    ) {
         active.child = Some(child);
         #[cfg(windows)]
         {
@@ -6173,39 +6275,24 @@ impl Recorder {
         // 续录刚拉起的新 ffmpeg 还没写出首 GOP：刷新增长基线，避免刚重连
         // 就按旧的 last_growth 撞上 60 秒假死看门狗（F-31）。
         apply_respawn_growth_baseline(active, baseline_bytes, now);
-        let previous_qn = active.qn;
-        let previous_quality = active.recording.quality.clone();
         let quality_changed = actual_quality_changed(
-            previous_qn,
-            &previous_quality,
+            active.qn,
+            &active.recording.quality,
             req.actual_qn,
             req.candidate_name,
         );
         let line_changed = active.recording.line != req.group_name;
-        let mut change = None;
-        if quality_changed || line_changed {
-            if quality_changed {
-                active.qn = req.actual_qn;
-                active.recording.quality = req.candidate_name.to_string();
-                // 画质只在真正写入新媒体后追加历史：这里先记待确认，避免试启动失败留空记录。
-                active.quality_history.push(QualitySegment {
-                    at: crate::db::now_ts(),
-                    qn: req.actual_qn,
-                    quality: req.candidate_name.to_string(),
-                    line: req.group_name.to_string(),
-                });
-            }
-            active.recording.line = req.group_name.to_string();
-            change = Some(RespawnChange {
-                changed: true,
-                quality_changed,
-                previous_qn,
-                previous_quality,
-                history: active.quality_history.clone(),
-                host_name: active.host_name.clone(),
-                notify_live: active.notify_live,
-            });
-        }
+        active.pending_respawn = if quality_changed || line_changed {
+            Some(PendingRespawnChange {
+                actual_qn: req.actual_qn,
+                candidate_name: req.candidate_name.to_string(),
+                group_name: req.group_name.to_string(),
+                notice_kind: req.notice_kind,
+            })
+        } else {
+            // 同档同线路的普通重建或退回原档：清掉上一轮未提交的待确认变化。
+            None
+        };
         tracing::info!(
             room_id = %active.recording.room_id,
             start_number = req.start_number,
@@ -6214,9 +6301,9 @@ impl Recorder {
             quality = %req.candidate_name,
             requested_qn = req.requested_qn,
             actual_qn = req.actual_qn,
+            pending_change = active.pending_respawn.is_some(),
             "续录/升级后重新开始写流"
         );
-        change
     }
 
     /// 启动续录子进程、登记新 PID 并挂回 Active。
@@ -6314,7 +6401,6 @@ impl Recorder {
         }
         let mut new_child_slot = Some(new_child);
 
-        let mut change = None;
         let mut cancelled = false;
         let installed = {
             let mut inner = self.inner.lock().expect("录制状态被污染");
@@ -6336,7 +6422,7 @@ impl Recorder {
             } else {
                 let active = inner.get_mut(room_id).expect("已复查会话存在");
                 let new_child = new_child_slot.take().expect("子进程尚未接管");
-                change = self.install_respawn_child(
+                self.install_respawn_child(
                     active,
                     new_child,
                     stderr_tail,
@@ -6360,15 +6446,7 @@ impl Recorder {
                 ReplaceOutcome::Failed
             };
         }
-        ReplaceOutcome::Installed(Some(change.unwrap_or(RespawnChange {
-            changed: false,
-            quality_changed: false,
-            previous_qn: req.actual_qn,
-            previous_quality: String::new(),
-            history: Vec::new(),
-            host_name: String::new(),
-            notify_live: false,
-        })))
+        ReplaceOutcome::Installed
     }
 
     /// 凭据恢复后的画质重检：探测目标档是否已可用，必要时升级。
@@ -6401,8 +6479,9 @@ impl Recorder {
             let Some(active) = inner.get(room_id) else {
                 return false;
             };
-            // 等待/重连中没有运行进程，不做独立画质重启。
+            // 等待、重连或新进程正在验证时，不叠加独立画质重启。
             if active.upgrading
+                || active.pending_respawn.is_some()
                 || active.stop_reason.is_some()
                 || active.child.is_none()
                 || active.wait.is_some()
@@ -6418,6 +6497,7 @@ impl Recorder {
             }
             Some((
                 active.recording.session_id.clone(),
+                active.process_seq,
                 active.qn,
                 active.target_qn,
                 active.line.clone(),
@@ -6430,6 +6510,7 @@ impl Recorder {
         };
         let Some((
             session_id,
+            process_seq,
             current_qn,
             target_qn,
             line,
@@ -6490,7 +6571,13 @@ impl Recorder {
             let Some(active) = inner.get_mut(room_id) else {
                 return false;
             };
-            if active.recording.session_id != session_id {
+            // 异步探测期间同会话也可能已经重建，不能拿旧进程的档位去中断新进程。
+            if active.recording.session_id != session_id
+                || active.process_seq != process_seq
+                || active.child.is_none()
+                || active.stop_reason.is_some()
+                || active.wait.is_some()
+            {
                 return false;
             }
             active.upgrading = true;
@@ -8532,7 +8619,11 @@ fn build_command(
         }
         command.arg("-headers").arg(raw);
     }
+    // 截断 FLV 的尾部半包会被标记损坏；作为输入选项丢弃它，避免 `-c copy`
+    // 把半包原样写进 TS 形成坏音频帧。不改变上游错误处理或解码错误检查。
     command
+        .arg("-fflags")
+        .arg("+discardcorrupt")
         .arg("-i")
         .arg(url)
         // segment cannot infer streams from our private extension. Either stream
@@ -11810,6 +11901,7 @@ mod tests {
             wait: None,
             boundary: None,
             waiting_trial: None,
+            pending_respawn: None,
             cuts: Vec::new(),
             duplicate_parts: Vec::new(),
             process_diagnostics: Vec::new(),
@@ -12081,6 +12173,7 @@ mod tests {
                     actual_qn: 10_000,
                     count_restart: true,
                     count_upgrade: false,
+                    notice_kind: "quality_fallback",
                     restarts: 0,
                     requested_qn: 10_000,
                     media_input: None,
@@ -12117,6 +12210,7 @@ mod tests {
                     actual_qn: 10_000,
                     count_restart: true,
                     count_upgrade: false,
+                    notice_kind: "quality_fallback",
                     restarts: 0,
                     requested_qn: 10_000,
                     media_input: None,
@@ -13663,6 +13757,190 @@ mod tests {
     }
 
     #[test]
+    fn build_command_discards_corrupt_input_packets_and_keeps_existing_args() {
+        let url = "https://cdn.example.test/live.flv?sign=keep";
+        let headers = vec![(
+            "Referer".to_string(),
+            "https://example.test/room".to_string(),
+        )];
+        let command = build_command(Path::new("/tmp/live.flv"), url, &headers, None, 7, 300);
+        let args: Vec<String> = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let flag = args
+            .windows(2)
+            .position(|pair| pair[0].as_str() == "-fflags" && pair[1].as_str() == "+discardcorrupt")
+            .expect("需要以输入选项丢弃损坏包");
+        let input = args
+            .iter()
+            .position(|arg| arg.as_str() == "-i")
+            .expect("-i");
+        assert!(flag + 1 < input, "-fflags 必须位于 -i 之前: {args:?}");
+        assert_eq!(args[input + 1], url);
+        let headers_at = args
+            .iter()
+            .position(|arg| arg.as_str() == "-headers")
+            .expect("-headers");
+        assert_eq!(
+            args[headers_at + 1],
+            "Referer: https://example.test/room\r\n"
+        );
+        for pair in [
+            ["-rw_timeout", "30000000"],
+            ["-map", "0:V:0?"],
+            ["-c", "copy"],
+            ["-f", "segment"],
+            ["-segment_time", "300"],
+            ["-segment_format", "mpegts"],
+            ["-reset_timestamps", "1"],
+            ["-segment_start_number", "7"],
+        ] {
+            assert!(
+                args.windows(2)
+                    .any(|w| w[0].as_str() == pair[0] && w[1].as_str() == pair[1]),
+                "缺少现有参数 {pair:?}: {args:?}"
+            );
+        }
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg.as_str() == "-xerror" || arg.as_str() == "-err_detect"),
+            "生产录制不能靠吞错选项跳过错误检查: {args:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "需要本机 ffmpeg"]
+    async fn truncated_flv_tail_packet_is_not_copied_into_ts() {
+        let dir =
+            std::env::temp_dir().join(format!("omnirec-truncated-flv-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("临时目录");
+        let source = dir.join("source.flv");
+        let status = tokio::process::Command::new(crate::ffmpeg::binary())
+            .args([
+                "-hide_banner",
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x120:rate=10:duration=6",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=44100:duration=6",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-g",
+                "10",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "64k",
+                "-f",
+                "flv",
+            ])
+            .arg(&source)
+            .status()
+            .await
+            .expect("生成合成 FLV");
+        assert!(status.success(), "生成合成 FLV 失败");
+
+        let full = std::fs::read(&source).expect("读取合成 FLV");
+        assert_eq!(&full[..3], b"FLV");
+        let data_offset = u32::from_be_bytes(full[5..9].try_into().unwrap()) as usize;
+        let mut offset = data_offset + 4;
+        let mut last_audio = None;
+        while offset + 11 <= full.len() {
+            let tag_type = full[offset];
+            let data_size = ((full[offset + 1] as usize) << 16)
+                | ((full[offset + 2] as usize) << 8)
+                | full[offset + 3] as usize;
+            let next = offset + 11 + data_size + 4;
+            if next > full.len() {
+                break;
+            }
+            if tag_type == 8 && data_size >= 8 && offset > full.len() / 2 {
+                last_audio = Some((offset, data_size));
+            }
+            offset = next;
+        }
+        let (tag_start, tag_size) = last_audio.expect("后半段应有完整音频标签");
+        let cut = tag_start + 11 + tag_size / 2;
+        assert!(cut > full.len() / 2 && cut < full.len());
+        assert!(
+            cut > tag_start + 11 && cut < tag_start + 11 + tag_size,
+            "截断点位于标签负载中间"
+        );
+        let damaged = dir.join("damaged.flv");
+        std::fs::write(&damaged, &full[..cut]).expect("写入截断 FLV");
+
+        let output_path = dir.join("recorded.flv");
+        let mut record = build_command(&output_path, damaged.to_str().unwrap(), &[], None, 0, 300);
+        let recorded = record.output().await.expect("运行 build_command");
+        assert!(
+            recorded.status.success(),
+            "录制截断 FLV 失败: {}\n{}",
+            recorded.status,
+            String::from_utf8_lossy(&recorded.stderr)
+        );
+        let parts = segment::collect_parts(&output_path);
+        assert_eq!(parts.len(), 1, "6 秒源应只生成一片: {parts:?}");
+        let part = &parts[0];
+        assert!(std::fs::metadata(part).unwrap().len() > 1000);
+
+        let decoded = tokio::process::Command::new(crate::ffmpeg::binary())
+            .args([
+                "-hide_banner",
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-xerror",
+                "-progress",
+                "pipe:1",
+                "-i",
+            ])
+            .arg(part)
+            .args(["-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"])
+            .output()
+            .await
+            .expect("运行 -xerror 解码检查");
+        let stderr = String::from_utf8_lossy(&decoded.stderr);
+        assert!(
+            decoded.status.success(),
+            "录出的 TS 应通过 -xerror 完整解码: {}\n{stderr}",
+            decoded.status
+        );
+        let stdout = String::from_utf8_lossy(&decoded.stdout);
+        let out_time_us = stdout
+            .lines()
+            .filter_map(|line| line.strip_prefix("out_time_us="))
+            .filter_map(|value| value.trim().parse::<u64>().ok())
+            .max()
+            .unwrap_or(0);
+        let frames = stdout
+            .lines()
+            .filter_map(|line| line.strip_prefix("frame="))
+            .filter_map(|value| value.trim().parse::<u64>().ok())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            out_time_us >= 5_000_000,
+            "完整媒体应基本保留，实际 {out_time_us}us"
+        );
+        assert!(frames >= 50, "视频帧应基本保留，实际 {frames}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn finalize_retry_lock_serializes_two_threads() {
         use std::sync::Barrier;
         use std::thread;
@@ -14152,6 +14430,7 @@ mod tests {
             actual_qn: 10_000,
             count_restart: true,
             count_upgrade: false,
+            notice_kind: "quality_fallback",
             restarts: 0,
             requested_qn: 10_000,
             media_input: None,
@@ -14160,7 +14439,7 @@ mod tests {
             egress_key: 0,
         };
         let now = Instant::now();
-        let _ = rec.install_respawn_child(
+        rec.install_respawn_child(
             &mut active,
             dummy_child(),
             Arc::new(Mutex::new(VecDeque::new())),
@@ -14199,7 +14478,7 @@ mod tests {
         // tokio::spawn 要求 future 为 Send：若在 await 期间持有 std::sync::MutexGuard
         // 这里直接编译失败，从根上锁住「I/O 期间不得长期持 inner 锁」。
         let rec_for_probe = rec.clone();
-        let stalled = tokio::spawn(async move { rec_for_probe.stalled("r1").await });
+        let stalled = tokio::spawn(async move { rec_for_probe.stalled(None, "r1").await });
         assert!(!stalled.await.unwrap());
         assert_eq!(rec.flowing_async("r1").await, FileGrowth::Growing);
         // 不再新增即停止增长；下一轮新写入仍能识别为增长。
@@ -15425,7 +15704,7 @@ mod tests {
         active.boundary = Some(tracker);
         rec.inner.lock().unwrap().insert("r1".into(), active);
 
-        rec.settle_tail_before_stop("r1").await;
+        rec.settle_tail_before_stop(None, "r1").await;
         let inner = rec.inner.lock().unwrap();
         let active = inner.get("r1").unwrap();
         assert_eq!(active.stop_reason.as_deref(), Some("stopped"));
@@ -15837,7 +16116,7 @@ mod tests {
         assert!(!active.huya.note_new_growth(0, "线路1"));
         assert!(!active.huya.note_new_growth(30_000, "线路1"));
         rec.inner.lock().unwrap().insert("r1".into(), active);
-        assert!(!rec.stalled("r1").await);
+        assert!(!rec.stalled(None, "r1").await);
         {
             let mut guard = rec.inner.lock().unwrap();
             let active = guard.get_mut("r1").unwrap();
@@ -15859,7 +16138,7 @@ mod tests {
         let rec = Arc::new(test_recorder("huya-uptime"));
         let active = make_active(2, 1, Duration::from_secs(31 * 60));
         rec.inner.lock().unwrap().insert("r1".into(), active);
-        assert!(!rec.stalled("r1").await);
+        assert!(!rec.stalled(None, "r1").await);
         {
             let guard = rec.inner.lock().unwrap();
             let active = guard.get("r1").unwrap();
@@ -15875,7 +16154,7 @@ mod tests {
         active.last_bytes = 128;
         assert!(!active.huya.note_new_growth(0, "线路1"));
         rec.inner.lock().unwrap().insert("r1".into(), active);
-        assert!(!rec.stalled("r1").await);
+        assert!(!rec.stalled(None, "r1").await);
         {
             let guard = rec.inner.lock().unwrap();
             let active = guard.get("r1").unwrap();
@@ -15891,7 +16170,7 @@ mod tests {
         active.progress = timeline::Progress::default();
         assert!(!active.huya.note_new_growth(0, "线路1"));
         rec.inner.lock().unwrap().insert("r1".into(), active);
-        assert!(!rec.stalled("r1").await);
+        assert!(!rec.stalled(None, "r1").await);
         {
             let guard = rec.inner.lock().unwrap();
             let active = guard.get("r1").unwrap();
@@ -15906,7 +16185,7 @@ mod tests {
         let mut active = make_active(2, 1, Duration::from_secs(31 * 60));
         active.platform = "bilibili".into();
         rec.inner.lock().unwrap().insert("r1".into(), active);
-        assert!(!rec.stalled("r1").await);
+        assert!(!rec.stalled(None, "r1").await);
         {
             let guard = rec.inner.lock().unwrap();
             let active = guard.get("r1").unwrap();
@@ -15920,7 +16199,7 @@ mod tests {
         let rec = Arc::new(test_recorder("bili-short"));
         let active = make_active(2, 1, Duration::from_secs(1));
         rec.inner.lock().unwrap().insert("r1".into(), active);
-        assert!(!rec.stalled("r1").await);
+        assert!(!rec.stalled(None, "r1").await);
         {
             let guard = rec.inner.lock().unwrap();
             let active = guard.get("r1").unwrap();
@@ -15955,6 +16234,11 @@ mod tests {
                 actual_qn: 10_000,
                 count_restart,
                 count_upgrade,
+                notice_kind: if count_upgrade {
+                    "quality_upgraded"
+                } else {
+                    "quality_fallback"
+                },
                 restarts,
                 requested_qn: 10_000,
                 media_input: None,
@@ -15967,7 +16251,7 @@ mod tests {
         let now = Instant::now();
         // 普通重建在安装新进程前就占用一次 Recorder 级滚动名额（不兼容新文件的试开同走此扣减）。
         assert!(rec.huya_try_record_restart("r1", live, rec.mono_now_ms()));
-        let _ = rec.install_respawn_child(
+        rec.install_respawn_child(
             &mut active,
             dummy_child(),
             Arc::new(Mutex::new(VecDeque::new())),
@@ -16002,7 +16286,7 @@ mod tests {
         assert!(!active.huya.note_new_growth(base, "线路A"));
         active.upgrading = true;
         rec.upgrading_rooms.lock().unwrap().insert("r1".to_string());
-        let _ = rec.install_respawn_child(
+        rec.install_respawn_child(
             &mut active,
             dummy_child(),
             Arc::new(Mutex::new(VecDeque::new())),
@@ -16038,7 +16322,7 @@ mod tests {
         active
             .huya
             .note_exit("线路A", huya_retry::ExitKind::Early, false, base);
-        let _ = rec.install_respawn_child(
+        rec.install_respawn_child(
             &mut active,
             dummy_child(),
             Arc::new(Mutex::new(VecDeque::new())),
@@ -16059,6 +16343,430 @@ mod tests {
         assert_eq!(active.huya.lines().egress(), 8);
         assert!(!active.huya.line_demoted(8, "线路A", after_resume));
         assert!(!active.huya.line_demoted(7, "线路A", after_resume));
+        stop_test_active(&mut active).await;
+    }
+
+    fn respawn_req<'a>(
+        path: &'a Path,
+        actual_qn: u32,
+        candidate_name: &'a str,
+        group_name: &'a str,
+        count_upgrade: bool,
+        requested_qn: u32,
+    ) -> RespawnSpawn<'a> {
+        RespawnSpawn {
+            path,
+            url: "http://127.0.0.1:9/unreachable",
+            headers: &[],
+            start_number: 1,
+            segment_secs: 60,
+            candidate_name,
+            group_name,
+            actual_qn,
+            count_restart: false,
+            count_upgrade,
+            notice_kind: if count_upgrade {
+                "quality_upgraded"
+            } else {
+                "quality_fallback"
+            },
+            restarts: 0,
+            requested_qn,
+            media_input: None,
+            check_boundary: false,
+            old_parts: &[],
+            egress_key: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn compatible_respawn_commits_quality_line_history_only_after_valid_media_once() {
+        let rec = Arc::new(test_recorder("respawn-deferred-commit"));
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("live.flv");
+        seed_recovery_session(&rec.db, &source);
+        let initial_history = vec![QualitySegment {
+            at: 10,
+            qn: 250,
+            quality: "高清".into(),
+            line: "线路1".into(),
+        }];
+        rec.db
+            .update_session_quality("s1", "高清", "线路1", &initial_history)
+            .unwrap();
+        let part = segment::part_name(&source, 0);
+        std::fs::write(&part, vec![1u8; 128]).unwrap();
+        let baseline = segment::parts_total(&source);
+        assert_eq!(baseline, 128);
+
+        let mut active = test_active("r1", "s1", &source, dummy_child(), "标题");
+        stop_test_active(&mut active).await;
+        active.qn = 250;
+        active.recording.quality = "高清".into();
+        active.recording.line = "线路1".into();
+        active.quality_history = initial_history.clone();
+        active.notify_live = true;
+        active.confirmed_media = true;
+        let req = respawn_req(&source, 10_000, "原画", "线路2", true, 10_000);
+        rec.install_respawn_child(
+            &mut active,
+            dummy_child(),
+            Arc::new(Mutex::new(VecDeque::new())),
+            timeline::Progress::default(),
+            &req,
+            baseline,
+            Instant::now(),
+        );
+        assert_eq!(active.qn, 250, "有效写入前不改当前画质");
+        assert_eq!(active.recording.quality, "高清");
+        assert_eq!(active.recording.line, "线路1", "有效写入前不改当前线路");
+        assert_eq!(
+            active.quality_history, initial_history,
+            "有效写入前不追加历史"
+        );
+        assert!(active.pending_respawn.is_some());
+        let row = rec.db.get_session("s1").unwrap().unwrap();
+        assert_eq!(row.quality.as_deref(), Some("高清"));
+        assert_eq!(row.line.as_deref(), Some("线路1"));
+        assert_eq!(row.quality_history, initial_history);
+
+        rec.inner.lock().unwrap().insert("r1".into(), active);
+        // 只有旧字节、没有 FFmpeg 有效进度：不提交。
+        assert!(!rec.stalled(None, "r1").await);
+        // 有进度但分片没有增长：仍不算有效新增。
+        rec.inner.lock().unwrap().get_mut("r1").unwrap().progress =
+            timeline::Progress::fixed_at(1_000, None, 0, 0);
+        assert!(!rec.stalled(None, "r1").await);
+        {
+            let inner = rec.inner.lock().unwrap();
+            let active = inner.get("r1").unwrap();
+            assert_eq!(active.qn, 250);
+            assert_eq!(active.recording.quality, "高清");
+            assert_eq!(active.recording.line, "线路1");
+            assert_eq!(active.quality_history, initial_history);
+            assert!(active.pending_respawn.is_some());
+        }
+        let row = rec.db.get_session("s1").unwrap().unwrap();
+        assert_eq!(row.quality.as_deref(), Some("高清"));
+        assert_eq!(row.line.as_deref(), Some("线路1"));
+        assert_eq!(row.quality_history, initial_history);
+
+        // 真正有效新增后一次性提交画质、线路、历史与数据库。
+        std::fs::write(&part, vec![2u8; 256]).unwrap();
+        assert!(!rec.stalled(None, "r1").await);
+        {
+            let inner = rec.inner.lock().unwrap();
+            let active = inner.get("r1").unwrap();
+            assert_eq!(active.qn, 10_000);
+            assert_eq!(active.recording.quality, "原画");
+            assert_eq!(active.recording.line, "线路2");
+            assert_eq!(active.quality_history.len(), 2);
+            let latest = active.quality_history.last().unwrap();
+            assert_eq!(latest.qn, 10_000);
+            assert_eq!(latest.quality, "原画");
+            assert_eq!(latest.line, "线路2");
+            assert!(active.pending_respawn.is_none());
+        }
+        let row = rec.db.get_session("s1").unwrap().unwrap();
+        assert_eq!(row.quality.as_deref(), Some("原画"));
+        assert_eq!(row.line.as_deref(), Some("线路2"));
+        assert_eq!(row.quality_history.len(), 2);
+        assert_eq!(row.quality_history[1].qn, 10_000);
+
+        // 后续轮询不得重复追加历史或重复提交。
+        assert!(!rec.stalled(None, "r1").await);
+        {
+            let inner = rec.inner.lock().unwrap();
+            assert_eq!(inner.get("r1").unwrap().quality_history.len(), 2);
+        }
+        let row = rec.db.get_session("s1").unwrap().unwrap();
+        assert_eq!(row.quality_history.len(), 2);
+        let mut active = rec.inner.lock().unwrap().remove("r1").unwrap();
+        stop_test_active(&mut active).await;
+    }
+
+    #[tokio::test]
+    async fn respawn_waits_for_boundary_acceptance_and_before_deadline_media() {
+        let rec = Arc::new(test_recorder("respawn-boundary-wait"));
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("live.flv");
+        let initial_history = vec![QualitySegment {
+            at: 10,
+            qn: 250,
+            quality: "高清".into(),
+            line: "线路1".into(),
+        }];
+
+        // 虎牙延迟判重：整段纯重复即使进度和字节都增长也不能提交待确认变化。
+        let anchor = Instant::now();
+        let wall = 1_700_000_000_000_i64;
+        let mut active = test_active("r1", "s1", &source, dummy_child(), "标题");
+        stop_test_active(&mut active).await;
+        active.platform = "huya".into();
+        active.qn = 250;
+        active.recording.quality = "高清".into();
+        active.recording.line = "线路1".into();
+        active.quality_history = initial_history.clone();
+        active.confirmed_media = true;
+        let progress = timeline::Progress::fixed_at(
+            6_000,
+            Some(anchor + Duration::from_secs(2)),
+            wall + 2_000,
+            wall + 6_000,
+        );
+        let req = RespawnSpawn {
+            check_boundary: true,
+            old_parts: &[0],
+            ..respawn_req(&source, 10_000, "原画", "线路2", false, 10_000)
+        };
+        rec.install_respawn_child(
+            &mut active,
+            dummy_child(),
+            Arc::new(Mutex::new(VecDeque::new())),
+            progress,
+            &req,
+            128,
+            Instant::now(),
+        );
+        active
+            .boundary
+            .as_mut()
+            .unwrap()
+            .inject_for_test(overlap::Decision::Duplicate, true);
+        let obs = observe_active_media(&mut active, &source, 8_192, 1);
+        assert!(!obs.wrote);
+        assert!(obs.respawn_commit.is_none());
+        assert_eq!(active.qn, 250);
+        assert_eq!(active.recording.quality, "高清");
+        assert_eq!(active.recording.line, "线路1");
+        assert_eq!(active.quality_history, initial_history);
+        assert!(active.pending_respawn.is_some());
+        stop_test_active(&mut active).await;
+
+        // 等待截止：截止后的首次有效写入不能提交，也不能解除等待；299 秒写入提交一次。
+        let mut active = test_active("r1", "s1", &source, dummy_child(), "标题");
+        stop_test_active(&mut active).await;
+        active.qn = 250;
+        active.recording.quality = "高清".into();
+        active.recording.line = "线路1".into();
+        active.quality_history = initial_history.clone();
+        active.confirmed_media = true;
+        active.wait = Some(WaitWindow::open(
+            WaitKind::Network,
+            "proxy_unavailable",
+            anchor,
+            wall,
+            (0, 0, 0),
+        ));
+        active.set_waiting_phase();
+        let late = timeline::Progress::fixed_at(
+            1_000,
+            Some(anchor + Duration::from_secs(300)),
+            wall + 300_000,
+            wall + 300_000,
+        );
+        let req = respawn_req(&source, 10_000, "原画", "线路2", true, 10_000);
+        rec.install_respawn_child(
+            &mut active,
+            dummy_child(),
+            Arc::new(Mutex::new(VecDeque::new())),
+            late,
+            &req,
+            128,
+            Instant::now(),
+        );
+        let obs = observe_active_media(&mut active, &source, 4_096, 1);
+        assert!(!obs.wrote && !obs.wait_cleared);
+        assert!(obs.respawn_commit.is_none());
+        assert_eq!(active.qn, 250);
+        assert_eq!(active.recording.quality, "高清");
+        assert_eq!(active.recording.line, "线路1");
+        assert_eq!(active.quality_history, initial_history);
+        assert!(active.pending_respawn.is_some());
+        assert!(active.wait.is_some());
+
+        active.progress = timeline::Progress::fixed_at(
+            1_000,
+            Some(anchor + Duration::from_secs(299)),
+            wall + 299_000,
+            wall + 299_000,
+        );
+        let obs = observe_active_media(&mut active, &source, 4_096, 1);
+        assert!(obs.wrote && obs.wait_cleared && obs.confirmed_now);
+        let commit = obs.respawn_commit.expect("截止前有效新增应提交");
+        assert!(commit.quality_changed);
+        assert_eq!(commit.notice_kind, "quality_upgraded");
+        assert_eq!(active.qn, 10_000);
+        assert_eq!(active.recording.quality, "原画");
+        assert_eq!(active.recording.line, "线路2");
+        assert_eq!(active.quality_history.len(), 2);
+        assert!(active.wait.is_none());
+        assert!(active.pending_respawn.is_none());
+        stop_test_active(&mut active).await;
+    }
+
+    #[tokio::test]
+    async fn respawn_fallback_and_no_first_frame_retry_or_stop_leave_original_metadata() {
+        let rec = Arc::new(test_recorder("respawn-fallback-retry-stop"));
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("live.flv");
+        seed_recovery_session(&rec.db, &source);
+        let initial_history = vec![QualitySegment {
+            at: 10,
+            qn: 250,
+            quality: "高清".into(),
+            line: "线路1".into(),
+        }];
+        rec.db
+            .update_session_quality("s1", "高清", "线路1", &initial_history)
+            .unwrap();
+        let part = segment::part_name(&source, 0);
+        std::fs::write(&part, vec![1u8; 128]).unwrap();
+        let baseline = segment::parts_total(&source);
+
+        let mut active = test_active("r1", "s1", &source, dummy_child(), "标题");
+        stop_test_active(&mut active).await;
+        active.qn = 250;
+        active.recording.quality = "高清".into();
+        active.recording.line = "线路1".into();
+        active.quality_history = initial_history.clone();
+        active.notify_live = true;
+        active.confirmed_media = true;
+
+        // 先发起升级，再在无首帧时退回原档：退回后不应保留或提交升级候选。
+        let upgrade = respawn_req(&source, 10_000, "原画", "线路2", true, 10_000);
+        rec.install_respawn_child(
+            &mut active,
+            dummy_child(),
+            Arc::new(Mutex::new(VecDeque::new())),
+            timeline::Progress::default(),
+            &upgrade,
+            baseline,
+            Instant::now(),
+        );
+        assert!(active.pending_respawn.is_some());
+        stop_test_active(&mut active).await;
+        let fallback = respawn_req(&source, 250, "高清", "线路1", true, 250);
+        rec.install_respawn_child(
+            &mut active,
+            dummy_child(),
+            Arc::new(Mutex::new(VecDeque::new())),
+            timeline::Progress::default(),
+            &fallback,
+            baseline,
+            Instant::now(),
+        );
+        assert!(active.pending_respawn.is_none(), "退回原档应清掉未提交升级");
+        assert_eq!(active.qn, 250);
+        assert_eq!(active.recording.quality, "高清");
+        assert_eq!(active.recording.line, "线路1");
+        assert_eq!(active.quality_history, initial_history);
+
+        stop_test_active(&mut active).await;
+        // 再次换档后在无首帧时失败退出：不提交、不污染历史。
+        let retry = respawn_req(&source, 10_000, "原画", "线路2", true, 10_000);
+        rec.install_respawn_child(
+            &mut active,
+            dummy_child(),
+            Arc::new(Mutex::new(VecDeque::new())),
+            timeline::Progress::default(),
+            &retry,
+            baseline,
+            Instant::now(),
+        );
+        stop_test_active(&mut active).await;
+        rec.inner.lock().unwrap().insert("r1".into(), active);
+        let (failure, wait_cleared) = rec
+            .observe_process_end(None, "r1", std::process::ExitStatus::default())
+            .await;
+        assert!(failure.is_none());
+        assert!(!wait_cleared);
+        {
+            let inner = rec.inner.lock().unwrap();
+            let active = inner.get("r1").unwrap();
+            assert_eq!(active.qn, 250);
+            assert_eq!(active.recording.quality, "高清");
+            assert_eq!(active.recording.line, "线路1");
+            assert_eq!(active.quality_history, initial_history);
+            assert!(active.pending_respawn.is_some());
+        }
+        let row = rec.db.get_session("s1").unwrap().unwrap();
+        assert_eq!(row.quality.as_deref(), Some("高清"));
+        assert_eq!(row.line.as_deref(), Some("线路1"));
+        assert_eq!(row.quality_history, initial_history);
+
+        // 没首帧的失败重试换到新候选，只替换待确认项，不累积历史。
+        {
+            let mut inner = rec.inner.lock().unwrap();
+            let active = inner.get_mut("r1").unwrap();
+            let retry2 = respawn_req(&source, 400, "超清", "线路3", true, 400);
+            rec.install_respawn_child(
+                active,
+                dummy_child(),
+                Arc::new(Mutex::new(VecDeque::new())),
+                timeline::Progress::default(),
+                &retry2,
+                baseline,
+                Instant::now(),
+            );
+            assert_eq!(active.qn, 250);
+            assert_eq!(active.recording.quality, "高清");
+            assert_eq!(active.recording.line, "线路1");
+            assert_eq!(active.quality_history, initial_history);
+            let pending = active.pending_respawn.as_ref().unwrap();
+            assert_eq!(pending.candidate_name, "超清");
+            assert_eq!(pending.group_name, "线路3");
+            active.stop_reason = Some("stopped".into());
+        }
+        // 没首帧时手动停止：清理/收尾也不提交。
+        rec.settle_tail_before_stop(None, "r1").await;
+        {
+            let inner = rec.inner.lock().unwrap();
+            let active = inner.get("r1").unwrap();
+            assert_eq!(active.qn, 250);
+            assert_eq!(active.recording.quality, "高清");
+            assert_eq!(active.recording.line, "线路1");
+            assert_eq!(active.quality_history, initial_history);
+            assert!(active.pending_respawn.is_some());
+        }
+        let row = rec.db.get_session("s1").unwrap().unwrap();
+        assert_eq!(row.quality.as_deref(), Some("高清"));
+        assert_eq!(row.line.as_deref(), Some("线路1"));
+        assert_eq!(row.quality_history, initial_history);
+
+        // 真正写出有效新增后再手停：只按有效写入提交一次。
+        std::fs::write(&part, vec![2u8; 256]).unwrap();
+        {
+            let mut inner = rec.inner.lock().unwrap();
+            let active = inner.get_mut("r1").unwrap();
+            active.progress = timeline::Progress::fixed_at(2_000, None, 0, 0);
+        }
+        rec.settle_tail_before_stop(None, "r1").await;
+        {
+            let inner = rec.inner.lock().unwrap();
+            let active = inner.get("r1").unwrap();
+            assert_eq!(active.qn, 400);
+            assert_eq!(active.recording.quality, "超清");
+            assert_eq!(active.recording.line, "线路3");
+            assert_eq!(active.quality_history.len(), 2);
+            assert_eq!(active.quality_history.last().unwrap().qn, 400);
+            assert!(active.pending_respawn.is_none());
+        }
+        let row = rec.db.get_session("s1").unwrap().unwrap();
+        assert_eq!(row.quality.as_deref(), Some("超清"));
+        assert_eq!(row.line.as_deref(), Some("线路3"));
+        assert_eq!(row.quality_history.len(), 2);
+        rec.settle_tail_before_stop(None, "r1").await;
+        assert_eq!(
+            rec.db
+                .get_session("s1")
+                .unwrap()
+                .unwrap()
+                .quality_history
+                .len(),
+            2
+        );
+        let mut active = rec.inner.lock().unwrap().remove("r1").unwrap();
         stop_test_active(&mut active).await;
     }
 
@@ -16334,6 +17042,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unconfirmed_huya_trial_penalizes_the_attempted_line_only() {
+        let rec = test_recorder("huya-trial-line");
+        let mut active = huya_test_active("huya", None, "华为云 1", 7);
+        stop_test_active(&mut active).await;
+        active.pending_respawn = Some(PendingRespawnChange {
+            actual_qn: 400,
+            candidate_name: "超清".into(),
+            group_name: "华为云 2".into(),
+            notice_kind: "quality_upgraded",
+        });
+        record_active_diagnostic(&mut active, None, Some("stalled"));
+        assert_eq!(active.process_diagnostics[0].cdn, "HS2");
+        rec.inner.lock().unwrap().insert("r1".into(), active);
+        rec.note_huya_exit("r1", huya_retry::ExitKind::Early);
+        let guard = rec.inner.lock().unwrap();
+        let active = &guard["r1"];
+        assert_eq!(active.recording.line, "华为云 1");
+        let now = rec.mono_now_ms();
+        assert!(active.huya.line_demoted(7, "华为云 2", now));
+        assert!(!active.huya.line_demoted(7, "华为云 1", now));
+    }
+
+    #[tokio::test]
     async fn huya_exit_helper_tracks_active_and_ignores_non_huya_and_scene_helpers_apply() {
         let rec = test_recorder("huya-exit-helper");
         let active = huya_test_active("huya", None, "华为云A", 7);
@@ -16427,14 +17158,14 @@ mod tests {
         rec.inner.lock().unwrap().insert("r1".into(), active);
         rec.clock_anchor = Instant::now();
 
-        assert!(!rec.stalled("r1").await);
+        assert!(!rec.stalled(None, "r1").await);
         // 固定旧进度 1000ms：即使字节在多轮继续增长，也不累计新的增长时段。
         for secs in [20u64, 40] {
             let mut bytes = std::fs::read(&part).unwrap();
             bytes.extend(vec![2u8; 64]);
             std::fs::write(&part, bytes).unwrap();
             rec.clock_anchor = Instant::now() - Duration::from_secs(secs);
-            assert!(!rec.stalled("r1").await);
+            assert!(!rec.stalled(None, "r1").await);
         }
         {
             let guard = rec.inner.lock().unwrap();
@@ -16448,7 +17179,7 @@ mod tests {
         rec.inner.lock().unwrap().get_mut("r1").unwrap().progress =
             timeline::Progress::fixed_at(2_000, None, 0, 0);
         rec.clock_anchor = Instant::now() - Duration::from_secs(50);
-        assert!(!rec.stalled("r1").await);
+        assert!(!rec.stalled(None, "r1").await);
         assert_eq!(rec.inner.lock().unwrap().get("r1").unwrap().restarts, 2);
 
         // 进度推进到 3000ms（约 62 秒，第三次不同时段观测）才重置两项预算。
@@ -16456,7 +17187,7 @@ mod tests {
         rec.inner.lock().unwrap().get_mut("r1").unwrap().progress =
             timeline::Progress::fixed_at(3_000, None, 0, 0);
         rec.clock_anchor = Instant::now() - Duration::from_secs(62);
-        assert!(!rec.stalled("r1").await);
+        assert!(!rec.stalled(None, "r1").await);
         {
             let guard = rec.inner.lock().unwrap();
             let active = guard.get("r1").unwrap();

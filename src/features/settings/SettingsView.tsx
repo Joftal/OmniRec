@@ -57,6 +57,7 @@ import {
   settingsChanges,
 } from "./settingsDiff";
 import { invalidateRequestSeq, isLatestRequestSeq, nextRequestSeq } from "../../lib/requestSequence";
+import { buildSettingsUndo, type SettingsUndo } from "./settingsUndo.ts";
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
@@ -374,7 +375,7 @@ type Props = {
   onSaved: (settings: Settings) => void;
   onDirtyChange?: (dirty: boolean, changedCount: number) => void;
   /** 把保存动作交给 App：离开设置时先默认保存，并记住保存前的值用于撤销。 */
-  onRegisterSave?: (save: ((options?: { quiet?: boolean }) => Promise<Partial<Settings> | null>) | null) => void;
+  onRegisterSave?: (save: ((options?: { quiet?: boolean }) => Promise<SettingsUndo | null>) | null) => void;
   /** 顶栏改了主题/语言后，把新值同步进来，避免保存时用旧值覆盖。 */
   onRegisterSync?: (sync: ((patch: Partial<Settings>) => void) | null) => void;
 };
@@ -599,12 +600,12 @@ export default function SettingsView({
     });
   }, []);
 
-  const savingRef = useRef<Promise<Partial<Settings> | null> | null>(null);
+  const savingRef = useRef<Promise<SettingsUndo | null> | null>(null);
 
   // 运行快照的配置版本变了，但不是我方保存：草稿没碰代理字段就跟随最新已保存配置；
   // 草稿已改代理字段则只标记并发冲突并保留草稿，避免旧地址覆盖别处刚保存的新地址。
   useEffect(() => {
-    if (!runtime || proxyRevision === null) return;
+    if (!runtime) return;
     // 版本一致不自动清除冲突标记：只有「重新核对」、重新载入或干净草稿自动跟随成功才解除，
     // 避免快照刷新迟到时把后端刚拒绝的冲突提示提前抹掉。
     if (runtime.configRevision === proxyRevision) return;
@@ -673,8 +674,8 @@ export default function SettingsView({
     setProxyConflict(false);
   }, [rememberProxyRevision]);
 
-  // 返回保存前的快照，App 用它做「撤销本次保存」；失败返回 null。
-  const save = useCallback((options?: { quiet?: boolean }): Promise<Partial<Settings> | null> => {
+  // 返回本次保存的撤销快照（失败返回 null）；App 用它做「撤销本次保存」。
+  const save = useCallback((options?: { quiet?: boolean }): Promise<SettingsUndo | null> => {
     const running = savingRef.current;
     if (running) return running;
     if (!settings || !initial) return Promise.resolve(null);
@@ -695,9 +696,11 @@ export default function SettingsView({
           return null;
         }
         const proxyChanged = PROXY_SETTING_KEYS.some((key) => key in changed);
+        const proxyRevision = proxyRevisionRef.current;
         if (proxyChanged) {
           // 并发冲突未核对前不写库：保留草稿并留在页面；离开设置触发的自动保存同样会被拦下。
-          if (proxyConflict) {
+          if (proxyConflict || proxyRevision === null) {
+            setProxyConflict(true);
             notify.error(i18n.t("proxy.conflict.toast"));
             setPage("proxy");
             setQuery("");
@@ -717,21 +720,15 @@ export default function SettingsView({
             return null;
           }
         }
-        let proxyRevision = proxyRevisionRef.current;
-        if (proxyChanged && proxyRevision === null) {
-          // 进入页面时运行快照不可用：保存前补取一次基准版本；仍取不到时省略版本，由后端裁决。
-          const snapshot = await proxyRuntime().catch(() => null);
-          if (snapshot) {
-            proxyRevision = snapshot.configRevision;
-            rememberProxyRevision(snapshot.configRevision);
-          }
-        }
-        const result = await settingsUpdate(changed, {
+        const savedResult = await settingsUpdate(changed, {
           changedKeys: Object.keys(changed),
           ...(proxyChanged && proxyRevision !== null ? { proxyRevision } : {}),
         });
         // 新一次保存或顶栏外改已发生：旧回包直接丢弃，不应用旧状态/语言/回调。
         if (!isLatestRequestSeq(saveSeq, seq)) return null;
+        const result = savedResult.settings;
+        // 原子回包给出的是本次提交后的精确版本；旧版后端没有该字段时绝不能事后读快照猜测。
+        const savedProxyRevision = savedResult.proxyRevision;
         setSettings((current) => current && { ...result, ...settingsChanges(settings, current) });
         setInitial((current) => {
           // 基线 = 后端保存结果 + 保存期间基线本身被外部同步的字段（例如顶栏切换主题/语言）。
@@ -746,9 +743,9 @@ export default function SettingsView({
           }
         });
         if (proxyChanged) {
-          // 自己的保存推进了配置版本：立即同步基准版本，避免下一次保存被误判为旧草稿。
-          const snapshot = await proxyRuntime().catch(() => null);
-          if (snapshot) rememberProxyRevision(snapshot.configRevision);
+          // 版本缺失时需要重新核对，不能猜测此后读到的版本仍属于这份草稿。
+          rememberProxyRevision(savedProxyRevision);
+          await proxyRuntime().catch(() => undefined);
         }
         // 存活的是「偏好」而不是解析后的语言：选「跟随系统」后再次保存也要把 system 写进 localStorage，
         // 否则下次启动仍会读到上一次的具体语言。
@@ -759,7 +756,7 @@ export default function SettingsView({
         void loadFfmpeg();
         // save 闭包捕获的是切换语言前的 t；提示文案要按刚保存的语言取，否则会滞后一版。
         if (!options?.quiet) notify.success(i18n.t("settings.savedAll", { lng: savedLanguage }));
-        return Object.fromEntries(Object.keys(changed).map((key) => [key, previous[key as keyof Settings]]));
+        return buildSettingsUndo(previous, changed, savedProxyRevision);
       } catch (err) {
         if (isLatestRequestSeq(saveSeq, seq)) {
           const code =

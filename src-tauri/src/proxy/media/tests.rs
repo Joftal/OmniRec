@@ -89,6 +89,43 @@ impl Drop for LeaseGuard {
     }
 }
 
+/// 直接委托真实路由管理器的测试后端：覆盖临时直连、恢复与稳定会话策略，
+/// 不依赖全局单例或网络。
+struct ManagerBackend {
+    manager: Arc<crate::proxy::ProxyManager>,
+}
+
+impl Backend for ManagerBackend {
+    fn current(&self, route: &Route) -> bool {
+        self.manager.current(route)
+    }
+
+    fn check_target(&self, route: &Route, target: &Target) -> Result<(), Verdict> {
+        self.manager
+            .check_session_target(route, target)
+            .map_err(super::verdict_from_blocked)
+    }
+
+    fn success(&self, route: &Route, target: &Target) {
+        self.manager.success(route, target);
+    }
+
+    fn failed(&self, route: &Route, target: &Target, fault: Fault) -> Result<(), Verdict> {
+        self.manager
+            .failed(route, target, fault)
+            .map(|_| ())
+            .map_err(super::verdict_from_blocked)
+    }
+
+    fn revision(&self, platform: &str, purpose: Purpose) -> u64 {
+        self.manager.revision(platform, purpose)
+    }
+
+    fn hold_active(&self, route: &Route) -> Box<dyn Send> {
+        Box::new(self.manager.active(route))
+    }
+}
+
 impl Backend for MockBackend {
     fn current(&self, _route: &Route) -> bool {
         self.with(|s| s.current)
@@ -2449,7 +2486,7 @@ async fn raw_ts_and_flv_keep_prefix_and_manifest_refetch_is_rejected() {
 }
 
 #[tokio::test]
-async fn douyu_controlled_raw_flv_adds_seekable_zero_without_affecting_others_or_range() {
+async fn douyu_and_huya_controlled_raw_flv_reuse_first_connection_and_support_explicit_range() {
     let flv = b"FLV\x01\x05\x00\x00\x00\x09SEEKABLE-DATA".to_vec();
     let flv_h = flv.clone();
     let origin = TestOrigin::start(handler(move |req, stream| {
@@ -2511,13 +2548,17 @@ async fn douyu_controlled_raw_flv_adds_seekable_zero_without_affecting_others_or
     assert_eq!(part.as_slice(), &flv[..4]);
     drop(input);
 
-    // 虎牙受控 FLV 不加。
+    // 虎牙同样复用预读连接，首次 GET 必须收到完整前缀。
     let huya_route = route_for("huya", Some("http://127.0.0.1:9"), true);
     let huya_cand = candidate(&origin.url("/live/h.flv"), StreamFormat::Flv, &[]);
     let huya = prepare_with(&huya_route, &huya_cand, options(&backend))
         .await
         .expect("huya flv");
-    assert!(!has_seekable(&huya));
+    assert!(has_seekable(&huya));
+    let (status, _, body) = local_get(&client, &huya.url, &[]).await;
+    assert_eq!(status, 200);
+    assert_eq!(body, flv);
+    assert_eq!(origin.hits("/live/h.flv"), 1);
     drop(huya);
 
     // 普通直连斗鱼 FLV 不加。
@@ -3159,4 +3200,206 @@ async fn huya_rejected_probe_keeps_retry_after_without_a_proxy_fault() {
     assert_eq!(diag.rejection(), Some((429, 87)));
     assert!(backend.failures().is_empty());
     assert_eq!(backend.active.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn proxy_flv_disconnect_retries_direct_and_new_requests_return_to_recovered_proxy() {
+    let direct_flv = b"FLV\x01\x05\x00\x00\x00\x09DIRECT-FRESH".to_vec();
+    let direct_flv_h = direct_flv.clone();
+    let origin = TestOrigin::start(handler(move |req, stream| {
+        let direct_flv = direct_flv_h.clone();
+        async move {
+            let bytes = if req.path() == "/live/direct.flv" {
+                canned_response(200, "OK", &[("Content-Type", "video/x-flv")], &direct_flv)
+            } else {
+                canned_response(404, "Not Found", &[], b"missing")
+            };
+            send_bytes(stream, &bytes).await;
+        }
+    }))
+    .await;
+
+    let release_disconnect = Arc::new(tokio::sync::Notify::new());
+    let release_h = release_disconnect.clone();
+    let proxy_prefix = b"FLV\x01\x05\x00\x00\x00\x09PROXY-FAULT".to_vec();
+    let proxy_prefix_h = proxy_prefix.clone();
+    let proxy_after = b"FLV\x01\x05\x00\x00\x00\x09PROXY-RECOVERED".to_vec();
+    let proxy_after_h = proxy_after.clone();
+    let proxy = TestOrigin::start(handler(move |req, mut stream| {
+        let release = release_h.clone();
+        let prefix = proxy_prefix_h.clone();
+        let after = proxy_after_h.clone();
+        async move {
+            if req.target.contains("/live/old.flv") {
+                // 与真实直播 FLV 相同：分块响应已发出首段正文，随后连接被代理侧截断，
+                // 不发终止块，模拟代理进程关闭造成的真实 FLV 断开。
+                let head = b"HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                let chunk = format!("{:x}\r\n", prefix.len());
+                let _ = stream.write_all(head).await;
+                let _ = stream.write_all(chunk.as_bytes()).await;
+                let _ = stream.write_all(&prefix).await;
+                let _ = stream.write_all(b"\r\n").await;
+                let _ = stream.flush().await;
+                release.notified().await;
+            } else if req.target.contains("/live/after.flv") {
+                let bytes = canned_response(
+                    200,
+                    "OK",
+                    &[("Content-Type", "video/x-flv")],
+                    &after,
+                );
+                send_bytes(stream, &bytes).await;
+            } else {
+                let bytes = canned_response(404, "Not Found", &[], b"missing");
+                send_bytes(stream, &bytes).await;
+            }
+        }
+    }))
+    .await;
+
+    let proxy_url = format!("http://127.0.0.1:{}", proxy.port);
+    let manager = crate::proxy::ProxyManager::new(
+        None,
+        crate::proxy::config::ProxyConfig {
+            enabled: true,
+            url: proxy_url.clone(),
+            platforms: vec!["huya".into()],
+            error: None,
+        },
+    );
+    let backend: Arc<dyn Backend> = Arc::new(ManagerBackend {
+        manager: manager.clone(),
+    });
+    let prepare_options = PrepareOptions {
+        backend: Some(backend),
+        allow_loopback: true,
+        tls_extra: TlsExtra::default(),
+    };
+    let old_cand = candidate(
+        &origin.url("/live/old.flv?sign=before-outage"),
+        StreamFormat::Flv,
+        &[],
+    );
+    let old_url = Url::parse(old_cand.url.as_deref().unwrap()).unwrap();
+    let target = Target::from_url(&old_url).unwrap();
+    let proxy_route = manager
+        .route("huya", Purpose::Media, Some(&target))
+        .expect("应选中代理路线");
+    assert!(!proxy_route.direct);
+    assert_eq!(proxy_route.endpoint.as_deref(), Some(proxy_url.as_str()));
+    let fault_input = prepare_with(&proxy_route, &old_cand, prepare_options.clone())
+        .await
+        .expect("经代理预读 FLV 应成功");
+    assert!(fault_input.current());
+    let client = local_client();
+    let resp = client
+        .get(&fault_input.url)
+        .send()
+        .await
+        .expect("本机响应头应可用");
+    assert_eq!(resp.status().as_u16(), 200);
+    release_disconnect.notify_one();
+    assert!(
+        resp.bytes().await.is_err(),
+        "代理中途断开必须让真实 FLV 正文报错而不是静默 EOF"
+    );
+    let events = wait_diag_count(&fault_input, 1).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].state, "read_error");
+    assert_eq!(events[0].egress, "proxy");
+    assert_eq!(events[0].code, Some("proxy_retry"));
+    assert_eq!(events[0].bytes, proxy_prefix.len() as u64);
+    assert_eq!(fault_input.failure(), Some("proxy_retry"));
+    drop(fault_input);
+
+    // 同一目标下一次取流得到临时直连路线，并重新取得新的签名地址直接回源。
+    let direct_route = manager
+        .route("huya", Purpose::Media, Some(&target))
+        .expect("目标临时故障应允许一次直连");
+    assert!(direct_route.direct);
+    assert_eq!(direct_route.endpoint.as_deref(), Some(proxy_url.as_str()));
+    let direct_cand = candidate(
+        &origin.url("/live/direct.flv?sign=fresh"),
+        StreamFormat::Flv,
+        &[],
+    );
+    let direct_input = prepare_with(&direct_route, &direct_cand, prepare_options.clone())
+        .await
+        .expect("直连重取新签名应成功");
+    assert!(direct_input.current());
+    let proxy_requests_before_direct = proxy.requests().len();
+    let (status, _, body) = local_get(&client, &direct_input.url, &[]).await;
+    assert_eq!(status, 200);
+    assert_eq!(body, direct_flv);
+    assert_eq!(
+        proxy.requests().len(),
+        proxy_requests_before_direct,
+        "临时直连不得再向代理发请求"
+    );
+    assert_eq!(origin.hits("/live/direct.flv"), 1);
+    let direct_events = wait_diag_count(&direct_input, 1).await;
+    assert_eq!(direct_events[0].state, "eof");
+    assert_eq!(direct_events[0].egress, "direct");
+    assert!(direct_events[0].code.is_none());
+    assert!(direct_input.failure().is_none());
+
+    // 模拟代理恢复确认：新请求必须走代理；已建立的直连会话保持原出口不被回切。
+    let target_id = format!("huya|{}", target.id());
+    manager
+        .recheck(Some("huya".into()), Some(target_id))
+        .await
+        .expect("本机模拟恢复复验应通过");
+    let recovered_route = manager
+        .route("huya", Purpose::Media, Some(&target))
+        .expect("恢复后的新请求应回到代理");
+    assert!(!recovered_route.direct);
+    assert_eq!(
+        recovered_route.endpoint.as_deref(),
+        Some(proxy_url.as_str())
+    );
+    assert!(manager.current(&recovered_route));
+    assert!(
+        !direct_input.current(),
+        "已建立的临时直连路线不再代表新请求，但现有会话不应被切断"
+    );
+    let proxy_before_stable = proxy.requests().len();
+    let (status, _, again) = local_get(&client, &direct_input.url, &[]).await;
+    assert_eq!(status, 200);
+    assert_eq!(again, direct_flv);
+    assert_eq!(
+        proxy.requests().len(),
+        proxy_before_stable,
+        "稳定直连不得因代理恢复而回切"
+    );
+    assert_eq!(origin.hits("/live/direct.flv"), 2);
+
+    let after_cand = candidate(
+        &origin.url("/live/after.flv?sign=after-recovery"),
+        StreamFormat::Flv,
+        &[],
+    );
+    let after_input = prepare_with(&recovered_route, &after_cand, prepare_options)
+        .await
+        .expect("恢复后新请求经代理预读应成功");
+    assert!(after_input.current());
+    let (status, _, body) = local_get(&client, &after_input.url, &[]).await;
+    assert_eq!(status, 200);
+    assert_eq!(body, proxy_after);
+    let after_events = wait_diag_count(&after_input, 1).await;
+    assert_eq!(after_events[0].state, "eof");
+    assert_eq!(after_events[0].egress, "proxy");
+    assert!(after_events[0].code.is_none());
+    assert!(after_input.failure().is_none());
+    assert_eq!(
+        origin.hits("/live/after.flv"),
+        0,
+        "恢复后的新请求必须经代理而非直连源站"
+    );
+    let requests = proxy.requests();
+    assert!(requests.iter().any(|r| r.target.contains("/live/old.flv")));
+    assert!(requests
+        .iter()
+        .any(|r| r.target.contains("/live/after.flv")));
+    drop(after_input);
+    drop(direct_input);
 }

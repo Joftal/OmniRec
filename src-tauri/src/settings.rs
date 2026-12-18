@@ -911,18 +911,25 @@ fn save_values(settings: &Settings) -> Vec<(&'static str, String)> {
     ]
 }
 
+#[derive(serde::Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedSettings {
+    pub settings: Settings,
+    pub proxy_revision: Option<u32>,
+}
+
 /// 校验并落库；返回纠正过的值（例如数值越界被夹到合法区间），前端据此回填输入框。
 ///
 /// `changed_keys` 存在时只把列出的字段覆盖到库中最新设置上，未列出的字段保留最新值；
 /// 代理三键只在确有代理改动时写入。`proxy_revision` 是调用方看到的生效配置版本，
 /// 代理字段有实质变化但版本已过期时返回 `proxy_conflict`，不覆盖并发保存的结果。
-pub fn save_update(
+pub fn save_versioned(
     db: &Db,
     input: &Settings,
     cache: &Path,
     changed_keys: Option<&[String]>,
     proxy_revision: Option<u32>,
-) -> Result<Settings, AppError> {
+) -> Result<SavedSettings, AppError> {
     use crate::proxy::config::{KEY_PROXY_ENABLED, KEY_PROXY_PLATFORMS, KEY_PROXY_URL};
 
     let _settings_guard = lock_settings_write();
@@ -1029,8 +1036,8 @@ pub fn save_update(
             }
         }
     }
-    if let Some(plan) = &proxy_plan {
-        // 与 代理暂停记录持久化共用写锁：事务提交和快照发布之间不允许穿插旧记录。
+    let proxy_revision = if let Some(plan) = &proxy_plan {
+        // 与代理暂停记录持久化共用写锁：事务提交和快照发布之间不允许穿插旧记录。
         let _proxy_guard = lock_proxy_write();
         if plan.effective_changed {
             if let Some(base) = proxy_revision {
@@ -1043,14 +1050,31 @@ pub fn save_update(
         // 提交成功后才同步发布；写入失败不会走到这里，旧快照继续生效。
         crate::proxy::manager().apply(plan.config.clone());
         note_proxy_config_applied(&plan.config);
+        // 在同一把写锁内绑定撤销版本，避免 IPC 回包前被下一次保存覆盖。
+        Some(crate::proxy::manager().runtime().config_revision)
     } else {
         // 只改普通偏好：不触碰代理三键、暂停记录与生效版本。
         db.set_settings(&values)?;
-    }
+        None
+    };
     // 阈值调小后立刻生效，不用等下次录制收尾。
     crate::retention::enforce_with_thumbnails(db, Some(&cache.join("thumbs")));
     crate::retention::enforce_tasks(db);
-    Ok(merged)
+    Ok(SavedSettings {
+        settings: merged,
+        proxy_revision,
+    })
+}
+
+#[cfg(test)]
+pub fn save_update(
+    db: &Db,
+    input: &Settings,
+    cache: &Path,
+    changed_keys: Option<&[String]>,
+    proxy_revision: Option<u32>,
+) -> Result<Settings, AppError> {
+    save_versioned(db, input, cache, changed_keys, proxy_revision).map(|receipt| receipt.settings)
 }
 
 #[cfg(test)]
@@ -2005,6 +2029,67 @@ mod tests {
             .unwrap();
         assert_eq!(db.get_setting(KEY_THEME).unwrap().as_deref(), Some("dark"));
         assert_eq!(db.proxy_blocks().unwrap().as_deref(), Some("keep"));
+    }
+
+    #[test]
+    fn undo_uses_committed_revision_and_cannot_overwrite_a_later_platform_selection() {
+        let _test = lock_proxy_tests();
+        let (_dir, db, cache) = proxy_test_env("settings-undo-version");
+        let mut settings = load(&db);
+        settings.proxy_enabled = true;
+        settings.proxy_url = "http://127.0.0.1:7890".into();
+        settings.proxy_platforms = vec!["huya".into()];
+        let first = save_versioned(
+            &db,
+            &settings,
+            &cache,
+            Some(&changed(&["proxyEnabled", "proxyUrl", "proxyPlatforms"])),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            first.proxy_revision,
+            Some(crate::proxy::manager().runtime().config_revision)
+        );
+        let keys = changed(&["proxyPlatforms"]);
+        settings.proxy_platforms.push("douyu".into());
+        let second =
+            save_versioned(&db, &settings, &cache, Some(&keys), first.proxy_revision).unwrap();
+        assert_ne!(first.proxy_revision, second.proxy_revision);
+        let err = save_versioned(
+            &db,
+            &first.settings,
+            &cache,
+            Some(&keys),
+            first.proxy_revision,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            AppError::Platform {
+                code: PROXY_CONFLICT_CODE,
+                ..
+            }
+        ));
+        assert_eq!(load(&db).proxy_platforms, second.settings.proxy_platforms);
+        let restored = save_versioned(
+            &db,
+            &first.settings,
+            &cache,
+            Some(&keys),
+            second.proxy_revision,
+        )
+        .unwrap();
+        assert_eq!(
+            restored.settings.proxy_platforms,
+            first.settings.proxy_platforms
+        );
+        let json = serde_json::to_value(restored).unwrap();
+        assert!(json["proxyRevision"].is_number());
+        assert_eq!(
+            json["settings"]["proxyPlatforms"],
+            serde_json::json!(["huya"])
+        );
     }
 
     #[test]

@@ -330,13 +330,14 @@ pub fn resolve_input(input: &str) -> Result<RoomRef, PlatformError> {
     if let Some(url) = &parsed {
         for adapter in registry() {
             if adapter.matches(url) {
-                return adapter
-                    .resolve(raw)
-                    .ok_or_else(|| PlatformError::Unsupported(raw.to_string()));
+                return adapter.resolve(raw).ok_or_else(|| {
+                    PlatformError::Unsupported(crate::logging::redact_url_secrets(raw))
+                });
             }
         }
         return Err(PlatformError::Unsupported(format!(
-            "暂不支持的直播地址：{raw}"
+            "暂不支持的直播地址：{}",
+            crate::logging::redact_url_secrets(raw)
         )));
     }
 
@@ -345,7 +346,10 @@ pub fn resolve_input(input: &str) -> Result<RoomRef, PlatformError> {
             return Ok(room);
         }
     }
-    Err(PlatformError::Unsupported(format!("无法识别的输入：{raw}")))
+    Err(PlatformError::Unsupported(format!(
+        "无法识别的输入：{}",
+        crate::logging::redact_url_secrets(raw)
+    )))
 }
 
 /// 按平台取适配器；未知平台返回错误而不是 panic。
@@ -415,6 +419,18 @@ mod tests {
     fn generic_network_errors_still_back_off_per_room() {
         assert!(PlatformError::Network("timeout".into()).is_throttle());
         assert!(!PlatformError::Network("timeout".into()).is_rate_limited());
+    }
+
+    #[test]
+    fn unsupported_input_never_echoes_query_userinfo_or_headers() {
+        for input in [
+            "https://u:MARK@example.invalid/live?key=MARK",
+            "Cookie: sid=MARK",
+        ] {
+            let err = resolve_input(input).unwrap_err();
+            assert_eq!(err.code(), "platform_unsupported");
+            assert!(!err.to_string().contains("MARK"));
+        }
     }
 
     #[test]

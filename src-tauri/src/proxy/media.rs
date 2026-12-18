@@ -346,8 +346,8 @@ pub(crate) async fn prepare_with(
     prepare_with_diagnostic(route, candidate, options, diagnostic).await
 }
 
-/// 录制预读失败时也需要拿到服务端建议的冷却时间。观看仍使用原 prepare 入口。
-pub(crate) async fn prepare_recording(
+/// 预读失败时把源站建议的冷却时间交给对应的录制或观看任务。
+pub(crate) async fn prepare_with_rejection(
     route: &Route,
     candidate: &StreamCandidate,
     on_denied: impl FnOnce(u16, u64),
@@ -532,7 +532,9 @@ async fn prepare_with_diagnostic(
         }
     }
     let local_url = core.local_url(&root_id, &final_name);
-    let flv_seekable_zero = route.platform.eq_ignore_ascii_case("douyu")
+    // 直播 FLV 重开 Range 会丢掉已通过预读的连接，部分 CDN 会直接拒绝第二次请求。
+    let flv_seekable_zero = (route.platform.eq_ignore_ascii_case("douyu")
+        || route.platform.eq_ignore_ascii_case("huya"))
         && root_flv_candidate
         && final_kind == ResourceKind::Raw;
     let session = Arc::new(Session {

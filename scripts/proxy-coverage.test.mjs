@@ -92,7 +92,7 @@ test("观看/录制 FFmpeg：统一 MediaInput 参数并显式区分普通直连
   assert.doesNotMatch([media, view, recorder].join("\n"), /"-http_proxy"/, "媒体子进程不得注入 -http_proxy");
   for (const [name, src, args] of [["view.rs", view, /input_args\s*\(/], ["recorder.rs", recorder, /input_args\s*\(/]]) {
     const code = flat(src);
-    for (const needle of ["media_plan(", "proxy::media::prepare(", "proxy::media::clean_env("]) assert.ok(code.includes(needle), `${name} 缺少统一媒体入口：${needle}`);
+    for (const needle of ["media_plan(", "proxy::media::prepare_with_rejection(", "proxy::media::clean_env("]) assert.ok(code.includes(needle), `${name} 缺少统一媒体入口：${needle}`);
     assert.match(src, args, `${name} 需传入 input_args`);
     assert.match(src, /\.arg\s*\(\s*"-i"\s*\)/, `${name} FFmpeg 输入参数缺失`);
     assert.equal((src.match(/background_async\s*\(\s*ffmpeg::binary\s*\(\s*\)\s*\)/g) ?? []).length, 1, `${name} 只能保留一个统一 FFmpeg 启动点`);

@@ -8,6 +8,7 @@
 //!
 //! 斗鱼有独立的扫码/续期模块；抖音、虎牙走粘贴 Cookie（抖音会校验并定期复验）。
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use omnirec_ipc::{AppNotice, CredentialInfo, QrPoll, QrTicket, RefreshStatus};
@@ -43,6 +44,15 @@ static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static REFRESH_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 /// 凭据的「比较 + 写回」必须原子：续期、重新扫码、手动保存、删除都可能并发。
 static CREDENTIAL_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// 每个平台的登录操作次序：手动保存、扫码开始、退出都在发起时领取递增序号。
+/// 异步校验只携带序号、不持写锁；落库前在写锁内确认自己仍是最新操作。
+static LOGIN_SEQUENCE: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+const LOGIN_PLATFORMS: [&str; 4] = ["bilibili", "douyu", "huya", "douyin"];
 static BILIBILI_QR: std::sync::Mutex<QrOperation> = std::sync::Mutex::new(QrOperation {
     generation: 0,
     key: None,
@@ -54,6 +64,44 @@ pub(crate) fn credential_write_guard() -> std::sync::MutexGuard<'static, ()> {
     CREDENTIAL_WRITE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn login_sequence(platform: &str) -> Option<&'static AtomicU64> {
+    LOGIN_PLATFORMS
+        .iter()
+        .position(|item| *item == platform)
+        .map(|index| &LOGIN_SEQUENCE[index])
+}
+
+/// 与落库串行，防止校验通过与实际写入之间启动新二维码。调用方已持凭据写锁。
+pub(crate) fn begin_login_operation_locked(platform: &str) -> u64 {
+    login_sequence(platform)
+        .map(|sequence| sequence.fetch_add(1, Ordering::SeqCst).wrapping_add(1))
+        .unwrap_or(0)
+}
+
+fn begin_login_operation(platform: &str) -> u64 {
+    let _guard = credential_write_guard();
+    begin_login_operation_locked(platform)
+}
+
+fn current_login_operation(platform: &str) -> u64 {
+    login_sequence(platform)
+        .map(|sequence| sequence.load(Ordering::SeqCst))
+        .unwrap_or(0)
+}
+
+/// 在凭据写锁内按操作次序提交：只有发起后未被更新操作取代的那次才执行写入。
+pub(crate) fn commit_login_operation<T>(
+    platform: &str,
+    sequence: u64,
+    write: impl FnOnce() -> Result<T, AppError>,
+) -> Result<Option<T>, AppError> {
+    let _guard = credential_write_guard();
+    if sequence == 0 || current_login_operation(platform) != sequence {
+        return Ok(None);
+    }
+    write().map(Some)
 }
 
 /// 代理阻断类错误只携带稳定错误码，日志里不得再拼接目标地址或代理地址。
@@ -383,7 +431,11 @@ pub const QR_TTL_SECONDS: i64 = 180;
 
 /// 开始扫码：返回二维码内容、key 与后端渲染好的 SVG。
 pub async fn bilibili_qr_start() -> Result<QrTicket, AppError> {
-    let generation = qr_operation().replace();
+    let generation = {
+        let _guard = credential_write_guard();
+        begin_login_operation_locked("bilibili");
+        qr_operation().replace()
+    };
     tracing::info!(platform = "bilibili", "开始获取登录二维码");
     let url = format!("{PASSPORT}/x/passport-login/web/qrcode/generate?source=main-fe-header");
     // 扫码开始尚未提交账号数据：代理不可用时允许安全换线一次。
@@ -1405,7 +1457,7 @@ pub(crate) fn store_account_locked(
     Ok(row)
 }
 
-/// 保存用户粘贴的 Cookie：先规范化，B 站再验一次身份，其余平台直接存。
+/// 手动保存先规范化并异步验证，只有当前平台最新的操作可以提交。
 pub async fn save_cookie(db: &Db, platform: &str, raw: &str) -> Result<CredentialInfo, AppError> {
     let platform = platform.trim();
     if !matches!(platform, "bilibili" | "douyu" | "huya" | "douyin") {
@@ -1417,6 +1469,7 @@ pub async fn save_cookie(db: &Db, platform: &str, raw: &str) -> Result<Credentia
         AppError::User(err)
     })?;
 
+    let sequence = begin_login_operation(platform);
     let account = if platform == "bilibili" {
         bilibili_nav(&cookie).await?
     } else if platform == "douyu" {
@@ -1435,29 +1488,38 @@ pub async fn save_cookie(db: &Db, platform: &str, raw: &str) -> Result<Credentia
         }
     };
 
-    let _guard = credential_write_guard();
-    let secret = (platform == "huya")
-        .then(|| crate::huya_auth::login_secret(&cookie))
-        .flatten();
-    let row = store_account_locked(db, platform, &cookie, &account, secret.as_ref())?;
-    match platform {
-        "bilibili" => {
-            qr_operation().replace();
-            wake_refresh_loop("保存 Cookie");
+    let Some(row) = commit_login_operation(platform, sequence, || {
+        let secret = (platform == "huya")
+            .then(|| crate::huya_auth::login_secret(&cookie))
+            .flatten();
+        let row = store_account_locked(db, platform, &cookie, &account, secret.as_ref())?;
+        match platform {
+            "bilibili" => {
+                qr_operation().replace();
+                wake_refresh_loop("保存 Cookie");
+            }
+            "douyu" => crate::douyu_auth::invalidate_qr(),
+            "huya" => {
+                crate::huya_auth::invalidate_qr();
+                crate::huya_auth::reset_revalidation_clock();
+            }
+            _ => {}
         }
-        "douyu" => crate::douyu_auth::invalidate_qr(),
-        "huya" => {
-            crate::huya_auth::invalidate_qr();
-            crate::huya_auth::reset_revalidation_clock();
-        }
-        _ => {}
-    }
+        Ok(row)
+    })?
+    else {
+        tracing::info!(platform, "保存 Cookie 完成前已有更新操作，丢弃本次结果");
+        return Err(AppError::User(
+            "账号状态已变化，本次保存结果未写入，请重试".into(),
+        ));
+    };
     tracing::info!(platform, account = %row.account_name, "Cookie 已保存");
     Ok(info_for_row(db, &row))
 }
 
 pub fn delete(db: &Db, platform: &str) -> Result<(), AppError> {
     let _guard = credential_write_guard();
+    begin_login_operation_locked(platform);
     db.delete_credential(platform).map_err(|err| {
         tracing::warn!(platform, error = %err, "删除平台凭据失败");
         err
@@ -2171,6 +2233,148 @@ mod tests {
         );
         assert!(compact.contains("post_form_json_with_headers(\"bilibili\",Purpose::Account,&refresh_url,REFERER,\"https://www.bilibili.com\",&probe_cookie"));
         assert!(compact.contains("post_form_json_with_headers::<Envelope<serde_json::Value>>(\"bilibili\",Purpose::Account,&confirm_url,REFERER,\"https://www.bilibili.com\",&merged"));
+    }
+
+    #[test]
+    fn stale_manual_save_loses_to_newer_account_qr_or_logout() {
+        // 隔离进程内账号状态，避免与并行执行的登录用例共享凭据和操作序号。
+        const CHILD: &str = "OMNIREC_TEST_MANUAL_LOGIN_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "account::tests::stale_manual_save_loses_to_newer_account_qr_or_logout",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        // 合成并发：旧手动保存的校验结果晚到，期间新操作已领取更高序号。
+        let old = begin_login_operation("douyin");
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+        let late = std::thread::spawn(move || {
+            finish_rx.recv().unwrap();
+            commit_login_operation("douyin", old, || -> Result<(), AppError> {
+                panic!("过期的保存不应进入写入闭包")
+            })
+            .unwrap()
+        });
+        let newer = begin_login_operation("douyin");
+        assert_eq!(
+            commit_login_operation("douyin", newer, || Ok("new")).unwrap(),
+            Some("new")
+        );
+        finish_tx.send(()).unwrap();
+        assert!(late.join().unwrap().is_none());
+
+        // 四平台：旧保存过期；新操作仍可提交；退出/新操作使待落库结果失效。
+        for platform in LOGIN_PLATFORMS {
+            let old = begin_login_operation(platform);
+            let newer = begin_login_operation(platform);
+            let mut wrote = false;
+            assert!(commit_login_operation(platform, old, || {
+                wrote = true;
+                Ok(())
+            })
+            .unwrap()
+            .is_none());
+            assert!(!wrote);
+            assert_eq!(
+                commit_login_operation(platform, newer, || Ok(platform)).unwrap(),
+                Some(platform)
+            );
+
+            let pending = begin_login_operation(platform);
+            begin_login_operation(platform);
+            let mut wrote = false;
+            assert!(commit_login_operation(platform, pending, || {
+                wrote = true;
+                Ok(())
+            })
+            .unwrap()
+            .is_none());
+            assert!(!wrote);
+        }
+        let isolated = begin_login_operation("douyu");
+        begin_login_operation("bilibili");
+        assert_eq!(
+            commit_login_operation("douyu", isolated, || Ok(())).unwrap(),
+            Some(())
+        );
+
+        // 旧手动保存不能取消已开始的新二维码。
+        let mut qr = QrOperation {
+            generation: 0,
+            key: None,
+        };
+        let generation = qr.replace();
+        assert!(qr.set_ticket(generation, "new-qr"));
+        let old = begin_login_operation("bilibili");
+        begin_login_operation("bilibili");
+        assert!(
+            commit_login_operation("bilibili", old, || -> Result<(), AppError> {
+                qr.replace();
+                Ok(())
+            })
+            .unwrap()
+            .is_none()
+        );
+        assert!(qr.owns("new-qr"));
+
+        // 真正写入合成库：晚到旧结果不覆盖新账号，也不在退出后复活凭据。
+        let root = tempfile::tempdir().unwrap();
+        let db = Db::open(&root.path().join("login-seq.db")).unwrap();
+        let row = |cookie: &str| CredentialRow {
+            platform: "douyin".into(),
+            account_id: String::new(),
+            cookie: cookie.into(),
+            uid: "1".into(),
+            account_name: cookie.into(),
+            avatar: None,
+            status: "ok".into(),
+            updated_at: 0,
+        };
+        let old = begin_login_operation("douyin");
+        let newer = begin_login_operation("douyin");
+        let saved = commit_login_operation("douyin", newer, || {
+            let row = row("new-account");
+            db.save_login(&row, None)?;
+            Ok(row)
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(saved.cookie, "new-account");
+        assert!(commit_login_operation("douyin", old, || {
+            let row = row("old-account");
+            db.save_login(&row, None)?;
+            Ok(row)
+        })
+        .unwrap()
+        .is_none());
+        let current = db
+            .credentials()
+            .unwrap()
+            .into_iter()
+            .find(|item| item.platform == "douyin")
+            .unwrap();
+        assert_eq!(current.cookie, "new-account");
+
+        let pending = begin_login_operation("douyin");
+        delete(&db, "douyin").unwrap();
+        assert!(commit_login_operation("douyin", pending, || {
+            let row = row("old-account");
+            db.save_login(&row, None)?;
+            Ok(row)
+        })
+        .unwrap()
+        .is_none());
+        assert!(db
+            .credentials()
+            .unwrap()
+            .iter()
+            .all(|item| item.platform != "douyin"));
     }
 
     #[test]

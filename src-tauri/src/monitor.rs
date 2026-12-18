@@ -30,6 +30,8 @@ use crate::tray::{TrayAppearance, TrayStatus};
 
 pub(crate) mod evidence;
 
+use crate::proxy::Purpose;
+
 /// 房间身份代次与离线证据：删除/重加时递增代次并清空证据，旧回包不得接续新房间。
 pub(crate) fn bump_room_epoch(room_id: &str) -> u64 {
     evidence::bump_epoch(room_id)
@@ -61,11 +63,36 @@ fn send_proxy_pause_outcomes(
     completed: &Mutex<HashSet<String>>,
     rooms: &[omnirec_ipc::RoomRecord],
     wait_secs: u64,
+    revision: u64,
 ) {
     let now = Instant::now();
     for room in rooms {
         let until = proxy_pause_until(wait_secs, &room.id, now);
-        send_batch_outcome(tx, completed, room.id.clone(), Outcome::Paused(until));
+        send_batch_outcome(
+            tx,
+            completed,
+            room.id.clone(),
+            Outcome::Paused(until, Purpose::Follow, revision),
+        );
+    }
+}
+
+/// 独立记录批量请求的暂停。待首播关注池可能没有可回传结果的房间。
+#[derive(Clone, Default)]
+struct BatchPause(Arc<Mutex<Option<u64>>>);
+
+impl BatchPause {
+    fn set(&self, value: Option<u64>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = value;
+    }
+
+    fn take_recovered(&self, current: impl FnOnce() -> u64) -> bool {
+        let mut pause = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if pause.is_some_and(|rev| rev != current()) {
+            *pause = None;
+            return true;
+        }
+        false
     }
 }
 
@@ -120,8 +147,8 @@ struct Schedule {
     backoff: bool,
     /// 关闭自动检测期间遗留的排期；恢复后按新间隔重新散开，避免同一拍齐发（F-63.1）。
     paused: bool,
-    /// 因代理配置错误或双路不可用而暂缓；代理状态变化唤醒时错峰重排。
-    network_paused: bool,
+    /// 因代理配置错误或双路不可用而暂缓；仅在对应代理用途版本恢复后错峰重排。
+    network_pause: Option<(Purpose, u64)>,
     /// 算出当前 next_at 时用的基础间隔（秒）。用来识别「用户把间隔调小了」，
     /// 不能拿 next_at 和 now+interval 直接比：成功排期里带着 +10% 抖动，
     /// 正抖动会让长间隔每次都被误判成「旧排期太远」而被重置（G7）。
@@ -141,7 +168,7 @@ impl Default for Schedule {
             inflight: false,
             backoff: false,
             paused: false,
-            network_paused: false,
+            network_pause: None,
             interval_secs: 0,
             last_checked_at: None,
             last_outcome: None,
@@ -211,6 +238,8 @@ struct BatchState {
     follow_snapshot: Arc<Mutex<Option<FollowSnapshot>>>,
     /// 纯手动房低频探测（5m→15m→30m）的退避与指纹状态。
     manual_probe: Arc<Mutex<ManualProbeState>>,
+    /// 关注请求被代理网络异常暂停后的恢复标记，只随本平台 Follow 版本恢复。
+    pause: BatchPause,
 }
 
 impl BatchState {
@@ -224,6 +253,7 @@ impl BatchState {
             unfollow_misses: Arc::new(Mutex::new(HashMap::new())),
             follow_snapshot: Arc::new(Mutex::new(None)),
             manual_probe: Arc::new(Mutex::new(ManualProbeState::default())),
+            pause: BatchPause::default(),
         }
     }
 }
@@ -273,66 +303,49 @@ fn resume_schedule(schedule: &mut HashMap<String, Schedule>, base: i64, now: Ins
             entry.interval_secs = base;
             entry.backoff = false;
             entry.paused = false;
+            entry.network_pause = None;
         }
     }
 }
 
-/// 当前仍处于配置错误/双路不可用的平台：唤醒时不提前重排这些平台的房间。
-fn proxy_blocked_platforms() -> HashSet<String> {
-    let runtime = crate::proxy::manager().runtime();
-    let mut blocked = HashSet::new();
-    if runtime.error.is_some() {
-        for platform in ["bilibili", "douyu", "douyin", "huya"] {
-            blocked.insert(platform.to_string());
-        }
-        return blocked;
-    }
-    for entry in runtime.entries {
-        if matches!(entry.state.as_str(), "unavailable" | "config_error") {
-            blocked.insert(entry.platform);
-        }
-    }
-    blocked
-}
-
-/// 代理恢复唤醒：只错峰重排仍有资格且不再受阻的条目，不额外补跑轮次；
-/// 关闭自动检测（base<=0）时不生效。
-fn respread_after_proxy_change(
-    schedule: &mut HashMap<String, Schedule>,
-    batches: &mut HashMap<&'static str, BatchState>,
+/// 在原来的一秒节拍上检查受阻的业务。不要订阅全部租约变动重新跑调度。
+/// 版本在请求失败处采样，恢复发生在队列消费之前也能识别。
+fn resume_network_room(
+    entry: &mut Schedule,
+    id: &str,
     base: i64,
     now: Instant,
-    platforms: &HashMap<String, String>,
-    blocked: &HashSet<String>,
+    current: impl FnOnce(Purpose) -> u64,
 ) {
-    if base <= 0 {
+    let Some((purpose, revision)) = entry.network_pause else {
+        return;
+    };
+    if base <= 0 || entry.inflight || current(purpose) == revision {
         return;
     }
-    for (id, entry) in schedule.iter_mut() {
-        if entry.inflight || !entry.network_paused {
-            continue;
-        }
-        if platforms
-            .get(id)
-            .is_some_and(|platform| blocked.contains(platform))
-        {
-            continue;
-        }
-        let at = now + Duration::from_secs(spread(id, base) as u64);
-        entry.grid_at = at;
-        entry.next_at = at;
-        entry.backoff = false;
-        entry.network_paused = false;
-        entry.paused = false;
-        entry.interval_secs = base;
+    let at = entry
+        .next_at
+        .min(now + Duration::from_secs(spread(id, base) as u64));
+    entry.grid_at = at;
+    entry.next_at = at;
+    entry.interval_secs = base;
+    entry.backoff = false;
+    entry.network_pause = None;
+}
+
+fn resume_network_batch(
+    state: &mut BatchState,
+    platform: &str,
+    base: i64,
+    now: Instant,
+    current: impl FnOnce() -> u64,
+) {
+    if base <= 0 || state.inflight.load(Ordering::Acquire) || !state.pause.take_recovered(current) {
+        return;
     }
-    for (platform, state) in batches.iter_mut() {
-        if blocked.contains(*platform) || state.inflight.load(Ordering::Acquire) {
-            continue;
-        }
-        state.interval = None;
-        state.at = None;
-    }
+    // 不延后已排定的拍点。已有平台限流仍由 not_before 把关。
+    let at = now + Duration::from_secs(spread(&format!("batch:{platform}"), base) as u64);
+    state.at = Some(state.at.map_or(at, |old| old.min(at)));
 }
 
 /// 网络暂停的错峰截止时刻：基础等待 + 按房间确定性的偏移，避免恢复瞬间齐发。
@@ -354,8 +367,8 @@ pub(crate) enum Outcome {
     RetryAt(Instant),
     /// 本次未取得可提交的有效房态（请求失败/复核未完成/未读页），保留上次状态，不计成功也不计失败。
     Unknown,
-    /// 代理配置错误/双路不可用：按房间错峰暂缓，代理恢复唤醒时再提前复查。
-    Paused(Instant),
+    /// 代理配置错误/双路不可用：按房间错峰暂缓，该平台房态用途恢复后再提前复查。
+    Paused(Instant, Purpose, u64),
     /// 房间本身的问题（不存在、解析失败等）：按失败退避，不每拍硬打平台。
     Failed,
 }
@@ -386,9 +399,8 @@ pub fn spawn(
         batches.insert("douyu", BatchState::new());
         batches.insert("douyin", BatchState::new());
         batches.insert("huya", BatchState::new());
-        // 代理状态/配置变化唤醒：与 tick 共用同一套调度资格（base>0、房间未暂停）。
-        let mut proxy_rx = crate::proxy::manager().subscribe();
-        let mut proxy_wake = false;
+        // 代理状态/配置变化只用于提前唤醒；实际恢复按对应平台用途版本判定，
+        // 不再拉全量 runtime，也不会因租约、图片或其他平台变化重排批次。
         loop {
             if settings_at.elapsed() >= SETTINGS_TTL {
                 settings = settings::load(&db);
@@ -403,27 +415,6 @@ pub fn spawn(
             // 落结果用最后一次有效的间隔，避免 base=0 把网格算成一拍 0 秒。
             let base = Duration::from_secs(base_secs.max(1) as u64);
             let cap = Duration::from_secs(cap_secs.max(1) as u64);
-            if proxy_wake {
-                proxy_wake = false;
-                let platforms: HashMap<String, String> = rooms_cache
-                    .as_ref()
-                    .map(|(_, rooms, _)| {
-                        rooms
-                            .iter()
-                            .map(|room| (room.id.clone(), room.platform.clone()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let blocked = proxy_blocked_platforms();
-                respread_after_proxy_change(
-                    &mut schedule,
-                    &mut batches,
-                    base_secs,
-                    Instant::now(),
-                    &platforms,
-                    &blocked,
-                );
-            }
             drain(&mut rx, &mut schedule, base, cap, backoff_on);
             tick(
                 &app,
@@ -456,14 +447,7 @@ pub fn spawn(
                 configured_rooms > 0 && (monitoring_rooms == 0 || !auto_monitoring),
             );
             TrayAppearance::current(&app, tray_status).sync(&app, &mut tray_appearance);
-            tokio::select! {
-                _ = tokio::time::sleep(TICK) => {}
-                changed = proxy_rx.changed() => {
-                    if changed.is_ok() {
-                        proxy_wake = true;
-                    }
-                }
-            }
+            tokio::time::sleep(TICK).await;
         }
     });
 }
@@ -703,11 +687,14 @@ fn apply(
         Outcome::Ok => "ok",
         Outcome::Throttled => "throttled",
         Outcome::Retry(_) | Outcome::RetryAt(_) => "retry",
-        Outcome::Paused(_) => "paused",
+        Outcome::Paused(..) => "paused",
         Outcome::Unknown => "unknown",
         Outcome::Failed => "failed",
     });
-    entry.network_paused = matches!(outcome, Outcome::Paused(_));
+    entry.network_pause = match outcome {
+        Outcome::Paused(_, purpose, revision) => Some((purpose, revision)),
+        _ => None,
+    };
     match outcome {
         Outcome::Ok => {
             entry.throttle_streak = 0;
@@ -752,8 +739,8 @@ fn apply(
             entry.grid_at = until;
             entry.backoff = true;
         }
-        Outcome::Paused(until) => {
-            // 网络暂停不累计失败计数；恢复唤醒时只重排这些条目并错峰。
+        Outcome::Paused(until, ..) => {
+            // 网络暂停不累计失败计数；对应平台用途版本恢复后只重排这些条目并错峰。
             entry.next_at = until;
             entry.grid_at = until;
             entry.backoff = true;
@@ -989,6 +976,7 @@ fn tick(
         for state in batches.values_mut() {
             state.interval = None;
             state.at = None;
+            state.pause.set(None);
             *state
                 .follow_snapshot
                 .lock()
@@ -1077,6 +1065,9 @@ fn tick(
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             sync_manual_probe_state(&mut probe_state, logged_in, &ids);
         }
+        resume_network_batch(state, platform, base, now, || {
+            crate::proxy::manager().wait_revision(platform, Purpose::Follow)
+        });
         if state.interval != Some(base) {
             state.interval = Some(base);
             state.at =
@@ -1120,6 +1111,9 @@ fn tick(
                 interval_secs: base,
                 ..Default::default()
             }
+        });
+        resume_network_room(entry, &room.id, base, now, |purpose| {
+            crate::proxy::manager().wait_revision(&room.platform, purpose)
         });
         // 间隔被调小后，旧排期不要继续拖几分钟；网格点一起重置，避免下一拍
         // 又按旧网格 + 新间隔算出一个更远的时刻。
@@ -1299,8 +1293,10 @@ fn tick(
         let unfollow_misses = state.unfollow_misses.clone();
         let follow_snapshot = state.follow_snapshot.clone();
         let manual_probe = state.manual_probe.clone();
+        let batch_pause = state.pause.clone();
         inflight.store(true, Ordering::Release);
         tokio::spawn(async move {
+            batch_pause.set(None);
             // 整批 panic 也要给每个房间回结果，否则 inflight 会卡死；
             // 但只补没回传的，已经成功的房间不能因 panic 再吃一次 Failed。
             let guard = tokio::spawn(crate::proxy::notice::with_rooms(
@@ -1321,6 +1317,7 @@ fn tick(
                     unfollow_misses,
                     follow_snapshot,
                     manual_probe,
+                    batch_pause,
                 ),
             ));
             if let Err(err) = guard.await {
@@ -1378,6 +1375,7 @@ async fn run_douyin_follow_cycle(
     unfollow_misses: Arc<Mutex<HashMap<String, u32>>>,
     follow_snapshot: Arc<Mutex<Option<FollowSnapshot>>>,
     manual_probe: Arc<Mutex<ManualProbeState>>,
+    batch_pause: BatchPause,
 ) {
     use crate::platform::douyin_follow;
 
@@ -1680,6 +1678,8 @@ async fn run_douyin_follow_cycle(
         }
         Err(err) if err.is_proxy_blocked() => {
             // 代理阻断：不逐房降级、不补跑，按房间错峰暂缓等待恢复。
+            let revision = crate::proxy::manager().wait_revision("douyin", Purpose::Follow);
+            batch_pause.set(Some(revision));
             let (code, wait) = proxy_scope_pause(&err).unwrap_or(("proxy_blocked", 30));
             defer_manual_probe_on_error(&manual_probe, manual_probe_only);
             tracing::warn!(
@@ -1690,7 +1690,7 @@ async fn run_douyin_follow_cycle(
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "抖音关注在播流被代理阻断，暂停本轮检查"
             );
-            send_proxy_pause_outcomes(&tx, &completed, &rooms, wait);
+            send_proxy_pause_outcomes(&tx, &completed, &rooms, wait, revision);
         }
         Err(err) => {
             defer_manual_probe_on_error(&manual_probe, manual_probe_only);
@@ -1886,6 +1886,7 @@ async fn run_batch_check(
     unfollow_misses: Arc<Mutex<HashMap<String, u32>>>,
     follow_snapshot: Arc<Mutex<Option<FollowSnapshot>>>,
     manual_probe: Arc<Mutex<ManualProbeState>>,
+    batch_pause: BatchPause,
 ) {
     if platform == "douyin" {
         run_douyin_follow_cycle(
@@ -1903,6 +1904,7 @@ async fn run_batch_check(
             unfollow_misses,
             follow_snapshot,
             manual_probe,
+            batch_pause,
         )
         .await;
         return;
@@ -2292,6 +2294,8 @@ async fn run_batch_check(
         }
         Err(err) if err.is_proxy_blocked() => {
             // 代理阻断：整平台暂停本轮，绝不降级为几百路单房请求。
+            let revision = crate::proxy::manager().wait_revision(platform, Purpose::Follow);
+            batch_pause.set(Some(revision));
             let (code, wait) = proxy_scope_pause(&err).unwrap_or(("proxy_blocked", 30));
             defer_manual_probe_on_error(&manual_probe, manual_probe_only);
             tracing::warn!(
@@ -2302,7 +2306,7 @@ async fn run_batch_check(
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "批量状态被代理阻断，暂停本轮检查"
             );
-            send_proxy_pause_outcomes(&tx, &completed, &rooms, wait);
+            send_proxy_pause_outcomes(&tx, &completed, &rooms, wait, revision);
         }
         Err(err) => {
             defer_manual_probe_on_error(&manual_probe, manual_probe_only);
@@ -3217,7 +3221,11 @@ async fn check_room_error(
         tracing::debug!(room = %room.host_name, %hint, "刷新房间仍失败");
     }
     if let Some((_code, wait)) = paused {
-        return Outcome::Paused(proxy_pause_until(wait, &room.id, Instant::now()));
+        return Outcome::Paused(
+            proxy_pause_until(wait, &room.id, Instant::now()),
+            Purpose::Room,
+            crate::proxy::manager().wait_revision(&room.platform, Purpose::Room),
+        );
     }
     if err.is_proxy_blocked() {
         // 受限目标/暂态阻断：短退避错峰，不升级成整平台补查。
@@ -5064,44 +5072,129 @@ mod tests {
         assert!(a < now + Duration::from_secs(46) && b < now + Duration::from_secs(46));
         assert_ne!(a, b, "不同房间的暂停截止应错峰");
 
-        let mut schedule: HashMap<String, Schedule> = HashMap::new();
-        let mut paused = entry(0);
-        paused.inflight = false;
-        paused.backoff = true;
-        paused.network_paused = true;
-        paused.next_at = now + Duration::from_secs(200);
-        schedule.insert("rm-1".into(), paused);
+        let mut room = entry(0);
+        let old = now + secs(200);
+        room.network_pause = Some((Purpose::Room, 7));
+        room.backoff = true;
+        room.next_at = old;
+        resume_network_room(&mut room, "rm-1", 0, now, |_| 8);
+        resume_network_room(&mut room, "rm-1", 30, now, |purpose| {
+            if purpose == Purpose::Room {
+                7
+            } else {
+                8
+            }
+        });
+        assert_eq!(room.next_at, old);
+        room.inflight = true;
+        resume_network_room(&mut room, "rm-1", 30, now, |_| 8);
+        assert_eq!(room.next_at, old);
+        room.inflight = false;
+        resume_network_room(&mut room, "rm-1", 30, now, |_| 8);
+        assert!(room.network_pause.is_none() && !room.backoff);
+        assert!(room.next_at < now + secs(30));
         let mut normal = entry(0);
-        normal.next_at = now + Duration::from_secs(200);
-        schedule.insert("rm-2".into(), normal);
-        let mut batches: HashMap<&'static str, BatchState> = HashMap::new();
-        let mut bili = BatchState::new();
-        bili.interval = Some(30);
-        batches.insert("bilibili", bili);
-        let platforms: HashMap<String, String> = [
-            ("rm-1".to_string(), "bilibili".to_string()),
-            ("rm-2".to_string(), "bilibili".to_string()),
-        ]
-        .into_iter()
-        .collect();
-        let blocked: HashSet<String> = std::iter::once("douyu".to_string()).collect();
+        normal.next_at = old;
+        resume_network_room(&mut normal, "rm-2", 30, now, |_| panic!("不检查无关业务"));
+        assert_eq!(normal.next_at, old);
+    }
 
-        // base=0 时恢复唤醒不得重排或启动监控。
-        respread_after_proxy_change(&mut schedule, &mut batches, 0, now, &platforms, &blocked);
-        assert!(schedule["rm-1"].network_paused);
-        assert_eq!(batches["bilibili"].interval, Some(30));
+    #[test]
+    fn only_recovered_follow_batch_advances_including_pending_only() {
+        let now = Instant::now();
+        let old = now + secs(200);
+        let mut batches = [
+            ("bilibili", BatchState::new()),
+            ("douyin", BatchState::new()),
+            ("huya", BatchState::new()),
+        ];
+        for (platform, state) in &mut batches {
+            state.interval = Some(300);
+            state.at = Some(old);
+            *state.not_before.lock().unwrap() = Some(old);
+            if *platform != "bilibili" {
+                state.pause.set(Some(7));
+            }
+            for _ in 0..12 {
+                resume_network_batch(state, platform, 300, now, || 7);
+                assert_eq!(state.at, Some(old));
+            }
+            state.inflight.store(true, Ordering::Release);
+            resume_network_batch(state, platform, 300, now, || 8);
+            assert_eq!(state.at, Some(old));
+            state.inflight.store(false, Ordering::Release);
+            resume_network_batch(state, platform, 0, now, || 8);
+            assert_eq!(state.at, Some(old));
+            resume_network_batch(state, platform, 300, now, || {
+                if *platform == "huya" {
+                    7
+                } else {
+                    8
+                }
+            });
+            if *platform == "douyin" {
+                assert!(state.at.unwrap() < now + secs(30));
+            } else {
+                assert_eq!(state.at, Some(old));
+            }
+            assert_eq!(state.interval, Some(300));
+            assert_eq!(*state.not_before.lock().unwrap(), Some(old));
+        }
+    }
 
-        respread_after_proxy_change(&mut schedule, &mut batches, 30, now, &platforms, &blocked);
-        assert!(!schedule["rm-1"].network_paused);
-        assert!(schedule["rm-1"].next_at < now + Duration::from_secs(30));
-        assert!(!schedule["rm-1"].backoff);
-        assert_eq!(
-            schedule["rm-2"].next_at,
-            now + Duration::from_secs(200),
-            "非网络暂停条目不被恢复唤醒提前"
-        );
-        assert_eq!(batches["bilibili"].interval, None);
-        assert!(batches["bilibili"].at.is_none());
+    #[test]
+    fn monitor_recovery_ignores_resource_leases_and_unrelated_platform_edits() {
+        use crate::proxy::{config::ProxyConfig, ProxyManager};
+        let mut config = ProxyConfig {
+            enabled: true,
+            url: "http://127.0.0.1:7890".into(),
+            platforms: vec!["bilibili".into(), "douyu".into()],
+            error: None,
+        };
+        let manager = ProxyManager::new(None, config.clone());
+        let follow = || manager.wait_revision("bilibili", Purpose::Follow);
+        let now = Instant::now();
+        let old = now + secs(180);
+        let mut batch = BatchState::new();
+        batch.interval = Some(300);
+        batch.at = Some(old);
+        batch.pause.set(Some(follow()));
+        let mut room = entry(0);
+        room.network_pause = Some((
+            Purpose::Room,
+            manager.wait_revision("bilibili", Purpose::Room),
+        ));
+        room.next_at = old;
+        let reconcile = |batch: &mut BatchState, room: &mut Schedule| {
+            resume_network_batch(batch, "bilibili", 300, now, follow);
+            resume_network_room(room, "r", 300, now, |purpose| {
+                manager.wait_revision("bilibili", purpose)
+            });
+        };
+        for purpose in [Purpose::Media, Purpose::Danmaku, Purpose::Image] {
+            let route = manager.route("bilibili", purpose, None).unwrap();
+            let lease = manager.active(&route);
+            reconcile(&mut batch, &mut room);
+            drop(lease);
+            reconcile(&mut batch, &mut room);
+        }
+        config.platforms.retain(|platform| platform == "bilibili");
+        manager.apply(config.clone());
+        reconcile(&mut batch, &mut room);
+        assert_eq!((batch.at, room.next_at), (Some(old), old));
+
+        // 解除本平台代理勾选才让两类受阻工作恢复。下次编辑不再干扰已恢复的周期。
+        config.platforms.clear();
+        manager.apply(config.clone());
+        reconcile(&mut batch, &mut room);
+        assert!(batch.at.unwrap() < now + secs(30));
+        assert!(room.next_at < now + secs(30));
+        batch.at = Some(old);
+        room.next_at = old;
+        config.platforms.push("bilibili".into());
+        manager.apply(config);
+        reconcile(&mut batch, &mut room);
+        assert_eq!((batch.at, room.next_at), (Some(old), old));
     }
 
     #[test]
@@ -5112,17 +5205,17 @@ mod tests {
         apply(
             "rm-p",
             &mut s,
-            Outcome::Paused(until),
+            Outcome::Paused(until, Purpose::Follow, 12),
             secs(30),
             secs(120),
             true,
         );
         assert!(!s.inflight);
-        assert!(s.network_paused);
+        assert_eq!(s.network_pause, Some((Purpose::Follow, 12)));
         assert_eq!(s.next_at, until);
         assert_eq!(s.error_count, 0, "网络暂停不计入房间失败");
         apply("rm-p", &mut s, Outcome::Ok, secs(30), secs(120), true);
-        assert!(!s.network_paused);
+        assert!(s.network_pause.is_none());
     }
 
     #[test]

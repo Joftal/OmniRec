@@ -13,6 +13,12 @@ import {
   settingValuesEqual,
   settingsChanges,
 } from "../src/features/settings/settingsDiff.ts";
+import {
+  buildSettingsUndo,
+  buildUndoSettingsUpdate,
+  isProxyConflictError,
+  normalizeSettingsUpdateResult,
+} from "../src/features/settings/settingsUndo.ts";
 
 // Node 直接加载 src/lib/proxy.ts 时，把它的 "./ipc" 依赖映射到测试桩；每个用例用 query 取独立模块实例。
 const IPC_STUB_SOURCE = `
@@ -21,10 +27,31 @@ export const proxyRuntime = () => globalThis.__proxyIpcStub.proxyRuntime();
 export const proxyRecheck = (platform, targetId) => globalThis.__proxyIpcStub.proxyRecheck(platform, targetId);
 `;
 const IPC_STUB_URL = "data:text/javascript;base64," + Buffer.from(IPC_STUB_SOURCE).toString("base64");
+// 直接加载 src/lib/ipc.ts 测 settingsUpdate 的合并与原子回包解析时，替换它的运行时依赖。
+const SETTINGS_INVOKE_STUB_URL =
+  "data:text/javascript;base64," +
+  Buffer.from("export const invoke = (command, args) => globalThis.__settingsIpcStub.invoke(command, args);").toString("base64");
+const SETTINGS_EVENT_STUB_URL =
+  "data:text/javascript;base64," + Buffer.from("export const listen = () => Promise.resolve(() => {});").toString("base64");
+const SETTINGS_DESCRIBE_STUB_URL =
+  "data:text/javascript;base64," + Buffer.from("export function describeError(error) { return String(error); }").toString("base64");
+const SETTINGS_DIFF_URL = new URL("../src/features/settings/settingsDiff.ts", import.meta.url).href;
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === "./ipc" && context.parentURL?.includes("/src/lib/proxy.ts")) {
       return { url: IPC_STUB_URL, shortCircuit: true };
+    }
+    if (context.parentURL?.includes("/src/lib/ipc.ts")) {
+      if (specifier === "./invoke") return { url: SETTINGS_INVOKE_STUB_URL, shortCircuit: true };
+      if (specifier === "@tauri-apps/api/event") {
+        return { url: SETTINGS_EVENT_STUB_URL, shortCircuit: true };
+      }
+      if (specifier === "./describeError") {
+        return { url: SETTINGS_DESCRIBE_STUB_URL, shortCircuit: true };
+      }
+      if (specifier === "../features/settings/settingsDiff") {
+        return { url: SETTINGS_DIFF_URL, shortCircuit: true };
+      }
     }
     return nextResolve(specifier, context);
   },
@@ -118,6 +145,214 @@ test("settingsChanges 与脏计数共用规范化比较：平台集合忽略顺�
   assert.equal(
     countDeferredSettingChanges(base, { ...base, closeAction: "quit", preventSleep: true }),
     0,
+  );
+});
+
+// ---- 保存后撤销：精确版本绑定、只撤销已变字段 ----
+
+test("settings_update 原子回包解析兼容旧版裸 Settings，缺失或非法版本不猜测", () => {
+  const settings = { theme: "light", proxyUrl: "http://127.0.0.1:7890" };
+  assert.deepEqual(normalizeSettingsUpdateResult(settings), { settings, proxyRevision: null });
+  assert.deepEqual(normalizeSettingsUpdateResult({ settings, proxyRevision: 7 }), {
+    settings,
+    proxyRevision: 7,
+  });
+  assert.deepEqual(normalizeSettingsUpdateResult({ settings, proxyRevision: 0 }), {
+    settings,
+    proxyRevision: 0,
+  });
+  assert.deepEqual(normalizeSettingsUpdateResult({ settings, configRevision: 6 }), {
+    settings,
+    proxyRevision: 6,
+  });
+  for (const bad of [undefined, null, -1, 1.5, Number.NaN, "3"]) {
+    assert.deepEqual(normalizeSettingsUpdateResult({ settings, proxyRevision: bad }), {
+      settings,
+      proxyRevision: null,
+    });
+  }
+  assert.throws(() => normalizeSettingsUpdateResult(null));
+  assert.throws(() => normalizeSettingsUpdateResult([]));
+  assert.throws(() => normalizeSettingsUpdateResult("settings"));
+});
+
+test("buildSettingsUndo/buildUndoSettingsUpdate 只保留已变字段并仅在涉及代理字段时附带精确版本", () => {
+  const previous = {
+    theme: "light",
+    language: "zh-CN",
+    notifyEnabled: true,
+    proxyEnabled: false,
+    proxyUrl: "http://127.0.0.1:7890",
+    proxyPlatforms: ["bilibili"],
+    closeAction: "tray",
+    preventSleep: false,
+  };
+  const edited = {
+    ...previous,
+    theme: "dark",
+    proxyUrl: "http://127.0.0.1:8080",
+    proxyPlatforms: ["douyu", "bilibili", "douyu"],
+    closeAction: "quit",
+    preventSleep: true,
+  };
+  const changed = settingsChanges(previous, edited);
+  const undo = buildSettingsUndo(previous, changed, 12);
+  assert.deepEqual(undo.before, {
+    theme: "light",
+    proxyUrl: "http://127.0.0.1:7890",
+    proxyPlatforms: ["bilibili"],
+  });
+  assert.equal(undo.count, 3);
+  assert.equal(undo.proxyRevision, 12);
+
+  const request = buildUndoSettingsUpdate(undo);
+  assert.ok(request);
+  assert.deepEqual(request.patch, undo.before);
+  assert.deepEqual([...request.options.changedKeys].sort(), [
+    "proxyPlatforms",
+    "proxyUrl",
+    "theme",
+  ]);
+  assert.equal(request.options.proxyRevision, 12);
+  // 无关设置绝不进入撤销请求。
+  for (const key of ["language", "notifyEnabled", "proxyEnabled", "closeAction", "preventSleep"]) {
+    assert.equal(key in request.patch, false, `${key} 不应被撤销`);
+    assert.equal(request.options.changedKeys.includes(key), false, `${key} 不应进入 changedKeys`);
+  }
+
+  // 只改非代理字段：撤销不携带 proxyRevision，不触发代理版本冲突，也不触碰代理设置。
+  const themeChanged = settingsChanges(previous, { ...previous, theme: "dark" });
+  const themeUndo = buildSettingsUndo(previous, themeChanged, 12);
+  assert.deepEqual(themeUndo, { before: { theme: "light" }, count: 1 });
+  assert.equal("proxyRevision" in themeUndo, false);
+  const themeRequest = buildUndoSettingsUpdate(themeUndo);
+  assert.deepEqual(themeRequest, {
+    patch: { theme: "light" },
+    options: { changedKeys: ["theme"] },
+  });
+  assert.equal("proxyRevision" in themeRequest.options, false);
+
+  // 平台仅顺序/重复变化不算用户修改；即时落库字段与未变值都不进入撤销。
+  assert.deepEqual(
+    settingsChanges(previous, { ...previous, proxyPlatforms: ["bilibili", "bilibili"] }),
+    {},
+  );
+  assert.deepEqual(buildSettingsUndo(previous, { theme: "light" }, 12), { before: {}, count: 0 });
+  assert.deepEqual(buildSettingsUndo(previous, { closeAction: "quit", preventSleep: true }, 12), {
+    before: {},
+    count: 0,
+  });
+
+  // 旧版后端没有精确版本：代理字段绝不猜测版本撤销；混改时只安全撤销非代理字段。
+  const proxyOnlyChanged = settingsChanges(previous, {
+    ...previous,
+    proxyUrl: "http://127.0.0.1:8080",
+  });
+  const legacyProxyOnly = buildSettingsUndo(previous, proxyOnlyChanged, null);
+  assert.deepEqual(legacyProxyOnly, { before: {}, count: 0 });
+  assert.equal(buildUndoSettingsUpdate(legacyProxyOnly), null);
+  const legacyMixed = buildSettingsUndo(
+    previous,
+    { proxyUrl: "http://127.0.0.1:8080", theme: "dark" },
+    null,
+  );
+  assert.deepEqual(legacyMixed, { before: { theme: "light" }, count: 1 });
+  assert.equal("proxyRevision" in legacyMixed, false);
+
+  // 防御：被篡改或旧快照含代理字段但无有效版本时拒绝发送，不退化回无版本覆盖。
+  assert.equal(
+    buildUndoSettingsUpdate({
+      before: { proxyUrl: "http://127.0.0.1:7890" },
+      count: 1,
+    }),
+    null,
+  );
+  for (const bad of [-1, 1.5, Number.NaN]) {
+    assert.equal(
+      buildUndoSettingsUpdate({
+        before: { proxyUrl: "http://127.0.0.1:7890", theme: "light" },
+        count: 2,
+        proxyRevision: bad,
+      }),
+      null,
+    );
+  }
+  // 版本 0 合法。
+  assert.equal(
+    buildUndoSettingsUpdate({ before: { proxyUrl: "http://127.0.0.1:7890" }, count: 1, proxyRevision: 0 })
+      ?.options.proxyRevision,
+    0,
+  );
+
+  assert.equal(isProxyConflictError({ code: "proxy_conflict" }), true);
+  assert.equal(isProxyConflictError({ code: "proxy_unavailable" }), false);
+  assert.equal(isProxyConflictError(new Error("proxy_conflict")), false);
+  assert.equal(isProxyConflictError(null), false);
+});
+
+test("settingsUpdate 仅合并提交变更字段、转发 proxyRevision，并返回原子版本供撤销绑定", async () => {
+  const stored = {
+    theme: "dark",
+    language: "en-US",
+    notifyEnabled: true,
+    proxyEnabled: false,
+    proxyUrl: "http://127.0.0.1:7890",
+    proxyPlatforms: ["bilibili"],
+  };
+  const calls = [];
+  let mode = "atomic";
+  globalThis.__settingsIpcStub = {
+    invoke: async (command, args) => {
+      if (command === "settings_get") return { ...stored };
+      if (command === "settings_update") {
+        calls.push({ command, args: structuredClone(args) });
+        if (mode === "conflict") throw { code: "proxy_conflict" };
+        const base = { ...stored };
+        for (const key of args.changedKeys) base[key] = args.settings[key];
+        if (mode === "atomic") return { settings: base, proxyRevision: 5 };
+        return base;
+      }
+      throw new Error(`unexpected command: ${command}`);
+    },
+  };
+  const ipc = await import("../src/lib/ipc.ts");
+
+  const saved = await ipc.settingsUpdate(
+    { proxyUrl: "http://127.0.0.1:8080", theme: "light" },
+    { changedKeys: ["proxyUrl", "theme", "theme", "notInPatch"], proxyRevision: 4 },
+  );
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].command, "settings_update");
+  assert.deepEqual(calls[0].args.changedKeys, ["proxyUrl", "theme"]);
+  assert.equal(calls[0].args.proxyRevision, 4);
+  // 未提交的字段沿用 settings_get 读到的最新值，不被旧草稿覆盖。
+  assert.equal(calls[0].args.settings.language, "en-US");
+  assert.equal(calls[0].args.settings.notifyEnabled, true);
+  assert.equal(calls[0].args.settings.proxyUrl, "http://127.0.0.1:8080");
+  assert.equal(calls[0].args.settings.theme, "light");
+  assert.equal(saved.proxyRevision, 5);
+  assert.equal(saved.settings.proxyUrl, "http://127.0.0.1:8080");
+  assert.equal(saved.settings.language, "en-US");
+
+  // 旧版回包（裸 Settings）：可继续保存，但 proxyRevision 标记为未知，不能用来绑定代理撤销。
+  mode = "legacy";
+  const legacy = await ipc.settingsUpdate(
+    { language: "zh-CN" },
+    { changedKeys: ["language"] },
+  );
+  assert.equal(legacy.proxyRevision, null);
+  assert.equal(legacy.settings.language, "zh-CN");
+  assert.equal("proxyRevision" in calls[1].args, false);
+  assert.deepEqual(calls[1].args.changedKeys, ["language"]);
+
+  // 后端拒绝旧撤销时错误原样抛给调用方，前端据此提示冲突并保持新配置。
+  mode = "conflict";
+  await assert.rejects(
+    ipc.settingsUpdate(
+      { proxyUrl: "http://127.0.0.1:7890" },
+      { changedKeys: ["proxyUrl"], proxyRevision: 4 },
+    ),
+    (err) => isProxyConflictError(err),
   );
 });
 
@@ -683,7 +918,7 @@ test("SettingsView 接入代理页、导航搜索、通知跳转与现有回归�
   const updatePos = view.indexOf("await settingsUpdate(changed", saveStart);
   assert.ok(saveStart > 0 && validationPos > saveStart, "save must validate proxy URL before IPC");
   assert.ok(updatePos > validationPos, "proxy validation must run before settingsUpdate IPC");
-  const conflictPos = view.indexOf("if (proxyConflict)", saveStart);
+  const conflictPos = view.indexOf("if (proxyConflict || proxyRevision === null)", saveStart);
   assert.ok(conflictPos > saveStart && conflictPos < updatePos, "conflict must block save before IPC");
   assert.match(view, /proxyRevision/);
   assert.match(view, /proxyConflict/);
@@ -725,7 +960,7 @@ test("SettingsView 接入代理页、导航搜索、通知跳转与现有回归�
   assert.match(ipc, /EVENT_PROXY_CHANGED = "proxy:\/\/changed"/);
   assert.match(ipc, /const args: Record<string, unknown> = \{ settings: merged, changedKeys \}/);
   assert.match(ipc, /args\.proxyRevision = options\.proxyRevision/);
-  assert.match(ipc, /invoke<Settings>\("settings_update", args\)/);
+  assert.match(ipc, /invoke<SettingsUpdateResult>\("settings_update", args\)/);
   const preferencesStart = ipc.indexOf("export function settingsPreferences");
   const preferencesEnd = ipc.indexOf("export { settingsChanges }", preferencesStart);
   const preferencesBody = ipc.slice(preferencesStart, preferencesEnd);
@@ -740,6 +975,31 @@ test("SettingsView 接入代理页、导航搜索、通知跳转与现有回归�
   assert.match(lib, /export async function proxyRecheck\(/);
   assert.match(lib, /export function useProxyRuntime\(\): ProxyRuntime \| null/);
   assert.match(lib, /await ensureListening\(\);[\s\S]{0,420}requestRefresh\(\)/);
+});
+
+test("自动保存撤销接线：绑定保存后的原子版本，只撤销已变字段且不事后读取最新版本", () => {
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const view = readFileSync(new URL("../src/features/settings/SettingsView.tsx", import.meta.url), "utf8");
+  const ipc = readFileSync(new URL("../src/lib/ipc.ts", import.meta.url), "utf8");
+
+  assert.match(app, /const \[settingsUndo, setSettingsUndo\] = useState<SettingsUndo \| null>\(null\)/);
+  assert.match(app, /buildUndoSettingsUpdate\(pending\)/);
+  assert.match(app, /await settingsUpdate\(request\.patch, request\.options\)/);
+  assert.doesNotMatch(app, /settingsUpdate\(pending\.before\)/);
+  assert.match(app, /if \(undo\.count > 0\) setSettingsUndo\(undo\)/);
+  assert.match(app, /isProxyConflictError\(err\)/);
+
+  // 撤销快照必须使用保存回包里的精确版本，而不是保存后读到的运行快照版本。
+  assert.match(view, /const savedProxyRevision = savedResult\.proxyRevision/);
+  assert.match(view, /buildSettingsUndo\(previous, changed, savedProxyRevision\)/);
+  assert.match(view, /rememberProxyRevision\(savedProxyRevision\)/);
+  const saveStart = view.indexOf("const save = useCallback");
+  const saveEnd = view.indexOf("const undoChanges = useCallback", saveStart);
+  const saveBody = view.slice(saveStart, saveEnd);
+  assert.ok(saveEnd > saveStart);
+  assert.match(saveBody, /proxyConflict \|\| proxyRevision === null/);
+  assert.doesNotMatch(saveBody, /rememberProxyRevision\(snapshot\.configRevision\)/);
+  assert.match(ipc, /normalizeSettingsUpdateResult\(raw\)/);
 });
 
 test("代理界面引用的 proxy.* 文案键在中英文都存在", () => {

@@ -320,6 +320,26 @@ fn redact_path(path: &str) -> String {
         .join("/")
 }
 
+/// 受控输入以令牌开头，播放器与图片位于 /s、/i 下。保留可诊断的资源名。
+pub(crate) fn log_path(url: &reqwest::Url) -> String {
+    if matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")) && url.path() != "/" {
+        let mut parts = url.path().trim_start_matches('/').split('/');
+        let prefix = match parts.next() {
+            Some("s") => "/s/***",
+            Some("i") => "/i/***",
+            _ => return "/***".into(),
+        };
+        parts.next();
+        let tail = parts.map(redact_path_segment).collect::<Vec<_>>().join("/");
+        return if tail.is_empty() {
+            prefix.into()
+        } else {
+            format!("{prefix}/{tail}")
+        };
+    }
+    redact_path(url.path())
+}
+
 fn redact_raw_url(raw: &str) -> String {
     // 解析失败时按 scheme://authority/path 手工切分：userinfo 只可能出现在
     // authority 里，不能拿整串的最后一个 '@' 判断，否则 path 里的 '@' 会被误当 userinfo。
@@ -354,7 +374,7 @@ pub fn redact_url(url: &str) -> String {
     if parsed.password().is_some() {
         let _ = parsed.set_password(Some("***"));
     }
-    let redacted_path = redact_path(parsed.path());
+    let redacted_path = log_path(&parsed);
     if redacted_path != parsed.path() {
         parsed.set_path(&redacted_path);
     }
@@ -1853,7 +1873,7 @@ mod tests {
             error: None,
         };
 
-        // 4 平台 × 16 种勾选组合 = 64 次响应；选中走代理、未选走直连。
+        // 4 平台 × 16 种勾选组合 × 7 种 HTTP 用途；选中走代理、未选走直连。
         let mut responses = 0usize;
         for mask in 0u8..16 {
             let selected: Vec<String> = platforms
@@ -1864,33 +1884,31 @@ mod tests {
                 .collect();
             manager.apply(config(selected, proxy_url.clone()));
             for (index, platform) in platforms.iter().enumerate() {
-                let path = format!("/matrix/{mask}/{platform}");
-                let url = format!("{origin_base}{path}");
-                let response = super::execute(
-                    platform,
-                    crate::proxy::Purpose::Room,
-                    super::client().get(&url),
-                    true,
-                    0,
-                )
-                .await
-                .unwrap();
-                let body = super::read_text_capped(response, &url).await.unwrap();
-                let want = if mask & (1 << index) != 0 {
-                    "proxy:"
-                } else {
-                    "direct:"
-                };
-                assert!(
-                    body.starts_with(want) && body.contains(&path),
-                    "mask={mask} platform={platform} body={body}"
-                );
-                responses += 1;
+                for purpose in crate::proxy::Purpose::ALL {
+                    let path = format!("/matrix/{mask}/{platform}/{purpose}");
+                    let url = format!("{origin_base}{path}");
+                    let response =
+                        super::execute(platform, purpose, super::client().get(&url), true, 0)
+                            .await
+                            .unwrap();
+                    let body = super::read_text_capped(response, &url).await.unwrap();
+                    let want = if mask & (1 << index) != 0 {
+                        "proxy:"
+                    } else {
+                        "direct:"
+                    };
+                    assert!(
+                        body.starts_with(want) && body.contains(&path),
+                        "mask={mask} platform={platform} body={body}"
+                    );
+                    responses += 1;
+                }
             }
         }
-        assert_eq!(responses, 64);
-        assert_eq!(proxy_hits.load(Ordering::SeqCst), 32);
-        assert_eq!(origin_hits.load(Ordering::SeqCst), 32);
+        let expected = 16 * platforms.len() * crate::proxy::Purpose::ALL.len();
+        assert_eq!(responses, expected);
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), expected / 2);
+        assert_eq!(origin_hits.load(Ordering::SeqCst), expected / 2);
 
         // 明文 HTTP 代理返回 407：仅选中平台暂停，未选平台仍直连。
         mode_407.store(true, Ordering::SeqCst);

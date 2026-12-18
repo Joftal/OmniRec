@@ -838,12 +838,77 @@ impl StatusBatch {
     }
 }
 
+// 关注弹窗和监控共用同一状态接口。只保留限流截止，不存 Cookie、列表或跨次查询结果。
+// 同账号的一轮批查结束后再放行下一轮，避免并发重开时再次命中限流。
+type StatusGate = tokio::sync::Mutex<Option<std::time::Instant>>;
+
+fn status_gate(uid: &str) -> std::sync::Arc<StatusGate> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    static GATES: OnceLock<Mutex<BTreeMap<String, Arc<StatusGate>>>> = OnceLock::new();
+    let mut gates = GATES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    gates.retain(|_, gate| {
+        Arc::strong_count(gate) > 1
+            || gate
+                .try_lock()
+                .is_ok_and(|deadline| deadline.is_some_and(|end| end > std::time::Instant::now()))
+    });
+    gates.entry(uid.to_owned()).or_default().clone()
+}
+
 pub async fn fetch_live_statuses(uids: &[String]) -> Result<StatusBatch, PlatformError> {
-    fetch_live_statuses_with(
-        uids,
-        |chunk| async move { fetch_status_chunk(&chunk).await },
-    )
+    let generation = crate::credential::generation("bilibili");
+    let gate = {
+        let cookie = crate::credential::get("bilibili").unwrap_or_default();
+        status_gate(crate::credential::value(&cookie, "DedeUserID").unwrap_or_default())
+    };
+    fetch_statuses_guarded(&gate, uids, std::time::Instant::now, |chunk| async move {
+        if generation != crate::credential::generation("bilibili") {
+            return Err(crate::proxy::Blocked::stale().into());
+        }
+        fetch_status_chunk(&chunk).await
+    })
     .await
+}
+
+async fn fetch_statuses_guarded<F, Fut>(
+    gate: &StatusGate,
+    uids: &[String],
+    now: impl Fn() -> std::time::Instant,
+    fetch_chunk: F,
+) -> Result<StatusBatch, PlatformError>
+where
+    F: FnMut(Vec<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<LiveStatus>, PlatformError>>,
+{
+    let mut deadline = gate.lock().await;
+    if let Some(left) = deadline
+        .and_then(|until| until.checked_duration_since(now()))
+        .filter(|left| !left.is_zero())
+    {
+        return Ok(StatusBatch {
+            cooldown: Some(left.as_secs() + u64::from(left.subsec_nanos() > 0)),
+            unrequested_uids: normalize_uids(uids),
+            ..Default::default()
+        });
+    }
+    let batch = fetch_live_statuses_with(uids, fetch_chunk).await?;
+    *deadline = batch
+        .cooldown
+        .map(|seconds| now() + std::time::Duration::from_secs(seconds));
+    Ok(batch)
+}
+
+fn normalize_uids(uids: &[String]) -> Vec<String> {
+    uids.iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
 }
 
 /// 底层 http 已对只读 POST 做一次安全换线重试；直连重试占用原本的预算，
@@ -856,13 +921,7 @@ where
     F: FnMut(Vec<String>) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<LiveStatus>, PlatformError>>,
 {
-    let mut unique: Vec<String> = uids
-        .iter()
-        .map(|uid| uid.trim().to_string())
-        .filter(|uid| !uid.is_empty())
-        .collect();
-    unique.sort();
-    unique.dedup();
+    let unique = normalize_uids(uids);
 
     // 每波最多并发六片，每片最多 200 个 UID；冷却后剩余波次整段记为未请求。
     let mut out = StatusBatch::default();
@@ -1162,6 +1221,75 @@ mod tests {
         assert_eq!(retried, 1, "只重查失败范围，不重查已成功或完整响应缺项");
         assert_eq!(second.statuses.len(), 200);
         assert!(second.failed_uids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_middle_status_chunk_preserves_both_sides() {
+        let uids: Vec<_> = (1..=450).map(|id| id.to_string()).collect();
+        let ordered = normalize_uids(&uids);
+        let mut calls = 0;
+        let result = fetch_live_statuses_with(&uids, |chunk| {
+            calls += 1;
+            let middle = calls == 2;
+            async move {
+                if middle {
+                    Err(PlatformError::Network("reset".into()))
+                } else {
+                    Ok(chunk.iter().map(|uid| status_for(uid)).collect())
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls, 3);
+        assert_eq!(result.failed_uids, ordered[200..400]);
+        assert_eq!(result.statuses.len(), 250);
+        assert!(result.unrequested_uids.is_empty());
+        assert!(result.cooldown.is_none());
+    }
+
+    #[tokio::test]
+    async fn cooldown_survives_reopen_and_concurrent_requests_until_original_deadline() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let uids: Vec<_> = (1..=450).map(|uid| uid.to_string()).collect();
+        let gate = status_gate("scope-a-test");
+        let second = status_gate("scope-a-test");
+        let never = |_| async { panic!("冷却中不得再次查询") };
+        let (first, concurrent) = tokio::join!(biased;
+            fetch_statuses_guarded(&gate,&uids,||start,|_|async{
+                tokio::task::yield_now().await;
+                Err(PlatformError::Throttled{retry_after:60})
+            }),
+            fetch_statuses_guarded(&second,&uids,||start+Duration::from_secs(1),never)
+        );
+        assert_eq!(first.unwrap().cooldown, Some(60));
+        assert_eq!(concurrent.unwrap().cooldown, Some(59));
+        drop((gate, second));
+        let again = status_gate("scope-a-test");
+        let late = fetch_statuses_guarded(
+            &again,
+            &uids,
+            || start + Duration::from_millis(59999),
+            never,
+        )
+        .await
+        .unwrap();
+        assert_eq!(late.cooldown, Some(1));
+        assert_eq!(late.unrequested_uids.len(), 450);
+        assert!(late.failed_uids.is_empty());
+        let success = |_| async { Ok(Vec::new()) };
+        let another =
+            fetch_statuses_guarded(&status_gate("scope-b-test"), &uids, || start, success)
+                .await
+                .unwrap();
+        assert_eq!(another.cooldown, None);
+        let resumed =
+            fetch_statuses_guarded(&again, &uids, || start + Duration::from_secs(60), success)
+                .await
+                .unwrap();
+        assert_eq!(resumed.cooldown, None);
+        assert!(resumed.unrequested_uids.is_empty());
     }
 
     #[tokio::test]

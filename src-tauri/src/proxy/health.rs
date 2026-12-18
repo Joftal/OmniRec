@@ -105,6 +105,8 @@ impl TargetTemp {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Scope {
     pub rev: u64,
+    /// 仅唤醒等待者。解除单个目标的限制不应使同用途其他正常连接失效。
+    pub recovered: u64,
     pub touched: bool,
     pub proxy_ok: bool,
     /// 共享端点临时失败期间，本用途的直连尝试状态。

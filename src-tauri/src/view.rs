@@ -63,6 +63,25 @@ enum WaitMode {
     Backoff,
     Network,
     Repair,
+    Source(Duration),
+}
+
+impl WaitMode {
+    fn delay(self, attempts: u32) -> Option<Duration> {
+        match self {
+            Self::Repair => None,
+            Self::Source(remaining) => Some(remaining.max(backoff(attempts))),
+            _ => Some(backoff(attempts)),
+        }
+    }
+}
+
+fn view_revision(manager: &crate::proxy::ProxyManager, platform: &str) -> (u64, u64) {
+    use crate::proxy::Purpose;
+    (
+        manager.wait_revision(platform, Purpose::Stream),
+        manager.wait_revision(platform, Purpose::Media),
+    )
 }
 
 struct SlotState {
@@ -177,7 +196,9 @@ impl SlotState {
         } else {
             self.status = "reconnecting".into();
             self.waiting_reason = (mode == WaitMode::Network).then(|| WAITING_NETWORK.to_string());
-            self.retry_at = Some(crate::clock::now_ms() + backoff(attempts).as_millis() as i64);
+            self.retry_at = mode
+                .delay(attempts)
+                .map(|d| crate::clock::now_ms() + d.as_millis() as i64);
         }
         true
     }
@@ -932,7 +953,9 @@ impl ViewManager {
             };
             let fresh = tracker.enter_round(generation);
             // 先订阅再取流/等待，避免代理在失败处理与等待之间恢复时错过唯一一次唤醒。
-            let mut revision = crate::proxy::manager().subscribe();
+            let manager = crate::proxy::manager();
+            let mut revision = manager.subscribe();
+            let before = view_revision(&manager, &room.platform);
             let result = self
                 .run_round(
                     &app,
@@ -950,7 +973,9 @@ impl ViewManager {
                 RoundResult::Restart => continue,
                 RoundResult::Failed(failure) => failure,
             };
-            let mode = wait_mode_for(failure.code);
+            let mode = broker
+                .view_backoff(&room.id)
+                .map_or_else(|| wait_mode_for(failure.code), WaitMode::Source);
             let attempts = if mode == WaitMode::Repair {
                 tracker.attempts()
             } else {
@@ -982,8 +1007,17 @@ impl ViewManager {
                 "观看起播失败，准备重连"
             );
             broker.invalidate_address(&room_ref(&room));
-            let delay = (mode != WaitMode::Repair).then(|| backoff(attempts));
-            wait_next_round(&handle, generation, &mut revision, delay).await;
+            wait_next_round(
+                &handle,
+                generation,
+                &mut revision,
+                mode.delay(attempts),
+                || {
+                    matches!(mode, WaitMode::Repair | WaitMode::Network)
+                        && view_revision(&manager, &room.platform) != before
+                },
+            )
+            .await;
         }
     }
 
@@ -1026,7 +1060,12 @@ impl ViewManager {
                 Err(StartFailure::Failed(failure)) => failure,
             };
             // 子进程退出后再读走 MediaInput.failure()，最新阻断码优先于通用退出文案。
-            if let Some(code) = self.teardown(handle).await {
+            let report = self.teardown(handle).await;
+            if let Some((status, seconds)) = report.rejection {
+                broker.note_view_rejection(&room.id, status, seconds);
+                return RoundResult::Failed(source_rejection(seconds));
+            }
+            if let Some(code) = report.failure {
                 failure.code = Some(code);
             }
             if should_switch_round(failure.code, switched) {
@@ -1077,6 +1116,11 @@ impl ViewManager {
             )));
         }
 
+        if let Some(remaining) = broker.view_backoff(&room.id) {
+            return Err(StartFailure::Failed(source_rejection(
+                remaining.as_secs().max(1),
+            )));
+        }
         let routed = broker
             .media_plan(&room_ref(room), qn, fresh)
             .await
@@ -1102,7 +1146,14 @@ impl ViewManager {
                     |groups| pick_view_candidate(groups, preferred),
                     |candidate| {
                         let route = &routed.route;
-                        async move { crate::proxy::media::prepare(route, &candidate).await }
+                        async move {
+                            crate::proxy::media::prepare_with_rejection(
+                                route,
+                                &candidate,
+                                |status, delay| broker.note_view_rejection(&room.id, status, delay),
+                            )
+                            .await
+                        }
                     },
                 )
                 .await;
@@ -1302,9 +1353,13 @@ impl ViewManager {
             };
             // teardown 在进程退出后取得输入层最后一次故障。FFmpeg 的通用退出码
             // 不能遮住输入层的配置错误，也不能阻止没有输入故障的空流换候选。
-            let input_code = self.teardown(handle).await;
+            let report = self.teardown(handle).await;
+            if let Some((status, seconds)) = report.rejection {
+                broker.note_view_rejection(&room.id, status, seconds);
+                return Err(StartFailure::Failed(source_rejection(seconds)));
+            }
             let retry = failure.start_candidate_failure(
-                input_code,
+                report.failure,
                 routed.route.endpoint.is_some(),
                 early_exit_without_media,
             );
@@ -1374,8 +1429,8 @@ impl ViewManager {
 
     /// 收掉当前子进程、释放本代媒体输入、收尾日志任务、注销会话并删缓存目录。
     /// 返回本代 MediaInput 记录的最近阻断码，供断流/起播失败分类。
-    async fn teardown(&self, handle: &Arc<Slot>) -> Option<&'static str> {
-        Self::clean_slot(&self.server, handle).await.0
+    async fn teardown(&self, handle: &Arc<Slot>) -> CleanReport {
+        Self::clean_slot(&self.server, handle).await
     }
 
     async fn clean_slot(server: &StreamServer, handle: &Slot) -> CleanReport {
@@ -1399,9 +1454,12 @@ impl ViewManager {
         drop(child);
         finish_log_task(handle, STDERR_JOIN_TIMEOUT).await;
         // 进程确认退出后才释放本代 MediaInput：先取最新 failure()，再让 RAII 租约随 drop 归零。
-        let input_failure = {
+        let report = {
             let input = handle.lock().media_input.take();
-            input.as_ref().and_then(|input| input.failure())
+            CleanReport {
+                failure: input.as_ref().and_then(MediaInput::failure),
+                rejection: input.as_ref().and_then(MediaInput::huya_rejection),
+            }
         };
         if let Some(session) = session.as_deref() {
             server.unregister(session);
@@ -1424,12 +1482,20 @@ impl ViewManager {
         state.url = None;
         state.session_id = None;
         state.dir = None;
-        CleanReport(input_failure)
+        report
     }
 }
 
-/// 收尾报告：包一层避免未使用 `Option` 的 must_use 警告（清理调用方常忽略阻断码）。
-struct CleanReport(Option<&'static str>);
+struct CleanReport {
+    failure: Option<&'static str>,
+    rejection: Option<(u16, u64)>,
+}
+
+fn source_rejection(retry_after: u64) -> RoundFailure {
+    RoundFailure::from_error(&AppError::from(crate::platform::PlatformError::Throttled {
+        retry_after,
+    }))
+}
 
 /// 等待下一轮：有退避则定时唤醒，同时订阅代理版本变化/槽位状态变化提前唤醒。
 /// 修复等待没有定时器，只由代理版本或用户操作唤醒；次数由调用方保留，不在这里重置。
@@ -1438,6 +1504,7 @@ async fn wait_next_round(
     generation: u64,
     revision: &mut tokio::sync::watch::Receiver<u64>,
     delay: Option<Duration>,
+    recovered: impl Fn() -> bool,
 ) {
     let timer = async {
         match delay {
@@ -1452,6 +1519,10 @@ async fn wait_next_round(
             if state.closed || state.generation != generation {
                 return;
             }
+        }
+        // 即使恢复通知先于进入等待到达也不会丢失。其他房间的租约事件只触发复核。
+        if recovered() {
+            return;
         }
         tokio::select! {
             _ = &mut timer => return,
@@ -1538,86 +1609,9 @@ fn sanitize_log_text(line: &str, max_bytes: usize) -> String {
             flat.push(ch);
         }
     }
-    let redacted = redact_sensitive_fragments(&redact_log_line(&flat));
+    let redacted = crate::logging::redact_sensitive_fragments(&redact_log_line(&flat));
     truncate_utf8(&redacted, max_bytes)
 }
-
-/// 脱敏非完整 URL 位置的凭据片段：`Cookie:`/`Authorization:` 等头部到行尾，`token=...`/`sign=...` 等到分隔符。
-fn redact_sensitive_fragments(text: &str) -> String {
-    let bytes = text.as_bytes();
-    // ASCII 小写化不改变长度与字节位置，便于在原文上按同一索引切片。
-    let lower = text.to_ascii_lowercase();
-    let lower_bytes = lower.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut cursor = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-        if boundary {
-            if let Some(key) = SENSITIVE_LOG_KEYS
-                .iter()
-                .find(|key| lower_bytes[i..].starts_with(key.as_bytes()))
-            {
-                let j = i + key.len();
-                if let Some(&sep) = bytes.get(j) {
-                    if sep == b'=' || sep == b':' {
-                        out.push_str(&text[cursor..j]);
-                        out.push(sep as char);
-                        let (value_end, replacement) = if sep == b'=' {
-                            let mut end = j + 1;
-                            while end < bytes.len() {
-                                let b = bytes[end];
-                                if b.is_ascii_whitespace()
-                                    || matches!(
-                                        b,
-                                        b'&' | b',' | b';' | b')' | b']' | b'}' | b'<' | b'>'
-                                    )
-                                {
-                                    break;
-                                }
-                                end += 1;
-                            }
-                            (end, "***")
-                        } else {
-                            (bytes.len(), " ***")
-                        };
-                        out.push_str(replacement);
-                        cursor = value_end;
-                        i = value_end;
-                        continue;
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-    out.push_str(&text[cursor..]);
-    out
-}
-
-/// 敏感键按长到短排列，先匹配完整键名（如 proxy-authorization 先于 authorization）。
-const SENSITIVE_LOG_KEYS: &[&str] = &[
-    "proxy-authorization",
-    "authorization",
-    "set-cookie",
-    "access_token",
-    "refresh_token",
-    "session_id",
-    "qrcode_key",
-    "signature",
-    "sessionid",
-    "password",
-    "cookie",
-    "passwd",
-    "secret",
-    "session",
-    "ticket",
-    "token",
-    "sign",
-    "auth",
-    "sig",
-    "key",
-];
 
 fn truncate_utf8(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
@@ -2104,6 +2098,46 @@ mod tests {
             candidates: vec![broken],
         };
         assert!(pick_view_candidate(&[group], None).is_none());
+    }
+
+    #[tokio::test]
+    async fn view_repair_wait_ignores_unrelated_events_then_resumes_without_a_timer() {
+        let root = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&root.path().join("test.db")).unwrap();
+        db.exec_batch_for_test("INSERT INTO room(id,platform,room_key,canonical_url,title,host_name,created_at,updated_at) VALUES ('view','test','1','','','',0,0)").unwrap();
+        let handle = Arc::new(Slot::new(db.get_room("view").unwrap().unwrap()));
+        let (tx, mut rx) = tokio::sync::watch::channel(0);
+        let recovered = std::sync::atomic::AtomicBool::new(false);
+        let wait = wait_next_round(&handle, 0, &mut rx, None, || {
+            recovered.load(std::sync::atomic::Ordering::SeqCst)
+        });
+        tokio::pin!(wait);
+        assert!(futures_util::poll!(wait.as_mut()).is_pending());
+        tx.send(1).unwrap();
+        assert!(futures_util::poll!(wait.as_mut()).is_pending());
+        recovered.store(true, std::sync::atomic::Ordering::SeqCst);
+        tx.send(2).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), wait)
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn huya_view_denial_honors_cooldown_without_affecting_recording_or_other_rooms() {
+        let broker = StreamBroker::new();
+        broker.note_view_rejection("room", 429, 45);
+        broker.note_view_rejection("room", 403, 5);
+        let remaining = broker.view_backoff("room").unwrap();
+        assert!(remaining > Duration::from_secs(43));
+        assert!(broker.recording_backoff("room").is_none());
+        assert!(broker.view_backoff("other").is_none());
+        let mode = WaitMode::Source(remaining);
+        assert_eq!(mode.delay(1), Some(remaining));
+        let mut state = SlotState::new(0);
+        assert!(state.claim_supervisor());
+        assert!(state.publish_failure_detailed(0, 1, None, "denied", mode));
+        assert!(state.retry_at.unwrap() > crate::clock::now_ms() + 42000);
+        assert!(state.waiting_reason.is_none());
     }
 
     #[tokio::test]

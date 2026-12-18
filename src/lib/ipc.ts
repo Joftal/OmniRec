@@ -1,5 +1,6 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "./invoke";
+import { normalizeSettingsUpdateResult, type SettingsUpdateResult } from "../features/settings/settingsUndo.ts";
 import type { ActiveTask } from "./bindings/ActiveTask";
 import type { AddRoomResult } from "./bindings/AddRoomResult";
 import type { AppInfo } from "./bindings/AppInfo";
@@ -508,7 +509,7 @@ export type Preferences = Partial<Pick<Settings, "closeAction" | "preventSleep" 
 
 let settingsWrites: Promise<void> = Promise.resolve();
 
-function enqueueSettings(write: () => Promise<Settings>): Promise<Settings> {
+function enqueueSettings<T>(write: () => Promise<T>): Promise<T> {
   const result = settingsWrites.then(write);
   settingsWrites = result.then(() => undefined, () => undefined);
   return result;
@@ -521,6 +522,9 @@ export function settingsPreferences(patch: Preferences): Promise<Settings> {
 // 规范化比较（平台数组按集合比较）与设置页脏检查共用同一实现。
 export { settingsChanges } from "../features/settings/settingsDiff";
 
+/** 自动保存撤销快照类型；具体字段与构建逻辑见 settingsUndo.ts。 */
+export type { SettingsUndo } from "../features/settings/settingsUndo.ts";
+
 export type SettingsUpdateOptions = {
   /** 本次实际改动的 Settings 字段名（camelCase）；后端只把这些字段合并进最新持久值。 */
   changedKeys?: string[];
@@ -528,10 +532,14 @@ export type SettingsUpdateOptions = {
   proxyRevision?: number;
 };
 
+/**
+ * 写设置。settings_update 的新契约返回 { settings, proxyRevision }（后端在同一写锁内附带提交后的精确版本）；
+ * 旧版仅返回 Settings 时 proxyRevision 为 null，调用方不得据此猜测版本撤销代理字段。
+ */
 export function settingsUpdate(
   patch: Partial<Settings>,
   options?: SettingsUpdateOptions,
-): Promise<Settings> {
+): Promise<SettingsUpdateResult> {
   return enqueueSettings(async () => {
     const current = await settingsGet();
     const merged = { ...current, ...patch };
@@ -541,7 +549,8 @@ export function settingsUpdate(
       : Object.keys(patch);
     const args: Record<string, unknown> = { settings: merged, changedKeys };
     if (options?.proxyRevision !== undefined) args.proxyRevision = options.proxyRevision;
-    return invoke<Settings>("settings_update", args);
+    const raw = await invoke<SettingsUpdateResult>("settings_update", args);
+    return normalizeSettingsUpdateResult(raw);
   });
 }
 

@@ -19,6 +19,65 @@ export function resolveNoticePreferences(settings: NoticePreferences | null): No
 
 export type SystemNotifier = (title: string, body: string) => void;
 
+/** 可注入的定时器，测试用假时钟验证退避与清理。 */
+export type NoticeRetryScheduler = {
+  setTimeout: (handler: () => void, delayMs: number) => unknown;
+  clearTimeout: (handle: unknown) => void;
+};
+
+export type NoticeRetryOptions = {
+  /** 首次重试等待；之后指数递增，默认 500ms 起、上限 8s。 */
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  scheduler?: NoticeRetryScheduler;
+};
+
+const DEFAULT_RETRY_BASE_MS = 500;
+const DEFAULT_RETRY_MAX_MS = 8_000;
+
+const DEFAULT_RETRY_SCHEDULER: NoticeRetryScheduler = {
+  setTimeout: (handler, delayMs) => setTimeout(handler, delayMs),
+  clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
+
+type RetryTimer = {
+  readonly scheduled: boolean;
+  schedule: (task: () => void) => void;
+  cancel: () => void;
+  reset: () => void;
+};
+
+/** 指数退避定时器：同一时间最多挂一个任务，成功或销毁时取消。 */
+function createRetryTimer(options: NoticeRetryOptions | undefined): RetryTimer {
+  const scheduler = options?.scheduler ?? DEFAULT_RETRY_SCHEDULER;
+  const base = Math.max(1, options?.baseDelayMs ?? DEFAULT_RETRY_BASE_MS);
+  const max = Math.max(base, options?.maxDelayMs ?? DEFAULT_RETRY_MAX_MS);
+  let handle: unknown = null;
+  let delay = base;
+  return {
+    get scheduled() {
+      return handle !== null;
+    },
+    schedule(task) {
+      if (handle !== null) return;
+      const wait = delay;
+      delay = Math.min(max, delay * 2);
+      handle = scheduler.setTimeout(() => {
+        handle = null;
+        task();
+      }, wait);
+    },
+    cancel() {
+      if (handle === null) return;
+      scheduler.clearTimeout(handle);
+      handle = null;
+    },
+    reset() {
+      delay = base;
+    },
+  };
+}
+
 export type NoticeBridgeOptions<TNotice> = {
   subscribe: (handler: (notice: TNotice) => void) => Promise<() => void>;
   onNotice: (notice: TNotice, sendSystem: SystemNotifier) => void;
@@ -146,6 +205,100 @@ export function isAppInBackground(visibilityState: string | null | undefined): b
   return visibilityState === "hidden";
 }
 
+export type ProxyPreferenceLoaderOptions<TPreferences extends NoticePreferences = NoticePreferences> = {
+  load: () => Promise<TPreferences>;
+  /** 读取成功后写回通知偏好，并同步主题/语言等启动设置。 */
+  onLoaded: (preferences: TPreferences) => void;
+  /** 偏好首次或恢复后就绪，用于触发等待中的代理摘要领取。 */
+  onReady?: () => void;
+  onError?: (error: unknown) => void;
+  retry?: NoticeRetryOptions;
+};
+
+export type ProxyPreferenceLoader<TPreferences extends NoticePreferences = NoticePreferences> = {
+  /** 启动或收到代理故障信号时触发；已就绪、在途或等待退避时不重复发起。 */
+  ensureLoaded: () => void;
+  /** 保存、撤销或同步得到更新的偏好：立即就绪、取消重试并让迟到的旧读取失效。 */
+  accept: (preferences: TPreferences) => void;
+  getPreferences: () => TPreferences | null;
+  isReady: () => boolean;
+  dispose: () => void;
+};
+
+/**
+ * 通知偏好加载器：启动读取与故障信号补读共用一路请求。
+ * 失败后按指数退避重试，不并发、不忙轮询；读到的旧值晚到不会覆盖已保存的新偏好。
+ */
+export function createProxyPreferenceLoader<TPreferences extends NoticePreferences = NoticePreferences>(
+  options: ProxyPreferenceLoaderOptions<TPreferences>,
+): ProxyPreferenceLoader<TPreferences> {
+  let disposed = false;
+  let loading = false;
+  let ready = false;
+  let current: TPreferences | null = null;
+  let generation = 0;
+  const retry = createRetryTimer(options.retry);
+
+  async function attempt(loadGeneration: number) {
+    if (disposed || ready || loading) return;
+    loading = true;
+    let loaded: TPreferences | null = null;
+    let failed = false;
+    let failure: unknown = undefined;
+    try {
+      loaded = await options.load();
+    } catch (error) {
+      failed = true;
+      failure = error;
+    } finally {
+      loading = false;
+    }
+    if (disposed || ready || generation !== loadGeneration) return;
+    if (failed) {
+      options.onError?.(failure);
+      if (!disposed && !ready && !loading && generation === loadGeneration) {
+        retry.schedule(() => {
+          if (disposed || ready) return;
+          void attempt(loadGeneration);
+        });
+      }
+      return;
+    }
+    if (loaded === null) return;
+    current = loaded;
+    ready = true;
+    retry.cancel();
+    retry.reset();
+    options.onLoaded(loaded);
+    if (!disposed) options.onReady?.();
+  }
+
+  return {
+    ensureLoaded() {
+      if (disposed || ready || loading || retry.scheduled) return;
+      void attempt(generation);
+    },
+    accept(preferences) {
+      if (disposed) return;
+      generation += 1;
+      current = preferences;
+      ready = true;
+      retry.cancel();
+      retry.reset();
+    },
+    getPreferences() {
+      return disposed || !ready ? null : current;
+    },
+    isReady() {
+      return !disposed && ready;
+    },
+    dispose() {
+      disposed = true;
+      retry.cancel();
+    },
+  };
+}
+
 export type ProxyClaimedNotice = {
   kind: string;
   incidentId?: string | null;
@@ -165,6 +318,8 @@ export type ProxyNoticeCoordinatorOptions<TNotice extends ProxyClaimedNotice> = 
   deliverToast: (notice: TNotice) => void;
   deliverSystem: (notice: TNotice, sendSystem: SystemNotifier) => void;
   onError?: (stage: "claim" | "deliver", error: unknown) => void;
+  /** 领取暂失败时的退避重试；默认开启，避免忙轮询。 */
+  retry?: NoticeRetryOptions;
 };
 
 export type ProxyNoticeCoordinator = {
@@ -184,6 +339,7 @@ export function createProxyNoticeCoordinator<TNotice extends ProxyClaimedNotice>
   let active: Promise<void> = Promise.resolve();
   const delivered: string[] = [];
   const deliveredSet = new Set<string>();
+  const retry = createRetryTimer(options.retry);
 
   const remember = (incidentId: string) => {
     if (deliveredSet.has(incidentId)) return;
@@ -195,50 +351,66 @@ export function createProxyNoticeCoordinator<TNotice extends ProxyClaimedNotice>
     }
   };
 
-  async function deliverOnce() {
+  /** 返回 false 表示领取命令暂失败，需要保留 pending 并退避重试。 */
+  async function deliverOnce(): Promise<boolean> {
     let notice: TNotice | null = null;
     try {
       notice = await options.claim();
     } catch (err) {
+      if (disposed) return true;
       options.onError?.("claim", err);
-      return;
+      return false;
     }
-    if (disposed || !notice) return;
-    if (notice.kind !== PROXY_NOTICE_KIND) return;
+    if (disposed) return true;
+    retry.reset();
+    if (!notice) return true;
+    if (notice.kind !== PROXY_NOTICE_KIND) return true;
     const incidentId =
       typeof notice.incidentId === "string" && notice.incidentId.length > 0
         ? notice.incidentId
         : null;
-    if (incidentId && deliveredSet.has(incidentId)) return;
+    if (incidentId && deliveredSet.has(incidentId)) return true;
     if (incidentId) remember(incidentId);
 
     // 领取结果返回后再按已加载偏好复核；全局异常通知关闭时不展示，也不补发。
     const prefs = options.getPreferences();
-    if (!prefs || !isAppNoticeAllowed(notice.kind, prefs)) return;
+    if (!prefs || !isAppNoticeAllowed(notice.kind, prefs)) return true;
 
     if (options.isBackground()) {
       let notifier: SystemNotifier | null = null;
       try {
         notifier = await options.getSystemNotifier();
       } catch (err) {
-        options.onError?.("deliver", err);
-        return;
+        if (!disposed) options.onError?.("deliver", err);
       }
-      if (disposed || !notifier) return;
+      if (disposed) return true;
+      // 权限/系统通道结果可能晚到：期间偏好被关闭或应用回到前台都要按现状处理。
+      const currentPrefs = options.getPreferences();
+      if (!currentPrefs || !isAppNoticeAllowed(notice.kind, currentPrefs)) return true;
+      if (!options.isBackground()) {
+        try {
+          options.deliverToast(notice);
+        } catch (err) {
+          options.onError?.("deliver", err);
+        }
+        return true;
+      }
+      if (!notifier) return true;
       try {
         options.deliverSystem(notice, notifier);
       } catch (err) {
         options.onError?.("deliver", err);
       }
-      return;
+      return true;
     }
 
-    if (disposed) return;
+    if (disposed) return true;
     try {
       options.deliverToast(notice);
     } catch (err) {
       options.onError?.("deliver", err);
     }
+    return true;
   }
 
   async function pump() {
@@ -247,27 +419,41 @@ export function createProxyNoticeCoordinator<TNotice extends ProxyClaimedNotice>
       while (!disposed && pending) {
         if (!options.getPreferences()) break;
         pending = false;
-        await deliverOnce();
+        const claimed = await deliverOnce();
+        if (!claimed) {
+          if (!disposed) {
+            pending = true;
+            retry.schedule(() => {
+              if (!disposed) void notifyPending();
+            });
+          }
+          break;
+        }
       }
     } finally {
       inFlight = false;
     }
   }
 
+  function notifyPending() {
+    if (disposed) return Promise.resolve();
+    pending = true;
+    // 新的明确触发可以立即补领已排队的退避任务，但不重置已增长的退避等待。
+    retry.cancel();
+    if (inFlight) return active;
+    active = pump();
+    return active;
+  }
+
   return {
-    notifyPending() {
-      if (disposed) return Promise.resolve();
-      pending = true;
-      if (inFlight) return active;
-      active = pump();
-      return active;
-    },
+    notifyPending,
     dispose() {
       disposed = true;
       pending = false;
+      retry.cancel();
     },
     get pending() {
-      return pending || inFlight;
+      return !disposed && (pending || inFlight || retry.scheduled);
     },
   };
 }

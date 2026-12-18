@@ -269,7 +269,7 @@ pub(crate) struct Core {
     pub(crate) candidate_origin: Origin,
     pub(crate) policy: Policy,
     pub(crate) media_route: Route,
-    /// 原始候选是否为明确 FLV 且路径以 `.flv` 结尾（仅用于受限首跳与斗鱼输入参数判定）。
+    /// 原始候选是否为明确 FLV 且路径以 `.flv` 结尾（仅用于受限首跳与斗鱼、虎牙输入参数判定）。
     pub(crate) root_flv_candidate: bool,
     pub(crate) backend: Arc<dyn Backend>,
     pub(crate) egress: Egress,
@@ -542,7 +542,7 @@ pub(crate) fn random_token() -> String {
 pub(crate) struct Session {
     pub(crate) core: Arc<Core>,
     pub(crate) original_route: Route,
-    /// 仅斗鱼受控 `.flv` 且最终确认为 Raw 时给 FFmpeg 输入加 `-seekable 0`。
+    /// 仅斗鱼或虎牙受控 `.flv` 且最终确认为 Raw 时给 FFmpeg 输入加 `-seekable 0`。
     pub(crate) flv_seekable_zero: bool,
 }
 

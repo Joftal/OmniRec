@@ -19,6 +19,7 @@ import {
 import {
   connectNoticeBridge,
   createProxyNoticeCoordinator,
+  createProxyPreferenceLoader,
   DEFAULT_NOTICE_PREFS,
   isAppInBackground,
   resolveNoticePreferences,
@@ -68,6 +69,41 @@ function deferred() {
     reject = rej;
   });
   return { promise, resolve, reject };
+}
+
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+function createFakeScheduler() {
+  let now = 0;
+  let nextId = 0;
+  const timers = new Map();
+  const delays = [];
+  return {
+    delays,
+    scheduler: {
+      setTimeout(handler, delayMs) {
+        nextId += 1;
+        delays.push(delayMs);
+        timers.set(nextId, { at: now + delayMs, handler });
+        return nextId;
+      },
+      clearTimeout(handle) {
+        timers.delete(handle);
+      },
+    },
+    get size() {
+      return timers.size;
+    },
+    async runNext() {
+      const next = [...timers.entries()].sort((a, b) => a[1].at - b[1].at || a[0] - b[0])[0];
+      if (!next) return false;
+      timers.delete(next[0]);
+      now = next[1].at;
+      next[1].handler();
+      await settle();
+      return true;
+    },
+  };
 }
 
 test("project translations localize the proxy summary in both locales", async () => {
@@ -335,6 +371,150 @@ test("proxy coordinator waits for loaded preferences and consumes silently when 
   controller.dispose();
 });
 
+test("proxy coordinator rechecks preferences and foreground state when system permission resolves late", async () => {
+  // 后台领取后权限结果晚到，此时已回到前台：改走 Toast 一次，不再发送系统通知。
+  {
+    const permission = deferred();
+    let background = true;
+    const toasts = [];
+    const systems = [];
+    const controller = createProxyNoticeCoordinator({
+      claim: async () => notice({ incidentId: "inc-late-fg" }),
+      getPreferences: () => ({ notifyEnabled: true, notifyError: true, notifyAuth: true }),
+      isBackground: () => background,
+      getSystemNotifier: () => permission.promise,
+      deliverToast: (item) => toasts.push(item),
+      deliverSystem: (item) => systems.push(item),
+    });
+    const active = controller.notifyPending();
+    await settle();
+    background = false;
+    permission.resolve((title, body) => systems.push([title, body]));
+    await active;
+    assert.equal(toasts.length, 1, "回到前台应交付 Toast");
+    assert.equal(toasts[0].incidentId, "inc-late-fg");
+    assert.equal(systems.length, 0, "前后台切换后不得再走系统通知");
+    assert.equal(controller.pending, false);
+    controller.dispose();
+  }
+
+  // 权限被拒但此时已回前台：不依赖系统权限，仍交付 Toast。
+  {
+    const permission = deferred();
+    let background = true;
+    let toasts = 0;
+    let systems = 0;
+    const controller = createProxyNoticeCoordinator({
+      claim: async () => notice({ incidentId: "inc-late-denied" }),
+      getPreferences: () => ({ notifyEnabled: true, notifyError: true, notifyAuth: true }),
+      isBackground: () => background,
+      getSystemNotifier: () => permission.promise,
+      deliverToast: () => {
+        toasts += 1;
+      },
+      deliverSystem: () => {
+        systems += 1;
+      },
+    });
+    const active = controller.notifyPending();
+    await settle();
+    background = false;
+    permission.resolve(null);
+    await active;
+    assert.equal(toasts, 1);
+    assert.equal(systems, 0);
+    controller.dispose();
+  }
+
+  // 权限晚到期间全局异常通知被关闭：系统通知和应用内 Toast 都不展示，重开不补发。
+  {
+    const permission = deferred();
+    let prefs = { notifyEnabled: true, notifyError: true, notifyAuth: true };
+    let claimCalls = 0;
+    let toasts = 0;
+    let systems = 0;
+    const controller = createProxyNoticeCoordinator({
+      claim: async () => {
+        claimCalls += 1;
+        return notice({ incidentId: "inc-late-prefs-off" });
+      },
+      getPreferences: () => prefs,
+      isBackground: () => true,
+      getSystemNotifier: () => permission.promise,
+      deliverToast: () => {
+        toasts += 1;
+      },
+      deliverSystem: () => {
+        systems += 1;
+      },
+    });
+    const active = controller.notifyPending();
+    await settle();
+    prefs = { notifyEnabled: true, notifyError: false, notifyAuth: true };
+    permission.resolve(() => undefined);
+    await active;
+    assert.equal(systems, 0, "关闭异常通知后晚到的权限结果不能发送");
+    assert.equal(toasts, 0);
+    prefs = { notifyEnabled: true, notifyError: true, notifyAuth: true };
+    await controller.notifyPending();
+    assert.ok(claimCalls >= 1);
+    assert.equal(systems, 0, "重新开启不补发已处理事件");
+    assert.equal(toasts, 0);
+    controller.dispose();
+  }
+
+  // 领取等待期间偏好被关闭：领取结果返回后复核并静默消费，重开不补发。
+  {
+    const claimGate = deferred();
+    let prefs = { notifyEnabled: true, notifyError: true, notifyAuth: true };
+    const toasts = [];
+    const controller = createProxyNoticeCoordinator({
+      claim: () => claimGate.promise,
+      getPreferences: () => prefs,
+      isBackground: () => false,
+      getSystemNotifier: async () => null,
+      deliverToast: (item) => toasts.push(item),
+      deliverSystem: () => undefined,
+    });
+    const active = controller.notifyPending();
+    prefs = { notifyEnabled: true, notifyError: false, notifyAuth: true };
+    claimGate.resolve(notice({ incidentId: "inc-prefs-mid-claim" }));
+    await active;
+    assert.equal(toasts.length, 0);
+    prefs = { notifyEnabled: true, notifyError: true, notifyAuth: true };
+    await controller.notifyPending();
+    assert.equal(toasts.length, 0, "同一事件重开不补发");
+    controller.dispose();
+  }
+
+  // 前台领取途中切到后台：按领取完成时的前后台状态选择系统通知。
+  {
+    const claimGate = deferred();
+    let background = false;
+    let toasts = 0;
+    let systems = 0;
+    const controller = createProxyNoticeCoordinator({
+      claim: () => claimGate.promise,
+      getPreferences: () => ({ notifyEnabled: true, notifyError: true, notifyAuth: true }),
+      isBackground: () => background,
+      getSystemNotifier: async () => (title, body) => {
+        systems += 1;
+      },
+      deliverToast: () => {
+        toasts += 1;
+      },
+      deliverSystem: (_item, send) => send("t", "b"),
+    });
+    const active = controller.notifyPending();
+    background = true;
+    claimGate.resolve(notice({ incidentId: "inc-to-bg" }));
+    await active;
+    assert.equal(toasts, 0);
+    assert.equal(systems, 1, "切到后台后只尝试一次系统通知");
+    controller.dispose();
+  }
+});
+
 test("proxy coordinator keeps background state when system permission is unavailable", async () => {
   let claimCalls = 0;
   let toasts = 0;
@@ -448,6 +628,349 @@ test("proxy coordinator handles claim failure, disposal during claim, and non-pr
   assert.equal(disposedToasts, 0, "销毁后迟到领取不能弹出");
 });
 
+test("proxy preference loader retries failed startup and signal reads with backoff", async () => {
+  const fake = createFakeScheduler();
+  const loaded = [];
+  const errors = [];
+  let ready = 0;
+  let loadCalls = 0;
+  let finishThirdLoad;
+  const loader = createProxyPreferenceLoader({
+    load: () => {
+      loadCalls += 1;
+      if (loadCalls === 1) return Promise.reject(new Error("settings down"));
+      if (loadCalls === 2) return Promise.reject(new Error("still down"));
+      return new Promise((resolve) => {
+        finishThirdLoad = resolve;
+      });
+    },
+    onLoaded: (prefs) => loaded.push(prefs),
+    onReady: () => {
+      ready += 1;
+    },
+    onError: (err) => errors.push(err.message),
+    retry: { scheduler: fake.scheduler, baseDelayMs: 100, maxDelayMs: 250 },
+  });
+
+  loader.ensureLoaded();
+  assert.equal(loadCalls, 1);
+  await settle();
+  assert.deepEqual(errors, ["settings down"]);
+  assert.deepEqual(fake.delays, [100]);
+  assert.equal(loader.isReady(), false);
+  assert.equal(loader.getPreferences(), null);
+
+  // 故障信号再次触发补读：已有退避定时器时不并发、不重置等待。
+  loader.ensureLoaded();
+  loader.ensureLoaded();
+  assert.equal(loadCalls, 1);
+  assert.equal(fake.size, 1);
+
+  await fake.runNext();
+  assert.equal(loadCalls, 2);
+  assert.deepEqual(errors, ["settings down", "still down"]);
+  assert.deepEqual(fake.delays, [100, 200]);
+  assert.equal(loader.isReady(), false);
+
+  loader.ensureLoaded();
+  assert.equal(loadCalls, 2, "等待退避时不立即重复请求");
+  await fake.runNext();
+  assert.equal(loadCalls, 3);
+  assert.equal(loader.isReady(), false);
+  assert.equal(fake.size, 0);
+
+  const preferences = { notifyEnabled: true, notifyError: false, notifyAuth: true };
+  finishThirdLoad(preferences);
+  await settle();
+  assert.equal(loader.isReady(), true);
+  assert.deepEqual(loader.getPreferences(), preferences);
+  assert.deepEqual(loaded, [preferences]);
+  assert.equal(ready, 1);
+  assert.equal(fake.size, 0);
+
+  loader.ensureLoaded();
+  assert.equal(loadCalls, 3, "就绪后不再补读");
+  assert.equal(ready, 1);
+  loader.dispose();
+});
+
+test("proxy preference loader ignores late old reads and cleans up timers on dispose", async () => {
+  const olderLoad = deferred();
+  const fake = createFakeScheduler();
+  let loadCalls = 0;
+  let loaded = 0;
+  let ready = 0;
+  const loader = createProxyPreferenceLoader({
+    load: () => {
+      loadCalls += 1;
+      return olderLoad.promise;
+    },
+    onLoaded: () => {
+      loaded += 1;
+    },
+    onReady: () => {
+      ready += 1;
+    },
+    retry: { scheduler: fake.scheduler, baseDelayMs: 100 },
+  });
+
+  loader.ensureLoaded();
+  const newer = { notifyEnabled: true, notifyError: false, notifyAuth: true };
+  loader.accept(newer);
+  assert.equal(loader.isReady(), true);
+  assert.deepEqual(loader.getPreferences(), newer);
+
+  olderLoad.resolve({ notifyEnabled: false, notifyError: true, notifyAuth: true });
+  await settle();
+  assert.equal(loaded, 0, "保存后的新偏好不能被迟到的旧读取覆盖");
+  assert.equal(ready, 0);
+  assert.deepEqual(loader.getPreferences(), newer);
+  loader.ensureLoaded();
+  assert.equal(loadCalls, 1);
+  loader.dispose();
+
+  // 补读失败进入退避后收到新保存：取消旧定时器并忽略仍在途的失败回包。
+  const fakeFailed = createFakeScheduler();
+  const lateReject = deferred();
+  let failedCalls = 0;
+  let failedErrors = 0;
+  let failedReady = 0;
+  const acceptedLoader = createProxyPreferenceLoader({
+    load: () => {
+      failedCalls += 1;
+      return lateReject.promise;
+    },
+    onLoaded: () => undefined,
+    onReady: () => {
+      failedReady += 1;
+    },
+    onError: () => {
+      failedErrors += 1;
+    },
+    retry: { scheduler: fakeFailed.scheduler, baseDelayMs: 50 },
+  });
+  acceptedLoader.ensureLoaded();
+  const saved = { notifyEnabled: false, notifyError: true, notifyAuth: false };
+  acceptedLoader.accept(saved);
+  lateReject.reject(new Error("late failure"));
+  await settle();
+  assert.equal(failedCalls, 1);
+  assert.equal(failedErrors, 0);
+  assert.equal(failedReady, 0);
+  assert.equal(fakeFailed.size, 0);
+  assert.deepEqual(acceptedLoader.getPreferences(), saved);
+  acceptedLoader.dispose();
+
+  // 卸载后取消重试，不再发起读取，也不交付迟到结果。
+  const fakeDisposed = createFakeScheduler();
+  const disposedLoad = deferred();
+  let disposedCalls = 0;
+  let disposedLoaded = 0;
+  const disposedLoader = createProxyPreferenceLoader({
+    load: () => {
+      disposedCalls += 1;
+      return disposedCalls === 1
+        ? Promise.reject(new Error("down"))
+        : disposedLoad.promise;
+    },
+    onLoaded: () => {
+      disposedLoaded += 1;
+    },
+    retry: { scheduler: fakeDisposed.scheduler, baseDelayMs: 75 },
+  });
+  disposedLoader.ensureLoaded();
+  await settle();
+  assert.equal(fakeDisposed.size, 1);
+  disposedLoader.dispose();
+  assert.equal(fakeDisposed.size, 0);
+  assert.equal(await fakeDisposed.runNext(), false);
+  assert.equal(disposedCalls, 1);
+  assert.equal(disposedLoader.isReady(), false);
+  assert.equal(disposedLoader.getPreferences(), null);
+  disposedLoader.ensureLoaded();
+  assert.equal(disposedCalls, 1);
+
+  const inFlightDisposed = createProxyPreferenceLoader({
+    load: () => disposedLoad.promise,
+    onLoaded: () => {
+      disposedLoaded += 1;
+    },
+  });
+  inFlightDisposed.ensureLoaded();
+  inFlightDisposed.dispose();
+  disposedLoad.resolve(newer);
+  await settle();
+  assert.equal(disposedLoaded, 0);
+  assert.equal(inFlightDisposed.getPreferences(), null);
+});
+
+test("proxy coordinator retries transient claim failures with backoff and delivers once", async () => {
+  const fake = createFakeScheduler();
+  const toasts = [];
+  const errors = [];
+  let claimCalls = 0;
+  const controller = createProxyNoticeCoordinator({
+    claim: async () => {
+      claimCalls += 1;
+      if (claimCalls === 1) throw new Error("ipc down");
+      if (claimCalls === 2) throw new Error("ipc still down");
+      return notice({ incidentId: "inc-recovered" });
+    },
+    getPreferences: () => ({ notifyEnabled: true, notifyError: true, notifyAuth: true }),
+    isBackground: () => false,
+    getSystemNotifier: async () => null,
+    deliverToast: (item) => toasts.push(item),
+    deliverSystem: () => undefined,
+    onError: (stage, err) => errors.push([stage, err.message]),
+    retry: { scheduler: fake.scheduler, baseDelayMs: 100, maxDelayMs: 300 },
+  });
+
+  await controller.notifyPending();
+  assert.equal(claimCalls, 1);
+  assert.equal(toasts.length, 0);
+  assert.equal(controller.pending, true);
+  assert.deepEqual(fake.delays, [100]);
+
+  await fake.runNext();
+  assert.equal(claimCalls, 2);
+  assert.equal(toasts.length, 0);
+  assert.equal(controller.pending, true);
+  assert.deepEqual(fake.delays, [100, 200]);
+
+  await fake.runNext();
+  assert.equal(claimCalls, 3);
+  assert.equal(toasts.length, 1);
+  assert.equal(toasts[0].incidentId, "inc-recovered");
+  assert.equal(controller.pending, false);
+  assert.equal(fake.size, 0);
+
+  // 恢复后再次触发（即使后端异常重发同一事件）也不重复展示。
+  await controller.notifyPending();
+  assert.equal(claimCalls, 4);
+  assert.equal(toasts.length, 1);
+  assert.equal(fake.size, 0);
+  assert.deepEqual(errors, [
+    ["claim", "ipc down"],
+    ["claim", "ipc still down"],
+  ]);
+  controller.dispose();
+});
+
+test("proxy coordinator cancels pending claim retry on dispose", async () => {
+  const fake = createFakeScheduler();
+  let claimCalls = 0;
+  let toasts = 0;
+  const controller = createProxyNoticeCoordinator({
+    claim: async () => {
+      claimCalls += 1;
+      throw new Error("ipc down");
+    },
+    getPreferences: () => ({ notifyEnabled: true, notifyError: true, notifyAuth: true }),
+    isBackground: () => false,
+    getSystemNotifier: async () => null,
+    deliverToast: () => {
+      toasts += 1;
+    },
+    deliverSystem: () => undefined,
+    retry: { scheduler: fake.scheduler, baseDelayMs: 50 },
+  });
+
+  await controller.notifyPending();
+  assert.equal(claimCalls, 1);
+  assert.equal(fake.size, 1);
+  assert.equal(controller.pending, true);
+  controller.dispose();
+  assert.equal(fake.size, 0);
+  assert.equal(await fake.runNext(), false);
+  assert.equal(claimCalls, 1);
+  assert.equal(toasts, 0);
+  assert.equal(controller.pending, false);
+});
+
+test("proxy notice path recovers after failed preference reads and transient claim failures", async () => {
+  const fake = createFakeScheduler();
+  const preferences = { notifyEnabled: true, notifyError: true, notifyAuth: true };
+  const errors = [];
+  const toasts = [];
+  const systems = [];
+  let bridgeReady = true;
+  let readyPreferences = null;
+  let loadCalls = 0;
+  let claimCalls = 0;
+  let controller;
+  const loader = createProxyPreferenceLoader({
+    load: async () => {
+      loadCalls += 1;
+      if (loadCalls <= 2) throw new Error("settings unavailable");
+      return preferences;
+    },
+    onLoaded: (loaded) => {
+      readyPreferences = loaded;
+    },
+    onReady: () => {
+      if (readyPreferences && bridgeReady) void controller.notifyPending();
+    },
+    onError: (err) => errors.push(["prefs", err.message]),
+    retry: { scheduler: fake.scheduler, baseDelayMs: 100, maxDelayMs: 250 },
+  });
+  controller = createProxyNoticeCoordinator({
+    claim: async () => {
+      claimCalls += 1;
+      if (claimCalls === 1) throw new Error("claim interrupted");
+      if (claimCalls === 2) return notice({ incidentId: "inc-a25" });
+      return null;
+    },
+    getPreferences: () => readyPreferences,
+    isBackground: () => true,
+    getSystemNotifier: async () => (title, body) => systems.push([title, body]),
+    deliverToast: (item) => toasts.push(item),
+    deliverSystem: (item, send) => send("summary", item.incidentId),
+    onError: (stage, err) => errors.push([stage, err.message]),
+    retry: { scheduler: fake.scheduler, baseDelayMs: 100, maxDelayMs: 250 },
+  });
+
+  // 启动读偏好失败；随后双路故障信号到达，补读仍失败，继续退避且绝不提前领取。
+  loader.ensureLoaded();
+  await settle();
+  assert.equal(loadCalls, 1);
+  controller.notifyPending();
+  await settle();
+  assert.equal(claimCalls, 0);
+  loader.ensureLoaded();
+  assert.equal(loadCalls, 1, "退避等待中不并发补读");
+  assert.equal(fake.size, 1);
+
+  await fake.runNext();
+  assert.equal(loadCalls, 2);
+  assert.equal(claimCalls, 0);
+  assert.equal(readyPreferences, null);
+
+  loader.ensureLoaded();
+  assert.equal(loadCalls, 2);
+  await fake.runNext();
+  assert.equal(loadCalls, 3);
+  assert.deepEqual(readyPreferences, preferences);
+  assert.equal(claimCalls, 1, "偏好就绪后立即领取一次");
+  assert.equal(fake.size, 1, "领取暂时失败后进入退避");
+  assert.equal(systems.length, 0);
+  assert.equal(toasts.length, 0);
+
+  await fake.runNext();
+  assert.equal(claimCalls, 2);
+  assert.equal(systems.length, 1);
+  assert.deepEqual(systems[0], ["summary", "inc-a25"]);
+  assert.equal(toasts.length, 0, "后台不兜底弹应用内 Toast");
+  assert.equal(fake.size, 0);
+  assert.deepEqual(errors, [
+    ["prefs", "settings unavailable"],
+    ["prefs", "settings unavailable"],
+    ["claim", "claim interrupted"],
+  ]);
+
+  controller.dispose();
+  loader.dispose();
+});
+
 test("App.tsx wires proxy claim, preference gating, single channel and proxy settings entry", () => {
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
   assert.match(app, /invoke<AppNotice \| null>\("proxy_claim_notice"\)/);
@@ -461,6 +984,10 @@ test("App.tsx wires proxy claim, preference gating, single channel and proxy set
   assert.match(app, /isAppInBackground\(document\.visibilityState\)/);
   assert.match(app, /getSystemNotifier: \(\) => bridge\.systemReady/);
   assert.match(app, /bridge\.ready\.then/);
+  assert.match(app, /createProxyPreferenceLoader<Settings>/);
+  assert.match(app, /proxyPrefsLoaderRef\.current\?\.ensureLoaded\(\)/);
+  assert.match(app, /proxyPrefsLoaderRef\.current\?\.accept\(settings\)/);
+  assert.match(app, /loader\.dispose\(\)/);
   assert.match(app, /window\.addEventListener\(OPEN_PROXY_EVENT/);
   assert.match(app, /window\.dispatchEvent\(new CustomEvent\(OPEN_PROXY_EVENT\)\)/);
   assert.match(app, /sessionStorage\.setItem\(PROXY_SETTINGS_ENTRY_KEY, PROXY_SETTINGS_PAGE\)/);
@@ -501,5 +1028,6 @@ test("Rust notice module keeps clock-testable fixed windows and required hooks",
   assert.match(source, /fn silent_rooms_are_excluded_and_do_not_consume_notice/);
   assert.match(source, /fn recovery_jitter_within_stable_window_reuses_incident_without_new_notice/);
   assert.match(source, /fn member_changes_prune_only_matching_entries/);
+  assert.match(source, /fn claim_during_preference_outage_resignals_same_incident_after_recovery/);
   assert.match(source, /fn concurrent_claim_returns_summary_exactly_once_and_recomputes_waiting/);
 });

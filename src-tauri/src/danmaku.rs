@@ -1018,7 +1018,7 @@ async fn closed_signal(conn: &RoomConn) {
 async fn sleep_or_wake(conn: &RoomConn, proxy_rx: &mut watch::Receiver<u64>, duration: Duration) {
     let deadline = tokio::time::Instant::now() + duration;
     let manager = crate::proxy::manager();
-    let mut seen_rev = manager.revision(&conn.room.platform, Purpose::Danmaku);
+    let mut seen_rev = manager.wait_revision(&conn.room.platform, Purpose::Danmaku);
     loop {
         if conn.closed.load(Ordering::SeqCst) {
             return;
@@ -1043,7 +1043,7 @@ async fn sleep_or_wake(conn: &RoomConn, proxy_rx: &mut watch::Receiver<u64>, dur
                 }
                 // 其他房间的连接租约也会推进全局 watch；只有本平台/用途版本
                 // 真正变化才提前结束退避，避免破坏原有重试退避。
-                let now_rev = manager.revision(&conn.room.platform, Purpose::Danmaku);
+                let now_rev = manager.wait_revision(&conn.room.platform, Purpose::Danmaku);
                 if now_rev != seen_rev {
                     return;
                 }
@@ -1057,9 +1057,8 @@ async fn sleep_or_wake(conn: &RoomConn, proxy_rx: &mut watch::Receiver<u64>, dur
 }
 
 /// 配置错误/受限等待：只响应本平台/用途代理版本变化、手动唤醒或引用归零，不发请求。
-async fn wait_blocked(conn: &RoomConn, proxy_rx: &mut watch::Receiver<u64>) {
+async fn wait_blocked(conn: &RoomConn, proxy_rx: &mut watch::Receiver<u64>, seen_rev: u64) {
     let manager = crate::proxy::manager();
-    let mut seen_rev = manager.revision(&conn.room.platform, Purpose::Danmaku);
     loop {
         if conn.closed.load(Ordering::SeqCst) {
             return;
@@ -1087,12 +1086,10 @@ async fn wait_blocked(conn: &RoomConn, proxy_rx: &mut watch::Receiver<u64>) {
                     }
                     return;
                 }
-                let now_rev = manager.revision(&conn.room.platform, Purpose::Danmaku);
+                let now_rev = manager.wait_revision(&conn.room.platform, Purpose::Danmaku);
                 if now_rev != seen_rev {
                     return;
                 }
-                // 其他房间租约变化不是本范围恢复事件，继续等待。
-                seen_rev = now_rev;
             }
             _ = tokio::time::sleep(Duration::from_millis(500)) => {}
         }
@@ -1114,6 +1111,7 @@ async fn park_blocked(
     conn: &Arc<RoomConn>,
     proxy_rx: &mut watch::Receiver<u64>,
     blocked: &Blocked,
+    seen_rev: u64,
 ) -> bool {
     let message = blocked_message(&blocked.code);
     tracing::warn!(
@@ -1124,7 +1122,7 @@ async fn park_blocked(
     );
     conn.set_error(format!("{}：{message}", blocked.code));
     conn.set_status(app, "blocked", Some(&blocked.code), Some(message));
-    wait_blocked(conn, proxy_rx).await;
+    wait_blocked(conn, proxy_rx, seen_rev).await;
     !conn.closed.load(Ordering::SeqCst)
 }
 
@@ -1716,6 +1714,8 @@ async fn run_room(app: AppHandle, conn: Arc<RoomConn>) {
         // 再在同一路由下完成 WSS 握手；网络错误不写 B 站鉴权失败预算。
         let room_key = conn.room.room_key.clone();
         let prefer_authed = state.prefer_authed();
+        let before_connect =
+            crate::proxy::manager().wait_revision(&conn.room.platform, Purpose::Danmaku);
         let established = establish_routed(&conn, "bilibili", move |route| {
             let room_key = room_key.clone();
             Box::pin(async move {
@@ -1778,7 +1778,7 @@ async fn run_room(app: AppHandle, conn: Arc<RoomConn>) {
             Ok(established) => established,
             Err(DanmakuError::Closed) => break,
             Err(DanmakuError::Blocked(blocked)) => {
-                if !park_blocked(&app, &conn, &mut proxy_rx, &blocked).await {
+                if !park_blocked(&app, &conn, &mut proxy_rx, &blocked, before_connect).await {
                     break;
                 }
                 backoff = Duration::from_secs(1);
@@ -3742,6 +3742,8 @@ async fn run_douyu_room(app: AppHandle, conn: Arc<RoomConn>) {
         conn.set_status(&app, "connecting", None, None);
         let room_key = conn.room.room_key.clone();
         // 旋钮路由固定前置到握手；每次重连重新读取账号 Cookie 并按目标约束建连。
+        let before_connect =
+            crate::proxy::manager().wait_revision(&conn.room.platform, Purpose::Danmaku);
         let established = establish_routed(&conn, "douyu", move |route| {
             let room_key = room_key.clone();
             Box::pin(async move {
@@ -3840,7 +3842,7 @@ async fn run_douyu_room(app: AppHandle, conn: Arc<RoomConn>) {
             Ok(established) => established,
             Err(DanmakuError::Closed) => break,
             Err(DanmakuError::Blocked(blocked)) => {
-                if !park_blocked(&app, &conn, &mut proxy_rx, &blocked).await {
+                if !park_blocked(&app, &conn, &mut proxy_rx, &blocked, before_connect).await {
                     break;
                 }
                 backoff = Duration::from_secs(1);
@@ -4534,53 +4536,49 @@ fn huya_message(uri: i64, data: &[u8], room_uid: i64) -> Option<HuyaEvent> {
     }
 }
 
-fn huya_events(payload: &[u8], room_uid: i64) -> Vec<HuyaEvent> {
-    let mut out = Vec::new();
-    let Ok(fields) = jce::decode(payload) else {
-        return out;
-    };
-    let Some(cmd) = jce::get_int(&fields, 0) else {
-        return out;
-    };
-    let Some(body) = jce::get_bytes(&fields, 1) else {
-        return out;
-    };
+/// 遍历命令 7（WSPushMessage）与命令 22（WSPushMessage_V2）里的每条业务消息，
+/// 统一处理 URI 与 lMsgId，避免统计探针和正式解析各自维护一套解包逻辑。
+fn huya_visit_pushes(payload: &[u8], mut visit: impl FnMut(i64, &[u8], i64)) -> Option<i64> {
+    let fields = jce::decode(payload).ok()?;
+    let cmd = jce::get_int(&fields, 0)?;
+    let body = jce::get_bytes(&fields, 1)?;
     match cmd {
         HUYA_CMD_MSG_PUSH => {
-            let Ok(push) = jce::decode(body) else {
-                return out;
-            };
+            let push = jce::decode(body).ok()?;
             let uri = jce::get_int(&push, 1).unwrap_or(0);
+            let msg_id = jce::get_int(&push, 5).unwrap_or(0);
             if let Some(data) = jce::get_bytes(&push, 2) {
-                if let Some(event) = huya_message(uri, data, room_uid) {
-                    out.push(event);
-                }
+                visit(uri, data, msg_id);
             }
         }
         HUYA_CMD_MSG_PUSH_V2 => {
             // WSPushMessage_V2 { sGroupId(0), vMsgItem(1) }，
             // WSMsgItem { iUri(0), sMsg(1), lMsgId(2) }。
-            let Ok(push) = jce::decode(body) else {
-                return out;
-            };
-            let Some(items) = jce::get_list(&push, 1) else {
-                return out;
-            };
+            let push = jce::decode(body).ok()?;
+            let items = jce::get_list(&push, 1)?;
             for item in items {
                 let jce::Value::Struct(fields) = item else {
                     continue;
                 };
                 let uri = jce::get_int(fields, 0).unwrap_or(0);
-                let Some(data) = jce::get_bytes(fields, 1) else {
-                    continue;
-                };
-                if let Some(event) = huya_message(uri, data, room_uid) {
-                    out.push(event);
+                let msg_id = jce::get_int(fields, 2).unwrap_or(0);
+                if let Some(data) = jce::get_bytes(fields, 1) {
+                    visit(uri, data, msg_id);
                 }
             }
         }
         _ => {}
     }
+    Some(cmd)
+}
+
+fn huya_events(payload: &[u8], room_uid: i64) -> Vec<HuyaEvent> {
+    let mut out = Vec::new();
+    let _ = huya_visit_pushes(payload, |uri, data, _msg_id| {
+        if let Some(event) = huya_message(uri, data, room_uid) {
+            out.push(event);
+        }
+    });
     out
 }
 
@@ -4593,6 +4591,8 @@ async fn run_huya_room(app: AppHandle, conn: Arc<RoomConn>) {
         }
         conn.set_status(&app, "connecting", None, None);
         let room_key = conn.room.room_key.clone();
+        let before_connect =
+            crate::proxy::manager().wait_revision(&conn.room.platform, Purpose::Danmaku);
         let established = establish_routed(&conn, "huya", move |route| {
             let room_key = room_key.clone();
             Box::pin(async move {
@@ -4629,7 +4629,7 @@ async fn run_huya_room(app: AppHandle, conn: Arc<RoomConn>) {
             Ok(established) => established,
             Err(DanmakuError::Closed) => break,
             Err(DanmakuError::Blocked(blocked)) => {
-                if !park_blocked(&app, &conn, &mut proxy_rx, &blocked).await {
+                if !park_blocked(&app, &conn, &mut proxy_rx, &blocked, before_connect).await {
                     break;
                 }
                 backoff = Duration::from_secs(1);
@@ -4811,6 +4811,160 @@ async fn huya_run_ws(
 #[cfg(test)]
 mod huya_tests {
     use super::*;
+    use std::collections::BTreeMap;
+    use std::hash::{Hash, Hasher};
+
+    #[derive(Default)]
+    struct HuyaProbeStats {
+        frames: u64,
+        decode_failures: u64,
+        notice_decode_failures: u64,
+        cmds: BTreeMap<i64, u64>,
+        uris: BTreeMap<i64, u64>,
+        colors: BTreeMap<i64, u64>,
+        format_colors: BTreeMap<i64, u64>,
+        chat_items: u64,
+        chats: u64,
+        chat_with_id: u64,
+        gifts: u64,
+        gift_other_room: u64,
+        empty: u64,
+        events: u64,
+        chat_keys: BTreeMap<u64, u64>,
+        msg_ids: BTreeMap<i64, u64>,
+        verify: Option<i64>,
+    }
+
+    impl HuyaProbeStats {
+        fn record_frame(&mut self, payload: &[u8], room_uid: i64) {
+            self.frames += 1;
+            let Ok(fields) = jce::decode(payload) else {
+                self.decode_failures += 1;
+                return;
+            };
+            let cmd = jce::get_int(&fields, 0).unwrap_or(-1);
+            *self.cmds.entry(cmd).or_default() += 1;
+            if let Some(valid) = huya_verify_result(payload) {
+                self.verify = Some(valid);
+            }
+            let _ = huya_visit_pushes(payload, |uri, body, msg_id| {
+                *self.uris.entry(uri).or_default() += 1;
+                let event = huya_message(uri, body, room_uid);
+                match uri {
+                    HUYA_URI_CHAT => {
+                        self.chat_items += 1;
+                        match jce::decode(body) {
+                            Ok(notice) => {
+                                let content = jce::get_str(&notice, 3).unwrap_or("").trim();
+                                if content.is_empty() {
+                                    self.empty += 1;
+                                } else {
+                                    let color = jce::get_struct(&notice, 6)
+                                        .and_then(|fields| jce::get_int(fields, 0))
+                                        .unwrap_or(-1);
+                                    let format_color = jce::get_struct(&notice, 5)
+                                        .and_then(|fields| jce::get_int(fields, 0))
+                                        .unwrap_or(-1);
+                                    *self.colors.entry(color).or_default() += 1;
+                                    *self.format_colors.entry(format_color).or_default() += 1;
+                                }
+                            }
+                            Err(_) => self.notice_decode_failures += 1,
+                        }
+                        if let Some(event) = event {
+                            self.events += 1;
+                            self.chats += 1;
+                            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                            event
+                                .message
+                                .user
+                                .as_deref()
+                                .unwrap_or("")
+                                .hash(&mut hasher);
+                            event.message.content.hash(&mut hasher);
+                            *self.chat_keys.entry(hasher.finish()).or_default() += 1;
+                            if msg_id > 0 {
+                                self.chat_with_id += 1;
+                                *self.msg_ids.entry(msg_id).or_default() += 1;
+                            }
+                        }
+                    }
+                    HUYA_URI_GIFT => {
+                        if let Some(event) = event {
+                            self.events += 1;
+                            if event.message.kind == "gift" {
+                                self.gifts += 1;
+                            }
+                        }
+                        match jce::decode(body) {
+                            Ok(notice) => {
+                                let presenter = jce::get_int(&notice, 3).unwrap_or(0);
+                                if presenter > 0 && room_uid > 0 && presenter != room_uid {
+                                    self.gift_other_room += 1;
+                                }
+                            }
+                            Err(_) => self.notice_decode_failures += 1,
+                        }
+                    }
+                    _ => {
+                        if event.is_some() {
+                            self.events += 1;
+                        }
+                    }
+                }
+            });
+        }
+
+        fn unique_chat_keys(&self) -> u64 {
+            self.chat_keys.len() as u64
+        }
+
+        fn duplicate_chat_events(&self) -> u64 {
+            self.chats.saturating_sub(self.unique_chat_keys())
+        }
+
+        fn unique_msg_ids(&self) -> u64 {
+            self.msg_ids.len() as u64
+        }
+
+        fn duplicate_msg_id_events(&self) -> u64 {
+            self.chat_with_id.saturating_sub(self.unique_msg_ids())
+        }
+
+        fn render_summary(
+            &self,
+            requested_secs: u64,
+            elapsed: Duration,
+            start_unix_ms: i64,
+            end_unix_ms: i64,
+            mode: &str,
+            end_reason: &str,
+        ) -> String {
+            format!(
+                "huya_probe_stats window_start_ms={start_unix_ms} window_end_ms={end_unix_ms} window_ms={} requested_ms={} mode={mode} end_reason={end_reason} frames={} decode_failures={} notice_decode_failures={} events={} chats={} chat_items={} gifts={} gift_other_room={} empty={} unique_chat_keys={} duplicate_chat_events={} unique_msg_ids={} duplicate_msg_id_events={} verify={:?}\ncmds={:?}\nuris={:?}\ncolors={:?}\nformat_colors={:?}",
+                elapsed.as_millis() as u64,
+                requested_secs.saturating_mul(1000),
+                self.frames,
+                self.decode_failures,
+                self.notice_decode_failures,
+                self.events,
+                self.chats,
+                self.chat_items,
+                self.gifts,
+                self.gift_other_room,
+                self.empty,
+                self.unique_chat_keys(),
+                self.duplicate_chat_events(),
+                self.unique_msg_ids(),
+                self.duplicate_msg_id_events(),
+                self.verify,
+                self.cmds,
+                self.uris,
+                self.colors,
+                self.format_colors,
+            )
+        }
+    }
 
     fn ids() -> HuyaIds {
         HuyaIds {
@@ -4880,13 +5034,65 @@ mod huya_tests {
     }
 
     fn push_packet(uri: i64, body: Vec<u8>) -> Vec<u8> {
+        push_packet_with_id(uri, body, 0)
+    }
+
+    fn push_packet_with_id(uri: i64, body: Vec<u8>, msg_id: i64) -> Vec<u8> {
         let mut push = jce::Enc::new();
         push.int(0, 0);
         push.int(1, uri);
         push.bytes(2, &body);
         push.int(3, 0);
-        push.int(5, 0);
+        push.int(5, msg_id);
         huya_command(HUYA_CMD_MSG_PUSH, push.into_vec())
+    }
+
+    fn v2_packet(items: &[(i64, Vec<u8>, i64)]) -> Vec<u8> {
+        let mut list = jce::Enc::new();
+        list.begin_list(1, items.len());
+        for (uri, notice, msg_id) in items {
+            list.begin_struct(0);
+            list.int(0, *uri);
+            list.bytes(1, notice);
+            list.int(2, *msg_id);
+            list.end_struct();
+        }
+        let mut v2 = jce::Enc::new();
+        v2.string(0, "group");
+        v2.raw(list.as_slice());
+        huya_command(HUYA_CMD_MSG_PUSH_V2, v2.into_vec())
+    }
+
+    fn chat_notice_fixture(user: &str, content: &str, color: i64) -> Vec<u8> {
+        let mut sender = jce::Enc::new();
+        sender.int(0, 1);
+        sender.string(2, user);
+        let mut notice = jce::Enc::new();
+        notice.begin_struct(0);
+        notice.raw(sender.as_slice());
+        notice.end_struct();
+        notice.string(3, content);
+        let mut bullet = jce::Enc::new();
+        bullet.int(0, color);
+        notice.begin_struct(6);
+        notice.raw(bullet.as_slice());
+        notice.end_struct();
+        notice.into_vec()
+    }
+
+    fn gift_notice_fixture(presenter: i64, count: i64, name: &str) -> Vec<u8> {
+        let mut notice = jce::Enc::new();
+        notice.int(2, count);
+        notice.int(3, presenter);
+        notice.string(6, "sender");
+        notice.string(20, name);
+        notice.into_vec()
+    }
+
+    fn verify_response_packet(valid: i64) -> Vec<u8> {
+        let mut response = jce::Enc::new();
+        response.int(0, valid);
+        huya_command(11, response.into_vec())
     }
 
     #[test]
@@ -5082,6 +5288,109 @@ mod huya_tests {
         assert!(huya_events(command.as_slice(), 1).is_empty());
     }
 
+    #[test]
+    fn probe_stats_cover_v2_and_dedup_without_leaking_content() {
+        let room_uid = 1_346_609_715;
+        let mut stats = HuyaProbeStats::default();
+        let first = chat_notice_fixture("secret-user-a", "secret-content-a", 0xFF_CC_00);
+        let second = chat_notice_fixture("secret-user-b", "secret-content-b", 0);
+        let empty = chat_notice_fixture("secret-user-c", "   ", 0);
+        let other_gift = gift_notice_fixture(999_999, 1, "secret-gift");
+        let own_gift = gift_notice_fixture(room_uid, 2, "own-gift");
+
+        stats.record_frame(
+            &push_packet_with_id(HUYA_URI_CHAT, first.clone(), 100),
+            room_uid,
+        );
+        let batch = v2_packet(&[
+            (HUYA_URI_CHAT, first, 100),
+            (HUYA_URI_CHAT, second, 200),
+            (HUYA_URI_CHAT, empty, 0),
+            (HUYA_URI_GIFT, other_gift, 300),
+            (HUYA_URI_GIFT, own_gift, 301),
+        ]);
+        stats.record_frame(&batch, room_uid);
+        stats.record_frame(&verify_response_packet(0), room_uid);
+
+        assert_eq!(stats.frames, 3);
+        assert_eq!(stats.decode_failures, 0);
+        assert_eq!(stats.cmds.get(&HUYA_CMD_MSG_PUSH).copied(), Some(1));
+        assert_eq!(stats.cmds.get(&HUYA_CMD_MSG_PUSH_V2).copied(), Some(1));
+        assert_eq!(stats.cmds.get(&11).copied(), Some(1));
+        assert_eq!(stats.uris.get(&HUYA_URI_CHAT).copied(), Some(4));
+        assert_eq!(stats.uris.get(&HUYA_URI_GIFT).copied(), Some(2));
+        assert_eq!(stats.chat_items, 4);
+        assert_eq!(stats.chats, 3, "空内容聊天必须与正式解析一致地被丢弃");
+        assert_eq!(stats.empty, 1);
+        assert_eq!(stats.events, 4, "重复聊天保留，仅过滤别房礼物与空聊天");
+        assert_eq!(stats.gifts, 1);
+        assert_eq!(stats.gift_other_room, 1);
+        assert_eq!(stats.unique_chat_keys(), 2);
+        assert_eq!(stats.duplicate_chat_events(), 1);
+        assert_eq!(stats.unique_msg_ids(), 2);
+        assert_eq!(stats.duplicate_msg_id_events(), 1);
+        assert_eq!(stats.verify, Some(0));
+
+        let rendered = stats.render_summary(
+            30,
+            Duration::from_millis(1234),
+            1_700_000_000_000,
+            1_700_000_001_234,
+            "anonymous",
+            "deadline",
+        );
+        for expected in [
+            "window_start_ms=1700000000000",
+            "window_end_ms=1700000001234",
+            "window_ms=1234",
+            "requested_ms=30000",
+            "mode=anonymous",
+            "end_reason=deadline",
+            "frames=3",
+            "decode_failures=0",
+            "events=4",
+            "chats=3",
+            "chat_items=4",
+            "gifts=1",
+            "gift_other_room=1",
+            "empty=1",
+            "unique_chat_keys=2",
+            "duplicate_chat_events=1",
+            "unique_msg_ids=2",
+            "duplicate_msg_id_events=1",
+            "verify=Some(0)",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "汇总缺少 {expected}: {rendered}"
+            );
+        }
+        for secret in [
+            "secret-user-a",
+            "secret-user-b",
+            "secret-user-c",
+            "secret-content-a",
+            "secret-content-b",
+            "secret-gift",
+            "own-gift",
+            "cookie",
+            "https://",
+            "wss://",
+        ] {
+            assert!(
+                !rendered.contains(secret),
+                "探针汇总不得输出账号、弹幕原文、地址或凭据标记 {secret}: {rendered}"
+            );
+        }
+    }
+
+    async fn send_probe_packet(ws: &mut WsStream, packet: Vec<u8>, label: &str) {
+        match tokio::time::timeout(WS_SEND_TIMEOUT, ws.send(ws_binary(packet))).await {
+            Ok(Ok(())) => {}
+            _ => panic!("{label}发送失败"),
+        }
+    }
+
     #[tokio::test]
     #[ignore = "需要联网与活跃直播间（HUYA_PROBE_ROOM，默认 660000）"]
     async fn live_probe() {
@@ -5099,13 +5408,20 @@ mod huya_tests {
                 .or_else(|| crate::credential::cookie_for_url("https://www.huya.com/"))
         };
         let manager = crate::proxy::manager();
-        let route = manager
-            .route("huya", Purpose::Danmaku, None)
-            .expect("取弹幕路由失败");
+        let route = match manager.route("huya", Purpose::Danmaku, None) {
+            Ok(route) => route,
+            Err(_) => panic!("取虎牙弹幕路由失败（不输出地址或凭据）"),
+        };
         let ((ids, mut ws), _) = http::pinned(route.clone(), async {
-            let ids = huya_ids(&room).await.expect("抓不到房间三元组");
-            let request = huya_ws_request(cookie.as_deref()).expect("握手请求构建失败");
-            let (ws, _) = crate::proxy::websocket::open(
+            let ids = match huya_ids(&room).await {
+                Ok(ids) => ids,
+                Err(_) => panic!("抓不到虎牙房间三元组（不输出地址或凭据）"),
+            };
+            let request = match huya_ws_request(cookie.as_deref()) {
+                Ok(request) => request,
+                Err(_) => panic!("虎牙握手请求构建失败"),
+            };
+            let (ws, _) = match crate::proxy::websocket::open(
                 &route,
                 HUYA_WS,
                 request,
@@ -5113,30 +5429,31 @@ mod huya_tests {
                 WS_CONNECT_TIMEOUT,
             )
             .await
-            .expect("连不上虎牙弹幕");
+            {
+                Ok(opened) => opened,
+                Err(_) => panic!("连不上虎牙弹幕（不输出地址或凭据）"),
+            };
             (ids, ws)
         })
         .await;
-        ws.send(ws_binary(huya_register_packet(&ids)))
-            .await
-            .expect("注册包发送失败");
-        ws.send(ws_binary(huya_heartbeat_packet(&ids)))
-            .await
-            .expect("心跳发送失败");
+        send_probe_packet(&mut ws, huya_register_packet(&ids), "注册包").await;
+        send_probe_packet(&mut ws, huya_heartbeat_packet(&ids), "心跳包").await;
         if let Some(cookie) = cookie.as_deref() {
             if let Some(uid) = huya_cookie_uid(cookie) {
-                ws.send(ws_binary(huya_verify_cookie_packet(cookie, uid)))
-                    .await
-                    .expect("Cookie 校验包发送失败");
+                send_probe_packet(
+                    &mut ws,
+                    huya_verify_cookie_packet(cookie, uid),
+                    "Cookie 校验包",
+                )
+                .await;
             }
         }
 
         // 赛事房间会有系统公告，平时房间则是观众发言，两者都走 1400。
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         let mut chats = 0usize;
-        let mut samples: Vec<String> = Vec::new();
         loop {
-            if chats > 0 && !samples.is_empty() {
+            if chats > 0 {
                 break;
             }
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -5145,32 +5462,23 @@ mod huya_tests {
             }
             match tokio::time::timeout(left, ws.next()).await {
                 Ok(Some(Ok(WsMessage::Binary(data)))) => {
-                    for event in huya_events(&data, ids.uid) {
-                        chats += 1;
-                        if samples.len() < 5 {
-                            samples.push(format!(
-                                "{}: {}",
-                                event.message.user.unwrap_or_default(),
-                                event.message.content
-                            ));
-                        }
-                    }
+                    chats += huya_events(&data, ids.uid).len();
                 }
                 Ok(Some(Ok(_))) => {}
-                Ok(Some(Err(err))) => panic!("连接异常：{err}"),
+                Ok(Some(Err(_))) => break,
                 Ok(None) => break,
                 Err(_) => break,
             }
         }
-        println!("收到虎牙弹幕 {chats} 条，样例：{samples:#?}");
-        assert!(chats > 0, "30 秒内没有收到任何虎牙弹幕");
+        println!("收到虎牙弹幕 {chats} 条");
+        assert!(chats > 0, "探针窗口内没有收到任何虎牙弹幕");
     }
 
-    /// 统计型探针：打印命令/URI 分布、原始颜色值、重复内容，用来核对解析是否漏帧与配色字节序。
+    /// 统计型探针：输出时间窗口、命令/URI 分布、颜色值及去重汇总，用来核对解析是否漏帧。
+    /// 不输出账号、弹幕原文、地址或凭据；命令 7 与 22 共用正式解包路径。
     #[tokio::test]
     #[ignore = "需要联网与活跃直播间（HUYA_PROBE_ROOM / HUYA_PROBE_SECS）"]
     async fn live_probe_stats() {
-        use std::collections::BTreeMap;
         let room = std::env::var("HUYA_PROBE_ROOM").unwrap_or_else(|_| "660000".to_string());
         let secs: u64 = std::env::var("HUYA_PROBE_SECS")
             .ok()
@@ -5188,14 +5496,26 @@ mod huya_tests {
                 .filter(|value| !value.trim().is_empty())
                 .or_else(|| crate::credential::cookie_for_url("https://www.huya.com/"))
         };
+        let mode = if cookie.is_some() {
+            "credential"
+        } else {
+            "anonymous"
+        };
         let manager = crate::proxy::manager();
-        let route = manager
-            .route("huya", Purpose::Danmaku, None)
-            .expect("取弹幕路由失败");
+        let route = match manager.route("huya", Purpose::Danmaku, None) {
+            Ok(route) => route,
+            Err(_) => panic!("取虎牙弹幕路由失败（不输出地址或凭据）"),
+        };
         let ((ids, mut ws), _) = http::pinned(route.clone(), async {
-            let ids = huya_ids(&room).await.expect("抓不到房间三元组");
-            let request = huya_ws_request(cookie.as_deref()).expect("握手请求构建失败");
-            let (ws, _) = crate::proxy::websocket::open(
+            let ids = match huya_ids(&room).await {
+                Ok(ids) => ids,
+                Err(_) => panic!("抓不到虎牙房间三元组（不输出地址或凭据）"),
+            };
+            let request = match huya_ws_request(cookie.as_deref()) {
+                Ok(request) => request,
+                Err(_) => panic!("虎牙握手请求构建失败"),
+            };
+            let (ws, _) = match crate::proxy::websocket::open(
                 &route,
                 HUYA_WS,
                 request,
@@ -5203,123 +5523,86 @@ mod huya_tests {
                 WS_CONNECT_TIMEOUT,
             )
             .await
-            .expect("连不上虎牙弹幕");
+            {
+                Ok(opened) => opened,
+                Err(_) => panic!("连不上虎牙弹幕（不输出地址或凭据）"),
+            };
             (ids, ws)
         })
         .await;
-        ws.send(ws_binary(huya_register_packet(&ids)))
-            .await
-            .expect("注册包发送失败");
-        ws.send(ws_binary(huya_heartbeat_packet(&ids)))
-            .await
-            .expect("心跳发送失败");
+        send_probe_packet(&mut ws, huya_register_packet(&ids), "注册包").await;
+        send_probe_packet(&mut ws, huya_heartbeat_packet(&ids), "心跳包").await;
         if let Some(cookie) = cookie.as_deref() {
             if let Some(uid) = huya_cookie_uid(cookie) {
-                ws.send(ws_binary(huya_verify_cookie_packet(cookie, uid)))
-                    .await
-                    .expect("Cookie 校验包发送失败");
+                send_probe_packet(
+                    &mut ws,
+                    huya_verify_cookie_packet(cookie, uid),
+                    "Cookie 校验包",
+                )
+                .await;
             }
         }
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
-        let mut frames = 0usize;
-        let mut cmds: BTreeMap<i64, usize> = BTreeMap::new();
-        let mut uris: BTreeMap<i64, usize> = BTreeMap::new();
-        let mut colors: BTreeMap<i64, usize> = BTreeMap::new();
-        let mut format_colors: BTreeMap<i64, usize> = BTreeMap::new();
-        let mut chats = 0usize;
-        let mut gifts = 0usize;
-        let mut empty = 0usize;
-        let mut seen: BTreeMap<String, usize> = BTreeMap::new();
-        let mut ids_seen: BTreeMap<i64, usize> = BTreeMap::new();
-        let mut gift_other_room = 0usize;
-        let mut verify: Option<i64> = None;
-        let mut samples: Vec<String> = Vec::new();
-        let mut events = 0usize;
+        let started = tokio::time::Instant::now();
+        let start_unix_ms = now_ms();
+        let deadline = started + Duration::from_secs(secs);
+        let mut stats = HuyaProbeStats::default();
+        let mut end_reason = "deadline";
+        let mut heartbeat = tokio::time::interval(HUYA_HEARTBEAT);
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        heartbeat.tick().await;
         loop {
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if left.is_zero() {
+            if tokio::time::Instant::now() >= deadline {
                 break;
             }
-            let Ok(Some(Ok(WsMessage::Binary(data)))) = tokio::time::timeout(left, ws.next()).await
-            else {
-                break;
-            };
-            frames += 1;
-            if let Some(valid) = huya_verify_result(&data) {
-                verify = Some(valid);
-            }
-            events += huya_events(&data, ids.uid).len();
-            let Ok(fields) = jce::decode(&data) else {
-                continue;
-            };
-            let cmd = jce::get_int(&fields, 0).unwrap_or(-1);
-            *cmds.entry(cmd).or_default() += 1;
-            if cmd != HUYA_CMD_MSG_PUSH {
-                continue;
-            }
-            let Some(body) = jce::get_bytes(&fields, 1) else {
-                continue;
-            };
-            let Ok(push) = jce::decode(body) else {
-                continue;
-            };
-            let uri = jce::get_int(&push, 1).unwrap_or(-1);
-            let msg_id = jce::get_int(&push, 5).unwrap_or(0);
-            *uris.entry(uri).or_default() += 1;
-            if msg_id > 0 {
-                *ids_seen.entry(msg_id).or_default() += 1;
-            }
-            let Some(notice_bytes) = jce::get_bytes(&push, 2) else {
-                continue;
-            };
-            let Ok(notice) = jce::decode(notice_bytes) else {
-                continue;
-            };
-            match uri {
-                HUYA_URI_CHAT => {
-                    chats += 1;
-                    let user = jce::get_struct(&notice, 0)
-                        .and_then(|f| jce::get_str(f, 2))
-                        .unwrap_or("")
-                        .to_string();
-                    let content = jce::get_str(&notice, 3).unwrap_or("").trim().to_string();
-                    if content.is_empty() {
-                        empty += 1;
-                    }
-                    let color = jce::get_struct(&notice, 6)
-                        .and_then(|f| jce::get_int(f, 0))
-                        .unwrap_or(-1);
-                    *colors.entry(color).or_default() += 1;
-                    let format_color = jce::get_struct(&notice, 5)
-                        .and_then(|f| jce::get_int(f, 0))
-                        .unwrap_or(-1);
-                    *format_colors.entry(format_color).or_default() += 1;
-                    *seen.entry(format!("{user}\u{1f}{content}")).or_default() += 1;
-                    if samples.len() < 8 {
-                        samples.push(format!(
-                            "raw_color=0x{color:06X} -> rgb=0x{:06X} {}: {}",
-                            huya_color(color),
-                            user,
-                            content
-                        ));
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => break,
+                _ = heartbeat.tick() => {
+                    match tokio::time::timeout(
+                        WS_SEND_TIMEOUT,
+                        ws.send(ws_binary(huya_heartbeat_packet(&ids))),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) => {
+                            end_reason = "heartbeat_send_error";
+                            break;
+                        }
+                        Err(_) => {
+                            end_reason = "heartbeat_timeout";
+                            break;
+                        }
                     }
                 }
-                HUYA_URI_GIFT => {
-                    gifts += 1;
-                    let presenter = jce::get_int(&notice, 3).unwrap_or(0);
-                    if presenter > 0 && presenter != ids.uid {
-                        gift_other_room += 1;
+                incoming = ws.next() => {
+                    match incoming {
+                        Some(Ok(WsMessage::Binary(data))) => {
+                            stats.record_frame(&data, ids.uid);
+                        }
+                        Some(Ok(WsMessage::Close(_))) => {
+                            end_reason = "server_close";
+                            break;
+                        }
+                        Some(Ok(_)) => {}
+                        Some(Err(_)) => {
+                            end_reason = "read_error";
+                            break;
+                        }
+                        None => {
+                            end_reason = "stream_end";
+                            break;
+                        }
                     }
                 }
-                _ => {}
             }
         }
-        let dups = seen.values().filter(|n| **n > 1).count();
-        let dup_ids = ids_seen.values().filter(|n| **n > 1).count();
+        let elapsed = started.elapsed();
+        let end_unix_ms = now_ms();
         println!(
-            "authed={} verify={verify:?} frames={frames} chats={chats} gifts={gifts} gift_other_room={gift_other_room} empty={empty} dup_keys={dups} dup_ids={dup_ids} events={events}\ncmds={cmds:?}\nuris={uris:?}\ncolors={colors:?}\nformat_colors={format_colors:?}\nsamples={samples:#?}",
-            cookie.is_some()
+            "{}",
+            stats.render_summary(secs, elapsed, start_unix_ms, end_unix_ms, mode, end_reason)
         );
     }
 }
@@ -5334,6 +5617,8 @@ async fn run_douyin_room(app: AppHandle, conn: Arc<RoomConn>) {
         }
         conn.set_status(&app, "connecting", None, None);
         let room_key = conn.room.room_key.clone();
+        let before_connect =
+            crate::proxy::manager().wait_revision(&conn.room.platform, Purpose::Danmaku);
         let established = establish_routed(&conn, "douyin", move |route| {
             let room_key = room_key.clone();
             Box::pin(async move {
@@ -5351,7 +5636,7 @@ async fn run_douyin_room(app: AppHandle, conn: Arc<RoomConn>) {
             Ok(established) => established,
             Err(DanmakuError::Closed) => break,
             Err(DanmakuError::Blocked(blocked)) => {
-                if !park_blocked(&app, &conn, &mut proxy_rx, &blocked).await {
+                if !park_blocked(&app, &conn, &mut proxy_rx, &blocked, before_connect).await {
                     break;
                 }
                 backoff = Duration::from_secs(3);

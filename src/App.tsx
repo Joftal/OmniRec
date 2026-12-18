@@ -26,10 +26,12 @@ import {
 import {
   connectNoticeBridge,
   createProxyNoticeCoordinator,
+  createProxyPreferenceLoader,
   createSystemNotifier,
   isAppInBackground,
   resolveNoticePreferences,
   type ProxyNoticeCoordinator,
+  type ProxyPreferenceLoader,
 } from "./lib/appNotices";
 import { invoke } from "./lib/invoke";
 import { qualityText } from "./lib/platformText";
@@ -55,6 +57,11 @@ import {
   type Settings,
 } from "./lib/ipc";
 import { suspendViews } from "./lib/viewLifecycle";
+import {
+  buildUndoSettingsUpdate,
+  isProxyConflictError,
+  type SettingsUndo,
+} from "./features/settings/settingsUndo.ts";
 import { useNotify } from "./lib/notify";
 import { applyTheme, watchSystemTheme, type ThemeMode } from "./lib/theme";
 import { isLatestRequestSeq, nextRequestSeq } from "./lib/requestSequence";
@@ -80,14 +87,14 @@ export default function App() {
   const [settingsChangedCount, setSettingsChangedCount] = useState(0);
   const [settingsSaving, setSettingsSaving] = useState(false);
   // 未保存时离开设置：先默认保存，再用底部 Undo toast 给一次反悔机会。
-  const [settingsUndo, setSettingsUndo] = useState<{ before: Partial<Settings>; count: number } | null>(null);
-  // SettingsView 把保存函数注册到这里；返回保存前的快照，失败返回 null。
-  const settingsSaveRef = useRef<((options?: { quiet?: boolean }) => Promise<Partial<Settings> | null>) | null>(null);
+  const [settingsUndo, setSettingsUndo] = useState<SettingsUndo | null>(null);
+  // SettingsView 把保存函数注册到这里；返回本次保存的撤销快照，失败返回 null。
+  const settingsSaveRef = useRef<((options?: { quiet?: boolean }) => Promise<SettingsUndo | null>) | null>(null);
   // 顶栏改主题/语言时，通知设置页同步本地副本，避免保存时把旧值写回。
   const settingsSyncRef = useRef<((patch: Partial<Settings>) => void) | null>(null);
   // 代理通知：监听与偏好都就绪前绝不领取，控制器负责原子领取和前后台单通道。
   const proxyPrefsReadyRef = useRef(false);
-  const proxyPrefsLoadingRef = useRef(false);
+  const proxyPrefsLoaderRef = useRef<ProxyPreferenceLoader<Settings> | null>(null);
   const proxyBridgeReadyRef = useRef(false);
   const proxyKickRef = useRef<(() => void) | null>(null);
   const openProxyRef = useRef<() => void>(() => undefined);
@@ -178,7 +185,7 @@ export default function App() {
     setSettingsChangedCount(changedCount);
   }, []);
 
-  const registerSettingsSave = useCallback((save: ((options?: { quiet?: boolean }) => Promise<Partial<Settings> | null>) | null) => {
+  const registerSettingsSave = useCallback((save: ((options?: { quiet?: boolean }) => Promise<SettingsUndo | null>) | null) => {
     settingsSaveRef.current = save;
   }, []);
 
@@ -199,13 +206,13 @@ export default function App() {
         // 未保存就离开：默认保存，成功后才切页；失败则留在设置页由页面错误提示接管。
         if (settingsSaving) return;
         setSettingsSaving(true);
-        const before = (await settingsSaveRef.current?.({ quiet: true })) ?? null;
+        const undo = (await settingsSaveRef.current?.({ quiet: true })) ?? null;
         setSettingsSaving(false);
-        if (!before) return;
+        if (!undo) return;
         setSettingsDirty(false);
         setTab(next);
-        const undoCount = Object.keys(before).length;
-        if (undoCount > 0) setSettingsUndo({ before, count: undoCount });
+        // 旧版后端无法精确绑定代理版本时快照可能为空（count=0），此时仍切页但不提供撤销。
+        if (undo.count > 0) setSettingsUndo(undo);
         return;
       }
       if (next === "settings") setSettingsUndo(null);
@@ -248,14 +255,24 @@ export default function App() {
     return () => window.clearTimeout(handle);
   }, []);
 
+  // 保存、撤销或同步回包都是更新后的权威偏好：标记就绪并让仍在途的旧读取失效。
+  const acceptNoticePreferences = useCallback((settings: Settings) => {
+    notifyRef.current = settings;
+    proxyPrefsReadyRef.current = true;
+    proxyPrefsLoaderRef.current?.accept(settings);
+    proxyKickRef.current?.();
+  }, []);
+
   // 撤销刚刚的默认保存：把保存前的快照写回，并同步主题/语言与通知开关。
   const undoSettingsSave = useCallback(async () => {
     const pending = settingsUndo;
     if (!pending) return;
     setSettingsUndo(null);
+    const request = buildUndoSettingsUpdate(pending);
+    if (!request) return;
     try {
-      const result = await settingsUpdate(pending.before);
-      notifyRef.current = result;
+      const { settings: result } = await settingsUpdate(request.patch, request.options);
+      acceptNoticePreferences(result);
       const mode = (result.theme as ThemeMode) ?? "light";
       if (mode !== theme) {
         setTheme(mode);
@@ -267,9 +284,13 @@ export default function App() {
       refreshFfmpeg();
       notify.success(i18n.t("settings.undoDone", { lng: restoredLanguage }));
     } catch (err) {
+      if (isProxyConflictError(err)) {
+        notify.error(i18n.t("proxy.conflict.toast"));
+        return;
+      }
       reportError(err);
     }
-  }, [settingsUndo, theme, notify, refreshFfmpeg, reportError]);
+  }, [settingsUndo, theme, notify, refreshFfmpeg, reportError, acceptNoticePreferences]);
 
 
   // ffmpeg 缺失是持久环境问题：用一条不自动消失的顶层 warning toast 代替页面内的横条。
@@ -294,23 +315,46 @@ export default function App() {
     });
   }, [ffmpegMissing, notify, t, lang]);
 
-  // 启动时读一次性设置：语言、主题与通知开关。读失败就保持默认，不打扰用户。
+  // 通知偏好由同一个加载器负责：启动读取或代理故障信号补读失败后指数退避重试，
+  // 成功后通知等待中的代理摘要；保存/撤销的新偏好会立即使迟到读取失效，卸载时取消定时器。
+  useEffect(() => {
+    if (!isTauri()) return;
+    let fallbackThemeApplied = false;
+    const loader = createProxyPreferenceLoader<Settings>({
+      load: settingsGet,
+      onLoaded: (settings) => {
+        notifyRef.current = settings;
+        proxyPrefsReadyRef.current = true;
+        setLanguagePreference(settings.language === "system" ? "system" : (settings.language as Language));
+        const mode = (settings.theme as ThemeMode) ?? "light";
+        setTheme(mode);
+        setAppearance(applyTheme(mode));
+      },
+      onReady: () => proxyKickRef.current?.(),
+      onError: (err) => {
+        if (!proxyPrefsReadyRef.current && !fallbackThemeApplied) {
+          fallbackThemeApplied = true;
+          applyTheme("light");
+        }
+        console.warn("notice preferences unavailable", err);
+      },
+    });
+    proxyPrefsLoaderRef.current = loader;
+    return () => {
+      loader.dispose();
+      if (proxyPrefsLoaderRef.current === loader) proxyPrefsLoaderRef.current = null;
+      proxyPrefsReadyRef.current = false;
+    };
+  }, []);
+
+  // 启动时读一次性设置：语言、主题与通知开关；失败由加载器退避重试。
+  // 普通通知在偏好就绪前仍按默认放行，代理事件必须等偏好加载完成。
   useEffect(() => {
     if (!isTauri()) {
       applyTheme("light");
       return;
     }
-    void settingsGet()
-      .then((settings) => {
-        notifyRef.current = settings;
-        proxyPrefsReadyRef.current = true;
-        proxyKickRef.current?.();
-        setLanguagePreference(settings.language === "system" ? "system" : (settings.language as Language));
-        const mode = (settings.theme as ThemeMode) ?? "light";
-        setTheme(mode);
-        setAppearance(applyTheme(mode));
-      })
-      .catch(() => applyTheme("light"));
+    proxyPrefsLoaderRef.current?.ensureLoaded();
   }, []);
 
   // 后端拦下退出后弹提示；任务清空时同一个面板切成「可以安全退出」。
@@ -402,7 +446,7 @@ export default function App() {
     void settingsPreferences(patch).then((saved) => {
       // 连点语言/主题时只认最后一次请求的响应，避免旧回包把界面拉回旧值。
       if (!isLatestRequestSeq(persistSeq, seq)) return;
-      notifyRef.current = saved;
+      acceptNoticePreferences(saved);
       if (patch.language) setLanguagePreference(saved.language as Language | "system");
     }).catch((err) => {
       if (isLatestRequestSeq(persistSeq, seq)) reportError(err);
@@ -455,23 +499,14 @@ export default function App() {
       subscribe: onAppNotice,
       onNotice: (notice, sendSystem) => {
         if (isProxyNoticeKind(notice.kind)) {
-          if (!proxyPrefsReadyRef.current && !proxyPrefsLoadingRef.current) {
-            proxyPrefsLoadingRef.current = true;
-            void settingsGet()
-              .then((settings) => {
-                if (!proxyPrefsReadyRef.current) {
-                  notifyRef.current = settings;
-                  proxyPrefsReadyRef.current = true;
-                }
-                proxyKickRef.current?.();
-              })
-              .catch(() => undefined)
-              .finally(() => {
-                proxyPrefsLoadingRef.current = false;
-              });
+          // 信号只表示有待领摘要：偏好未就绪时交给加载器补读（失败退避重试），
+          // 监听与偏好都就绪后才领取，不在事件分支直接展示。
+          proxyPrefsLoaderRef.current?.ensureLoaded();
+          if (proxyBridgeReadyRef.current && proxyPrefsReadyRef.current && controller) {
+            void controller.notifyPending();
+          } else if (!controller) {
+            earlyProxySignal = true;
           }
-          if (controller) void controller.notifyPending();
-          else earlyProxySignal = true;
           return;
         }
         // 同一代理故障派生的观看/录制/账号事件带代理原因码时只留行内状态。
@@ -536,7 +571,7 @@ export default function App() {
       proxyBridgeReadyRef.current = true;
       kickProxy();
     });
-    if (earlyProxySignal) void controller.notifyPending();
+    if (earlyProxySignal) kickProxy();
     return () => {
       proxyBridgeReadyRef.current = false;
       proxyKickRef.current = null;
@@ -704,7 +739,7 @@ export default function App() {
             onRegisterSave={registerSettingsSave}
             onRegisterSync={registerSettingsSync}
             onSaved={(settings) => {
-              notifyRef.current = settings;
+              acceptNoticePreferences(settings);
               const mode = (settings.theme as ThemeMode) ?? "light";
               // 保存其他字段时不要重放主题：只在主题真的变化时应用，避免整页闪一下。
               if (mode !== theme) {

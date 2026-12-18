@@ -6025,11 +6025,11 @@ pub async fn settings_update(
     settings: Settings,
     changed_keys: Option<Vec<String>>,
     proxy_revision: Option<u32>,
-) -> Result<Settings, AppError> {
+) -> Result<crate::settings::SavedSettings, AppError> {
     let db = state.db.clone();
     let cache_dir = PathBuf::from(&state.info.cache_dir);
-    let saved = match tokio::task::spawn_blocking(move || {
-        crate::settings::save_update(
+    let receipt = match tokio::task::spawn_blocking(move || {
+        crate::settings::save_versioned(
             &db,
             &settings,
             &cache_dir,
@@ -6046,10 +6046,11 @@ pub async fn settings_update(
             return Err(err);
         }
     };
+    let saved = &receipt.settings;
     crate::i18n::set_preference(&saved.language);
     // save 已在 spawn_blocking 里完成 ffmpeg -version 校验，这里直接同步结果，
     // 不在 Tokio 工作线程上再同步起一次子进程（F-59）。
-    crate::settings::apply_validated(&saved, &state.recorder);
+    crate::settings::apply_validated(saved, &state.recorder);
     let log_dir = saved.log_dir.clone();
     let log_retention_days = saved.log_retention_days;
     let log_apply = tokio::task::spawn_blocking(move || {
@@ -6093,7 +6094,7 @@ pub async fn settings_update(
     );
     // 托盘菜单文案跟随界面语言。
     crate::tray::refresh(&app);
-    Ok(saved)
+    Ok(receipt)
 }
 
 // ---- 日志 ----
@@ -6122,8 +6123,16 @@ pub fn logs_open() -> Result<(), AppError> {
 /// 前端未捕获错误兜底。截断到 4 KiB，避免把整块 React 树塞进日志。
 #[tauri::command]
 pub fn ui_log(level: String, message: String, context: Option<String>) -> Result<(), AppError> {
-    let message: String = message.chars().take(4096).collect();
-    let context: String = context.unwrap_or_default().chars().take(4096).collect();
+    let clean = |value: &str| {
+        let bounded: String = value
+            .chars()
+            .take(4096)
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        crate::logging::redact_url_secrets(&bounded)
+    };
+    let message = clean(&message);
+    let context = clean(context.as_deref().unwrap_or_default());
     match level.as_str() {
         "error" => {
             tracing::error!(target: "omnirec_lib::ui", context = %context, message = %message, "界面错误")

@@ -499,7 +499,11 @@ fn qr_svg(png: &[u8]) -> String {
 
 /// 生成虎牙二维码。设备 Cookie 完全由客户端生成，不需要先打开网页。
 pub async fn qr_start() -> Result<QrTicket, AppError> {
-    let generation = QR_GENERATION.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    let generation = {
+        let _guard = crate::account::credential_write_guard();
+        crate::account::begin_login_operation_locked("huya");
+        QR_GENERATION.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+    };
     let mut jar = new_device_jar();
     let (qr_id, extra) = fetch_qr_id(&jar).await?;
     for (name, value) in extra {

@@ -335,7 +335,11 @@ pub fn qr_cancel(code: &str) {
 }
 
 pub async fn qr_start() -> Result<QrTicket, AppError> {
-    let generation = operation().replace();
+    let generation = {
+        let _guard = crate::account::credential_write_guard();
+        crate::account::begin_login_operation_locked("douyu");
+        operation().replace()
+    };
     // 扫码开始尚未提交账号数据：代理不可用时允许安全换线一次。
     let request = crate::platform::http::client()
         .post(GENERATE)

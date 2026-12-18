@@ -560,29 +560,7 @@ impl Prepared {
         verify_merged_output(&staging, expected_video, expected_audio).await?;
         // 每条裁剪接缝前后做短区间解码，不重编码，也不逐帧解码整场直播。
         for part in selected.iter().filter(|part| part.seam) {
-            let point = (part.offset_us - selected[0].offset_us).max(0);
-            let start = point.saturating_sub(500_000).max(0);
-            let mut decode = crate::process::background_async(ffmpeg::binary());
-            decode
-                .args([
-                    "-v",
-                    "error",
-                    "-nostdin",
-                    "-xerror",
-                    "-protocol_whitelist",
-                    "file",
-                    "-ss",
-                ])
-                .arg(format!("{:.6}", start as f64 / 1e6))
-                .arg("-i")
-                .arg(&staging)
-                .args([
-                    "-t", "1.5", "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-",
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped());
-            run_tool(decode, Duration::from_secs(20), "ffmpeg", "接缝解码校验").await?;
+            validate_seam_decode(&staging, part.offset_us, selected[0].offset_us).await?;
         }
         let staging_path = staging.clone();
         let output_path = output.to_path_buf();
@@ -599,6 +577,74 @@ impl Prepared {
         );
         Ok(size)
     }
+}
+
+/// 接缝校验从接缝前 0.5 秒开始解码 1.5 秒。
+const SEAM_PREROLL_US: i64 = 500_000;
+
+fn seam_decode_command(
+    ffmpeg: &str,
+    input: &Path,
+    seam_offset_us: i64,
+    first_offset_us: i64,
+) -> tokio::process::Command {
+    let point_us = seam_offset_us.saturating_sub(first_offset_us).max(0);
+    let start_us = point_us.saturating_sub(SEAM_PREROLL_US).max(0);
+    let mut command = crate::process::background_async(ffmpeg);
+    command.args([
+        "-v",
+        "error",
+        "-nostdin",
+        "-xerror",
+        "-abort_on",
+        "empty_output_stream",
+        "-protocol_whitelist",
+        "file",
+    ]);
+    // -ss 0 会跳过首关键帧；近零起点放在输入后顺序解码，远处才输入前快速定位。
+    let mut seek =
+        (start_us > 0).then(|| format!("{}.{:06}", start_us / 1_000_000, start_us % 1_000_000));
+    if start_us > SEAM_PREROLL_US {
+        if let Some(seek) = seek.take() {
+            command.arg("-ss").arg(seek);
+        }
+    }
+    command.arg("-i").arg(input);
+    if let Some(seek) = seek {
+        command.arg("-ss").arg(seek);
+    }
+    command
+        .args([
+            "-t",
+            "1.5",
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0",
+            "-fps_mode:v",
+            "passthrough",
+            "-enc_time_base:v",
+            "demux",
+            "-f",
+            "null",
+            "-",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    command
+}
+
+async fn validate_seam_decode(
+    staging: &Path,
+    seam_offset_us: i64,
+    first_offset_us: i64,
+) -> Result<(), String> {
+    let binary = ffmpeg::binary();
+    let decode = seam_decode_command(&binary, staging, seam_offset_us, first_offset_us);
+    run_tool(decode, Duration::from_secs(20), "ffmpeg", "接缝解码校验")
+        .await
+        .map(|_| ())
 }
 
 fn validate_specs(
@@ -1334,6 +1380,38 @@ mod tests {
             "ffmpeg 夹具失败：{}\nargs={args:?}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    /// 生成音视频时长可不同的临时合成片，供接缝解码回归使用。
+    async fn make_fixture_clip(path: &Path, video_secs: &str, audio_secs: &str) {
+        let args = vec![
+            "-f".to_string(),
+            "lavfi".to_string(),
+            "-i".to_string(),
+            format!("testsrc2=size=160x120:rate=10:duration={video_secs}"),
+            "-f".to_string(),
+            "lavfi".to_string(),
+            "-i".to_string(),
+            format!("sine=frequency=440:sample_rate=48000:duration={audio_secs}"),
+            "-map".to_string(),
+            "0:v".to_string(),
+            "-map".to_string(),
+            "1:a".to_string(),
+            "-c:v".to_string(),
+            "libx264".to_string(),
+            "-preset".to_string(),
+            "ultrafast".to_string(),
+            "-pix_fmt".to_string(),
+            "yuv420p".to_string(),
+            "-g".to_string(),
+            "10".to_string(),
+            "-c:a".to_string(),
+            "aac".to_string(),
+            "-b:a".to_string(),
+            "96k".to_string(),
+            path.to_string_lossy().into_owned(),
+        ];
+        run_fixture_ffmpeg(&args).await;
     }
 
     /// 用变化的画面与扫频音生成连续素材，按 `times` 的关键帧边界切成独立 TS 段。
@@ -2172,5 +2250,132 @@ mod tests {
         assert_eq!(info.start_us, 900_000);
         assert_eq!(info.duration_us, 2_100_000);
         assert!(parse_media_info(&value, None).is_err());
+    }
+
+    fn decode_args(seam_offset_us: i64, first_offset_us: i64) -> Vec<String> {
+        let command = seam_decode_command(
+            "ffmpeg",
+            Path::new("staging.flv"),
+            seam_offset_us,
+            first_offset_us,
+        );
+        command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn assert_pair(args: &[String], flag: &str, value: &str) {
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0].as_str() == flag && pair[1].as_str() == value),
+            "缺少 {flag} {value}：{args:?}"
+        );
+    }
+
+    fn assert_seam_decode_args(args: &[String]) {
+        assert!(args.iter().any(|arg| arg == "-xerror"), "{args:?}");
+        assert_pair(args, "-abort_on", "empty_output_stream");
+        assert_pair(args, "-protocol_whitelist", "file");
+        assert_pair(args, "-t", "1.5");
+        assert_pair(args, "-map", "0:v:0");
+        assert_pair(args, "-map", "0:a:0");
+        assert_pair(args, "-fps_mode:v", "passthrough");
+        assert_pair(args, "-enc_time_base:v", "demux");
+        assert_pair(args, "-f", "null");
+        let input = args.iter().position(|arg| arg == "-i").expect("缺少 -i");
+        assert_eq!(args.get(input + 1).map(String::as_str), Some("staging.flv"));
+        assert_eq!(args.last().map(String::as_str), Some("-"));
+    }
+
+    #[test]
+    fn seam_decode_command_places_seek_by_window_start() {
+        // start = 0：省略 -ss（首个分片即接缝，或接缝距片首不超过 0.5s）。
+        for (seam, first) in [(1_000_000, 1_000_000), (1_500_000, 1_000_000)] {
+            let args = decode_args(seam, first);
+            assert_seam_decode_args(&args);
+            assert!(!args.iter().any(|arg| arg == "-ss"), "{args:?}");
+        }
+
+        let ss_index = |args: &[String]| -> usize {
+            let mut found = args
+                .iter()
+                .enumerate()
+                .filter(|(_, arg)| arg.as_str() == "-ss");
+            let (index, _) = found.next().expect("缺少 -ss");
+            assert!(found.next().is_none(), "-ss 不应重复：{args:?}");
+            index
+        };
+        let input = |args: &[String]| args.iter().position(|arg| arg == "-i").expect("缺少 -i");
+
+        // 近零起点（0 < start <= 0.5s）：-ss 位于输入之后（输出定位），微秒精度不变。
+        for (seam, first, seek) in [
+            (1_500_001, 1_000_000, "0.000001"),
+            (2_000_000, 1_000_000, "0.500000"),
+        ] {
+            let args = decode_args(seam, first);
+            assert_seam_decode_args(&args);
+            let ss = ss_index(&args);
+            assert_eq!(args[ss + 1].as_str(), seek);
+            assert!(ss > input(&args), "-ss 应位于输入之后：{args:?}");
+        }
+
+        // 远处起点（> 0.5s）：-ss 位于输入之前，保留快速定位与微秒精度。
+        for (seam, first, seek) in [
+            (2_000_001, 1_000_000, "0.500001"),
+            (3_000_001, 1_000_000, "1.500001"),
+            (12_345_678, 10_000_000, "1.845678"),
+        ] {
+            let args = decode_args(seam, first);
+            assert_seam_decode_args(&args);
+            let ss = ss_index(&args);
+            assert_eq!(args[ss + 1].as_str(), seek);
+            assert!(ss < input(&args), "-ss 应位于输入之前：{args:?}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "需要本机 ffmpeg 和 ffprobe"]
+    async fn seam_decode_near_zero_and_empty_track_with_real_ffmpeg() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+
+        // 正例：FLV 零起点、近零输出定位、0.5s 边界与远处输入定位均应通过。
+        let valid = dir.join("valid.flv");
+        make_fixture_clip(&valid, "4", "4").await;
+        for start_us in [0, 1, 20_000, 100_000, 500_000, 500_001] {
+            validate_seam_decode(&valid, 1_500_000 + start_us, 1_000_000)
+                .await
+                .unwrap_or_else(|err| panic!("FLV 起点 {start_us}us 应通过：{err}"));
+        }
+        validate_seam_decode(&valid, 3_000_001, 1_000_000)
+            .await
+            .expect("远处起点应通过");
+
+        // 反例：两轨全片均有数据，但校验窗口 [1.0s, 2.5s) 内只剩一轨有输出。
+        for (name, video_secs, audio_secs, missing) in [
+            ("short-audio.mp4", "4", "0.6", "音频"),
+            ("short-video.mp4", "0.6", "4", "视频"),
+        ] {
+            let clip = dir.join(name);
+            make_fixture_clip(&clip, video_secs, audio_secs).await;
+            for stream in ["v:0", "a:0"] {
+                assert!(
+                    !test_packets(&clip, stream).await.is_empty(),
+                    "{name} 全片 {stream} 必须有数据"
+                );
+            }
+            validate_seam_decode(&clip, 1_000_000, 1_000_000)
+                .await
+                .unwrap_or_else(|err| panic!("{name} 前段双轨窗口应通过：{err}"));
+            let err = validate_seam_decode(&clip, 2_500_000, 1_000_000)
+                .await
+                .expect_err("窗口内任一轨无输出必须失败");
+            assert!(
+                err.contains("接缝解码校验失败"),
+                "{name} 应因{missing}轨空输出失败：{err}"
+            );
+        }
     }
 }

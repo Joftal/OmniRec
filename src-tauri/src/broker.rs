@@ -206,6 +206,8 @@ struct Inner {
     failures: HashMap<String, Failure>,
     /// 媒体源明确拒绝时只约束该房录制，不影响正常监控和观看。
     recording_until: HashMap<String, Instant>,
+    /// 同房观看共享源站冷却，独立于录制，换槽或手动重连不能提前绕过。
+    viewing_until: HashMap<String, Instant>,
     /// 凭据变更代次：clear_groups 全局递增，clear_platform_groups 仅递增对应平台，用来丢弃在途请求的旧结果
     epoch: u64,
     platform_epochs: HashMap<String, u64>,
@@ -255,6 +257,25 @@ impl StreamBroker {
             .or_insert(deadline);
         *entry = (*entry).max(deadline);
         tracing::warn!(status, seconds, "虎牙媒体源拒绝，暂停该房间录制重试");
+    }
+
+    pub(crate) fn note_view_rejection(&self, id: &str, status: u16, seconds: u64) {
+        let mut inner = self.inner.lock().expect("broker 状态被污染");
+        let now = Instant::now();
+        inner.viewing_until.retain(|_, until| *until > now);
+        let deadline = now + Duration::from_secs(seconds.clamp(5, 600));
+        let entry = inner.viewing_until.entry(id.to_owned()).or_insert(deadline);
+        *entry = (*entry).max(deadline);
+        tracing::warn!(status, seconds, "虎牙媒体源拒绝，暂停该房间观看重试");
+    }
+
+    pub(crate) fn view_backoff(&self, id: &str) -> Option<Duration> {
+        self.inner
+            .lock()
+            .expect("broker 状态被污染")
+            .viewing_until
+            .get(id)?
+            .checked_duration_since(Instant::now())
     }
 
     pub(crate) fn recording_backoff(&self, id: &str) -> Option<PlatformError> {

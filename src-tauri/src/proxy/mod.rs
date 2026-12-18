@@ -1283,6 +1283,13 @@ impl ProxyManager {
         }
     }
 
+    /// 供已暂停的任务观察路由变动和原出口恢复，租约增减、无关平台和失败重检不推进。
+    pub(crate) fn wait_revision(&self, platform: &str, purpose: Purpose) -> u64 {
+        self.lock_health()
+            .scope(platform, purpose)
+            .map_or(0, |scope| scope.rev.saturating_add(scope.recovered))
+    }
+
     pub fn revision(&self, platform: &str, purpose: Purpose) -> u64 {
         self.lock_health().rev(platform, purpose)
     }
@@ -2366,6 +2373,7 @@ impl ProxyManager {
                                         health.scopes.get_mut(&(platform.clone(), purpose))
                                     {
                                         scope.targets.remove(&target_id);
+                                        scope.recovered = scope.recovered.saturating_add(1);
                                         if scope.last_target_id.as_deref()
                                             == Some(target_id.as_str())
                                         {
@@ -3025,20 +3033,39 @@ impl ProxyManager {
                     || cleared_block
                     || removed_endpoint_error.is_some()
                     || health.write_error;
-                if need_persist {
-                    let ok = self.persist_locked(&mut health, true);
-                    if !ok {
-                        // 写入失败停留暂停：恢复本次解除的限制/端点错误，丢弃恢复通知。
-                        if let Some(err) = removed_endpoint_error {
-                            health.endpoint_error = Some(err);
-                        }
-                        if cleared_block {
-                            health.target_blocks.extend(removed_blocks);
-                            for (p, purpose, tid, st) in removed_states {
-                                health.scope_mut(&p, purpose).targets.insert(tid, st);
+                let committed = !need_persist || self.persist_locked(&mut health, true);
+                if committed {
+                    // 只有解除记录成功落库才允许任务恢复。单个目标恢复不会换出口。
+                    if removed_endpoint_error.is_some() {
+                        for p in &config_platforms {
+                            for purpose in Purpose::ALL {
+                                let scope = health.scope_mut(p, purpose);
+                                scope.recovered = scope.recovered.saturating_add(1);
                             }
-                            notices.truncate(notices_start);
                         }
+                    } else {
+                        for block in &removed_blocks {
+                            for purpose in &block.purposes {
+                                let scope = health.scope_mut(&block.platform, *purpose);
+                                scope.recovered = scope.recovered.saturating_add(1);
+                            }
+                        }
+                        for (p, purpose, _, _) in &removed_states {
+                            let scope = health.scope_mut(p, *purpose);
+                            scope.recovered = scope.recovered.saturating_add(1);
+                        }
+                    }
+                } else {
+                    // 写入失败停留暂停：恢复本次解除的限制/端点错误，丢弃恢复通知。
+                    if let Some(err) = removed_endpoint_error {
+                        health.endpoint_error = Some(err);
+                    }
+                    if cleared_block {
+                        health.target_blocks.extend(removed_blocks);
+                        for (p, purpose, tid, st) in removed_states {
+                            health.scope_mut(&p, purpose).targets.insert(tid, st);
+                        }
+                        notices.truncate(notices_start);
                     }
                 }
             }
@@ -3074,6 +3101,66 @@ mod tests {
 
     fn target(raw: &str) -> Target {
         Target::from_url(&url::Url::parse(raw).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn recheck_wakes_affected_waiters_only_after_recovery() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let manager = enabled_manager(&format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move {
+            for response in [
+                "403 Forbidden",
+                "200 Connection Established",
+                "200 Connection Established",
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    assert!(header.len() < 4096);
+                    header.push(stream.read_u8().await.unwrap());
+                }
+                assert!(header.starts_with(b"CONNECT "));
+                stream
+                    .write_all(format!("HTTP/1.1 {response}\r\n\r\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let p = "bilibili";
+        let cdn = target("https://example.com/live");
+        let other = target("https://other.example.com/live");
+        let active = manager.route(p, Purpose::Media, Some(&other)).unwrap();
+        let denied = manager.route(p, Purpose::Media, Some(&cdn)).unwrap();
+        manager
+            .failed(&denied, &cdn, Fault::Restricted)
+            .unwrap_err();
+        let id = health::TargetBlock::make_id(p, &cdn);
+        let media = manager.wait_revision(p, Purpose::Media);
+        let danmaku = manager.wait_revision(p, Purpose::Danmaku);
+        manager
+            .recheck(Some(p.into()), Some(id.clone()))
+            .await
+            .unwrap();
+        assert_eq!(manager.wait_revision(p, Purpose::Media), media);
+        assert!(manager.route(p, Purpose::Media, Some(&cdn)).is_err());
+        manager.recheck(Some(p.into()), Some(id)).await.unwrap();
+        assert!(manager.wait_revision(p, Purpose::Media) > media);
+        assert_eq!(manager.wait_revision(p, Purpose::Danmaku), danmaku);
+        assert!(manager.current(&active));
+        let fixed = manager.route(p, Purpose::Media, Some(&cdn)).unwrap();
+        assert!(!fixed.direct);
+        manager
+            .failed(&fixed, &cdn, Fault::Config("proxy_auth"))
+            .unwrap_err();
+        let paused = Purpose::ALL.map(|purpose| manager.wait_revision(p, purpose));
+        manager.recheck(None, None).await.unwrap();
+        for (purpose, rev) in Purpose::ALL.into_iter().zip(paused) {
+            assert!(manager.wait_revision(p, purpose) > rev);
+            assert!(!manager.route(p, purpose, None).unwrap().direct);
+            assert_eq!(manager.wait_revision("huya", purpose), 0);
+        }
+        server.await.unwrap();
     }
 
     #[test]

@@ -533,7 +533,17 @@ impl Hub {
             let incident = self.incident.as_ref()?;
             (incident.id.clone(), incident.due_ms, incident.handled)
         };
-        if handled || now_ms < due_ms || !self.prefs_ready {
+        if !self.prefs_ready {
+            // 偏好暂时不可读时不能消耗已发出的提示；撤销已发标记，
+            // 让定时器在偏好恢复后重发同一事件的待领提示，前端才会再次领取。
+            if let Some(incident) = &mut self.incident {
+                if !incident.handled {
+                    incident.signaled = false;
+                }
+            }
+            return None;
+        }
+        if handled || now_ms < due_ms {
             return None;
         }
         let eligible = self.eligible_members();
@@ -1259,6 +1269,31 @@ mod tests {
         assert_eq!(signals.load(Ordering::SeqCst), 1);
         let notice = hub.claim_at(4_000).unwrap();
         assert_eq!(notice.platforms, Some(vec!["douyu".to_string()]));
+    }
+
+    #[test]
+    fn claim_during_preference_outage_resignals_same_incident_after_recovery() {
+        let store = MockStore::new(true);
+        let (mut hub, signals) = test_hub(store.clone());
+        hub.blocked_at(0, "douyu", Purpose::Room, &[]);
+        hub.tick_at(3_000);
+        assert_eq!(signals.load(Ordering::SeqCst), 1);
+        assert!(hub.incident.as_ref().unwrap().signaled);
+
+        // 提示已发出后偏好暂时读失败：领取保持未处理并撤销已发标记，恢复后重发信号。
+        store.fail_global.store(true, Ordering::SeqCst);
+        assert!(hub.claim_at(3_500).is_none());
+        let incident = hub.incident.as_ref().unwrap();
+        assert!(!incident.handled, "读偏好失败不能消耗摘要");
+        assert!(!incident.signaled, "需要重发待领提示");
+        hub.tick_at(4_000);
+        assert_eq!(signals.load(Ordering::SeqCst), 1, "偏好未恢复时不重发");
+
+        store.fail_global.store(false, Ordering::SeqCst);
+        hub.tick_at(4_500);
+        assert_eq!(signals.load(Ordering::SeqCst), 2);
+        assert!(hub.claim_at(4_500).is_some(), "恢复后重发的信号可领取");
+        assert!(hub.claim_at(4_500).is_none(), "同一摘要仍只交付一次");
     }
 
     #[test]
