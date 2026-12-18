@@ -2,7 +2,7 @@ import { pollWhileVisible } from "../../lib/windowPolling";
 import { onWindowVisibility } from "../../lib/ipc";
 import { layerHandlesKey } from "../../lib/keyboard";
 import { activateFocusTrap } from "../../lib/focusTrap";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { Button, StatusBadge, Switch, cx } from "../../components/ui/Controls";
@@ -63,6 +63,9 @@ import { codecLabel, recordingCodecSupported, videoCodecSupported } from "../../
 import { lineText, qualityText, unavailableQualityHint } from "../../lib/platformText";
 import { mergeRoomViews, patchRoomView } from "./roomViewPatch";
 import { addBusyKey, removeBusyKey } from "../../lib/busySet";
+import { usePlatformImage } from "../../lib/platformImage";
+import { formatCountdown, useSecondsLeft } from "../../lib/countdown";
+import { isProxyError } from "../../lib/appNoticeFormat";
 
 const PLATFORMS = ["bilibili", "douyu", "huya", "douyin"];
 const PLATFORM_DOT: Record<string, string> = {
@@ -110,61 +113,46 @@ function clockMs(ms: number): string {
   return clock(ms / 1000);
 }
 
-/* 录制时钟共享一个 1s tick：只有挂载中的 LiveDuration 重渲染，页面隐藏时自动停表省电。*/
-let liveTick = Date.now();
-let liveTimer: number | null = null;
-let liveVisAttached = false;
-const liveListeners = new Set<() => void>();
-function startLiveTimer() {
-  if (liveTimer !== null || liveListeners.size === 0 || (typeof document !== "undefined" && document.hidden)) {
-    return;
+/**
+ * 录制有效时长只读后端快照里的已写入媒体时长：断流/等待期间后端冻结，前端不再按墙钟推算。
+ */
+function LiveDuration({ mediaDurationMs }: { mediaDurationMs: number | null | undefined }) {
+  return <>{clockMs(Math.max(0, mediaDurationMs ?? 0))}</>;
+}
+
+/** 等待网络/等待修复共用同一截止时间；倒计时只做本地展示，是否到期由后台决定。 */
+function WaitingRemaining({
+  deadlineMs,
+  className,
+}: {
+  deadlineMs: number | null | undefined;
+  className?: string;
+}) {
+  const { t } = useTranslation();
+  const seconds = useSecondsLeft(deadlineMs);
+  if (deadlineMs == null || seconds === null) return null;
+  return (
+    <span className={cx("tnum", className)}>
+      {t("monitor.waitingRemaining", { time: formatCountdown(seconds) })}
+    </span>
+  );
+}
+
+type WaitKind = "network" | "repair";
+
+function recordingWaitKind(recording: { phase?: string | null; waitingReason?: string | null; deadlineMs?: number | null } | null | undefined): WaitKind | null {
+  if (!recording) return null;
+  const reason = recording.waitingReason ?? "";
+  const isRepair =
+    reason === "repair" || reason === "proxy_config" || reason === "proxy_restricted";
+  const isNetwork = reason === "network" || reason === "proxy_unavailable";
+  // phase=waiting 或存在 deadlineMs（等待与重连中）都表示仍在等待窗口内。
+  if (recording.phase === "waiting" || recording.deadlineMs != null) {
+    return isRepair ? "repair" : "network";
   }
-  liveTimer = window.setInterval(() => {
-    liveTick = Date.now();
-    liveListeners.forEach((notify) => notify());
-  }, 1000);
-}
-function stopLiveTimer() {
-  if (liveTimer !== null) {
-    window.clearInterval(liveTimer);
-    liveTimer = null;
-  }
-}
-function onLiveVisibilityChange() {
-  if (typeof document === "undefined") return;
-  if (document.hidden) {
-    stopLiveTimer();
-  } else if (liveListeners.size > 0) {
-    liveTick = Date.now();
-    liveListeners.forEach((notify) => notify());
-    startLiveTimer();
-  }
-}
-function subscribeLiveTick(listener: () => void) {
-  liveTick = Date.now();
-  liveListeners.add(listener);
-  if (!liveVisAttached && typeof document !== "undefined") {
-    document.addEventListener("visibilitychange", onLiveVisibilityChange);
-    liveVisAttached = true;
-  }
-  startLiveTimer();
-  return () => {
-    liveListeners.delete(listener);
-    if (liveListeners.size === 0) {
-      stopLiveTimer();
-      if (liveVisAttached && typeof document !== "undefined") {
-        document.removeEventListener("visibilitychange", onLiveVisibilityChange);
-        liveVisAttached = false;
-      }
-    }
-  };
-}
-function getLiveTick() {
-  return liveTick;
-}
-function LiveDuration({ startedAt }: { startedAt: number }) {
-  const now = useSyncExternalStore(subscribeLiveTick, getLiveTick, getLiveTick);
-  return <>{clock(now / 1000 - startedAt)}</>;
+  if (isRepair) return "repair";
+  if (isNetwork) return "network";
+  return null;
 }
 
 /** 当前录制占用：独立轮询，避免每秒触发整页/整表重渲染。*/
@@ -388,40 +376,61 @@ function compactNumber(value: number, locale: string): string {
 /**
  * 新图预加载成功后再替换 src：平台封面/头像地址一变就直接换 src，
  * webview 会先清掉旧图再加载，列表看起来像闪了一下。
+ * 远端地址只交给 platformImage 解析，预加载和 img 都只使用返回的本机地址或占位。
  */
 function StableImage({
-  src,
+  platform,
+  url,
   className,
   style,
   onError,
+  placeholder,
 }: {
-  src: string;
+  platform: string;
+  url: string;
   onError?: () => void;
   className?: string;
   style?: CSSProperties;
+  placeholder?: ReactNode;
 }) {
-  const [shown, setShown] = useState(src);
+  const resolved = usePlatformImage(platform, url);
+  const [shown, setShown] = useState<{ platform: string; url: string; src: string } | null>(null);
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
+  // 平台、远端地址或路由签发版本变化后旧地址立即失效，不再作为 src 展示。
+  const currentShown =
+    shown && shown.platform === platform && shown.url === url && shown.src === resolved
+      ? shown.src
+      : null;
   useEffect(() => {
-    if (src === shown) return;
+    if (!resolved) return;
     let cancelled = false;
+    const onError = onErrorRef.current;
     const image = new Image();
     image.referrerPolicy = "no-referrer";
     image.onload = () => {
-      if (!cancelled) setShown(src);
+      if (!cancelled) setShown({ platform, url, src: resolved });
     };
-    // 新地址失败时保留旧图，并通知调用方把失败地址换掉（双图都 404 时退回首字母占位）。
+    // 新地址失败时保留旧图，并通知调用方把失败地址换掉（双图都失败时退回首字母占位）。
     image.onerror = () => {
       if (!cancelled) onError?.();
     };
-    image.src = src;
+    image.src = resolved;
     return () => {
       cancelled = true;
     };
-  }, [src, shown]);
+  }, [platform, url, resolved]);
+  if (!currentShown) {
+    return <>{placeholder ?? <span className={className} style={style} aria-hidden />}</>;
+  }
+  const shownSrc = currentShown;
   return (
     <img
-      src={shown}
-      onError={onError}
+      src={shownSrc}
+      onError={() => {
+        setShown((current) => (current && current.src === shownSrc ? null : current));
+        onErrorRef.current?.();
+      }}
       alt=""
       referrerPolicy="no-referrer"
       loading="lazy"
@@ -432,24 +441,32 @@ function StableImage({
   );
 }
 
-/** 头像：没有 avatarUrl 时用平台色 + 首字母占位。*/
-function Avatar({ room, size: px }: { room: RoomView["room"]; size: number }) {
-  const src = room.avatarUrl;
-  const [failedAvatar, setFailedAvatar] = useState<string | null>(null);
-  return src && src !== failedAvatar ? (
-    <StableImage
-      src={src}
-      onError={() => setFailedAvatar(src)}
-      className="shrink-0 rounded-full bg-raised object-cover"
-      style={{ width: px, height: px }}
-    />
-  ) : (
+function AvatarFallback({ room, size: px }: { room: RoomView["room"]; size: number }) {
+  return (
     <span
       className="flex shrink-0 items-center justify-center rounded-full text-caption font-semibold text-white"
       style={{ width: px, height: px, backgroundColor: PLATFORM_DOT[room.platform] ?? "#8a8f98" }}
     >
       {(room.hostName || room.title || "?").slice(0, 1).toUpperCase()}
     </span>
+  );
+}
+
+/** 头像：没有 avatarUrl 时用平台色 + 首字母占位。*/
+function Avatar({ room, size: px }: { room: RoomView["room"]; size: number }) {
+  const src = room.avatarUrl;
+  const [failedAvatar, setFailedAvatar] = useState<string | null>(null);
+  return src && src !== failedAvatar ? (
+    <StableImage
+      platform={room.platform}
+      url={src}
+      onError={() => setFailedAvatar(src)}
+      className="shrink-0 rounded-full bg-raised object-cover"
+      style={{ width: px, height: px }}
+      placeholder={<AvatarFallback room={room} size={px} />}
+    />
+  ) : (
+    <AvatarFallback room={room} size={px} />
   );
 }
 
@@ -483,9 +500,15 @@ function Thumb({
     >
       {src ? (
         <StableImage
-          src={src}
+          platform={room.platform}
+          url={src}
           onError={() => setFailedUrls((prev) => (prev.includes(src) ? prev : [...prev, src]))}
           className="h-full w-full object-cover"
+          placeholder={
+            <div className="flex h-full w-full items-center justify-center text-heading font-semibold text-faint">
+              {room.hostName.slice(0, 1) || "?"}
+            </div>
+          }
         />
       ) : (
         <div className="flex h-full w-full items-center justify-center text-heading font-semibold text-faint">
@@ -685,7 +708,7 @@ export default function MonitorPage({
       const summary = await sessionSummary(roomId);
       if (selectedIdRef.current === roomId) setDrawerSummary(summary);
     } catch (err) {
-      if (selectedIdRef.current === roomId) notify.error(err);
+      if (selectedIdRef.current === roomId && !isProxyError(err)) notify.error(err);
     }
   }, [notify]);
 
@@ -962,7 +985,7 @@ export default function MonitorPage({
         if (selectedIdRef.current === id) await loadDrawerSummary(id);
         return true;
       } catch (err) {
-        notify.error(err);
+        if (!isProxyError(err)) notify.error(err);
         return false;
       } finally {
         setRoomBusy(id, null);
@@ -979,7 +1002,7 @@ export default function MonitorPage({
         await viewOpen(roomId);
         onOpenWatch?.();
       } catch (err) {
-        notify.error(err);
+        if (!isProxyError(err)) notify.error(err);
       } finally {
         setRoomBusy(roomId, null);
       }
@@ -1146,9 +1169,16 @@ export default function MonitorPage({
   const platformLabel = platform === "all" ? t("monitor.filterPlatform") : t("platformName." + platform);
   const tagLabel = tag === "all" ? t("monitor.filterTag") : tag;
 
+  const recordingPhaseText = (recording: NonNullable<RoomView["recording"]>) => {
+    const wait = recordingWaitKind(recording);
+    if (wait) return t(wait === "repair" ? "monitor.waitingRepair" : "monitor.waitingNetwork");
+    return t("monitor.phase." + (recording.phase || "recording"), {
+      defaultValue: t("monitor.status.recording"),
+    });
+  };
   const statusText = (view: RoomView) =>
     view.recording
-      ? t("monitor.status.recording")
+      ? recordingPhaseText(view.recording)
       : view.room.monitorPaused
         ? t("monitor.statusPaused")
         : view.room.isLive
@@ -1237,6 +1267,11 @@ export default function MonitorPage({
   const renderRow = (view: RoomView) => {
     const room = view.room;
     const isRecording = Boolean(view.recording);
+    const waitKind = recordingWaitKind(view.recording);
+    const recordingPhase =
+      view.recording && view.recording.phase !== "recording" && !waitKind
+        ? recordingPhaseText(view.recording)
+        : null;
     const isSelected = selectedId === room.id;
     const isPicked = picked.has(room.id);
     const roomBusy = busyMap[room.id] ?? null;
@@ -1305,10 +1340,29 @@ export default function MonitorPage({
         </span>
         <span
           className={cx("min-w-0 truncate text-body", isRecording ? "font-medium text-rec" : "text-faint")}
-          title={isRecording ? statusText(view) : lastFailed ? failureTitle : undefined}
+          title={
+            isRecording
+              ? [
+                  statusText(view),
+                  waitKind ? t(waitKind === "repair" ? "monitor.waitingReasonRepair" : "monitor.waitingReasonNetwork") : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")
+              : lastFailed
+                ? failureTitle
+                : undefined
+          }
         >
           {isRecording ? (
-            t("monitor.statusRecording")
+            waitKind ? (
+              <StatusBadge tone={waitKind === "repair" ? "warn" : "rec"} size="sm">
+                {recordingPhaseText(view.recording!)}
+              </StatusBadge>
+            ) : recordingPhase ? (
+              recordingPhase
+            ) : (
+              t("monitor.statusRecording")
+            )
           ) : lastFailed ? (
             <span title={failureTitle}>
               <StatusBadge tone={isDiskFailure ? "warn" : "rec"} size="sm">
@@ -1352,13 +1406,19 @@ export default function MonitorPage({
           {startedAt ? (
             <>
               <span className="block text-caption text-muted">{datetime(startedAt)}</span>
-              <span className={cx("block", isRecording ? "text-rec" : "")}>
+              <span className={cx("block", waitKind ? "text-warn" : isRecording ? "text-rec" : "")}>
                 {view.recording ? (
-                  <LiveDuration startedAt={view.recording.startedAt} />
+                  <LiveDuration mediaDurationMs={view.recording.mediaDurationMs} />
                 ) : (
                   clockMs(durationMs)
                 )}
               </span>
+              {view.recording?.deadlineMs != null ? (
+                <WaitingRemaining
+                  deadlineMs={view.recording.deadlineMs}
+                  className="block text-caption text-warn"
+                />
+              ) : null}
             </>
           ) : (
             "—"
@@ -1490,6 +1550,7 @@ export default function MonitorPage({
     const last = lastByRoom.get(room.id);
     const recording = view.recording;
     const isRecording = Boolean(recording);
+    const panelWaitKind = recordingWaitKind(recording);
     const recordingFile = recording?.filePath.split(/[\\/]/).pop() ?? "";
     const lastLabel = last
       ? `${datetime(last.startedAt)} · ${last.durationMs ? clockMs(last.durationMs) : "—"}`
@@ -1592,13 +1653,13 @@ export default function MonitorPage({
               <span
                 className={cx(
                   "h-1.5 w-1.5 shrink-0 rounded-full",
-                  isRecording ? "bg-rec" : room.isLive ? "bg-live" : "bg-faint",
+                  panelWaitKind ? "bg-warn" : isRecording ? "bg-rec" : room.isLive ? "bg-live" : "bg-faint",
                 )}
               />
               <span
                 className={cx(
                   "font-medium",
-                  isRecording ? "text-rec" : room.isLive ? "text-live" : "text-faint",
+                  panelWaitKind ? "text-warn" : isRecording ? "text-rec" : room.isLive ? "text-live" : "text-faint",
                 )}
               >
                 {statusText(view)}
@@ -1716,12 +1777,33 @@ export default function MonitorPage({
                   <InfoTip content={t("monitor.tip.currentRecording")} />
                 </h3>
                 <div className="mt-2 animate-fade-rise overflow-hidden rounded-card border border-rec/20 bg-surface">
-                  <div className="flex items-center gap-3 px-3 py-2.5">
-                    <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-rec" />
+                  <div className="flex items-start gap-3 px-3 py-2.5">
+                    <span
+                      className={cx(
+                        "mt-1.5 h-2 w-2 shrink-0 rounded-full",
+                        panelWaitKind ? "bg-warn" : "animate-pulse bg-rec",
+                      )}
+                    />
                     <div className="min-w-0 flex-1">
-                      <div className="tnum text-strong font-medium text-ink">
-                        <LiveDuration startedAt={recording.startedAt} />
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className="tnum text-strong font-medium text-ink">
+                          <LiveDuration mediaDurationMs={recording.mediaDurationMs} />
+                        </span>
+                        <span className={cx("truncate text-caption", panelWaitKind ? "text-warn" : "text-muted")}>
+                          {recordingPhaseText(recording)}
+                        </span>
+                        {recording.deadlineMs != null ? (
+                          <WaitingRemaining
+                            deadlineMs={recording.deadlineMs}
+                            className="ml-auto shrink-0 text-caption text-warn"
+                          />
+                        ) : null}
                       </div>
+                      {panelWaitKind ? (
+                        <div className="mt-0.5 text-caption leading-4 text-warn">
+                          {t(panelWaitKind === "repair" ? "monitor.waitingReasonRepair" : "monitor.waitingReasonNetwork")}
+                        </div>
+                      ) : null}
                       <div className="mt-0.5 truncate text-caption text-faint">
                         {recording.targetQn < 40000 && qualityMismatch
                           ? t("monitor.qualityTargetActual", {
@@ -1732,6 +1814,16 @@ export default function MonitorPage({
                         · {lineText(recording.line) || t("monitor.lineAuto")}
                       </div>
                     </div>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      className="shrink-0"
+                      disabled={busy}
+                      loading={roomBusy === "record"}
+                      onClick={() => toggleRecording(view)}
+                    >
+                      {t("monitor.stopRecord")}
+                    </Button>
                   </div>
                   <div className="flex items-center gap-2 border-t border-rec/15 px-3 py-2">
                     <span className="shrink-0 text-caption text-faint">{t("monitor.recordingFile")}</span>

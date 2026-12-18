@@ -1935,3 +1935,107 @@ test("F-57 F-66 new copy is localized in both locales and business callers pass 
     assert.ok(inline.includes(`t("${key}"`), `InlineTags must pass ${key}`);
   }
 });
+
+test("remote images use platformImage routing and never fall back to original URLs", () => {
+  const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
+  const monitor = read("../src/features/monitor/MonitorPage.tsx");
+  const stable = monitor.slice(monitor.indexOf("function StableImage("), monitor.indexOf("function AvatarFallback("));
+  assert.match(stable, /usePlatformImage\(platform, url\)/);
+  assert.match(stable, /image\.src = resolved;/);
+  assert.doesNotMatch(stable, /image\.src = url;/);
+  assert.doesNotMatch(stable, /src=\{url\}/);
+  assert.match(stable, /shown\.platform === platform && shown\.url === url && shown\.src === resolved/);
+  assert.match(monitor, /const failedUrls = useState|failedUrls/);
+
+  const follows = read("../src/features/monitor/ImportFollowsDialog.tsx");
+  assert.match(follows, /usePlatformImage\(platform, user\.avatarUrl\)/);
+  assert.match(follows, /<FollowAvatar platform=\{source\} user=\{user\} \/>/);
+  assert.doesNotMatch(follows, /src=\{user\.avatarUrl\}/);
+
+  const pool = read("../src/features/monitor/DouyinPoolDialog.tsx");
+  assert.match(pool, /usePlatformImage\("douyin", item\.avatarUrl\)/);
+  assert.doesNotMatch(pool, /src=\{item\.avatarUrl\}/);
+
+  const tasks = read("../src/features/tasks/TasksPage.tsx");
+  assert.match(tasks, /usePlatformImage\(room\?\.platform \?\? "", room\?\.avatarUrl\)/);
+  assert.doesNotMatch(tasks, /src=\{room\.avatarUrl\}/);
+
+  const roomMedia = read("../src/features/media/RoomRecordingsPage.tsx");
+  assert.match(roomMedia, /usePlatformImage\(room\.platform, room\.avatarUrl\)/);
+  assert.doesNotMatch(roomMedia, /src=\{room\.avatarUrl\}/);
+  // 本地缩略图直接显示，不经过远端图片入口。
+  assert.match(roomMedia, /src=\{cover\}/);
+
+  const watch = read("../src/features/watch/WatchPage.tsx");
+  assert.match(watch, /usePlatformImage\(platform, url\)/);
+  assert.doesNotMatch(watch, /src=\{view\.room\.avatarUrl\}/);
+  assert.doesNotMatch(watch, /src=\{room\.avatarUrl\}/);
+  assert.doesNotMatch(watch, /src=\{room\?\.avatarUrl\}/);
+
+  const canvas = read("../src/features/watch/DanmakuCanvas.tsx");
+  assert.match(canvas, /platformImage\("bilibili", emote\.url\)/);
+  assert.match(canvas, /platformImage\("bilibili", emoteUrl\)/);
+  assert.doesNotMatch(canvas, /image\.src = emote\.url/);
+  assert.doesNotMatch(canvas, /node\.src = segment\.emote\.url/);
+  assert.match(canvas, /epoch !== proxyKeyRef\.current/);
+  assert.match(canvas, /animatedPending\.get\(segment\) !== token/);
+});
+
+test("replay image decoder fails closed for remote sources and uses the resolver when present", async () => {
+  const { createReplayImageDecoder } = await import("../src/features/watch/replayEmote.ts");
+  const failClosed = createReplayImageDecoder();
+  await assert.rejects(() => failClosed("https://i0.hdslb.com/emote.gif"));
+  let resolvedUrl = "";
+  const withResolver = createReplayImageDecoder(async (url) => {
+    resolvedUrl = url;
+    return "";
+  });
+  await assert.rejects(() => withResolver("//i0.hdslb.com/emote.gif"));
+  assert.equal(resolvedUrl, "//i0.hdslb.com/emote.gif");
+});
+
+test("monitor and task center show frozen media duration, waiting countdown and stop", () => {
+  const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
+  const monitor = read("../src/features/monitor/MonitorPage.tsx");
+  assert.match(monitor, /function LiveDuration\(\{ mediaDurationMs \}/);
+  assert.match(monitor, /clockMs\(Math\.max\(0, mediaDurationMs \?\? 0\)\)/);
+  assert.doesNotMatch(monitor, /now \/ 1000 - startedAt/);
+  const liveDurations = monitor.match(/<LiveDuration mediaDurationMs=\{/g) ?? [];
+  assert.equal(liveDurations.length, 2);
+  assert.match(monitor, /function WaitingRemaining\(/);
+  assert.match(monitor, /useSecondsLeft\(deadlineMs\)/);
+  assert.match(monitor, /monitor\.waitingRemaining/);
+  assert.match(monitor, /recordingWaitKind/);
+  assert.match(monitor, /toggleRecording\(view\)/);
+
+  const tasks = read("../src/features/tasks/TasksPage.tsx");
+  assert.match(tasks, /roomsList\(\)/);
+  assert.match(tasks, /recording\.mediaDurationMs != null \? recording\.mediaDurationMs : run\.durationMs/);
+  assert.match(tasks, /useSecondsLeft\(deadlineMs\)/);
+  assert.match(tasks, /tasks\.waitingRemaining/);
+  assert.match(tasks, /await recordStop\(roomId\)/);
+  assert.match(tasks, /tasks\.stopRecording/);
+});
+
+test("watch page shows inline proxy wait/repair and danmaku connection faults without extra toasts", () => {
+  const watch = readFileSync(new URL("../src/features/watch/WatchPage.tsx", import.meta.url), "utf8");
+  assert.match(watch, /invoke<string>\("danmaku_connection_status", \{ roomId \}\)/);
+  assert.match(watch, /listen\("danmaku:\/\/connection"/);
+  const hookStart = watch.indexOf("function useDanmakuConnection(");
+  const hookEnd = watch.indexOf("export default function WatchPage", hookStart);
+  const hook = watch.slice(hookStart, hookEnd);
+  // 先注册失效监听，成功后再调用读取快照。
+  const listenAt = hook.indexOf('listen("danmaku://connection"');
+  assert.ok(listenAt >= 0);
+  assert.ok(hook.indexOf("read();", listenAt) > listenAt);
+  assert.match(watch, /useDanmakuConnection\(session\.roomId, danmaku\)/);
+  assert.match(watch, /DANMAKU_FAULT_KEYS/);
+  assert.match(watch, /proxy_config: "watch\.danmakuStatus\.proxyConfig"/);
+  assert.match(watch, /proxy_unavailable: "watch\.danmakuStatus\.proxyUnavailable"/);
+  assert.match(watch, /waitingReason === "proxy_repair"/);
+  assert.match(watch, /t\("watch\.status\.waitingRepair"\)/);
+  assert.match(watch, /t\("watch\.status\.waitingNetwork"\)/);
+  assert.match(watch, /session\.errorCode\.startsWith\("proxy_"\)/);
+  const guardCount = watch.match(/!isProxyError\(err\)/g)?.length ?? 0;
+  assert.ok(guardCount >= 8, "proxy network errors must not trigger extra toasts");
+});

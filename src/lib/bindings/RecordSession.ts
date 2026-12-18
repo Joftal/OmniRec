@@ -10,7 +10,8 @@ export type RecordSession = { id: string, roomId: string, startedAt: number, end
  */
 status: string,
 /**
- * stream_ended | stopped | error | app_exit
+ * stream_ended 表示已确认下播，stream_interrupted 表示中断且未确认下播。
+ * 其他常见值包括 stopped、error、app_exit、network_wait_timeout、proxy_repair_timeout。
  */
 reason: string | null, filePath: string | null, fileSize: number, durationMs: number, quality: string | null,
 /**

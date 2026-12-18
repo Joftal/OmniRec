@@ -5,7 +5,7 @@
 //! - 观看与录制是两条独立租约：本模块从不触碰 recorder；
 //! - 每次（重）启动都用新的 session 目录，前端拿新 URL 重挂 hls，旧目录立刻删除。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use omnirec_ipc::{RoomRecord, ViewSlotInfo};
 use tauri::{AppHandle, Emitter};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Child;
 
 use crate::broker::StreamBroker;
@@ -21,6 +22,7 @@ use crate::error::AppError;
 use crate::ffmpeg;
 use crate::platform::{Codec, RoomRef, StreamCandidate, StreamFormat, StreamGroup};
 use crate::process::{send_graceful, wait_exit};
+use crate::proxy::media::MediaInput;
 use crate::stream::StreamServer;
 
 pub const EVENT_VIEW_CHANGED: &str = "view://changed";
@@ -43,12 +45,35 @@ const FFMPEG_LOG_TAIL_BYTES: usize = 2 * 1024;
 /// 临时目录删除失败后的有界后台重试次数与间隔（Windows 在途 HTTP 句柄释放需要一点时间）。
 const CLEANUP_RETRIES: usize = 8;
 const CLEANUP_RETRY_DELAY: Duration = Duration::from_millis(200);
+/// 等待原因（ViewSlotInfo.waitingReason）：双路等待网络恢复 / 等待用户修复代理配置或受限目标。
+const WAITING_NETWORK: &str = "network_wait";
+const WAITING_REPAIR: &str = "proxy_repair";
+/// stderr 脱敏落盘限额：原始行长、落盘行长、日志文件上限、轮转保留尾行数、每秒写入行数。
+const STDERR_RAW_LINE_MAX: usize = 2048;
+const STDERR_LINE_MAX: usize = 512;
+const STDERR_FILE_MAX: usize = 64 * 1024;
+const STDERR_RING_LINES: usize = 64;
+const STDERR_LINES_PER_SEC: usize = 40;
+/// 进程退出后等待 stderr 排空任务收尾的上限；超时即中止读取，避免旧管道拖住目录清理。
+const STDERR_JOIN_TIMEOUT: Duration = Duration::from_millis(800);
+
+/// 等待方式：普通退避 / 双路等待网络 / 等待修复（无定时探测）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitMode {
+    Backoff,
+    Network,
+    Repair,
+}
 
 struct SlotState {
     status: String,
     session_id: Option<String>,
     dir: Option<PathBuf>,
     child: Option<Child>,
+    /// 本代进程使用的受控媒体输入；必须在进程退出后再释放（RAII 活动统计由它管理）。
+    media_input: Option<MediaInput>,
+    /// 本代 stderr 持续排空任务；删会话目录前必须先收尾，避免 Windows 上句柄占用。
+    log_task: Option<tokio::task::JoinHandle<()>>,
     url: Option<String>,
     requested_qn: u32,
     actual_qn: u32,
@@ -57,6 +82,10 @@ struct SlotState {
     /// 用户手选的线路；None 表示自动挑
     preferred_line: Option<String>,
     error: Option<String>,
+    /// 最近一次失败的结构化错误码（如 proxy_unavailable / proxy_config / ffmpeg_failed）。
+    error_code: Option<String>,
+    /// 当前等待原因；只在等待网络/修复期间有值。
+    waiting_reason: Option<String>,
     /// 重连倒计时的目标时刻（epoch 毫秒）；不在等待重连时为 None。
     retry_at: Option<i64>,
     /// 每次切画质/重试自增；监督循环据此判断该重启了。
@@ -73,6 +102,8 @@ impl SlotState {
             session_id: None,
             dir: None,
             child: None,
+            media_input: None,
+            log_task: None,
             url: None,
             requested_qn: qn,
             actual_qn: 0,
@@ -80,6 +111,8 @@ impl SlotState {
             line: None,
             preferred_line: None,
             error: None,
+            error_code: None,
+            waiting_reason: None,
             retry_at: None,
             generation: 0,
             closed: false,
@@ -103,21 +136,47 @@ impl SlotState {
         self.generation += 1;
         self.status = "starting".into();
         self.error = None;
+        self.error_code = None;
+        self.waiting_reason = None;
         self.retry_at = None;
         true
     }
 
+    /// 测试用旧入口：等价于无结构化错误码的普通退避失败。
+    #[cfg(test)]
     fn publish_failure(&mut self, generation: u64, attempts: u32, message: &str) -> bool {
-        if self.closed || self.generation != generation {
+        self.publish_failure_detailed(generation, attempts, None, message, WaitMode::Backoff)
+    }
+
+    /// 发布一次失败：已关闭、监督器已退出或旧代次的回包直接忽略；修复等待不设重试次数与定时器，
+    /// 网络等待与普通退避共享有界次数，耗尽后进入手动重试终态且不再被订阅唤醒。
+    fn publish_failure_detailed(
+        &mut self,
+        generation: u64,
+        attempts: u32,
+        code: Option<&'static str>,
+        message: &str,
+        mode: WaitMode,
+    ) -> bool {
+        if self.closed || !self.alive || self.generation != generation {
             return false;
         }
         self.error = Some(message.into());
+        self.error_code = code.map(str::to_string);
+        if mode == WaitMode::Repair {
+            self.status = "reconnecting".into();
+            self.waiting_reason = Some(WAITING_REPAIR.into());
+            self.retry_at = None;
+            return true;
+        }
         if attempts > MAX_RETRIES {
             self.status = "error".into();
+            self.waiting_reason = None;
             self.retry_at = None;
             self.alive = false;
         } else {
             self.status = "reconnecting".into();
+            self.waiting_reason = (mode == WaitMode::Network).then(|| WAITING_NETWORK.to_string());
             self.retry_at = Some(crate::clock::now_ms() + backoff(attempts).as_millis() as i64);
         }
         true
@@ -136,6 +195,8 @@ impl SlotState {
             preferred_line: self.preferred_line.clone(),
             error: self.error.clone(),
             retry_at: self.retry_at,
+            error_code: self.error_code.clone(),
+            waiting_reason: self.waiting_reason.clone(),
         }
     }
 }
@@ -155,6 +216,9 @@ fn prepare_line_update(state: &mut SlotState, line: Option<String>) -> Option<bo
     state.generation += 1;
     state.status = "starting".into();
     state.error = None;
+    state.error_code = None;
+    state.waiting_reason = None;
+    state.retry_at = None;
     Some(!state.alive)
 }
 
@@ -186,15 +250,19 @@ impl Slot {
 
 /// 一条管道走完之后的结果，决定监督循环的下一步。
 /// 槽位放弃重连时播报一次：前端据此弹系统通知（观看失败）。
-fn notify_failure(app: &AppHandle, room: &RoomRecord, detail: &str) {
+/// 代理类错误由代理状态与汇总通知负责，这里不额外播报，只在非代理错误时调用。
+fn notify_failure(app: &AppHandle, room: &RoomRecord, detail: &str, code: Option<&'static str>) {
+    let detail = sanitize_log_line(detail);
     let notice = omnirec_ipc::AppNotice {
         kind: "view_failed".into(),
         room_id: room.id.clone(),
         host_name: room.host_name.clone(),
-        detail: Some(detail.to_string()),
+        detail: Some(detail.clone()),
         suppress: false,
+        code: code.map(str::to_string),
+        ..Default::default()
     };
-    tracing::warn!(room_id = %room.id, room = %room.host_name, detail, "观看失败，通知前端");
+    tracing::warn!(room_id = %room.id, room = %room.host_name, detail = %detail, "观看失败，通知前端");
     if let Err(err) = app.emit(crate::recorder::EVENT_APP_NOTICE, notice) {
         tracing::warn!(room_id = %room.id, error = %err, "观看失败通知发送失败");
     }
@@ -207,6 +275,129 @@ enum Cycle {
     Restart,
     /// ffmpeg 自己退出了，需要重连
     Exited,
+}
+
+/// 一轮取流的结果：槽位已换代/关闭需回到外层重新读取，或者本轮失败进入等待。
+enum RoundResult {
+    Restart,
+    Failed(RoundFailure),
+}
+
+/// 本轮失败的结构化证据；code 来自 MediaInput.failure() 或 AppError::Platform。
+#[derive(Debug, Clone)]
+struct RoundFailure {
+    code: Option<&'static str>,
+    message: String,
+}
+
+impl RoundFailure {
+    fn from_error(err: &AppError) -> Self {
+        let code = match err {
+            AppError::Platform { code, .. } => Some(*code),
+            other => Some(other.code()),
+        };
+        Self {
+            code,
+            message: sanitize_log_line(&err.localized_message()),
+        }
+    }
+
+    fn start_candidate_failure(
+        &mut self,
+        input_code: Option<&'static str>,
+        controlled: bool,
+        early_exit: bool,
+    ) -> bool {
+        let Some(code) =
+            input_code.or_else(|| (controlled && early_exit).then_some("media_start_failed"))
+        else {
+            return false;
+        };
+        self.code = Some(code);
+        controlled && crate::broker::is_candidate_start_failure(code)
+    }
+
+    fn stale() -> Self {
+        Self {
+            code: Some("proxy_stale"),
+            message: crate::i18n::text(
+                "媒体线路已变更，需要重新取流",
+                "The media route changed; a new stream request is required.",
+            )
+            .to_owned(),
+        }
+    }
+
+    fn interrupted() -> Self {
+        Self {
+            code: Some("stream_interrupted"),
+            message: crate::i18n::text("观看转封装中断", "Stream remuxing was interrupted.")
+                .to_owned(),
+        }
+    }
+}
+
+/// 一轮内最多允许一次安全换线的可重建临时故障。
+fn is_rebuildable(code: Option<&str>) -> bool {
+    matches!(code, Some("proxy_retry") | Some("proxy_stale"))
+}
+
+/// 本轮是否还能为可重建临时网络故障换线：同一轮已换过一次就不再换，直接按本轮失败计数。
+fn should_switch_round(code: Option<&str>, already_switched: bool) -> bool {
+    !already_switched && is_rebuildable(code)
+}
+
+/// 代理类失败由代理状态与汇总通知覆盖，view 不再额外发 view_failed。
+fn is_proxy_error(code: Option<&str>) -> bool {
+    matches!(code, Some(code) if code.starts_with("proxy_"))
+}
+
+/// 配置错误与明确目标限制进入无定时探测的修复等待；双路/临时网络故障有限等待网络；其余沿用退避。
+fn wait_mode_for(code: Option<&str>) -> WaitMode {
+    match code {
+        Some("proxy_config") | Some("proxy_restricted") => WaitMode::Repair,
+        Some("proxy_unavailable") | Some("proxy_retry") | Some("proxy_stale") => WaitMode::Network,
+        _ => WaitMode::Backoff,
+    }
+}
+
+/// 观看重试计数：仅在换代或确认起播后清零；订阅提前唤醒与同代重取不重置次数。
+#[derive(Default)]
+struct RetryTracker {
+    generation: Option<u64>,
+    attempts: u32,
+}
+
+impl RetryTracker {
+    /// 进入一轮：新代次返回 `false`（初次取流可用缓存），同代后续轮次返回 `true`（重取，fresh=true）。
+    fn enter_round(&mut self, generation: u64) -> bool {
+        if self.generation != Some(generation) {
+            self.generation = Some(generation);
+            self.attempts = 0;
+            false
+        } else {
+            true
+        }
+    }
+
+    fn note_ready(&mut self) {
+        self.attempts = 0;
+    }
+
+    fn note_failure(&mut self) -> u32 {
+        self.attempts = self.attempts.saturating_add(1);
+        self.attempts
+    }
+
+    fn attempts(&self) -> u32 {
+        self.attempts
+    }
+}
+
+enum StartFailure {
+    /// 槽位已关闭或代次已变更：不能发布失败，也不能继续换线重试。
+    Cancelled,
+    Failed(RoundFailure),
 }
 
 pub struct ViewManager {
@@ -424,7 +615,7 @@ impl ViewManager {
         let handle = handle.clone();
         let (done, completion) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
-            manager.teardown(&handle).await;
+            let _ = manager.teardown(&handle).await;
             let _ = done.send(());
         });
         let mut tasks = self.teardowns.lock().expect("观看收尾任务表被污染");
@@ -467,6 +658,9 @@ impl ViewManager {
                 handle.changed.notify_one();
                 state.status = "starting".into();
                 state.error = None;
+                state.error_code = None;
+                state.waiting_reason = None;
+                state.retry_at = None;
                 true
             } else {
                 tracing::info!(slot, room_id = %handle.room.id, from = state.requested_qn, to = qn, "切换观看画质");
@@ -475,6 +669,9 @@ impl ViewManager {
                 handle.changed.notify_one();
                 state.status = "starting".into();
                 state.error = None;
+                state.error_code = None;
+                state.waiting_reason = None;
+                state.retry_at = None;
                 !state.alive
             }
         };
@@ -531,6 +728,9 @@ impl ViewManager {
             state.generation += 1;
             handle.changed.notify_one();
             state.error = None;
+            state.error_code = None;
+            state.waiting_reason = None;
+            state.retry_at = None;
             state.status = "starting".into();
             !state.alive
         };
@@ -697,8 +897,14 @@ impl ViewManager {
         }
         let manager = self.clone();
         let app = app.clone();
+        let room_id = room.id.clone();
         tokio::spawn(async move {
-            manager.supervise(app, broker, slot, handle, room).await;
+            // 房间归属带入任务作用域：代理失败与通知据此识别单房静默偏好。
+            crate::proxy::notice::with_rooms(
+                vec![room_id],
+                manager.supervise(app, broker, slot, handle, room),
+            )
+            .await;
         });
     }
 
@@ -710,8 +916,7 @@ impl ViewManager {
         handle: Arc<Slot>,
         room: RoomRecord,
     ) {
-        let mut attempts = 0;
-        let mut last_generation = None;
+        let mut tracker = RetryTracker::default();
         loop {
             let (generation, qn, preferred) = {
                 let mut state = handle.lock();
@@ -725,61 +930,129 @@ impl ViewManager {
                     state.preferred_line.clone(),
                 )
             };
-            if last_generation != Some(generation) {
-                attempts = 0;
-                last_generation = Some(generation);
-            }
-            let outcome = self
-                .start_once(&app, &broker, &handle, &room, qn, preferred, generation)
+            let fresh = tracker.enter_round(generation);
+            // 先订阅再取流/等待，避免代理在失败处理与等待之间恢复时错过唯一一次唤醒。
+            let mut revision = crate::proxy::manager().subscribe();
+            let result = self
+                .run_round(
+                    &app,
+                    &broker,
+                    &handle,
+                    &room,
+                    qn,
+                    preferred.as_deref(),
+                    generation,
+                    fresh,
+                    &mut tracker,
+                )
                 .await;
-            let failure = match outcome {
-                Ok(()) => {
-                    attempts = 0;
-                    match self.wait_cycle(&handle, generation).await {
-                        Cycle::Closed | Cycle::Restart => None,
-                        Cycle::Exited => Some(
-                            crate::i18n::text("观看转封装中断", "Stream remuxing was interrupted.")
-                                .to_owned(),
-                        ),
-                    }
-                }
-                Err(err) => Some(err.localized_message()),
+            let failure = match result {
+                RoundResult::Restart => continue,
+                RoundResult::Failed(failure) => failure,
             };
-            self.teardown(&handle).await;
-            let Some(message) = failure else { continue };
-            attempts += 1;
-            if !handle
-                .lock()
-                .publish_failure(generation, attempts, &message)
-            {
+            let mode = wait_mode_for(failure.code);
+            let attempts = if mode == WaitMode::Repair {
+                tracker.attempts()
+            } else {
+                tracker.note_failure()
+            };
+            let published = handle.lock().publish_failure_detailed(
+                generation,
+                attempts,
+                failure.code,
+                &failure.message,
+                mode,
+            );
+            if !published {
                 continue;
             }
             self.emit(&app);
-            if attempts > MAX_RETRIES {
-                notify_failure(&app, &room, &message);
+            // 修复等待不设上限也不定时探测；其余错误次数用尽后进入手动重试终态，订阅唤醒不再拉起。
+            if mode != WaitMode::Repair && attempts > MAX_RETRIES {
+                if !is_proxy_error(failure.code) {
+                    notify_failure(&app, &room, &failure.message, failure.code);
+                }
                 return;
             }
-            tracing::warn!(slot, attempts, error = %message, "观看起播失败，准备重连");
+            tracing::warn!(
+                slot,
+                attempts,
+                code = ?failure.code,
+                error = %failure.message,
+                "观看起播失败，准备重连"
+            );
             broker.invalidate_address(&room_ref(&room));
-            let timer = tokio::time::sleep(backoff(attempts));
-            tokio::pin!(timer);
-            loop {
-                let changed = {
-                    let state = handle.lock();
-                    state.closed || state.generation != generation
-                };
-                if changed {
-                    break;
-                }
-                tokio::select! {
-                    _ = &mut timer => break,
-                    _ = handle.changed.notified() => {}
-                }
-            }
+            let delay = (mode != WaitMode::Repair).then(|| backoff(attempts));
+            wait_next_round(&handle, generation, &mut revision, delay).await;
         }
     }
 
-    // 启动参数来自槽位与房间快照，显式传参比临时结构体更清楚。
+    /// 跑一轮起播/续播：本轮内最多为可重建临时网络故障安全换线一次，不额外消耗重试次数。
+    #[allow(clippy::too_many_arguments)]
+    async fn run_round(
+        &self,
+        app: &AppHandle,
+        broker: &StreamBroker,
+        handle: &Arc<Slot>,
+        room: &RoomRecord,
+        qn: u32,
+        preferred: Option<&str>,
+        generation: u64,
+        first_fresh: bool,
+        tracker: &mut RetryTracker,
+    ) -> RoundResult {
+        let mut fresh = first_fresh;
+        let mut switched = false;
+        loop {
+            let outcome = self
+                .start_once(app, broker, handle, room, qn, preferred, generation, fresh)
+                .await;
+            let mut failure = match outcome {
+                Ok(()) => {
+                    // 只有确认起播才清零本轮失败次数。
+                    tracker.note_ready();
+                    match self.wait_cycle(handle, generation).await {
+                        Cycle::Closed | Cycle::Restart => {
+                            let _ = self.teardown(handle).await;
+                            return RoundResult::Restart;
+                        }
+                        Cycle::Exited => RoundFailure::interrupted(),
+                    }
+                }
+                Err(StartFailure::Cancelled) => {
+                    let _ = self.teardown(handle).await;
+                    return RoundResult::Restart;
+                }
+                Err(StartFailure::Failed(failure)) => failure,
+            };
+            // 子进程退出后再读走 MediaInput.failure()，最新阻断码优先于通用退出文案。
+            if let Some(code) = self.teardown(handle).await {
+                failure.code = Some(code);
+            }
+            if should_switch_round(failure.code, switched) {
+                let (closed, stale) = {
+                    let state = handle.lock();
+                    (state.closed, state.generation != generation)
+                };
+                if closed || stale {
+                    return RoundResult::Restart;
+                }
+                // 丢弃旧签名，按 fresh=true 重新取流并重新准备输入。
+                switched = true;
+                fresh = true;
+                tracing::info!(
+                    room_id = %room.id,
+                    qn,
+                    code = ?failure.code,
+                    "观看遇到可重建的临时网络故障，本轮换线重试一次"
+                );
+                continue;
+            }
+            return RoundResult::Failed(failure);
+        }
+    }
+
+    // 单次起播尝试：取计划 → 核验 → 准备媒体输入 → 启动 ffmpeg → 等首个分片。
     #[allow(clippy::too_many_arguments)]
     async fn start_once(
         &self,
@@ -788,151 +1061,262 @@ impl ViewManager {
         handle: &Arc<Slot>,
         room: &RoomRecord,
         qn: u32,
-        preferred: Option<String>,
+        preferred: Option<&str>,
         generation: u64,
-    ) -> Result<(), AppError> {
-        handle.lock().retry_at = None;
+        fresh: bool,
+    ) -> Result<(), StartFailure> {
+        {
+            let mut state = handle.lock();
+            state.retry_at = None;
+            state.waiting_reason = None;
+        }
         if ffmpeg::resolve().is_none() {
             tracing::warn!(room_id = %room.id, "观看起播失败：找不到 ffmpeg");
-            return Err(AppError::FfmpegMissing);
+            return Err(StartFailure::Failed(RoundFailure::from_error(
+                &AppError::FfmpegMissing,
+            )));
         }
 
-        let plan = broker.plan(&room_ref(room), qn).await.map_err(|err| {
-            tracing::warn!(room_id = %room.id, qn, error = %err, "观看解析线路失败");
-            AppError::from(err)
-        })?;
-        let (candidate, group) =
-            pick_view_candidate(&plan.groups, preferred.as_deref()).ok_or_else(|| {
-                tracing::warn!(room_id = %room.id, qn, groups = plan.groups.len(), "观看没有可用线路");
-                AppError::User("没有可用的线路".into())
+        let routed = broker
+            .media_plan(&room_ref(room), qn, fresh)
+            .await
+            .map_err(|err| {
+                let failure = RoundFailure::from_error(&AppError::from(err));
+                tracing::warn!(
+                    room_id = %room.id,
+                    qn,
+                    code = ?failure.code,
+                    error = %failure.message,
+                    "观看解析线路失败"
+                );
+                StartFailure::Failed(failure)
             })?;
-
-        let session_id = uuid::Uuid::new_v4().simple().to_string();
-        let dir = self.root.join(&session_id);
-        tokio::fs::create_dir_all(&dir).await.map_err(|err| {
-            tracing::warn!(room_id = %room.id, dir = %dir.display(), error = %err, "创建观看缓存目录失败");
-            AppError::from_io(err, &dir)
-        })?;
-
-        let mut command = crate::process::background_async(ffmpeg::binary());
-        // 让 init.mp4 / 分片 / m3u8 都以会话目录为工作目录：
-        // ffmpeg 的 -hls_fmp4_init_filename 是相对 cwd 的，之前会写到应用目录，
-        // 播放器按 m3u8 请求播放会话目录里的 init.mp4 就会 404。
-        command
-            .current_dir(&dir)
-            .arg("-hide_banner")
-            .arg("-nostdin")
-            .arg("-loglevel")
-            .arg("warning")
-            .arg("-y")
-            .arg("-rw_timeout")
-            .arg("10000000");
-
-        for arg in view_ffmpeg_args(&candidate) {
-            command.arg(arg);
-        }
-        command.stdin(Stdio::null()).stdout(Stdio::null());
-
-        {
-            // The broker request above may return after shutdown removed this slot.
-            // Spawn and register under the same lock that marks it closed.
-            let mut state = handle.lock();
-            if state.closed || state.generation != generation {
-                drop(command);
-                let _ = std::fs::remove_dir_all(&dir);
-                return Err(AppError::User("会话已取消".into()));
-            }
-            command.stderr(ffmpeg_log(&dir));
-            let child = match command.spawn() {
-                Ok(child) => child,
+        // 候选预算只绑定这一份已成功取到的 routed 计划；等待下一轮或 fresh 重新取流会新建 run。
+        let mut candidates = crate::broker::MediaCandidateRun::new();
+        // 预读成功后的实际起播（例如 FFmpeg Range 重取）若失败，继续在同一路由内
+        // 有界尝试剩余合规候选；每次失败都先回收旧进程、缓存目录与媒体输入。
+        loop {
+            let prepared = candidates
+                .prepare_next(
+                    &routed,
+                    |groups| pick_view_candidate(groups, preferred),
+                    |candidate| {
+                        let route = &routed.route;
+                        async move { crate::proxy::media::prepare(route, &candidate).await }
+                    },
+                )
+                .await;
+            let crate::broker::PreparedMediaCandidate {
+                candidate,
+                group,
+                value: input,
+            } = match prepared {
+                Ok(Some(prepared)) => prepared,
+                Ok(None) => {
+                    tracing::warn!(room_id = %room.id, qn, groups = routed.groups.len(), "观看没有可用线路");
+                    return Err(StartFailure::Failed(RoundFailure::from_error(
+                        &AppError::User("没有可用的线路".into()),
+                    )));
+                }
                 Err(err) => {
+                    let failure = RoundFailure::from_error(&err);
                     tracing::warn!(
-                        room_id = %handle.room.id,
-                        quality = %candidate.name,
-                        line = %group.name,
-                        %err,
-                        "启动观看转封装失败"
+                        room_id = %room.id,
+                        qn,
+                        code = ?failure.code,
+                        error = %failure.message,
+                        "观看准备媒体输入失败"
                     );
-                    drop(command);
-                    let _ = std::fs::remove_dir_all(&dir);
-                    return Err(if err.kind() == std::io::ErrorKind::NotFound {
-                        AppError::FfmpegMissing
-                    } else {
-                        AppError::Ffmpeg(format!("启动转封装失败：{err}"))
-                    });
+                    return Err(StartFailure::Failed(failure));
                 }
             };
-            crate::process::track_child(&child);
-            self.server.register(&session_id, dir.clone());
-            state.child = Some(child);
-            state.session_id = Some(session_id.clone());
-            state.dir = Some(dir.clone());
-            state.status = "starting".into();
-            state.error = None;
-            state.actual_qn = actual_qn(&candidate);
-            state.quality = Some(candidate.name.clone());
-            state.line = Some(group.name.clone());
-            state.url = None;
-        }
-        self.emit(app);
+            if !routed.current() || !input.current() {
+                tracing::info!(room_id = %room.id, qn, "观看媒体输入或路由已过期，丢弃旧签名");
+                return Err(StartFailure::Failed(RoundFailure::stale()));
+            }
 
-        // 等第一个分片落盘再交给播放器，否则前端会拿到 404 的 m3u8 直接报错。
-        match self.wait_ready(handle, &dir, generation).await {
-            Ready::Ok => {
-                let url = self.server.playlist_url(&session_id);
-                {
-                    let mut state = handle.lock();
-                    if state.closed || state.generation != generation {
-                        return Err(AppError::User("会话已取消".into()));
-                    }
-                    state.url = Some(url);
-                    state.status = "playing".into();
-                }
-                self.emit(app);
-                tracing::info!(
-                    room_id = handle.room.id,
-                    quality = %candidate.name,
-                    line = %group.name,
-                    "观看起播"
-                );
-                Ok(())
+            let session_id = uuid::Uuid::new_v4().simple().to_string();
+            let dir = self.root.join(&session_id);
+            if let Err(err) = tokio::fs::create_dir_all(&dir).await {
+                tracing::warn!(room_id = %room.id, dir = %dir.display(), error = %err, "创建观看缓存目录失败");
+                return Err(StartFailure::Failed(RoundFailure::from_error(
+                    &AppError::from_io(err, &dir),
+                )));
             }
-            Ready::Closed => Err(AppError::User("会话已取消".into())),
-            Ready::Timeout => {
-                tracing::warn!(
-                    room_id = %handle.room.id,
-                    quality = %candidate.name,
-                    line = %group.name,
-                    message = READY_TIMEOUT_MESSAGE,
-                    "观看起播超时（12 秒内没有输出分片）"
-                );
+
+            let mut command = crate::process::background_async(ffmpeg::binary());
+            // 仅清理本子进程的环境与网络参数，不改主进程，避免影响离线任务与其它命令。
+            crate::proxy::media::clean_env(&mut command);
+            // 让 init.mp4 / 分片 / m3u8 都以会话目录为工作目录：
+            // ffmpeg 的 -hls_fmp4_init_filename 是相对 cwd 的，之前会写到应用目录，
+            // 播放器按 m3u8 请求播放会话目录里的 init.mp4 就会 404。
+            command
+                .current_dir(&dir)
+                .arg("-hide_banner")
+                .arg("-nostdin")
+                .arg("-loglevel")
+                .arg("warning")
+                .arg("-y")
+                .arg("-rw_timeout")
+                .arg("10000000");
+            for arg in crate::proxy::media::input_args(&input) {
+                command.arg(arg);
+            }
+            command.arg("-i").arg(&input.url);
+            for arg in view_ffmpeg_args(&candidate) {
+                command.arg(arg);
+            }
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+
+            {
+                // 取流和建中转都在锁外；安装进程前在同一把锁下复核槽位与最新 current。
                 let mut state = handle.lock();
-                if let Some(child) = state.child.as_mut() {
-                    send_graceful(child);
+                if state.closed || state.generation != generation {
+                    drop(state);
+                    drop(command);
+                    drop(input);
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return Err(StartFailure::Cancelled);
                 }
-                Err(AppError::Ffmpeg(READY_TIMEOUT_MESSAGE.into()))
+                if !routed.current() || !input.current() {
+                    drop(state);
+                    drop(command);
+                    drop(input);
+                    let _ = std::fs::remove_dir_all(&dir);
+                    tracing::info!(room_id = %room.id, qn, "观看启动前复核发现路由或输入已过期");
+                    return Err(StartFailure::Failed(RoundFailure::stale()));
+                }
+                let child = match command.spawn() {
+                    Ok(child) => child,
+                    Err(err) => {
+                        tracing::warn!(
+                            room_id = %handle.room.id,
+                            quality = %candidate.name,
+                            line = %group.name,
+                            error = %err,
+                            "启动观看转封装失败"
+                        );
+                        drop(state);
+                        drop(command);
+                        drop(input);
+                        let _ = std::fs::remove_dir_all(&dir);
+                        let failure = if err.kind() == std::io::ErrorKind::NotFound {
+                            AppError::FfmpegMissing
+                        } else {
+                            AppError::Ffmpeg(format!("启动转封装失败：{err}"))
+                        };
+                        return Err(StartFailure::Failed(RoundFailure::from_error(&failure)));
+                    }
+                };
+                crate::process::track_child(&child);
+                let mut child = child;
+                let log_task = spawn_ffmpeg_log(&handle.room, child.stderr.take(), &dir);
+                if let Some(old) = state.log_task.take() {
+                    old.abort();
+                }
+                self.server.register(&session_id, dir.clone());
+                state.child = Some(child);
+                state.media_input = Some(input);
+                state.log_task = log_task;
+                state.session_id = Some(session_id.clone());
+                state.dir = Some(dir.clone());
+                state.status = "starting".into();
+                state.error = None;
+                state.error_code = None;
+                state.waiting_reason = None;
+                state.retry_at = None;
+                state.actual_qn = actual_qn(&candidate);
+                state.quality = Some(candidate.name.clone());
+                state.line = Some(group.name.clone());
+                state.url = None;
             }
-            Ready::Exited { code } => {
-                let detail = read_sanitized_ffmpeg_tail(&dir.join("ffmpeg.log")).await;
-                if let Some(detail) = detail.as_deref() {
+            self.emit(app);
+
+            // 等第一个分片落盘再交给播放器，否则前端会拿到 404 的 m3u8 直接报错。
+            let mut early_exit_without_media = false;
+            let mut failure = match self.wait_ready(handle, &dir, generation).await {
+                Ready::Ok => {
+                    let url = self.server.playlist_url(&session_id);
+                    {
+                        let mut state = handle.lock();
+                        if state.closed || state.generation != generation {
+                            return Err(StartFailure::Cancelled);
+                        }
+                        state.url = Some(url);
+                        state.status = "playing".into();
+                        state.error = None;
+                        state.error_code = None;
+                        state.waiting_reason = None;
+                        state.retry_at = None;
+                    }
+                    self.emit(app);
+                    tracing::info!(
+                        room_id = handle.room.id,
+                        quality = %candidate.name,
+                        line = %group.name,
+                        "观看起播"
+                    );
+                    return Ok(());
+                }
+                Ready::Closed => return Err(StartFailure::Cancelled),
+                Ready::Timeout => {
                     tracing::warn!(
                         room_id = %handle.room.id,
                         quality = %candidate.name,
                         line = %group.name,
-                        tail = detail,
-                        "观看转封装 FFmpeg 提前退出，读取 ffmpeg.log 尾行"
+                        message = READY_TIMEOUT_MESSAGE,
+                        "观看起播超时（12 秒内没有输出分片）"
                     );
+                    let mut state = handle.lock();
+                    if let Some(child) = state.child.as_mut() {
+                        send_graceful(child);
+                    }
+                    RoundFailure::from_error(&AppError::Ffmpeg(READY_TIMEOUT_MESSAGE.into()))
                 }
-                tracing::warn!(
-                    room_id = %handle.room.id,
-                    quality = %candidate.name,
-                    line = %group.name,
-                    exit_code = ?code,
-                    "观看起播失败：拉流进程提前退出"
-                );
-                let message = early_exit_message(code);
-                Err(AppError::Ffmpeg(message))
+                Ready::Exited { code } => {
+                    early_exit_without_media = true;
+                    finish_log_task(handle, STDERR_JOIN_TIMEOUT).await;
+                    let detail = read_sanitized_ffmpeg_tail(&dir.join("ffmpeg.log")).await;
+                    if let Some(detail) = detail.as_deref() {
+                        tracing::warn!(
+                            room_id = %handle.room.id,
+                            quality = %candidate.name,
+                            line = %group.name,
+                            tail = detail,
+                            "观看转封装 FFmpeg 提前退出，读取 ffmpeg.log 尾行"
+                        );
+                    }
+                    tracing::warn!(
+                        room_id = %handle.room.id,
+                        quality = %candidate.name,
+                        line = %group.name,
+                        exit_code = ?code,
+                        "观看起播失败：拉流进程提前退出"
+                    );
+                    let message = early_exit_message(code);
+                    RoundFailure::from_error(&AppError::Ffmpeg(message))
+                }
+            };
+            // teardown 在进程退出后取得输入层最后一次故障。FFmpeg 的通用退出码
+            // 不能遮住输入层的配置错误，也不能阻止没有输入故障的空流换候选。
+            let input_code = self.teardown(handle).await;
+            let retry = failure.start_candidate_failure(
+                input_code,
+                routed.route.endpoint.is_some(),
+                early_exit_without_media,
+            );
+            if !retry {
+                return Err(StartFailure::Failed(failure));
             }
+            if !routed.current() {
+                return Err(StartFailure::Failed(RoundFailure::stale()));
+            }
+            let code = failure.code.unwrap_or("media_start_failed");
+            candidates.record_start_failure(code);
+            tracing::warn!(room_id = %room.id, qn, code, "观看起播候选失败，尝试同路由剩余合规候选");
         }
     }
 
@@ -988,12 +1372,13 @@ impl ViewManager {
         }
     }
 
-    /// 收掉当前子进程、注销会话、删缓存目录。
-    async fn teardown(&self, handle: &Arc<Slot>) {
-        Self::clean_slot(&self.server, handle).await;
+    /// 收掉当前子进程、释放本代媒体输入、收尾日志任务、注销会话并删缓存目录。
+    /// 返回本代 MediaInput 记录的最近阻断码，供断流/起播失败分类。
+    async fn teardown(&self, handle: &Arc<Slot>) -> Option<&'static str> {
+        Self::clean_slot(&self.server, handle).await.0
     }
 
-    async fn clean_slot(server: &StreamServer, handle: &Slot) {
+    async fn clean_slot(server: &StreamServer, handle: &Slot) -> CleanReport {
         let _cleanup = handle.cleanup.lock().await;
         let (session, dir, mut child) = {
             let mut state = handle.lock();
@@ -1010,6 +1395,14 @@ impl ViewManager {
                 tracing::warn!(room_id = handle.room.id, "转封装进程未在超时内退出，已强杀");
             }
         }
+        // 先释放子进程句柄并收尾 stderr 排空任务，再删目录；Windows 上在途句柄会阻止删除。
+        drop(child);
+        finish_log_task(handle, STDERR_JOIN_TIMEOUT).await;
+        // 进程确认退出后才释放本代 MediaInput：先取最新 failure()，再让 RAII 租约随 drop 归零。
+        let input_failure = {
+            let input = handle.lock().media_input.take();
+            input.as_ref().and_then(|input| input.failure())
+        };
         if let Some(session) = session.as_deref() {
             server.unregister(session);
         }
@@ -1031,6 +1424,58 @@ impl ViewManager {
         state.url = None;
         state.session_id = None;
         state.dir = None;
+        CleanReport(input_failure)
+    }
+}
+
+/// 收尾报告：包一层避免未使用 `Option` 的 must_use 警告（清理调用方常忽略阻断码）。
+struct CleanReport(Option<&'static str>);
+
+/// 等待下一轮：有退避则定时唤醒，同时订阅代理版本变化/槽位状态变化提前唤醒。
+/// 修复等待没有定时器，只由代理版本或用户操作唤醒；次数由调用方保留，不在这里重置。
+async fn wait_next_round(
+    handle: &Arc<Slot>,
+    generation: u64,
+    revision: &mut tokio::sync::watch::Receiver<u64>,
+    delay: Option<Duration>,
+) {
+    let timer = async {
+        match delay {
+            Some(delay) => tokio::time::sleep(delay).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(timer);
+    loop {
+        {
+            let state = handle.lock();
+            if state.closed || state.generation != generation {
+                return;
+            }
+        }
+        tokio::select! {
+            _ = &mut timer => return,
+            _ = handle.changed.notified() => {}
+            changed = revision.changed() => {
+                if changed.is_err() {
+                    // 订阅源意外关闭：有退避就等完一轮，修复等待也给一个最小间隔避免空转。
+                    let wait = delay.unwrap_or(Duration::from_secs(5));
+                    tokio::time::sleep(wait).await;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// 取走当前 stderr 排空任务并等待其结束；超时则中止，保证管道读取端与文件句柄释放。
+async fn finish_log_task(handle: &Slot, wait: Duration) {
+    let task = { handle.lock().log_task.take() };
+    if let Some(mut task) = task {
+        if tokio::time::timeout(wait, &mut task).await.is_err() {
+            task.abort();
+            let _ = task.await;
+        }
     }
 }
 
@@ -1071,20 +1516,128 @@ fn redact_log_line(line: &str) -> String {
 }
 
 fn find_url_start(text: &str) -> Option<usize> {
-    ["https://", "http://", "wss://", "ws://"]
-        .into_iter()
-        .filter_map(|scheme| text.find(scheme))
-        .min()
+    [
+        "https://", "http://", "wss://", "ws://", "rtmps://", "rtmp://",
+    ]
+    .into_iter()
+    .filter_map(|scheme| text.find(scheme))
+    .min()
+}
+
+/// 写盘、保存尾行、转发之前统一调用：压平控制字符 → URL 脱敏 → 凭据片段脱敏 → 限制单行长度。
+fn sanitize_log_line(line: &str) -> String {
+    sanitize_log_text(line, STDERR_LINE_MAX)
+}
+
+fn sanitize_log_text(line: &str, max_bytes: usize) -> String {
+    let mut flat = String::with_capacity(line.len().min(max_bytes + 16));
+    for ch in line.chars() {
+        if ch.is_control() {
+            flat.push(' ');
+        } else {
+            flat.push(ch);
+        }
+    }
+    let redacted = redact_sensitive_fragments(&redact_log_line(&flat));
+    truncate_utf8(&redacted, max_bytes)
+}
+
+/// 脱敏非完整 URL 位置的凭据片段：`Cookie:`/`Authorization:` 等头部到行尾，`token=...`/`sign=...` 等到分隔符。
+fn redact_sensitive_fragments(text: &str) -> String {
+    let bytes = text.as_bytes();
+    // ASCII 小写化不改变长度与字节位置，便于在原文上按同一索引切片。
+    let lower = text.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if boundary {
+            if let Some(key) = SENSITIVE_LOG_KEYS
+                .iter()
+                .find(|key| lower_bytes[i..].starts_with(key.as_bytes()))
+            {
+                let j = i + key.len();
+                if let Some(&sep) = bytes.get(j) {
+                    if sep == b'=' || sep == b':' {
+                        out.push_str(&text[cursor..j]);
+                        out.push(sep as char);
+                        let (value_end, replacement) = if sep == b'=' {
+                            let mut end = j + 1;
+                            while end < bytes.len() {
+                                let b = bytes[end];
+                                if b.is_ascii_whitespace()
+                                    || matches!(
+                                        b,
+                                        b'&' | b',' | b';' | b')' | b']' | b'}' | b'<' | b'>'
+                                    )
+                                {
+                                    break;
+                                }
+                                end += 1;
+                            }
+                            (end, "***")
+                        } else {
+                            (bytes.len(), " ***")
+                        };
+                        out.push_str(replacement);
+                        cursor = value_end;
+                        i = value_end;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+/// 敏感键按长到短排列，先匹配完整键名（如 proxy-authorization 先于 authorization）。
+const SENSITIVE_LOG_KEYS: &[&str] = &[
+    "proxy-authorization",
+    "authorization",
+    "set-cookie",
+    "access_token",
+    "refresh_token",
+    "session_id",
+    "qrcode_key",
+    "signature",
+    "sessionid",
+    "password",
+    "cookie",
+    "passwd",
+    "secret",
+    "session",
+    "ticket",
+    "token",
+    "sign",
+    "auth",
+    "sig",
+    "key",
+];
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
 }
 
 fn redact_ffmpeg_tail(text: &str) -> String {
     text.lines()
-        .map(redact_log_line)
+        .map(sanitize_log_line)
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-/// 读取 ffmpeg.log 最后最多 20 行 / 2 KiB，并对其中 URL 参数做脱敏。
+/// 读取 ffmpeg.log 最后最多 20 行 / 2 KiB，并对其中 URL 与凭据做脱敏。
 fn read_ffmpeg_log_tail(path: &Path) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
     if bytes.is_empty() {
@@ -1123,17 +1676,267 @@ async fn playlist_ready(dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// 转封装失败时唯一的现场：把 stderr 落到 每个会话的 ffmpeg.log，随会话清理。
-fn ffmpeg_log(root: &std::path::Path) -> Stdio {
-    let path = root.join("ffmpeg.log");
-    match std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
-        Ok(file) => Stdio::from(file),
-        Err(_) => Stdio::null(),
+#[derive(Clone, Copy)]
+struct StderrLimits {
+    raw_line_bytes: usize,
+    line_bytes: usize,
+    file_bytes: usize,
+    ring_lines: usize,
+    lines_per_sec: usize,
+}
+
+const STDERR_LIMITS: StderrLimits = StderrLimits {
+    raw_line_bytes: STDERR_RAW_LINE_MAX,
+    line_bytes: STDERR_LINE_MAX,
+    file_bytes: STDERR_FILE_MAX,
+    ring_lines: STDERR_RING_LINES,
+    lines_per_sec: STDERR_LINES_PER_SEC,
+};
+
+/// 每秒最多写入/转发行数，防止异常 stderr 刷满磁盘或应用日志。
+struct LineRate {
+    window_start: Instant,
+    written: usize,
+    max: usize,
+}
+
+impl LineRate {
+    fn new(max: usize) -> Self {
+        Self {
+            window_start: Instant::now(),
+            written: 0,
+            max: max.max(1),
+        }
     }
+
+    fn allow(&mut self) -> bool {
+        self.allow_at(Instant::now())
+    }
+
+    fn allow_at(&mut self, now: Instant) -> bool {
+        if now.saturating_duration_since(self.window_start) >= Duration::from_secs(1) {
+            self.window_start = now;
+            self.written = 0;
+        }
+        if self.written >= self.max {
+            return false;
+        }
+        self.written += 1;
+        true
+    }
+}
+
+/// 持续排空 stderr 的脱敏写盘器：先脱敏再落盘与转发；文件达到上限时只保留最近尾行重写。
+struct StderrSink {
+    path: PathBuf,
+    room_id: String,
+    platform: String,
+    limits: StderrLimits,
+    ring_cap: usize,
+    file: Option<tokio::fs::File>,
+    file_bytes: usize,
+    recent: VecDeque<String>,
+    rate: LineRate,
+}
+
+impl StderrSink {
+    fn new(path: PathBuf, room_id: String, platform: String, limits: StderrLimits) -> Self {
+        let line_budget = limits.line_bytes.saturating_add(1).max(1);
+        let ring_cap = limits
+            .ring_lines
+            .max(1)
+            .min((limits.file_bytes / line_budget).max(1));
+        Self {
+            path,
+            room_id,
+            platform,
+            limits,
+            ring_cap,
+            file: None,
+            file_bytes: 0,
+            recent: VecDeque::new(),
+            rate: LineRate::new(limits.lines_per_sec),
+        }
+    }
+
+    async fn line(&mut self, raw: &[u8], overflow: bool) {
+        let text = if overflow {
+            "[stderr 行过长，已省略]".to_string()
+        } else {
+            sanitize_log_text(&String::from_utf8_lossy(raw), self.limits.line_bytes)
+        };
+        let text = text.trim().to_string();
+        if text.is_empty() || !self.rate.allow() {
+            return;
+        }
+        // 仅保留时间（tracing 字段）、平台、用途与关联标识；正文已在落盘前脱敏。
+        tracing::debug!(
+            platform = %self.platform,
+            purpose = "view",
+            room_id = %self.room_id,
+            line = %text,
+            "观看转封装 stderr"
+        );
+        let _ = self.write_line(text).await;
+    }
+
+    async fn write_line(&mut self, text: String) -> bool {
+        let need = text.len() + 1;
+        if need > self.limits.file_bytes {
+            return false;
+        }
+        if self.recent.len() >= self.ring_cap {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(text);
+
+        if self.file_bytes.saturating_add(need) > self.limits.file_bytes {
+            // 达到文件上限：关闭旧句柄，只把最近尾行重写回文件，避免日志无界增长。
+            self.file = None;
+            let mut content = String::new();
+            for line in &self.recent {
+                content.push_str(line);
+                content.push('\n');
+            }
+            if content.len() > self.limits.file_bytes {
+                self.file_bytes = 0;
+                return false;
+            }
+            if tokio::fs::write(&self.path, content.as_bytes())
+                .await
+                .is_err()
+            {
+                self.file_bytes = 0;
+                return false;
+            }
+            self.file_bytes = content.len();
+            match tokio::fs::OpenOptions::new()
+                .append(true)
+                .open(&self.path)
+                .await
+            {
+                Ok(file) => {
+                    self.file = Some(file);
+                    return true;
+                }
+                Err(_) => {
+                    self.file_bytes = 0;
+                    return false;
+                }
+            }
+        }
+
+        if self.file.is_none() {
+            match tokio::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)
+                .await
+            {
+                Ok(file) => {
+                    self.file = Some(file);
+                    self.file_bytes = tokio::fs::metadata(&self.path)
+                        .await
+                        .map(|meta| meta.len() as usize)
+                        .unwrap_or(0);
+                }
+                Err(_) => return false,
+            }
+        }
+        let Some(file) = self.file.as_mut() else {
+            return false;
+        };
+        let mut bytes = Vec::with_capacity(need);
+        bytes.extend_from_slice(
+            self.recent
+                .back()
+                .map(String::as_str)
+                .unwrap_or("")
+                .as_bytes(),
+        );
+        bytes.push(b'\n');
+        if file.write_all(&bytes).await.is_ok() {
+            self.file_bytes = self.file_bytes.saturating_add(need);
+            true
+        } else {
+            self.file = None;
+            self.file_bytes = 0;
+            false
+        }
+    }
+
+    async fn finish(&mut self) {
+        if let Some(file) = self.file.as_mut() {
+            let _ = file.flush().await;
+        }
+    }
+}
+
+/// 持续读取 stderr 管道直到 EOF；单行超长整行省略，不因写盘失败停止排空。
+async fn drain_ffmpeg_stderr<R: AsyncRead + Unpin>(
+    mut reader: R,
+    path: PathBuf,
+    room_id: String,
+    platform: String,
+    limits: StderrLimits,
+) {
+    let mut sink = StderrSink::new(path, room_id, platform, limits);
+    let mut buf = [0u8; 4096];
+    let mut pending: Vec<u8> = Vec::new();
+    let mut overflow = false;
+    loop {
+        let read = match reader.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        let mut start = 0usize;
+        for index in 0..read {
+            if buf[index] != b'\n' {
+                continue;
+            }
+            let segment = &buf[start..index];
+            if overflow || pending.len().saturating_add(segment.len()) > limits.raw_line_bytes {
+                overflow = true;
+                pending.clear();
+            } else {
+                pending.extend_from_slice(segment);
+            }
+            sink.line(&pending, overflow).await;
+            pending.clear();
+            overflow = false;
+            start = index + 1;
+        }
+        if start < read && !overflow {
+            let rest = &buf[start..read];
+            if pending.len().saturating_add(rest.len()) > limits.raw_line_bytes {
+                overflow = true;
+                pending.clear();
+            } else {
+                pending.extend_from_slice(rest);
+            }
+        }
+    }
+    if overflow || !pending.is_empty() {
+        sink.line(&pending, overflow).await;
+    }
+    sink.finish().await;
+}
+
+/// 每个会话的 stderr 用管道交给持续排空任务，脱敏后再落盘到 ffmpeg.log。
+fn spawn_ffmpeg_log(
+    room: &RoomRecord,
+    stderr: Option<tokio::process::ChildStderr>,
+    dir: &Path,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let stderr = stderr?;
+    let path = dir.join("ffmpeg.log");
+    let room_id = room.id.clone();
+    let platform = room.platform.clone();
+    Some(tokio::spawn(async move {
+        drain_ffmpeg_stderr(stderr, path, room_id, platform, STDERR_LIMITS).await;
+    }))
 }
 
 fn actual_qn(candidate: &StreamCandidate) -> u32 {
@@ -1198,23 +2001,11 @@ fn best_in_group(group: &StreamGroup) -> Option<StreamCandidate> {
     best.cloned()
 }
 
+/// `-i` 之后的转封装输出参数。网络输入（URL、请求头、本机中转参数）全部由 MediaInput 提供，
+/// 这里不再读取 candidate.url / candidate.headers。
 fn view_ffmpeg_args(candidate: &StreamCandidate) -> Vec<String> {
     let mut args = Vec::with_capacity(28);
-    let mut headers = String::new();
-    for (name, value) in &candidate.headers {
-        headers.push_str(name);
-        headers.push_str(": ");
-        headers.push_str(value);
-        headers.push_str("\r\n");
-    }
-    if !headers.is_empty() {
-        args.push("-headers".into());
-        args.push(headers);
-    }
-
     args.extend([
-        "-i".into(),
-        candidate.url.clone().unwrap_or_default(),
         "-map".into(),
         "0:v:0".into(),
         "-map".into(),
@@ -1556,5 +2347,457 @@ mod tests {
         std::fs::write(&empty, b"").unwrap();
         assert!(read_ffmpeg_log_tail(&empty).is_none());
         assert!(read_ffmpeg_log_tail(&dir.path().join("missing.log")).is_none());
+    }
+
+    #[test]
+    fn early_exit_uses_input_failure_before_generic_ffmpeg_code() {
+        for (input, controlled, early, retry) in [
+            (None, true, true, true),
+            (None, false, true, false),
+            (None, true, false, false),
+            (Some("media_upstream"), true, true, true),
+            (Some("proxy_config"), true, true, false),
+            (Some("proxy_unavailable"), true, true, false),
+            (Some("media_tls"), true, true, false),
+        ] {
+            let mut failure = RoundFailure::from_error(&AppError::Ffmpeg("exit".into()));
+            assert_eq!(
+                failure.start_candidate_failure(input, controlled, early),
+                retry
+            );
+            if input.is_some() {
+                assert_eq!(failure.code, input);
+            }
+        }
+    }
+
+    #[test]
+    fn proxy_failure_codes_select_bounded_network_or_timerless_repair() {
+        assert_eq!(
+            wait_mode_for(Some("proxy_config")),
+            WaitMode::Repair,
+            "配置错误暂停等待修复"
+        );
+        assert_eq!(
+            wait_mode_for(Some("proxy_restricted")),
+            WaitMode::Repair,
+            "明确目标限制暂停等待修复"
+        );
+        for code in ["proxy_unavailable", "proxy_retry", "proxy_stale"] {
+            assert_eq!(wait_mode_for(Some(code)), WaitMode::Network, "{code}");
+            assert!(is_proxy_error(Some(code)), "{code}");
+        }
+        for code in ["media_incompatible", "ffmpeg_failed", "stream_interrupted"] {
+            assert_eq!(wait_mode_for(Some(code)), WaitMode::Backoff, "{code}");
+            assert!(!is_proxy_error(Some(code)), "{code}");
+        }
+        assert_eq!(wait_mode_for(None), WaitMode::Backoff);
+        assert!(!is_proxy_error(None));
+
+        assert!(is_rebuildable(Some("proxy_retry")));
+        assert!(is_rebuildable(Some("proxy_stale")));
+        for code in [
+            Some("proxy_unavailable"),
+            Some("proxy_config"),
+            Some("proxy_restricted"),
+            Some("media_incompatible"),
+            Some("ffmpeg_failed"),
+            None,
+        ] {
+            assert!(!is_rebuildable(code), "{code:?} 不应本轮立即换线");
+        }
+        assert!(is_proxy_error(Some("proxy_config")));
+        assert!(is_proxy_error(Some("proxy_restricted")));
+        assert!(is_proxy_error(Some("proxy_unavailable")));
+
+        // 一轮只允许一次安全换线：首次可重建故障可换，同一轮第二次失败按本轮失败计数。
+        assert!(should_switch_round(Some("proxy_retry"), false));
+        assert!(should_switch_round(Some("proxy_stale"), false));
+        assert!(!should_switch_round(Some("proxy_retry"), true));
+        assert!(!should_switch_round(Some("proxy_stale"), true));
+        assert!(!should_switch_round(Some("proxy_unavailable"), false));
+        assert!(!should_switch_round(Some("proxy_config"), false));
+        assert!(!should_switch_round(Some("proxy_restricted"), false));
+        assert!(!should_switch_round(Some("media_incompatible"), false));
+        assert!(!should_switch_round(None, false));
+    }
+
+    #[test]
+    fn repair_wait_has_no_timer_or_attempt_exhaustion() {
+        let mut state = SlotState::new(10000);
+        state.generation = 1;
+        state.alive = true;
+        assert!(state.publish_failure_detailed(
+            1,
+            1,
+            Some("proxy_config"),
+            "代理配置错误，请修复",
+            WaitMode::Repair
+        ));
+        assert_eq!(state.status, "reconnecting");
+        assert_eq!(state.waiting_reason.as_deref(), Some(WAITING_REPAIR));
+        assert_eq!(state.error_code.as_deref(), Some("proxy_config"));
+        assert!(state.retry_at.is_none(), "配置错误不能有周期重试定时");
+        assert!(state.alive);
+        // 即使此前失败次数已超过上限，修复等待也保持暂停，等待配置/重检唤醒。
+        assert!(state.publish_failure_detailed(
+            1,
+            MAX_RETRIES + 3,
+            Some("proxy_restricted"),
+            "受限目标等待处理",
+            WaitMode::Repair
+        ));
+        assert!(state.alive);
+        assert_eq!(state.status, "reconnecting");
+        assert_eq!(state.waiting_reason.as_deref(), Some(WAITING_REPAIR));
+        assert_eq!(state.error_code.as_deref(), Some("proxy_restricted"));
+        assert!(state.retry_at.is_none());
+
+        let info = state.info(0, "room");
+        assert_eq!(info.error_code.as_deref(), Some("proxy_restricted"));
+        assert_eq!(info.waiting_reason.as_deref(), Some(WAITING_REPAIR));
+        assert!(info.retry_at.is_none());
+    }
+
+    #[test]
+    fn network_wait_is_bounded_and_terminal_slot_does_not_revive() {
+        let mut state = SlotState::new(10000);
+        state.generation = 3;
+        state.alive = true;
+        let mut tracker = RetryTracker::default();
+        assert!(!tracker.enter_round(3), "新代次首轮使用 fresh=false");
+        assert!(state.publish_failure_detailed(
+            3,
+            tracker.note_failure(),
+            Some("proxy_unavailable"),
+            "双路不可用",
+            WaitMode::Network
+        ));
+        assert_eq!(state.status, "reconnecting");
+        assert_eq!(state.waiting_reason.as_deref(), Some(WAITING_NETWORK));
+        assert_eq!(state.error_code.as_deref(), Some("proxy_unavailable"));
+        assert!(state.retry_at.is_some());
+        assert!(state.alive);
+
+        // 订阅提前唤醒：fresh=true 但次数保留，不重置预算。
+        assert!(tracker.enter_round(3));
+        assert_eq!(tracker.attempts(), 1);
+        let mut attempts = 1;
+        while tracker.attempts() <= MAX_RETRIES {
+            attempts = tracker.note_failure();
+            assert!(state.publish_failure_detailed(
+                3,
+                attempts,
+                Some("proxy_unavailable"),
+                "双路不可用",
+                WaitMode::Network
+            ));
+            if attempts > MAX_RETRIES {
+                break;
+            }
+            assert!(state.alive, "上限内保持等待网络");
+            assert_eq!(state.status, "reconnecting");
+            assert_eq!(state.waiting_reason.as_deref(), Some(WAITING_NETWORK));
+        }
+        assert_eq!(attempts, MAX_RETRIES + 1);
+        assert!(!state.alive, "耗尽后进入手动重试终态");
+        assert_eq!(state.status, "error");
+        assert!(state.waiting_reason.is_none());
+        assert!(state.retry_at.is_none());
+        assert_eq!(state.error_code.as_deref(), Some("proxy_unavailable"));
+
+        // 终态后的迟到回包或订阅唤醒不能把槽位复活。
+        assert!(!state.publish_failure_detailed(
+            3,
+            1,
+            Some("proxy_unavailable"),
+            "迟到回包",
+            WaitMode::Network
+        ));
+        assert!(!state.alive);
+        assert_eq!(state.error_code.as_deref(), Some("proxy_unavailable"));
+        assert_eq!(state.status, "error");
+
+        // 只有显式重试/换代才能重新占用监督器。
+        assert!(state.claim_supervisor());
+        state.generation = 2;
+        assert!(!state.publish_failure_detailed(
+            3,
+            1,
+            Some("proxy_unavailable"),
+            "旧代次",
+            WaitMode::Network
+        ));
+        assert_eq!(state.error_code.as_deref(), Some("proxy_unavailable"));
+    }
+
+    #[test]
+    fn retry_tracker_only_resets_on_generation_change_or_ready() {
+        let mut tracker = RetryTracker::default();
+        assert!(!tracker.enter_round(7), "同代初次取流 fresh=false");
+        assert_eq!(tracker.note_failure(), 1);
+        assert!(tracker.enter_round(7), "同代重取 fresh=true");
+        assert_eq!(tracker.attempts(), 1, "同代唤醒/重取不重置次数");
+        assert_eq!(tracker.note_failure(), 2);
+        assert!(!tracker.enter_round(8), "换代后 fresh=false");
+        assert_eq!(tracker.attempts(), 0, "换代清零次数");
+        assert_eq!(tracker.note_failure(), 1);
+        assert!(tracker.enter_round(8));
+        tracker.note_ready();
+        assert_eq!(tracker.attempts(), 0, "确认起播后才清零次数");
+        assert!(tracker.enter_round(8));
+        assert_eq!(tracker.attempts(), 0);
+    }
+
+    #[test]
+    fn revive_clears_stale_error_code_and_waiting_reason() {
+        let mut dead = SlotState::new(10000);
+        dead.alive = false;
+        dead.closed = false;
+        dead.generation = 4;
+        dead.status = "reconnecting".into();
+        dead.error_code = Some("proxy_unavailable".into());
+        dead.waiting_reason = Some(WAITING_NETWORK.into());
+        dead.retry_at = Some(123);
+        assert!(prepare_same_room_replace(&mut dead));
+        assert_eq!(dead.generation, 5);
+        assert_eq!(dead.status, "starting");
+        assert!(dead.error_code.is_none());
+        assert!(dead.waiting_reason.is_none());
+        assert!(dead.retry_at.is_none());
+
+        let mut state = SlotState::new(10000);
+        state.preferred_line = Some("line-a".into());
+        state.alive = true;
+        state.error_code = Some("proxy_config".into());
+        state.waiting_reason = Some(WAITING_REPAIR.into());
+        assert_eq!(prepare_line_update(&mut state, Some("line-a".into())), None);
+        assert_eq!(state.error_code.as_deref(), Some("proxy_config"));
+        assert_eq!(state.waiting_reason.as_deref(), Some(WAITING_REPAIR));
+        // 活槽同线路不重启；换线路重启并清理等待信息。
+        assert_eq!(
+            prepare_line_update(&mut state, Some("line-b".into())),
+            Some(false)
+        );
+        assert!(state.error_code.is_none());
+        assert!(state.waiting_reason.is_none());
+        assert_eq!(state.status, "starting");
+
+        state.alive = false;
+        state.error_code = Some("proxy_unavailable".into());
+        state.waiting_reason = Some(WAITING_NETWORK.into());
+        assert_eq!(
+            prepare_line_update(&mut state, Some("line-b".into())),
+            Some(true)
+        );
+        assert!(state.error_code.is_none());
+        assert!(state.waiting_reason.is_none());
+    }
+
+    #[test]
+    fn round_failure_prefers_structured_platform_code_and_redacts_message() {
+        let err = AppError::Platform {
+            code: "proxy_restricted",
+            message: "GET https://cdn.example.com/live.flv?token=SECRET failed".into(),
+        };
+        let failure = RoundFailure::from_error(&err);
+        assert_eq!(failure.code, Some("proxy_restricted"));
+        assert!(!failure.message.contains("SECRET"), "{}", failure.message);
+        assert_eq!(wait_mode_for(failure.code), WaitMode::Repair);
+
+        let missing = RoundFailure::from_error(&AppError::FfmpegMissing);
+        assert_eq!(missing.code, Some("ffmpeg_missing"));
+        assert!(is_rebuildable(RoundFailure::stale().code));
+        assert_eq!(RoundFailure::stale().code, Some("proxy_stale"));
+        assert!(!is_rebuildable(RoundFailure::interrupted().code));
+    }
+
+    #[test]
+    fn ffmpeg_output_args_do_not_embed_candidate_url_or_headers() {
+        let mut item = candidate(StreamFormat::Flv, Codec::H264, 10000);
+        item.url = Some("https://cdn.example.com/live.flv?token=SHOULD_NOT_LEAK".into());
+        item.headers
+            .insert("Cookie".into(), "SESSDATA=SHOULD_NOT_LEAK".into());
+        let args = view_ffmpeg_args(&item);
+        let joined = args.join(" ");
+        assert!(!joined.contains("SHOULD_NOT_LEAK"), "{joined}");
+        assert!(!args.iter().any(|arg| arg == "-i"));
+        assert!(!args.iter().any(|arg| arg == "-headers"));
+        assert!(!args.iter().any(|arg| arg == "-http_proxy"));
+        assert!(joined.contains("-f hls"));
+        assert_eq!(args.first().map(String::as_str), Some("-map"));
+    }
+
+    #[test]
+    fn log_sanitizer_redacts_headers_query_tokens_and_controls() {
+        let header = "Set-Cookie: SESSDATA=SECRET_COOKIE; bili_jct=SECRET_CSRF";
+        let clean = sanitize_log_line(header);
+        assert!(
+            !clean.contains("SECRET_COOKIE") && !clean.contains("SECRET_CSRF"),
+            "{clean}"
+        );
+        assert!(clean.contains("Set-Cookie:"), "{clean}");
+
+        let auth = sanitize_log_line("Proxy-Authorization: Basic SECRET_BASIC");
+        assert!(!auth.contains("SECRET_BASIC"), "{auth}");
+        assert!(auth.contains("Proxy-Authorization:"), "{auth}");
+
+        let request = sanitize_log_line(
+            "[http @ 0x1] request: GET /live/abc.flv?token=SECRET_TOKEN&sign=SECRET_SIGN&deadline=99 HTTP/1.1",
+        );
+        assert!(
+            !request.contains("SECRET_TOKEN") && !request.contains("SECRET_SIGN"),
+            "{request}"
+        );
+        assert!(request.contains("token=***"), "{request}");
+        assert!(request.contains("sign=***"), "{request}");
+        assert!(
+            request.contains("request: GET"),
+            "保留排障需要的请求行：{request}"
+        );
+
+        let url = sanitize_log_line(
+            "error opening https://cdn.example.com/live.flv?token=SECRET_URL&sig=SECRET_SIG",
+        );
+        assert!(
+            !url.contains("SECRET_URL") && !url.contains("SECRET_SIG"),
+            "{url}"
+        );
+        assert!(url.contains("token=***"), "{url}");
+
+        let local = sanitize_log_line(
+            "open 'http://127.0.0.1:5555/s/0123456789abcdef0123456789abcdef/sess/index.m3u8' failed",
+        );
+        assert!(
+            !local.contains("0123456789abcdef0123456789abcdef"),
+            "{local}"
+        );
+        assert!(local.contains("/s/***/sess/index.m3u8"), "{local}");
+
+        let controlled = sanitize_log_line("bad\u{1b}[31m\r\nline\u{7}");
+        assert!(!controlled.chars().any(char::is_control), "{controlled:?}");
+        let long = format!("prefix {} suffix", "x".repeat(4096));
+        let bounded = sanitize_log_text(&long, 64);
+        assert!(bounded.len() <= 64, "{}", bounded.len());
+        // 脱敏结果再次过滤不改变内容。
+        assert_eq!(sanitize_log_line(&bounded), bounded);
+        assert!(!sanitize_log_line(&url).contains("SECRET"));
+    }
+
+    #[test]
+    fn line_rate_limits_writes_per_window() {
+        let mut rate = LineRate::new(2);
+        let start = rate.window_start;
+        assert!(rate.allow_at(start));
+        assert!(rate.allow_at(start));
+        assert!(
+            !rate.allow_at(start),
+            "同一秒窗口内超出行数应丢弃但仍继续读管道"
+        );
+        assert!(rate.allow_at(start + Duration::from_secs(1)));
+        assert!(rate.allow_at(start + Duration::from_secs(1)));
+        assert!(!rate.allow_at(start + Duration::from_millis(1900)));
+        assert!(rate.allow_at(start + Duration::from_secs(2)));
+    }
+
+    const TEST_LOG_LIMITS: StderrLimits = StderrLimits {
+        raw_line_bytes: 96,
+        line_bytes: 64,
+        file_bytes: 120,
+        ring_lines: 2,
+        lines_per_sec: 1000,
+    };
+
+    #[tokio::test]
+    async fn stderr_drain_redacts_before_disk_and_bounds_file_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ffmpeg.log");
+        let mut body = String::new();
+        for index in 0..12 {
+            body.push_str(&format!(
+                "line {index} Cookie: SESSDATA=SECRET_COOKIE_{index}\n"
+            ));
+        }
+        body.push_str(
+            "open http://127.0.0.1:9999/s/0123456789abcdef0123456789abcdef/s/index.m3u8?token=SECRET_TOKEN\n",
+        );
+        // 超长无换行刷屏：必须持续排空、整行省略，不能无限缓存。
+        body.push_str(&"A".repeat(4000));
+        body.push('\n');
+        body.push_str("final line after flood\n");
+
+        drain_ffmpeg_stderr(
+            body.as_bytes(),
+            path.clone(),
+            "room-1".into(),
+            "bilibili".into(),
+            TEST_LOG_LIMITS,
+        )
+        .await;
+
+        let written = std::fs::read_to_string(&path).expect("应写出脱敏日志");
+        let bytes = std::fs::metadata(&path).unwrap().len() as usize;
+        assert!(
+            bytes > 0 && bytes <= TEST_LOG_LIMITS.file_bytes,
+            "日志大小必须有界：{bytes}"
+        );
+        assert!(!written.contains("SECRET_COOKIE"), "{written}");
+        assert!(!written.contains("SECRET_TOKEN"), "{written}");
+        assert!(
+            !written.contains("0123456789abcdef0123456789abcdef"),
+            "{written}"
+        );
+        assert!(
+            !written.contains("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+            "超长行不能整段落盘"
+        );
+        assert!(written.contains("final line after flood"), "{written}");
+    }
+
+    #[tokio::test]
+    async fn stderr_drain_keeps_draining_when_log_disk_write_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing-subdir").join("ffmpeg.log");
+        let body = "first failure line\nsecond failure line\nthird failure line\n";
+        // 写盘路径不可用也必须读完并正常返回。
+        drain_ffmpeg_stderr(
+            body.as_bytes(),
+            path.clone(),
+            "room-2".into(),
+            "douyu".into(),
+            TEST_LOG_LIMITS,
+        )
+        .await;
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn stderr_drain_handles_long_line_without_newline_and_empty_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ffmpeg.log");
+        let long = "B".repeat(5000);
+        drain_ffmpeg_stderr(
+            long.as_bytes(),
+            path.clone(),
+            "room-3".into(),
+            "douyin".into(),
+            TEST_LOG_LIMITS,
+        )
+        .await;
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(!written.contains("BBBBBBBB"), "{written}");
+        assert!(!written.trim().is_empty());
+
+        let empty_path = dir.path().join("empty.log");
+        let empty: &[u8] = b"";
+        drain_ffmpeg_stderr(
+            empty,
+            empty_path.clone(),
+            "room-4".into(),
+            "huya".into(),
+            TEST_LOG_LIMITS,
+        )
+        .await;
+        assert!(!empty_path.exists());
     }
 }

@@ -19,10 +19,13 @@ use crate::view::ViewManager;
 
 pub struct AppState {
     pub info: AppInfo,
-    #[cfg(debug_assertions)]
+    /// 回环播放服务；正式版也持有，供受限图片路由复用。
     pub server: Arc<StreamServer>,
     #[cfg(debug_assertions)]
     pub cache_root: PathBuf,
+    /// 分平台代理管理器；与 `proxy::manager()` 静态入口指向同一实例。
+    #[allow(dead_code)]
+    pub proxy: Arc<crate::proxy::ProxyManager>,
     _isolated_cache: Option<tempfile::TempDir>,
     #[allow(dead_code)]
     pub media_root: PathBuf,
@@ -146,6 +149,11 @@ impl AppState {
         let mut settings = crate::settings::load(&db);
         // 后续错误序列化、系统通知都按这个语言输出。
         crate::i18n::set_preference(&settings.language);
+        // 代理必须在账号维护、监控等任何联网任务之前读取配置与暂停记录并发布初始快照；
+        // 配置读取异常由 ProxyConfig.error 表达，不阻断本地界面与修复入口。
+        let proxy_config = crate::proxy::config::load(&db);
+        crate::settings::note_proxy_config_applied(&proxy_config);
+        let proxy = crate::proxy::init(app.clone(), db.clone(), proxy_config);
         db.locate_legacy_media(
             std::path::Path::new(&settings.media_root),
             db.get_setting(crate::settings::KEY_MEDIA_ROOT)?
@@ -441,10 +449,10 @@ impl AppState {
 
         Ok(Self {
             info,
-            #[cfg(debug_assertions)]
             server,
             #[cfg(debug_assertions)]
             cache_root: cache_root.join("streams"),
+            proxy,
             _isolated_cache: isolated_cache,
             media_root,
             db,

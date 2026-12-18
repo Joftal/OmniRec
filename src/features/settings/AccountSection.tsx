@@ -39,6 +39,7 @@ import {
 } from "../../components/ui/PlatformBadge";
 import { useNotify } from "../../lib/notify";
 import { addBusyKey, removeBusyKey } from "../../lib/busySet";
+import { useProxyRuntime } from "../../lib/proxy";
 
 type Platform = "bilibili" | "douyu" | "huya" | "douyin";
 type FilterKey = "all" | "connected" | "expired" | "disconnected";
@@ -121,7 +122,12 @@ const REFRESH_OUTCOME_KEY: Record<string, string> = {
   not_refreshable: "account.refreshOutcome.notRefreshable",
   discarded: "account.refreshOutcome.discarded",
   key_stale: "account.refreshOutcome.keyStale",
+  unconfirmed: "account.refreshOutcome.unconfirmed",
 };
+
+type QrWaitReason = "proxy_unavailable" | "proxy_repair";
+type ProxyPauseReason = "unavailable" | "repair";
+type ProxyRuntimeSnapshot = ReturnType<typeof useProxyRuntime>;
 
 type QrState = {
   platform: Platform;
@@ -130,7 +136,90 @@ type QrState = {
   error: string | null;
   /** 失效时刻（绝对毫秒）；每次轮询用服务端剩余秒数重新对齐。 */
   expiresAt: number;
+  /** 代理阻断时暂停轮询；恢复后只在窗口可见、未过期且操作身份未变时续查。 */
+  waitReason: QrWaitReason | null;
+  waitRevision: number | null;
 };
+
+function errorCode(err: unknown): string | null {
+  if (err && typeof err === "object" && "code" in err) {
+    const code = (err as { code?: unknown }).code;
+    return typeof code === "string" ? code : null;
+  }
+  return null;
+}
+
+function proxyWaitReasonFromError(err: unknown): QrWaitReason | null {
+  const code = errorCode(err);
+  if (code === "proxy_unavailable") return "proxy_unavailable";
+  if (code === "proxy_config" || code === "proxy_restricted") return "proxy_repair";
+  return null;
+}
+
+type AccountErrorContext = "qrStart" | "login";
+
+/** 账号类错误按结构化 code 选择面向用户的 i18n 文案，不改写原始错误对象。 */
+function accountErrorMessage(
+  err: unknown,
+  translate: (key: string) => string,
+  context: AccountErrorContext,
+): string {
+  const code = errorCode(err);
+  const proxyClass = Boolean(code && code.startsWith("proxy_"));
+  if (code === "proxy_config") {
+    return translate(context === "qrStart" ? "account.qrStartProxyRepair" : "account.proxyRepair");
+  }
+  if (code === "proxy_restricted") {
+    return translate(
+      context === "qrStart" ? "account.qrStartProxyRestricted" : "account.proxyRestricted",
+    );
+  }
+  if (code === "proxy_unavailable") {
+    return translate(
+      context === "qrStart" ? "account.qrStartProxyUnavailable" : "account.proxyUnavailable",
+    );
+  }
+  if (code === "proxy_stale" || code === "proxy_unknown") {
+    return translate("account.proxyInterrupted");
+  }
+  if (code === "network") {
+    return translate("account.networkRetry");
+  }
+  if (proxyClass) {
+    return translate("account.proxyInterrupted");
+  }
+  return describeError(err);
+}
+
+function isProxyClassError(err: unknown): boolean {
+  const code = errorCode(err);
+  return Boolean(code && code.startsWith("proxy_"));
+}
+
+/** 账号用途在双路受阻、等待修复或目标受限时不发扫码轮询。 */
+function accountProxyPause(
+  runtime: ProxyRuntimeSnapshot,
+  platform: Platform,
+): ProxyPauseReason | null {
+  if (!runtime) return null;
+  if (!runtime.enabled) return null;
+  const entry = (runtime.entries ?? []).find(
+    (item) => item.platform === platform && item.purpose === "account",
+  );
+  if (entry?.state === "unavailable") return "unavailable";
+  if (entry?.state === "config_error" || entry?.state === "restricted") return "repair";
+  if (
+    runtime.error === "storage" ||
+    runtime.error === "unreadable" ||
+    runtime.error === "invalid_scope"
+  ) {
+    return "repair";
+  }
+  if (runtime.error === "invalid_address" && (runtime.platforms ?? []).includes(platform)) {
+    return "repair";
+  }
+  return null;
+}
 
 function isRefreshWarning(status: RefreshStatus): boolean {
   return (
@@ -138,13 +227,16 @@ function isRefreshWarning(status: RefreshStatus): boolean {
     status.outcome === "failed" ||
     status.outcome === "confirm_failed" ||
     status.outcome === "not_refreshable" ||
-    status.outcome === "discarded"
+    status.outcome === "discarded" ||
+    status.outcome === "unconfirmed"
   );
 }
 
 export default function AccountSection() {
   const { t, i18n } = useTranslation();
   const notify = useNotify();
+  const proxyRuntime = useProxyRuntime();
+  const proxyRevision = proxyRuntime?.revision ?? null;
 
   const [items, setItems] = useState<CredentialInfo[] | null>(null);
   const [filter, setFilter] = useState<FilterKey>("all");
@@ -174,6 +266,8 @@ export default function AccountSection() {
   const activeTicket = useRef<{ platform: Platform; key: string } | null>(null);
   const checkingSetRef = useRef<Set<Platform>>(new Set());
   const checkingAllRef = useRef(false);
+  const proxyRevisionRef = useRef<number | null>(null);
+  proxyRevisionRef.current = proxyRevision;
 
   // 组件卸载时递增 qrSeq，使仍在途的 qrStart() 返回后自动释放后端 session 并丢弃状态更新。
   useEffect(() => {
@@ -286,18 +380,24 @@ export default function AccountSection() {
           poll: null,
           error: null,
           expiresAt: Date.now() + Math.max(1, ticket.expiresIn) * 1000,
+          waitReason: null,
+          waitRevision: null,
         });
       } catch (err) {
         if (seq === qrSeq.current) {
-          const message = describeError(err);
+          // 首次未取得二维码就没有可继续轮询的票据：清空扫码态，仅保留可读错误与手动重试入口。
+          activeTicket.current = null;
+          setQr(null);
+          const message = accountErrorMessage(err, t, "qrStart");
           setQrStartError(message);
-          notify.error(err);
+          // 代理类错误已由弹窗内行内提示说明修复方式，避免再弹重复 Toast。
+          if (!isProxyClassError(err)) notify.error(message);
         }
       } finally {
         if (seq === qrSeq.current) setQrLoading(false);
       }
     },
-    [cancelPlatformQr, notify],
+    [cancelPlatformQr, notify, t],
   );
 
   const openAuthModal = useCallback(
@@ -364,7 +464,7 @@ export default function AccountSection() {
           else notify.success(msg);
         }
       } catch (err) {
-        if (!silent) notify.error(err);
+        if (!silent) notify.error(accountErrorMessage(err, t, "login"));
         await load();
       } finally {
         checkingSetRef.current.delete(platform);
@@ -433,7 +533,7 @@ export default function AccountSection() {
         notify.success(t("account.savedAs", { name: saved.accountName }));
         await load();
       } catch (err) {
-        if (cookieSeq.current === seq) notify.error(err);
+        if (cookieSeq.current === seq) notify.error(accountErrorMessage(err, t, "login"));
       } finally {
         if (cookieSeq.current === seq) setSavingCookie(false);
       }
@@ -454,7 +554,7 @@ export default function AccountSection() {
         notify.success(t("account.loggedOut"));
         await load();
       } catch (err) {
-        notify.error(err);
+        notify.error(accountErrorMessage(err, t, "login"));
       } finally {
         setLoggingOut((prev) => removeBusyKey(prev, platform));
       }
@@ -492,19 +592,46 @@ export default function AccountSection() {
   }, [cancelPlatformQr, qr?.platform, qr?.ticket.qrcodeKey]);
 
   const qrState = qr?.poll?.state ?? "pending";
-  const qrMessage =
-    qrStartError ??
-    qr?.error ??
-    (qr ? (qr.poll ? qr.poll.message : t("account.qrWaiting")) : t("account.qrWaiting"));
+  // 等待期间保留原轮询状态和倒计时，仅暂停定时器；结果不明（error）直接停表等用户重新扫码。
+  const proxyPause = qr ? accountProxyPause(proxyRuntime, qr.platform) : null;
   const counting = Boolean(qr) && (qrState === "pending" || qrState === "scanned");
   const secondsLeft = useSecondsLeft(counting ? qr?.expiresAt : null);
+  const effectiveWaitReason: QrWaitReason | null = !counting
+    ? null
+    : proxyPause === "unavailable"
+      ? "proxy_unavailable"
+      : proxyPause === "repair"
+        ? "proxy_repair"
+        : (qr?.waitReason ?? null);
+  const proxyWaiting = Boolean(effectiveWaitReason);
+  const activeOperation =
+    Boolean(qr) &&
+    activeTicket.current?.platform === qr?.platform &&
+    activeTicket.current?.key === qr?.ticket.qrcodeKey;
+  const waitMessage =
+    effectiveWaitReason === "proxy_unavailable"
+      ? t("account.qrPausedUnavailable")
+      : t("account.qrPausedRepair");
+  const qrMessage =
+    qrStartError ??
+    (proxyWaiting
+      ? waitMessage
+      : (qr?.error ??
+        (qr ? (qr.poll ? qr.poll.message : t("account.qrWaiting")) : t("account.qrWaiting"))));
 
   // 本地先到点就先判失效，并释放后端扫码 session。
   useEffect(() => {
-    if (!counting || secondsLeft === null || secondsLeft > 0) return;
-    if (qr) cancelPlatformQr(qr.platform, qr.ticket.qrcodeKey);
+    if (!qr || !counting) return;
+    const expired =
+      (secondsLeft !== null && secondsLeft <= 0) ||
+      (windowVisible && Date.now() >= qr.expiresAt);
+    if (!expired) return;
+    cancelPlatformQr(qr.platform, qr.ticket.qrcodeKey);
     setQr((current) =>
-      current && !current.poll?.state?.startsWith("expired")
+      current &&
+      current.platform === qr.platform &&
+      current.ticket.qrcodeKey === qr.ticket.qrcodeKey &&
+      !current.poll?.state?.startsWith("expired")
         ? {
             ...current,
             poll: {
@@ -513,13 +640,48 @@ export default function AccountSection() {
               expiresIn: 0,
               credential: null,
             },
+            error: null,
+            waitReason: null,
+            waitRevision: null,
           }
         : current,
     );
-  }, [cancelPlatformQr, counting, qr, secondsLeft, t]);
+  }, [cancelPlatformQr, counting, qr, secondsLeft, t, windowVisible]);
 
-  // 扫码期间每 1.6 秒轮询一次；pending <-> scanned 切换时不重建定时器，confirmed/expired/error 后停表。
-  const qrPollingActive = counting && windowVisible;
+  // 恢复查询前核对：窗口可见、二维码未过期、操作身份仍是当前票据，且代理状态已更新。
+  useEffect(() => {
+    if (!qr || !counting || !qr.waitReason) return;
+    if (!windowVisible || proxyPause) return;
+    if (Date.now() >= qr.expiresAt) return;
+    if (secondsLeft !== null && secondsLeft <= 0) return;
+    if (!activeOperation) return;
+    if (proxyRevision === null || qr.waitRevision === proxyRevision) return;
+    setQr((current) =>
+      current &&
+      current.platform === qr.platform &&
+      current.ticket.qrcodeKey === qr.ticket.qrcodeKey &&
+      current.waitReason
+        ? { ...current, waitReason: null, waitRevision: null }
+        : current,
+    );
+  }, [
+    activeOperation,
+    counting,
+    proxyPause,
+    proxyRevision,
+    qr,
+    secondsLeft,
+    windowVisible,
+  ]);
+
+  // 扫码期间每 1.6 秒轮询一次；隐藏窗口、双路受阻/等待修复或终态时停表。
+  const qrPollingActive =
+    counting &&
+    windowVisible &&
+    !proxyWaiting &&
+    activeOperation &&
+    (secondsLeft === null || secondsLeft > 0) &&
+    (!qr || Date.now() < qr.expiresAt);
   useEffect(() => {
     if (!qrPollingActive || !qr) return;
     const pollFn = SPEC_MAP[qr.platform]?.qrPoll;
@@ -531,7 +693,14 @@ export default function AccountSection() {
     let inFlight = false;
     const timer = window.setInterval(async () => {
       if (cancelled || inFlight) return;
+      if (
+        activeTicket.current?.platform !== activePlatform ||
+        activeTicket.current?.key !== activeKey
+      ) {
+        return;
+      }
       inFlight = true;
+      const sentRevision = proxyRevisionRef.current;
       try {
         const poll = await pollFn(activeKey);
         if (cancelled) return;
@@ -541,6 +710,8 @@ export default function AccountSection() {
                 ...current,
                 poll,
                 error: null,
+                waitReason: null,
+                waitRevision: null,
                 expiresAt:
                   poll.expiresIn > 0
                     ? Date.now() + poll.expiresIn * 1000
@@ -558,11 +729,25 @@ export default function AccountSection() {
         }
       } catch (err) {
         if (cancelled) return;
-        setQr((current) =>
-          current && current.platform === activePlatform && current.ticket.qrcodeKey === activeKey
-            ? { ...current, error: describeError(err) }
-            : current,
-        );
+        const pauseReason = proxyWaitReasonFromError(err);
+        setQr((current) => {
+          if (
+            !current ||
+            current.platform !== activePlatform ||
+            current.ticket.qrcodeKey !== activeKey
+          ) {
+            return current;
+          }
+          if (pauseReason) {
+            return {
+              ...current,
+              error: null,
+              waitReason: pauseReason,
+              waitRevision: sentRevision,
+            };
+          }
+          return { ...current, error: accountErrorMessage(err, t, "login") };
+        });
       } finally {
         inFlight = false;
       }
@@ -571,7 +756,16 @@ export default function AccountSection() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [closeAuthModal, load, notify, qr?.platform, qr?.ticket.qrcodeKey, qrPollingActive]);
+  }, [
+    activeOperation,
+    closeAuthModal,
+    load,
+    notify,
+    qr?.platform,
+    qr?.ticket.qrcodeKey,
+    qrPollingActive,
+    t,
+  ]);
 
   // 统计数量与筛选列表
   const stats = useMemo(() => {
@@ -1043,16 +1237,18 @@ export default function AccountSection() {
                     <p
                       className={cx(
                         "text-body font-medium",
-                        qrState === "scanned"
-                          ? "text-accent-text"
-                          : qrStartError || qrState === "expired" || qrState === "error" || qr?.error
-                            ? "text-rec"
-                            : "text-ink",
+                        proxyWaiting
+                          ? "text-warn"
+                          : qrState === "scanned"
+                            ? "text-accent-text"
+                            : qrStartError || qrState === "expired" || qrState === "error" || qr?.error
+                              ? "text-rec"
+                              : "text-ink",
                       )}
                     >
                       {qrLoading
                         ? t("account.qrWaiting")
-                        : qrStartError || qr?.poll || qr?.error
+                        : qrStartError || proxyWaiting || qr?.poll || qr?.error
                           ? qrMessage
                           : t(modalSpec.qrTitleKey ?? "account.qrTitle")}
                     </p>
@@ -1074,6 +1270,7 @@ export default function AccountSection() {
                   </div>
 
                   {qrStartError ||
+                  proxyWaiting ||
                   qrState === "expired" ||
                   qrState === "error" ||
                   qr?.error ||

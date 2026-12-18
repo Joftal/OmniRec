@@ -46,7 +46,7 @@ pnpm check:i18n
 pnpm check:docs
 pnpm check:design:strict
 pnpm build
-node --test scripts/ci/release-regression.test.mjs scripts/watch-layout.test.mjs scripts/ui-regression.test.mjs
+node --test scripts/ci/release-regression.test.mjs scripts/watch-layout.test.mjs scripts/ui-regression.test.mjs scripts/proxy-*.test.mjs
 
 for manifest in src-tauri/Cargo.toml src-tauri/ipc-types/Cargo.toml src-tauri/installer-win/Cargo.toml; do
   step "Rust $manifest"

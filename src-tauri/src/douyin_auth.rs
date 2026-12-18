@@ -23,6 +23,7 @@ use crate::account::Account;
 use crate::credential;
 use crate::db::{now_ts, CredentialRow, Db};
 use crate::error::AppError;
+use crate::proxy::Purpose;
 
 const HOME: &str = "https://live.douyin.com/";
 const PROFILE: &str = "https://www.douyin.com/aweme/v1/web/user/profile/self/?device_platform=webapp&aid=6383&channel=channel_pc_web&publish_video_strategy_type=2&source=channel_pc_web";
@@ -62,16 +63,20 @@ enum RefreshOutcome {
     Discarded,
 }
 
-fn dy_client() -> &'static reqwest::Client {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .user_agent(crate::platform::http::USER_AGENT)
-            .timeout(Duration::from_secs(15))
-            .gzip(true)
-            .build()
-            .expect("构建抖音 HTTP 客户端失败")
-    })
+/// 抖音账号请求统一经 P2H 执行入口，保留原显式 Cookie 头与 10 跳重定向上限。
+async fn execute_douyin(
+    request: reqwest::RequestBuilder,
+    replay: bool,
+) -> Result<reqwest::Response, AppError> {
+    crate::platform::http::execute(
+        "douyin",
+        Purpose::Account,
+        request.timeout(Duration::from_secs(15)),
+        replay,
+        10,
+    )
+    .await
+    .map_err(AppError::from)
 }
 
 fn header_value(value: &str) -> Option<HeaderValue> {
@@ -141,23 +146,26 @@ fn account_from_user(user: &Value) -> Result<Account, AppError> {
     })
 }
 
-async fn probe(cookie: &str) -> Probe {
-    let mut request = dy_client()
+/// 返回 Err 表示请求没有拿到可判定的平台响应（代理/网络/读体中断），不得标成失效。
+async fn probe(cookie: &str) -> Result<Probe, AppError> {
+    let mut request = crate::platform::http::client()
         .get(PROFILE)
         .header(REFERER, REFERER_URL)
         .header("Accept-Language", "zh-CN,zh;q=0.9");
     if let Some(value) = header_value(cookie) {
         request = request.header(COOKIE, value);
     }
-    let response = match request.send().await {
+    // 只读复验显式使用调用方 Cookie 快照，可按预算安全换线一次。
+    let response = match execute_douyin(request, true).await {
         Ok(response) => response,
         Err(err) => {
             tracing::warn!(
                 platform = "douyin",
-                error = %crate::platform::http::request_error(PROFILE, err),
+                code = err.code(),
+                error = %crate::account::safe_error_text(&err),
                 "抖音登录态复验请求失败"
             );
-            return Probe::Transient;
+            return Err(err);
         }
     };
     if !response.status().is_success() {
@@ -166,25 +174,31 @@ async fn probe(cookie: &str) -> Probe {
             status = response.status().as_u16(),
             "抖音登录态复验返回非 2xx"
         );
-        return Probe::Transient;
+        return Ok(Probe::Transient);
     }
     let bytes =
         match crate::platform::http::read_body_capped_limit(response, PROFILE, MAX_BODY).await {
             Ok(bytes) => bytes,
             Err(err) => {
-                tracing::warn!(platform = "douyin", error = %err, "读取抖音复验响应失败");
-                return Probe::Transient;
+                let err = AppError::from(err);
+                tracing::warn!(
+                    platform = "douyin",
+                    code = err.code(),
+                    error = %crate::account::safe_error_text(&err),
+                    "读取抖音复验响应失败"
+                );
+                return Err(err);
             }
         };
     let envelope: ProfileEnvelope = match serde_json::from_slice(&bytes) {
         Ok(envelope) => envelope,
         Err(err) => {
             tracing::warn!(platform = "douyin", error = %err, "解析抖音复验响应失败");
-            return Probe::Transient;
+            return Ok(Probe::Transient);
         }
     };
     if envelope.status_code == 8 {
-        return Probe::Invalid;
+        return Ok(Probe::Invalid);
     }
     if envelope.status_code != 0 {
         tracing::warn!(
@@ -193,21 +207,21 @@ async fn probe(cookie: &str) -> Probe {
             message = envelope.status_msg.as_deref().unwrap_or(""),
             "抖音登录态复验返回业务错误"
         );
-        return Probe::Transient;
+        return Ok(Probe::Transient);
     }
     let Some(user) = envelope.user else {
-        return Probe::Invalid;
+        return Ok(Probe::Invalid);
     };
     match account_from_user(&user) {
-        Ok(account) => Probe::Ok(account),
-        Err(_) => Probe::Invalid,
+        Ok(account) => Ok(Probe::Ok(account)),
+        Err(_) => Ok(Probe::Invalid),
     }
 }
 
 /// 校验用户粘贴的抖音 Cookie：必须是登录态，且能解析出 uid。
 pub(crate) async fn validate_cookie(cookie: &str) -> Result<Account, AppError> {
     let cookie = normalize_cookie(cookie)?;
-    match probe(&cookie).await {
+    match probe(&cookie).await? {
         Probe::Ok(account) => Ok(account),
         Probe::Invalid => Err(AppError::User("抖音 Cookie 已失效或未登录".into())),
         Probe::Transient => Err(AppError::Platform {
@@ -298,6 +312,7 @@ fn notify_expired(app: &AppHandle, account_name: &str) {
         host_name: account_name.to_string(),
         detail: Some("douyin".into()),
         suppress: false,
+        ..Default::default()
     };
     if let Err(err) = app.emit(crate::recorder::EVENT_APP_NOTICE, notice) {
         tracing::warn!(error = %err, "抖音登录失效通知发送失败");
@@ -342,50 +357,61 @@ fn rotation_due(force: bool, before: &RefreshStatus, updated_at: i64, now: i64) 
 }
 
 /// 6 小时轮换一次：访问直播首页吸收新 ttwid，不重新登录、不改 sessionid。
-async fn refresh_once(db: &Db, app: &AppHandle, force: bool) -> RefreshOutcome {
+/// 返回 Err 仅表示代理阻断且未写失败状态；恢复后合并补查一次。
+async fn refresh_once(db: &Db, app: &AppHandle, force: bool) -> Result<RefreshOutcome, AppError> {
     let Some(row) = current_row(db) else {
-        return RefreshOutcome::NoCredential;
+        return Ok(RefreshOutcome::NoCredential);
     };
     // 轮换只刷新 ttwid，不能证明 sessionid 还有效。已标记过期的账号必须等
     // revalidate 探活恢复；否则这里会把 expired 重新写成 ok，让失效 Cookie
     // 又参与取流，界面也会出现「已失效 + 登录态有效」的矛盾。
     if !rotation_allowed(&row) {
         tracing::debug!(status = %row.status, "抖音登录态不可轮换，跳过 Cookie 轮换");
-        return RefreshOutcome::NotRefreshable;
+        return Ok(RefreshOutcome::NotRefreshable);
     }
     let before = crate::account::load_refresh_status(db, "douyin");
     if !rotation_due(force, &before, row.updated_at, now_ts()) {
-        return RefreshOutcome::Fresh;
+        return Ok(RefreshOutcome::Fresh);
     }
 
     let _guard = REFRESH_LOCK.lock().await;
     let Some(row) = current_row(db) else {
-        return RefreshOutcome::NoCredential;
+        return Ok(RefreshOutcome::NoCredential);
     };
     // 等锁期间 revalidate 可能已经把它标成过期，或上一轮轮换刚完成，必须锁内重读。
     if !rotation_allowed(&row) {
         tracing::debug!(status = %row.status, "等锁期间抖音登录态不可轮换，跳过 Cookie 轮换");
-        return RefreshOutcome::NotRefreshable;
+        return Ok(RefreshOutcome::NotRefreshable);
     }
     let before = crate::account::load_refresh_status(db, "douyin");
     if !rotation_due(force, &before, row.updated_at, now_ts()) {
-        return RefreshOutcome::Fresh;
+        return Ok(RefreshOutcome::Fresh);
     }
 
     tracing::debug!(platform = "douyin", force, "开始抖音 Cookie 轮换检查");
-    let mut request = dy_client()
+    let mut request = crate::platform::http::client()
         .get(HOME)
         .header(REFERER, REFERER_URL)
         .header("Accept-Language", "zh-CN,zh;q=0.9");
     if let Some(value) = header_value(&row.cookie) {
         request = request.header(COOKIE, value);
     }
-    let response = match request.send().await {
+    // 首页轮换是只读 GET，可安全换线；仅携带本次凭据快照。
+    let response = match execute_douyin(request, true).await {
         Ok(response) => response,
         Err(err) => {
+            if crate::account::error_is_proxy_blocked(&err) {
+                tracing::warn!(
+                    platform = "douyin",
+                    code = err.code(),
+                    "抖音 Cookie 轮换因代理不可用暂停，保留原状态等待恢复"
+                );
+                return Err(err);
+            }
             tracing::warn!(
                 platform = "douyin",
-                error = %crate::platform::http::request_error(HOME, err),
+                code = err.code(),
+                error = %crate::account::safe_error_text(&err),
                 "抖音 Cookie 轮换请求失败"
             );
             let status = RefreshStatus {
@@ -396,7 +422,7 @@ async fn refresh_once(db: &Db, app: &AppHandle, force: bool) -> RefreshOutcome {
                 last_refreshed_at: before.last_refreshed_at,
             };
             write_current_status(db, &row, &status);
-            return RefreshOutcome::Transient;
+            return Ok(RefreshOutcome::Transient);
         }
     };
     if !response.status().is_success() {
@@ -408,7 +434,7 @@ async fn refresh_once(db: &Db, app: &AppHandle, force: bool) -> RefreshOutcome {
             last_refreshed_at: before.last_refreshed_at,
         };
         write_current_status(db, &row, &status);
-        return RefreshOutcome::Transient;
+        return Ok(RefreshOutcome::Transient);
     }
     let jar = absorb_rotation(response.headers());
     tracing::debug!(
@@ -416,7 +442,33 @@ async fn refresh_once(db: &Db, app: &AppHandle, force: bool) -> RefreshOutcome {
         rotated = ?jar.keys().collect::<Vec<_>>(),
         "抖音首页轮换 Cookie"
     );
-    let _ = crate::platform::http::read_body_capped_limit(response, HOME, MAX_BODY).await;
+    if let Err(err) = crate::platform::http::read_body_capped_limit(response, HOME, MAX_BODY).await
+    {
+        let err = AppError::from(err);
+        if crate::account::error_is_proxy_blocked(&err) {
+            tracing::warn!(
+                platform = "douyin",
+                code = err.code(),
+                "抖音 Cookie 轮换响应体被代理阻断，保留原状态等待恢复"
+            );
+            return Err(err);
+        }
+        tracing::warn!(
+            platform = "douyin",
+            code = err.code(),
+            error = %crate::account::safe_error_text(&err),
+            "读取抖音首页响应中断，放弃本次轮换"
+        );
+        let status = RefreshStatus {
+            checked_at: now_ts(),
+            outcome: "failed".into(),
+            message: Some("抖音首页响应中断，Cookie 轮换稍后重试".into()),
+            key_stale: false,
+            last_refreshed_at: before.last_refreshed_at,
+        };
+        write_current_status(db, &row, &status);
+        return Ok(RefreshOutcome::Transient);
+    }
 
     let mut changed = 0usize;
     let mut next_cookie = row.cookie.clone();
@@ -438,22 +490,22 @@ async fn refresh_once(db: &Db, app: &AppHandle, force: bool) -> RefreshOutcome {
         // 已经把旧会话标成过期。晚到的轮换结果既不能覆盖新 Cookie，也不能
         // 把 expired 改回 ok。
         let Some(latest) = current_row(db) else {
-            return RefreshOutcome::NoCredential;
+            return Ok(RefreshOutcome::NoCredential);
         };
         if !rotation_allowed(&latest) {
             tracing::info!("抖音 Cookie 轮换期间登录态已失效，丢弃本次结果");
-            return RefreshOutcome::NotRefreshable;
+            return Ok(RefreshOutcome::NotRefreshable);
         }
         if latest.cookie != row.cookie {
             tracing::info!("抖音 Cookie 轮换期间凭据已更新，丢弃本次结果");
-            return RefreshOutcome::Discarded;
+            return Ok(RefreshOutcome::Discarded);
         }
         let mut updated = latest;
         updated.cookie = next_cookie.clone();
         updated.updated_at = now_ts();
         if let Err(err) = db.save_credential(&updated) {
             tracing::warn!(error = %err, "保存轮换后的抖音 Cookie 失败");
-            return RefreshOutcome::Transient;
+            return Ok(RefreshOutcome::Transient);
         }
         credential::set("douyin", &next_cookie);
         // ttwid 变了，仅失效抖音自身的流缓存，不影响其他平台。
@@ -476,11 +528,11 @@ async fn refresh_once(db: &Db, app: &AppHandle, force: bool) -> RefreshOutcome {
     {
         let _guard = crate::account::credential_write_guard();
         let Some(latest) = current_row(db) else {
-            return RefreshOutcome::NoCredential;
+            return Ok(RefreshOutcome::NoCredential);
         };
         if !rotation_allowed(&latest) {
             // 请求期间登录态失效：绝不能写「登录态有效」。
-            return RefreshOutcome::NotRefreshable;
+            return Ok(RefreshOutcome::NotRefreshable);
         }
         let expected = if changed > 0 {
             next_cookie.as_str()
@@ -489,49 +541,89 @@ async fn refresh_once(db: &Db, app: &AppHandle, force: bool) -> RefreshOutcome {
         };
         if latest.cookie != expected {
             tracing::info!("抖音 Cookie 轮换结果写回前凭据已更新，丢弃本次状态");
-            return RefreshOutcome::Discarded;
+            return Ok(RefreshOutcome::Discarded);
         }
         write_status(db, &status);
     }
     crate::account::emit_account_refresh(app);
     if changed > 0 {
         tracing::info!(platform = "douyin", changed, "抖音 Cookie 已轮换");
-    }
-    if changed > 0 {
-        RefreshOutcome::Refreshed
+        Ok(RefreshOutcome::Refreshed)
     } else {
-        RefreshOutcome::Fresh
+        Ok(RefreshOutcome::Fresh)
     }
 }
 
 /// 复验登录态：失效就标记过期，恢复就清掉过期标记并重检录制画质。
+/// 仅因代理阻断时暂停等待恢复后合并补查一次，不补发停顿期间每一轮。
 pub async fn revalidate(db: &Db, app: &AppHandle) {
-    revalidate_inner(db, app, false).await;
+    loop {
+        match revalidate_inner(db, app, false).await {
+            Ok(()) => break,
+            Err(err) if crate::account::error_is_proxy_blocked(&err) => {
+                tracing::warn!(
+                    platform = "douyin",
+                    code = err.code(),
+                    "抖音登录态复验因代理不可用暂停，等待恢复后合并补查"
+                );
+                crate::account::wait_for_account_route("douyin", PROFILE).await;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    platform = "douyin",
+                    code = err.code(),
+                    "抖音登录态复验请求中断，保留原状态"
+                );
+                break;
+            }
+        }
+    }
 }
 
-async fn revalidate_inner(db: &Db, app: &AppHandle, force: bool) {
+/// 返回 Err 仅表示代理阻断且未写失败状态，恢复后由外层合并补查。
+async fn revalidate_inner(db: &Db, app: &AppHandle, force: bool) -> Result<(), AppError> {
     let Some(row) = db
         .credentials()
         .ok()
         .and_then(|rows| rows.into_iter().find(|row| row.platform == "douyin"))
     else {
-        return;
+        return Ok(());
     };
     if !has_session_cookie(&row.cookie) {
-        return;
+        return Ok(());
     }
     let status = crate::account::load_refresh_status(db, "douyin");
     if !force && status.checked_at > 0 && now_ts() - status.checked_at < 300 {
-        return;
+        return Ok(());
     }
-    match probe(&row.cookie).await {
+    let probe = match probe(&row.cookie).await {
+        Ok(probe) => probe,
+        Err(err) if crate::account::error_is_proxy_blocked(&err) => {
+            tracing::warn!(
+                platform = "douyin",
+                code = err.code(),
+                "抖音登录态复验被代理阻断，保留原状态等待恢复"
+            );
+            return Err(err);
+        }
+        Err(err) => {
+            tracing::warn!(
+                platform = "douyin",
+                code = err.code(),
+                error = %crate::account::safe_error_text(&err),
+                "抖音登录态复验请求中断，保留原状态"
+            );
+            return Ok(());
+        }
+    };
+    match probe {
         Probe::Ok(account) => {
             let mut recovered = false;
             {
                 let _guard = crate::account::credential_write_guard();
                 if !cookie_is_current(&row) {
                     tracing::info!("抖音复验期间 Cookie 已更新，丢弃本次结果");
-                    return;
+                    return Ok(());
                 }
                 if row.status == "expired" {
                     let _ = db.update_credential_profile(
@@ -572,7 +664,7 @@ async fn revalidate_inner(db: &Db, app: &AppHandle, force: bool) {
         Probe::Invalid => {
             let _guard = crate::account::credential_write_guard();
             if !cookie_is_current(&row) {
-                return;
+                return Ok(());
             }
             if mark_expired_locked(db, app, &row) {
                 tracing::warn!(platform = "douyin", "抖音登录态已失效，已标记过期");
@@ -588,13 +680,14 @@ async fn revalidate_inner(db: &Db, app: &AppHandle, force: bool) {
         }
         Probe::Transient => {}
     }
+    Ok(())
 }
 
 pub async fn refresh_now(db: &Db, app: &AppHandle) -> Result<RefreshStatus, AppError> {
     // 先复验再轮换：轮换会写 checked_at，反过来会让复验的 5 分钟闸门跳过。
     // 顺序反过来，轮换成功后的「已同步 N 个轮换 Cookie」也不会被复验覆盖成 fresh。
-    revalidate_inner(db, app, true).await;
-    let _ = refresh_once(db, app, true).await;
+    revalidate_inner(db, app, true).await?;
+    refresh_once(db, app, true).await?;
     Ok(crate::account::load_refresh_status(db, "douyin"))
 }
 
@@ -603,8 +696,32 @@ pub async fn refresh_now(db: &Db, app: &AppHandle) -> Result<RefreshStatus, AppE
 pub async fn maintenance_loop(db: std::sync::Arc<Db>, app: AppHandle) {
     tokio::time::sleep(Duration::from_secs(30)).await;
     loop {
+        let mut blocked = false;
+        // 代理阻断时 revalidate 内部等待恢复并合并补查一次，随后再执行本轮轮换检查。
         revalidate(&db, &app).await;
-        let _ = refresh_once(&db, &app, false).await;
+        match refresh_once(&db, &app, false).await {
+            Ok(_) => {}
+            Err(err) if crate::account::error_is_proxy_blocked(&err) => {
+                tracing::warn!(
+                    platform = "douyin",
+                    code = err.code(),
+                    "抖音 Cookie 轮换因代理不可用暂停，等待恢复后合并补查"
+                );
+                blocked = true;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    platform = "douyin",
+                    code = err.code(),
+                    "抖音 Cookie 轮换请求中断，稍后重试"
+                );
+            }
+        }
+        if blocked {
+            // 恢复后立即执行一次合并补查，不补发停顿期间每一轮。
+            crate::account::wait_for_account_route("douyin", PROFILE).await;
+            continue;
+        }
         tokio::time::sleep(REVALIDATE_INTERVAL).await;
     }
 }
@@ -635,13 +752,15 @@ mod tests {
     #[ignore = "需要真实抖音 Cookie"]
     async fn live_rotation_probe() {
         let cookie = std::env::var("OMNIREC_DOUYIN_COOKIE").expect("缺少 OMNIREC_DOUYIN_COOKIE");
-        let response = dy_client()
-            .get(HOME)
-            .header(REFERER, REFERER_URL)
-            .header(COOKIE, cookie)
-            .send()
-            .await
-            .expect("请求直播首页失败");
+        let response = execute_douyin(
+            crate::platform::http::client()
+                .get(HOME)
+                .header(REFERER, REFERER_URL)
+                .header(COOKIE, cookie),
+            true,
+        )
+        .await
+        .expect("请求直播首页失败");
         println!("status={}", response.status());
         let jar = absorb_rotation(response.headers());
         println!("rotated={:?}", jar.keys().collect::<Vec<_>>());
@@ -844,16 +963,28 @@ mod tests {
         let source = include_str!("douyin_auth.rs");
         for marker in ["抖音登录态复验请求失败", "抖音 Cookie 轮换请求失败"] {
             let block_start = source.find(marker).expect("缺少请求失败日志");
-            let block = &source[block_start.saturating_sub(400)..block_start];
+            let block = &source[block_start.saturating_sub(500)..block_start];
             assert!(
-                block.contains("request_error(") || block.contains("without_url()"),
-                "{marker} 必须脱敏 reqwest 错误 URL"
+                block.contains("safe_error_text(") || block.contains("err.code()"),
+                "{marker} 必须记录脱敏后的结构化错误"
             );
             assert!(
                 !block.contains("error = %err"),
                 "{marker} 仍直接记录原始 reqwest 错误"
             );
         }
+        let production = source.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let compact: String = production
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        assert!(
+            !production.contains(".send()"),
+            "抖音账号请求必须统一走 P2H execute"
+        );
+        assert!(!production.contains("dy_client"));
+        assert!(compact.contains("http::execute(\"douyin\",Purpose::Account"));
+        assert!(production.contains("error_is_proxy_blocked(&err)"));
     }
 
     #[test]

@@ -15,7 +15,9 @@ use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
-use crate::platform::{douyin_sign, http};
+use crate::platform::{douyin_sign, http, PlatformError};
+use crate::proxy::websocket::{OpenError as WsOpenError, TlsMode};
+use crate::proxy::{Blocked, Purpose, Route, Target};
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 Edg/140.0.0.0";
 const BROWSER_VERSION: &str =
@@ -37,15 +39,75 @@ pub struct Event {
 }
 
 pub struct Stream {
-    ws: tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
+    ws: crate::proxy::websocket::WsStream,
     heartbeat: tokio::time::Interval,
     seq: u64,
     frames: u64,
     ack_error: Option<String>,
     /// 最近一次收到有效服务端帧（数据帧/心跳/ACK/Pong 等）的时刻。
     last_rx: Instant,
+}
+
+/// 抖音弹幕建连错误分类：只有服务端明确鉴权拒绝才允许匿名回退。
+#[derive(Debug)]
+pub(crate) enum OpenFailure {
+    TargetRestricted(Blocked),
+    Blocked(Blocked),
+    Switch(Route),
+    Stale,
+    AuthRejected(String),
+    Failed(String),
+}
+
+impl std::fmt::Display for OpenFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OpenFailure::TargetRestricted(blocked) => {
+                write!(f, "抖音弹幕目标暂停：{}", blocked.code)
+            }
+            OpenFailure::Blocked(blocked) => write!(f, "抖音弹幕代理不可用：{}", blocked.code),
+            OpenFailure::Switch(_) => write!(f, "抖音弹幕代理线路已切换"),
+            OpenFailure::Stale => write!(f, "抖音弹幕代理路由已更新"),
+            OpenFailure::AuthRejected(message) | OpenFailure::Failed(message) => {
+                write!(f, "{message}")
+            }
+        }
+    }
+}
+
+fn classify_platform_error(err: PlatformError, authed: bool) -> OpenFailure {
+    let err = match err {
+        PlatformError::Proxy(blocked) => {
+            return if blocked.code == "proxy_stale" {
+                OpenFailure::Stale
+            } else {
+                OpenFailure::Blocked(blocked)
+            };
+        }
+        other => other,
+    };
+    if authed && err.is_auth_expired() {
+        OpenFailure::AuthRejected(err.to_string())
+    } else {
+        OpenFailure::Failed(err.to_string())
+    }
+}
+
+fn map_ws_open_error(err: WsOpenError, authed: bool) -> OpenFailure {
+    match err {
+        WsOpenError::TargetRestricted(blocked) => OpenFailure::TargetRestricted(blocked),
+        WsOpenError::Blocked(blocked) => OpenFailure::Blocked(blocked),
+        WsOpenError::Switch(route) => OpenFailure::Switch(route),
+        WsOpenError::Stale => OpenFailure::Stale,
+        WsOpenError::Handshake {
+            status: Some(status),
+            message,
+        } if authed && matches!(status, 401 | 403) => OpenFailure::AuthRejected(message),
+        WsOpenError::Handshake { message, .. }
+        | WsOpenError::TargetTls(message)
+        | WsOpenError::Timeout(message)
+        | WsOpenError::InvalidTarget(message) => OpenFailure::Failed(message),
+    }
 }
 
 /// 连续超过 90 秒没有任何服务端帧即判定假死。
@@ -175,22 +237,37 @@ fn extract_redirect_web_rid(url: &reqwest::Url) -> Option<String> {
 
 /// 建立连接。room_key 是网页地址里的 web_rid（纯数字）。
 /// 地址栏里的 web_rid；分享短链要先跟随跳转。
-async fn resolve_web_rid(room_key: &str) -> Result<String, String> {
+async fn resolve_web_rid(room_key: &str) -> Result<String, OpenFailure> {
     if !room_key.is_empty() && room_key.bytes().all(|b| b.is_ascii_digit()) {
         return Ok(room_key.to_string());
     }
     let url = format!("https://v.douyin.com/{room_key}/");
-    let response = http::client()
-        .get(&url)
-        .header("User-Agent", UA)
-        .send()
+    let request = http::client().get(&url).header("User-Agent", UA);
+    let response = http::execute("douyin", Purpose::Danmaku, request, true, 10)
         .await
-        .map_err(|err| format!("解析抖音短链失败：{err}"))?;
+        .map_err(|err| classify_platform_error(err, false))?;
     extract_redirect_web_rid(response.url())
-        .ok_or_else(|| format!("短链 {room_key} 没有跳转到直播间"))
+        .ok_or_else(|| OpenFailure::Failed(format!("短链 {room_key} 没有跳转到直播间")))
 }
 
+#[cfg(test)]
 pub async fn open(room_key: &str) -> Result<Stream, String> {
+    let manager = crate::proxy::manager();
+    let route = manager
+        .route("douyin", Purpose::Danmaku, None)
+        .map_err(|blocked| format!("抖音弹幕连接暂停：{}", blocked.code))?;
+    let (result, _next) = http::pinned(route.clone(), open_on_route(room_key, &route)).await;
+    result
+        .map(|(_, stream)| stream)
+        .map_err(|err| err.to_string())
+}
+
+/// 在固定路由作用域内完成抖音弹幕前置 HTTP 与 WSS 握手；由外层 `http::pinned`
+/// 固定出口并收集换线路由，换线时必须整次重做。
+pub(crate) async fn open_on_route(
+    room_key: &str,
+    route: &Route,
+) -> Result<(Target, Stream), OpenFailure> {
     let web_rid = resolve_web_rid(room_key).await?;
     let page_url = format!("{HOME}/{web_rid}");
     // 登录态会让弹幕接口返回更完整的事件（尤其是礼物/进场），但 WS 只连
@@ -199,41 +276,51 @@ pub async fn open(room_key: &str) -> Result<Stream, String> {
     let room = web_rid.clone();
     open_with_anon_fallback(&web_rid, saved, move |cookie| {
         let room = room.clone();
-        async move { open_resolved(&room, cookie).await }
+        async move { open_resolved(&room, cookie, route).await }
     })
     .await
 }
 
-/// 优先用带 Cookie 的连接；失败时当场回退纯匿名 ttwid 重试一次。
+/// 优先用带 Cookie 的连接；只有实证鉴权失败时才当场回退纯匿名 ttwid 重试一次。
+/// 网络、代理、目标 TLS 或协议错误绝不触发匿名降级。
 async fn open_with_anon_fallback<T, F, Fut>(
     web_rid: &str,
     saved_cookie: String,
     attempt: F,
-) -> Result<T, String>
+) -> Result<T, OpenFailure>
 where
     F: Fn(String) -> Fut,
-    Fut: std::future::Future<Output = Result<T, String>>,
+    Fut: std::future::Future<Output = Result<T, OpenFailure>>,
 {
     if saved_cookie.trim().is_empty() {
         return attempt(String::new()).await;
     }
     match attempt(saved_cookie).await {
         Ok(value) => Ok(value),
-        Err(err) => {
+        Err(OpenFailure::AuthRejected(err)) => {
             tracing::warn!(
                 room = %web_rid,
                 %err,
-                "抖音带 Cookie 连接弹幕失败，回退匿名重试"
+                "抖音登录态弹幕被明确拒绝，回退匿名连接"
             );
             attempt(String::new()).await
         }
+        Err(other) => Err(other),
     }
 }
 
-async fn open_resolved(web_rid: &str, saved_cookie: String) -> Result<Stream, String> {
+async fn open_resolved(
+    web_rid: &str,
+    saved_cookie: String,
+    route: &Route,
+) -> Result<(Target, Stream), OpenFailure> {
+    let authed = !saved_cookie.trim().is_empty();
     let page_url = format!("{HOME}/{web_rid}");
     // 无论匿名还是已登录 Cookie 缺 ttwid，都自动补齐匿名 ttwid 避免触发风控拦截。
-    let base = crate::platform::douyin::ensure_ttwid_cookie(&saved_cookie).await;
+    // 注册 ttwid 失败（代理/网络）向上传递，不能吞成空值后误判成匿名或登录失败。
+    let base = crate::platform::douyin::ensure_ttwid_cookie(&saved_cookie)
+        .await
+        .map_err(|err| classify_platform_error(err, authed))?;
     let mut page_request = http::client()
         .get(&page_url)
         .header("User-Agent", UA)
@@ -243,10 +330,18 @@ async fn open_resolved(web_rid: &str, saved_cookie: String) -> Result<Stream, St
             page_request = page_request.header(reqwest::header::COOKIE, value);
         }
     }
-    let page = page_request
-        .send()
+    let page = http::execute("douyin", Purpose::Danmaku, page_request, true, 10)
         .await
-        .map_err(|err| format!("打开直播间页面失败：{err}"))?;
+        .map_err(|err| classify_platform_error(err, authed))?;
+    let status = page.status();
+    if !status.is_success() {
+        let message = format!("打开直播间页面失败：HTTP {}", status.as_u16());
+        return Err(if authed && matches!(status.as_u16(), 401 | 403) {
+            OpenFailure::AuthRejected(message)
+        } else {
+            OpenFailure::Failed(message)
+        });
+    }
 
     let mut cookies: Vec<String> = Vec::new();
     for value in page.headers().get_all(reqwest::header::SET_COOKIE) {
@@ -259,15 +354,27 @@ async fn open_resolved(web_rid: &str, saved_cookie: String) -> Result<Stream, St
             }
         }
     }
-    let body = read_page_body(page, &page_url).await?;
-    let cookie = websocket_cookie(&base, &cookies)?;
+    let body = read_page_body(page, &page_url)
+        .await
+        .map_err(OpenFailure::Failed)?;
+    let cookie = websocket_cookie(&base, &cookies).map_err(OpenFailure::Failed)?;
 
     // 真实 room_id 以 enter 接口为准；页面 SSR 兜底（拿到的是 "$undefined" 时直接跳过）。
     let room_id = match crate::platform::douyin::live_room_id(web_rid).await {
         Ok((id, _live)) => id,
         Err(err) => {
-            tracing::warn!(room = %web_rid, %err, "取真实 room_id 失败，回退页面解析");
-            extract_room_id(&body).unwrap_or_else(|| web_rid.to_string())
+            let failure = classify_platform_error(err, authed);
+            match failure {
+                OpenFailure::Blocked(_)
+                | OpenFailure::TargetRestricted(_)
+                | OpenFailure::Switch(_)
+                | OpenFailure::Stale
+                | OpenFailure::AuthRejected(_) => return Err(failure),
+                OpenFailure::Failed(err) => {
+                    tracing::warn!(room = %web_rid, %err, "取真实 room_id 失败，回退页面解析");
+                    extract_room_id(&body).unwrap_or_else(|| web_rid.to_string())
+                }
+            }
         }
     };
     let unique_id = user_unique_id();
@@ -275,24 +382,33 @@ async fn open_resolved(web_rid: &str, saved_cookie: String) -> Result<Stream, St
     let stub = signature_stub(&room_id, &unique_id);
     let signature = tokio::task::spawn_blocking(move || douyin_sign::sign(&stub))
         .await
-        .map_err(|err| format!("抖音签名任务失败：{err}"))??;
+        .map_err(|err| OpenFailure::Failed(format!("抖音签名任务失败：{err}")))?
+        .map_err(OpenFailure::Failed)?;
     let url = format!("{url}&signature={signature}");
 
     let mut request = url
+        .as_str()
         .into_client_request()
-        .map_err(|err| format!("连接串非法：{err}"))?;
+        .map_err(|err| OpenFailure::Failed(format!("连接串非法：{err}")))?;
     let headers = request.headers_mut();
     headers.insert("User-Agent", UA.parse().expect("UA 头非法"));
     headers.insert("Origin", HOME.parse().expect("Origin 头非法"));
     headers.insert(
         "Cookie",
-        cookie.parse().map_err(|_| "Cookie 头非法".to_string())?,
+        cookie
+            .parse()
+            .map_err(|_| OpenFailure::Failed("抖音弹幕 Cookie 头非法".into()))?,
     );
 
-    let (ws, _) = tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(request))
-        .await
-        .map_err(|_| "WebSocket 连接超时".to_string())?
-        .map_err(|err| format!("WebSocket 连接失败：{err}"))?;
+    let (ws, target) = crate::proxy::websocket::open(
+        route,
+        &url,
+        request,
+        TlsMode::PlatformDefault,
+        CONNECT_TIMEOUT,
+    )
+    .await
+    .map_err(|err| map_ws_open_error(err, authed))?;
 
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -302,18 +418,21 @@ async fn open_resolved(web_rid: &str, saved_cookie: String) -> Result<Stream, St
     tracing::debug!(
         room_id,
         web_rid = %web_rid,
-        authed = !saved_cookie.trim().is_empty(),
+        authed,
         cookie_names = ?cookie_names(&cookie),
         "抖音弹幕连接建立"
     );
-    Ok(Stream {
-        ws,
-        heartbeat,
-        seq: 0,
-        frames: 0,
-        ack_error: None,
-        last_rx: Instant::now(),
-    })
+    Ok((
+        target,
+        Stream {
+            ws,
+            heartbeat,
+            seq: 0,
+            frames: 0,
+            ack_error: None,
+            last_rx: Instant::now(),
+        },
+    ))
 }
 
 /// 流式读取直播间页面 HTML，统一走 16 MiB 上限，避免异常响应撑爆内存。
@@ -1127,10 +1246,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn authed_open_failure_falls_back_to_anonymous_once() {
+    async fn anon_fallback_only_triggers_on_verified_auth_rejection() {
         let attempts = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let record = attempts.clone();
-        let result = open_with_anon_fallback(
+        let result: Result<&str, OpenFailure> = open_with_anon_fallback(
             "123456",
             "sessionid=fixture; ttwid=authed".into(),
             move |cookie: String| {
@@ -1140,7 +1259,9 @@ mod tests {
                     if cookie.is_empty() {
                         Ok("anonymous")
                     } else {
-                        Err("带 Cookie 握手失败".to_string())
+                        Err(OpenFailure::AuthRejected(
+                            "弹幕 WebSocket 握手被拒绝：HTTP 401".into(),
+                        ))
                     }
                 }
             },
@@ -1152,14 +1273,43 @@ mod tests {
             &["sessionid=fixture; ttwid=authed".to_string(), String::new()]
         );
 
+        // 网络/代理/协议错误不能把登录用户降级成匿名，即使带 Cookie 尝试失败。
+        for failure in [
+            OpenFailure::Failed("网络请求超时".into()),
+            OpenFailure::Failed("弹幕目标 TLS 握手失败".into()),
+            OpenFailure::Failed("弹幕 WebSocket 握手失败：HTTP 400".into()),
+        ] {
+            let attempts = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let record = attempts.clone();
+            let result: Result<&str, OpenFailure> = open_with_anon_fallback(
+                "123456",
+                "sessionid=fixture; ttwid=authed".into(),
+                move |cookie: String| {
+                    let record = record.clone();
+                    let message = failure.to_string();
+                    async move {
+                        record.lock().unwrap().push(cookie);
+                        Err(OpenFailure::Failed(message))
+                    }
+                },
+            )
+            .await;
+            assert!(result.is_err());
+            assert_eq!(
+                attempts.lock().unwrap().as_slice(),
+                &["sessionid=fixture; ttwid=authed".to_string()],
+                "网络错误不得匿名重试"
+            );
+        }
+
         let attempts = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let record = attempts.clone();
-        let result: Result<&str, String> =
+        let result: Result<&str, OpenFailure> =
             open_with_anon_fallback("123456", String::new(), move |cookie: String| {
                 let record = record.clone();
                 async move {
                     record.lock().unwrap().push(cookie);
-                    Err("匿名也失败".to_string())
+                    Err(OpenFailure::Failed("匿名也失败".into()))
                 }
             })
             .await;
@@ -1168,7 +1318,7 @@ mod tests {
 
         let attempts = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let record = attempts.clone();
-        let result = open_with_anon_fallback(
+        let result: Result<&str, OpenFailure> = open_with_anon_fallback(
             "123456",
             "sessionid=fixture; ttwid=authed".into(),
             move |cookie: String| {
@@ -1185,6 +1335,49 @@ mod tests {
             attempts.lock().unwrap().as_slice(),
             &["sessionid=fixture; ttwid=authed".to_string()]
         );
+    }
+
+    #[test]
+    fn handshake_auth_status_is_verified_only_for_authed_attempts() {
+        let auth = || WsOpenError::Handshake {
+            status: Some(401),
+            message: "弹幕 WebSocket 握手被拒绝：HTTP 401".into(),
+        };
+        assert!(matches!(
+            map_ws_open_error(auth(), true),
+            OpenFailure::AuthRejected(_)
+        ));
+        assert!(matches!(
+            map_ws_open_error(auth(), false),
+            OpenFailure::Failed(_)
+        ));
+
+        let network = WsOpenError::Timeout("弹幕握手超时".into());
+        assert!(matches!(
+            map_ws_open_error(network, true),
+            OpenFailure::Failed(_)
+        ));
+
+        let upstream = PlatformError::Upstream {
+            code: 8,
+            message: "not login".into(),
+        };
+        assert!(matches!(
+            classify_platform_error(upstream, true),
+            OpenFailure::AuthRejected(_)
+        ));
+        let upstream = PlatformError::Upstream {
+            code: 8,
+            message: "not login".into(),
+        };
+        assert!(matches!(
+            classify_platform_error(upstream, false),
+            OpenFailure::Failed(_)
+        ));
+        assert!(matches!(
+            classify_platform_error(PlatformError::Network("timeout".into()), true),
+            OpenFailure::Failed(_)
+        ));
     }
 
     #[tokio::test]
@@ -1205,7 +1398,15 @@ mod tests {
             let _ = socket.write_all(header.as_bytes()).await;
         });
         let url = format!("http://127.0.0.1:{}/oversized-html", addr.port());
-        let page = http::client().get(&url).send().await.unwrap();
+        // 测试只验证响应体上限，不经过平台选路，直接向本机合成服务发请求。
+        let page = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("test client")
+            .get(&url)
+            .send()
+            .await
+            .unwrap();
         let err = read_page_body(page, &url)
             .await
             .expect_err("超过 16 MiB 的页面 HTML 必须提前中止");

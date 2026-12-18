@@ -33,6 +33,7 @@ mod post;
 mod postprocess;
 mod power;
 mod process;
+mod proxy;
 mod recorder;
 mod replay_index;
 mod retention;
@@ -401,6 +402,12 @@ pub fn run() {
             commands::danmaku_profile_save,
             commands::settings_update,
             commands::settings_preferences,
+            stream::server::proxy_images,
+            danmaku::danmaku_connection_status,
+            commands::proxy_test,
+            commands::proxy_runtime,
+            commands::proxy_recheck,
+            commands::proxy_claim_notice,
             commands::filename_preview,
             commands::layout_get,
             commands::layout_set,

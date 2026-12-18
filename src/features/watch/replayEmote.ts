@@ -12,13 +12,29 @@ const FAILURE_COOLDOWN_MS = 10_000;
 
 export type ReplayEmoteLoader = (url: string) => Promise<EmoteFrames>;
 export type ReplayImageDecoder = (src: string) => Promise<HTMLImageElement>;
+export type ReplayRemoteResolver = (url: string) => Promise<string>;
 
-async function defaultDecodeImage(src: string): Promise<HTMLImageElement> {
-  const image = new Image();
-  image.src = src;
-  await image.decode();
-  return image;
+/** 历史帧图集通常是后端解码后的 data URL；若出现远端地址也必须先交给平台图片入口。 */
+function isRemoteSource(src: string): boolean {
+  return /^(https?:)?\/\//i.test(src.trim());
 }
+
+export function createReplayImageDecoder(resolveRemote?: ReplayRemoteResolver): ReplayImageDecoder {
+  return async (src: string) => {
+    let source = src;
+    if (isRemoteSource(src)) {
+      source = resolveRemote ? await resolveRemote(src) : "";
+      if (!source) throw new Error("emote image unavailable");
+    }
+    const image = new Image();
+    image.referrerPolicy = "no-referrer";
+    image.src = source;
+    await image.decode();
+    return image;
+  };
+}
+
+const defaultDecodeImage = createReplayImageDecoder();
 
 // 当前画布共享同一 URL 的解码结果；在飞片段单独持有引用，淘汰缓存不会中断播放。
 export class ReplayEmotes {

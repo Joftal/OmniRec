@@ -28,6 +28,47 @@ use crate::recorder::Recorder;
 use crate::settings;
 use crate::tray::{TrayAppearance, TrayStatus};
 
+pub(crate) mod evidence;
+
+/// 房间身份代次与离线证据：删除/重加时递增代次并清空证据，旧回包不得接续新房间。
+pub(crate) fn bump_room_epoch(room_id: &str) -> u64 {
+    evidence::bump_epoch(room_id)
+}
+
+pub(crate) fn room_epoch(room_id: &str) -> u64 {
+    evidence::epoch(room_id)
+}
+
+pub(crate) fn forget_room_evidence(room_id: &str) {
+    evidence::forget(room_id);
+}
+
+/// 代理配置错误或已证明双路不可用：平台级网络暂停，不能逐房降级或触发开录。
+fn proxy_scope_pause(err: &PlatformError) -> Option<(&'static str, u64)> {
+    match err {
+        PlatformError::Proxy(blocked) => match blocked.code.as_str() {
+            "proxy_config" => Some(("proxy_config", 60)),
+            "proxy_unavailable" => Some(("proxy_unavailable", 15)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// 平台级网络暂停：所有房间按确定性偏移暂缓，不在本轮降级逐房重查或开录。
+fn send_proxy_pause_outcomes(
+    tx: &mpsc::UnboundedSender<(String, Outcome)>,
+    completed: &Mutex<HashSet<String>>,
+    rooms: &[omnirec_ipc::RoomRecord],
+    wait_secs: u64,
+) {
+    let now = Instant::now();
+    for room in rooms {
+        let until = proxy_pause_until(wait_secs, &room.id, now);
+        send_batch_outcome(tx, completed, room.id.clone(), Outcome::Paused(until));
+    }
+}
+
 /// 连续限流时的最大退避倍数（相对基础间隔）。
 const BACKOFF_MAX_SHIFT: u32 = 5;
 /// 排期抖动幅度（占基础间隔的百分比）。
@@ -79,6 +120,8 @@ struct Schedule {
     backoff: bool,
     /// 关闭自动检测期间遗留的排期；恢复后按新间隔重新散开，避免同一拍齐发（F-63.1）。
     paused: bool,
+    /// 因代理配置错误或双路不可用而暂缓；代理状态变化唤醒时错峰重排。
+    network_paused: bool,
     /// 算出当前 next_at 时用的基础间隔（秒）。用来识别「用户把间隔调小了」，
     /// 不能拿 next_at 和 now+interval 直接比：成功排期里带着 +10% 抖动，
     /// 正抖动会让长间隔每次都被误判成「旧排期太远」而被重置（G7）。
@@ -98,6 +141,7 @@ impl Default for Schedule {
             inflight: false,
             backoff: false,
             paused: false,
+            network_paused: false,
             interval_secs: 0,
             last_checked_at: None,
             last_outcome: None,
@@ -233,9 +277,73 @@ fn resume_schedule(schedule: &mut HashMap<String, Schedule>, base: i64, now: Ins
     }
 }
 
+/// 当前仍处于配置错误/双路不可用的平台：唤醒时不提前重排这些平台的房间。
+fn proxy_blocked_platforms() -> HashSet<String> {
+    let runtime = crate::proxy::manager().runtime();
+    let mut blocked = HashSet::new();
+    if runtime.error.is_some() {
+        for platform in ["bilibili", "douyu", "douyin", "huya"] {
+            blocked.insert(platform.to_string());
+        }
+        return blocked;
+    }
+    for entry in runtime.entries {
+        if matches!(entry.state.as_str(), "unavailable" | "config_error") {
+            blocked.insert(entry.platform);
+        }
+    }
+    blocked
+}
+
+/// 代理恢复唤醒：只错峰重排仍有资格且不再受阻的条目，不额外补跑轮次；
+/// 关闭自动检测（base<=0）时不生效。
+fn respread_after_proxy_change(
+    schedule: &mut HashMap<String, Schedule>,
+    batches: &mut HashMap<&'static str, BatchState>,
+    base: i64,
+    now: Instant,
+    platforms: &HashMap<String, String>,
+    blocked: &HashSet<String>,
+) {
+    if base <= 0 {
+        return;
+    }
+    for (id, entry) in schedule.iter_mut() {
+        if entry.inflight || !entry.network_paused {
+            continue;
+        }
+        if platforms
+            .get(id)
+            .is_some_and(|platform| blocked.contains(platform))
+        {
+            continue;
+        }
+        let at = now + Duration::from_secs(spread(id, base) as u64);
+        entry.grid_at = at;
+        entry.next_at = at;
+        entry.backoff = false;
+        entry.network_paused = false;
+        entry.paused = false;
+        entry.interval_secs = base;
+    }
+    for (platform, state) in batches.iter_mut() {
+        if blocked.contains(*platform) || state.inflight.load(Ordering::Acquire) {
+            continue;
+        }
+        state.interval = None;
+        state.at = None;
+    }
+}
+
+/// 网络暂停的错峰截止时刻：基础等待 + 按房间确定性的偏移，避免恢复瞬间齐发。
+fn proxy_pause_until(wait_secs: u64, id: &str, now: Instant) -> Instant {
+    now + Duration::from_secs(wait_secs)
+        + Duration::from_secs(spread(id, FIRST_CHECK_MAX_DELAY) as u64)
+}
+
 /// 一次检测的结果分类，决定下一拍怎么排期。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Outcome {
+pub(crate) enum Outcome {
     /// 正常返回（含「未开播」这种正常状态）。
     Ok,
     /// 平台限流 / 网络抖动：计入退避。
@@ -244,6 +352,10 @@ enum Outcome {
     Retry(i64),
     /// 平台批量冷却中：与 `not_before` 共用同一单调截止时刻，避免 drain 延迟造成拍点漂移。
     RetryAt(Instant),
+    /// 本次未取得可提交的有效房态（请求失败/复核未完成/未读页），保留上次状态，不计成功也不计失败。
+    Unknown,
+    /// 代理配置错误/双路不可用：按房间错峰暂缓，代理恢复唤醒时再提前复查。
+    Paused(Instant),
     /// 房间本身的问题（不存在、解析失败等）：按失败退避，不每拍硬打平台。
     Failed,
 }
@@ -274,6 +386,9 @@ pub fn spawn(
         batches.insert("douyu", BatchState::new());
         batches.insert("douyin", BatchState::new());
         batches.insert("huya", BatchState::new());
+        // 代理状态/配置变化唤醒：与 tick 共用同一套调度资格（base>0、房间未暂停）。
+        let mut proxy_rx = crate::proxy::manager().subscribe();
+        let mut proxy_wake = false;
         loop {
             if settings_at.elapsed() >= SETTINGS_TTL {
                 settings = settings::load(&db);
@@ -288,6 +403,27 @@ pub fn spawn(
             // 落结果用最后一次有效的间隔，避免 base=0 把网格算成一拍 0 秒。
             let base = Duration::from_secs(base_secs.max(1) as u64);
             let cap = Duration::from_secs(cap_secs.max(1) as u64);
+            if proxy_wake {
+                proxy_wake = false;
+                let platforms: HashMap<String, String> = rooms_cache
+                    .as_ref()
+                    .map(|(_, rooms, _)| {
+                        rooms
+                            .iter()
+                            .map(|room| (room.id.clone(), room.platform.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let blocked = proxy_blocked_platforms();
+                respread_after_proxy_change(
+                    &mut schedule,
+                    &mut batches,
+                    base_secs,
+                    Instant::now(),
+                    &platforms,
+                    &blocked,
+                );
+            }
             drain(&mut rx, &mut schedule, base, cap, backoff_on);
             tick(
                 &app,
@@ -320,7 +456,14 @@ pub fn spawn(
                 configured_rooms > 0 && (monitoring_rooms == 0 || !auto_monitoring),
             );
             TrayAppearance::current(&app, tray_status).sync(&app, &mut tray_appearance);
-            tokio::time::sleep(TICK).await;
+            tokio::select! {
+                _ = tokio::time::sleep(TICK) => {}
+                changed = proxy_rx.changed() => {
+                    if changed.is_ok() {
+                        proxy_wake = true;
+                    }
+                }
+            }
         }
     });
 }
@@ -560,8 +703,11 @@ fn apply(
         Outcome::Ok => "ok",
         Outcome::Throttled => "throttled",
         Outcome::Retry(_) | Outcome::RetryAt(_) => "retry",
+        Outcome::Paused(_) => "paused",
+        Outcome::Unknown => "unknown",
         Outcome::Failed => "failed",
     });
+    entry.network_paused = matches!(outcome, Outcome::Paused(_));
     match outcome {
         Outcome::Ok => {
             entry.throttle_streak = 0;
@@ -572,6 +718,14 @@ fn apply(
             entry.grid_at = grid;
             entry.next_at = add_jitter(grid, id, base.mul_f64(JITTER_PCT as f64 / 100.0))
                 .max(now + Duration::from_secs(1));
+        }
+        Outcome::Unknown => {
+            // 本次未取得可提交房态：保留上次有效房态与错误计数，按正常网格重排。
+            let grid = grid_next(entry.grid_at, now, base);
+            entry.grid_at = grid;
+            entry.next_at = add_jitter(grid, id, base.mul_f64(JITTER_PCT as f64 / 100.0))
+                .max(now + Duration::from_secs(1));
+            entry.backoff = false;
         }
         Outcome::Throttled => {
             entry.throttle_streak = entry.throttle_streak.saturating_add(1);
@@ -594,6 +748,12 @@ fn apply(
         }
         Outcome::RetryAt(until) => {
             // 与平台批量冷却 not_before 共用精确截止时刻，冷却结束那一拍立刻参与恢复。
+            entry.next_at = until;
+            entry.grid_at = until;
+            entry.backoff = true;
+        }
+        Outcome::Paused(until) => {
+            // 网络暂停不累计失败计数；恢复唤醒时只重排这些条目并错峰。
             entry.next_at = until;
             entry.grid_at = until;
             entry.backoff = true;
@@ -1037,6 +1197,7 @@ fn tick(
                         try_match_follow_snapshot(&db, &room, &guard, base, Instant::now())
                     };
                     if let Some(info) = matched {
+                        let epoch = room_epoch(&room.id);
                         return check_room_info(
                             &app,
                             &db,
@@ -1044,6 +1205,7 @@ fn tick(
                             &recorder,
                             &room,
                             Arc::new(info),
+                            Some(epoch),
                         )
                         .await;
                     }
@@ -1119,6 +1281,11 @@ fn tick(
             "批量状态检查开始"
         );
         let ids: Vec<String> = rooms.iter().map(|room| room.id.clone()).collect();
+        let scope_rooms: Vec<String> = rooms
+            .iter()
+            .chain(probe_rooms.iter())
+            .map(|room| room.id.clone())
+            .collect();
         let app = app.clone();
         let db = db.clone();
         let broker = broker.clone();
@@ -1136,22 +1303,25 @@ fn tick(
         tokio::spawn(async move {
             // 整批 panic 也要给每个房间回结果，否则 inflight 会卡死；
             // 但只补没回传的，已经成功的房间不能因 panic 再吃一次 Failed。
-            let guard = tokio::spawn(run_batch_check(
-                app,
-                db,
-                broker,
-                recorder,
-                platform,
-                rooms,
-                probe_rooms,
-                manual_probe_only,
-                tx.clone(),
-                completed_for_task,
-                not_before,
-                missing_streaks,
-                unfollow_misses,
-                follow_snapshot,
-                manual_probe,
+            let guard = tokio::spawn(crate::proxy::notice::with_rooms(
+                scope_rooms,
+                run_batch_check(
+                    app,
+                    db,
+                    broker,
+                    recorder,
+                    platform,
+                    rooms,
+                    probe_rooms,
+                    manual_probe_only,
+                    tx.clone(),
+                    completed_for_task,
+                    not_before,
+                    missing_streaks,
+                    unfollow_misses,
+                    follow_snapshot,
+                    manual_probe,
+                ),
             ));
             if let Err(err) = guard.await {
                 tracing::warn!(%err, platform, "批量检测任务异常退出");
@@ -1508,6 +1678,20 @@ async fn run_douyin_follow_cycle(
                 send_batch_outcome(&tx, &completed, room.id.clone(), Outcome::RetryAt(until));
             }
         }
+        Err(err) if err.is_proxy_blocked() => {
+            // 代理阻断：不逐房降级、不补跑，按房间错峰暂缓等待恢复。
+            let (code, wait) = proxy_scope_pause(&err).unwrap_or(("proxy_blocked", 30));
+            defer_manual_probe_on_error(&manual_probe, manual_probe_only);
+            tracing::warn!(
+                error = %err,
+                platform = "douyin",
+                code,
+                rooms = rooms.len(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "抖音关注在播流被代理阻断，暂停本轮检查"
+            );
+            send_proxy_pause_outcomes(&tx, &completed, &rooms, wait);
+        }
         Err(err) => {
             defer_manual_probe_on_error(&manual_probe, manual_probe_only);
             tracing::warn!(
@@ -1594,6 +1778,89 @@ fn note_douyin_unfollow_miss(
             ),
         }
     }
+}
+
+/// 一次批查的完整结果：已复核状态与未完成范围分开，未完成项不能当离线/取关。
+#[derive(Default)]
+struct BatchFetchResult {
+    statuses: Vec<omnirec_ipc::LiveStatus>,
+    unresolved_uids: HashSet<String>,
+    unresolved_room_ids: HashSet<String>,
+    incomplete_coverage: bool,
+    cooldown: Option<u64>,
+    unreviewed: usize,
+}
+
+impl BatchFetchResult {
+    fn mark_unresolved_status(&mut self, status: &omnirec_ipc::LiveStatus) {
+        let uid = status.uid.trim();
+        if !uid.is_empty() {
+            self.unresolved_uids.insert(uid.to_string());
+        }
+        for id in [status.room_id.as_deref(), status.short_id.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            let id = id.trim().to_ascii_lowercase();
+            if !id.is_empty() {
+                self.unresolved_room_ids.insert(id);
+            }
+        }
+    }
+}
+
+fn room_is_unresolved(
+    platform: &str,
+    room: &omnirec_ipc::RoomRecord,
+    uids: &HashSet<String>,
+    room_ids: &HashSet<String>,
+) -> bool {
+    if let Some(uid) = room
+        .platform_uid
+        .as_deref()
+        .map(str::trim)
+        .filter(|uid| !uid.is_empty())
+    {
+        if uids.contains(uid) {
+            return true;
+        }
+    }
+    if platform == "huya" {
+        let key = room.room_key.trim().to_ascii_lowercase();
+        return !key.is_empty() && room_ids.contains(&key);
+    }
+    // 斗鱼没有独立账号 UID，批量键就是房间号；B 站只认账号 UID。
+    platform == "douyu" && uids.contains(room.room_key.trim())
+}
+
+/// 批量结果里未返回房间的处理方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatchMissAction {
+    /// 平台部分冷却尚未结束，等到冷却截止再查。
+    RetryAt,
+    /// 查询失败/复核未完成/落在未读页：保留上次有效房态，不计缺项、不降级单查。
+    Hold,
+    /// 完整覆盖下确实缺项：沿用原缺项计数与单房回退。
+    SingleCheck,
+}
+
+fn batch_miss_action(
+    platform: &str,
+    cooldown_active: bool,
+    coverage_incomplete: bool,
+    room_unresolved: bool,
+    room_batch_follow: bool,
+) -> BatchMissAction {
+    if cooldown_active {
+        return BatchMissAction::RetryAt;
+    }
+    if room_unresolved {
+        return BatchMissAction::Hold;
+    }
+    if matches!(platform, "douyu" | "huya") && coverage_incomplete && room_batch_follow {
+        return BatchMissAction::Hold;
+    }
+    BatchMissAction::SingleCheck
 }
 
 /// 一次 B 站批量状态请求，服务这一拍的全部可批量房间。
@@ -1702,15 +1969,14 @@ async fn run_batch_check(
                 Vec::new(),
             )
         };
-    // 第三项是「在播项复核失败数」，目前只有虎牙会产生；其余平台恒为 0。
-    let mut partial_cooldown = None;
-    let fetched: Result<
-        (Vec<omnirec_ipc::LiveStatus>, usize, usize),
-        crate::platform::PlatformError,
-    > = if platform == "douyu" {
+    let fetched: Result<BatchFetchResult, crate::platform::PlatformError> = if platform == "douyu" {
         crate::platform::douyu_follow::fetch_live_statuses(&keys, &probe_uids)
             .await
-            .map(|statuses| (statuses, 0, 0))
+            .map(|batch| BatchFetchResult {
+                statuses: batch.statuses,
+                incomplete_coverage: batch.coverage.incomplete,
+                ..Default::default()
+            })
     } else if platform == "huya" {
         match crate::platform::huya_follow::fetch_live_statuses(
             &keys,
@@ -1719,11 +1985,20 @@ async fn run_batch_check(
         )
         .await
         {
-            // 关注列表把重播也算在播：只复核在播项，离线项仍共享一次列表请求。
-            Ok(statuses) => {
-                let (statuses, confirm_failed) =
-                    crate::platform::huya_follow::confirm_live(statuses).await;
-                Ok((statuses, 0, confirm_failed))
+            // 关注列表把重播也算在播：只复核在播项；未复核项单独标记，
+            // 不进入可提交状态，也不能拿来开停录。
+            Ok(batch) => {
+                let outcome = crate::platform::huya_follow::confirm_live(batch.statuses).await;
+                let mut result = BatchFetchResult {
+                    statuses: outcome.reviewed,
+                    incomplete_coverage: batch.coverage.incomplete,
+                    unreviewed: outcome.unreviewed.len(),
+                    ..Default::default()
+                };
+                for item in &outcome.unreviewed {
+                    result.mark_unresolved_status(item);
+                }
+                Ok(result)
             }
             Err(err) => Err(err),
         }
@@ -1731,19 +2006,39 @@ async fn run_batch_check(
         crate::platform::bilibili::fetch_live_statuses(&keys)
             .await
             .map(|batch| {
-                partial_cooldown = batch.cooldown;
-                (batch.statuses, 0, 0)
+                let mut result = BatchFetchResult {
+                    statuses: batch.statuses,
+                    cooldown: batch.cooldown,
+                    ..Default::default()
+                };
+                result.unresolved_uids.extend(
+                    batch
+                        .failed_uids
+                        .iter()
+                        .chain(batch.unrequested_uids.iter())
+                        .map(|uid| uid.trim().to_string())
+                        .filter(|uid| !uid.is_empty()),
+                );
+                result
             })
     };
     match fetched {
-        Ok((statuses, unresolved, confirm_failed)) => {
-            let partial_until =
-                partial_cooldown.map(|wait| Instant::now() + Duration::from_secs(wait));
+        Ok(batch) => {
+            let BatchFetchResult {
+                statuses,
+                unresolved_uids,
+                unresolved_room_ids,
+                incomplete_coverage,
+                cooldown,
+                unreviewed: confirm_failed,
+            } = batch;
+            let partial_until = cooldown.map(|wait| Instant::now() + Duration::from_secs(wait));
             if let Some(until) = partial_until {
                 *not_before.lock().unwrap_or_else(|e| e.into_inner()) = Some(until);
             }
             let returned = statuses.len();
             let live = statuses.iter().filter(|status| status.is_live).count();
+            let mut unresolved = 0usize;
             let mut missing_rooms = Vec::new();
             let mut missing_keys = Vec::new();
             let mut by_key: HashMap<String, omnirec_ipc::LiveStatus> = HashMap::new();
@@ -1833,40 +2128,69 @@ async fn run_batch_check(
                                 .await;
                         send_batch_outcome(&tx, &completed, room.id, outcome);
                     }
-                    None if partial_until.is_some() => {
-                        send_batch_outcome(
-                            &tx,
-                            &completed,
-                            room.id,
-                            Outcome::RetryAt(partial_until.expect("checked is_some")),
-                        );
-                    }
-                    // 批量没返回这个房间：手动房直接回退单房不计缺项；
-                    // 关注导入房计缺项，连续 3 拍缺项后降级为单房监控。
+                    // 批量没返回这个房间：先区分平台冷却、未完成/未读范围与真实缺项；
+                    // 手动房直接回退单房不计缺项，关注导入房连续 3 拍真实缺项才降级。
                     None => {
-                        let key = if platform == "douyu" {
-                            room.room_key.as_str()
-                        } else {
-                            room.platform_uid
-                                .as_deref()
-                                .unwrap_or(room.room_key.as_str())
-                        };
-                        let misses = if matches!(platform, "douyu" | "huya") && !room.batch_follow {
-                            0
-                        } else {
-                            note_batch_missing(&db, platform, &room, &missing_streaks)
-                        };
-                        tracing::debug!(
-                            target: "omnirec_lib::monitor",
-                            room = %room.host_name,
-                            room_id = %room.id,
+                        let is_unresolved = room_is_unresolved(
                             platform,
-                            key,
-                            misses,
-                            "批量状态缺少该房间，回退单房间检查"
+                            &room,
+                            &unresolved_uids,
+                            &unresolved_room_ids,
                         );
-                        missing_keys.push(key.to_string());
-                        missing_rooms.push(room);
+                        match batch_miss_action(
+                            platform,
+                            partial_until.is_some(),
+                            incomplete_coverage,
+                            is_unresolved,
+                            room.batch_follow,
+                        ) {
+                            BatchMissAction::RetryAt => {
+                                unresolved += 1;
+                                send_batch_outcome(
+                                    &tx,
+                                    &completed,
+                                    room.id,
+                                    Outcome::RetryAt(partial_until.expect("checked is_some")),
+                                );
+                            }
+                            BatchMissAction::Hold => {
+                                unresolved += 1;
+                                tracing::debug!(
+                                    target: "omnirec_lib::monitor",
+                                    room = %room.host_name,
+                                    room_id = %room.id,
+                                    platform,
+                                    "批量状态未完成，保留上次有效房态"
+                                );
+                                send_batch_outcome(&tx, &completed, room.id, Outcome::Unknown);
+                            }
+                            BatchMissAction::SingleCheck => {
+                                let key = if platform == "douyu" {
+                                    room.room_key.as_str()
+                                } else {
+                                    room.platform_uid
+                                        .as_deref()
+                                        .unwrap_or(room.room_key.as_str())
+                                };
+                                let misses =
+                                    if matches!(platform, "douyu" | "huya") && !room.batch_follow {
+                                        0
+                                    } else {
+                                        note_batch_missing(&db, platform, &room, &missing_streaks)
+                                    };
+                                tracing::debug!(
+                                    target: "omnirec_lib::monitor",
+                                    room = %room.host_name,
+                                    room_id = %room.id,
+                                    platform,
+                                    key,
+                                    misses,
+                                    "批量状态缺少该房间，回退单房间检查"
+                                );
+                                missing_keys.push(key.to_string());
+                                missing_rooms.push(room);
+                            }
+                        }
                     }
                 }
             }
@@ -1883,12 +2207,17 @@ async fn run_batch_check(
                 &completed,
             )
             .await;
-            update_manual_probe_after_batch(
-                &manual_probe,
-                manual_probe_only,
-                probe_rooms.len(),
-                probe_hits,
-            );
+            if incomplete_coverage {
+                // 关注列表有未读页时按网络失败延后纯手动房探测，不把未读当未命中。
+                defer_manual_probe_on_error(&manual_probe, manual_probe_only);
+            } else {
+                update_manual_probe_after_batch(
+                    &manual_probe,
+                    manual_probe_only,
+                    probe_rooms.len(),
+                    probe_hits,
+                );
+            }
             tracing::debug!(
                 target: "omnirec_lib::monitor",
                 platform,
@@ -1960,6 +2289,20 @@ async fn run_batch_check(
             for room in rooms {
                 send_batch_outcome(&tx, &completed, room.id, Outcome::RetryAt(until));
             }
+        }
+        Err(err) if err.is_proxy_blocked() => {
+            // 代理阻断：整平台暂停本轮，绝不降级为几百路单房请求。
+            let (code, wait) = proxy_scope_pause(&err).unwrap_or(("proxy_blocked", 30));
+            defer_manual_probe_on_error(&manual_probe, manual_probe_only);
+            tracing::warn!(
+                error = %err,
+                platform,
+                code,
+                rooms = rooms.len(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "批量状态被代理阻断，暂停本轮检查"
+            );
+            send_proxy_pause_outcomes(&tx, &completed, &rooms, wait);
         }
         Err(err) => {
             defer_manual_probe_on_error(&manual_probe, manual_probe_only);
@@ -2376,8 +2719,11 @@ async fn run_check(
 ///
 /// 两次成功检查都离线只是「平台这么说」，分片仍在写说明源还活着；
 /// 只有当确认离线且文件确实不再增长时才收尾。
-pub(crate) fn should_stop_for_offline(confirmed: bool, flowing: bool) -> bool {
-    confirmed && !flowing
+pub(crate) fn should_stop_for_offline(
+    confirmed: bool,
+    growth: crate::recorder::FileGrowth,
+) -> bool {
+    confirmed && growth == crate::recorder::FileGrowth::Stopped
 }
 
 /// 单房间自动录制规则：标题包含/排除关键词。
@@ -2424,6 +2770,16 @@ fn target_dir(file: &std::path::Path, fallback: &std::path::Path) -> std::path::
         .unwrap_or_else(|| fallback.to_path_buf())
 }
 
+/// 统一取房间信息：绑定通知归属房间，监控始终走跳过缓存的新鲜结果。
+async fn fetch_room_info_fresh(
+    broker: &StreamBroker,
+    room: &omnirec_ipc::RoomRecord,
+) -> Result<Arc<RoomInfo>, PlatformError> {
+    let reference = room_ref(room);
+    crate::proxy::notice::with_rooms(vec![room.id.clone()], broker.room_info_fresh(&reference))
+        .await
+}
+
 /// 检测一个房间，并把结果归类成排期需要的四种情况。
 async fn check_room(
     app: &AppHandle,
@@ -2432,15 +2788,15 @@ async fn check_room(
     recorder: &Arc<Recorder>,
     room: &omnirec_ipc::RoomRecord,
 ) -> Outcome {
-    let reference = room_ref(room);
-    match broker.room_info_fresh(&reference).await {
-        Ok(info) => check_room_info(app, db, broker, recorder, room, info).await,
+    let epoch = room_epoch(&room.id);
+    match fetch_room_info_fresh(broker, room).await {
+        Ok(info) => check_room_info(app, db, broker, recorder, room, info, Some(epoch)).await,
         Err(PlatformError::NotLive) => {
             // 平台明确返回「未开播」：统一走离线状态推进，确保 is_live 归零并触发自动停录确认。
             let info = Arc::new(offline_room_info(room));
-            check_room_info(app, db, broker, recorder, room, info).await
+            check_room_info(app, db, broker, recorder, room, info, Some(epoch)).await
         }
-        Err(err) => check_room_error(app, db, recorder, room, err).await,
+        Err(err) => check_room_error(app, db, recorder, room, err, Some(epoch)).await,
     }
 }
 
@@ -2452,19 +2808,22 @@ async fn check_room_with_live(
     recorder: &Arc<Recorder>,
     room: &omnirec_ipc::RoomRecord,
 ) -> (Outcome, Option<bool>) {
-    let reference = room_ref(room);
-    match broker.room_info_fresh(&reference).await {
+    let epoch = room_epoch(&room.id);
+    match fetch_room_info_fresh(broker, room).await {
         Ok(info) => {
             let is_live = info.is_live;
-            let outcome = check_room_info(app, db, broker, recorder, room, info).await;
+            let outcome = check_room_info(app, db, broker, recorder, room, info, Some(epoch)).await;
             (outcome, Some(is_live))
         }
         Err(PlatformError::NotLive) => {
             let info = Arc::new(offline_room_info(room));
-            let outcome = check_room_info(app, db, broker, recorder, room, info).await;
+            let outcome = check_room_info(app, db, broker, recorder, room, info, Some(epoch)).await;
             (outcome, Some(false))
         }
-        Err(err) => (check_room_error(app, db, recorder, room, err).await, None),
+        Err(err) => (
+            check_room_error(app, db, recorder, room, err, Some(epoch)).await,
+            None,
+        ),
     }
 }
 
@@ -2473,8 +2832,8 @@ async fn check_room_with_live(
 /// 批量检查时先落库、推事件，再把动作扔到独立任务；单房间检查仍同步等待。
 #[derive(Clone)]
 enum RoomAction {
-    Start(Box<omnirec_ipc::RoomRecord>),
-    Stop,
+    Start(Box<omnirec_ipc::RoomRecord>, u64),
+    Stop(u64),
 }
 
 /// 单房间检查：先应用状态，再同步执行开录/停录。
@@ -2485,8 +2844,9 @@ async fn check_room_info(
     recorder: &Arc<Recorder>,
     room: &omnirec_ipc::RoomRecord,
     info: Arc<crate::platform::RoomInfo>,
+    expected_epoch: Option<u64>,
 ) -> Outcome {
-    let (outcome, action) = apply_room_info(app, db, recorder, room, info).await;
+    let (outcome, action) = apply_room_info(app, db, recorder, room, info, expected_epoch).await;
     if let Some(action) = action {
         run_room_action(app, broker, recorder, room, action).await;
     }
@@ -2505,7 +2865,7 @@ async fn check_room_info_deferred(
     room: &omnirec_ipc::RoomRecord,
     info: Arc<crate::platform::RoomInfo>,
 ) -> Outcome {
-    let (outcome, action) = apply_room_info(app, db, recorder, room, info).await;
+    let (outcome, action) = apply_room_info(app, db, recorder, room, info, None).await;
     if let Some(action) = action {
         let app = app.clone();
         let broker = broker.clone();
@@ -2524,13 +2884,18 @@ async fn check_room_info_deferred(
 /// 缺 UID 的房间进不了 B 站批量状态接口，如果只在 `touch_room_throttled`
 /// 里更新在线人数，UID 永远补不上。
 fn needs_room_write(room: &omnirec_ipc::RoomRecord, info: &RoomInfo) -> bool {
+    // 资料接口失败产生的占位名不得覆盖历史昵称，也不该把它当成结构性变化反复写库。
+    let placeholder_host = crate::db::is_placeholder_host(info)
+        && !room.host_name.trim().is_empty()
+        && room.host_name != info.host_name;
     info.is_live != room.is_live
         || (!info.room_name.is_empty() && info.room_name != room.title)
-        || (!info.host_name.is_empty() && info.host_name != room.host_name)
+        || (!info.host_name.is_empty() && info.host_name != room.host_name && !placeholder_host)
         || (info.avatar_url.is_some() && info.avatar_url != room.avatar_url)
         || (info.cover_url.is_some() && info.cover_url != room.cover_url)
         || (info.area_name.is_some() && info.area_name != room.area_name)
-        || info.started_at != room.started_at
+        // 在播响应缺开播时间时保留本场已有证据，不算结构性变化。
+        || (info.started_at != room.started_at && !(info.is_live && info.started_at.is_none() && room.is_live))
         || crate::db::platform_uid_of(info)
             .is_some_and(|uid| room.platform_uid.as_deref() != Some(uid.as_str()))
         || crate::db::internal_room_id_of(info)
@@ -2546,12 +2911,50 @@ async fn apply_room_info(
     recorder: &Arc<Recorder>,
     room: &omnirec_ipc::RoomRecord,
     info: Arc<crate::platform::RoomInfo>,
+    expected_epoch: Option<u64>,
 ) -> (Outcome, Option<RoomAction>) {
-    // 批量/单查从快照到真正落库之间用户可能已经移除房间：软删行不再写状态，
-    // 更不能再触发开录（start_checked 也会复查，这里是第一道闸）。
-    if db.room_removed(&room.id).unwrap_or(false) {
-        tracing::debug!(room_id = %room.id, "房间已移除，忽略本轮状态");
+    // 批量/单查从快照到真正落库之间用户可能已经移除或删除重加：
+    // 软删行、旧代次结果不再写状态，更不能触发开录/停录。
+    match db.room_removed(&room.id) {
+        Ok(false) => {}
+        Ok(true) => {
+            tracing::debug!(room_id = %room.id, "房间已移除，忽略本轮状态");
+            return (Outcome::Ok, None);
+        }
+        Err(err) => {
+            tracing::warn!(%err, room_id = %room.id, "读取房间移除标记失败，忽略本轮状态");
+            return (Outcome::Ok, None);
+        }
+    }
+    if expected_epoch.is_some_and(|epoch| room_epoch(&room.id) != epoch) {
+        tracing::debug!(room_id = %room.id, "房间已删除重加，忽略旧回包");
         return (Outcome::Ok, None);
+    }
+    // 批量路径没有随请求携带代次：用快照 updated_at 复核行身份，
+    // 删除重加、规则变更或并发刷新后的旧批量回包一律作废。
+    if expected_epoch.is_none() {
+        match db.get_room(&room.id) {
+            Ok(Some(current))
+                if current.removed_at.is_none() && current.updated_at == room.updated_at => {}
+            _ => return (Outcome::Ok, None),
+        }
+    }
+    // 核实平台、规范房间与稳定标识；身份不符的迟到/串房回包不写库也不进证据。
+    if !evidence::matches_room(room, &info) {
+        tracing::debug!(room_id = %room.id, "房态回包房间身份不符，忽略本轮状态");
+        return (Outcome::Ok, None);
+    }
+    // 共享离线证据：迟到旧回包丢弃，同一判定 ID 的重复消费者不重复计数/开停录。
+    let verdict = evidence::observe(room, &info);
+    match verdict {
+        evidence::Verdict::Stale => {
+            tracing::debug!(room_id = %room.id, "收到过期房态回包，忽略");
+            return (Outcome::Ok, None);
+        }
+        evidence::Verdict::DuplicateLive | evidence::Verdict::OfflineDuplicate => {
+            return (Outcome::Ok, None);
+        }
+        _ => {}
     }
     let mut action = None;
     // 这一拍查通了：之前那条检测错误已经过时，清掉再推一次事件，
@@ -2559,14 +2962,10 @@ async fn apply_room_info(
     if recorder.clear_detect_error(&room.id) {
         recorder.broadcast_room(app, &room.id);
     }
-    // 只有结构性字段变化才整行写库并推前端（G2）。
-    // 在线人数这类数字每次检测都在跳，以前会让每个房间每秒一次整行 UPDATE，
-    // WAL 被持续推大；现在它们 10 秒才落一次，界面最多滞后 10 秒。
-    // UID 也算结构性字段：缺 UID 的旧房间如果只走 touch_room_throttled，
-    // 平台返回的 UID 永远不会落库，也就永远进不了 B 站批量状态接口。
+    // 只有结构性字段变化才整行写库并推前端（G2）：在线人数按 10 秒节流，
+    // 但每次有效房态都会推进成功时间，失败尝试不会覆盖它。
     let structural = needs_room_write(room, &info);
     if structural {
-        // 在播/离线翻转是用户最关心的状态变化，留一条 INFO 方便回溯。
         if info.is_live != room.is_live {
             tracing::info!(
                 room = %room.host_name,
@@ -2577,15 +2976,16 @@ async fn apply_room_info(
             );
         }
         if let Err(err) = db.update_room_info(&room.id, &info) {
-            tracing::warn!(%err, "更新房间信息失败");
+            // 关键写入失败：不拿旧快照继续判断开录/停录。
+            tracing::warn!(%err, room_id = %room.id, "更新房间信息失败");
+            return (Outcome::Ok, None);
         }
         recorder.broadcast_room(app, &room.id);
     } else {
-        // 在线人数这类高频字段走节流写库；但写进去了就得推事件，
-        // 否则监控页的数字会一直冻在打开那一刻（H1）。
         match db.touch_room_throttled(&room.id, info.online, ROOM_TOUCH_INTERVAL) {
-            Ok(changed) => {
-                if changed && room.online != info.online {
+            Ok(touched) => {
+                // 只在库中人数真的变化时广播；节流命中、人数缺失或同值不刷前端。
+                if touched.online_changed {
                     recorder.broadcast_room(app, &room.id);
                 }
             }
@@ -2593,56 +2993,77 @@ async fn apply_room_info(
         }
     }
 
-    // 状态落库后重新读取房间行：自动开录规则、标题、开播时间与单房覆盖
-    // 必须使用最新值，不能继续用本轮开始时的 rooms_cache 快照。
-    let fresh_room = db.get_room(&room.id).ok().flatten();
-    let current = fresh_room.as_ref().unwrap_or(room);
-    if info.is_live {
-        recorder.clear_offline(&room.id);
-        // 上一拍确认过离线、这一拍又报在播：是新一场，解掉上一场的
-        // 结束静默与手动停录抑制。没有开播时间的平台全靠这个信号（H7）。
-        if recorder.new_session_after_offline(&room.id) {
-            tracing::info!(room = %current.host_name, "离线后又报在播，按新一场处理");
-        }
-        // 手动停录过的房间在本次直播内不再自动拉起，等主播下播后复位；
-        // 上一场刚自然结束、平台还显示在播时也先等一等（S2/S3）。
-        if current.auto_record
-            && !current.monitor_paused
-            && auto_record_allowed(current, &info.room_name)
-            && !recorder.is_recording(&room.id)
-            && !recorder.auto_suppressed(&room.id, info.started_at)
-            && !recorder.auto_blocked(&room.id, info.started_at)
-            && !recorder.in_failure_cooldown(&room.id)
-            && !recorder.in_start_cooldown(&room.id)
-            && !recorder.is_finalizing(&room.id)
-        {
-            action = Some(RoomAction::Start(Box::new(current.clone())));
-        }
-    } else {
-        // 一次离线可能只是接口抖动 / 字段缺失，连续两次才认（S1）。
-        let confirmed = recorder.confirm_offline(&room.id);
-        if !confirmed {
-            // 还没攒够两次：什么都别改。尤其是不能 resume_auto ——
-            // 单次假离线会清掉「用户手动停录」的抑制，同一场直播里
-            // 刚停的录就会被下一拍自动拉起（B2）。
+    // 状态落库后重新读取房间行：读取失败/已移除时不能拿旧快照启动或停录。
+    let current = match db.get_room(&room.id) {
+        Ok(Some(current)) if current.removed_at.is_none() => current,
+        Ok(_) => return (Outcome::Ok, None),
+        Err(err) => {
+            tracing::warn!(%err, room_id = %room.id, "回读房间失败，跳过本轮开停录");
             return (Outcome::Ok, None);
         }
-        if recorder.is_recording(&room.id) {
-            // 确认了吗，还要看文件是不是仍在增长（R2）。
-            if should_stop_for_offline(true, recorder.flowing_async(&room.id).await) {
-                // 告诉录制侧「这次是平台确认离线」，它才不会把收尾
-                // 当成误停、也不会挡住紧接着的下一场开播（A8）。
-                recorder.note_offline_stop(&room.id);
-                action = Some(RoomAction::Stop);
+    };
+    let epoch = room_epoch(&room.id);
+    match verdict {
+        evidence::Verdict::Live => {
+            // 上一拍确认过离线、这一拍又报在播：是新一场，解掉上一场的
+            // 结束静默与手动停录抑制。没有开播时间的平台全靠这个信号（H7）。
+            if recorder.new_session_after_offline(&room.id) {
+                tracing::info!(room = %current.host_name, "离线后又报在播，按新一场处理");
+            }
+            // 有效标题才参与过滤：本次未取到标题时沿用库中最近一次有效标题。
+            let effective_title = if info.room_name.trim().is_empty() {
+                current.title.as_str()
             } else {
-                // 平台说下播、文件却还在写：更像是状态接口误报。
-                // 计数已清零，下一轮重新确认，不切断健康录像。
-                tracing::warn!(
-                    room = %room.host_name,
-                    "平台报离线，但录像仍在增长，暂不停录"
-                );
+                info.room_name.as_str()
+            };
+            // 手动停录、上一场静默、失败冷却、收尾互斥都保留。
+            if current.auto_record
+                && !current.monitor_paused
+                && auto_record_allowed(&current, effective_title)
+                && !recorder.is_recording(&room.id)
+                && !recorder.auto_suppressed(&room.id, info.started_at)
+                && !recorder.auto_blocked(&room.id, info.started_at)
+                && !recorder.in_failure_cooldown(&room.id)
+                && !recorder.in_start_cooldown(&room.id)
+                && !recorder.is_finalizing(&room.id)
+            {
+                action = Some(RoomAction::Start(Box::new(current.clone()), epoch));
             }
         }
+        evidence::Verdict::OfflineReady(token) => {
+            // 两次独立有效离线后复核录像是否仍在增长：增长则丢弃本轮证据并保留手停，
+            // 增长未知（读目录/元数据/统计任务失败）暂缓，不能当成停止增长。
+            let growth = if recorder.is_recording(&room.id) {
+                recorder.flowing_async(&room.id).await
+            } else {
+                crate::recorder::FileGrowth::Stopped
+            };
+            if !should_stop_for_offline(true, growth) {
+                if growth == crate::recorder::FileGrowth::Growing {
+                    evidence::discard_offline(&room.id, token);
+                    tracing::warn!(
+                        room = %current.host_name,
+                        "平台报离线，但录像仍在增长，丢弃本轮离线证据"
+                    );
+                } else {
+                    tracing::debug!(room_id = %room.id, "录像增长未知，暂缓下播确认");
+                }
+                return (Outcome::Ok, None);
+            }
+            // 异步复核期间可能出现新在播/移除：提交前复查身份与令牌，副作用只结算一次。
+            if db.room_removed(&room.id).unwrap_or(true)
+                || room_epoch(&room.id) != epoch
+                || !recorder.commit_offline_end(&room.id, token)
+            {
+                return (Outcome::Ok, None);
+            }
+            if recorder.is_recording(&room.id) && !recorder.stopping(&room.id) {
+                // 告诉录制侧「这次是平台确认离线」，它才不会把收尾当成误停。
+                recorder.note_offline_stop(&room.id);
+                action = Some(RoomAction::Stop(epoch));
+            }
+        }
+        _ => {}
     }
     (Outcome::Ok, action)
 }
@@ -2656,7 +3077,11 @@ async fn run_room_action(
     action: RoomAction,
 ) {
     match action {
-        RoomAction::Start(fresh_room) => {
+        RoomAction::Start(fresh_room, epoch) => {
+            // 排队期间房间被移除/删除重加：旧任务不得接管新房间。
+            if room_epoch(&room.id) != epoch || recorder.room_removed(&room.id) {
+                return;
+            }
             let media_root = recorder.media_root();
             let disk_root = media_root.clone();
             let (can_start, message, missing) = tokio::task::spawn_blocking(move || {
@@ -2720,7 +3145,15 @@ async fn run_room_action(
                 }
             }
         }
-        RoomAction::Stop => {
+        RoomAction::Stop(epoch) => {
+            // 停止前核对房间身份、仍在录制且未进入收尾；旧回包不得停掉新任务。
+            if room_epoch(&room.id) != epoch
+                || recorder.room_removed(&room.id)
+                || !recorder.is_recording(&room.id)
+                || recorder.stopping(&room.id)
+            {
+                return;
+            }
             if let Err(err) = recorder.stop(app, &room.id, "stream_ended").await {
                 tracing::debug!(room = %room.host_name, %err, "平台确认离线后停止录制失败");
             }
@@ -2728,22 +3161,44 @@ async fn run_room_action(
     }
 }
 
-/// 平台请求失败：只更新提示与排期分类，不猜测开播状态。
+/// 供手动刷新复用同一套房态应用与副作用（含证据去重、增长复核、开停录门槛）。
+pub(crate) async fn apply_refreshed_room(
+    app: &AppHandle,
+    db: &Db,
+    broker: &StreamBroker,
+    recorder: &Arc<Recorder>,
+    room: &omnirec_ipc::RoomRecord,
+    info: Arc<crate::platform::RoomInfo>,
+    expected_epoch: Option<u64>,
+) -> Outcome {
+    check_room_info(app, db, broker, recorder, room, info, expected_epoch).await
+}
+
+/// 平台请求失败：只更新提示与排期分类，不猜测开播状态，不覆盖上次成功时间。
 async fn check_room_error(
     app: &AppHandle,
     db: &Db,
     recorder: &Arc<Recorder>,
     room: &omnirec_ipc::RoomRecord,
     err: PlatformError,
+    expected_epoch: Option<u64>,
 ) -> Outcome {
+    match db.room_removed(&room.id) {
+        Ok(false) if expected_epoch.is_none_or(|epoch| room_epoch(&room.id) == epoch) => {}
+        _ => return Outcome::Ok,
+    }
     let _ = db.touch_room(&room.id);
     // 未开播是正常状态，不算失败，也不该退避。
     if matches!(err, PlatformError::NotLive) {
         return Outcome::Ok;
     }
+    // 代理配置错误/双路不可用：不按房间失败计数，不触发开录，错峰暂缓等待恢复唤醒。
+    let paused = proxy_scope_pause(&err);
     // broker 冷却期内这次请求根本没出门，按它给的秒数重排即可。
-    if let Some(secs) = err.retry_after() {
-        return Outcome::Retry(secs as i64);
+    if paused.is_none() {
+        if let Some(secs) = err.retry_after() {
+            return Outcome::Retry(secs as i64);
+        }
     }
     let hint = match &err {
         PlatformError::RoomNotFound(_) => crate::i18n::text(
@@ -2760,6 +3215,13 @@ async fn check_room_error(
         recorder.broadcast_room(app, &room.id);
     } else {
         tracing::debug!(room = %room.host_name, %hint, "刷新房间仍失败");
+    }
+    if let Some((_code, wait)) = paused {
+        return Outcome::Paused(proxy_pause_until(wait, &room.id, Instant::now()));
+    }
+    if err.is_proxy_blocked() {
+        // 受限目标/暂态阻断：短退避错峰，不升级成整平台补查。
+        return Outcome::Retry(5 + spread(&room.id, 30));
     }
     if err.is_throttle() {
         Outcome::Throttled
@@ -3415,6 +3877,102 @@ mod tests {
     }
 
     #[test]
+    fn batch_miss_action_holds_unresolved_and_unread_ranges() {
+        assert_eq!(
+            batch_miss_action("bilibili", true, false, false, true),
+            BatchMissAction::RetryAt,
+            "冷却期间所有缺项都要等冷却结束"
+        );
+        assert_eq!(
+            batch_miss_action("bilibili", false, false, true, true),
+            BatchMissAction::Hold,
+            "B 站失败或未请求 UID 不能按真实缺项降级"
+        );
+        assert_eq!(
+            batch_miss_action("douyu", false, true, false, true),
+            BatchMissAction::Hold,
+            "斗鱼有未读页时未返回的关注房不能计取关/缺失"
+        );
+        assert_eq!(
+            batch_miss_action("huya", false, true, false, true),
+            BatchMissAction::Hold,
+            "虎牙有未读页时未返回的关注房不能计取关/缺失"
+        );
+        assert_eq!(
+            batch_miss_action("huya", false, true, false, false),
+            BatchMissAction::SingleCheck,
+            "仅顺带探测的手动房未命中沿用错峰单查"
+        );
+        assert_eq!(
+            batch_miss_action("huya", false, false, false, true),
+            BatchMissAction::SingleCheck,
+            "完整覆盖下真实缺项才回退原单查规则"
+        );
+    }
+
+    #[test]
+    fn unresolved_scope_matches_failed_uids_and_huya_room_ids() {
+        let mut huya = batch_room();
+        huya.platform = "huya".into();
+        huya.platform_uid = Some("uid-1".into());
+        huya.room_key = "660000".into();
+        let mut scope = BatchFetchResult::default();
+        scope.unresolved_uids.insert("uid-1".into());
+        assert!(room_is_unresolved(
+            "huya",
+            &huya,
+            &scope.unresolved_uids,
+            &scope.unresolved_room_ids
+        ));
+
+        let mut bili = batch_room();
+        bili.platform = "bilibili".into();
+        bili.platform_uid = Some("42".into());
+        bili.room_key = "u2".into();
+        let mut batch = BatchFetchResult {
+            statuses: vec![],
+            ..Default::default()
+        };
+        batch.mark_unresolved_status(&omnirec_ipc::LiveStatus {
+            uid: "u2".into(),
+            room_id: Some("770000".into()),
+            short_id: Some("Alias".into()),
+            uname: String::new(),
+            title: String::new(),
+            avatar_url: None,
+            cover_url: None,
+            area_name: None,
+            is_live: true,
+            video_loop: false,
+            started_at: None,
+            online: None,
+        });
+        let mut huya2 = huya.clone();
+        huya2.platform_uid = Some("u2".into());
+        assert!(room_is_unresolved(
+            "huya",
+            &huya2,
+            &batch.unresolved_uids,
+            &batch.unresolved_room_ids
+        ));
+        let mut huya_alias = huya.clone();
+        huya_alias.platform_uid = None;
+        huya_alias.room_key = "ALIAS".into();
+        assert!(room_is_unresolved(
+            "huya",
+            &huya_alias,
+            &batch.unresolved_uids,
+            &batch.unresolved_room_ids
+        ));
+        assert!(!room_is_unresolved(
+            "bilibili",
+            &bili,
+            &batch.unresolved_uids,
+            &batch.unresolved_room_ids
+        ));
+    }
+
+    #[test]
     fn douyin_missing_keeps_only_known_offline_follow_rooms() {
         let mut room = batch_room();
         room.platform = "douyin".into();
@@ -3657,6 +4215,7 @@ mod tests {
             area_name: None,
             online: None,
             started_at: None,
+            started_at_source: None,
         }
     }
 
@@ -4154,12 +4713,16 @@ mod tests {
 
     #[test]
     fn offline_stops_only_when_the_file_stopped_growing() {
+        use crate::recorder::FileGrowth::{Growing, Stopped, Unknown};
         // 确认了离线、文件也停了 → 收尾。
-        assert!(should_stop_for_offline(true, false));
+        assert!(should_stop_for_offline(true, Stopped));
         // 确认了离线但分片仍在写 → 更像接口误报，继续录（R2）。
-        assert!(!should_stop_for_offline(true, true));
-        assert!(!should_stop_for_offline(false, false));
-        assert!(!should_stop_for_offline(false, true));
+        assert!(!should_stop_for_offline(true, Growing));
+        // 增长未知（读目录/元数据/统计任务失败）不能当成停止增长。
+        assert!(!should_stop_for_offline(true, Unknown));
+        assert!(!should_stop_for_offline(false, Stopped));
+        assert!(!should_stop_for_offline(false, Growing));
+        assert!(!should_stop_for_offline(false, Unknown));
     }
 
     #[test]
@@ -4469,5 +5032,200 @@ mod tests {
             "未过期退避继续遵守退避"
         );
         assert!(schedule["backoff"].backoff);
+    }
+
+    #[test]
+    fn proxy_scope_pause_only_covers_config_and_dual_failure() {
+        let blocked = |code: &str| {
+            PlatformError::Proxy(crate::proxy::Blocked {
+                code: code.to_string(),
+            })
+        };
+        assert_eq!(
+            proxy_scope_pause(&blocked("proxy_config")).map(|v| v.0),
+            Some("proxy_config")
+        );
+        assert_eq!(
+            proxy_scope_pause(&blocked("proxy_unavailable")).map(|v| v.0),
+            Some("proxy_unavailable")
+        );
+        assert!(proxy_scope_pause(&blocked("proxy_restricted")).is_none());
+        assert!(proxy_scope_pause(&blocked("proxy_stale")).is_none());
+        assert!(proxy_scope_pause(&PlatformError::Network("reset".into())).is_none());
+    }
+
+    #[test]
+    fn proxy_pause_is_staggered_and_recovery_respreads_without_backlog() {
+        let now = Instant::now();
+        let a = proxy_pause_until(15, "room-a", now);
+        let b = proxy_pause_until(15, "room-b", now);
+        assert!(a >= now + Duration::from_secs(15));
+        assert!(b >= now + Duration::from_secs(15));
+        assert!(a < now + Duration::from_secs(46) && b < now + Duration::from_secs(46));
+        assert_ne!(a, b, "不同房间的暂停截止应错峰");
+
+        let mut schedule: HashMap<String, Schedule> = HashMap::new();
+        let mut paused = entry(0);
+        paused.inflight = false;
+        paused.backoff = true;
+        paused.network_paused = true;
+        paused.next_at = now + Duration::from_secs(200);
+        schedule.insert("rm-1".into(), paused);
+        let mut normal = entry(0);
+        normal.next_at = now + Duration::from_secs(200);
+        schedule.insert("rm-2".into(), normal);
+        let mut batches: HashMap<&'static str, BatchState> = HashMap::new();
+        let mut bili = BatchState::new();
+        bili.interval = Some(30);
+        batches.insert("bilibili", bili);
+        let platforms: HashMap<String, String> = [
+            ("rm-1".to_string(), "bilibili".to_string()),
+            ("rm-2".to_string(), "bilibili".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let blocked: HashSet<String> = std::iter::once("douyu".to_string()).collect();
+
+        // base=0 时恢复唤醒不得重排或启动监控。
+        respread_after_proxy_change(&mut schedule, &mut batches, 0, now, &platforms, &blocked);
+        assert!(schedule["rm-1"].network_paused);
+        assert_eq!(batches["bilibili"].interval, Some(30));
+
+        respread_after_proxy_change(&mut schedule, &mut batches, 30, now, &platforms, &blocked);
+        assert!(!schedule["rm-1"].network_paused);
+        assert!(schedule["rm-1"].next_at < now + Duration::from_secs(30));
+        assert!(!schedule["rm-1"].backoff);
+        assert_eq!(
+            schedule["rm-2"].next_at,
+            now + Duration::from_secs(200),
+            "非网络暂停条目不被恢复唤醒提前"
+        );
+        assert_eq!(batches["bilibili"].interval, None);
+        assert!(batches["bilibili"].at.is_none());
+    }
+
+    #[test]
+    fn paused_outcome_marks_network_pause_and_releases_inflight() {
+        let mut s = entry(0);
+        s.inflight = true;
+        let until = Instant::now() + Duration::from_secs(20);
+        apply(
+            "rm-p",
+            &mut s,
+            Outcome::Paused(until),
+            secs(30),
+            secs(120),
+            true,
+        );
+        assert!(!s.inflight);
+        assert!(s.network_paused);
+        assert_eq!(s.next_at, until);
+        assert_eq!(s.error_count, 0, "网络暂停不计入房间失败");
+        apply("rm-p", &mut s, Outcome::Ok, secs(30), secs(120), true);
+        assert!(!s.network_paused);
+    }
+
+    #[test]
+    fn placeholder_host_does_not_force_structural_write() {
+        let mut room = batch_room();
+        room.platform = "bilibili".into();
+        room.host_name = "历史昵称".into();
+        let info = RoomInfo {
+            host_name: "主播 42".into(),
+            room_name: room.title.clone(),
+            avatar_url: room.avatar_url.clone(),
+            cover_url: room.cover_url.clone(),
+            area_name: room.area_name.clone(),
+            is_live: room.is_live,
+            started_at: room.started_at,
+            online: room.online,
+            stable_id: Some(room.room_key.clone()),
+            extra: serde_json::json!({ "uid": 42 }),
+        };
+        assert!(!needs_room_write(&room, &info));
+        room.host_name.clear();
+        assert!(
+            needs_room_write(&room, &info),
+            "没有历史昵称的新房仍可写入占位名"
+        );
+    }
+
+    #[test]
+    fn short_interval_monitor_touch_updates_online_without_unconditional_broadcast() {
+        let mut snapshot = batch_room();
+        snapshot.online = Some(7);
+        let mut only_online = room_info_for(&snapshot, Some("42"));
+        only_online.online = Some(8);
+        assert!(
+            !needs_room_write(&snapshot, &only_online),
+            "只有人数变化时走 10 秒节流，不整行写库"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("monitor-f5.db")).unwrap();
+        db.exec_batch_for_test(
+            "INSERT INTO room (id, platform, room_key, platform_uid, canonical_url, title, host_name,
+                online, last_checked_at, online_written_at, created_at, updated_at)
+             VALUES ('rm-f5', 'bilibili', '1', '42', 'https://live.bilibili.com/1', '旧标题', '旧主播',
+                7, 1000, 1000, 0, 0)",
+        )
+        .unwrap();
+
+        // 每 5 秒送一次 8→12，使用受控时间验证 10 秒节流、成功时间独立推进与广播边界。
+        let steps = [
+            (1005, 8, false),
+            (1010, 9, true),
+            (1015, 10, false),
+            (1020, 11, true),
+            (1025, 12, false),
+            (1030, 12, true),
+            (1035, 12, false),
+            (1040, 12, false),
+        ];
+        let mut broadcasts = 0;
+        for (at, incoming, should_broadcast) in steps {
+            let outcome = db
+                .touch_room_throttled_at("rm-f5", Some(incoming), ROOM_TOUCH_INTERVAL, at)
+                .expect("受控节流更新失败");
+            if outcome.online_changed {
+                broadcasts += 1;
+            }
+            assert_eq!(
+                outcome.online_changed, should_broadcast,
+                "t={at} 广播只在库中人数真的变化时发生"
+            );
+            let current = db.get_room("rm-f5").unwrap().unwrap();
+            assert_eq!(
+                current.last_checked_at,
+                Some(at),
+                "t={at} 有效房态必须推进成功时间"
+            );
+        }
+        assert_eq!(broadcasts, 3);
+        assert_eq!(db.get_room("rm-f5").unwrap().unwrap().online, Some(12));
+
+        // 缺失人数：保留旧值、不广播，但成功时间推进。
+        let missing = db
+            .touch_room_throttled_at("rm-f5", None, ROOM_TOUCH_INTERVAL, 1045)
+            .unwrap();
+        assert!(!missing.online_changed);
+        let current = db.get_room("rm-f5").unwrap().unwrap();
+        assert_eq!(current.online, Some(12));
+        assert_eq!(current.last_checked_at, Some(1045));
+
+        // 真实失败只记录尝试时间，不推进成功时间，也不占用人次节流窗口。
+        db.touch_room_at("rm-f5", 1048).unwrap();
+        let current = db.get_room("rm-f5").unwrap().unwrap();
+        assert_eq!(current.last_checked_at, Some(1045));
+        assert_eq!(current.online, Some(12));
+
+        let recovered = db
+            .touch_room_throttled_at("rm-f5", Some(13), ROOM_TOUCH_INTERVAL, 1050)
+            .unwrap();
+        assert!(recovered.online_written);
+        assert!(recovered.online_changed);
+        let current = db.get_room("rm-f5").unwrap().unwrap();
+        assert_eq!(current.online, Some(13));
+        assert_eq!(current.last_checked_at, Some(1050));
     }
 }

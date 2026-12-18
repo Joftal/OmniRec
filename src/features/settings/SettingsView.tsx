@@ -17,7 +17,6 @@ import {
   trashOpen,
   settingsUpdate,
   settingsPreferences,
-  settingsChanges,
   type Preferences,
   type AppInfo,
   type FfmpegStatus,
@@ -26,6 +25,8 @@ import {
   type Settings,
   type TrashInfo,
 } from "../../lib/ipc";
+import { checkProxyUrl, proxyRuntime, useProxyRuntime } from "../../lib/proxy";
+import { PROXY_SETTINGS_ENTRY_KEY, PROXY_SETTINGS_PAGE } from "../../lib/appNoticeFormat";
 import { Button, Segmented, Switch, cx, fieldClass } from "../../components/ui/Controls";
 import CrfInput from "../../components/ui/CrfInput";
 import { ButtonGroup, type ButtonGroupItem } from "../../components/arc/button-group/button-group";
@@ -35,6 +36,7 @@ import { SelectMenu } from "../../components/ui/SelectMenu";
 import InfoTip from "../../components/ui/InfoTip";
 import InlineAlert from "../../components/ui/InlineAlert";
 import AccountSection from "./AccountSection";
+import ProxySection from "./ProxySection";
 import DanmakuSettingsPanel from "../watch/DanmakuSettingsPanel";
 import "../watch/player-controls.css";
 import { AboutSection } from "./AboutSection";
@@ -47,7 +49,13 @@ import {
 } from "../../lib/burnOptions";
 
 import { unsignedSetting } from "./numberInput";
-import { countDeferredSettingChanges } from "./settingsDiff";
+import {
+  countDeferredSettingChanges,
+  IMMEDIATE_SETTING_KEYS,
+  PROXY_SETTING_KEYS,
+  settingValuesEqual,
+  settingsChanges,
+} from "./settingsDiff";
 import { invalidateRequestSeq, isLatestRequestSeq, nextRequestSeq } from "../../lib/requestSequence";
 
 function formatBytes(bytes: number): string {
@@ -93,7 +101,7 @@ const QN_OPTIONS = [
 
 const RECORD_QN_OPTIONS = [{ value: 40000, key: "qnHighest" }];
 
-export type PageKey = "account" | "record" | "danmaku" | "storage" | "notify" | "appearance" | "system" | "about";
+export type PageKey = "account" | "record" | "danmaku" | "storage" | "notify" | "appearance" | "proxy" | "system" | "about";
 
 type NavGroup = "account" | "recording" | "app";
 
@@ -144,6 +152,12 @@ const ICON = {
       <path d="M8 1.4v1.4M8 13.2v1.4M1.4 8h1.4M13.2 8h1.4M3.3 3.3l1 1M11.7 11.7l1 1M12.7 3.3l-1 1M4.3 11.7l-1 1" strokeLinecap="round" />
     </svg>
   ),
+  proxy: (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden>
+      <circle cx="8" cy="8" r="6.2" />
+      <path d="M1.8 8h12.4M8 1.8c2 1.8 2.9 3.9 2.9 6.2S10 12.4 8 14.2M8 1.8C6 3.6 5.1 5.7 5.1 8s.9 4.4 2.9 6.2" />
+    </svg>
+  ),
   system: (
     <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden>
       <rect x="1.8" y="2.8" width="12.4" height="8" rx="1.6" />
@@ -165,6 +179,7 @@ const PAGES: PageMeta[] = [
   { key: "storage", labelKey: "settings.navStorage", titleKey: "settings.pageStorage", descKey: "settings.pageStorageDesc", icon: ICON.storage, group: "recording" },
   { key: "notify", labelKey: "settings.navNotify", titleKey: "settings.pageNotify", descKey: "settings.pageNotifyDesc", icon: ICON.notify, group: "app" },
   { key: "appearance", labelKey: "settings.navAppearance", titleKey: "settings.pageAppearance", descKey: "settings.pageAppearanceDesc", icon: ICON.appearance, group: "app" },
+  { key: "proxy", labelKey: "proxy.nav", titleKey: "proxy.title", descKey: "proxy.desc", icon: ICON.proxy, group: "app" },
   { key: "system", labelKey: "settings.navSystem", titleKey: "settings.pageSystem", descKey: "settings.pageSystemDesc", icon: ICON.system, group: "app" },
   { key: "about", labelKey: "settings.navAbout", titleKey: "settings.pageAbout", descKey: "settings.pageAboutDesc", icon: ICON.about, group: "app" },
 ];
@@ -233,6 +248,12 @@ const SEARCH_INDEX: SearchEntry[] = [
   { page: "notify", id: "set-notify-auth", titleKey: "settings.notifyAuth", descKey: "settings.notifyAuthHint", extra: "通知 登录 失效 cookie expired" },
   { page: "appearance", id: "set-theme", titleKey: "settings.theme", descKey: "settings.themeHint", extra: "主题 深色 浅色 theme dark light" },
   { page: "appearance", id: "set-language", titleKey: "settings.language", descKey: "settings.languageHint", extra: "语言 language english 中文" },
+  { page: "proxy", id: "set-proxy-enabled", titleKey: "proxy.enable", descKey: "proxy.enableHint", extra: "代理 proxy 网络 network 开关 enable 关闭 disable 临时直连" },
+  { page: "proxy", id: "set-proxy-url", titleKey: "proxy.address.label", descKey: "proxy.address.hint", extra: "代理 proxy 地址 url 主机 host 端口 port http https 7890 127.0.0.1 socks" },
+  { page: "proxy", id: "set-proxy-platforms", titleKey: "proxy.platforms.title", descKey: "proxy.platforms.tip", extra: "代理 proxy 平台 platform bilibili 哔哩哔哩 斗鱼 douyu 虎牙 huya 抖音 douyin" },
+  { page: "proxy", id: "set-proxy-runtime", titleKey: "proxy.runtime.title", descKey: "proxy.runtime.tip", extra: "运行状态 runtime 出口 直连 direct 临时直连 重检 recheck 复核 状态" },
+  { page: "proxy", id: "set-proxy-test", titleKey: "proxy.test.title", descKey: "proxy.test.hint", extra: "测试 test 连接 草稿 draft 端口 延迟 unsaved" },
+  { page: "proxy", id: "set-proxy-risks", titleKey: "proxy.risks.title", descKey: "proxy.risks.tip", extra: "风险 risk 说明 提示 vpn tun 漏录 出口 ip 加密" },
   { page: "system", id: "set-close-action", titleKey: "settings.closeAction", descKey: "settings.closeActionHint", extra: "关闭 托盘 退出 close tray quit" },
   { page: "system", id: "set-prevent-sleep", titleKey: "settings.preventSleep", descKey: "settings.preventSleepHint", extra: "休眠 睡眠 唤醒 sleep power wake" },
   { page: "about", id: "set-about", titleKey: "settings.pageAbout", descKey: "settings.aboutBuild", extra: "版本 version 关于 about 构建" },
@@ -385,6 +406,16 @@ export default function SettingsView({
   // 分割体积在 UI 上允许 MB/GB 切换，落库统一存 MB；草稿态保留用户正在输入的小数（如 1.05）。
   const [sizeUnit, setSizeUnit] = useState<"MB" | "GB">("MB");
   const [sizeDraft, setSizeDraft] = useState<string | null>(null);
+  // 代理运行快照独立于设置草稿：刷新与倒计时不参与脏检查；configRevision 作为保存代理字段的基准版本。
+  const runtime = useProxyRuntime();
+  const [proxyRevision, setProxyRevision] = useState<number | null>(null);
+  const proxyRevisionRef = useRef<number | null>(null);
+  const [proxyConflict, setProxyConflict] = useState(false);
+
+  const rememberProxyRevision = useCallback((revision: number | null) => {
+    proxyRevisionRef.current = revision;
+    setProxyRevision(revision);
+  }, []);
 
   const changedCount = useMemo(() => {
     if (!settings || !initial) return 0;
@@ -397,6 +428,18 @@ export default function SettingsView({
     }
   }, [settings, initial]);
   const dirty = changedCount > 0;
+  const proxyDirty = useMemo(() => {
+    if (!settings || !initial) return false;
+    try {
+      const base = JSON.parse(initial) as Record<string, unknown>;
+      const current = settings as unknown as Record<string, unknown>;
+      return PROXY_SETTING_KEYS.some((key) => !settingValuesEqual(key, base[key], current[key]));
+    } catch {
+      return false;
+    }
+  }, [settings, initial]);
+  const proxyDirtyRef = useRef(proxyDirty);
+  proxyDirtyRef.current = proxyDirty;
   const reduceMotion = useReducedMotion();
   const isWindows = /Win/.test(navigator.platform || navigator.userAgent);
   const isMac = info?.platform
@@ -427,15 +470,20 @@ export default function SettingsView({
     if (!isTauri()) return;
     setLoadFailed(false);
     try {
+      // 先取运行快照里的配置版本再读设置：基准版本宁可比设置旧（保存时由后端拒绝并要求核对），
+      // 也不能比设置新，否则基于旧地址的草稿会被误放行。
+      const snapshot = await proxyRuntime().catch(() => null);
       const loaded = await settingsGet();
+      rememberProxyRevision(snapshot?.configRevision ?? null);
       setSettings(loaded);
       setInitial(JSON.stringify(loaded));
       setSizeDraft(null);
+      setProxyConflict(false);
     } catch (err) {
       setLoadFailed(true);
       notify.error(err);
     }
-  }, [notify]);
+  }, [notify, rememberProxyRevision]);
 
   const loadFfmpeg = useCallback(async () => {
     if (!isTauri()) return;
@@ -459,6 +507,35 @@ export default function SettingsView({
   useEffect(() => {
     if (initialPage) setPage(initialPage);
   }, [initialPage]);
+
+  // 应用内通知「设置 → 代理」：P2N 在 App 侧派发 CustomEvent 并写入 sessionStorage 一次性标记；
+  // 首次进入设置页补查并消费，兼容 'omnirec:open-proxy'='1' 与共享入口 openPage='proxy' 两种写法。
+  useEffect(() => {
+    const openProxy = () => {
+      setPage("proxy");
+      setQuery("");
+      setFocusId(null);
+    };
+    window.addEventListener("omnirec:open-proxy", openProxy);
+    try {
+      let pending = false;
+      if (sessionStorage.getItem("omnirec:open-proxy") === "1") {
+        sessionStorage.removeItem("omnirec:open-proxy");
+        pending = true;
+      }
+      if (sessionStorage.getItem(PROXY_SETTINGS_ENTRY_KEY) === PROXY_SETTINGS_PAGE) {
+        sessionStorage.removeItem(PROXY_SETTINGS_ENTRY_KEY);
+        pending = true;
+      }
+      if (pending) {
+        setPage("proxy");
+        setQuery("");
+      }
+    } catch {
+      // 存储不可用（隐私模式等）时仅依赖事件与 App 传入的 initialPage。
+    }
+    return () => window.removeEventListener("omnirec:open-proxy", openProxy);
+  }, []);
 
   useEffect(() => {
     setQuery("");
@@ -524,6 +601,78 @@ export default function SettingsView({
 
   const savingRef = useRef<Promise<Partial<Settings> | null> | null>(null);
 
+  // 运行快照的配置版本变了，但不是我方保存：草稿没碰代理字段就跟随最新已保存配置；
+  // 草稿已改代理字段则只标记并发冲突并保留草稿，避免旧地址覆盖别处刚保存的新地址。
+  useEffect(() => {
+    if (!runtime || proxyRevision === null) return;
+    // 版本一致不自动清除冲突标记：只有「重新核对」、重新载入或干净草稿自动跟随成功才解除，
+    // 避免快照刷新迟到时把后端刚拒绝的冲突提示提前抹掉。
+    if (runtime.configRevision === proxyRevision) return;
+    if (savingRef.current || saving) return;
+    if (proxyDirty) {
+      setProxyConflict(true);
+      return;
+    }
+    let cancelled = false;
+    void settingsGet()
+      .then((fresh) => {
+        // 读取期间用户开始编辑代理草稿：不能用最新已保存值覆盖正在输入的内容。
+        if (cancelled || proxyDirtyRef.current) return;
+        rememberProxyRevision(runtime.configRevision);
+        setProxyConflict(false);
+        setSettings((current) =>
+          current
+            ? {
+                ...current,
+                proxyEnabled: fresh.proxyEnabled,
+                proxyUrl: fresh.proxyUrl,
+                proxyPlatforms: fresh.proxyPlatforms,
+              }
+            : current,
+        );
+        setInitial((current) => {
+          if (!current) return current;
+          try {
+            return JSON.stringify({
+              ...(JSON.parse(current) as Settings),
+              proxyEnabled: fresh.proxyEnabled,
+              proxyUrl: fresh.proxyUrl,
+              proxyPlatforms: fresh.proxyPlatforms,
+            });
+          } catch {
+            return current;
+          }
+        });
+      })
+      .catch(() => {
+        if (!cancelled) setProxyConflict(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [runtime, proxyRevision, proxyDirty, saving, rememberProxyRevision]);
+
+  // 并发冲突后的「重新核对」：先读版本再读设置，只刷新基线里的代理字段，保留用户草稿与其他字段基线。
+  const reloadSavedBaseline = useCallback(async () => {
+    const snapshot = await proxyRuntime();
+    const fresh = await settingsGet();
+    rememberProxyRevision(snapshot.configRevision);
+    setInitial((current) => {
+      if (!current) return JSON.stringify(fresh);
+      try {
+        return JSON.stringify({
+          ...(JSON.parse(current) as Settings),
+          proxyEnabled: fresh.proxyEnabled,
+          proxyUrl: fresh.proxyUrl,
+          proxyPlatforms: fresh.proxyPlatforms,
+        });
+      } catch {
+        return JSON.stringify(fresh);
+      }
+    });
+    setProxyConflict(false);
+  }, [rememberProxyRevision]);
+
   // 返回保存前的快照，App 用它做「撤销本次保存」；失败返回 null。
   const save = useCallback((options?: { quiet?: boolean }): Promise<Partial<Settings> | null> => {
     const running = savingRef.current;
@@ -541,18 +690,66 @@ export default function SettingsView({
       setSaving(true);
       try {
         const changed = settingsChanges(previous, settings);
-        delete changed.closeAction;
-        delete changed.preventSleep;
+        for (const key of IMMEDIATE_SETTING_KEYS) delete (changed as Record<string, unknown>)[key];
         if (Object.keys(changed).length === 0) {
           return null;
         }
-        const result = await settingsUpdate(changed);
+        const proxyChanged = PROXY_SETTING_KEYS.some((key) => key in changed);
+        if (proxyChanged) {
+          // 并发冲突未核对前不写库：保留草稿并留在页面；离开设置触发的自动保存同样会被拦下。
+          if (proxyConflict) {
+            notify.error(i18n.t("proxy.conflict.toast"));
+            setPage("proxy");
+            setQuery("");
+            return null;
+          }
+          // 非空地址（包括关闭状态）必须先通过格式校验；校验失败不发送 IPC，后端仍是最终裁决。
+          const urlCheck = checkProxyUrl(settings.proxyEnabled ?? false, settings.proxyUrl ?? "");
+          if (urlCheck?.blocking) {
+            notify.error(
+              i18n.t(`proxy.issues.${urlCheck.issue}`, {
+                defaultValue: i18n.t("proxy.issues.invalid"),
+              }),
+            );
+            // 跳回代理页让用户直接看到对应字段的错误提示与粘贴拦截结果。
+            setPage("proxy");
+            setQuery("");
+            return null;
+          }
+        }
+        let proxyRevision = proxyRevisionRef.current;
+        if (proxyChanged && proxyRevision === null) {
+          // 进入页面时运行快照不可用：保存前补取一次基准版本；仍取不到时省略版本，由后端裁决。
+          const snapshot = await proxyRuntime().catch(() => null);
+          if (snapshot) {
+            proxyRevision = snapshot.configRevision;
+            rememberProxyRevision(snapshot.configRevision);
+          }
+        }
+        const result = await settingsUpdate(changed, {
+          changedKeys: Object.keys(changed),
+          ...(proxyChanged && proxyRevision !== null ? { proxyRevision } : {}),
+        });
         // 新一次保存或顶栏外改已发生：旧回包直接丢弃，不应用旧状态/语言/回调。
         if (!isLatestRequestSeq(saveSeq, seq)) return null;
         setSettings((current) => current && { ...result, ...settingsChanges(settings, current) });
-        setInitial((current) => JSON.stringify({
-          ...result, ...(current ? settingsChanges(previous, JSON.parse(current) as Settings) : {}),
-        }));
+        setInitial((current) => {
+          // 基线 = 后端保存结果 + 保存期间基线本身被外部同步的字段（例如顶栏切换主题/语言）。
+          if (!current) return JSON.stringify(result);
+          try {
+            return JSON.stringify({
+              ...result,
+              ...settingsChanges(previous, JSON.parse(current) as Settings),
+            });
+          } catch {
+            return JSON.stringify(result);
+          }
+        });
+        if (proxyChanged) {
+          // 自己的保存推进了配置版本：立即同步基准版本，避免下一次保存被误判为旧草稿。
+          const snapshot = await proxyRuntime().catch(() => null);
+          if (snapshot) rememberProxyRevision(snapshot.configRevision);
+        }
         // 存活的是「偏好」而不是解析后的语言：选「跟随系统」后再次保存也要把 system 写进 localStorage，
         // 否则下次启动仍会读到上一次的具体语言。
         const savedLanguage = result.language === "system" ? detectSystemLanguage() : (result.language as Language);
@@ -564,7 +761,24 @@ export default function SettingsView({
         if (!options?.quiet) notify.success(i18n.t("settings.savedAll", { lng: savedLanguage }));
         return Object.fromEntries(Object.keys(changed).map((key) => [key, previous[key as keyof Settings]]));
       } catch (err) {
-        if (isLatestRequestSeq(saveSeq, seq)) notify.error(err);
+        if (isLatestRequestSeq(saveSeq, seq)) {
+          const code =
+            err && typeof err === "object" ? (err as { code?: unknown }).code : undefined;
+          if (code === "proxy_conflict") {
+            // 后端拒绝旧版本代理草稿：用本地化文案提示，并立即重读快照显示重新核对入口。
+            setProxyConflict(true);
+            setPage("proxy");
+            setQuery("");
+            notify.error(i18n.t("proxy.conflict.toast"));
+            void proxyRuntime().catch(() => undefined);
+          } else {
+            notify.error(err);
+            // 代理字段可能因并发版本冲突被后端拒绝：立刻重读快照，让冲突提示与重新核对入口出现。
+            if (PROXY_SETTING_KEYS.some((key) => key in settingsChanges(previous, settings))) {
+              void proxyRuntime().catch(() => undefined);
+            }
+          }
+        }
         return null;
       } finally {
         setSaving(false);
@@ -575,7 +789,7 @@ export default function SettingsView({
       if (savingRef.current === task) savingRef.current = null;
     });
     return task;
-  }, [settings, initial, onSaved, loadLogs, loadFfmpeg, notify, t]);
+  }, [settings, initial, onSaved, loadLogs, loadFfmpeg, notify, proxyConflict, rememberProxyRevision]);
 
   // 浮层里的「撤销」只回滚本地草稿，不写库；用户随后可以继续编辑或保存。
   const undoChanges = useCallback(() => {
@@ -1738,6 +1952,24 @@ export default function SettingsView({
             />
           </Row>
         </Section>
+      );
+    }
+
+    if (page === "proxy") {
+      return (
+        <ProxySection
+          draft={{
+            enabled: settings.proxyEnabled ?? false,
+            url: settings.proxyUrl ?? "",
+            platforms: settings.proxyPlatforms ?? [],
+          }}
+          dirty={proxyDirty}
+          runtime={runtime}
+          conflict={proxyConflict}
+          focusId={focusId}
+          onReloadSaved={reloadSavedBaseline}
+          onChange={patch}
+        />
       );
     }
 

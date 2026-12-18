@@ -108,7 +108,9 @@ impl AppError {
                 }
             }
             AppError::User(message) => tr(message),
-            AppError::Platform { message, .. } => tr(message),
+            AppError::Platform { code, message } => proxy_platform_message(code, english)
+                .map(str::to_string)
+                .unwrap_or_else(|| tr(message)),
             AppError::Internal(message) => tr(message),
             AppError::Published { path, message } => {
                 let translated = tr(message);
@@ -122,6 +124,58 @@ impl AppError {
             }
         }
     }
+}
+
+/// 代理路由类错误展示给用户的通用文案。
+///
+/// 不暴露 proxy_config 等内部错误码；具体业务错误（其他 code）仍走原 message 本地化。
+fn proxy_platform_message(code: &str, english: bool) -> Option<&'static str> {
+    let text = match code {
+        "proxy_config" => {
+            if english {
+                "The proxy configuration is invalid, so related requests are paused. Check the proxy address and settings, then test again."
+            } else {
+                "代理配置有误，相关请求已暂停。请检查代理地址和设置后重新检测。"
+            }
+        }
+        "proxy_restricted" => {
+            if english {
+                "The proxy is blocking the current target, so related requests are paused. Check the proxy rules or use an allowed target, then test again."
+            } else {
+                "代理限制了当前目标，相关请求已暂停。请检查代理规则或改用允许的目标后重新检测。"
+            }
+        }
+        "proxy_unavailable" => {
+            if english {
+                "Both the proxy and a direct connection are unavailable. Check your network connection or proxy settings and try again."
+            } else {
+                "代理和直连均暂时不可用。请检查网络连接或代理设置后重试。"
+            }
+        }
+        "proxy_stale" => {
+            if english {
+                "The network route changed and this request was not applied. Please retry the current action."
+            } else {
+                "网络线路已更新，本次请求未生效。请重试当前操作。"
+            }
+        }
+        "proxy_retry" => {
+            if english {
+                "The network route is temporarily unstable. Please try again shortly."
+            } else {
+                "网络线路暂时不稳定，请稍后重试。"
+            }
+        }
+        "proxy_unknown" => {
+            if english {
+                "The network request failed. Check your network or proxy settings and try again."
+            } else {
+                "网络请求失败。请检查网络或代理设置后重试。"
+            }
+        }
+        _ => return None,
+    };
+    Some(text)
 }
 
 impl From<crate::platform::PlatformError> for AppError {
@@ -183,6 +237,64 @@ mod tests {
             crate::i18n::translate_to_english("未找到 ffmpeg，请检查安装或稍后在设置中指定路径。"),
             "ffmpeg was not found. Install it or set its path in Settings later."
         );
+    }
+
+    #[test]
+    fn proxy_platform_errors_use_localized_generic_guidance() {
+        let codes = [
+            "proxy_config",
+            "proxy_restricted",
+            "proxy_unavailable",
+            "proxy_stale",
+            "proxy_retry",
+            "proxy_unknown",
+        ];
+        for code in codes {
+            let error = AppError::Platform {
+                code,
+                message: format!("代理路由受限：{code}（内部细节）"),
+            };
+            for english in [false, true] {
+                let message = error.localized_message_for(english);
+                assert!(!message.trim().is_empty(), "{code} ({english}) 不应为空");
+                assert!(
+                    !message.contains(code) && !message.contains("proxy_"),
+                    "{code} ({english}) 不应泄漏内部错误码：{message}"
+                );
+                assert!(
+                    !message.contains("内部细节") && !message.contains("代理路由受限"),
+                    "{code} ({english}) 不应回显原始内部错误：{message}"
+                );
+                if english {
+                    assert!(
+                        message.contains("proxy") || message.contains("network"),
+                        "{code} 英文文案应说明代理/网络问题：{message}"
+                    );
+                } else {
+                    assert!(
+                        message.contains("代理") || message.contains("网络"),
+                        "{code} 中文文案应说明代理/网络问题：{message}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn other_platform_details_are_not_swallowed() {
+        let business = AppError::Platform {
+            code: "platform_upstream",
+            message: "平台返回错误 22115：主播未开播".into(),
+        };
+        assert_eq!(
+            business.localized_message_for(false),
+            "平台返回错误 22115：主播未开播"
+        );
+        let detail = AppError::Platform {
+            code: "room_not_found",
+            message: "custom room detail".into(),
+        };
+        assert_eq!(detail.localized_message_for(true), "custom room detail");
     }
 
     #[test]

@@ -174,4 +174,16 @@ recordDanmakuSuperChat: boolean,
 /**
  * 录像弹幕是否保存舰长开通（B 站）
  */
-recordDanmakuGuard: boolean, };
+recordDanmakuGuard: boolean,
+/**
+ * 分平台代理总开关（默认关闭）
+ */
+proxyEnabled: boolean,
+/**
+ * 规范化后的代理地址（无凭据、保留显式端口）
+ */
+proxyUrl: string,
+/**
+ * 启用代理的平台 ID 列表（排序去重）
+ */
+proxyPlatforms: Array<string>, };

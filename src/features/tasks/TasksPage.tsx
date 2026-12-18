@@ -18,6 +18,8 @@ import {
   postCancel,
   postRetry,
   finalizeRetry,
+  recordStop,
+  roomsList,
   sessionBurnRetry,
   taskCenter,
   taskEventSearch,
@@ -35,6 +37,10 @@ import {
 } from "../../lib/ipc";
 import { useNotify } from "../../lib/notify";
 import { qualityText } from "../../lib/platformText";
+import type { RecordingInfo } from "../../lib/bindings/RecordingInfo";
+import { formatCountdown, useSecondsLeft } from "../../lib/countdown";
+import { isProxyError } from "../../lib/appNoticeFormat";
+import { usePlatformImage } from "../../lib/platformImage";
 
 const HISTORY_PAGE = 100;
 const HISTORY_MAX = 1_000;
@@ -199,6 +205,48 @@ function formatElapsed(seconds: number): string {
     : `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
+/** 等待与重连以 deadlineMs 识别；phase=waiting 按原因区分网络等待与等待修复。 */
+function recordingWaitKind(recording: RecordingInfo | null | undefined): "network" | "repair" | null {
+  if (!recording) return null;
+  const reason = recording.waitingReason ?? "";
+  const isRepair = reason === "repair" || reason === "proxy_config" || reason === "proxy_restricted";
+  const isNetwork = reason === "network" || reason === "proxy_unavailable";
+  if (recording.phase === "waiting" || recording.deadlineMs != null) {
+    return isRepair ? "repair" : "network";
+  }
+  if (isRepair) return "repair";
+  if (isNetwork) return "network";
+  return null;
+}
+
+function recordingPhaseLabel(t: TFunction, recording: RecordingInfo): string {
+  const wait = recordingWaitKind(recording);
+  if (wait) return t(wait === "repair" ? "tasks.waitingRepair" : "tasks.waitingNetwork");
+  return t("tasks.recordingPhase." + (recording.phase || "recording"), {
+    defaultValue: t("tasks.stateRecording"),
+  });
+}
+
+function Remaining({ deadlineMs }: { deadlineMs: number | null | undefined }) {
+  const { t } = useTranslation();
+  const seconds = useSecondsLeft(deadlineMs);
+  if (deadlineMs == null || seconds === null) return null;
+  return (
+    <span className="tnum text-warn">
+      {t("tasks.waitingRemaining", { time: formatCountdown(seconds) })}
+    </span>
+  );
+}
+
+function recordingForRun(
+  run: RunView,
+  recordings: Record<string, RecordingInfo>,
+): RecordingInfo | null {
+  // 同一房间同一时刻只有一条活动录制；历史/收尾 Run 不挂当前活动快照。
+  if (run.state !== "recording" || !run.room) return null;
+  return recordings[run.room.id] ?? null;
+}
+
 function stageLabel(t: (key: string) => string, stage: string | null | undefined): string {
   if (!stage) return "—";
   return t(STAGE_KEYS[stage] ?? "tasks.stageUnknown");
@@ -290,17 +338,18 @@ function clipText(t: TFunction, task: TaskView): string | null {
 }
 
 function Avatar({ room }: { room: RunRoom | null }) {
+  const src = usePlatformImage(room?.platform ?? "", room?.avatarUrl);
   const [failed, setFailed] = useState<string | null>(null);
   const name = room?.hostName?.trim() || room?.title?.trim() || "?";
   const initial = Array.from(name)[0] ?? "?";
-  if (room?.avatarUrl && failed !== room.avatarUrl) {
+  if (src && failed !== src) {
     return (
       <img
         referrerPolicy="no-referrer"
-        src={room.avatarUrl}
+        src={src}
         alt=""
         className="h-9 w-9 shrink-0 rounded-full border border-line object-cover"
-        onError={() => setFailed(room.avatarUrl)}
+        onError={() => setFailed(src)}
       />
     );
   }
@@ -442,15 +491,19 @@ function PlatformCard({
 
 function RunCard({
   run,
+  recording,
   now,
   busy,
   onCancel,
+  onStopRecording,
   onOpen,
 }: {
   run: RunView;
+  recording: RecordingInfo | null;
   now: number;
   busy: boolean;
   onCancel: (task: TaskView) => void;
+  onStopRecording: () => void;
   onOpen: () => void;
 }) {
   const { t } = useTranslation();
@@ -458,7 +511,22 @@ function RunCard({
   const queued = queuedTask(run);
   const percent = progressOf(run);
   const wait = queued ? Math.max(0, now - (queued.queuedAt ?? queued.startedAt)) : 0;
+  const waitKind = recordingWaitKind(recording);
+  const durationMs =
+    recording && recording.mediaDurationMs != null ? recording.mediaDurationMs : run.durationMs;
+  const waitText =
+    recording && (waitKind || (recording.phase && recording.phase !== "recording"))
+      ? [
+          recordingPhaseLabel(t, recording),
+          waitKind
+            ? t(waitKind === "repair" ? "tasks.waitingReasonRepair" : "tasks.waitingReasonNetwork")
+            : null,
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      : null;
   const detail =
+    waitText ||
     task?.message ||
     task?.detail ||
     (run.stage === "starting" ? t("tasks.actionStarting") : null) ||
@@ -489,7 +557,7 @@ function RunCard({
           <p className="mt-0.5 truncate text-caption text-muted">{run.room?.title ?? "—"}</p>
         </div>
         <div className="shrink-0 text-right">
-          <div className="text-caption font-medium tabular-nums text-ink-soft">{formatDuration(run.durationMs)}</div>
+          <div className="text-caption font-medium tabular-nums text-ink-soft">{formatDuration(durationMs)}</div>
           <div className="mt-0.5 text-meta tabular-nums text-faint">{formatBytes(run.bytes)}</div>
           <div className="mt-1">
             <Chip tone={stateTone(run.state)} dot>
@@ -504,9 +572,18 @@ function RunCard({
       </div>
 
       <div className="mt-2 flex min-w-0 items-center gap-2">
-        <span className="min-w-0 flex-1 truncate text-caption text-muted" title={detail ?? undefined}>
+        <span
+          className={cx(
+            "min-w-0 flex-1 truncate text-caption",
+            waitKind ? "text-warn" : "text-muted",
+          )}
+          title={detail ?? undefined}
+        >
           {detail}
         </span>
+        {recording && recording.deadlineMs != null ? (
+          <Remaining deadlineMs={recording.deadlineMs} />
+        ) : null}
         {percent != null ? (
           <span className="shrink-0 text-meta tabular-nums text-faint">{percent}%</span>
         ) : null}
@@ -521,6 +598,11 @@ function RunCard({
         {clip ? <span className="rounded-full bg-raised px-2 py-0.5 text-meta tabular-nums text-muted">{clip}</span> : null}
         <span className="text-meta tabular-nums text-faint">{formatTime(run.startedAt)}</span>
         <div className="ml-auto flex items-center gap-1">
+          {recording ? (
+            <Button size="sm" variant="secondary" disabled={busy} onClick={onStopRecording}>
+              {t("tasks.stopRecording")}
+            </Button>
+          ) : null}
           <Button size="sm" variant="ghost" onClick={onOpen}>
             {t("tasks.detailOpen")}
           </Button>
@@ -673,6 +755,7 @@ function IncidentRow({
 
 function DetailDrawer({
   run,
+  recording,
   events,
   eventsHasMore,
   eventsLoading,
@@ -684,10 +767,12 @@ function DetailDrawer({
   onClose,
   onCancel,
   onRetry,
+  onStopRecording,
   onOpenFiles,
   onCopy,
 }: {
   run: RunView;
+  recording: RecordingInfo | null;
   events: TaskEvent[];
   eventsHasMore: boolean;
   eventsLoading: boolean;
@@ -699,11 +784,21 @@ function DetailDrawer({
   onClose: () => void;
   onCancel: (task: TaskView) => void;
   onRetry: (task: TaskView) => void;
+  onStopRecording: () => void;
   onOpenFiles: () => void;
   onCopy: () => void;
 }) {
   const { t } = useTranslation();
   const cancelTask = canCancel(run);
+  const waitKind = recordingWaitKind(recording);
+  const durationMs =
+    recording && recording.mediaDurationMs != null ? recording.mediaDurationMs : run.durationMs;
+  const waitReason = recording
+    ? t(waitKind === "repair" ? "tasks.waitingReasonRepair" : "tasks.waitingReasonNetwork")
+    : null;
+  const showRecordingPhase = Boolean(
+    recording && (waitKind || recording.deadlineMs != null || (recording.phase && recording.phase !== "recording")),
+  );
   const retryTask = failedTask(run);
   const retryFinalizeTask = failedFinalizeTask(run);
   // 不再做 200 条滑动窗口：用户点「加载更早」后把已取到的全部事件留在时间线里。
@@ -832,10 +927,22 @@ function DetailDrawer({
             <span className="ml-auto text-meta tabular-nums text-faint">{formatTime(run.startedAt)}</span>
           </div>
 
+          {recording && showRecordingPhase ? (
+            <div className="mt-2 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 rounded-panel border border-warn/30 bg-warn/10 px-3 py-2 text-caption text-warn">
+              <span className="font-medium">{recordingPhaseLabel(t, recording)}</span>
+              {waitKind ? <span className="min-w-0 truncate">· {waitReason}</span> : null}
+              {recording.deadlineMs != null ? (
+                <span className="ml-auto">
+                  <Remaining deadlineMs={recording.deadlineMs} />
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+
           <div className="mt-3 grid grid-cols-3 gap-2 rounded-panel border border-line bg-canvas/40 px-3 py-2.5">
             <div>
               <div className="text-meta text-faint">{t("tasks.detailDuration")}</div>
-              <div className="mt-0.5 text-body font-medium tabular-nums text-ink">{formatDuration(run.durationMs)}</div>
+              <div className="mt-0.5 text-body font-medium tabular-nums text-ink">{formatDuration(durationMs)}</div>
             </div>
             <div>
               <div className="text-meta text-faint">{t("tasks.detailBytes")}</div>
@@ -1007,6 +1114,11 @@ function DetailDrawer({
             </Button>
           ) : null}
           <div className="ml-auto flex items-center gap-2">
+            {recording ? (
+              <Button size="sm" variant="secondary" disabled={busy} onClick={onStopRecording}>
+                {t("tasks.stopRecording")}
+              </Button>
+            ) : null}
             {retryFinalizeTask ? (
               <Button
                 size="sm"
@@ -1286,6 +1398,7 @@ export default function TasksPage({
   const { t } = useTranslation();
   const notify = useNotify();
   const [center, setCenter] = useState<TaskCenter>(EMPTY_CENTER);
+  const [recordings, setRecordings] = useState<Record<string, RecordingInfo>>({});
   const [loaded, setLoaded] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
   const [filter, setFilter] = useState<Filter>("all");
@@ -1336,10 +1449,20 @@ export default function TasksPage({
     // 轮询可能跑得比查询快。先展示已完成的快照，只拒绝比已展示结果旧的响应。
     const seq = ++loadSeq.current;
     try {
-      const next = await taskCenter(limit);
+      const [next, roomViews] = await Promise.all([
+        taskCenter(limit),
+        roomsList().catch(() => null),
+      ]);
       if (!mountedRef.current || seq <= appliedLoadSeq.current) return { ok: false, stale: true };
       appliedLoadSeq.current = seq;
       setCenter(next);
+      if (roomViews) {
+        const map: Record<string, RecordingInfo> = {};
+        for (const view of roomViews) {
+          if (view.recording) map[view.room.id] = view.recording;
+        }
+        setRecordings(map);
+      }
       setLoadFailed(false);
       loadErrorShown.current = false;
       return { ok: true, stale: false };
@@ -1348,7 +1471,7 @@ export default function TasksPage({
       if (appliedLoadSeq.current === 0) setLoadFailed(true);
       if (seq > settledLoadSeq.current && !loadErrorShown.current) {
         loadErrorShown.current = true;
-        notify.error(err);
+        if (!isProxyError(err)) notify.error(err);
       }
       return { ok: false, stale: false };
     } finally {
@@ -1618,6 +1741,20 @@ export default function TasksPage({
     }
   };
 
+  const stopRecording = async (run: RunView) => {
+    const roomId = run.room?.id;
+    if (!roomId || busyId) return;
+    setBusyId(`record:${roomId}`);
+    try {
+      await recordStop(roomId);
+      await load();
+    } catch (err) {
+      if (!isProxyError(err)) notify.error(err);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const retry = async (task: TaskView) => {
     if (!task.sessionId) return;
     // 烧录重试会在后端跑整场 x264 编码，可能持续数分钟。不能一直持有
@@ -1881,9 +2018,11 @@ export default function TasksPage({
                       <RunCard
                         key={run.id}
                         run={run}
+                        recording={recordingForRun(run, recordings)}
                         now={center.generatedAt || Math.floor(Date.now() / 1000)}
                         busy={busyId != null}
                         onCancel={(task) => void cancel(task)}
+                        onStopRecording={() => void stopRecording(run)}
                         onOpen={() => setSelectedId(run.id)}
                       />
                     ))}
@@ -2047,6 +2186,7 @@ export default function TasksPage({
       {selected ? (
         <DetailDrawer
           run={selected}
+          recording={recordingForRun(selected, recordings)}
           events={detailEvents}
           eventsHasMore={detailEventsHasMore}
           eventsLoading={detailEventsLoading}
@@ -2058,6 +2198,7 @@ export default function TasksPage({
           onClose={() => setSelectedId(null)}
           onCancel={(task) => void cancel(task)}
           onRetry={(task) => void retry(task)}
+          onStopRecording={() => void stopRecording(selected)}
           onOpenFiles={() => {
             if (selected.room && onOpenRoomFiles) onOpenRoomFiles(selected.room.id);
           }}

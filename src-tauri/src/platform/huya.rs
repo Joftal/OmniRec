@@ -16,6 +16,8 @@ use omnirec_ipc::QualityInfo;
 use serde_json::Value;
 use url::Url;
 
+use crate::proxy::Purpose;
+
 use super::http;
 use super::{
     Codec, PlatformAdapter, PlatformError, PlatformId, RoomInfo, RoomRef, StreamCandidate,
@@ -71,7 +73,7 @@ impl PlatformAdapter for HuyaAdapter {
 
     async fn room_info(&self, room: &RoomRef) -> Result<RoomInfo, PlatformError> {
         let referer = format!("{ROOM_HOST}/{}", room.room_key);
-        let (body, _) = http::get_text(&referer, REFERER_HOME, &[]).await?;
+        let (body, _) = http::get_text("huya", Purpose::Room, &referer, REFERER_HOME, &[]).await?;
 
         if body.contains("虎牙君找不到这个主播") || body.contains("该主播不存在") {
             return Err(PlatformError::RoomNotFound(format!(
@@ -85,7 +87,8 @@ impl PlatformAdapter for HuyaAdapter {
 
     async fn stream_plan(&self, room: &RoomRef, qn: u32) -> Result<StreamPlan, PlatformError> {
         let referer = format!("{ROOM_HOST}/{}", room.room_key);
-        let (body, _) = http::get_text(&referer, REFERER_HOME, &[]).await?;
+        let (body, _) =
+            http::get_text("huya", Purpose::Stream, &referer, REFERER_HOME, &[]).await?;
         if body.contains("虎牙君找不到这个主播") {
             return Err(PlatformError::RoomNotFound(format!(
                 "虎牙房间 {}",
@@ -297,14 +300,18 @@ async fn probe_quality(stream: &Value, qn: u32) -> Option<bool> {
             .get(&url)
             .header("Referer", ROOM_HOST)
             .header("Range", "bytes=0-65535");
-        let mut response =
-            match tokio::time::timeout(std::time::Duration::from_secs(4), request.send()).await {
-                Ok(Ok(response)) => response,
-                _ => {
-                    inconclusive = true;
-                    continue;
-                }
-            };
+        let mut response = match tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            http::execute("huya", Purpose::Stream, request, true, 10),
+        )
+        .await
+        {
+            Ok(Ok(response)) => response,
+            _ => {
+                inconclusive = true;
+                continue;
+            }
+        };
         if response.status().is_success() {
             match tokio::time::timeout(std::time::Duration::from_secs(3), response.chunk()).await {
                 Ok(Ok(Some(chunk))) if !chunk.is_empty() => return Some(true),
@@ -1310,10 +1317,15 @@ mod tests {
             "room: {} / {} live={}",
             info.host_name, info.room_name, info.is_live
         );
-        let (body, _) =
-            http::get_text(&format!("{ROOM_HOST}/{}", room.room_key), REFERER_HOME, &[])
-                .await
-                .expect("取页面失败");
+        let (body, _) = http::get_text(
+            "huya",
+            Purpose::Stream,
+            &format!("{ROOM_HOST}/{}", room.room_key),
+            REFERER_HOME,
+            &[],
+        )
+        .await
+        .expect("取页面失败");
         if let Some(stream) = extract_stream_json(&body) {
             println!("probed cap_qn={}", probed_quality_cap(&stream).await);
         }

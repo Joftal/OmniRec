@@ -115,6 +115,8 @@ pub fn build(
             queued_at: None,
         });
         draft.started_at = recording.started_at;
+        // 在录时长与监控行共用同一份有效媒体进度：等待/断流时它保持冻结，不随墙钟增长。
+        draft.live_duration_ms = Some(recording.media_duration_ms);
     }
 
     for room_id in recorder.starting_rooms() {
@@ -418,6 +420,9 @@ struct RunDraft {
     finalize_message: Option<String>,
     /// 这一组是否还有可恢复的收尾清单；没有清单时不能给出点了只会报错的重试入口。
     finalize_manifest_ready: bool,
+    /// `Some(ms)` 表示该组有活动录制快照，值为有效媒体进度（尚未写入时内层为 None 即 0）；
+    /// `None` 表示没有活动快照（例如收尾中或崩溃遗留的 recording 行）。
+    live_duration_ms: Option<Option<i64>>,
     started_at: i64,
     ended_at: Option<i64>,
 }
@@ -460,6 +465,7 @@ impl RunDraft {
             finalize_failed: false,
             finalize_message: None,
             finalize_manifest_ready: false,
+            live_duration_ms: None,
             started_at: 0,
             ended_at: None,
         }
@@ -927,7 +933,13 @@ fn finish_run(mut draft: RunDraft, now: i64) -> RunView {
         .iter()
         .map(|member| {
             if member.status == "recording" {
-                (now - member.started_at).max(0) * 1000
+                match draft.live_duration_ms {
+                    // 活动录制：只算实际写入的有效媒体进度（文件头、等待、缺口都不累计）。
+                    Some(media_ms) => media_ms.unwrap_or(0).max(0),
+                    // 活跃快照已摘掉但库行还没提交（收尾/后处理中）：沿用原墙钟展示，
+                    // 提交时会被有效时长覆盖；已录时长不会凭空归零。
+                    None => (now - member.started_at).max(0) * 1000,
+                }
             } else {
                 member.duration_ms.max(0)
             }
@@ -1984,6 +1996,81 @@ mod tests {
         assert_eq!(run.state, "recording");
         assert_eq!(run.stages[0].state, "active");
         assert_eq!(run.stages[1].state, "pending");
+    }
+
+    #[test]
+    fn recording_duration_uses_media_progress_and_does_not_grow_while_waiting() {
+        let mut session = recorded_session("source");
+        session.status = "recording".into();
+        session.ended_at = None;
+        // 实际墙钟走了 600 秒，但断流等待后有效媒体只有 180 秒。
+        let mut live = RunDraft::new("session:session-1".into());
+        live.started_at = 100;
+        live.session = Some(session.clone());
+        live.live_duration_ms = Some(Some(180_000));
+        let waiting = finish_run(live, 700);
+        assert_eq!(waiting.state, "recording");
+        assert_eq!(waiting.duration_ms, 180_000);
+
+        // 刚起播还没有有效写入：显示 0，不累计文件头/建连时间。
+        let mut starting = RunDraft::new("session:session-1".into());
+        starting.started_at = 100;
+        starting.session = Some(session.clone());
+        starting.live_duration_ms = Some(None);
+        assert_eq!(finish_run(starting, 160).duration_ms, 0);
+
+        // 活动快照已摘掉、库行仍为 recording（收尾中）：保持旧展示，入库后由实际时长覆盖。
+        let mut finalizing = RunDraft::new("session:session-1".into());
+        finalizing.started_at = 100;
+        finalizing.session = Some(session);
+        assert_eq!(finish_run(finalizing, 200).duration_ms, 100_000);
+    }
+
+    #[test]
+    fn timeout_finished_sessions_are_done_with_effective_duration_and_not_failed() {
+        for reason in ["network_wait_timeout", "proxy_repair_timeout"] {
+            let mut session = recorded_session("source");
+            session.status = "finished".into();
+            session.reason = Some(reason.into());
+            session.started_at = 100;
+            session.ended_at = Some(700);
+            session.duration_ms = 180_000;
+            session.file_size = 2_000_000;
+            let mut d = RunDraft::new("session:session-1".into());
+            d.started_at = 100;
+            d.ended_at = Some(700);
+            d.session = Some(session);
+            let run = finish_run(d, 900);
+            assert_eq!(run.state, "done", "{reason} 必须按正常收尾处理");
+            assert_eq!(run.duration_ms, 180_000);
+            assert_eq!(run.stages[0].state, "done");
+            assert_eq!(run.stages[1].state, "done");
+            assert!(!run.failed_recently, "等待超时不算失败任务");
+        }
+    }
+
+    #[test]
+    fn interrupted_finished_sessions_are_done_and_not_failed() {
+        // 未确认下播但文件可用：历史/清单是 finished/stream_interrupted，任务中心按正常完成展示。
+        let mut session = recorded_session("source");
+        session.status = "finished".into();
+        session.reason = Some("stream_interrupted".into());
+        session.started_at = 100;
+        session.ended_at = Some(700);
+        session.duration_ms = 180_000;
+        session.file_size = 2_000_000;
+        let mut d = RunDraft::new("session:session-1".into());
+        d.started_at = 100;
+        d.ended_at = Some(700);
+        d.session = Some(session);
+        let run = finish_run(d, 900);
+        assert_eq!(run.state, "done");
+        assert_eq!(run.duration_ms, 180_000);
+        assert_eq!(run.bytes, 2_000_000);
+        assert_eq!(run.stages[0].state, "done");
+        assert_eq!(run.stages[1].state, "done");
+        assert!(!run.failed_recently, "未确认中断不是失败任务");
+        assert!(!run.finalize_retry_ready);
     }
 
     #[test]

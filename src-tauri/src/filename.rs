@@ -15,7 +15,9 @@ pub const MAX_TEMPLATE_CHARS: usize = 180;
 /// Windows 默认路径上限 260（按 UTF-16 码元计）。
 pub const MAX_PATH_UTF16: usize = 260;
 /// 给最长边车/分片后缀与同名去重后缀留出的余量：
-/// `.clip01.danmaku.profile.json` 28 字符 + ` (999)` 6 字符 = 34。
+/// `.clip01.danmaku.profile.json` 28 字符 + ` (999)` 6 字符 = 34；
+/// 时间轴旁挂 `.timeline.json`（14）和原件备份 `.timeline-raw.jsonl`（19）
+/// 连同去重后缀也不超过这份预算。
 pub const RESERVED_SUFFIX_UTF16: usize = 34;
 pub const MAX_STEM_CHARS: usize = 120;
 /// 超深目录（自身已无法满足 260）下仍保留的保底短预算，避免产出空文件名。
@@ -239,6 +241,9 @@ pub(crate) fn stem_in_use_except(path: &Path, except: Option<&Path>) -> std::io:
         "split-src",
         "split.json",
         "ffmpeg.pid",
+        // 时间轴旁挂与原始弹幕备份也是本场的保留文件，崩溃后不能复用同一基名。
+        "timeline.json",
+        "timeline-raw.jsonl",
     ] {
         let sibling = path.with_extension(ext);
         if Some(sibling.as_path()) != except && path_entry_exists(&sibling)? {
@@ -452,6 +457,31 @@ mod tests {
     }
 
     #[test]
+    fn timeline_sidecars_reserve_recording_stem() {
+        let dir =
+            std::env::temp_dir().join(format!("omnirec-timeline-name-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let base = dir.join("room.mp4");
+        // 只剩时间轴旁挂（崩溃恢复前的半成品）也占用基名，不能分给新录像。
+        std::fs::write(dir.join("room.timeline.json"), "{\"version\":1}").unwrap();
+        assert!(recording_stem_in_use(&base).unwrap());
+        assert_eq!(
+            reserve_unique_path(&base).expect("第二个基名"),
+            dir.join("room (2).mp4")
+        );
+        // 原始弹幕备份同样占位，即使占位文件已是空壳。
+        let backup = dir.join("room (2).timeline-raw.jsonl");
+        std::fs::write(&backup, "raw").unwrap();
+        let second = dir.join("room (2).mp4");
+        assert!(recording_stem_in_use(&second).unwrap());
+        assert_eq!(
+            reserve_unique_path(&base).expect("第三个基名"),
+            dir.join("room (3).mp4")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     #[ignore = "P2-12 性能模拟，按需运行"]
     fn p2_12_stem_scan_with_ten_thousand_files() {
         let dir = std::env::temp_dir().join(format!("omnirec-stem-bench-{}", uuid::Uuid::new_v4()));
@@ -546,6 +576,54 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn timeline_sidecars_fit_windows_path_budget() {
+        let title = "标".repeat(60);
+        let parts = NameParts {
+            platform_id: "bilibili",
+            platform: "哔哩哔哩",
+            host: "主播",
+            title: &title,
+            area: "",
+            room_key: "1",
+            qn: 10_000,
+        };
+        for depth in [190usize, 210usize] {
+            let dir = format!("/{}", "a".repeat(depth - 1));
+            let budget = stem_budget(Path::new(&dir), "mp4");
+            let stem =
+                render(DEFAULT_TEMPLATE, &parts, 1_791_366_450, false, budget).expect("render");
+            let main = format!("{dir}/{stem}.mp4");
+            let dedup_main = format!("{dir}/{stem} (999).mp4");
+            let main_path = Path::new(&main);
+            let dedup_path = Path::new(&dedup_main);
+            for path in [
+                main_path.with_extension("timeline.json"),
+                main_path.with_extension("timeline-raw.jsonl"),
+                dedup_path.with_extension("timeline.json"),
+                dedup_path.with_extension("timeline-raw.jsonl"),
+            ] {
+                let len = utf16_len(&path.to_string_lossy());
+                assert!(
+                    len <= MAX_PATH_UTF16,
+                    "depth={depth} path len={len} > {MAX_PATH_UTF16}: {}",
+                    path.display()
+                );
+            }
+            // 新增后缀连同去重后缀必须落在预留预算内，否则深目录会超 260。
+            for suffix in [
+                ".timeline.json",
+                ".timeline-raw.jsonl",
+                " (999).timeline-raw.jsonl",
+            ] {
+                assert!(
+                    utf16_len(suffix) <= RESERVED_SUFFIX_UTF16,
+                    "后缀 {suffix} 超预算"
+                );
+            }
+        }
+    }
+
     #[test]
     fn ultra_deep_directories_keep_non_empty_fallback_stem() {
         let title = "标".repeat(60);

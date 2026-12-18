@@ -17,6 +17,8 @@ use serde::{Deserialize, Deserializer};
 
 use omnirec_ipc::{DouyuFollowingPage, LiveStatus};
 
+use crate::proxy::Purpose;
+
 use super::http;
 use super::PlatformError;
 
@@ -114,7 +116,8 @@ impl FollowItem {
 pub async fn fetch_follow_page(page: u32) -> Result<DouyuFollowingPage, PlatformError> {
     let page = page.max(1);
     let url = format!("{FOLLOW_API}?sort=0&cid1=0&limit={PAGE_SIZE}&page={page}");
-    let envelope: FollowEnvelope = http::get_json(&url, REFERER, &[]).await?;
+    let envelope: FollowEnvelope =
+        http::get_json("douyu", Purpose::Follow, &url, REFERER, &[]).await?;
     if envelope.error != 0 {
         let message = envelope.msg.trim().to_string();
         return Err(PlatformError::Upstream {
@@ -161,11 +164,28 @@ pub async fn fetch_follow_page(page: u32) -> Result<DouyuFollowingPage, Platform
 ///   - 当 `required_room_ids` 为空（全是手动房）时，严格只拉第 1 页（前 120 条，在播置顶），
 ///     绝不翻第 2..20 页。
 ///
-/// 只返回在关注列表里找到的房间；没返回的由调用方回退到单房 betard，绝不当成离线。
+/// 一次关注批量查询的覆盖范围：已读页、总页数、下一页与是否还有未读页。
+/// 未读页里的必查房间不能算取关、离线或连续缺失。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FollowCoverage {
+    pub fetched_pages: u32,
+    pub page_count: u32,
+    pub next_page: Option<u32>,
+    pub incomplete: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct FollowStatusBatch {
+    pub statuses: Vec<LiveStatus>,
+    pub coverage: FollowCoverage,
+}
+
+/// 只返回读取范围内找到的房间；没返回的由调用方按覆盖范围区分未读与真实缺项，
+/// 绝不当成离线。
 pub async fn fetch_live_statuses(
     required_room_ids: &[String],
     probe_room_ids: &[String],
-) -> Result<Vec<LiveStatus>, PlatformError> {
+) -> Result<FollowStatusBatch, PlatformError> {
     fetch_live_statuses_with(
         required_room_ids,
         probe_room_ids,
@@ -180,7 +200,7 @@ async fn fetch_live_statuses_with<F, Fut>(
     probe_room_ids: &[String],
     inter_page_delay: Duration,
     mut fetch_page: F,
-) -> Result<Vec<LiveStatus>, PlatformError>
+) -> Result<FollowStatusBatch, PlatformError>
 where
     F: FnMut(u32) -> Fut,
     Fut: Future<Output = Result<DouyuFollowingPage, PlatformError>>,
@@ -195,34 +215,41 @@ where
         .map(|id| id.trim())
         .filter(|id| !id.is_empty() && !required.contains(id))
         .collect();
+    let mut coverage = FollowCoverage {
+        page_count: 1,
+        ..Default::default()
+    };
     if required.is_empty() && probes.is_empty() {
-        return Ok(Vec::new());
+        return Ok(FollowStatusBatch {
+            statuses: Vec::new(),
+            coverage,
+        });
     }
     let max_pages = if required.is_empty() { 1 } else { MAX_PAGES };
     let mut found: HashMap<String, LiveStatus> = HashMap::new();
     let mut found_required: HashSet<String> = HashSet::new();
     let mut page = 1u32;
-    let mut page_count = 1u32;
-    while page <= page_count && page <= max_pages {
+    loop {
         let fetched = match fetch_page(page).await {
             Ok(fetched) => fetched,
             Err(err)
-                if page >= 2
-                    && !err.is_rate_limited()
-                    && !err.is_risk_blocked()
-                    && !err.is_auth_expired()
-                    && !found.is_empty() =>
+                if !err.is_rate_limited() && !err.is_risk_blocked() && !err.is_auth_expired() =>
             {
+                // 网络类失败不丢已读页；未读范围原样带回，由调用方保留旧状态，
+                // 不主动降级为全量逐房补查。
                 tracing::warn!(
                     page,
                     error = %err,
-                    "斗鱼关注列表翻页失败，保留前面已获取的结果，其余房间回退单房检查"
+                    "斗鱼关注列表翻页失败，保留已读页并标记未读范围"
                 );
+                coverage.next_page = Some(page);
+                coverage.incomplete = true;
                 break;
             }
             Err(err) => return Err(err),
         };
-        page_count = fetched.page_count.max(1);
+        coverage.fetched_pages = page;
+        coverage.page_count = fetched.page_count.max(1);
         for status in fetched.items {
             if required.contains(status.uid.as_str()) {
                 found_required.insert(status.uid.clone());
@@ -232,7 +259,15 @@ where
             }
         }
         let required_done = !required.is_empty() && found_required.len() >= required.len();
-        if required_done || page >= page_count || page >= max_pages {
+        if required_done || page >= coverage.page_count {
+            break;
+        }
+        if page >= max_pages {
+            // 纯手动房探测只取第 1 页是刻意限制，对探测目的而言覆盖已完成。
+            if !required.is_empty() {
+                coverage.next_page = Some(page + 1);
+                coverage.incomplete = true;
+            }
             break;
         }
         page += 1;
@@ -240,7 +275,10 @@ where
             tokio::time::sleep(inter_page_delay).await;
         }
     }
-    Ok(found.into_values().collect())
+    Ok(FollowStatusBatch {
+        statuses: found.into_values().collect(),
+        coverage,
+    })
 }
 
 fn non_empty(value: Option<String>) -> Option<String> {
@@ -463,8 +501,10 @@ mod tests {
             vec![1],
             "纯手动房探测严格只拉第 1 页，绝不翻第 2..5 页"
         );
-        assert_eq!(statuses.len(), 1);
-        assert_eq!(statuses[0].uid, "1001");
+        assert_eq!(statuses.statuses.len(), 1);
+        assert_eq!(statuses.statuses[0].uid, "1001");
+        assert!(!statuses.coverage.incomplete);
+        assert_eq!(statuses.coverage.fetched_pages, 1);
     }
 
     #[tokio::test]
@@ -487,8 +527,9 @@ mod tests {
             vec![1],
             "关注房第 1 页找齐后必须立刻停翻，不能因未关注手动房继续翻页"
         );
-        assert_eq!(statuses.len(), 1);
-        assert_eq!(statuses[0].uid, "1001");
+        assert_eq!(statuses.statuses.len(), 1);
+        assert_eq!(statuses.statuses[0].uid, "1001");
+        assert!(!statuses.coverage.incomplete);
     }
 
     #[tokio::test]
@@ -511,8 +552,9 @@ mod tests {
         .await
         .expect("查询不应失败");
         assert_eq!(fetched_pages, vec![1, 2]);
-        let ids: HashSet<String> = statuses.into_iter().map(|s| s.uid).collect();
+        let ids: HashSet<String> = statuses.statuses.into_iter().map(|s| s.uid).collect();
         assert_eq!(ids, HashSet::from(["2001".to_string(), "2002".to_string()]));
+        assert!(!statuses.coverage.incomplete);
     }
 
     #[tokio::test]
@@ -531,8 +573,40 @@ mod tests {
         )
         .await
         .expect("第 2 页普通网络错误不应丢弃第 1 页结果");
-        let ids: HashSet<String> = statuses.into_iter().map(|s| s.uid).collect();
+        let ids: HashSet<String> = statuses.statuses.into_iter().map(|s| s.uid).collect();
         assert_eq!(ids, HashSet::from(["1001".to_string()]));
+        assert!(statuses.coverage.incomplete, "第 2 页失败必须标明未读范围");
+        assert_eq!(statuses.coverage.next_page, Some(2));
+        assert_eq!(statuses.coverage.fetched_pages, 1);
+    }
+
+    #[tokio::test]
+    async fn first_page_transient_error_returns_incomplete_coverage_instead_of_full_fallback() {
+        let batch = fetch_live_statuses_with(
+            &["1001".into(), "2002".into()],
+            &[],
+            Duration::ZERO,
+            |_page| async { Err(PlatformError::Network("timeout".into())) },
+        )
+        .await
+        .expect("首屏网络失败也不降级为全量错误");
+        assert!(batch.statuses.is_empty());
+        assert!(batch.coverage.incomplete);
+        assert_eq!(batch.coverage.next_page, Some(1));
+        assert_eq!(batch.coverage.fetched_pages, 0);
+    }
+
+    #[tokio::test]
+    async fn max_pages_stop_marks_remaining_pages_unread() {
+        let batch = fetch_live_statuses_with(&["1001".into()], &[], Duration::ZERO, |page| {
+            let res = Ok(mock_page(page, MAX_PAGES + 3, &[]));
+            async move { res }
+        })
+        .await
+        .unwrap();
+        assert_eq!(batch.coverage.fetched_pages, MAX_PAGES);
+        assert!(batch.coverage.incomplete);
+        assert_eq!(batch.coverage.next_page, Some(MAX_PAGES + 1));
     }
 
     #[tokio::test]

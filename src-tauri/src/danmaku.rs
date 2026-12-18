@@ -17,18 +17,24 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use omnirec_ipc::{DanmakuBatch, DanmakuEmote, DanmakuMessage, RoomRecord, SuperChatInfo};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
+use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use crate::jce;
 use crate::platform::http;
+use crate::proxy::websocket::{OpenError as WsOpenError, TlsMode};
+use crate::proxy::{Blocked, Purpose, Route, Target};
 
 /// 实时弹幕事件名：前端按 roomId 分发给对应格子。
 pub const EVENT_DANMAKU_BATCH: &str = "danmaku://batch";
+/// 弹幕连接状态失效事件：状态变化时广播快照，前端收到后调用
+/// `danmaku_connection_status` 刷新单房状态。
+pub const EVENT_DANMAKU_CONNECTION: &str = "danmaku://connection";
 
 const API: &str = "https://api.live.bilibili.com";
 const REFERER: &str = "https://live.bilibili.com/";
@@ -54,8 +60,25 @@ const AUTH_REJECTED_PREFIX: &str = "弹幕认证被拒";
 /// 解压递归的深度上限，防止坏包把栈打爆。
 const MAX_DEPTH: usize = 3;
 
-type WsStream =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+type WsStream = crate::proxy::websocket::WsStream;
+
+/// 单个房间的弹幕连接状态快照。`state` 取值：
+/// `connecting` / `connected` / `reconnecting` / `blocked` / `stopped`。
+/// 代理配置错误或目标受限时进入 `blocked`，`code` 携带 proxy_config /
+/// proxy_restricted / proxy_unavailable 等原因，不再空转重连。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DanmakuStatus {
+    pub room_id: String,
+    pub platform: String,
+    pub state: String,
+    pub code: Option<String>,
+    pub message: Option<String>,
+    pub refs: u32,
+    pub writers: u32,
+    pub dropped: u32,
+    pub updated_at_ms: i64,
+}
 
 /// 房间级弹幕扇出：refs 归零即断开连接。
 pub struct DanmakuHub {
@@ -71,7 +94,35 @@ struct RoomConn {
     dropped: AtomicU32,
     last_error: Mutex<Option<String>>,
     batch_log: Mutex<BatchMeter>,
+    status: Mutex<RoomStatus>,
+    /// 手动重试/重检/恢复唤醒同一连接任务；只保存一个许可，避免空转。
+    wake: tokio::sync::Notify,
+    /// 引用归零或退出时唤醒正在建连/等待的任务。
+    closed_notify: tokio::sync::Notify,
     started: Instant,
+}
+
+struct RoomStatus {
+    state: String,
+    code: Option<String>,
+    message: Option<String>,
+    updated_at_ms: i64,
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn clip_status_message(raw: &str) -> String {
+    let single_line = raw.replace(['\r', '\n'], " ");
+    let mut out: String = single_line.chars().take(240).collect();
+    if single_line.chars().count() > 240 {
+        out.push('…');
+    }
+    out
 }
 
 /// 弹幕批次日志的计数器：按周期汇总，而不是每批打一行。
@@ -116,7 +167,65 @@ impl RoomConn {
             dropped: AtomicU32::new(0),
             last_error: Mutex::new(None),
             batch_log: Mutex::new(BatchMeter::new(now)),
+            status: Mutex::new(RoomStatus {
+                state: "connecting".into(),
+                code: None,
+                message: None,
+                updated_at_ms: now_ms(),
+            }),
+            wake: tokio::sync::Notify::new(),
+            closed_notify: tokio::sync::Notify::new(),
             started: now,
+        }
+    }
+
+    fn snapshot(&self) -> DanmakuStatus {
+        let (state, code, message, updated_at_ms) = {
+            let status = self.status.lock().expect("弹幕状态被污染");
+            (
+                status.state.clone(),
+                status.code.clone(),
+                status.message.clone(),
+                status.updated_at_ms,
+            )
+        };
+        let writers = self
+            .writers
+            .lock()
+            .expect("弹幕写入器被污染")
+            .len()
+            .min(u32::MAX as usize) as u32;
+        DanmakuStatus {
+            room_id: self.room.id.clone(),
+            platform: self.room.platform.clone(),
+            state,
+            code,
+            message,
+            refs: self.refs.load(Ordering::SeqCst).min(u32::MAX as usize) as u32,
+            writers,
+            dropped: self.dropped.load(Ordering::Relaxed),
+            updated_at_ms,
+        }
+    }
+
+    /// 状态变化才 emit，避免批次/重试等待期间刷事件；载荷不带任何 URL、Cookie 或签名。
+    fn set_status(&self, app: &AppHandle, state: &str, code: Option<&str>, message: Option<&str>) {
+        let changed = {
+            let mut status = self.status.lock().expect("弹幕状态被污染");
+            let next_message = message.map(clip_status_message);
+            let changed = status.state != state
+                || status.code.as_deref() != code
+                || status.message != next_message;
+            if changed {
+                status.state = state.to_string();
+                status.code = code.map(str::to_string);
+                status.message = next_message;
+                status.updated_at_ms = now_ms();
+            }
+            changed
+        };
+        if changed {
+            let _ = app.emit(EVENT_DANMAKU_CONNECTION, self.snapshot());
         }
     }
 
@@ -169,33 +278,59 @@ impl DanmakuHub {
         if !supports(room) {
             return;
         }
-        let mut rooms = self.rooms.lock().expect("弹幕房间表被污染");
-        if let Some(conn) = rooms.get(&room.id) {
-            conn.refs.fetch_add(1, Ordering::SeqCst);
-            return;
+        let (conn, created) = {
+            let mut rooms = self.rooms.lock().expect("弹幕房间表被污染");
+            if let Some(conn) = rooms.get(&room.id) {
+                conn.refs.fetch_add(1, Ordering::SeqCst);
+                (conn.clone(), false)
+            } else {
+                let conn = Arc::new(RoomConn::new(room.clone()));
+                conn.refs.store(1, Ordering::SeqCst);
+                rooms.insert(room.id.clone(), conn.clone());
+                (conn, true)
+            }
+        };
+        self.emit_status(&conn);
+        if created {
+            let app = self.app.clone();
+            let handle = conn;
+            let room_id = room.id.clone();
+            tauri::async_runtime::spawn(crate::proxy::notice::with_rooms(
+                vec![room_id],
+                async move {
+                    run_room(app, handle).await;
+                },
+            ));
         }
-        let conn = Arc::new(RoomConn::new(room.clone()));
-        conn.refs.store(1, Ordering::SeqCst);
-        rooms.insert(room.id.clone(), conn.clone());
-        drop(rooms);
+    }
 
-        let app = self.app.clone();
-        let handle = conn.clone();
-        tauri::async_runtime::spawn(async move {
-            run_room(app, handle).await;
-        });
+    fn emit_status(&self, conn: &RoomConn) {
+        let _ = self.app.emit(EVENT_DANMAKU_CONNECTION, conn.snapshot());
     }
 
     /// 释放一个消费者；归零时让连接任务自行退出。
     pub fn release(&self, room_id: &str) {
-        let mut rooms = self.rooms.lock().expect("弹幕房间表被污染");
-        let Some(conn) = rooms.get(room_id) else {
-            return;
+        let (held, removed) = {
+            let mut rooms = self.rooms.lock().expect("弹幕房间表被污染");
+            let Some(conn) = rooms.get(room_id) else {
+                return;
+            };
+            let previous = conn.refs.fetch_sub(1, Ordering::SeqCst);
+            if previous <= 1 {
+                conn.closed.store(true, Ordering::SeqCst);
+                conn.wake.notify_one();
+                conn.closed_notify.notify_one();
+                (rooms.remove(room_id), true)
+            } else {
+                (Some(conn.clone()), false)
+            }
         };
-        let previous = conn.refs.fetch_sub(1, Ordering::SeqCst);
-        if previous <= 1 {
-            conn.closed.store(true, Ordering::SeqCst);
-            rooms.remove(room_id);
+        if let Some(conn) = held {
+            if removed {
+                conn.set_status(&self.app, "stopped", None, None);
+            } else {
+                self.emit_status(&conn);
+            }
         }
     }
 
@@ -224,21 +359,25 @@ impl DanmakuHub {
                 return None;
             }
         };
-        let rooms = self.rooms.lock().expect("弹幕房间表被污染");
-        let Some(conn) = rooms.get(&room.id) else {
-            drop(rooms);
-            // 并发 shutdown/release 移除房间时先关闭并清理新建的 0 字节文件，避免媒体目录留空 .jsonl。
-            let (finished_path, count) = writer.finish();
-            if count == 0 {
-                let _ = std::fs::remove_file(&finished_path);
-            }
-            self.release(&room.id);
-            return None;
+        let conn = {
+            let rooms = self.rooms.lock().expect("弹幕房间表被污染");
+            let Some(conn) = rooms.get(&room.id) else {
+                drop(rooms);
+                // 并发 shutdown/release 移除房间时先关闭并清理新建的 0 字节文件，避免媒体目录留空 .jsonl。
+                let (finished_path, count) = writer.finish();
+                if count == 0 {
+                    let _ = std::fs::remove_file(&finished_path);
+                }
+                self.release(&room.id);
+                return None;
+            };
+            conn.writers
+                .lock()
+                .expect("弹幕写入器被污染")
+                .push(writer.clone());
+            conn.clone()
         };
-        conn.writers
-            .lock()
-            .expect("弹幕写入器被污染")
-            .push(writer.clone());
+        self.emit_status(&conn);
         Some(writer)
     }
 
@@ -288,6 +427,56 @@ impl DanmakuHub {
             .unwrap_or(0)
     }
 
+    /// 查询一个房间当前的弹幕连接状态；未接入或引用归零后返回 None。
+    #[allow(dead_code)]
+    pub fn status(&self, room_id: &str) -> Option<DanmakuStatus> {
+        let conn = self
+            .rooms
+            .lock()
+            .expect("弹幕房间表被污染")
+            .get(room_id)
+            .cloned()?;
+        Some(conn.snapshot())
+    }
+
+    /// 列出所有活动房间的弹幕连接状态，供任务中心/设置页聚合展示。
+    #[allow(dead_code)]
+    pub fn statuses(&self) -> Vec<DanmakuStatus> {
+        let conns: Vec<Arc<RoomConn>> = self
+            .rooms
+            .lock()
+            .expect("弹幕房间表被污染")
+            .values()
+            .cloned()
+            .collect();
+        conns.iter().map(|conn| conn.snapshot()).collect()
+    }
+
+    /// 手动重试/用户重检后唤醒同一房间的弹幕任务，不新建第二条连接。
+    /// 返回 false 表示该房间当前没有活动弹幕连接。
+    #[allow(dead_code)]
+    pub fn retry(&self, room_id: &str) -> bool {
+        let conn = self
+            .rooms
+            .lock()
+            .expect("弹幕房间表被污染")
+            .get(room_id)
+            .cloned();
+        match conn {
+            Some(conn) => {
+                conn.wake.notify_one();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// 与 [`Self::retry`] 同义，供代理恢复/重检回调按 room_id 唤醒原任务。
+    #[allow(dead_code)]
+    pub fn wake(&self, room_id: &str) -> bool {
+        self.retry(room_id)
+    }
+
     /// 退出应用：断开所有连接并保证 JSONL 落盘。
     pub fn shutdown_all(&self) {
         let conns: Vec<Arc<RoomConn>> = {
@@ -296,12 +485,43 @@ impl DanmakuHub {
         };
         for conn in conns {
             conn.closed.store(true, Ordering::SeqCst);
+            conn.wake.notify_one();
+            conn.closed_notify.notify_one();
+            conn.set_status(&self.app, "stopped", None, None);
             let writers = conn.writers.lock().expect("弹幕写入器被污染");
             for writer in writers.iter() {
                 writer.finish();
             }
         }
     }
+}
+
+/// 把内部连接状态折叠成前端需要的六种状态字符串。
+pub fn danmaku_connection_code(status: Option<&DanmakuStatus>) -> &'static str {
+    match status {
+        None => "disconnected",
+        Some(status) => match status.state.as_str() {
+            "connected" => "connected",
+            "stopped" => "disconnected",
+            "blocked" => match status.code.as_deref() {
+                Some("proxy_config") => "proxy_config",
+                Some("proxy_restricted") => "proxy_restricted",
+                _ => "proxy_unavailable",
+            },
+            _ => "connecting",
+        },
+    }
+}
+
+/// 查询单房弹幕连接状态。返回：
+/// `connected` / `connecting` / `disconnected` /
+/// `proxy_config` / `proxy_restricted` / `proxy_unavailable`。
+#[tauri::command]
+pub fn danmaku_connection_status(
+    room_id: String,
+    state: tauri::State<'_, crate::state::AppState>,
+) -> String {
+    danmaku_connection_code(state.danmaku.status(&room_id).as_ref()).to_string()
 }
 
 /// 是否已有该平台的弹幕接入（M3 B 站；M7.3 起加斗鱼、虎牙）。
@@ -533,6 +753,418 @@ impl Drop for RecordWriter {
 }
 
 // ---------------------------------------------------------------------------
+// 统一路由建连、暂停恢复与状态
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+enum DanmakuError {
+    /// 配置错误、目标受限或双路不可用：等待恢复事件，不空转。
+    Blocked(Blocked),
+    /// 网络/隧道/超时错误：退避重试，不消耗鉴权预算，不触发匿名降级。
+    Transport(String),
+    /// 目标 TLS、WebSocket 协议或平台业务错误。
+    Protocol(String),
+    /// 仅平台明确鉴权失败时产生。
+    AuthRejected(String),
+    /// WebSocket 握手返回非 101；由平台决定是否属于实证鉴权失败。
+    Handshake {
+        status: Option<u16>,
+        message: String,
+    },
+    /// 引用归零或应用退出。
+    Closed,
+}
+
+impl DanmakuError {
+    fn code(&self) -> &str {
+        match self {
+            DanmakuError::Blocked(blocked) => blocked.code.as_str(),
+            DanmakuError::Transport(_) => "danmaku_network",
+            DanmakuError::Protocol(_) => "danmaku_protocol",
+            DanmakuError::AuthRejected(_) => "danmaku_auth_rejected",
+            DanmakuError::Handshake { .. } => "danmaku_handshake",
+            DanmakuError::Closed => "danmaku_closed",
+        }
+    }
+
+    fn with_context(self, prefix: &str) -> Self {
+        match self {
+            DanmakuError::Blocked(blocked) => DanmakuError::Blocked(blocked),
+            DanmakuError::Transport(message) => {
+                DanmakuError::Transport(format!("{prefix}：{message}"))
+            }
+            DanmakuError::Protocol(message) => {
+                DanmakuError::Protocol(format!("{prefix}：{message}"))
+            }
+            DanmakuError::AuthRejected(message) => {
+                DanmakuError::AuthRejected(format!("{prefix}：{message}"))
+            }
+            DanmakuError::Handshake { status, message } => DanmakuError::Handshake {
+                status,
+                message: format!("{prefix}：{message}"),
+            },
+            DanmakuError::Closed => DanmakuError::Closed,
+        }
+    }
+
+    fn combine_with_fallback(primary: Self, fallback: Self) -> Self {
+        match fallback {
+            DanmakuError::Blocked(_) | DanmakuError::Transport(_) => fallback,
+            _ => match primary {
+                DanmakuError::Blocked(_)
+                | DanmakuError::Transport(_)
+                | DanmakuError::AuthRejected(_) => primary,
+                _ => DanmakuError::Protocol(format!("{primary}；备用接口：{fallback}")),
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for DanmakuError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DanmakuError::Blocked(blocked) => write!(f, "弹幕代理不可用：{}", blocked.code),
+            DanmakuError::Transport(message)
+            | DanmakuError::Protocol(message)
+            | DanmakuError::AuthRejected(message) => write!(f, "{message}"),
+            DanmakuError::Handshake { message, .. } => write!(f, "{message}"),
+            DanmakuError::Closed => write!(f, "弹幕连接已关闭"),
+        }
+    }
+}
+
+impl From<crate::platform::PlatformError> for DanmakuError {
+    fn from(err: crate::platform::PlatformError) -> Self {
+        let err = match err {
+            crate::platform::PlatformError::Proxy(blocked) => {
+                return DanmakuError::Blocked(blocked);
+            }
+            other => other,
+        };
+        let auth = err.is_auth_expired();
+        let transport = matches!(
+            &err,
+            crate::platform::PlatformError::Network(_)
+                | crate::platform::PlatformError::Throttled { .. }
+        );
+        let message = err.to_string();
+        if auth {
+            DanmakuError::AuthRejected(message)
+        } else if transport {
+            DanmakuError::Transport(message)
+        } else {
+            DanmakuError::Protocol(message)
+        }
+    }
+}
+
+enum AttemptFailure {
+    Blocked(Blocked),
+    Switch(Route),
+    Stale,
+    Failed(DanmakuError),
+}
+
+type AttemptFuture<T> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<(Target, T), AttemptFailure>> + Send>,
+>;
+
+struct Established<T> {
+    meta: T,
+    _lease: crate::proxy::ActiveLease,
+}
+
+fn attempt_failure_from_ws(err: WsOpenError) -> AttemptFailure {
+    match err {
+        WsOpenError::TargetRestricted(blocked) | WsOpenError::Blocked(blocked) => {
+            AttemptFailure::Blocked(blocked)
+        }
+        WsOpenError::Switch(route) => AttemptFailure::Switch(route),
+        WsOpenError::Stale => AttemptFailure::Stale,
+        other => AttemptFailure::Failed(ws_error_to_danmaku(other)),
+    }
+}
+
+fn ws_error_to_danmaku(err: WsOpenError) -> DanmakuError {
+    match err {
+        WsOpenError::TargetTls(message) => DanmakuError::Protocol(message),
+        WsOpenError::Handshake { status, message } => DanmakuError::Handshake { status, message },
+        WsOpenError::Timeout(message) => DanmakuError::Transport(message),
+        WsOpenError::InvalidTarget(message) => DanmakuError::Protocol(message),
+        WsOpenError::TargetRestricted(blocked) | WsOpenError::Blocked(blocked) => {
+            DanmakuError::Blocked(blocked)
+        }
+        WsOpenError::Switch(_) => DanmakuError::Transport("弹幕代理线路已切换".into()),
+        WsOpenError::Stale => DanmakuError::Transport("弹幕代理路由已更新".into()),
+    }
+}
+
+/// 固定一条路由完成一次弹幕建连：前置 HTTP 与 WSS 握手都包在 `http::pinned`
+/// 中；需要换线时丢弃整次结果并重新获取前置数据。一次建连最多安全换线一次。
+async fn establish_routed<T: Send + 'static>(
+    conn: &Arc<RoomConn>,
+    platform: &str,
+    mut attempt: impl FnMut(Route) -> AttemptFuture<T>,
+) -> Result<Established<T>, DanmakuError> {
+    let manager = crate::proxy::manager();
+    let mut route: Option<Route> = None;
+    let mut safe_switches = 0u8;
+    let mut stale_refreshes = 0u8;
+    loop {
+        if conn.closed.load(Ordering::SeqCst) {
+            return Err(DanmakuError::Closed);
+        }
+        let route_now = match route.take() {
+            Some(current) if manager.current(&current) => current,
+            _ => match manager.route(platform, Purpose::Danmaku, None) {
+                Ok(next) => next,
+                Err(blocked) => return Err(DanmakuError::Blocked(blocked)),
+            },
+        };
+        let lease = manager.active(&route_now);
+        let attempt_fut = attempt(route_now.clone());
+        let pinned_fut = http::pinned(route_now.clone(), attempt_fut);
+        tokio::pin!(pinned_fut);
+        let closed = closed_signal(conn);
+        tokio::pin!(closed);
+        let (outcome, pinned_next) = tokio::select! {
+            biased;
+            _ = &mut closed => {
+                drop(lease);
+                return Err(DanmakuError::Closed);
+            }
+            out = &mut pinned_fut => out,
+        };
+        if let Some(next) = pinned_next {
+            drop(lease);
+            if safe_switches >= 1 {
+                return Err(DanmakuError::Transport("弹幕换线后仍未建立连接".into()));
+            }
+            safe_switches += 1;
+            route = Some(next);
+            continue;
+        }
+        match outcome {
+            Ok((target, meta)) => {
+                if !manager.current(&route_now) {
+                    drop(lease);
+                    if stale_refreshes >= 1 {
+                        return Err(DanmakuError::Transport("代理路由频繁变化，稍后重试".into()));
+                    }
+                    stale_refreshes += 1;
+                    route = None;
+                    continue;
+                }
+                manager.success(&route_now, &target);
+                return Ok(Established {
+                    meta,
+                    _lease: lease,
+                });
+            }
+            Err(AttemptFailure::Switch(next)) => {
+                drop(lease);
+                if safe_switches >= 1 {
+                    return Err(DanmakuError::Transport("弹幕换线后仍未建立连接".into()));
+                }
+                safe_switches += 1;
+                route = Some(next);
+                continue;
+            }
+            Err(AttemptFailure::Blocked(blocked)) => {
+                drop(lease);
+                if blocked.code == "proxy_stale" {
+                    if stale_refreshes >= 1 {
+                        return Err(DanmakuError::Blocked(blocked));
+                    }
+                    stale_refreshes += 1;
+                    route = None;
+                    continue;
+                }
+                return Err(DanmakuError::Blocked(blocked));
+            }
+            Err(AttemptFailure::Stale) => {
+                drop(lease);
+                if stale_refreshes >= 1 {
+                    return Err(DanmakuError::Transport("代理路由已更新，稍后重试".into()));
+                }
+                stale_refreshes += 1;
+                route = None;
+                continue;
+            }
+            Err(AttemptFailure::Failed(err)) => {
+                drop(lease);
+                return Err(err);
+            }
+        }
+    }
+}
+
+async fn closed_signal(conn: &RoomConn) {
+    loop {
+        if conn.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        let notified = conn.closed_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if conn.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
+    }
+}
+
+/// 退避等待，可被手动重试、平台相关代理恢复事件或引用归零提前唤醒。
+async fn sleep_or_wake(conn: &RoomConn, proxy_rx: &mut watch::Receiver<u64>, duration: Duration) {
+    let deadline = tokio::time::Instant::now() + duration;
+    let manager = crate::proxy::manager();
+    let mut seen_rev = manager.revision(&conn.room.platform, Purpose::Danmaku);
+    loop {
+        if conn.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        let closed = closed_signal(conn);
+        tokio::pin!(closed);
+        let wake = conn.wake.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
+        if conn.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        tokio::select! {
+            biased;
+            _ = &mut closed => return,
+            _ = &mut wake => return,
+            _ = tokio::time::sleep_until(deadline) => return,
+            changed = proxy_rx.changed() => {
+                if changed.is_err() {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    return;
+                }
+                // 其他房间的连接租约也会推进全局 watch；只有本平台/用途版本
+                // 真正变化才提前结束退避，避免破坏原有重试退避。
+                let now_rev = manager.revision(&conn.room.platform, Purpose::Danmaku);
+                if now_rev != seen_rev {
+                    return;
+                }
+                seen_rev = now_rev;
+                if tokio::time::Instant::now() >= deadline {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// 配置错误/受限等待：只响应本平台/用途代理版本变化、手动唤醒或引用归零，不发请求。
+async fn wait_blocked(conn: &RoomConn, proxy_rx: &mut watch::Receiver<u64>) {
+    let manager = crate::proxy::manager();
+    let mut seen_rev = manager.revision(&conn.room.platform, Purpose::Danmaku);
+    loop {
+        if conn.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        let closed = closed_signal(conn);
+        tokio::pin!(closed);
+        let wake = conn.wake.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
+        if conn.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        tokio::select! {
+            biased;
+            _ = &mut closed => return,
+            _ = &mut wake => return,
+            changed = proxy_rx.changed() => {
+                if changed.is_err() {
+                    let closed = closed_signal(conn);
+                    tokio::pin!(closed);
+                    tokio::select! {
+                        _ = &mut closed => {}
+                        _ = conn.wake.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    }
+                    return;
+                }
+                let now_rev = manager.revision(&conn.room.platform, Purpose::Danmaku);
+                if now_rev != seen_rev {
+                    return;
+                }
+                // 其他房间租约变化不是本范围恢复事件，继续等待。
+                seen_rev = now_rev;
+            }
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+        }
+    }
+}
+
+fn blocked_message(code: &str) -> &'static str {
+    match code {
+        "proxy_config" => "代理配置错误，弹幕连接已暂停，等待修正配置",
+        "proxy_restricted" => "代理拒绝访问该弹幕目标，已暂停该目标",
+        "proxy_unavailable" => "代理与直连均不可用，等待网络恢复",
+        "proxy_unknown" => "代理线路暂不可用，等待复核",
+        _ => "弹幕连接因代理策略暂停",
+    }
+}
+
+async fn park_blocked(
+    app: &AppHandle,
+    conn: &Arc<RoomConn>,
+    proxy_rx: &mut watch::Receiver<u64>,
+    blocked: &Blocked,
+) -> bool {
+    let message = blocked_message(&blocked.code);
+    tracing::warn!(
+        room = %conn.room.room_key,
+        platform = %conn.room.platform,
+        code = %blocked.code,
+        "弹幕连接暂停，等待代理恢复或用户重检"
+    );
+    conn.set_error(format!("{}：{message}", blocked.code));
+    conn.set_status(app, "blocked", Some(&blocked.code), Some(message));
+    wait_blocked(conn, proxy_rx).await;
+    !conn.closed.load(Ordering::SeqCst)
+}
+
+async fn schedule_retry(
+    app: &AppHandle,
+    conn: &Arc<RoomConn>,
+    proxy_rx: &mut watch::Receiver<u64>,
+    backoff: &mut Duration,
+    max_backoff: Duration,
+    error: &DanmakuError,
+    jitter: bool,
+) -> bool {
+    if conn.closed.load(Ordering::SeqCst) {
+        return false;
+    }
+    let message = error.to_string();
+    tracing::warn!(
+        room = %conn.room.room_key,
+        platform = %conn.room.platform,
+        code = error.code(),
+        %message,
+        "弹幕连接中断"
+    );
+    conn.set_error(message.clone());
+    conn.set_status(app, "reconnecting", Some(error.code()), Some(&message));
+    let delay = if jitter {
+        retry_delay(*backoff, &conn.room.room_key)
+    } else {
+        *backoff
+    };
+    sleep_or_wake(conn, proxy_rx, delay).await;
+    *backoff = (*backoff * 2).min(max_backoff);
+    !conn.closed.load(Ordering::SeqCst)
+}
+
+fn mark_connected(app: &AppHandle, conn: &RoomConn) {
+    conn.set_status(app, "connected", None, None);
+}
+
+// ---------------------------------------------------------------------------
 // 连接循环
 // ---------------------------------------------------------------------------
 
@@ -706,28 +1338,30 @@ fn key_from_url(raw: &str) -> String {
     }
 }
 
-async fn wbi_mixin_key() -> Result<String, String> {
-    let mut cached = WBI_KEY.lock().await;
-    if let Some((key, at)) = cached.as_ref() {
-        if at.elapsed() < Duration::from_secs(3600) {
-            return Ok(key.clone());
+async fn wbi_mixin_key() -> Result<String, DanmakuError> {
+    {
+        let cached = WBI_KEY.lock().await;
+        if let Some((key, at)) = cached.as_ref() {
+            if at.elapsed() < Duration::from_secs(3600) {
+                return Ok(key.clone());
+            }
         }
     }
 
-    let envelope: Envelope<NavData> = http::get_json_anon(NAV_URL, WWW_REFERER, &[])
-        .await
-        .map_err(|err| format!("取 WBI 密钥失败：{err}"))?;
-    let img = envelope
-        .data
-        .and_then(|data| data.wbi_img)
-        .ok_or_else(|| format!("nav 未下发 WBI 密钥（code={}）", envelope.code))?;
+    let envelope: Envelope<NavData> =
+        http::get_json_anon("bilibili", Purpose::Danmaku, NAV_URL, WWW_REFERER, &[])
+            .await
+            .map_err(|err| DanmakuError::from(err).with_context("取 WBI 密钥失败"))?;
+    let img = envelope.data.and_then(|data| data.wbi_img).ok_or_else(|| {
+        DanmakuError::Protocol(format!("nav 未下发 WBI 密钥（code={}）", envelope.code))
+    })?;
     let raw = format!(
         "{}{}",
         key_from_url(&img.img_url),
         key_from_url(&img.sub_url)
     );
     if raw.len() < 64 {
-        return Err("WBI 密钥长度异常".into());
+        return Err(DanmakuError::Protocol("WBI 密钥长度异常".into()));
     }
     // 混入密钥只取前 32 位；取满 64 位会算出错误的 w_rid，接口固定返回 -352。
     let mixin: String = MIXIN_KEY_ENC_TAB
@@ -735,14 +1369,15 @@ async fn wbi_mixin_key() -> Result<String, String> {
         .map(|idx| raw.as_bytes()[*idx] as char)
         .take(32)
         .collect();
-    *cached = Some((mixin.clone(), Instant::now()));
+    *WBI_KEY.lock().await = Some((mixin.clone(), Instant::now()));
     Ok(mixin)
 }
 
 /// 给 URL 追加 wts 与 w_rid，参数顺序按 key 升序（与 B 站前端一致）。
-async fn sign_url(raw: &str) -> Result<String, String> {
+async fn sign_url(raw: &str) -> Result<String, DanmakuError> {
     let mixin = wbi_mixin_key().await?;
-    let parsed = url::Url::parse(raw).map_err(|err| format!("URL 非法：{err}"))?;
+    let parsed =
+        url::Url::parse(raw).map_err(|_| DanmakuError::Protocol("WBI 签名 URL 非法".into()))?;
 
     let mut pairs: Vec<(String, String)> = parsed
         .query_pairs()
@@ -776,18 +1411,19 @@ async fn sign_url(raw: &str) -> Result<String, String> {
     Ok(format!("{signed}?{query}&w_rid={signature}"))
 }
 
-async fn fetch_session(room_key: &str, prefer_authed: bool) -> Result<DanmuSession, String> {
+async fn fetch_session(room_key: &str, prefer_authed: bool) -> Result<DanmuSession, DanmakuError> {
     let init_url = format!("{API}/room/v1/Room/room_init?id={room_key}");
-    let init: Envelope<RoomInitData> = http::get_json_anon(&init_url, REFERER, &[])
-        .await
-        .map_err(|err| format!("获取真实房间号失败：{err}"))?;
+    let init: Envelope<RoomInitData> =
+        http::get_json_anon("bilibili", Purpose::Danmaku, &init_url, REFERER, &[])
+            .await
+            .map_err(|err| DanmakuError::from(err).with_context("获取真实房间号失败"))?;
     let real_id = init
         .data
         .map(|data| data.room_id)
         .filter(|id| *id > 0)
         .ok_or_else(|| {
             let detail = init.message.unwrap_or_default();
-            format!("房间不存在或已失效（code={} {detail}）", init.code)
+            DanmakuError::Protocol(format!("房间不存在或已失效（code={} {detail}）", init.code))
         })?;
 
     // B 站对匿名 WS 做明显降采样：同一个高人气房间，登录态 60 秒能收到
@@ -806,7 +1442,8 @@ async fn fetch_session(room_key: &str, prefer_authed: bool) -> Result<DanmuSessi
                     .map(str::to_string)
                 {
                     Some(value) => Some(value),
-                    None => fetch_buvid().await,
+                    // 网络/代理阻断不能悄悄降级成匿名请求：交给外层按退避重试。
+                    None => fetch_buvid().await?,
                 };
                 if let Some(buvid) = buvid {
                     match fetch_danmu_info_authed(real_id, &buvid).await {
@@ -817,6 +1454,10 @@ async fn fetch_session(room_key: &str, prefer_authed: bool) -> Result<DanmuSessi
                             return Ok(session);
                         }
                         Err(err) => {
+                            if matches!(err, DanmakuError::Blocked(_) | DanmakuError::Transport(_))
+                            {
+                                return Err(err);
+                            }
                             tracing::warn!(room = real_id, uid, %err, "登录态弹幕 token 获取失败，回退匿名");
                         }
                     }
@@ -838,12 +1479,20 @@ async fn fetch_session(room_key: &str, prefer_authed: bool) -> Result<DanmuSessi
     let primary = fetch_danmu_info(real_id).await;
     match primary {
         Ok(session) => Ok(session),
+        Err(primary_err)
+            if matches!(
+                primary_err,
+                DanmakuError::Blocked(_) | DanmakuError::Transport(_)
+            ) =>
+        {
+            Err(primary_err)
+        }
         Err(primary_err) => match fetch_conf(real_id).await {
             Ok(session) => {
                 tracing::debug!(%primary_err, "getDanmuInfo 不可用，已退回 getConf");
                 Ok(session)
             }
-            Err(conf_err) => Err(format!("{primary_err}；备用接口：{conf_err}")),
+            Err(conf_err) => Err(DanmakuError::combine_with_fallback(primary_err, conf_err)),
         },
     }
 }
@@ -865,38 +1514,51 @@ struct FingerData {
 }
 
 /// 申请一个匿名设备指纹；只在 Cookie 里没有 buvid3/buvid4 时调用。
-async fn fetch_buvid() -> Option<String> {
+async fn fetch_buvid() -> Result<Option<String>, DanmakuError> {
     static BUVID: tokio::sync::Mutex<Option<String>> = tokio::sync::Mutex::const_new(None);
-    let mut cached = BUVID.lock().await;
-    if let Some(value) = cached.as_ref() {
-        return Some(value.clone());
+    {
+        let cached = BUVID.lock().await;
+        if let Some(value) = cached.as_ref() {
+            return Ok(Some(value.clone()));
+        }
     }
     let url = "https://api.bilibili.com/x/frontend/finger/spi";
-    let envelope: Envelope<FingerData> = http::get_json_anon(url, WWW_REFERER, &[]).await.ok()?;
-    let data = envelope.data?;
+    let envelope: Envelope<FingerData> =
+        http::get_json_anon("bilibili", Purpose::Danmaku, url, WWW_REFERER, &[])
+            .await
+            .map_err(|err| DanmakuError::from(err).with_context("申请匿名设备指纹失败"))?;
+    let Some(data) = envelope.data else {
+        return Ok(None);
+    };
     let value = if !data.b_3.is_empty() {
         data.b_3
     } else if !data.b_4.is_empty() {
         data.b_4
     } else {
-        return None;
+        return Ok(None);
     };
-    *cached = Some(value.clone());
-    Some(value)
+    *BUVID.lock().await = Some(value.clone());
+    Ok(Some(value))
 }
 
-async fn fetch_danmu_info(real_id: i64) -> Result<DanmuSession, String> {
+async fn fetch_danmu_info(real_id: i64) -> Result<DanmuSession, DanmakuError> {
     let info_url = format!("{API}/xlive/web-room/v1/index/getDanmuInfo?id={real_id}&type=0");
     let signed = sign_url(&info_url).await?;
-    let envelope: Envelope<DanmuInfo> = http::get_json_anon(&signed, REFERER, &[])
-        .await
-        .map_err(|err| format!("取弹幕服务器失败：{err}"))?;
+    let envelope: Envelope<DanmuInfo> =
+        http::get_json_anon("bilibili", Purpose::Danmaku, &signed, REFERER, &[])
+            .await
+            .map_err(|err| DanmakuError::from(err).with_context("取弹幕服务器失败"))?;
     let info = envelope.data.ok_or_else(|| {
         let detail = envelope.message.unwrap_or_default();
-        format!("getDanmuInfo 返回空数据（code={} {detail}）", envelope.code)
+        DanmakuError::Protocol(format!(
+            "getDanmuInfo 返回空数据（code={} {detail}）",
+            envelope.code
+        ))
     })?;
     if info.token.is_empty() {
-        return Err("getDanmuInfo 下发的 token 为空".into());
+        return Err(DanmakuError::Protocol(
+            "getDanmuInfo 下发的 token 为空".into(),
+        ));
     }
     Ok(DanmuSession {
         token: info.token,
@@ -909,7 +1571,7 @@ async fn fetch_danmu_info(real_id: i64) -> Result<DanmuSession, String> {
 
 /// 登录态 getDanmuInfo：WBI 签名不变，但请求要带 Cookie，服务端才会
 /// 下发与 uid 绑定的 token。token 拿到后 WS 握手不需要再带 Cookie。
-async fn fetch_danmu_info_authed(real_id: i64, buvid: &str) -> Result<DanmuSession, String> {
+async fn fetch_danmu_info_authed(real_id: i64, buvid: &str) -> Result<DanmuSession, DanmakuError> {
     let info_url = format!("{API}/xlive/web-room/v1/index/getDanmuInfo?id={real_id}&type=0");
     let signed = sign_url(&info_url).await?;
     // 只带 SESSDATA 没有 buvid3 时 B 站风控仍会判成匿名甚至 -352，所以把
@@ -922,18 +1584,21 @@ async fn fetch_danmu_info_authed(real_id: i64, buvid: &str) -> Result<DanmuSessi
         cookie.push_str(buvid);
     }
     let headers = [("Cookie", cookie.as_str())];
-    let envelope: Envelope<DanmuInfo> = http::get_json(&signed, REFERER, &headers)
-        .await
-        .map_err(|err| format!("取登录态弹幕服务器失败：{err}"))?;
+    let envelope: Envelope<DanmuInfo> =
+        http::get_json("bilibili", Purpose::Danmaku, &signed, REFERER, &headers)
+            .await
+            .map_err(|err| DanmakuError::from(err).with_context("取登录态弹幕服务器失败"))?;
     let info = envelope.data.ok_or_else(|| {
         let detail = envelope.message.unwrap_or_default();
-        format!(
+        DanmakuError::Protocol(format!(
             "登录态 getDanmuInfo 返回空数据（code={} {detail}）",
             envelope.code
-        )
+        ))
     })?;
     if info.token.is_empty() {
-        return Err("登录态 getDanmuInfo 下发的 token 为空".into());
+        return Err(DanmakuError::Protocol(
+            "登录态 getDanmuInfo 下发的 token 为空".into(),
+        ));
     }
     Ok(DanmuSession {
         token: info.token,
@@ -945,17 +1610,21 @@ async fn fetch_danmu_info_authed(real_id: i64, buvid: &str) -> Result<DanmuSessi
 }
 
 /// 老接口 room/v1/Danmu/getConf：不需要 WBI 签名，仍能拿到 token 与服务器列表。
-async fn fetch_conf(real_id: i64) -> Result<DanmuSession, String> {
+async fn fetch_conf(real_id: i64) -> Result<DanmuSession, DanmakuError> {
     let url = format!("{API}/room/v1/Danmu/getConf?room_id={real_id}&platform=pc&player=web");
-    let envelope: Envelope<ConfInfo> = http::get_json_anon(&url, REFERER, &[])
-        .await
-        .map_err(|err| format!("取弹幕配置失败：{err}"))?;
+    let envelope: Envelope<ConfInfo> =
+        http::get_json_anon("bilibili", Purpose::Danmaku, &url, REFERER, &[])
+            .await
+            .map_err(|err| DanmakuError::from(err).with_context("取弹幕配置失败"))?;
     let info = envelope.data.ok_or_else(|| {
         let detail = envelope.message.unwrap_or_default();
-        format!("getConf 返回空数据（code={} {detail}）", envelope.code)
+        DanmakuError::Protocol(format!(
+            "getConf 返回空数据（code={} {detail}）",
+            envelope.code
+        ))
     })?;
     if info.token.is_empty() {
-        return Err("getConf 下发的 token 为空".into());
+        return Err(DanmakuError::Protocol("getConf 下发的 token 为空".into()));
     }
     Ok(DanmuSession {
         token: info.token,
@@ -1029,6 +1698,7 @@ async fn run_room(app: AppHandle, conn: Arc<RoomConn>) {
 
     let mut state = BiliSessionState::new();
     let mut backoff = Duration::from_secs(1);
+    let mut proxy_rx = crate::proxy::manager().subscribe();
 
     loop {
         if conn.closed.load(Ordering::SeqCst) {
@@ -1040,54 +1710,172 @@ async fn run_room(app: AppHandle, conn: Arc<RoomConn>) {
                 "检测到 B 站凭据变更，将刷新弹幕会话"
             );
         }
-        if state.session.is_none() {
-            match fetch_session(&conn.room.room_key, state.prefer_authed()).await {
-                Ok(found) => state.session = Some(found),
-                Err(err) => {
-                    tracing::warn!(
-                        room = %conn.room.room_key,
-                        %err,
-                        "获取弹幕会话信息失败"
-                    );
-                    conn.set_error(err);
-                    sleep_interruptible(&conn, retry_delay(backoff, &conn.room.room_key)).await;
-                    backoff = (backoff * 2).min(RETRY_MAX);
-                    continue;
+        conn.set_status(&app, "connecting", None, None);
+
+        // 每次重连/换线都在固定路由内重新获取前置数据（room_init/getDanmuInfo），
+        // 再在同一路由下完成 WSS 握手；网络错误不写 B 站鉴权失败预算。
+        let room_key = conn.room.room_key.clone();
+        let prefer_authed = state.prefer_authed();
+        let established = establish_routed(&conn, "bilibili", move |route| {
+            let room_key = room_key.clone();
+            Box::pin(async move {
+                let session = match fetch_session(&room_key, prefer_authed).await {
+                    Ok(session) => session,
+                    Err(DanmakuError::Blocked(blocked)) => {
+                        return Err(AttemptFailure::Blocked(blocked));
+                    }
+                    Err(err) => return Err(AttemptFailure::Failed(err)),
+                };
+                let mut last_failed: Option<DanmakuError> = None;
+                let mut last_restricted: Option<Blocked> = None;
+                for url in bili_ws_candidates(&session) {
+                    let request = match bili_ws_request(&url) {
+                        Ok(request) => request,
+                        Err(err) => {
+                            last_failed = Some(DanmakuError::Protocol(err));
+                            continue;
+                        }
+                    };
+                    match crate::proxy::websocket::open(
+                        &route,
+                        &url,
+                        request,
+                        TlsMode::PlatformDefault,
+                        WS_CONNECT_TIMEOUT,
+                    )
+                    .await
+                    {
+                        Ok((ws, target)) => return Ok((target, (ws, session))),
+                        Err(WsOpenError::TargetRestricted(blocked)) => {
+                            last_restricted = Some(blocked);
+                        }
+                        Err(err) => match attempt_failure_from_ws(err) {
+                            AttemptFailure::Failed(err) => last_failed = Some(err),
+                            AttemptFailure::Blocked(blocked) => {
+                                return Err(AttemptFailure::Blocked(blocked));
+                            }
+                            AttemptFailure::Switch(next) => {
+                                return Err(AttemptFailure::Switch(next));
+                            }
+                            AttemptFailure::Stale => return Err(AttemptFailure::Stale),
+                        },
+                    }
+                }
+                if let Some(err) = last_failed {
+                    return Err(AttemptFailure::Failed(err));
+                }
+                if let Some(blocked) = last_restricted {
+                    return Err(AttemptFailure::Blocked(blocked));
+                }
+                Err(AttemptFailure::Failed(DanmakuError::Protocol(
+                    "B 站没有可用的弹幕服务器".into(),
+                )))
+            })
+        })
+        .await;
+
+        let established = match established {
+            Ok(established) => established,
+            Err(DanmakuError::Closed) => break,
+            Err(DanmakuError::Blocked(blocked)) => {
+                if !park_blocked(&app, &conn, &mut proxy_rx, &blocked).await {
+                    break;
+                }
+                backoff = Duration::from_secs(1);
+                continue;
+            }
+            Err(DanmakuError::AuthRejected(err)) => {
+                state.note_failure(&err);
+                log_bili_auth_rejection(&conn, &state);
+                let error = DanmakuError::AuthRejected(err);
+                if !schedule_retry(
+                    &app,
+                    &conn,
+                    &mut proxy_rx,
+                    &mut backoff,
+                    RETRY_MAX,
+                    &error,
+                    true,
+                )
+                .await
+                {
+                    break;
+                }
+                continue;
+            }
+            Err(err) => {
+                if !schedule_retry(
+                    &app,
+                    &conn,
+                    &mut proxy_rx,
+                    &mut backoff,
+                    RETRY_MAX,
+                    &err,
+                    true,
+                )
+                .await
+                {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let Established {
+            meta: (mut ws, session),
+            _lease,
+        } = established;
+        state.session = Some(session.clone());
+        mark_connected(&app, &conn);
+        tracing::debug!(room = %conn.room.room_key, "B 站弹幕连接已建立");
+
+        let result = run_once(&app, &conn, &mut ws, &session, &mut backoff, &mut state).await;
+        drop(_lease);
+        // 含最后 100ms 批次在内的收尾由 run_once 内 flush；此处只更新状态与退避。
+        match result {
+            Ok(()) => break,
+            Err(DanmakuError::Closed) => break,
+            Err(DanmakuError::AuthRejected(err)) => {
+                // 只有 op=8 明确鉴权被拒才消耗 token/鉴权失败次数。
+                state.note_failure(&err);
+                log_bili_auth_rejection(&conn, &state);
+                let error = DanmakuError::AuthRejected(err);
+                if !schedule_retry(
+                    &app,
+                    &conn,
+                    &mut proxy_rx,
+                    &mut backoff,
+                    RETRY_MAX,
+                    &error,
+                    true,
+                )
+                .await
+                {
+                    break;
                 }
             }
-        }
-
-        let current = state.session.as_ref().expect("刚赋值过").clone();
-        match run_once(&app, &conn, &current, &mut backoff, &mut state).await {
-            Ok(()) => break,
             Err(err) => {
+                // 普通断流/网络错误不调用 note_failure，避免消耗 B 站 token 预算。
                 tracing::warn!(
                     room = %conn.room.room_key,
                     %err,
                     failures = state.failures,
                     auth_rejections = state.auth_rejections,
-                    "弹幕连接中断"
+                    "B 站弹幕连接中断"
                 );
-                let auth_rejected = should_invalidate_token(&err);
-                state.note_failure(&err);
-                if auth_rejected {
-                    if state.auth_rejections >= 2 {
-                        tracing::warn!(
-                            room = %conn.room.room_key,
-                            auth_rejections = state.auth_rejections,
-                            "B 站弹幕连续认证被拒，临时回退匿名连接，待凭据更新后自动恢复登录态"
-                        );
-                    } else {
-                        tracing::info!(
-                            room = %conn.room.room_key,
-                            auth_rejections = state.auth_rejections,
-                            "B 站弹幕认证被拒，立即作废当前 token，下次重连重新申请登录态"
-                        );
-                    }
+                if !schedule_retry(
+                    &app,
+                    &conn,
+                    &mut proxy_rx,
+                    &mut backoff,
+                    RETRY_MAX,
+                    &err,
+                    true,
+                )
+                .await
+                {
+                    break;
                 }
-                conn.set_error(err);
-                sleep_interruptible(&conn, retry_delay(backoff, &conn.room.room_key)).await;
-                backoff = (backoff * 2).min(RETRY_MAX);
             }
         }
     }
@@ -1095,6 +1883,22 @@ async fn run_room(app: AppHandle, conn: Arc<RoomConn>) {
     let writers = conn.writers.lock().expect("弹幕写入器被污染");
     for writer in writers.iter() {
         writer.finish();
+    }
+}
+
+fn log_bili_auth_rejection(conn: &RoomConn, state: &BiliSessionState) {
+    if state.auth_rejections >= 2 {
+        tracing::warn!(
+            room = %conn.room.room_key,
+            auth_rejections = state.auth_rejections,
+            "B 站弹幕连续认证被拒，临时回退匿名连接，待凭据更新后自动恢复登录态"
+        );
+    } else {
+        tracing::info!(
+            room = %conn.room.room_key,
+            auth_rejections = state.auth_rejections,
+            "B 站弹幕认证被拒，立即作废当前 token，下次重连重新申请登录态"
+        );
     }
 }
 
@@ -1125,25 +1929,16 @@ fn retry_delay(base: Duration, room_key: &str) -> Duration {
     base + Duration::from_millis(seed % 400)
 }
 
-async fn sleep_interruptible(conn: &RoomConn, duration: Duration) {
-    let deadline = Instant::now() + duration;
-    while Instant::now() < deadline {
-        if conn.closed.load(Ordering::SeqCst) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-}
-
 async fn run_once(
     app: &AppHandle,
     conn: &Arc<RoomConn>,
+    ws: &mut WsStream,
     session: &DanmuSession,
     backoff: &mut Duration,
     state: &mut BiliSessionState,
-) -> Result<(), String> {
+) -> Result<(), DanmakuError> {
     let mut batch: Vec<DanmakuMessage> = Vec::new();
-    let result = run_once_inner(app, conn, session, backoff, &mut batch, state).await;
+    let result = run_once_inner(app, conn, ws, session, backoff, &mut batch, state).await;
     // 任何退出路径（认证失败、服务端关闭、假死、主动 release）都先把
     // 最后一批已经解析出来的消息发给前端，避免 UI 丢掉最后 200ms 的弹幕。
     flush(app, conn, &mut batch);
@@ -1153,13 +1948,15 @@ async fn run_once(
 async fn run_once_inner(
     app: &AppHandle,
     conn: &Arc<RoomConn>,
+    ws: &mut WsStream,
     session: &DanmuSession,
     backoff: &mut Duration,
     batch: &mut Vec<DanmakuMessage>,
     state: &mut BiliSessionState,
-) -> Result<(), String> {
-    let mut ws = connect(session).await?;
-    send_packet(&mut ws, 7, &auth_body(session)).await?;
+) -> Result<(), DanmakuError> {
+    send_packet(ws, 7, &auth_body(session))
+        .await
+        .map_err(DanmakuError::Transport)?;
 
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1172,18 +1969,24 @@ async fn run_once_inner(
     // 反复取消，flush 永远轮不到，batch 会一直涨到断线才丢。
     let mut batch_tick = tokio::time::interval(BATCH_WINDOW);
     batch_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let closed = closed_signal(conn);
+    tokio::pin!(closed);
 
     loop {
         tokio::select! {
+            biased;
+            _ = &mut closed => return Ok(()),
             _ = heartbeat.tick() => {
-                send_packet(&mut ws, 2, b"[object Object]").await?;
+                send_packet(ws, 2, b"[object Object]")
+                    .await
+                    .map_err(DanmakuError::Transport)?;
             }
             _ = idle_check.tick() => {
                 if last_rx.elapsed() >= IDLE_TIMEOUT {
-                    return Err(format!(
+                    return Err(DanmakuError::Transport(format!(
                         "弹幕连接 {} 秒无任何数据，判定假死",
                         last_rx.elapsed().as_secs()
-                    ));
+                    )));
                 }
             }
             incoming = ws.next() => {
@@ -1193,7 +1996,12 @@ async fn run_once_inner(
                         let outcome = parse_frame(&data);
                         if let Some(code) = outcome.auth {
                             tracing::debug!(code, "弹幕认证回复");
-                            auth_code_result(code)?;
+                            if let Err(err) = auth_code_result(code) {
+                                if should_invalidate_token(&err) {
+                                    return Err(DanmakuError::AuthRejected(err));
+                                }
+                                return Err(DanmakuError::Protocol(err));
+                            }
                             state.note_auth_ok(session.uid > 0);
                             *backoff = Duration::from_secs(1);
                         }
@@ -1201,10 +2009,14 @@ async fn run_once_inner(
                             accept(conn, &mut window_start, &mut count, batch, message);
                         }
                     }
-                    Some(Ok(WsMessage::Close(_))) => return Err("弹幕连接被服务端关闭".into()),
+                    Some(Ok(WsMessage::Close(_))) => {
+                        return Err(DanmakuError::Transport("弹幕连接被服务端关闭".into()));
+                    }
                     Some(Ok(_)) => {}
-                    Some(Err(err)) => return Err(format!("弹幕连接异常：{err}")),
-                    None => return Err("弹幕连接结束".into()),
+                    Some(Err(err)) => {
+                        return Err(DanmakuError::Transport(format!("弹幕连接异常：{err}")));
+                    }
+                    None => return Err(DanmakuError::Transport("弹幕连接结束".into())),
                 }
             }
             _ = batch_tick.tick() => {
@@ -1218,7 +2030,7 @@ async fn run_once_inner(
     }
 }
 
-async fn connect(session: &DanmuSession) -> Result<WsStream, String> {
+fn bili_ws_candidates(session: &DanmuSession) -> Vec<String> {
     let mut candidates: Vec<String> = session
         .hosts
         .iter()
@@ -1233,18 +2045,12 @@ async fn connect(session: &DanmuSession) -> Result<WsStream, String> {
         })
         .collect();
     candidates.push(format!("wss://{FALLBACK_HOST}/sub"));
-
-    let mut last = String::new();
-    for url in candidates {
-        match try_connect(&url).await {
-            Ok(ws) => return Ok(ws),
-            Err(err) => last = err,
-        }
-    }
-    Err(format!("弹幕服务器全部连接失败：{last}"))
+    candidates
 }
 
-async fn try_connect(url: &str) -> Result<WsStream, String> {
+fn bili_ws_request(
+    url: &str,
+) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request, String> {
     let mut request = url
         .into_client_request()
         .map_err(|err| format!("构造 WS 请求失败：{err}"))?;
@@ -1267,23 +2073,7 @@ async fn try_connect(url: &str) -> Result<WsStream, String> {
             REFERER.parse().map_err(|_| "Referer 非法".to_string())?,
         );
     }
-    let (ws, _) = tokio::time::timeout(
-        WS_CONNECT_TIMEOUT,
-        tokio_tungstenite::connect_async(request),
-    )
-    .await
-    .map_err(|_| {
-        format!(
-            "{} → 连接超时（10 秒）",
-            crate::platform::http::redact_url(url)
-        )
-    })?
-    .map_err(|err| format!("{} → {err}", crate::platform::http::redact_url(url)))?;
-    tracing::debug!(
-        url = %crate::platform::http::redact_url(url),
-        "弹幕 WS 已连接"
-    );
-    Ok(ws)
+    Ok(request)
 }
 
 fn auth_body(session: &DanmuSession) -> Vec<u8> {
@@ -1952,6 +2742,74 @@ fn parse_message(body: &[u8]) -> Option<DanmakuMessage> {
 mod tests {
     use super::*;
 
+    fn status_fixture(state: &str, code: Option<&str>) -> DanmakuStatus {
+        DanmakuStatus {
+            room_id: "1".into(),
+            platform: "douyin".into(),
+            state: state.into(),
+            code: code.map(str::to_string),
+            message: None,
+            refs: 1,
+            writers: 1,
+            dropped: 0,
+            updated_at_ms: 0,
+        }
+    }
+
+    #[test]
+    fn connection_status_maps_internal_states_to_frontend_codes() {
+        assert_eq!(danmaku_connection_code(None), "disconnected");
+        assert_eq!(
+            danmaku_connection_code(Some(&status_fixture("connected", None))),
+            "connected"
+        );
+        assert_eq!(
+            danmaku_connection_code(Some(&status_fixture("connecting", None))),
+            "connecting"
+        );
+        assert_eq!(
+            danmaku_connection_code(Some(&status_fixture("reconnecting", None))),
+            "connecting"
+        );
+        assert_eq!(
+            danmaku_connection_code(Some(&status_fixture("stopped", None))),
+            "disconnected"
+        );
+        for (code, expected) in [
+            ("proxy_config", "proxy_config"),
+            ("proxy_restricted", "proxy_restricted"),
+            ("proxy_unavailable", "proxy_unavailable"),
+            ("proxy_unknown", "proxy_unavailable"),
+            ("proxy_stale", "proxy_unavailable"),
+        ] {
+            assert_eq!(
+                danmaku_connection_code(Some(&status_fixture("blocked", Some(code)))),
+                expected,
+                "code={code}"
+            );
+        }
+    }
+
+    #[test]
+    fn platform_errors_keep_proxy_and_auth_categories_apart() {
+        let blocked = DanmakuError::from(crate::platform::PlatformError::Proxy(
+            crate::proxy::Blocked::stale(),
+        ));
+        assert!(matches!(blocked, DanmakuError::Blocked(ref b) if b.code == "proxy_stale"));
+
+        let network =
+            DanmakuError::from(crate::platform::PlatformError::Network("连接超时".into()));
+        assert!(matches!(network, DanmakuError::Transport(_)));
+        assert_eq!(network.code(), "danmaku_network");
+
+        let auth = DanmakuError::from(crate::platform::PlatformError::Upstream {
+            code: -101,
+            message: "账号未登录".into(),
+        });
+        assert!(matches!(auth, DanmakuError::AuthRejected(_)));
+        assert_eq!(auth.code(), "danmaku_auth_rejected");
+    }
+
     #[test]
     fn uid_from_cookie_requires_a_positive_numeric_id() {
         assert_eq!(
@@ -2593,10 +3451,33 @@ mod tests {
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(15);
-        let session = match fetch_session(&room, true).await {
-            Ok(session) => session,
-            Err(err) => panic!("fetch_session 失败：{err}"),
-        };
+        let manager = crate::proxy::manager();
+        let route = manager
+            .route("bilibili", Purpose::Danmaku, None)
+            .expect("取弹幕路由失败");
+        let ((session, mut ws), _) = http::pinned(route.clone(), async {
+            let session = fetch_session(&room, true)
+                .await
+                .unwrap_or_else(|err| panic!("fetch_session 失败：{err}"));
+            let mut last = None;
+            for url in bili_ws_candidates(&session) {
+                let request = bili_ws_request(&url).expect("构造握手请求失败");
+                match crate::proxy::websocket::open(
+                    &route,
+                    &url,
+                    request,
+                    TlsMode::PlatformDefault,
+                    WS_CONNECT_TIMEOUT,
+                )
+                .await
+                {
+                    Ok((ws, _)) => return (session, ws),
+                    Err(err) => last = Some(err.to_string()),
+                }
+            }
+            panic!("连接失败：{}", last.unwrap_or_default());
+        })
+        .await;
         println!(
             "token_len={} room_id={} hosts={:?}",
             session.token.len(),
@@ -2607,8 +3488,6 @@ mod tests {
                 .map(|h| (&h.host, h.wss_port))
                 .collect::<Vec<_>>()
         );
-
-        let mut ws = connect(&session).await.expect("连接失败");
         send_packet(&mut ws, 7, &auth_body(&session))
             .await
             .expect("认证包发送失败");
@@ -2855,22 +3734,166 @@ fn douyu_message(raw: &str) -> Option<DanmakuMessage> {
 
 async fn run_douyu_room(app: AppHandle, conn: Arc<RoomConn>) {
     let mut backoff = Duration::from_secs(1);
+    let mut proxy_rx = crate::proxy::manager().subscribe();
     loop {
         if conn.closed.load(Ordering::SeqCst) {
             break;
         }
-        // 把 batch 提到循环外：douyu_once 的任意 ? 早退都要先把最后一批
-        // 已解析消息发给前端，再进入重连，不能丢掉最后 200ms 的实时弹幕。
-        let mut batch: Vec<DanmakuMessage> = Vec::new();
-        let result = douyu_once(&app, &conn, &mut backoff, &mut batch).await;
-        flush(&app, &conn, &mut batch);
-        match result {
-            Ok(()) => break,
+        conn.set_status(&app, "connecting", None, None);
+        let room_key = conn.room.room_key.clone();
+        // 旋钮路由固定前置到握手；每次重连重新读取账号 Cookie 并按目标约束建连。
+        let established = establish_routed(&conn, "douyu", move |route| {
+            let room_key = room_key.clone();
+            Box::pin(async move {
+                let room_id: i64 = room_key.parse().map_err(|_| {
+                    AttemptFailure::Failed(DanmakuError::Protocol("斗鱼房间号不是数字".into()))
+                })?;
+                let cookie = crate::credential::cookie_for_url("https://www.douyu.com/")
+                    .filter(|value| !value.trim().is_empty());
+                let mut attempt_cookie = cookie.clone();
+                loop {
+                    let mut last_failed: Option<DanmakuError> = None;
+                    let mut last_restricted: Option<Blocked> = None;
+                    let mut handshake_rejected = false;
+                    let mut non_handshake_failed = false;
+                    for port in DOUYU_PORTS {
+                        let url = format!("wss://danmuproxy.douyu.com:{port}/");
+                        let mut request = match url.clone().into_client_request() {
+                            Ok(request) => request,
+                            Err(err) => {
+                                return Err(AttemptFailure::Failed(DanmakuError::Protocol(
+                                    format!("构造斗鱼弹幕请求失败：{err}"),
+                                )));
+                            }
+                        };
+                        request
+                            .headers_mut()
+                            .insert("Origin", HeaderValue::from_static("https://www.douyu.com"));
+                        request.headers_mut().insert(
+                            "Referer",
+                            HeaderValue::from_static("https://www.douyu.com/"),
+                        );
+                        if let Some(value) = attempt_cookie.as_deref() {
+                            let header = HeaderValue::from_str(value).map_err(|_| {
+                                AttemptFailure::Failed(DanmakuError::Protocol(
+                                    "斗鱼 Cookie 含非法字符".into(),
+                                ))
+                            })?;
+                            request.headers_mut().insert("Cookie", header);
+                        }
+                        match crate::proxy::websocket::open(
+                            &route,
+                            &url,
+                            request,
+                            TlsMode::NativeTls,
+                            WS_CONNECT_TIMEOUT,
+                        )
+                        .await
+                        {
+                            Ok((ws, target)) => {
+                                return Ok((target, (ws, attempt_cookie.is_some(), room_id)));
+                            }
+                            Err(WsOpenError::TargetRestricted(blocked)) => {
+                                last_restricted = Some(blocked);
+                            }
+                            Err(err) => match attempt_failure_from_ws(err) {
+                                AttemptFailure::Failed(failure) => {
+                                    if matches!(failure, DanmakuError::Handshake { .. }) {
+                                        handshake_rejected = true;
+                                    } else {
+                                        non_handshake_failed = true;
+                                    }
+                                    last_failed = Some(failure);
+                                }
+                                AttemptFailure::Blocked(blocked) => {
+                                    return Err(AttemptFailure::Blocked(blocked));
+                                }
+                                AttemptFailure::Switch(next) => {
+                                    return Err(AttemptFailure::Switch(next));
+                                }
+                                AttemptFailure::Stale => return Err(AttemptFailure::Stale),
+                            },
+                        }
+                    }
+                    // 只有服务端明确拒绝带 Cookie 的握手时才匿名重试；网络/隧道
+                    // 失败按同一轮重试退避，避免重复发出两套握手。
+                    if attempt_cookie.is_some() && handshake_rejected && !non_handshake_failed {
+                        tracing::warn!(room = room_id, "斗鱼带 Cookie 握手被拒绝，回退匿名连接");
+                        attempt_cookie = None;
+                        continue;
+                    }
+                    if let Some(err) = last_failed {
+                        return Err(AttemptFailure::Failed(err));
+                    }
+                    if let Some(blocked) = last_restricted {
+                        return Err(AttemptFailure::Blocked(blocked));
+                    }
+                    return Err(AttemptFailure::Failed(DanmakuError::Protocol(
+                        "斗鱼没有可用的弹幕端口".into(),
+                    )));
+                }
+            })
+        })
+        .await;
+
+        let established = match established {
+            Ok(established) => established,
+            Err(DanmakuError::Closed) => break,
+            Err(DanmakuError::Blocked(blocked)) => {
+                if !park_blocked(&app, &conn, &mut proxy_rx, &blocked).await {
+                    break;
+                }
+                backoff = Duration::from_secs(1);
+                continue;
+            }
             Err(err) => {
-                tracing::warn!(room = %conn.room.room_key, %err, "斗鱼弹幕连接中断");
-                conn.set_error(err);
-                sleep_interruptible(&conn, backoff).await;
-                backoff = (backoff * 2).min(RETRY_MAX);
+                if !schedule_retry(
+                    &app,
+                    &conn,
+                    &mut proxy_rx,
+                    &mut backoff,
+                    RETRY_MAX,
+                    &err,
+                    true,
+                )
+                .await
+                {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let Established {
+            meta: (mut ws, authed, room_id),
+            _lease,
+        } = established;
+        mark_connected(&app, &conn);
+        tracing::debug!(
+            room = %conn.room.room_key,
+            authed,
+            "斗鱼弹幕连接建立"
+        );
+        let mut batch: Vec<DanmakuMessage> = Vec::new();
+        let result = douyu_run_ws(&app, &conn, &mut ws, room_id, &mut backoff, &mut batch).await;
+        flush(&app, &conn, &mut batch);
+        drop(_lease);
+        match result {
+            Ok(()) | Err(DanmakuError::Closed) => break,
+            Err(err) => {
+                if !schedule_retry(
+                    &app,
+                    &conn,
+                    &mut proxy_rx,
+                    &mut backoff,
+                    RETRY_MAX,
+                    &err,
+                    true,
+                )
+                .await
+                {
+                    break;
+                }
             }
         }
     }
@@ -2881,49 +3904,15 @@ async fn run_douyu_room(app: AppHandle, conn: Arc<RoomConn>) {
     }
 }
 
-async fn douyu_once(
+async fn douyu_run_ws(
     app: &AppHandle,
     conn: &Arc<RoomConn>,
+    ws: &mut WsStream,
+    room_id: i64,
     backoff: &mut Duration,
     batch: &mut Vec<DanmakuMessage>,
-) -> Result<(), String> {
-    let room_id: i64 = conn
-        .room
-        .room_key
-        .parse()
-        .map_err(|_| format!("斗鱼房间号不是数字：{}", conn.room.room_key))?;
-
-    // 斗鱼网页端 WS 握手本身不强制登录，但带上账号 Cookie 与不带相比，
-    // 服务端可能返回不同的 loginres（登录 uid）或更完整的事件。优先登录态。
-    let cookie = crate::credential::cookie_for_url("https://www.douyu.com/");
-    // 带 Cookie 的握手是「优先尝试」，不是硬依赖：部分账号的 Cookie 很长或
-    // 网关策略变化时会直接拒绝握手。失败后必须回退匿名，不能让弹幕整体不可用。
-    let mut authed = cookie.is_some();
-    let mut ws = match douyu_connect(cookie.as_deref()).await {
-        Ok(ws) => ws,
-        Err(err) if cookie.is_some() => {
-            tracing::warn!(
-                room = %conn.room.room_key,
-                %err,
-                "斗鱼带 Cookie 连接弹幕失败，回退匿名"
-            );
-            authed = false;
-            douyu_connect(None).await?
-        }
-        Err(err) => return Err(err),
-    };
-    tracing::debug!(
-        room = %conn.room.room_key,
-        authed,
-        cookie_bytes = if authed {
-            cookie.as_ref().map_or(0, |value| value.len())
-        } else {
-            0
-        },
-        "斗鱼弹幕连接建立"
-    );
+) -> Result<(), DanmakuError> {
     {
-        use futures_util::SinkExt;
         tokio::time::timeout(
             WS_SEND_TIMEOUT,
             ws.send(ws_binary(douyu_frame(&format!(
@@ -2931,8 +3920,8 @@ async fn douyu_once(
             )))),
         )
         .await
-        .map_err(|_| "发送登录包超时".to_string())?
-        .map_err(|err| format!("发送登录包失败：{err}"))?;
+        .map_err(|_| DanmakuError::Transport("发送斗鱼登录包超时".into()))?
+        .map_err(|err| DanmakuError::Transport(format!("发送斗鱼登录包失败：{err}")))?;
         tokio::time::timeout(
             WS_SEND_TIMEOUT,
             ws.send(ws_binary(douyu_frame(&format!(
@@ -2940,8 +3929,8 @@ async fn douyu_once(
             )))),
         )
         .await
-        .map_err(|_| "发送入组包超时".to_string())?
-        .map_err(|err| format!("发送入组包失败：{err}"))?;
+        .map_err(|_| DanmakuError::Transport("发送斗鱼入组包超时".into()))?
+        .map_err(|err| DanmakuError::Transport(format!("发送斗鱼入组包失败：{err}")))?;
     }
     *backoff = Duration::from_secs(1);
 
@@ -2962,14 +3951,18 @@ async fn douyu_once(
     let mut frames = 0u64;
     let mut parsed = 0u64;
     let mut batches = 0u64;
+    let closed = closed_signal(conn);
+    tokio::pin!(closed);
 
     loop {
         tokio::select! {
+            biased;
+            _ = &mut closed => return Ok(()),
             _ = heartbeat.tick() => {
                 tokio::time::timeout(WS_SEND_TIMEOUT, ws.send(ws_binary(douyu_frame("type@=mrkl/"))))
                     .await
-                    .map_err(|_| "弹幕心跳发送超时".to_string())?
-                    .map_err(|err| format!("弹幕心跳失败：{err}"))?;
+                    .map_err(|_| DanmakuError::Transport("斗鱼弹幕心跳发送超时".into()))?
+                    .map_err(|err| DanmakuError::Transport(format!("斗鱼弹幕心跳失败：{err}")))?;
             }
             incoming = ws.next() => {
                 match incoming {
@@ -2992,12 +3985,16 @@ async fn douyu_once(
                             }
                         }
                     }
-                    Some(Ok(WsMessage::Close(_))) => return Err("斗鱼弹幕连接被服务端关闭".into()),
+                    Some(Ok(WsMessage::Close(_))) => {
+                        return Err(DanmakuError::Transport("斗鱼弹幕连接被服务端关闭".into()));
+                    }
                     Some(Ok(_)) => {
                         last_rx = Instant::now();
                     }
-                    Some(Err(err)) => return Err(format!("斗鱼弹幕连接异常：{err}")),
-                    None => return Err("斗鱼弹幕连接结束".into()),
+                    Some(Err(err)) => {
+                        return Err(DanmakuError::Transport(format!("斗鱼弹幕连接异常：{err}")));
+                    }
+                    None => return Err(DanmakuError::Transport("斗鱼弹幕连接结束".into())),
                 }
             }
             _ = batch_tick.tick() => {
@@ -3006,10 +4003,10 @@ async fn douyu_once(
             }
             _ = idle_check.tick() => {
                 if last_rx.elapsed() >= IDLE_TIMEOUT {
-                    return Err(format!(
+                    return Err(DanmakuError::Transport(format!(
                         "斗鱼弹幕 {} 秒没有收到任何数据，主动重连",
                         IDLE_TIMEOUT.as_secs()
-                    ));
+                    )));
                 }
             }
             _ = stats_tick.tick() => {
@@ -3030,54 +4027,6 @@ async fn douyu_once(
             return Ok(());
         }
     }
-}
-
-async fn douyu_connect(cookie: Option<&str>) -> Result<WsStream, String> {
-    // 斗鱼弹幕前置网关对 rustls 的 ClientHello 直接回 HandshakeFailure，
-    // 用系统 TLS（macOS Security / Windows SChannel）才握得上，其它平台仍走 rustls。
-    let native = native_tls::TlsConnector::builder()
-        .build()
-        .map_err(|err| format!("初始化系统 TLS 失败：{err}"))?;
-    let connector = tokio_tungstenite::Connector::NativeTls(native);
-
-    let mut last = String::new();
-    for port in DOUYU_PORTS {
-        let url = format!("wss://danmuproxy.douyu.com:{port}/");
-        let mut request = url
-            .clone()
-            .into_client_request()
-            .map_err(|err| format!("构造斗鱼弹幕请求失败：{err}"))?;
-        request
-            .headers_mut()
-            .insert("Origin", HeaderValue::from_static("https://www.douyu.com"));
-        request.headers_mut().insert(
-            "Referer",
-            HeaderValue::from_static("https://www.douyu.com/"),
-        );
-        if let Some(value) = cookie {
-            request.headers_mut().insert(
-                "Cookie",
-                HeaderValue::from_str(value)
-                    .map_err(|err| format!("斗鱼 Cookie 含非法字符：{err}"))?,
-            );
-        }
-        match tokio::time::timeout(
-            WS_CONNECT_TIMEOUT,
-            tokio_tungstenite::connect_async_tls_with_config(
-                request,
-                None,
-                false,
-                Some(connector.clone()),
-            ),
-        )
-        .await
-        {
-            Ok(Ok((ws, _))) => return Ok(ws),
-            Ok(Err(err)) => last = format!("{url} → {err}"),
-            Err(_) => last = format!("{url} → 连接超时（10 秒）"),
-        }
-    }
-    Err(format!("斗鱼弹幕服务器全部连接失败：{last}"))
 }
 
 #[cfg(test)]
@@ -3194,22 +4143,50 @@ mod douyu_tests {
     #[tokio::test]
     #[ignore = "需要联网与活跃直播间（DOUYU_PROBE_ROOM，默认 9999）"]
     async fn live_probe() {
-        use futures_util::SinkExt;
         let room: i64 = std::env::var("DOUYU_PROBE_ROOM")
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(9999);
-        let mut ws = douyu_connect(None).await.expect("连不上斗鱼弹幕");
-        ws.send(ws_binary(douyu_frame(&format!(
-            "type@=loginreq/roomid@={room}/"
-        ))))
-        .await
-        .expect("登录包发送失败");
-        ws.send(ws_binary(douyu_frame(&format!(
-            "type@=joingroup/rid@={room}/gid@=-9999/"
-        ))))
-        .await
-        .expect("入组包发送失败");
+        let manager = crate::proxy::manager();
+        let route = manager
+            .route("douyu", Purpose::Danmaku, None)
+            .expect("取弹幕路由失败");
+        let (mut ws, _) = http::pinned(route.clone(), async {
+            let mut last = None;
+            for port in DOUYU_PORTS {
+                let url = format!("wss://danmuproxy.douyu.com:{port}/");
+                let request = url
+                    .clone()
+                    .into_client_request()
+                    .expect("构造斗鱼弹幕请求失败");
+                match crate::proxy::websocket::open(
+                    &route,
+                    &url,
+                    request,
+                    TlsMode::NativeTls,
+                    WS_CONNECT_TIMEOUT,
+                )
+                .await
+                {
+                    Ok((ws, _)) => return ws,
+                    Err(err) => last = Some(err.to_string()),
+                }
+            }
+            panic!("连不上斗鱼弹幕：{}", last.unwrap_or_default());
+        })
+        .await;
+        {
+            ws.send(ws_binary(douyu_frame(&format!(
+                "type@=loginreq/roomid@={room}/"
+            ))))
+            .await
+            .expect("登录包发送失败");
+            ws.send(ws_binary(douyu_frame(&format!(
+                "type@=joingroup/rid@={room}/gid@=-9999/"
+            ))))
+            .await
+            .expect("入组包发送失败");
+        }
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
         let mut buffer: Vec<u8> = Vec::new();
@@ -3290,13 +4267,20 @@ struct HuyaIds {
     sid: i64,
 }
 
-async fn huya_ids(room_key: &str) -> Result<HuyaIds, String> {
+async fn huya_ids(room_key: &str) -> Result<HuyaIds, DanmakuError> {
     let url = format!("https://m.huya.com/{room_key}");
-    let (html, _) = http::get_text(&url, "https://m.huya.com/", &[("User-Agent", HUYA_UA)])
-        .await
-        .map_err(|err| format!("虎牙房间页请求失败：{err}"))?;
-    huya_ids_from_html(&html)
-        .ok_or_else(|| "虎牙房间页里没有 lUid / lChannelId / lSubChannelId".to_string())
+    let (html, _) = http::get_text(
+        "huya",
+        Purpose::Danmaku,
+        &url,
+        "https://m.huya.com/",
+        &[("User-Agent", HUYA_UA)],
+    )
+    .await
+    .map_err(|err| DanmakuError::from(err).with_context("虎牙房间页请求失败"))?;
+    huya_ids_from_html(&html).ok_or_else(|| {
+        DanmakuError::Protocol("虎牙房间页里没有 lUid / lChannelId / lSubChannelId".into())
+    })
 }
 
 fn huya_ids_from_html(html: &str) -> Option<HuyaIds> {
@@ -3602,21 +4586,99 @@ fn huya_events(payload: &[u8], room_uid: i64) -> Vec<HuyaEvent> {
 
 async fn run_huya_room(app: AppHandle, conn: Arc<RoomConn>) {
     let mut backoff = Duration::from_secs(1);
+    let mut proxy_rx = crate::proxy::manager().subscribe();
     loop {
         if conn.closed.load(Ordering::SeqCst) {
             break;
         }
+        conn.set_status(&app, "connecting", None, None);
+        let room_key = conn.room.room_key.clone();
+        let established = establish_routed(&conn, "huya", move |route| {
+            let room_key = room_key.clone();
+            Box::pin(async move {
+                let ids = match huya_ids(&room_key).await {
+                    Ok(ids) => ids,
+                    Err(DanmakuError::Blocked(blocked)) => {
+                        return Err(AttemptFailure::Blocked(blocked));
+                    }
+                    Err(err) => return Err(AttemptFailure::Failed(err)),
+                };
+                // 房间页请求走 get_text，共享 HTTP 层会自动注入登录 Cookie；WS 走 WSS 才允许
+                // 带 Cookie。ws.api.huya.com 的证书不匹配，若降级回明文就不要再加 Cookie。
+                let cookie = crate::credential::cookie_for_url("https://www.huya.com/")
+                    .filter(|value| !value.trim().is_empty());
+                let request = huya_ws_request(cookie.as_deref())
+                    .map_err(|err| AttemptFailure::Failed(DanmakuError::Protocol(err)))?;
+                match crate::proxy::websocket::open(
+                    &route,
+                    HUYA_WS,
+                    request,
+                    TlsMode::PlatformDefault,
+                    WS_CONNECT_TIMEOUT,
+                )
+                .await
+                {
+                    Ok((ws, target)) => Ok((target, (ws, ids))),
+                    Err(err) => Err(attempt_failure_from_ws(err)),
+                }
+            })
+        })
+        .await;
+
+        let established = match established {
+            Ok(established) => established,
+            Err(DanmakuError::Closed) => break,
+            Err(DanmakuError::Blocked(blocked)) => {
+                if !park_blocked(&app, &conn, &mut proxy_rx, &blocked).await {
+                    break;
+                }
+                backoff = Duration::from_secs(1);
+                continue;
+            }
+            Err(err) => {
+                if !schedule_retry(
+                    &app,
+                    &conn,
+                    &mut proxy_rx,
+                    &mut backoff,
+                    RETRY_MAX,
+                    &err,
+                    true,
+                )
+                .await
+                {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let Established {
+            meta: (mut ws, ids),
+            _lease,
+        } = established;
+        mark_connected(&app, &conn);
         let mut batch: Vec<DanmakuMessage> = Vec::new();
-        let result = huya_once(&app, &conn, &mut batch, &mut backoff).await;
+        let result = huya_run_ws(&app, &conn, &mut ws, &ids, &mut batch, &mut backoff).await;
         // 无论正常退出还是断线重连，先冲刷最后一批，避免丢失断连前 200ms 内的弹幕。
         flush(&app, &conn, &mut batch);
+        drop(_lease);
         match result {
-            Ok(()) => break,
+            Ok(()) | Err(DanmakuError::Closed) => break,
             Err(err) => {
-                tracing::warn!(room = %conn.room.room_key, %err, "虎牙弹幕连接中断");
-                conn.set_error(err);
-                sleep_interruptible(&conn, backoff).await;
-                backoff = (backoff * 2).min(RETRY_MAX);
+                if !schedule_retry(
+                    &app,
+                    &conn,
+                    &mut proxy_rx,
+                    &mut backoff,
+                    RETRY_MAX,
+                    &err,
+                    true,
+                )
+                .await
+                {
+                    break;
+                }
             }
         }
     }
@@ -3631,39 +4693,30 @@ fn huya_read_timed_out(last: Instant, now: Instant) -> bool {
     now.saturating_duration_since(last) >= IDLE_TIMEOUT
 }
 
-async fn huya_once(
+async fn huya_run_ws(
     app: &AppHandle,
     conn: &Arc<RoomConn>,
+    ws: &mut WsStream,
+    ids: &HuyaIds,
     batch: &mut Vec<DanmakuMessage>,
     backoff: &mut Duration,
-) -> Result<(), String> {
-    let ids = huya_ids(&conn.room.room_key).await?;
-    // 房间页请求走 get_text，共享 HTTP 层会自动注入登录 Cookie；WS 走 WSS 才允许
-    // 带 Cookie。ws.api.huya.com 的证书不匹配，若降级回明文就不要再加 Cookie。
+) -> Result<(), DanmakuError> {
     let cookie = crate::credential::cookie_for_url("https://www.huya.com/")
         .filter(|value| !value.trim().is_empty());
-    let request = huya_ws_request(cookie.as_deref())?;
-    let (mut ws, _) = tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio_tungstenite::connect_async(request),
-    )
-    .await
-    .map_err(|_| "虎牙弹幕建连超时")?
-    .map_err(|err| format!("虎牙弹幕连接失败：{err}"))?;
     tokio::time::timeout(
         Duration::from_secs(10),
-        ws.send(ws_binary(huya_register_packet(&ids))),
+        ws.send(ws_binary(huya_register_packet(ids))),
     )
     .await
-    .map_err(|_| "虎牙弹幕发包超时")?
-    .map_err(|err| format!("发送注册包失败：{err}"))?;
+    .map_err(|_| DanmakuError::Transport("虎牙弹幕注册包发送超时".into()))?
+    .map_err(|err| DanmakuError::Transport(format!("发送虎牙注册包失败：{err}")))?;
     tokio::time::timeout(
         Duration::from_secs(10),
-        ws.send(ws_binary(huya_heartbeat_packet(&ids))),
+        ws.send(ws_binary(huya_heartbeat_packet(ids))),
     )
     .await
-    .map_err(|_| "虎牙弹幕发包超时")?
-    .map_err(|err| format!("发送心跳失败：{err}"))?;
+    .map_err(|_| DanmakuError::Transport("虎牙弹幕心跳发送超时".into()))?
+    .map_err(|err| DanmakuError::Transport(format!("发送虎牙心跳失败：{err}")))?;
     if let Some(cookie) = cookie.as_deref() {
         if let Some(uid) = huya_cookie_uid(cookie) {
             tokio::time::timeout(
@@ -3671,8 +4724,8 @@ async fn huya_once(
                 ws.send(ws_binary(huya_verify_cookie_packet(cookie, uid))),
             )
             .await
-            .map_err(|_| "虎牙弹幕发包超时")?
-            .map_err(|err| format!("发送 Cookie 校验包失败：{err}"))?;
+            .map_err(|_| DanmakuError::Transport("虎牙弹幕校验包发送超时".into()))?
+            .map_err(|err| DanmakuError::Transport(format!("发送虎牙 Cookie 校验包失败：{err}")))?;
             tracing::info!(
                 room = %conn.room.room_key,
                 uid,
@@ -3697,12 +4750,17 @@ async fn huya_once(
     batch_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let mut last_rx = Instant::now();
+    let closed = closed_signal(conn);
+    tokio::pin!(closed);
     loop {
         tokio::select! {
+            biased;
+            _ = &mut closed => return Ok(()),
             _ = heartbeat.tick() => {
-                tokio::time::timeout(Duration::from_secs(10), ws.send(ws_binary(huya_heartbeat_packet(&ids))))
-                    .await.map_err(|_| "虎牙弹幕发包超时")?
-                    .map_err(|err| format!("虎牙弹幕心跳失败：{err}"))?;
+                tokio::time::timeout(Duration::from_secs(10), ws.send(ws_binary(huya_heartbeat_packet(ids))))
+                    .await
+                    .map_err(|_| DanmakuError::Transport("虎牙弹幕心跳发送超时".into()))?
+                    .map_err(|err| DanmakuError::Transport(format!("虎牙弹幕心跳失败：{err}")))?;
             }
             incoming = ws.next() => {
                 last_rx = Instant::now();
@@ -3726,14 +4784,20 @@ async fn huya_once(
                             accept(conn, &mut window_start, &mut count, batch, event.message);
                         }
                     }
-                    Some(Ok(WsMessage::Close(_))) => return Err("虎牙弹幕连接被服务端关闭".into()),
+                    Some(Ok(WsMessage::Close(_))) => {
+                        return Err(DanmakuError::Transport("虎牙弹幕连接被服务端关闭".into()));
+                    }
                     Some(Ok(_)) => {}
-                    Some(Err(err)) => return Err(format!("虎牙弹幕连接异常：{err}")),
-                    None => return Err("虎牙弹幕连接结束".into()),
+                    Some(Err(err)) => {
+                        return Err(DanmakuError::Transport(format!("虎牙弹幕连接异常：{err}")));
+                    }
+                    None => return Err(DanmakuError::Transport("虎牙弹幕连接结束".into())),
                 }
             }
             _ = batch_tick.tick() => {
-                if huya_read_timed_out(last_rx, Instant::now()) { return Err("虎牙弹幕接收超时".into()); }
+                if huya_read_timed_out(last_rx, Instant::now()) {
+                    return Err(DanmakuError::Transport("虎牙弹幕接收超时".into()));
+                }
                 flush(app, conn, batch);
             }
         }
@@ -4021,9 +5085,7 @@ mod huya_tests {
     #[tokio::test]
     #[ignore = "需要联网与活跃直播间（HUYA_PROBE_ROOM，默认 660000）"]
     async fn live_probe() {
-        use futures_util::SinkExt;
         let room = std::env::var("HUYA_PROBE_ROOM").unwrap_or_else(|_| "660000".to_string());
-        let ids = huya_ids(&room).await.expect("抓不到房间三元组");
         if let Ok(path) = std::env::var("HUYA_PROBE_DB") {
             let db = crate::db::Db::open(std::path::Path::new(&path)).expect("打不开探针数据库");
             crate::credential::load_from_db(&db);
@@ -4036,10 +5098,25 @@ mod huya_tests {
                 .filter(|value| !value.trim().is_empty())
                 .or_else(|| crate::credential::cookie_for_url("https://www.huya.com/"))
         };
-        let request = huya_ws_request(cookie.as_deref()).expect("握手请求构建失败");
-        let (mut ws, _) = tokio_tungstenite::connect_async(request)
+        let manager = crate::proxy::manager();
+        let route = manager
+            .route("huya", Purpose::Danmaku, None)
+            .expect("取弹幕路由失败");
+        let ((ids, mut ws), _) = http::pinned(route.clone(), async {
+            let ids = huya_ids(&room).await.expect("抓不到房间三元组");
+            let request = huya_ws_request(cookie.as_deref()).expect("握手请求构建失败");
+            let (ws, _) = crate::proxy::websocket::open(
+                &route,
+                HUYA_WS,
+                request,
+                TlsMode::PlatformDefault,
+                WS_CONNECT_TIMEOUT,
+            )
             .await
             .expect("连不上虎牙弹幕");
+            (ids, ws)
+        })
+        .await;
         ws.send(ws_binary(huya_register_packet(&ids)))
             .await
             .expect("注册包发送失败");
@@ -4093,14 +5170,12 @@ mod huya_tests {
     #[tokio::test]
     #[ignore = "需要联网与活跃直播间（HUYA_PROBE_ROOM / HUYA_PROBE_SECS）"]
     async fn live_probe_stats() {
-        use futures_util::SinkExt;
         use std::collections::BTreeMap;
         let room = std::env::var("HUYA_PROBE_ROOM").unwrap_or_else(|_| "660000".to_string());
         let secs: u64 = std::env::var("HUYA_PROBE_SECS")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(30);
-        let ids = huya_ids(&room).await.expect("抓不到房间三元组");
         if let Ok(path) = std::env::var("HUYA_PROBE_DB") {
             let db = crate::db::Db::open(std::path::Path::new(&path)).expect("打不开探针数据库");
             crate::credential::load_from_db(&db);
@@ -4113,10 +5188,25 @@ mod huya_tests {
                 .filter(|value| !value.trim().is_empty())
                 .or_else(|| crate::credential::cookie_for_url("https://www.huya.com/"))
         };
-        let request = huya_ws_request(cookie.as_deref()).expect("握手请求构建失败");
-        let (mut ws, _) = tokio_tungstenite::connect_async(request)
+        let manager = crate::proxy::manager();
+        let route = manager
+            .route("huya", Purpose::Danmaku, None)
+            .expect("取弹幕路由失败");
+        let ((ids, mut ws), _) = http::pinned(route.clone(), async {
+            let ids = huya_ids(&room).await.expect("抓不到房间三元组");
+            let request = huya_ws_request(cookie.as_deref()).expect("握手请求构建失败");
+            let (ws, _) = crate::proxy::websocket::open(
+                &route,
+                HUYA_WS,
+                request,
+                TlsMode::PlatformDefault,
+                WS_CONNECT_TIMEOUT,
+            )
             .await
             .expect("连不上虎牙弹幕");
+            (ids, ws)
+        })
+        .await;
         ws.send(ws_binary(huya_register_packet(&ids)))
             .await
             .expect("注册包发送失败");
@@ -4237,31 +5327,101 @@ mod huya_tests {
 /// 抖音：一条 WS，帧里可能一次带回几十条消息；批量窗口与其它平台保持一致。
 async fn run_douyin_room(app: AppHandle, conn: Arc<RoomConn>) {
     let mut backoff = Duration::from_secs(3);
+    let mut proxy_rx = crate::proxy::manager().subscribe();
     loop {
         if conn.closed.load(Ordering::SeqCst) {
             break;
         }
+        conn.set_status(&app, "connecting", None, None);
+        let room_key = conn.room.room_key.clone();
+        let established = establish_routed(&conn, "douyin", move |route| {
+            let room_key = room_key.clone();
+            Box::pin(async move {
+                // 前置短链/页面/ttwid/enter 与 WSS 握手都在同一 pinned 路由内；
+                // 只有实证鉴权失败才会在 douyin_ws 内部匿名重试一次。
+                match crate::douyin_ws::open_on_route(&room_key, &route).await {
+                    Ok((target, stream)) => Ok((target, stream)),
+                    Err(err) => Err(douyin_failure_to_attempt(err)),
+                }
+            })
+        })
+        .await;
+
+        let established = match established {
+            Ok(established) => established,
+            Err(DanmakuError::Closed) => break,
+            Err(DanmakuError::Blocked(blocked)) => {
+                if !park_blocked(&app, &conn, &mut proxy_rx, &blocked).await {
+                    break;
+                }
+                backoff = Duration::from_secs(3);
+                continue;
+            }
+            Err(err) => {
+                if !schedule_retry(
+                    &app,
+                    &conn,
+                    &mut proxy_rx,
+                    &mut backoff,
+                    Duration::from_secs(60),
+                    &err,
+                    false,
+                )
+                .await
+                {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let Established {
+            meta: mut stream,
+            _lease,
+        } = established;
+        mark_connected(&app, &conn);
+        backoff = Duration::from_secs(3);
         // 与斗鱼同理：任何退出路径都先冲刷最后一批，重连不能吞掉刚收到的弹幕。
         let mut batch: Vec<DanmakuMessage> = Vec::new();
-        let result = douyin_session(&app, &conn, &mut batch, &mut backoff).await;
+        let result = douyin_session(&app, &conn, &mut stream, &mut batch).await;
         flush(&app, &conn, &mut batch);
+        drop(_lease);
         match result {
-            Ok(()) => {
+            Ok(()) | Err(DanmakuError::Closed) => {
                 if conn.closed.load(Ordering::SeqCst) {
                     break;
                 }
-                conn.set_error("抖音弹幕连接被关闭");
+                let err = DanmakuError::Transport("抖音弹幕连接被关闭".into());
+                if !schedule_retry(
+                    &app,
+                    &conn,
+                    &mut proxy_rx,
+                    &mut backoff,
+                    Duration::from_secs(60),
+                    &err,
+                    false,
+                )
+                .await
+                {
+                    break;
+                }
             }
             Err(err) => {
-                tracing::warn!(room = %conn.room.room_key, %err, "抖音弹幕断开");
-                conn.set_error(err);
+                if !schedule_retry(
+                    &app,
+                    &conn,
+                    &mut proxy_rx,
+                    &mut backoff,
+                    Duration::from_secs(60),
+                    &err,
+                    false,
+                )
+                .await
+                {
+                    break;
+                }
             }
         }
-        tokio::select! {
-            _ = tokio::time::sleep(backoff) => {}
-            _ = wait_closed(&conn) => break,
-        }
-        backoff = (backoff * 2).min(Duration::from_secs(60));
     }
 
     let writers = conn.writers.lock().expect("弹幕写入器被污染");
@@ -4270,20 +5430,27 @@ async fn run_douyin_room(app: AppHandle, conn: Arc<RoomConn>) {
     }
 }
 
-async fn wait_closed(conn: &RoomConn) {
-    while !conn.closed.load(Ordering::SeqCst) {
-        tokio::time::sleep(Duration::from_millis(250)).await;
+fn douyin_failure_to_attempt(err: crate::douyin_ws::OpenFailure) -> AttemptFailure {
+    use crate::douyin_ws::OpenFailure;
+    match err {
+        OpenFailure::TargetRestricted(blocked) | OpenFailure::Blocked(blocked) => {
+            AttemptFailure::Blocked(blocked)
+        }
+        OpenFailure::Switch(route) => AttemptFailure::Switch(route),
+        OpenFailure::Stale => AttemptFailure::Stale,
+        OpenFailure::AuthRejected(message) => {
+            AttemptFailure::Failed(DanmakuError::AuthRejected(message))
+        }
+        OpenFailure::Failed(message) => AttemptFailure::Failed(DanmakuError::Protocol(message)),
     }
 }
 
 async fn douyin_session(
     app: &AppHandle,
     conn: &RoomConn,
+    stream: &mut crate::douyin_ws::Stream,
     batch: &mut Vec<DanmakuMessage>,
-    backoff: &mut Duration,
-) -> Result<(), String> {
-    let mut stream = crate::douyin_ws::open(&conn.room.room_key).await?;
-    *backoff = Duration::from_secs(3);
+) -> Result<(), DanmakuError> {
     let mut window = Instant::now();
     let mut count = 0u32;
     let mut flush_tick = tokio::time::interval(BATCH_WINDOW);
@@ -4295,7 +5462,7 @@ async fn douyin_session(
         tokio::pin!(read);
         let events = loop {
             tokio::select! {
-                events = &mut read => break events?,
+                events = &mut read => break events.map_err(DanmakuError::Transport)?,
                 _ = flush_tick.tick() => {
                     if conn.closed.load(Ordering::SeqCst) {
                         return Ok(());

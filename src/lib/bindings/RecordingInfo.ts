@@ -7,4 +7,20 @@ export type RecordingInfo = { roomId: string, sessionId: string, filePath: strin
 /**
  * 本场目标档位与展示名（实际 quality 可能因匿名/Cookie 失效而降档）
  */
-targetQn: number, targetQuality: string, };
+targetQn: number, targetQuality: string,
+/**
+ * 录制阶段：starting | recording | waiting_network | finalizing 等
+ */
+phase: string, waitingReason: string | null,
+/**
+ * 进入等待的 Unix 毫秒
+ */
+waitingSinceMs: number | null,
+/**
+ * 等待截止的 Unix 毫秒
+ */
+deadlineMs: number | null,
+/**
+ * 已写入的媒体时长（毫秒）
+ */
+mediaDurationMs: number | null, };

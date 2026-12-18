@@ -22,7 +22,7 @@ use crate::platform::RoomInfo;
 mod burn_output;
 mod post_output;
 
-const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS room (\n    id TEXT PRIMARY KEY,\n    platform TEXT NOT NULL,\n    room_key TEXT NOT NULL,\n    platform_uid TEXT,\n    -- 关注导入标记：抖音关注房可用 follow/feed 批量状态，手动房仍走单房\n    batch_follow INTEGER NOT NULL DEFAULT 0,\n    -- 平台内部房间号：抖音批量状态用 19 位 room_id，room_key 是 web_rid\n    internal_room_id TEXT,\n    canonical_url TEXT NOT NULL,\n    title TEXT NOT NULL DEFAULT '',\n    host_name TEXT NOT NULL DEFAULT '',\n    avatar_url TEXT,\n    cover_url TEXT,\n    area_name TEXT,\n    is_live INTEGER NOT NULL DEFAULT 0,\n    started_at INTEGER,\n    online INTEGER,\n    auto_record INTEGER NOT NULL DEFAULT 1,\n    monitor_paused INTEGER NOT NULL DEFAULT 0,\n    record_qn INTEGER NOT NULL DEFAULT 10000,\n    view_qn INTEGER NOT NULL DEFAULT 0,\n    record_line TEXT,\n    last_checked_at INTEGER,\n    created_at INTEGER NOT NULL,\n    updated_at INTEGER NOT NULL,\n    -- 软删除：移除房间只打时间戳，录像历史仍挂在它上面\n    removed_at INTEGER,\n    last_session_id TEXT,\n    last_session_started_at INTEGER,\n    last_session_duration_ms INTEGER NOT NULL DEFAULT 0,\n    last_session_status TEXT,\n    last_session_reason TEXT,\n    last_session_file_size INTEGER NOT NULL DEFAULT 0,\n    last_session_quality TEXT,\n    note TEXT NOT NULL DEFAULT '',\n    tags TEXT NOT NULL DEFAULT '',\n    title_include TEXT,\n    title_exclude TEXT,\n    split_max_duration_sec INTEGER,\n    split_max_size_mb INTEGER,\n    notify_live INTEGER,\n    notify_error INTEGER,\n    UNIQUE (platform, room_key)\n);\n\n-- 抖音关注池：离线关注没有 web_rid，先留在这里等开播；开播拿到 web_rid 后
+const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS room (\n    id TEXT PRIMARY KEY,\n    platform TEXT NOT NULL,\n    room_key TEXT NOT NULL,\n    platform_uid TEXT,\n    -- 关注导入标记：抖音关注房可用 follow/feed 批量状态，手动房仍走单房\n    batch_follow INTEGER NOT NULL DEFAULT 0,\n    -- 平台内部房间号：抖音批量状态用 19 位 room_id，room_key 是 web_rid\n    internal_room_id TEXT,\n    canonical_url TEXT NOT NULL,\n    title TEXT NOT NULL DEFAULT '',\n    host_name TEXT NOT NULL DEFAULT '',\n    avatar_url TEXT,\n    cover_url TEXT,\n    area_name TEXT,\n    is_live INTEGER NOT NULL DEFAULT 0,\n    started_at INTEGER,\n    online INTEGER,\n    -- 最近一次真正写入 online 的时间；人数节流独立于 last_checked_at（成功房态时间）。\n    online_written_at INTEGER,\n    auto_record INTEGER NOT NULL DEFAULT 1,\n    monitor_paused INTEGER NOT NULL DEFAULT 0,\n    record_qn INTEGER NOT NULL DEFAULT 10000,\n    view_qn INTEGER NOT NULL DEFAULT 0,\n    record_line TEXT,\n    last_checked_at INTEGER,\n    created_at INTEGER NOT NULL,\n    updated_at INTEGER NOT NULL,\n    -- 软删除：移除房间只打时间戳，录像历史仍挂在它上面\n    removed_at INTEGER,\n    last_session_id TEXT,\n    last_session_started_at INTEGER,\n    last_session_duration_ms INTEGER NOT NULL DEFAULT 0,\n    last_session_status TEXT,\n    last_session_reason TEXT,\n    last_session_file_size INTEGER NOT NULL DEFAULT 0,\n    last_session_quality TEXT,\n    note TEXT NOT NULL DEFAULT '',\n    tags TEXT NOT NULL DEFAULT '',\n    title_include TEXT,\n    title_exclude TEXT,\n    split_max_duration_sec INTEGER,\n    split_max_size_mb INTEGER,\n    notify_live INTEGER,\n    notify_error INTEGER,\n    UNIQUE (platform, room_key)\n);\n\n-- 抖音关注池：离线关注没有 web_rid，先留在这里等开播；开播拿到 web_rid 后
 -- 转成正式 room，`promoted_room_id` 指回房间。
 CREATE TABLE IF NOT EXISTS douyin_follow (
     uid TEXT PRIMARY KEY,
@@ -101,6 +101,12 @@ CREATE TABLE IF NOT EXISTS app_setting (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
     updated_at INTEGER NOT NULL
+);
+
+-- 代理暂停记录：单行 JSON，由 proxy 模块自行序列化；不进入设置快照、撤销或日志。
+CREATE TABLE IF NOT EXISTS proxy_block_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    payload TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS credential (
@@ -603,13 +609,39 @@ impl Db {
 
     fn write_room(conn: &Connection, room: &RoomRecord, info: &RoomInfo) -> Result<(), AppError> {
         let now = now_ts();
+        let existing_host: Option<String> = conn
+            .query_row(
+                "SELECT host_name FROM room WHERE platform = ?1 AND room_key = ?2",
+                params![room.platform, room.room_key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        // 平台在主播资料失败时会给出「主播 UID」占位名：只给没有历史昵称的新房用。
+        let has_history = existing_host
+            .as_deref()
+            .is_some_and(|name| !name.trim().is_empty());
+        let host_name = if info.host_name.trim().is_empty() {
+            if has_history {
+                existing_host.clone().unwrap_or_default()
+            } else {
+                room.host_name.clone()
+            }
+        } else if is_placeholder_host(info)
+            && has_history
+            && existing_host.as_deref() != Some(info.host_name.as_str())
+        {
+            existing_host.clone().unwrap_or_default()
+        } else {
+            info.host_name.clone()
+        };
         conn.execute(
                 "INSERT INTO room (
                     id, platform, room_key, platform_uid, canonical_url, title, host_name,
                     avatar_url, cover_url, area_name, is_live, started_at, online, auto_record,
                     monitor_paused, record_qn, view_qn, last_checked_at, created_at, updated_at,
-                    batch_follow, internal_room_id
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+                    batch_follow, internal_room_id, online_written_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
                 ON CONFLICT (platform, room_key) DO UPDATE SET
                     platform_uid = COALESCE(excluded.platform_uid, platform_uid),
                     -- 关注来源是粘性的：手动重新添加同一直播间也不该丢掉批量资格。
@@ -623,7 +655,9 @@ impl Db {
                     area_name = COALESCE(excluded.area_name, area_name),
                     is_live = excluded.is_live,
                     started_at = excluded.started_at,
-                    online = excluded.online,
+                    online = COALESCE(excluded.online, online),
+                    online_written_at = CASE WHEN excluded.online IS NOT NULL
+                        THEN excluded.online_written_at ELSE online_written_at END,
                     -- 重新添加同一个房间时，按这次弹窗里的开关覆盖。
                     auto_record = excluded.auto_record,
                     monitor_paused = excluded.monitor_paused,
@@ -642,11 +676,7 @@ impl Db {
                     } else {
                         info.room_name.as_str()
                     },
-                    if info.host_name.trim().is_empty() {
-                        room.host_name.as_str()
-                    } else {
-                        info.host_name.as_str()
-                    },
+                    host_name.as_str(),
                     info.avatar_url,
                     info.cover_url,
                     info.area_name,
@@ -662,6 +692,7 @@ impl Db {
                     now,
                     room.batch_follow as i64,
                     internal_room_id_of(info).or_else(|| room.internal_room_id.clone()),
+                    info.online.map(|_| now),
                 ],
             )
             .map_err(db_err)?;
@@ -700,44 +731,77 @@ impl Db {
     }
 
     pub fn update_room_info(&self, id: &str, info: &RoomInfo) -> Result<(), AppError> {
-        let now = now_ts();
-        self.lock()
-            .execute(
-                "UPDATE room SET
-                    title = CASE WHEN ?2 <> '' THEN ?2 ELSE title END,
-                    host_name = CASE WHEN ?3 <> '' THEN ?3 ELSE host_name END,
-                    avatar_url = COALESCE(?4, avatar_url),
-                    cover_url = COALESCE(?5, cover_url),
-                    area_name = COALESCE(?6, area_name),
-                    is_live = ?7, started_at = ?8, online = ?9,
-                    platform_uid = COALESCE(?11, platform_uid),
-                    internal_room_id = COALESCE(?12, internal_room_id),
-                    last_checked_at = ?10, updated_at = ?10
-                  WHERE id = ?1",
-                params![
-                    id,
-                    info.room_name,
-                    info.host_name,
-                    info.avatar_url,
-                    info.cover_url,
-                    info.area_name,
-                    info.is_live as i64,
-                    info.started_at,
-                    info.online.map(|value| value as i64),
-                    now,
-                    platform_uid_of(info),
-                    internal_room_id_of(info),
-                ],
+        self.update_room_info_at(id, info, now_ts())
+    }
+
+    fn update_room_info_at(&self, id: &str, info: &RoomInfo, now: i64) -> Result<(), AppError> {
+        let conn = self.lock();
+        let existing_host: Option<String> = conn
+            .query_row(
+                "SELECT host_name FROM room WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
             )
+            .optional()
             .map_err(db_err)?;
+        let has_history = existing_host
+            .as_deref()
+            .is_some_and(|name| !name.trim().is_empty());
+        // 占位名不得覆盖历史昵称；空值保留旧值，由 SQL 的 CASE/COALESCE 兜底。
+        let host_name = if is_placeholder_host(info)
+            && has_history
+            && existing_host.as_deref() != Some(info.host_name.as_str())
+        {
+            existing_host.clone().unwrap_or_default()
+        } else {
+            info.host_name.clone()
+        };
+        conn.execute(
+            "UPDATE room SET
+                title = CASE WHEN ?2 <> '' THEN ?2 ELSE title END,
+                host_name = CASE WHEN ?3 <> '' THEN ?3 ELSE host_name END,
+                avatar_url = COALESCE(?4, avatar_url),
+                cover_url = COALESCE(?5, cover_url),
+                area_name = COALESCE(?6, area_name),
+                -- 在播缺开播时间时保留本场已有证据；下播清空，不能带给下一场。
+                started_at = CASE WHEN ?7 = 1
+                    THEN COALESCE(?8, CASE WHEN is_live = 1 THEN started_at ELSE NULL END)
+                    ELSE NULL END,
+                is_live = ?7,
+                online = COALESCE(?9, online),
+                online_written_at = CASE WHEN ?9 IS NOT NULL THEN ?10 ELSE online_written_at END,
+                platform_uid = COALESCE(?11, platform_uid),
+                internal_room_id = COALESCE(?12, internal_room_id),
+                last_checked_at = ?10, updated_at = ?10
+              WHERE id = ?1",
+            params![
+                id,
+                info.room_name,
+                host_name,
+                info.avatar_url,
+                info.cover_url,
+                info.area_name,
+                info.is_live as i64,
+                info.started_at,
+                info.online.map(|value| value as i64),
+                now,
+                platform_uid_of(info),
+                internal_room_id_of(info),
+            ],
+        )
+        .map_err(db_err)?;
         Ok(())
     }
 
+    /// 只记录失败尝试时间：`last_checked_at` 保留最近一次有效房态的成功时间。
     pub fn touch_room(&self, id: &str) -> Result<(), AppError> {
-        let now = now_ts();
+        self.touch_room_at(id, now_ts())
+    }
+
+    pub(crate) fn touch_room_at(&self, id: &str, now: i64) -> Result<(), AppError> {
         self.lock()
             .execute(
-                "UPDATE room SET last_checked_at = ?2, updated_at = ?2 WHERE id = ?1",
+                "UPDATE room SET updated_at = ?2 WHERE id = ?1",
                 params![id, now],
             )
             .map_err(db_err)?;
@@ -1033,32 +1097,68 @@ impl Db {
         Self::delete_douyin_follow_for_room_in(&self.lock(), room_id)
     }
 
-    /// 没有结构性变化时的写库：只更新在线人数与检测时间，且最多 min_interval 秒一次（G2）。
+    /// 没有结构性变化时的写库（G2）：成功房态时间与人数写入节流分开计算。
     ///
-    /// 条件写在 UPDATE 里而不是「先查再写」：监控可能同时在检测同一个房间，
-    /// 两次都读到旧时间就会都写一遍。返回是否真的落库。
-    pub fn touch_room_throttled(
+    /// 每次有效房态都推进 `last_checked_at`；`online` 仅在自身时间戳
+    /// `online_written_at` 距上次真实写入至少 `min_interval` 秒时写入，缺失人数
+    /// 只推进成功时间、保留旧人数。读旧人数/旧时间与写回在同一把库锁内完成，
+    /// 并发检测同一房间时不会同时越过节流或漏记时间戳。
+    /// 监控仅在数据库里的实际人数变化时广播。
+    pub(crate) fn touch_room_throttled(
         &self,
         id: &str,
         online: Option<u64>,
         min_interval: i64,
-    ) -> Result<bool, AppError> {
-        let now = now_ts();
-        let changed = self
-            .lock()
+    ) -> Result<RoomTouchOutcome, AppError> {
+        self.touch_room_throttled_at(id, online, min_interval, now_ts())
+    }
+
+    /// 可控时间入口：测试无需 sleep 即可验证 5/10 秒边界与失败不推进成功时间。
+    pub(crate) fn touch_room_throttled_at(
+        &self,
+        id: &str,
+        online: Option<u64>,
+        min_interval: i64,
+        now: i64,
+    ) -> Result<RoomTouchOutcome, AppError> {
+        let conn = self.lock();
+        let new_online = online.map(|value| value as i64);
+        let (write_online, online_changed) = match online {
+            None => (false, false),
+            Some(value) => {
+                let previous: Option<(Option<i64>, Option<i64>)> = conn
+                    .query_row(
+                        "SELECT online, online_written_at FROM room WHERE id = ?1",
+                        params![id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(db_err)?;
+                let Some((old_online, last_written_at)) = previous else {
+                    return Ok(RoomTouchOutcome::default());
+                };
+                let interval = min_interval.max(0);
+                // 时钟回拨（记录时间在未来）时立即允许重写并校正时间戳，避免人数卡死。
+                let due =
+                    last_written_at.is_none_or(|at| at > now || at <= now.saturating_sub(interval));
+                let old_online = old_online.map(|old| old.max(0) as u64);
+                (due, due && old_online != Some(value))
+            }
+        };
+        let changed = conn
             .execute(
-                "UPDATE room SET online = ?2, last_checked_at = ?3, updated_at = ?3
-                  WHERE id = ?1
-                    AND (last_checked_at IS NULL OR last_checked_at <= ?3 - ?4)",
-                params![
-                    id,
-                    online.map(|value| value as i64),
-                    now,
-                    min_interval.max(0)
-                ],
+                "UPDATE room SET
+                    online = CASE WHEN ?2 = 1 THEN ?3 ELSE online END,
+                    online_written_at = CASE WHEN ?2 = 1 THEN ?4 ELSE online_written_at END,
+                    last_checked_at = ?4, updated_at = ?4
+                  WHERE id = ?1",
+                params![id, write_online as i64, new_online, now],
             )
             .map_err(db_err)?;
-        Ok(changed > 0)
+        Ok(RoomTouchOutcome {
+            online_written: changed > 0 && write_online,
+            online_changed: changed > 0 && online_changed,
+        })
     }
 
     pub fn set_auto_record(&self, id: &str, enabled: bool) -> Result<(), AppError> {
@@ -1132,6 +1232,7 @@ impl Db {
             .execute(
                 "UPDATE room
                     SET removed_at = NULL, monitor_paused = 0,
+                        is_live = 0, started_at = NULL,
                         last_checked_at = NULL, updated_at = ?2
                   WHERE id = ?1",
                 params![id, now],
@@ -1302,7 +1403,8 @@ impl Db {
     }
 
     /// 收尾并提交后处理结果：路径可能从源封装变成派生文件，所以一并更新。
-    /// 若已探测到容器真实毫秒时长，经 `duration_ms` 写入；否则退回墙钟估算。
+    /// `ended_at` 始终是实际结束墙钟；`duration_ms` 为 `Some` 时按调用方给出的有效
+    /// 成品时长（含有效区间估算，0 也算明确值）写入，只有 `None` 才退回旧的无断点墙钟估算。
     #[allow(clippy::too_many_arguments)]
     pub fn finish_session_with_post(
         &self,
@@ -1322,7 +1424,8 @@ impl Db {
         error: Option<&str>,
         duration_ms: Option<i64>,
     ) -> Result<(), AppError> {
-        let measured_duration = duration_ms.filter(|ms| *ms > 0);
+        // 显式时长不做「<=0 当缺省」过滤：有断点的录像即使估算为 0 也不能用墙钟差补回等待时间。
+        let explicit_duration = duration_ms.map(|ms| ms.max(0));
         let mut guard = self.lock();
         let conn = guard.transaction().map_err(db_err)?;
         conn.execute(
@@ -1348,7 +1451,7 @@ impl Db {
                 danmaku_path,
                 danmaku_count,
                 error,
-                measured_duration
+                explicit_duration
             ],
         )
         .map_err(db_err)?;
@@ -1787,6 +1890,31 @@ impl Db {
     pub fn set_settings(&self, values: &[(&str, String)]) -> Result<(), AppError> {
         let mut conn = self.lock();
         let tx = conn.transaction().map_err(db_err)?;
+        Self::write_settings_tx(&tx, values)?;
+        tx.commit().map_err(db_err)
+    }
+
+    /// 写入设置，并在同一事务内按需清理代理暂停记录。
+    /// 代理配置发生变动时旧暂停记录随提交一起失效；任一步失败都整体回滚。
+    pub(crate) fn set_settings_with_proxy_reset(
+        &self,
+        values: &[(&str, String)],
+        clear_proxy_blocks: bool,
+    ) -> Result<(), AppError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(db_err)?;
+        Self::write_settings_tx(&tx, values)?;
+        if clear_proxy_blocks {
+            tx.execute("DELETE FROM proxy_block_state WHERE id = 1", [])
+                .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)
+    }
+
+    fn write_settings_tx(
+        tx: &rusqlite::Transaction<'_>,
+        values: &[(&str, String)],
+    ) -> Result<(), AppError> {
         if let Some((_, root)) = values
             .iter()
             .find(|(key, _)| *key == crate::settings::KEY_MEDIA_ROOT)
@@ -1809,7 +1937,7 @@ impl Db {
                 )
                 .map_err(db_err)?;
             }
-            Self::locate_legacy_paths_on(&tx, Path::new(root), previous.as_deref().map(Path::new))?;
+            Self::locate_legacy_paths_on(tx, Path::new(root), previous.as_deref().map(Path::new))?;
         }
         {
             let mut stmt = tx
@@ -1823,7 +1951,31 @@ impl Db {
                 stmt.execute(params![key, value, now]).map_err(db_err)?;
             }
         }
-        tx.commit().map_err(db_err)
+        Ok(())
+    }
+
+    // ---- 代理暂停记录（内部单行 JSON，不参与设置快照、撤销或日志） ----
+
+    pub fn proxy_blocks(&self) -> Result<Option<String>, AppError> {
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT payload FROM proxy_block_state WHERE id = 1",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(db_err)
+    }
+
+    pub fn set_proxy_blocks(&self, raw: &str) -> Result<(), AppError> {
+        self.lock()
+            .execute(
+                "INSERT INTO proxy_block_state (id, payload) VALUES (1, ?1)
+                 ON CONFLICT(id) DO UPDATE SET payload = excluded.payload",
+                params![raw],
+            )
+            .map_err(db_err)?;
+        Ok(())
     }
 
     /// 媒体库单行映射：列表和整组补齐共用，避免两处 SELECT 漂移。
@@ -4007,6 +4159,22 @@ fn migrate_in(conn: &Connection) -> Result<(), AppError> {
             .map_err(db_err)?;
         tracing::info!(column = "room.internal_room_id", "数据库迁移：新增列");
     }
+    if !room_columns.iter().any(|name| name == "online_written_at") {
+        conn.execute("ALTER TABLE room ADD COLUMN online_written_at INTEGER", [])
+            .map_err(db_err)?;
+        // 老库原先共用 last_checked_at：升级时用它初始化人数节流基准，避免突然放开节流。
+        if room_columns.iter().any(|name| name == "online")
+            && room_columns.iter().any(|name| name == "last_checked_at")
+        {
+            conn.execute(
+                "UPDATE room SET online_written_at = last_checked_at
+                  WHERE online IS NOT NULL AND last_checked_at IS NOT NULL",
+                [],
+            )
+            .map_err(db_err)?;
+        }
+        tracing::info!(column = "room.online_written_at", "数据库迁移：新增列");
+    }
     let mut backfill_last_session = false;
     for (name, ddl) in [
         (
@@ -4232,6 +4400,13 @@ pub fn now_ts() -> i64 {
     crate::clock::now_secs()
 }
 
+/// `touch_room_throttled` 的详细结果：人数是否实际写入、是否相对库中旧值变化。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RoomTouchOutcome {
+    pub online_written: bool,
+    pub online_changed: bool,
+}
+
 const ROOM_SELECT: &str = "SELECT
     id, platform, room_key, canonical_url, title, host_name, avatar_url, cover_url,
     area_name, is_live, started_at, online, auto_record, monitor_paused,
@@ -4274,6 +4449,22 @@ pub(crate) fn platform_uid_of(info: &RoomInfo) -> Option<String> {
     let text = value.as_str()?.trim();
     let uid = text.parse::<i64>().ok()?;
     (uid > 0).then(|| text.to_string())
+}
+
+/// B 站在主播资料接口失败时以「主播 UID」占位；占位只给没有历史昵称的新房。
+pub(crate) fn is_placeholder_host(info: &RoomInfo) -> bool {
+    let name = info.host_name.trim();
+    let Some(rest) = name.strip_prefix("主播 ") else {
+        return false;
+    };
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return false;
+    }
+    match platform_uid_of(info) {
+        Some(uid) => rest == uid,
+        None => rest.chars().all(|ch| ch.is_ascii_digit()),
+    }
 }
 
 fn map_douyin_follow(row: &Row<'_>) -> rusqlite::Result<DouyinFollow> {
@@ -4525,52 +4716,341 @@ mod tests {
         assert_eq!(room.id, "active", "同 UID 多条时优先仍在库的房间");
     }
 
+    fn online_written_at(db: &Db, id: &str) -> Option<i64> {
+        db.lock()
+            .query_row(
+                "SELECT online_written_at FROM room WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .expect("读取人数写入时间失败")
+    }
+
+    fn seed_online_room(db: &Db, id: &str, online: u64, at: i64) {
+        db.lock()
+            .execute(
+                "INSERT INTO room (id, platform, room_key, canonical_url, title, host_name, online,
+                    last_checked_at, online_written_at, created_at, updated_at)
+                 VALUES (?1, 'test', ?1, 'https://example.test/room', '旧标题', '旧主播', ?2, ?3, ?3, 0, 0)",
+                params![id, online as i64, at],
+            )
+            .expect("插入房间失败");
+    }
+
     #[test]
     fn room_touch_is_throttled_but_still_records_online() {
         let (db, _path) = temp_db("touch");
+        seed_online_room(&db, "rm-t", 7, 100);
         db.lock()
             .execute(
-                "INSERT INTO room (id, platform, room_key, canonical_url, host_name, title, created_at, updated_at)
-                 VALUES ('rm-t', 'test', 't1', 'https://example.test/t1', '主播', '房间', 0, 0)",
+                "UPDATE room SET online_written_at = NULL WHERE id = 'rm-t'",
                 [],
             )
-            .expect("插入房间失败");
+            .expect("清空人数写入时间失败");
 
-        // 第一次没有 last_checked_at，条件成立，必须写进去。
-        assert!(db
-            .touch_room_throttled("rm-t", Some(7), 10)
-            .expect("首次节流写入失败"));
+        // 没有人数写入时间戳时第一次必须立刻写。
         let first = db
-            .find_room("test", "t1")
+            .touch_room_throttled_at("rm-t", Some(7), 10, 100)
+            .expect("首次节流写入失败");
+        assert!(first.online_written);
+        assert!(!first.online_changed, "人数与旧值相同，不需要广播");
+        let room = db
+            .find_room("test", "rm-t")
             .expect("读房间失败")
             .expect("房间存在");
-        assert_eq!(first.online, Some(7));
-        let checked = first.last_checked_at.expect("首次写入要有检测时间");
+        assert_eq!(room.online, Some(7));
+        assert_eq!(online_written_at(&db, "rm-t"), Some(100));
 
-        // 同一秒内第二次：节流条件不成立，返回 false 且时间不变。
-        assert!(!db
-            .touch_room_throttled("rm-t", Some(8), 10)
-            .expect("第二次节流写入失败"));
+        // 仅过 5 秒：人数不写、不广播，但有效房态的成功时间照常推进。
         let second = db
-            .find_room("test", "t1")
+            .touch_room_throttled_at("rm-t", Some(8), 10, 105)
+            .expect("第二次节流写入失败");
+        assert!(!second.online_written);
+        assert!(!second.online_changed);
+        let room = db
+            .find_room("test", "rm-t")
             .expect("读房间失败")
             .expect("房间存在");
+        assert_eq!(room.online, Some(7), "节流时在线人数不该变");
         assert_eq!(
-            second.last_checked_at,
-            Some(checked),
-            "节流时不该更新检测时间"
+            room.last_checked_at,
+            Some(105),
+            "人数节流不能阻挡成功房态时间推进"
         );
-        assert_eq!(second.online, Some(7), "节流时在线人数也不该变");
+        assert_eq!(online_written_at(&db, "rm-t"), Some(100));
 
         // min_interval=0 表示不节流：立刻写。
-        assert!(db
-            .touch_room_throttled("rm-t", Some(9), 0)
-            .expect("不节流写入失败"));
         let third = db
-            .find_room("test", "t1")
+            .touch_room_throttled_at("rm-t", Some(9), 0, 105)
+            .expect("不节流写入失败");
+        assert!(third.online_written);
+        assert!(third.online_changed);
+        let room = db
+            .find_room("test", "rm-t")
             .expect("读房间失败")
             .expect("房间存在");
-        assert_eq!(third.online, Some(9));
+        assert_eq!(room.online, Some(9));
+        assert_eq!(online_written_at(&db, "rm-t"), Some(105));
+
+        // 使用真实当前时间验证人数节流。
+        let now = now_ts();
+        db.lock()
+            .execute(
+                "UPDATE room SET online_written_at = ?2 WHERE id = ?1",
+                params!["rm-t", now],
+            )
+            .expect("重置人数写入时间失败");
+        assert!(
+            !db.touch_room_throttled("rm-t", Some(10), 10)
+                .expect("节流写入失败")
+                .online_written
+        );
+    }
+
+    #[test]
+    fn short_interval_online_updates_follow_independent_ten_second_throttle() {
+        let (db, _path) = temp_db("online-throttle-5s");
+        seed_online_room(&db, "rm-5s", 7, 1000);
+
+        // 每 5 秒送入 8、9、10、11、12：约每 10 秒落一次最新有效人数，其余只推进成功时间。
+        // (时刻, 来值, 是否写人数, 是否广播/人数变化, 库内人数, 库内人数写入时间)
+        let steps = [
+            (1005, 8, false, false, 7, 1000),
+            (1010, 9, true, true, 9, 1010),
+            (1015, 10, false, false, 9, 1010),
+            (1020, 11, true, true, 11, 1020),
+            (1025, 12, false, false, 11, 1020),
+            (1030, 12, true, true, 12, 1030),
+            (1035, 12, false, false, 12, 1030),
+            // 节流窗口到期但人数没变：仍落时间戳，但不广播。
+            (1040, 12, true, false, 12, 1040),
+        ];
+        for (at, incoming, written, changed, expected_online, expected_ts) in steps {
+            let outcome = db
+                .touch_room_throttled_at("rm-5s", Some(incoming), 10, at)
+                .expect("节流更新失败");
+            assert_eq!(outcome.online_written, written, "t={at}");
+            assert_eq!(outcome.online_changed, changed, "t={at}");
+            let room = db
+                .find_room("test", "rm-5s")
+                .expect("读房间失败")
+                .expect("房间存在");
+            assert_eq!(room.online, Some(expected_online), "t={at}");
+            assert_eq!(room.last_checked_at, Some(at), "每次有效房态都推进成功时间");
+            assert_eq!(online_written_at(&db, "rm-5s"), Some(expected_ts), "t={at}");
+        }
+    }
+
+    #[test]
+    fn missing_online_preserves_old_value_and_skips_online_throttle_window() {
+        let (db, _path) = temp_db("online-missing");
+        seed_online_room(&db, "rm-none", 7, 1000);
+
+        for at in [1005, 1008] {
+            let outcome = db
+                .touch_room_throttled_at("rm-none", None, 10, at)
+                .expect("缺失人数更新失败");
+            assert!(!outcome.online_written);
+            assert!(!outcome.online_changed);
+            let room = db
+                .find_room("test", "rm-none")
+                .expect("读房间失败")
+                .expect("房间存在");
+            assert_eq!(room.online, Some(7), "缺失人数不得覆盖旧值");
+            assert_eq!(room.last_checked_at, Some(at), "有效房态仍推进成功时间");
+            assert_eq!(online_written_at(&db, "rm-none"), Some(1000));
+        }
+
+        // 缺失人数没有占用人次节流窗口：距上次真实写人数满 10 秒即可写。
+        let outcome = db
+            .touch_room_throttled_at("rm-none", Some(8), 10, 1010)
+            .expect("恢复人数更新失败");
+        assert!(outcome.online_written);
+        assert!(outcome.online_changed);
+        let room = db
+            .find_room("test", "rm-none")
+            .expect("读房间失败")
+            .expect("房间存在");
+        assert_eq!(room.online, Some(8));
+        assert_eq!(online_written_at(&db, "rm-none"), Some(1010));
+
+        // 精确 9 秒仍节流，10 秒边界恢复写入。
+        assert!(
+            !db.touch_room_throttled_at("rm-none", Some(9), 10, 1019)
+                .expect("9 秒边界更新失败")
+                .online_written
+        );
+        assert_eq!(
+            db.find_room("test", "rm-none")
+                .expect("读房间失败")
+                .expect("房间存在")
+                .online,
+            Some(8)
+        );
+        let boundary = db
+            .touch_room_throttled_at("rm-none", Some(9), 10, 1020)
+            .expect("10 秒边界更新失败");
+        assert!(boundary.online_written);
+        assert!(boundary.online_changed);
+    }
+
+    #[test]
+    fn failed_check_does_not_advance_success_time_or_online_throttle() {
+        let (db, _path) = temp_db("online-failure");
+        seed_online_room(&db, "rm-fail", 7, 1000);
+
+        assert!(
+            db.touch_room_throttled_at("rm-fail", Some(8), 10, 1010)
+                .expect("成功房态更新失败")
+                .online_written
+        );
+        db.touch_room_at("rm-fail", 1014).expect("记录失败尝试失败");
+        db.touch_room_at("rm-fail", 1018)
+            .expect("记录第二次失败尝试失败");
+        let failed = db
+            .find_room("test", "rm-fail")
+            .expect("读房间失败")
+            .expect("房间存在");
+        assert_eq!(failed.online, Some(8));
+        assert_eq!(
+            failed.last_checked_at,
+            Some(1010),
+            "真实失败只更新尝试时间，不推进成功房态时间"
+        );
+        assert_eq!(failed.updated_at, 1018);
+        assert_eq!(online_written_at(&db, "rm-fail"), Some(1010));
+
+        // 失败后恢复：节流仍按上次真实写人数的 1010 计算，不被失败尝试打断或提前。
+        let throttled = db
+            .touch_room_throttled_at("rm-fail", Some(9), 10, 1019)
+            .expect("失败后节流更新失败");
+        assert!(!throttled.online_written);
+        assert_eq!(
+            db.find_room("test", "rm-fail")
+                .expect("读房间失败")
+                .expect("房间存在")
+                .last_checked_at,
+            Some(1019)
+        );
+        let recovered = db
+            .touch_room_throttled_at("rm-fail", Some(9), 10, 1020)
+            .expect("失败后恢复更新失败");
+        assert!(recovered.online_written);
+        assert!(recovered.online_changed);
+    }
+
+    #[test]
+    fn structural_update_writes_online_immediately_and_preserves_missing_fields() {
+        let (db, _path) = temp_db("online-structural");
+        seed_online_room(&db, "rm-struct", 7, 1000);
+        db.lock()
+            .execute(
+                "UPDATE room SET cover_url = 'https://old/cover.jpg', avatar_url = 'https://old/a.jpg',
+                    area_name = '旧分区', is_live = 1, started_at = 500
+                  WHERE id = 'rm-struct'",
+                [],
+            )
+            .expect("补充旧资料失败");
+        let info = crate::platform::RoomInfo {
+            host_name: String::new(),
+            room_name: "新标题".into(),
+            avatar_url: None,
+            cover_url: None,
+            area_name: None,
+            is_live: true,
+            started_at: Some(500),
+            online: Some(8),
+            stable_id: None,
+            extra: serde_json::Value::Null,
+        };
+        db.update_room_info_at("rm-struct", &info, 1002)
+            .expect("结构变化写库失败");
+        let room = db
+            .find_room("test", "rm-struct")
+            .expect("读房间失败")
+            .expect("房间存在");
+        assert_eq!(room.title, "新标题");
+        assert_eq!(room.host_name, "旧主播", "缺失主播不得覆盖旧值");
+        assert_eq!(
+            room.cover_url.as_deref(),
+            Some("https://old/cover.jpg"),
+            "缺失封面不得覆盖旧值"
+        );
+        assert_eq!(room.avatar_url.as_deref(), Some("https://old/a.jpg"));
+        assert_eq!(room.area_name.as_deref(), Some("旧分区"));
+        assert_eq!(room.online, Some(8), "结构变化必须立即写入当前人数");
+        assert_eq!(room.last_checked_at, Some(1002));
+        assert_eq!(online_written_at(&db, "rm-struct"), Some(1002));
+
+        // 结构写库重置人数节流基准：再过 5 秒不写，满 10 秒才写。
+        assert!(
+            !db.touch_room_throttled_at("rm-struct", Some(9), 10, 1007)
+                .expect("结构后节流更新失败")
+                .online_written
+        );
+        assert!(
+            db.touch_room_throttled_at("rm-struct", Some(9), 10, 1012)
+                .expect("结构后恢复更新失败")
+                .online_written
+        );
+
+        // 结构变化但本次人数缺失：保留旧人数与旧人数写入时间。
+        let info_missing = crate::platform::RoomInfo {
+            room_name: "再改标题".into(),
+            online: None,
+            ..info
+        };
+        db.update_room_info_at("rm-struct", &info_missing, 1015)
+            .expect("缺失人数结构写库失败");
+        let room = db
+            .find_room("test", "rm-struct")
+            .expect("读房间失败")
+            .expect("房间存在");
+        assert_eq!(room.title, "再改标题");
+        assert_eq!(room.online, Some(9));
+        assert_eq!(room.last_checked_at, Some(1015));
+        assert_eq!(online_written_at(&db, "rm-struct"), Some(1012));
+    }
+
+    #[test]
+    fn concurrent_touch_at_same_boundary_writes_online_once() {
+        use std::sync::{Arc, Barrier};
+        let (db, _path) = temp_db("online-concurrent");
+        seed_online_room(&db, "rm-concurrent", 7, 1000);
+        let db = Arc::new(db);
+        let barrier = Arc::new(Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let db = db.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    db.touch_room_throttled_at("rm-concurrent", Some(8), 10, 1010)
+                        .expect("并发更新失败")
+                })
+            })
+            .collect();
+        let outcomes: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("并发线程失败"))
+            .collect();
+        assert_eq!(
+            outcomes.iter().filter(|one| one.online_written).count(),
+            1,
+            "同一节流点并发只允许一次人数写入"
+        );
+        assert_eq!(
+            outcomes.iter().filter(|one| one.online_changed).count(),
+            1,
+            "只有真正改变人数的那次才广播"
+        );
+        let room = db
+            .find_room("test", "rm-concurrent")
+            .expect("读房间失败")
+            .expect("房间存在");
+        assert_eq!(room.online, Some(8));
+        assert_eq!(room.last_checked_at, Some(1010));
+        assert_eq!(online_written_at(&db, "rm-concurrent"), Some(1010));
     }
 
     #[test]
@@ -4710,6 +5190,106 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn new_database_schema_includes_online_written_at() {
+        let (db, _path) = temp_db("schema-online-written-at");
+        let count: i64 = db
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('room') WHERE name='online_written_at'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn legacy_room_upgrade_adds_online_written_at_without_losing_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy-online.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE room (
+                    id TEXT PRIMARY KEY,
+                    platform TEXT NOT NULL,
+                    room_key TEXT NOT NULL,
+                    platform_uid TEXT,
+                    batch_follow INTEGER NOT NULL DEFAULT 0,
+                    internal_room_id TEXT,
+                    canonical_url TEXT NOT NULL,
+                    title TEXT NOT NULL DEFAULT '',
+                    host_name TEXT NOT NULL DEFAULT '',
+                    avatar_url TEXT,
+                    cover_url TEXT,
+                    area_name TEXT,
+                    is_live INTEGER NOT NULL DEFAULT 0,
+                    started_at INTEGER,
+                    online INTEGER,
+                    auto_record INTEGER NOT NULL DEFAULT 1,
+                    monitor_paused INTEGER NOT NULL DEFAULT 0,
+                    record_qn INTEGER NOT NULL DEFAULT 10000,
+                    view_qn INTEGER NOT NULL DEFAULT 0,
+                    record_line TEXT,
+                    last_checked_at INTEGER,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    removed_at INTEGER,
+                    last_session_id TEXT,
+                    last_session_started_at INTEGER,
+                    last_session_duration_ms INTEGER NOT NULL DEFAULT 0,
+                    last_session_status TEXT,
+                    last_session_reason TEXT,
+                    last_session_file_size INTEGER NOT NULL DEFAULT 0,
+                    last_session_quality TEXT,
+                    note TEXT NOT NULL DEFAULT '',
+                    tags TEXT NOT NULL DEFAULT '',
+                    title_include TEXT,
+                    title_exclude TEXT,
+                    split_max_duration_sec INTEGER,
+                    split_max_size_mb INTEGER,
+                    notify_live INTEGER,
+                    notify_error INTEGER,
+                    UNIQUE (platform, room_key)
+                );
+                INSERT INTO room (id, platform, room_key, canonical_url, title, host_name,
+                    online, last_checked_at, created_at, updated_at)
+                VALUES ('rm-old', 'bilibili', '1', 'https://live.bilibili.com/1', '老标题', '老主播',
+                    7, 1000, 900, 1000);",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).expect("升级老库失败");
+        let room = db
+            .get_room("rm-old")
+            .expect("读老房间失败")
+            .expect("老房间丢失");
+        assert_eq!(room.title, "老标题");
+        assert_eq!(room.online, Some(7));
+        assert_eq!(room.last_checked_at, Some(1000));
+        assert_eq!(room.updated_at, 1000);
+        assert_eq!(
+            online_written_at(&db, "rm-old"),
+            Some(1000),
+            "老库升级沿用原成功时间作为人数节流基准"
+        );
+
+        assert!(
+            !db.touch_room_throttled_at("rm-old", Some(8), 10, 1005)
+                .expect("升级后节流失败")
+                .online_written
+        );
+        let written = db
+            .touch_room_throttled_at("rm-old", Some(9), 10, 1010)
+            .expect("升级后恢复写人数失败");
+        assert!(written.online_written);
+        assert!(written.online_changed);
+        let room = db.get_room("rm-old").unwrap().unwrap();
+        assert_eq!(room.online, Some(9));
+        assert_eq!(room.last_checked_at, Some(1010));
     }
 
     #[test]
@@ -6429,6 +7009,7 @@ mod tests {
         assert!(!has_column("task_history", "queued_at"));
         assert!(!has_column("room", "last_session_id"));
         assert!(!has_column("room", "title_include"));
+        assert!(!has_column("room", "online_written_at"));
     }
 
     #[test]
@@ -6651,6 +7232,67 @@ mod tests {
             "失败后不能留下后续键"
         );
     }
+
+    #[test]
+    fn proxy_blocks_roundtrip_and_stay_out_of_settings() {
+        let (db, _path) = temp_db("proxy-blocks");
+        assert_eq!(db.proxy_blocks().unwrap(), None);
+        db.set_proxy_blocks(r#"{"endpoint":"http://127.0.0.1:7890"}"#)
+            .unwrap();
+        assert_eq!(
+            db.proxy_blocks().unwrap().as_deref(),
+            Some(r#"{"endpoint":"http://127.0.0.1:7890"}"#)
+        );
+        db.set_proxy_blocks("{}").unwrap();
+        assert_eq!(db.proxy_blocks().unwrap().as_deref(), Some("{}"));
+        let settings = db.all_settings().unwrap();
+        assert!(
+            settings
+                .keys()
+                .all(|key| !key.contains("proxy") && !key.contains("block")),
+            "暂停记录不能混入设置表"
+        );
+        assert!(
+            settings.values().all(|value| value != "{}"),
+            "暂停记录内容不能出现在设置表中"
+        );
+    }
+
+    #[test]
+    fn settings_and_proxy_block_reset_commit_or_rollback_together() {
+        let (db, _path) = temp_db("proxy-blocks-tx");
+        db.set_proxy_blocks("old-blocks").unwrap();
+
+        db.set_settings_with_proxy_reset(&[("k", "v".to_string())], false)
+            .unwrap();
+        assert_eq!(
+            db.proxy_blocks().unwrap().as_deref(),
+            Some("old-blocks"),
+            "未清理标记时保留记录"
+        );
+
+        db.set_settings_with_proxy_reset(&[("k", "v2".to_string())], true)
+            .unwrap();
+        assert_eq!(db.proxy_blocks().unwrap(), None, "配置变动时同事务清理");
+        assert_eq!(db.get_setting("k").unwrap().as_deref(), Some("v2"));
+
+        db.set_proxy_blocks("keep").unwrap();
+        db.lock()
+            .execute_batch(
+                "CREATE TRIGGER reject_proxy_boom BEFORE INSERT ON app_setting
+                 WHEN NEW.key = 'boom' BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+            )
+            .unwrap();
+        assert!(db
+            .set_settings_with_proxy_reset(&[("boom", "x".to_string())], true)
+            .is_err());
+        assert_eq!(
+            db.proxy_blocks().unwrap().as_deref(),
+            Some("keep"),
+            "设置写入失败时暂停记录不能被清掉"
+        );
+    }
+
     #[test]
     fn burn_result_is_a_derived_file_and_keeps_main_untouched() {
         let dir = tempfile::tempdir().unwrap();
@@ -6924,6 +7566,52 @@ mod tests {
     }
 
     #[test]
+    fn explicit_effective_duration_is_kept_apart_from_wall_clock_end() {
+        let db = Db::open(Path::new(":memory:")).expect("内存库");
+        db.exec_batch_for_test(
+            "INSERT INTO room(id,platform,room_key,canonical_url,created_at,updated_at)
+             VALUES('r','bilibili','6','https://live.bilibili.com/6',1,1);
+             INSERT INTO record_session(id,room_id,started_at,status)
+             VALUES('s-gap','r',1000,'recording');",
+        )
+        .unwrap();
+        // 实际结束在 1180（墙钟 180s），但中间有 90s 缺口，有效时长只有 90s。
+        let finish = |duration| {
+            db.finish_session_with_post(
+                "s-gap",
+                "finished",
+                "network_wait_timeout",
+                1180,
+                "/tmp/gap.flv",
+                10,
+                Some("/tmp/gap.flv"),
+                "source",
+                "done",
+                false,
+                None,
+                None,
+                0,
+                None,
+                duration,
+            )
+            .unwrap();
+            db.get_session("s-gap").unwrap().unwrap()
+        };
+        let session = finish(Some(90_000));
+        assert_eq!(session.ended_at, Some(1180));
+        assert_eq!(session.duration_ms, 90_000);
+        assert_eq!(session.reason.as_deref(), Some("network_wait_timeout"));
+        assert_eq!(db.session_summary("r").unwrap().total_duration_ms, 90_000);
+        assert_eq!(
+            db.get_room("r").unwrap().unwrap().last_session_duration_ms,
+            90_000
+        );
+        // 显式 0 也是明确的有效时长，不能再被墙钟差 180s 覆盖。
+        assert_eq!(finish(Some(0)).duration_ms, 0);
+        assert_eq!(db.session_summary("r").unwrap().total_duration_ms, 0);
+    }
+
+    #[test]
     fn empty_and_disk_lost_finish_do_not_register_present_media_file() {
         let db = Db::open(Path::new(":memory:")).expect("内存库");
         db.exec_batch_for_test(
@@ -7183,5 +7871,63 @@ mod tests {
             db.get_setting("install.portable_root").unwrap().as_deref(),
             Some(new.to_string_lossy().as_ref())
         );
+    }
+
+    #[test]
+    fn failure_touch_keeps_last_success_and_placeholder_name_keeps_history() {
+        let db = Db::open(Path::new(":memory:")).expect("内存库");
+        db.exec_batch_for_test(
+            "INSERT INTO room(id,platform,room_key,canonical_url,title,host_name,is_live,started_at,platform_uid,created_at,updated_at)
+             VALUES('r-p3m','bilibili','100','https://live.bilibili.com/100','旧标题','历史昵称',1,1700000000,'42',1,1);",
+        )
+        .unwrap();
+        let live_missing_start = RoomInfo {
+            host_name: "主播 42".into(),
+            room_name: "旧标题".into(),
+            avatar_url: None,
+            cover_url: None,
+            area_name: None,
+            is_live: true,
+            started_at: None,
+            online: None,
+            stable_id: Some("100".into()),
+            extra: serde_json::json!({ "uid": 42 }),
+        };
+        db.update_room_info("r-p3m", &live_missing_start).unwrap();
+        let row = db.get_room("r-p3m").unwrap().unwrap();
+        assert_eq!(row.host_name, "历史昵称", "占位名不得覆盖历史昵称");
+        assert_eq!(
+            row.started_at,
+            Some(1700000000),
+            "在播缺开播时间保留本场证据"
+        );
+        let success = row.last_checked_at.expect("有效房态需记录成功时间");
+
+        db.touch_room("r-p3m").unwrap();
+        let after_failure = db.get_room("r-p3m").unwrap().unwrap();
+        assert_eq!(
+            after_failure.last_checked_at,
+            Some(success),
+            "失败尝试不得覆盖上次成功时间"
+        );
+        assert!(after_failure.updated_at >= success);
+
+        let offline = RoomInfo {
+            host_name: String::new(),
+            room_name: String::new(),
+            avatar_url: None,
+            cover_url: None,
+            area_name: None,
+            is_live: false,
+            started_at: None,
+            online: None,
+            stable_id: Some("100".into()),
+            extra: serde_json::json!({}),
+        };
+        db.update_room_info("r-p3m", &offline).unwrap();
+        let ended = db.get_room("r-p3m").unwrap().unwrap();
+        assert!(!ended.is_live);
+        assert_eq!(ended.started_at, None, "确认下播后旧开播时间不得带给下一场");
+        assert_eq!(ended.host_name, "历史昵称");
     }
 }

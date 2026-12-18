@@ -35,6 +35,8 @@ fn receipt(source: &Path, clips: Vec<ManifestClip>) -> SplitManifest {
         clips,
         rendered: 0,
         completed: false,
+        timeline: None,
+        splicing: None,
     }
 }
 
@@ -509,7 +511,7 @@ async fn ffmpeg_private_segments_keep_audio_and_video_through_the_recording_comm
         .unwrap();
     assert!(status.success());
     let target = dir.path().join("capture.ts");
-    let result = build_command(&target, input.to_str().unwrap(), &[], 0, 300)
+    let result = build_command(&target, input.to_str().unwrap(), &[], None, 0, 300)
         .output()
         .await
         .unwrap();
@@ -864,4 +866,81 @@ async fn interrupted_split_recovers_both_tracks_from_original_and_keeps_edited_a
             serde_json::from_slice(&std::fs::read(path.with_extension("jsonl")).unwrap()).unwrap();
         assert_eq!(value["t"], at);
     }
+}
+
+#[tokio::test]
+async fn splicing_recovery_rejects_tampered_originals_and_keeps_manifest_and_product() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("live.flv");
+    let part0 = PathBuf::from(segment::part_name(&source, 0));
+    let part1 = PathBuf::from(segment::part_name(&source, 1));
+    let part2 = PathBuf::from(segment::part_name(&source, 2));
+    std::fs::write(&part0, b"old-part").unwrap();
+    std::fs::write(&part1, b"new-part").unwrap();
+    std::fs::write(&part2, b"duplicate-part").unwrap();
+    let w = 1_700_000_000_000i64;
+    let cut = super::overlap::Cut {
+        old_part: 0,
+        keep_video: 10,
+        keep_audio: 10,
+        new_part: 1,
+        audio_shift_us: 0,
+        overlap_ms: 4_000,
+        video_offset_us: 0,
+    };
+    let timeline_json = serde_json::json!({
+        "version": 1,
+        "session_id": "s1",
+        "writer_start_ms": w,
+        "runs": [
+            {"media_start_ms": 0, "media_end_ms": 10_000, "wall_start_ms": w,
+             "wall_end_ms": w + 10_000, "first_part": 0, "last_part": 0, "recovered": false},
+            {"media_start_ms": 10_000, "media_end_ms": 16_000, "wall_start_ms": w + 14_000,
+             "wall_end_ms": w + 20_000, "first_part": 1, "last_part": 1, "recovered": false}
+        ],
+        "gaps": [],
+        "cuts": [serde_json::to_value(&cut).unwrap()],
+        "duplicate_parts": [2]
+    });
+    std::fs::write(timeline::timeline_path(&source), timeline_json.to_string()).unwrap();
+    let timeline = timeline::Timeline::load(&source).unwrap().unwrap();
+    let splice_receipt = super::splicing::receipt_from_timeline(&source, "s1", &timeline)
+        .await
+        .unwrap();
+
+    // 已有成品：恢复时不得重新裁剪或覆盖。
+    std::fs::write(&source, vec![9u8; 256]).unwrap();
+    let db = Db::open(Path::new(":memory:")).unwrap();
+    seed_recovery_session(&db, &source);
+    let mut item = clip("s1", &source, 0, None);
+    item.final_path = Some(source.display().to_string());
+    item.post_state = Some("done".into());
+    let mut manifest = receipt(&source, vec![item]);
+    manifest.version = 4;
+    manifest.status = "finished".into();
+    manifest.reason = "network_wait_timeout".into();
+    manifest.splicing = Some(splice_receipt);
+    manifest.timeline = Some(ManifestTimeline {
+        duration_ms: 16_000,
+        clip_windows: vec![(0, 16_000)],
+        danmaku_calibrated: false,
+        tracks_ready: false,
+        duration_measured: false,
+    });
+    let file = manifest_path(&source);
+    write_manifest(&file, &manifest).unwrap();
+    db.set_split_manifest("s1", file.to_str()).unwrap();
+    let before = std::fs::read(&file).unwrap();
+
+    // 原件被改动：拒绝继续裁剪/清理，保留成品、原件、时间轴与清单。
+    std::fs::write(&part1, b"tampered-original").unwrap();
+    assert_eq!(
+        recover_split_manifest(&db, &file, "s1", false).await,
+        Some((0, 0))
+    );
+    assert_eq!(std::fs::read(&source).unwrap(), vec![9u8; 256]);
+    assert!(part0.is_file() && part1.is_file() && part2.is_file());
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    assert!(timeline::timeline_path(&source).is_file());
+    assert_eq!(db.get_session("s1").unwrap().unwrap().file_size, 0);
 }

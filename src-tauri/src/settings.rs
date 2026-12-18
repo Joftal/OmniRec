@@ -3,11 +3,13 @@
 //! v1 只有一个作用域（全局）。docs/19 §4.4 规划的四级覆盖要等
 //! 「同一房间不同会话不同画质」真正出现时再落地，现在拆表只会增加复杂度。
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use omnirec_ipc::{
-    BurnOptions, DanmakuProfile, Settings, BURN_AUDIOS, BURN_CRF_MAX, BURN_CRF_MIN, BURN_PRESETS,
-    BURN_RESOLUTIONS,
+    BurnOptions, DanmakuProfile, ProxyDraft, Settings, BURN_AUDIOS, BURN_CRF_MAX, BURN_CRF_MIN,
+    BURN_PRESETS, BURN_RESOLUTIONS,
 };
 
 use crate::db::Db;
@@ -170,6 +172,9 @@ fn base_defaults() -> Settings {
         record_danmaku_gift: true,
         record_danmaku_super_chat: true,
         record_danmaku_guard: true,
+        proxy_enabled: false,
+        proxy_url: String::new(),
+        proxy_platforms: Vec::new(),
     }
 }
 
@@ -225,11 +230,37 @@ pub fn close_action(db: &Db) -> String {
         .unwrap_or_else(|| CLOSE_TRAY.to_string())
 }
 
-/// 从库里读出设置；缺失或损坏的项回落到默认值。
+/// 后台宽松读取：缺失或损坏的普通项回落到默认值；读库失败时代理保留保守范围，
+/// 不能伪装成关闭，避免后续逻辑把默认值当成有效配置。
 pub fn load(db: &Db) -> Settings {
-    let mut settings = base_defaults();
     // 全部设置一次读出，避免逐键查询时被并发保存切成两半（文档 200-19）。
-    let stored = db.all_settings().unwrap_or_default();
+    match db.all_settings() {
+        Ok(stored) => settings_from_stored(&stored),
+        Err(_) => {
+            let mut settings = base_defaults();
+            settings.media_root = default_media_root().display().to_string();
+            let proxy = crate::proxy::config::storage_error_config();
+            settings.proxy_enabled = proxy.enabled;
+            settings.proxy_url = proxy.url;
+            settings.proxy_platforms = proxy.platforms;
+            settings
+        }
+    }
+}
+
+/// 设置页严格读取：读库失败返回安全错误，绝不展示假关闭的默认设置。
+pub(crate) fn load_strict(db: &Db) -> Result<Settings, AppError> {
+    match db.all_settings() {
+        Ok(stored) => Ok(settings_from_stored(&stored)),
+        Err(err) => {
+            tracing::warn!(error = %err, "读取设置失败");
+            Err(AppError::User("读取设置失败，请稍后重试".into()))
+        }
+    }
+}
+
+fn settings_from_stored(stored: &std::collections::HashMap<String, String>) -> Settings {
+    let mut settings = base_defaults();
     let read = |key: &str| stored.get(key).cloned();
 
     if let Some(value) = read(KEY_RECORD_QN).and_then(|v| v.parse::<u32>().ok()) {
@@ -384,6 +415,11 @@ pub fn load(db: &Db) -> Settings {
         // 只有库中从未保存过媒体目录时才探测默认值；已保存的目录不再触碰文件系统。
         settings.media_root = default_media_root().display().to_string();
     }
+    // 代理三键单独判定，避免和普通设置的默认回落混在一起；损坏原文不会进入 Settings。
+    let proxy = crate::proxy::config::from_stored(stored);
+    settings.proxy_enabled = proxy.enabled;
+    settings.proxy_url = proxy.url;
+    settings.proxy_platforms = proxy.platforms;
     settings
 }
 
@@ -456,6 +492,7 @@ fn validate_reserved_dir(media: &Path, reserved: &Path) -> Result<(), AppError> 
 /// 只把媒体目录写回设置：启动时目录不可用、回落默认目录后用（H2）。
 /// 不走 save()，因为这里已经知道目录能建出来，校验只会重复一次 IO。
 pub fn persist_media_root(db: &Db, path: &str) -> Result<(), AppError> {
+    let _guard = lock_settings_write();
     db.set_setting(KEY_MEDIA_ROOT, path)
 }
 
@@ -493,13 +530,178 @@ pub(crate) fn save_preferences(db: &Db, patch: Preferences) -> Result<Settings, 
     if let Some(enabled) = patch.prevent_sleep {
         values.push((KEY_PREVENT_SLEEP, enabled.to_string()));
     }
+    let _guard = lock_settings_write();
     db.set_settings(&values)?;
     Ok(load(db))
 }
 
-/// 校验并落库；返回纠正过的值（例如数值越界被夹到合法区间），前端据此回填输入框。
-pub fn save(db: &Db, input: &Settings, cache: &Path) -> Result<Settings, AppError> {
-    let mut settings = input.clone();
+static SETTINGS_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn lock_settings_write() -> std::sync::MutexGuard<'static, ()> {
+    SETTINGS_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn lock_proxy_write() -> std::sync::MutexGuard<'static, ()> {
+    crate::proxy::config::WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 启动首次读库失败后等待有效重读；成功发布有效配置后清除。
+static PROXY_STORAGE_REREAD_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// 记录最近一次发布的代理配置；仅 storage 错误需要后续严格重读解除。
+pub(crate) fn note_proxy_config_applied(config: &crate::proxy::config::ProxyConfig) {
+    PROXY_STORAGE_REREAD_PENDING.store(config.is_storage_error(), Ordering::SeqCst);
+}
+
+fn proxy_storage_reread_pending() -> bool {
+    PROXY_STORAGE_REREAD_PENDING.load(Ordering::SeqCst)
+        || crate::proxy::manager().runtime().error.as_deref() == Some("storage")
+}
+
+/// 启动时首次 storage 错误后的成功重读：在 WRITE_LOCK 内重新读取最新配置并同步发布。
+/// 仍读不到库或运行时已有有效配置时不覆盖；正常配置路径不会触发多余 apply。
+pub(crate) fn sync_proxy_after_reread(db: &Db) {
+    if !proxy_storage_reread_pending() {
+        return;
+    }
+    let _guard = lock_proxy_write();
+    if !proxy_storage_reread_pending() {
+        return;
+    }
+    let config = crate::proxy::config::load(db);
+    if config.is_storage_error() {
+        // 读库仍失败：保留现有保守范围或已生效的有效运行时配置。
+        return;
+    }
+    crate::proxy::manager().apply(config.clone());
+    note_proxy_config_applied(&config);
+}
+
+/// 代理字段并发冲突时返回的错误码；前端据此保留草稿并重新读取生效配置。
+pub const PROXY_CONFLICT_CODE: &str = "proxy_conflict";
+
+fn proxy_conflict_error() -> AppError {
+    AppError::Platform {
+        code: PROXY_CONFLICT_CODE,
+        message: "代理设置已被其他操作修改，请重新核对后再保存".into(),
+    }
+}
+
+/// 把前端变更字段名（camelCase、snake_case 或存储键）统一成 snake_case。
+fn normalize_changed_key(raw: &str) -> String {
+    match raw {
+        "network.proxy_enabled" => return "proxy_enabled".into(),
+        "network.proxy_url" => return "proxy_url".into(),
+        "network.proxy_platforms" => return "proxy_platforms".into(),
+        _ => {}
+    }
+    let mut out = String::with_capacity(raw.len() + 4);
+    for ch in raw.trim().chars() {
+        if ch == '-' || ch == ' ' {
+            out.push('_');
+        } else if ch.is_ascii_uppercase() {
+            if !out.is_empty() && !out.ends_with('_') {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// 用 serde_json 同类型合并 changedKeys 里的普通偏好；未列出的字段保留库中最新值。
+/// 代理三键由调用方单独处理，不在此处合并。
+fn merge_changed_settings(
+    latest: &Settings,
+    input: &Settings,
+    changed: &HashSet<String>,
+) -> Result<Settings, AppError> {
+    fn json_kind(value: &serde_json::Value) -> u8 {
+        match value {
+            serde_json::Value::Null => 0,
+            serde_json::Value::Bool(_) => 1,
+            serde_json::Value::Number(_) => 2,
+            serde_json::Value::String(_) => 3,
+            serde_json::Value::Array(_) => 4,
+            serde_json::Value::Object(_) => 5,
+        }
+    }
+    let mut base = serde_json::to_value(latest)
+        .map_err(|err| AppError::Internal(format!("设置序列化失败：{err}")))?;
+    let patch = serde_json::to_value(input)
+        .map_err(|err| AppError::Internal(format!("设置序列化失败：{err}")))?;
+    let (Some(base_obj), Some(patch_obj)) = (base.as_object_mut(), patch.as_object()) else {
+        return Err(AppError::Internal("设置序列化结果不是对象".into()));
+    };
+    for (key, value) in patch_obj {
+        let normalized = normalize_changed_key(key);
+        if matches!(
+            normalized.as_str(),
+            "proxy_enabled" | "proxy_url" | "proxy_platforms"
+        ) {
+            continue;
+        }
+        if !changed.contains(&normalized) {
+            continue;
+        }
+        let Some(existing) = base_obj.get(key) else {
+            continue;
+        };
+        if json_kind(existing) != json_kind(value) {
+            continue;
+        }
+        base_obj.insert(key.clone(), value.clone());
+    }
+    serde_json::from_value(base)
+        .map_err(|err| AppError::Internal(format!("设置反序列化失败：{err}")))
+}
+
+fn validate_proxy_save(
+    enabled: bool,
+    url: &str,
+    platforms: &[String],
+) -> Result<crate::proxy::config::ProxyConfig, AppError> {
+    if enabled {
+        crate::proxy::config::validate(&ProxyDraft {
+            url: url.to_string(),
+            platforms: platforms.to_vec(),
+        })
+        .map_err(AppError::User)
+    } else {
+        // 关闭时只允许空地址或合法地址；非法非空地址明确拒绝，不落库也不静默改成空串。
+        let normalized_url = if url.is_empty() {
+            String::new()
+        } else {
+            crate::proxy::config::normalize(url).map_err(AppError::User)?
+        };
+        let normalized_platforms =
+            crate::proxy::config::normalize_platforms(platforms).map_err(AppError::User)?;
+        Ok(crate::proxy::config::ProxyConfig {
+            enabled: false,
+            url: normalized_url,
+            platforms: normalized_platforms,
+            error: None,
+        })
+    }
+}
+
+struct ProxySavePlan {
+    config: crate::proxy::config::ProxyConfig,
+    values: [(&'static str, String); 3],
+    raw_changed: bool,
+    effective_changed: bool,
+    /// 仅换端点、关闭总开关或全部取消选择时为 true，可在同一事务内清空全部暂停记录。
+    clear_all_blocks: bool,
+}
+
+/// 校验并规范化设置（含创建目录与 ffmpeg 单次校验），不写库。
+fn prepare_save(settings: &mut Settings, cache: &Path) -> Result<(), AppError> {
     settings.default_record_qn = normalize_record_qn(settings.default_record_qn);
     settings.default_view_qn = normalize_view_qn(settings.default_view_qn);
     if !matches!(
@@ -608,8 +810,11 @@ pub fn save(db: &Db, input: &Settings, cache: &Path) -> Result<Settings, AppErro
             .to_string();
     }
 
-    // 一次性事务提交：中途失败不会留下「画质已改、路径没改」的半套设置。
-    let values: Vec<(&str, String)> = vec![
+    Ok(())
+}
+
+fn save_values(settings: &Settings) -> Vec<(&'static str, String)> {
+    vec![
         (KEY_RECORD_QN, settings.default_record_qn.to_string()),
         (KEY_VIEW_QN, settings.default_view_qn.to_string()),
         (
@@ -703,12 +908,154 @@ pub fn save(db: &Db, input: &Settings, cache: &Path) -> Result<Settings, AppErro
             KEY_RECORD_DANMAKU_GUARD,
             settings.record_danmaku_guard.to_string(),
         ),
-    ];
-    db.set_settings(&values)?;
+    ]
+}
+
+/// 校验并落库；返回纠正过的值（例如数值越界被夹到合法区间），前端据此回填输入框。
+///
+/// `changed_keys` 存在时只把列出的字段覆盖到库中最新设置上，未列出的字段保留最新值；
+/// 代理三键只在确有代理改动时写入。`proxy_revision` 是调用方看到的生效配置版本，
+/// 代理字段有实质变化但版本已过期时返回 `proxy_conflict`，不覆盖并发保存的结果。
+pub fn save_update(
+    db: &Db,
+    input: &Settings,
+    cache: &Path,
+    changed_keys: Option<&[String]>,
+    proxy_revision: Option<u32>,
+) -> Result<Settings, AppError> {
+    use crate::proxy::config::{KEY_PROXY_ENABLED, KEY_PROXY_PLATFORMS, KEY_PROXY_URL};
+
+    let _settings_guard = lock_settings_write();
+    // 先确认整份设置可读；读取失败直接中止，禁止用默认值覆盖库中已有设置。
+    let stored = db.all_settings()?;
+    let current_proxy = crate::proxy::config::from_stored(&stored);
+    let latest = settings_from_stored(&stored);
+    let changed_set = changed_keys.map(|keys| {
+        keys.iter()
+            .map(|key| normalize_changed_key(key))
+            .collect::<HashSet<_>>()
+    });
+    let mut merged = match &changed_set {
+        Some(changed) => merge_changed_settings(&latest, input, changed)?,
+        None => input.clone(),
+    };
+    let proxy_key_changed = changed_set.as_ref().is_some_and(|changed| {
+        changed.contains("proxy_enabled")
+            || changed.contains("proxy_url")
+            || changed.contains("proxy_platforms")
+    });
+    let proxy_touched = match &changed_set {
+        Some(_) => proxy_key_changed,
+        None => {
+            input.proxy_enabled != latest.proxy_enabled
+                || input.proxy_url != latest.proxy_url
+                || input.proxy_platforms != latest.proxy_platforms
+        }
+    };
+
+    let mut proxy_plan: Option<ProxySavePlan> = None;
+    if proxy_touched {
+        // 未变更的代理字段取库中最新值，避免旧快照覆盖别处刚保存的地址或勾选。
+        let (enabled, url, platforms) = match &changed_set {
+            Some(changed) => (
+                if changed.contains("proxy_enabled") {
+                    input.proxy_enabled
+                } else {
+                    latest.proxy_enabled
+                },
+                if changed.contains("proxy_url") {
+                    input.proxy_url.clone()
+                } else {
+                    latest.proxy_url.clone()
+                },
+                if changed.contains("proxy_platforms") {
+                    input.proxy_platforms.clone()
+                } else {
+                    latest.proxy_platforms.clone()
+                },
+            ),
+            None => (
+                input.proxy_enabled,
+                input.proxy_url.clone(),
+                input.proxy_platforms.clone(),
+            ),
+        };
+        let new_config = validate_proxy_save(enabled, &url, &platforms)?;
+        let platform_json = serde_json::to_string(&new_config.platforms)
+            .map_err(|err| AppError::Internal(format!("代理平台序列化失败：{err}")))?;
+        let values = [
+            (KEY_PROXY_ENABLED, new_config.enabled.to_string()),
+            (KEY_PROXY_URL, new_config.url.clone()),
+            (KEY_PROXY_PLATFORMS, platform_json),
+        ];
+        let raw_changed = values
+            .iter()
+            .any(|(key, value)| stored.get(*key) != Some(value));
+        let effective_changed = current_proxy.error.is_some() || current_proxy != new_config;
+        if effective_changed {
+            if let Some(base) = proxy_revision {
+                if base != crate::proxy::manager().runtime().config_revision {
+                    return Err(proxy_conflict_error());
+                }
+            }
+        }
+        // 仅换端点、关闭总开关或清空全部选择时清空全部暂停记录；部分取消保留同端点限制。
+        let clear_all_blocks = raw_changed
+            && (current_proxy.url != new_config.url
+                || (current_proxy.enabled && !new_config.enabled)
+                || new_config.platforms.is_empty());
+        merged.proxy_enabled = new_config.enabled;
+        merged.proxy_url = new_config.url.clone();
+        merged.proxy_platforms = new_config.platforms.clone();
+        proxy_plan = Some(ProxySavePlan {
+            config: new_config,
+            values,
+            raw_changed,
+            effective_changed,
+            clear_all_blocks,
+        });
+    } else {
+        merged.proxy_enabled = latest.proxy_enabled;
+        merged.proxy_url = latest.proxy_url.clone();
+        merged.proxy_platforms = latest.proxy_platforms.clone();
+    }
+
+    prepare_save(&mut merged, cache)?;
+    let mut values = save_values(&merged);
+    if let Some(plan) = &proxy_plan {
+        if plan.raw_changed {
+            for (key, value) in &plan.values {
+                values.push((*key, value.clone()));
+            }
+        }
+    }
+    if let Some(plan) = &proxy_plan {
+        // 与 代理暂停记录持久化共用写锁：事务提交和快照发布之间不允许穿插旧记录。
+        let _proxy_guard = lock_proxy_write();
+        if plan.effective_changed {
+            if let Some(base) = proxy_revision {
+                if base != crate::proxy::manager().runtime().config_revision {
+                    return Err(proxy_conflict_error());
+                }
+            }
+        }
+        db.set_settings_with_proxy_reset(&values, plan.clear_all_blocks)?;
+        // 提交成功后才同步发布；写入失败不会走到这里，旧快照继续生效。
+        crate::proxy::manager().apply(plan.config.clone());
+        note_proxy_config_applied(&plan.config);
+    } else {
+        // 只改普通偏好：不触碰代理三键、暂停记录与生效版本。
+        db.set_settings(&values)?;
+    }
     // 阈值调小后立刻生效，不用等下次录制收尾。
     crate::retention::enforce_with_thumbnails(db, Some(&cache.join("thumbs")));
     crate::retention::enforce_tasks(db);
-    Ok(settings)
+    Ok(merged)
+}
+
+#[cfg(test)]
+pub fn save(db: &Db, input: &Settings, cache: &Path) -> Result<Settings, AppError> {
+    save_update(db, input, cache, None, None)
 }
 
 /// 把设置里的 ffmpeg 路径灌给全局解析器；空串恢复自动检测。
@@ -1454,5 +1801,340 @@ mod tests {
         assert_eq!(close_action(&db), CLOSE_QUIT);
         db.set_setting(KEY_CLOSE_ACTION, "invalid").unwrap();
         assert_eq!(close_action(&db), CLOSE_TRAY);
+    }
+
+    fn proxy_test_env(tag: &str) -> (tempfile::TempDir, Db, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join(format!("{tag}.db"))).unwrap();
+        let cache = dir.path().join("cache");
+        let media = dir.path().join("media");
+        save(
+            &db,
+            &Settings {
+                media_root: media.display().to_string(),
+                ..defaults()
+            },
+            &cache,
+        )
+        .unwrap();
+        (dir, db, cache)
+    }
+
+    fn changed(keys: &[&str]) -> Vec<String> {
+        keys.iter().map(|key| (*key).to_string()).collect()
+    }
+
+    static PROXY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_proxy_tests() -> std::sync::MutexGuard<'static, ()> {
+        PROXY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[test]
+    fn merge_changed_keys_keeps_latest_and_proxy_only_updates_when_changed() {
+        let _test = lock_proxy_tests();
+        let (_dir, db, cache) = proxy_test_env("settings-merge");
+        let patch: Preferences =
+            serde_json::from_value(serde_json::json!({"theme":"dark"})).unwrap();
+        save_preferences(&db, patch).unwrap();
+
+        let mut stale = load(&db);
+        stale.theme = "light".into();
+        stale.language = "en-US".into();
+        stale.record_codec = "h265".into();
+        let saved = save_update(
+            &db,
+            &stale,
+            &cache,
+            Some(&changed(&["language", "recordCodec"])),
+            None,
+        )
+        .unwrap();
+        assert_eq!(saved.theme, "dark", "未列出的并发偏好保留最新值");
+        assert_eq!(saved.language, "en-US");
+        assert_eq!(saved.record_codec, "h265");
+        assert_eq!(load(&db).theme, "dark");
+
+        let mut draft = load(&db);
+        draft.proxy_enabled = true;
+        draft.proxy_url = "HTTP://127.0.0.1:7890/".into();
+        draft.proxy_platforms = vec!["douyu".into(), "bilibili".into()];
+        let saved = save_update(
+            &db,
+            &draft,
+            &cache,
+            Some(&changed(&["proxyEnabled", "proxyUrl", "proxyPlatforms"])),
+            None,
+        )
+        .unwrap();
+        assert!(saved.proxy_enabled);
+        assert_eq!(saved.proxy_url, "http://127.0.0.1:7890");
+        assert_eq!(saved.proxy_platforms, vec!["bilibili", "douyu"]);
+
+        db.set_proxy_blocks("keep").unwrap();
+        let mut stale = load(&db);
+        stale.theme = "system".into();
+        stale.proxy_enabled = false;
+        stale.proxy_url = "http://127.0.0.1:9999".into();
+        stale.proxy_platforms = vec![];
+        let saved = save_update(&db, &stale, &cache, Some(&changed(&["theme"])), None).unwrap();
+        assert!(saved.proxy_enabled, "无关偏好不得覆盖代理三键");
+        assert_eq!(saved.proxy_url, "http://127.0.0.1:7890");
+        assert_eq!(saved.proxy_platforms, vec!["bilibili", "douyu"]);
+        assert_eq!(db.proxy_blocks().unwrap().as_deref(), Some("keep"));
+    }
+
+    #[test]
+    fn proxy_block_reset_only_clears_all_on_endpoint_disable_or_empty_scope() {
+        use crate::proxy::config::KEY_PROXY_URL;
+        let _test = lock_proxy_tests();
+        let (_dir, db, cache) = proxy_test_env("settings-block-scope");
+        let mut s = load(&db);
+        s.proxy_enabled = true;
+        s.proxy_url = "http://127.0.0.1:7890".into();
+        s.proxy_platforms = vec!["bilibili".into(), "douyu".into()];
+        save_update(
+            &db,
+            &s,
+            &cache,
+            Some(&changed(&["proxyEnabled", "proxyUrl", "proxyPlatforms"])),
+            None,
+        )
+        .unwrap();
+
+        db.set_proxy_blocks("keep").unwrap();
+        let mut s = load(&db);
+        s.proxy_platforms = vec!["bilibili".into()];
+        save_update(&db, &s, &cache, Some(&changed(&["proxyPlatforms"])), None).unwrap();
+        assert_eq!(
+            db.proxy_blocks().unwrap().as_deref(),
+            Some("keep"),
+            "部分取消不能清空全部暂停记录"
+        );
+
+        let mut s = load(&db);
+        s.proxy_url = "http://127.0.0.1:7891".into();
+        save_update(&db, &s, &cache, Some(&changed(&["proxyUrl"])), None).unwrap();
+        assert_eq!(db.proxy_blocks().unwrap(), None, "换端点清空全部记录");
+        assert_eq!(
+            db.get_setting(KEY_PROXY_URL).unwrap().as_deref(),
+            Some("http://127.0.0.1:7891")
+        );
+
+        db.set_proxy_blocks("keep2").unwrap();
+        let mut s = load(&db);
+        s.proxy_enabled = false;
+        save_update(&db, &s, &cache, Some(&changed(&["proxyEnabled"])), None).unwrap();
+        assert_eq!(db.proxy_blocks().unwrap(), None, "关总开关清空全部记录");
+
+        let mut s = load(&db);
+        s.proxy_enabled = true;
+        save_update(&db, &s, &cache, Some(&changed(&["proxyEnabled"])), None).unwrap();
+        db.set_proxy_blocks("keep3").unwrap();
+        let mut s = load(&db);
+        s.proxy_platforms = vec![];
+        save_update(&db, &s, &cache, Some(&changed(&["proxyPlatforms"])), None).unwrap();
+        assert_eq!(db.proxy_blocks().unwrap(), None, "全部取消选择清空全部记录");
+    }
+
+    #[test]
+    fn disabled_invalid_non_empty_url_is_rejected_without_replacing_stored_value() {
+        use crate::proxy::config::{KEY_PROXY_ENABLED, KEY_PROXY_PLATFORMS, KEY_PROXY_URL};
+        let _test = lock_proxy_tests();
+        let (_dir, db, cache) = proxy_test_env("settings-disabled-url");
+        db.set_setting(KEY_PROXY_ENABLED, "false").unwrap();
+        db.set_setting(KEY_PROXY_URL, "http://127.0.0.1:7890")
+            .unwrap();
+        db.set_setting(KEY_PROXY_PLATFORMS, r#"["bilibili"]"#)
+            .unwrap();
+        db.set_proxy_blocks("keep").unwrap();
+
+        let mut draft = load(&db);
+        assert!(!draft.proxy_enabled);
+        assert_eq!(draft.proxy_url, "http://127.0.0.1:7890");
+        draft.proxy_url = "http://user:secret@proxy.example.com:0".into();
+        draft.theme = "dark".into();
+        let err = save_update(
+            &db,
+            &draft,
+            &cache,
+            Some(&changed(&["proxyUrl", "theme"])),
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(&err, AppError::User(_)));
+        assert!(!err.to_string().contains("secret"), "错误不得回显原文");
+        assert_eq!(
+            db.get_setting(KEY_PROXY_URL).unwrap().as_deref(),
+            Some("http://127.0.0.1:7890"),
+            "非法地址不得落库或覆盖原地址"
+        );
+        assert_eq!(db.get_setting(KEY_THEME).unwrap().as_deref(), Some("light"));
+        assert_eq!(db.proxy_blocks().unwrap().as_deref(), Some("keep"));
+
+        let mut draft = load(&db);
+        draft.proxy_url = String::new();
+        save_update(&db, &draft, &cache, Some(&changed(&["proxyUrl"])), None).unwrap();
+        assert_eq!(db.get_setting(KEY_PROXY_URL).unwrap().as_deref(), Some(""));
+    }
+
+    #[test]
+    fn save_aborts_when_settings_table_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("settings-read-fail.db")).unwrap();
+        db.set_setting(KEY_THEME, "dark").unwrap();
+        db.set_proxy_blocks("keep").unwrap();
+        db.exec_batch_for_test("ALTER TABLE app_setting RENAME TO app_setting_offline;")
+            .unwrap();
+        let cache = dir.path().join("cache");
+        let media = dir.path().join("media");
+        let result = save_update(
+            &db,
+            &Settings {
+                media_root: media.display().to_string(),
+                ..defaults()
+            },
+            &cache,
+            None,
+            None,
+        );
+        assert!(result.is_err(), "读取失败必须中止保存");
+        db.exec_batch_for_test("ALTER TABLE app_setting_offline RENAME TO app_setting;")
+            .unwrap();
+        assert_eq!(db.get_setting(KEY_THEME).unwrap().as_deref(), Some("dark"));
+        assert_eq!(db.proxy_blocks().unwrap().as_deref(), Some("keep"));
+    }
+
+    #[test]
+    fn proxy_revision_conflict_rejects_stale_change_and_keeps_old_state() {
+        use crate::proxy::config::KEY_PROXY_URL;
+        let _test = lock_proxy_tests();
+        let (_dir, db, cache) = proxy_test_env("settings-proxy-conflict");
+        let mut s = load(&db);
+        s.proxy_enabled = true;
+        s.proxy_url = "http://127.0.0.1:7890".into();
+        s.proxy_platforms = vec!["bilibili".into()];
+        save_update(
+            &db,
+            &s,
+            &cache,
+            Some(&changed(&["proxyEnabled", "proxyUrl", "proxyPlatforms"])),
+            None,
+        )
+        .unwrap();
+        db.set_proxy_blocks("keep").unwrap();
+
+        let mut stale = load(&db);
+        stale.proxy_url = "http://127.0.0.1:7891".into();
+        stale.theme = "dark".into();
+        let err = save_update(
+            &db,
+            &stale,
+            &cache,
+            Some(&changed(&["proxyUrl", "theme"])),
+            Some(u32::MAX),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            &err,
+            AppError::Platform { code, .. } if *code == PROXY_CONFLICT_CODE
+        ));
+        assert_eq!(
+            db.get_setting(KEY_PROXY_URL).unwrap().as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(db.proxy_blocks().unwrap().as_deref(), Some("keep"));
+        assert_eq!(db.get_setting(KEY_THEME).unwrap().as_deref(), Some("light"));
+    }
+
+    #[test]
+    fn strict_load_rejects_db_failure_and_background_load_keeps_conservative_proxy() {
+        use crate::proxy::config::{KEY_PROXY_ENABLED, KEY_PROXY_PLATFORMS, KEY_PROXY_URL};
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("settings-strict.db")).unwrap();
+        db.set_setting(KEY_PROXY_ENABLED, "true").unwrap();
+        db.set_setting(KEY_PROXY_URL, "http://127.0.0.1:7890")
+            .unwrap();
+        db.set_setting(KEY_PROXY_PLATFORMS, r#"["bilibili"]"#)
+            .unwrap();
+        db.exec_batch_for_test("ALTER TABLE app_setting RENAME TO app_setting_offline;")
+            .unwrap();
+
+        let err = load_strict(&db).expect_err("读库失败不能返回默认设置");
+        let message = err.to_string();
+        assert!(message.contains("读取设置失败"));
+        assert!(!message.contains("app_setting"), "错误不能泄漏底层细节");
+        assert!(!message.contains("no such table"));
+
+        let background = load(&db);
+        assert!(background.proxy_enabled, "后台读取失败不能伪装成关闭");
+        assert_eq!(background.proxy_url, "");
+        assert_eq!(
+            background.proxy_platforms,
+            crate::proxy::config::known_platforms()
+        );
+
+        db.exec_batch_for_test("ALTER TABLE app_setting_offline RENAME TO app_setting;")
+            .unwrap();
+        let loaded = load_strict(&db).expect("恢复后可读");
+        assert!(loaded.proxy_enabled);
+        assert_eq!(loaded.proxy_url, "http://127.0.0.1:7890");
+        assert_eq!(loaded.proxy_platforms, vec!["bilibili"]);
+    }
+
+    #[test]
+    fn startup_storage_reread_applies_valid_config_and_keeps_effective_runtime() {
+        use crate::proxy::config::{KEY_PROXY_ENABLED, KEY_PROXY_PLATFORMS, KEY_PROXY_URL};
+        let _test = lock_proxy_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("settings-reread.db")).unwrap();
+        db.set_setting(KEY_PROXY_ENABLED, "true").unwrap();
+        db.set_setting(KEY_PROXY_URL, "http://127.0.0.1:7890")
+            .unwrap();
+        db.set_setting(KEY_PROXY_PLATFORMS, r#"["bilibili"]"#)
+            .unwrap();
+        db.set_proxy_blocks("keep").unwrap();
+
+        // 模拟启动时首次读库失败。
+        db.exec_batch_for_test("ALTER TABLE app_setting RENAME TO app_setting_offline;")
+            .unwrap();
+        let storage = crate::proxy::config::load(&db);
+        assert!(storage.is_storage_error());
+        crate::proxy::manager().apply(storage.clone());
+        note_proxy_config_applied(&storage);
+
+        // 仍然读不到：保留保守范围，不伪装关闭。
+        sync_proxy_after_reread(&db);
+        let runtime = crate::proxy::manager().runtime();
+        assert_eq!(runtime.error.as_deref(), Some("storage"));
+        assert!(runtime.enabled);
+        assert_eq!(runtime.platforms, crate::proxy::config::known_platforms());
+
+        // 成功重读：同步发布有效配置并清除 storage 错误。
+        db.exec_batch_for_test("ALTER TABLE app_setting_offline RENAME TO app_setting;")
+            .unwrap();
+        sync_proxy_after_reread(&db);
+        let runtime = crate::proxy::manager().runtime();
+        assert_eq!(runtime.error, None);
+        assert!(runtime.enabled);
+        assert_eq!(runtime.platforms, vec!["bilibili"]);
+        assert_eq!(db.proxy_blocks().unwrap().as_deref(), Some("keep"));
+        assert!(!PROXY_STORAGE_REREAD_PENDING.load(Ordering::SeqCst));
+
+        // 运行时已有有效配置时，后续重读失败不得用 storage 覆盖。
+        PROXY_STORAGE_REREAD_PENDING.store(true, Ordering::SeqCst);
+        db.exec_batch_for_test("ALTER TABLE app_setting RENAME TO app_setting_offline;")
+            .unwrap();
+        sync_proxy_after_reread(&db);
+        let runtime = crate::proxy::manager().runtime();
+        assert_eq!(runtime.error, None);
+        assert!(runtime.enabled);
+        assert_eq!(runtime.platforms, vec!["bilibili"]);
+        db.exec_batch_for_test("ALTER TABLE app_setting_offline RENAME TO app_setting;")
+            .unwrap();
+        sync_proxy_after_reread(&db);
+        assert!(!PROXY_STORAGE_REREAD_PENDING.load(Ordering::SeqCst));
     }
 }

@@ -6,7 +6,7 @@ import {
   exitDocumentFullscreen,
   resolveFullscreenEscapeAction,
 } from "../../lib/fullscreenCompat";
-import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { createPortal } from "react-dom";
 import EmptyArt from "../../components/ui/EmptyArt";
@@ -68,8 +68,99 @@ import { runViewTransition, saveWatchLayout, whenViewsIdle, whenWatchLayoutSaved
 import { useWatchPrefs } from "../../lib/watchPrefs";
 import { patchRoomView } from "../monitor/roomViewPatch";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { listen } from "@tauri-apps/api/event";
+import { invoke } from "../../lib/invoke";
+import { isProxyError } from "../../lib/appNoticeFormat";
+import { usePlatformImage } from "../../lib/platformImage";
 
 const MAX_SLOTS = 4;
+
+/** 远端头像统一经 platformImage 解析；未解析/失败/过期只显示占位，不回填远端地址。 */
+function RemoteAvatar({
+  platform,
+  url,
+  className,
+  fallback = null,
+}: {
+  platform: string;
+  url: string | null | undefined;
+  className: string;
+  fallback?: ReactNode;
+}) {
+  const src = usePlatformImage(platform, url);
+  const [failed, setFailed] = useState<string | null>(null);
+  if (!src || failed === src) return <>{fallback}</>;
+  return (
+    <img
+      src={src}
+      alt=""
+      referrerPolicy="no-referrer"
+      className={className}
+      onError={() => setFailed(src)}
+    />
+  );
+}
+
+type DanmakuConnectionStatus =
+  | "connected"
+  | "connecting"
+  | "disconnected"
+  | "proxy_config"
+  | "proxy_restricted"
+  | "proxy_unavailable";
+
+const DANMAKU_FAULT_KEYS: Record<string, string> = {
+  disconnected: "watch.danmakuStatus.disconnected",
+  proxy_config: "watch.danmakuStatus.proxyConfig",
+  proxy_restricted: "watch.danmakuStatus.proxyRestricted",
+  proxy_unavailable: "watch.danmakuStatus.proxyUnavailable",
+};
+
+/** 观看弹幕连接状态：先订阅失效事件再取快照，只查询当前房间，失败静默走占位。 */
+function useDanmakuConnection(roomId: string, enabled: boolean): DanmakuConnectionStatus | null {
+  const [status, setStatus] = useState<DanmakuConnectionStatus | null>(null);
+  useEffect(() => {
+    if (!enabled || !roomId || !isTauri()) {
+      setStatus(null);
+      return;
+    }
+    let alive = true;
+    let disposed = false;
+    let seq = 0;
+    let off: (() => void) | null = null;
+    setStatus(null);
+    const read = () => {
+      const id = ++seq;
+      void invoke<string>("danmaku_connection_status", { roomId })
+        .then((next) => {
+          if (alive && id === seq) setStatus(next as DanmakuConnectionStatus);
+        })
+        .catch(() => {
+          if (alive && id === seq) setStatus(null);
+        });
+    };
+    void listen("danmaku://connection", () => {
+      if (alive) read();
+    })
+      .then((unlisten) => {
+        if (disposed) unlisten();
+        else {
+          off = unlisten;
+          read();
+        }
+      })
+      .catch(() => {
+        if (!disposed) read();
+      });
+    return () => {
+      alive = false;
+      disposed = true;
+      seq += 1;
+      off?.();
+    };
+  }, [roomId, enabled]);
+  return status;
+}
 
 export type WatchSeed = { ids: string[]; nonce: number; kind?: LayoutKind };
 
@@ -188,7 +279,7 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
     } catch (err) {
       if (!loadErrorShown.current) {
         loadErrorShown.current = true;
-        notify.error(err);
+        if (!isProxyError(err)) notify.error(err);
       }
     }
   }, [notify]);
@@ -204,7 +295,7 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
         if (disposed) off();
         else listeners.push(off);
       } catch (err) {
-        if (!disposed) notify.error(err);
+        if (!disposed && !isProxyError(err)) notify.error(err);
       }
     };
 
@@ -282,13 +373,13 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
       onError: (stage, err) => {
         if (!disposed) {
           console.warn(`watch mount ${stage} unavailable`, err);
-          notify.error(err);
+          if (!isProxyError(err)) notify.error(err);
         }
       },
     });
     void mount.ready.catch((err) => {
       if (disposed) return;
-      notify.error(err);
+      if (!isProxyError(err)) notify.error(err);
       // 启动同步失败时保持禁止持久化，避免 500ms 防抖把空布局写库覆盖历史分屏。
       persistOk.current = false;
       setBooted(true);
@@ -448,7 +539,7 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
       setPanelOpen(false);
       await load();
     } catch (err) {
-      if (!disposed()) notify.error(err);
+      if (!disposed() && !isProxyError(err)) notify.error(err);
     } finally {
       if (!disposed()) setBusy(false);
     }
@@ -502,7 +593,7 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
         await load();
       });
     } catch (err) {
-      notify.error(err);
+      if (!isProxyError(err)) notify.error(err);
     } finally {
       setBusy(false);
     }
@@ -526,7 +617,7 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
         await load();
       });
     } catch (err) {
-      notify.error(err);
+      if (!isProxyError(err)) notify.error(err);
     }
   }
 
@@ -534,7 +625,7 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
     try {
       await viewSetQuality(slot, qn);
     } catch (err) {
-      notify.error(err);
+      if (!isProxyError(err)) notify.error(err);
     }
   }
 
@@ -542,7 +633,7 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
     try {
       await viewSetLine(slot, line);
     } catch (err) {
-      notify.error(err);
+      if (!isProxyError(err)) notify.error(err);
     }
   }
 
@@ -551,7 +642,7 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
       await viewRetry(slot);
       return true;
     } catch (err) {
-      notify.error(err);
+      if (!isProxyError(err)) notify.error(err);
       return false;
     }
   }
@@ -571,7 +662,7 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
         await load();
       });
     } catch (err) {
-      if (mountedRef.current) notify.error(err);
+      if (mountedRef.current && !isProxyError(err)) notify.error(err);
     } finally {
       if (mountedRef.current) setBusy(false);
     }
@@ -590,7 +681,7 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
         }
       });
     } catch (err) {
-      if (mountedRef.current) notify.error(err);
+      if (mountedRef.current && !isProxyError(err)) notify.error(err);
     }
   }
 
@@ -935,18 +1026,16 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
                               title={view.room.title || view.room.hostName}
                               className="focus-ring group flex w-full items-center gap-2.5 rounded-card px-2 py-2 text-left transition-colors hover:bg-raised"
                             >
-                              {view.room.avatarUrl ? (
-                                <img
-                                  src={view.room.avatarUrl}
-                                  alt=""
-                                  referrerPolicy="no-referrer"
-                                  className="h-7 w-7 shrink-0 rounded-full bg-raised object-cover ring-1 ring-line"
-                                />
-                              ) : (
-                                <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-raised text-meta font-medium text-muted">
-                                  {(view.room.hostName || view.room.title || "?").slice(0, 1).toUpperCase()}
-                                </span>
-                              )}
+                              <RemoteAvatar
+                                platform={view.room.platform}
+                                url={view.room.avatarUrl}
+                                className="h-7 w-7 shrink-0 rounded-full bg-raised object-cover ring-1 ring-line"
+                                fallback={
+                                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-raised text-meta font-medium text-muted">
+                                    {(view.room.hostName || view.room.title || "?").slice(0, 1).toUpperCase()}
+                                  </span>
+                                }
+                              />
                               <span className="min-w-0 flex-1">
                                 <span className="block truncate text-caption font-medium text-ink">
                                   {view.room.title || view.room.hostName}
@@ -1103,18 +1192,16 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
                         title={view.room.title || view.room.hostName}
                         className="group flex cursor-pointer items-center gap-2.5 rounded-card px-2.5 py-2 transition-colors hover:bg-raised"
                       >
-                        {view.room.avatarUrl ? (
-                          <img
-                            src={view.room.avatarUrl}
-                            alt=""
-                            referrerPolicy="no-referrer"
-                            className="h-7 w-7 shrink-0 rounded-full bg-raised object-cover ring-1 ring-line"
-                          />
-                        ) : (
-                          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-raised text-meta font-medium text-muted">
-                            {(view.room.hostName || view.room.title || "?").slice(0, 1).toUpperCase()}
-                          </span>
-                        )}
+                        <RemoteAvatar
+                          platform={view.room.platform}
+                          url={view.room.avatarUrl}
+                          className="h-7 w-7 shrink-0 rounded-full bg-raised object-cover ring-1 ring-line"
+                          fallback={
+                            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-raised text-meta font-medium text-muted">
+                              {(view.room.hostName || view.room.title || "?").slice(0, 1).toUpperCase()}
+                            </span>
+                          }
+                        />
                         <div className="min-w-0 flex-1">
                           <div className="truncate text-body font-medium leading-4 text-ink">
                             {view.room.title || view.room.hostName}
@@ -1229,19 +1316,15 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
           className="focus-ring group flex min-h-0 w-full flex-1 flex-col items-center gap-1 px-1.5 py-2 text-muted hover:text-ink"
         >
           <span className="flex min-h-0 w-full flex-1 flex-col items-center gap-1.5 overflow-hidden pt-0.5">
-            {candidates.map((view) =>
-              view.room.avatarUrl ? (
-                <img
-                  key={view.room.id}
-                  src={view.room.avatarUrl}
-                  alt=""
-                  referrerPolicy="no-referrer"
-                  className="h-7 w-7 shrink-0 rounded-full bg-raised object-cover ring-2 ring-surface"
-                />
-              ) : (
-                <span key={view.room.id} className="h-7 w-7 shrink-0 rounded-full bg-raised ring-2 ring-surface" />
-              ),
-            )}
+            {candidates.map((view) => (
+              <RemoteAvatar
+                key={view.room.id}
+                platform={view.room.platform}
+                url={view.room.avatarUrl}
+                className="h-7 w-7 shrink-0 rounded-full bg-raised object-cover ring-2 ring-surface"
+                fallback={<span className="h-7 w-7 shrink-0 rounded-full bg-raised ring-2 ring-surface" />}
+              />
+            ))}
           </span>
           <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-ctl border border-line text-faint transition-colors group-hover:border-line-strong group-hover:bg-raised group-hover:text-ink">
             <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden>
@@ -1421,6 +1504,9 @@ function SlotCell({
   onDragStart,
 }: CellProps) {
   const { t } = useTranslation();
+  const danmakuConnection = useDanmakuConnection(session.roomId, danmaku);
+  const danmakuFaultKey =
+    danmaku && danmakuConnection ? (DANMAKU_FAULT_KEYS[danmakuConnection] ?? null) : null;
   const [fatal, setFatal] = useState<string | null>(null);
   // 点击重试清掉 fatal 后等待后端切掉旧失效 URL，避免瞬间重挂旧 URL 再次 404。
   const [retryingUrl, setRetryingUrl] = useState<string | null>(null);
@@ -1547,6 +1633,25 @@ function SlotCell({
     });
   };
   const waitingForRetry = retryingUrl !== null && session.url === retryingUrl;
+  // 仅展示结构化状态：修复类等待不自动轮询，由用户修复后重试或后端唤醒。
+  const waitingReason = session.waitingReason ?? "";
+  const repairWaiting =
+    waitingReason === "proxy_repair" ||
+    waitingReason === "repair" ||
+    waitingReason === "proxy_config" ||
+    waitingReason === "proxy_restricted";
+  const networkWaiting =
+    waitingReason === "network_wait" ||
+    waitingReason === "network" ||
+    waitingReason === "proxy_unavailable";
+  const proxyErrorLabel =
+    session.errorCode && session.errorCode.startsWith("proxy_")
+      ? t("proxy.codes." + session.errorCode, { defaultValue: session.error ?? session.errorCode })
+      : null;
+  const errorDetail = fatal ?? proxyErrorLabel ?? session.error;
+  const terminalRepair =
+    session.status === "error" &&
+    (session.errorCode === "proxy_config" || session.errorCode === "proxy_restricted" || repairWaiting);
 
   return (
     <section
@@ -1575,16 +1680,12 @@ function SlotCell({
             <circle cx="4.5" cy="10" r="1" />
           </svg>
         </span>
-        {room?.avatarUrl ? (
-          <img
-            src={room.avatarUrl}
-            alt=""
-            referrerPolicy="no-referrer"
-            className="h-5 w-5 shrink-0 rounded-full object-cover ring-1 ring-white/20"
-          />
-        ) : (
-          <span className="h-5 w-5 shrink-0 rounded-full bg-white/15" />
-        )}
+        <RemoteAvatar
+          platform={room?.platform ?? ""}
+          url={room?.avatarUrl}
+          className="h-5 w-5 shrink-0 rounded-full object-cover ring-1 ring-white/20"
+          fallback={<span className="h-5 w-5 shrink-0 rounded-full bg-white/15" />}
+        />
         <div className="pointer-events-auto min-w-0 flex-1 leading-tight">
           <div className="truncate text-caption font-medium text-white/90 [text-shadow:0_1px_2px_rgba(0,0,0,0.5)]">
             {room?.title ?? t("watch.unknownRoom")}
@@ -1654,10 +1755,15 @@ function SlotCell({
           <div className="flex h-full flex-col items-center justify-center gap-2 px-4 text-center">
             {session.status === "error" || fatal ? (
               <>
-                <span className="text-body text-rec">{t("watch.status.error")}</span>
-                <span className="max-w-full break-all font-mono text-meta text-white/40">
-                  {fatal ?? session.error}
+                <span className="text-body text-rec">
+                  {terminalRepair && !fatal ? t("watch.status.repairRequired") : t("watch.status.error")}
                 </span>
+                {errorDetail ? (
+                  <span className="max-w-full break-all text-meta text-white/40">{errorDetail}</span>
+                ) : null}
+                {terminalRepair && !fatal ? (
+                  <span className="max-w-full text-caption text-white/55">{t("watch.status.repairHint")}</span>
+                ) : null}
                 <Button
                   size="sm"
                   variant="secondary"
@@ -1666,23 +1772,51 @@ function SlotCell({
                   {t("watch.retry")}
                 </Button>
               </>
+            ) : repairWaiting ? (
+              <>
+                <span className="text-body text-warn">{t("watch.status.waitingRepair")}</span>
+                {errorDetail ? (
+                  <span className="max-w-full break-all text-meta text-white/40">{errorDetail}</span>
+                ) : null}
+                <span className="max-w-full text-caption text-white/55">{t("watch.status.repairHint")}</span>
+                <Button size="sm" variant="secondary" onClick={triggerRetry}>
+                  {t("watch.retry")}
+                </Button>
+              </>
             ) : (
               <>
                 <span className="h-4 w-4 animate-spin rounded-full border-2 border-white/20 border-t-accent" />
                 <span className="text-caption text-white/60">
-                  {session.status === "reconnecting"
-                    ? retryIn && retryIn > 0
-                      ? t("watch.status.retryIn", { n: retryIn })
-                      : t("watch.status.reconnecting")
-                    : t("watch.status.starting")}
+                  {networkWaiting
+                    ? t("watch.status.waitingNetwork")
+                    : session.status === "reconnecting"
+                      ? retryIn && retryIn > 0
+                        ? t("watch.status.retryIn", { n: retryIn })
+                        : t("watch.status.reconnecting")
+                      : t("watch.status.starting")}
                 </span>
-                {session.error ? (
-                  <span className="max-w-full break-all font-mono text-meta text-white/35">{session.error}</span>
+                {networkWaiting && retryIn && retryIn > 0 ? (
+                  <span className="text-meta tabular-nums text-white/45">
+                    {t("watch.status.retryIn", { n: retryIn })}
+                  </span>
+                ) : null}
+                {errorDetail ? (
+                  <span className="max-w-full break-all text-meta text-white/35">{errorDetail}</span>
                 ) : null}
               </>
             )}
           </div>
         )}
+        {danmakuFaultKey ? (
+          <div
+            role="status"
+            title={t(danmakuFaultKey)}
+            className="pointer-events-none absolute bottom-2 left-2 z-10 flex max-w-[calc(100%-16px)] items-center gap-1.5 rounded-badge bg-black/65 px-2 py-1 text-meta text-white/85 backdrop-blur-[2px]"
+          >
+            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn" />
+            <span className="truncate">{t(danmakuFaultKey)}</span>
+          </div>
+        ) : null}
       </div>
     </section>
   );

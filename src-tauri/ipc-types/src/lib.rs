@@ -155,6 +155,23 @@ pub struct RecordingInfo {
     #[ts(type = "number")]
     pub target_qn: u32,
     pub target_quality: String,
+    /// 录制阶段：starting | recording | waiting_network | finalizing 等
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub waiting_reason: Option<String>,
+    /// 进入等待的 Unix 毫秒
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub waiting_since_ms: Option<i64>,
+    /// 等待截止的 Unix 毫秒
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub deadline_ms: Option<i64>,
+    /// 已写入的媒体时长（毫秒）
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub media_duration_ms: Option<i64>,
 }
 
 /// 单个房间的录制历史汇总；详情抽屉的合计/可合并数不依赖分页结果。
@@ -446,7 +463,8 @@ pub struct RecordSession {
     pub ended_at: Option<i64>,
     /// recording | finished | failed | aborted
     pub status: String,
-    /// stream_ended | stopped | error | app_exit
+    /// stream_ended 表示已确认下播，stream_interrupted 表示中断且未确认下播。
+    /// 其他常见值包括 stopped、error、app_exit、network_wait_timeout、proxy_repair_timeout。
     pub reason: Option<String>,
     pub file_path: Option<String>,
     #[ts(type = "number")]
@@ -534,7 +552,7 @@ pub struct PostProgress {
 /// quality_fallback（所选画质不可用，已降档开录）、view_failed（观看槽位放弃重连）、
 /// credential_expired（登录态复验失败）。
 /// 非录制类的 room_id 为空串，host_name 放房间名或账号名。
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../../src/lib/bindings/")]
 pub struct AppNotice {
@@ -544,6 +562,17 @@ pub struct AppNotice {
     pub detail: Option<String>,
     /// 单房间通知关闭时为 true；前端据此静默本条通知。
     pub suppress: bool,
+    /// 代理双路故障归并事件 ID（仅 proxy_unavailable 汇总使用）
+    #[serde(default)]
+    pub incident_id: Option<String>,
+    #[serde(default)]
+    pub platforms: Option<Vec<String>>,
+    #[serde(default)]
+    pub purposes: Option<Vec<String>>,
+    #[serde(default)]
+    pub waiting_count: Option<u32>,
+    #[serde(default)]
+    pub code: Option<String>,
 }
 
 /// 观看槽位快照：每个槽位一条独立的转封装管道。
@@ -572,6 +601,10 @@ pub struct ViewSlotInfo {
     /// 断线重连的锚点（epoch 毫秒）；None 表示当前不在等待重连
     #[ts(type = "number | null")]
     pub retry_at: Option<i64>,
+    #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
+    pub waiting_reason: Option<String>,
 }
 
 /// 一条可用线路（来自取流结果的分组），用于手动指定录制线路。
@@ -1031,6 +1064,77 @@ pub struct Settings {
     pub record_danmaku_super_chat: bool,
     /// 录像弹幕是否保存舰长开通（B 站）
     pub record_danmaku_guard: bool,
+    /// 分平台代理总开关（默认关闭）
+    pub proxy_enabled: bool,
+    /// 规范化后的代理地址（无凭据、保留显式端口）
+    pub proxy_url: String,
+    /// 启用代理的平台 ID 列表（排序去重）
+    pub proxy_platforms: Vec<String>,
+}
+
+/// 代理草稿：测试连接或保存前由前端提交的地址与平台，不改动生效配置。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../src/lib/bindings/")]
+pub struct ProxyDraft {
+    pub url: String,
+    pub platforms: Vec<String>,
+}
+
+/// 代理测试的单项结果；platform 为空串表示只检查代理地址本身。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../src/lib/bindings/")]
+pub struct ProxyTestResult {
+    pub platform: String,
+    pub ok: bool,
+    #[ts(type = "number")]
+    pub elapsed_ms: u32,
+    pub stage: String,
+    pub code: Option<String>,
+    #[ts(type = "number | null")]
+    pub status: Option<u16>,
+}
+
+/// 代理运行快照；不含原始地址、令牌或错误详情。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../src/lib/bindings/")]
+pub struct ProxyRuntime {
+    #[ts(type = "number")]
+    pub revision: u32,
+    #[ts(type = "number")]
+    pub config_revision: u32,
+    pub enabled: bool,
+    pub platforms: Vec<String>,
+    pub error: Option<String>,
+    pub entries: Vec<ProxyEntry>,
+}
+
+/// 平台 × 用途的代理运行项。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../src/lib/bindings/")]
+pub struct ProxyEntry {
+    pub platform: String,
+    pub purpose: String,
+    /// direct | unknown | proxy | trying_direct | temporary_direct | unavailable | config_error | restricted
+    pub state: String,
+    pub code: Option<String>,
+    pub target_id: Option<String>,
+    pub host: Option<String>,
+    #[ts(type = "number | null")]
+    pub port: Option<u16>,
+    #[ts(type = "number | null")]
+    pub next_check_ms: Option<i64>,
+    #[ts(type = "number | null")]
+    pub checked_at_ms: Option<i64>,
+    #[ts(type = "number")]
+    pub active_proxy: u32,
+    #[ts(type = "number")]
+    pub active_direct: u32,
+    #[ts(type = "number")]
+    pub active_old: u32,
 }
 
 /// ffmpeg 探测状态：设置页用它显示实际使用的路径与来源。

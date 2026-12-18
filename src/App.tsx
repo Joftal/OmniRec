@@ -13,8 +13,25 @@ import SettingsView, { type PageKey } from "./features/settings/SettingsView";
 import type { WatchSeed } from "./features/watch/WatchPage";
 import WatchSkeleton from "./features/watch/WatchSkeleton";
 import { detectSystemLanguage, setLanguage, setLanguagePreference, type Language } from "./i18n";
-import { formatAppNotice, isAppNoticeAllowed } from "./lib/appNoticeFormat";
-import { connectNoticeBridge, createSystemNotifier, resolveNoticePreferences } from "./lib/appNotices";
+import {
+  formatAppNotice,
+  isAppNoticeAllowed,
+  isProxyDerivedNotice,
+  isProxyError,
+  isProxyNoticeKind,
+  OPEN_PROXY_EVENT,
+  PROXY_SETTINGS_ENTRY_KEY,
+  PROXY_SETTINGS_PAGE,
+} from "./lib/appNoticeFormat";
+import {
+  connectNoticeBridge,
+  createProxyNoticeCoordinator,
+  createSystemNotifier,
+  isAppInBackground,
+  resolveNoticePreferences,
+  type ProxyNoticeCoordinator,
+} from "./lib/appNotices";
+import { invoke } from "./lib/invoke";
 import { qualityText } from "./lib/platformText";
 import BrandWordmark from "./components/BrandWordmark";
 import CloseDialog from "./features/close/CloseDialog";
@@ -52,6 +69,7 @@ function preloadWatchPage() {
 
 type TabKey = "monitor" | "watch" | "tasks" | "settings";
 const PAGE_EASE: [number, number, number, number] = [0.22, 1, 0.36, 1];
+const PROXY_SETTINGS_PAGE_KEY = PROXY_SETTINGS_PAGE as unknown as PageKey;
 
 export default function App() {
   const { t, i18n } = useTranslation();
@@ -67,12 +85,26 @@ export default function App() {
   const settingsSaveRef = useRef<((options?: { quiet?: boolean }) => Promise<Partial<Settings> | null>) | null>(null);
   // 顶栏改主题/语言时，通知设置页同步本地副本，避免保存时把旧值写回。
   const settingsSyncRef = useRef<((patch: Partial<Settings>) => void) | null>(null);
+  // 代理通知：监听与偏好都就绪前绝不领取，控制器负责原子领取和前后台单通道。
+  const proxyPrefsReadyRef = useRef(false);
+  const proxyPrefsLoadingRef = useRef(false);
+  const proxyBridgeReadyRef = useRef(false);
+  const proxyKickRef = useRef<(() => void) | null>(null);
+  const openProxyRef = useRef<() => void>(() => undefined);
   // 设置是常规页签，记住进入前的页面，关闭时回到那里。
   const lastTab = useRef<TabKey>("monitor");
   const [ffmpegMissing, setFfmpegMissing] = useState(false);
   const ffmpegToastShown = useRef(false);
   const ffmpegStatusSeq = useRef(0);
   const notify = useNotify();
+  // 结构化代理错误已有设置页/行内状态，避免再弹一次重复 Toast；磁盘与真实账号错误不受影响。
+  const reportError = useCallback(
+    (err: unknown) => {
+      if (isProxyError(err)) return;
+      notify.error(err);
+    },
+    [notify],
+  );
   // 观看页全屏时收起顶栏，把整块窗口让给画面。
   const [immersive, setImmersive] = useState(false);
   const persistSeq = useRef(0);
@@ -96,17 +128,48 @@ export default function App() {
   const reduceMotion = useReducedMotion() ?? false;
   const lang = i18n.resolvedLanguage === "zh-CN" ? "zh-CN" : "en-US";
 
+  const clearProxyEntry = useCallback(() => {
+    try {
+      window.sessionStorage.removeItem(PROXY_SETTINGS_ENTRY_KEY);
+      window.localStorage.removeItem(PROXY_SETTINGS_ENTRY_KEY);
+    } catch {
+      // 存储不可用只影响一次性页面入口。
+    }
+  }, []);
+
   const openSettings = useCallback(
     (page: PageKey | null = null) => {
+      clearProxyEntry();
       if (tab !== "settings") lastTab.current = tab;
       setSettingsPage(page);
       setSettingsUndo(null);
       setTab("settings");
     },
-    [tab],
+    [tab, clearProxyEntry],
   );
   const openSettingsRef = useRef(openSettings);
   openSettingsRef.current = openSettings;
+
+  // 打开代理设置：写入一次性页面入口并切到设置；其他页面可通过 omnirec:open-proxy 事件触发。
+  const openProxySettings = useCallback(() => {
+    try {
+      window.sessionStorage.setItem(PROXY_SETTINGS_ENTRY_KEY, PROXY_SETTINGS_PAGE);
+      window.localStorage.setItem(PROXY_SETTINGS_ENTRY_KEY, PROXY_SETTINGS_PAGE);
+    } catch {
+      // 存储异常仍通过页面参数切换。
+    }
+    if (tab !== "settings") lastTab.current = tab;
+    setSettingsPage(PROXY_SETTINGS_PAGE_KEY);
+    setSettingsUndo(null);
+    setTab("settings");
+  }, [tab]);
+  openProxyRef.current = openProxySettings;
+
+  useEffect(() => {
+    const handleOpenProxy = () => openProxyRef.current();
+    window.addEventListener(OPEN_PROXY_EVENT, handleOpenProxy);
+    return () => window.removeEventListener(OPEN_PROXY_EVENT, handleOpenProxy);
+  }, []);
   const tRef = useRef(t);
   tRef.current = t;
 
@@ -204,9 +267,9 @@ export default function App() {
       refreshFfmpeg();
       notify.success(i18n.t("settings.undoDone", { lng: restoredLanguage }));
     } catch (err) {
-      notify.error(err);
+      reportError(err);
     }
-  }, [settingsUndo, theme, notify, refreshFfmpeg]);
+  }, [settingsUndo, theme, notify, refreshFfmpeg, reportError]);
 
 
   // ffmpeg 缺失是持久环境问题：用一条不自动消失的顶层 warning toast 代替页面内的横条。
@@ -240,6 +303,8 @@ export default function App() {
     void settingsGet()
       .then((settings) => {
         notifyRef.current = settings;
+        proxyPrefsReadyRef.current = true;
+        proxyKickRef.current?.();
         setLanguagePreference(settings.language === "system" ? "system" : (settings.language as Language));
         const mode = (settings.theme as ThemeMode) ?? "light";
         setTheme(mode);
@@ -297,17 +362,18 @@ export default function App() {
   const quitClose = () => {
     setCloseBusy(true);
     void closeQuitNow()
-      .catch((err) => notify.error(err))
+      .catch((err) => reportError(err))
       .finally(() => setCloseBusy(false));
   };
 
-  // 离开设置就把未保存状态清掉；下次从顶栏进入是干净的一页。
+  // 离开设置就把未保存状态与一次性代理入口清掉；下次进入是干净的一页。
   useEffect(() => {
     if (tab !== "settings") {
       setSettingsDirty(false);
       setSettingsPage(null);
+      clearProxyEntry();
     }
-  }, [tab]);
+  }, [tab, clearProxyEntry]);
 
   // 离开观看页就停掉所有观看管道：不拉流、不转封装，但房间与布局留在本地。
   useEffect(() => {
@@ -339,7 +405,7 @@ export default function App() {
       notifyRef.current = saved;
       if (patch.language) setLanguagePreference(saved.language as Language | "system");
     }).catch((err) => {
-      if (isLatestRequestSeq(persistSeq, seq)) notify.error(err);
+      if (isLatestRequestSeq(persistSeq, seq)) reportError(err);
     });
   };
 
@@ -379,12 +445,37 @@ export default function App() {
   };
 
   // 录制播报：应用内 Toast 立即订阅，系统通知权限探测独立异步执行，互不阻塞。
-  // 文案在前端 i18n，切语言即时生效；settingsGet 未返回前先按默认全开处理早期事件。
+  // 文案在前端 i18n，切语言即时生效；普通通知保持原有默认放行语义。
+  // 代理事件只提示“有待领摘要”：等监听和偏好都就绪后再向后端原子领取，事件本身不展示。
   useEffect(() => {
     if (!isTauri()) return;
+    let controller: ProxyNoticeCoordinator | null = null;
+    let earlyProxySignal = false;
     const bridge = connectNoticeBridge<AppNotice>({
       subscribe: onAppNotice,
       onNotice: (notice, sendSystem) => {
+        if (isProxyNoticeKind(notice.kind)) {
+          if (!proxyPrefsReadyRef.current && !proxyPrefsLoadingRef.current) {
+            proxyPrefsLoadingRef.current = true;
+            void settingsGet()
+              .then((settings) => {
+                if (!proxyPrefsReadyRef.current) {
+                  notifyRef.current = settings;
+                  proxyPrefsReadyRef.current = true;
+                }
+                proxyKickRef.current?.();
+              })
+              .catch(() => undefined)
+              .finally(() => {
+                proxyPrefsLoadingRef.current = false;
+              });
+          }
+          if (controller) void controller.notifyPending();
+          else earlyProxySignal = true;
+          return;
+        }
+        // 同一代理故障派生的观看/录制/账号事件带代理原因码时只留行内状态。
+        if (isProxyDerivedNotice(notice)) return;
         if (notice.suppress) return;
         const current = resolveNoticePreferences(notifyRef.current);
         if (!isAppNoticeAllowed(notice.kind, current)) return;
@@ -403,7 +494,55 @@ export default function App() {
       requestSystemNotifier: createSystemNotifier,
       onError: (stage, err) => console.warn(`notification ${stage} unavailable`, err),
     });
-    return () => bridge.dispose();
+    const translate = (key: string, params?: Record<string, string>) =>
+      params ? tRef.current(key, params) : tRef.current(key);
+    controller = createProxyNoticeCoordinator<AppNotice>({
+      claim: () => invoke<AppNotice | null>("proxy_claim_notice"),
+      getPreferences: () => (proxyPrefsReadyRef.current ? notifyRef.current : null),
+      isBackground: () =>
+        typeof document !== "undefined" && isAppInBackground(document.visibilityState),
+      getSystemNotifier: () => bridge.systemReady,
+      deliverToast: (notice) => {
+        const formatted = formatAppNotice(notice, translate, (value) => qualityText(value));
+        notify.toast({
+          type: formatted.toastType,
+          title: formatted.title,
+          description: formatted.body,
+          ...(formatted.actionLabel
+            ? {
+                action: {
+                  label: formatted.actionLabel,
+                  onClick: () => {
+                    window.dispatchEvent(new CustomEvent(OPEN_PROXY_EVENT));
+                  },
+                },
+              }
+            : {}),
+        });
+      },
+      deliverSystem: (notice, sendSystem) => {
+        const formatted = formatAppNotice(notice, translate, (value) => qualityText(value));
+        sendSystem(formatted.title, formatted.body);
+      },
+      onError: (stage, err) => console.warn(`proxy notice ${stage} unavailable`, err),
+    });
+    const kickProxy = () => {
+      if (!proxyBridgeReadyRef.current || !proxyPrefsReadyRef.current) return;
+      void controller?.notifyPending();
+    };
+    proxyKickRef.current = kickProxy;
+    void bridge.ready.then((ready) => {
+      if (!ready || proxyKickRef.current !== kickProxy) return;
+      proxyBridgeReadyRef.current = true;
+      kickProxy();
+    });
+    if (earlyProxySignal) void controller.notifyPending();
+    return () => {
+      proxyBridgeReadyRef.current = false;
+      proxyKickRef.current = null;
+      controller?.dispose();
+      bridge.dispose();
+    };
   }, [notify]);
 
   const dark = appearance === "dark";
@@ -554,7 +693,7 @@ export default function App() {
                 setRoomFiles(view.room);
                 setTab("monitor");
               } catch (err) {
-                notify.error(err);
+                reportError(err);
               }
             }}
           />

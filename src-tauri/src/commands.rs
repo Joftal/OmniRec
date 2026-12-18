@@ -8,11 +8,10 @@ use omnirec_ipc::{
     ActiveTask, AddRoomResult, AppInfo, BurnOptions, BurnPreflight, CredentialInfo, DanmakuMessage,
     DanmakuProfile, DouyinFollow, DouyinFollowingPage, DouyinPoolAddResult, DouyuFollowingPage,
     FfmpegStatus, FilenamePreview, FollowingPage, HuyaFollowingPage, ImportFailure,
-    ImportRoomInput, ImportRoomsResult, LineInfo, LiveStatus, LogStatus, MediaFile, MediaItem,
-    MediaPage, MonitorStatus, Playback, PostResult, QrPoll, QrTicket, RecordSession,
-    RecordingUsage, RefreshStatus, RemovedRoom, RoomRecord, RoomView, SessionSummary, Settings,
-    StreamOptions, TaskBoard, TaskCenter, TaskEventSearch, TaskRecord, TrashInfo,
-    UpdateCheckResult, ViewSlotInfo,
+    ImportRoomInput, LineInfo, LiveStatus, LogStatus, MediaFile, MediaItem, MediaPage,
+    MonitorStatus, Playback, PostResult, QrPoll, QrTicket, RecordSession, RecordingUsage,
+    RefreshStatus, RemovedRoom, RoomRecord, RoomView, SessionSummary, Settings, StreamOptions,
+    TaskBoard, TaskCenter, TaskEventSearch, TaskRecord, TrashInfo, UpdateCheckResult, ViewSlotInfo,
 };
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_notification::NotificationExt;
@@ -112,6 +111,9 @@ pub async fn room_restore(
 ) -> Result<RoomView, AppError> {
     tracing::info!(target: "omnirec_lib::commands", room_id = %id, "恢复房间");
     state.db.restore_room(&id)?;
+    // 恢复视作新身份：清掉旧证据与代次，旧回包/旧任务不得接续；旧在播快照不触发自动开录。
+    crate::monitor::bump_room_epoch(&id);
+    crate::monitor::forget_room_evidence(&id);
     let room = state
         .db
         .get_room(&id)?
@@ -186,9 +188,14 @@ pub async fn room_add(
     auto_record: Option<bool>,
 ) -> Result<AddRoomResult, AppError> {
     // b23.tv 短链先跟随跳转，拿到真实房间号后再走统一解析。
-    let expanded = crate::platform::bilibili::expand_short_link(&input).await;
+    // 网络/代理失败必须原样返回，不能把可重试的短链误报成房间不存在。
+    let expanded = match crate::platform::bilibili::expand_short_link(&input).await {
+        Ok(url) => url,
+        Err(err) => return Err(err.into()),
+    };
     let reference = resolve_input(expanded.as_deref().unwrap_or(&input))?;
-    let info = state.broker.room_info(&reference).await?;
+    let info =
+        crate::proxy::notice::with_rooms(Vec::new(), state.broker.room_info(&reference)).await?;
     let canonical = canonical_reference(&reference, &info);
     let monitor = monitor.unwrap_or(true);
     // 不监控就没有「自动录制」可言，直接按关闭处理，避免出现看不见的录制。
@@ -236,7 +243,13 @@ pub async fn room_add(
     }
     if let Some(ref existing) = existing {
         if !state.db.room_removed(&existing.id)? {
-            state.db.update_room_info(&existing.id, &info)?;
+            // 与监控/刷新共用判定顺序：身份不符或比已提交房态更旧的迟到回应不得反向覆盖资料。
+            let observed = crate::monitor::evidence::matches_room(existing, &info)
+                && crate::monitor::evidence::observe(existing, &info)
+                    != crate::monitor::evidence::Verdict::Stale;
+            if observed {
+                state.db.update_room_info(&existing.id, &info)?;
+            }
             let room = state
                 .db
                 .get_room(&existing.id)?
@@ -307,6 +320,10 @@ pub async fn room_add(
     };
 
     let room = state.db.insert_room(&draft, &info)?;
+    // 新建或软删重加都算新身份：旧刷新/旧任务/旧离线证据不得接续。
+    crate::monitor::bump_room_epoch(&room.id);
+    crate::monitor::forget_room_evidence(&room.id);
+    state.recorder.clear_detect_error(&room.id);
     tracing::info!(
         target: "omnirec_lib::commands",
         room_id = %room.id,
@@ -402,11 +419,29 @@ pub async fn bilibili_followings(
         .map_err(map_bilibili_error)
 }
 
+/// B 站批量状态的完整结果：成功项、失败 UID、因冷却未请求 UID 与冷却秒数。
+/// 完整响应中缺失的 UID 不在任何列表中，仍按原缺项规则处理，不算离线。
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BilibiliFollowStatusBatch {
+    pub statuses: Vec<LiveStatus>,
+    pub failed_uids: Vec<String>,
+    pub unrequested_uids: Vec<String>,
+    pub cooldown: Option<u64>,
+}
+
 #[tauri::command]
-pub async fn bilibili_follow_statuses(uids: Vec<String>) -> Result<Vec<LiveStatus>, AppError> {
+pub async fn bilibili_follow_statuses(
+    uids: Vec<String>,
+) -> Result<BilibiliFollowStatusBatch, AppError> {
     crate::platform::bilibili::fetch_live_statuses(&uids)
         .await
-        .map(|batch| batch.statuses)
+        .map(|batch| BilibiliFollowStatusBatch {
+            statuses: batch.statuses,
+            failed_uids: batch.failed_uids,
+            unrequested_uids: batch.unrequested_uids,
+            cooldown: batch.cooldown,
+        })
         .map_err(map_bilibili_error)
 }
 
@@ -718,9 +753,14 @@ fn collect_huya_live_confirm_targets(items: &[ImportRoomInput]) -> Vec<LiveStatu
     targets
 }
 
-/// 把虎牙逐房复核结果写回待导入项；重播判为未开播，真直播补齐开播时间与在线人数。
-fn apply_huya_import_confirmations(items: &mut [ImportRoomInput], confirmed: &[LiveStatus]) {
-    let by_room: std::collections::HashMap<&str, &LiveStatus> = confirmed
+/// 把虎牙逐房复核结果写回待导入项：重播/下播判为未开播，真直播补齐开播时间与在线人数；
+/// 复核失败或缺少房号的未复核项按未开播登记（不进入 outcome.started），并返回待确认房间号。
+fn apply_huya_import_confirmations(
+    items: &mut [ImportRoomInput],
+    outcome: &crate::platform::huya_follow::ConfirmLiveOutcome,
+) -> Vec<String> {
+    let by_room: std::collections::HashMap<&str, &LiveStatus> = outcome
+        .reviewed
         .iter()
         .filter_map(|status| {
             status
@@ -731,23 +771,43 @@ fn apply_huya_import_confirmations(items: &mut [ImportRoomInput], confirmed: &[L
                 .map(|room_id| (room_id, status))
         })
         .collect();
+    let mut pending = Vec::new();
     for item in items {
         if item.platform.as_deref() != Some("huya") || !item.is_live {
             continue;
         }
-        let Some(status) = by_room.get(item.room_id.trim()) else {
+        let room_id = item.room_id.trim();
+        if let Some(status) = by_room.get(room_id) {
+            if status.is_live {
+                item.is_live = true;
+                item.started_at = status.started_at;
+                item.online = status.online;
+            } else {
+                item.is_live = false;
+                item.started_at = None;
+                item.online = None;
+            }
             continue;
-        };
-        if status.is_live {
-            item.is_live = true;
-            item.started_at = status.started_at;
-            item.online = status.online;
-        } else {
-            item.is_live = false;
-            item.started_at = None;
-            item.online = None;
+        }
+        // 未进入已复核结果的在播项不能按在播导入，也不能在本次导入后自动开录。
+        item.is_live = false;
+        item.started_at = None;
+        item.online = None;
+        if !room_id.is_empty() && !pending.iter().any(|key| key == room_id) {
+            pending.push(room_id.to_string());
         }
     }
+    pending
+}
+
+/// 批量导入返回；`pending` 是已登记但开播状态待确认的虎牙房间号（未计入本次自动开录）。
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomsImportResult {
+    pub added: u32,
+    pub existing: u32,
+    pub failed: Vec<ImportFailure>,
+    pub pending: Vec<String>,
 }
 
 #[tauri::command]
@@ -757,12 +817,13 @@ pub async fn rooms_import(
     items: Vec<ImportRoomInput>,
     monitor: Option<bool>,
     auto_record: Option<bool>,
-) -> Result<ImportRoomsResult, AppError> {
+) -> Result<RoomsImportResult, AppError> {
     let mut items = items;
+    let mut pending_huya = Vec::new();
     let huya_targets = collect_huya_live_confirm_targets(&items);
     if !huya_targets.is_empty() {
-        let (confirmed, _) = crate::platform::huya_follow::confirm_live(huya_targets).await;
-        apply_huya_import_confirmations(&mut items, &confirmed);
+        let outcome = crate::platform::huya_follow::confirm_live(huya_targets).await;
+        pending_huya = apply_huya_import_confirmations(&mut items, &outcome);
     }
     let monitor = monitor.unwrap_or(true);
     let auto_record = monitor && auto_record.unwrap_or(false);
@@ -781,6 +842,7 @@ pub async fn rooms_import(
         rekeyed = outcome.rekeyed,
         upgraded = outcome.upgraded,
         failed = outcome.failed.len(),
+        pending = pending_huya.len(),
         monitor,
         auto_record,
         elapsed_ms = import_started.elapsed().as_millis() as u64,
@@ -806,10 +868,11 @@ pub async fn rooms_import(
         }
     }
 
-    Ok(ImportRoomsResult {
+    Ok(RoomsImportResult {
         added: outcome.added,
         existing: outcome.existing,
         failed: outcome.failed,
+        pending: pending_huya,
     })
 }
 
@@ -1232,6 +1295,10 @@ pub async fn room_remove(
     tracing::info!(target: "omnirec_lib::commands", room_id = %id, "移除房间");
     // 先记下 broker 清理所需的平台/房间键；mark_room_removed 之后房间行已被软删。
     let target = room_broker_target(&state.db, &id)?;
+    // 删除重加后旧刷新/旧任务不得接管新房间：递增身份代次并清空房态证据与通知成员。
+    crate::monitor::bump_room_epoch(&id);
+    crate::monitor::forget_room_evidence(&id);
+    crate::proxy::notice::remove_room(&id);
     // 先使正在取流或排队的旧开录失效。已实际启动的录制再走正常停录收尾。
     let follow_removed = state.recorder.mark_room_removed(&id).await?;
     if state.recorder.is_recording(&id) {
@@ -1268,63 +1335,45 @@ pub async fn room_refresh(
     let room = state
         .db
         .get_room(&id)?
+        .filter(|room| room.removed_at.is_none())
         .ok_or_else(|| AppError::Internal("房间不存在".into()))?;
+    let epoch = crate::monitor::room_epoch(&room.id);
     let reference = room_ref(&room);
     state.broker.invalidate(&reference);
-    let info = state.broker.room_info(&reference).await?;
-    tracing::debug!(target: "omnirec_lib::commands", room_id = %id, live = info.is_live, "房间刷新完成");
-    state.db.update_room_info(&room.id, &info)?;
-
-    state.recorder.clear_detect_error(&room.id);
-    if info.is_live {
-        state.recorder.new_session_after_offline(&room.id);
-        state.recorder.clear_offline(&room.id);
-        let fresh = state
-            .db
-            .get_room(&id)?
-            .ok_or_else(|| AppError::User("房间不存在".into()))?;
-        // 和监控同一套门槛（B9）：手动暂停监控、手动停过这一场、刚自然结束
-        // 还在静默期、连续失败冷却中——这些情况下「刷新」都不该把录制止起来。
-        // 以前只看 auto_record，点一下刷新就能绕过用户刚做的停录决定。
-        if fresh.auto_record
-            && !state.recorder.is_recording(&room.id)
-            && !fresh.monitor_paused
-            && crate::monitor::auto_record_allowed(&fresh, &info.room_name)
-            && !state.recorder.auto_suppressed(&room.id, info.started_at)
-            && !state.recorder.auto_blocked(&room.id, info.started_at)
-            && !state.recorder.in_failure_cooldown(&room.id)
-        {
-            // 用刚写回库的房间记录开录：画质 / 线路 / 开播时间都以这次刷新为准。
-            let room_id = room.id.clone();
-            // start_checked 会再查一遍「已被移除 / 监控已暂停」和失败冷却，
-            // 与监控路径完全同构，避免刷新走一条更宽松的旁路。
-            if let Err(err) = state
-                .recorder
-                .start_checked(&app, &state.broker, &fresh)
-                .await
-            {
-                state.recorder.set_error(&room_id, err.localized_message());
+    let fetched =
+        crate::proxy::notice::with_rooms(vec![room.id.clone()], state.broker.room_info(&reference))
+            .await;
+    let info = match fetched {
+        Ok(info) => info,
+        Err(err) => {
+            // 失败只留尝试记录：保留上次有效资料与成功时间、在播状态和录制状态。
+            if crate::monitor::room_epoch(&room.id) == epoch {
+                let _ = state.db.touch_room(&room.id);
             }
+            return Err(err.into());
         }
-    } else {
-        // 手动刷新只拿到一次离线：和监控同口径，确认两次、且文件确实不长了
-        // 才停录（A1）。否则平台一次状态抖动就会把一场健康录像切断。
-        let confirmed = state.recorder.confirm_offline(&room.id);
-        let flowing = confirmed && state.recorder.flowing(&room.id);
-        if state.recorder.is_recording(&room.id)
-            && crate::monitor::should_stop_for_offline(confirmed, flowing)
-        {
-            state.recorder.note_offline_stop(&room.id);
-            let _ = state.recorder.stop(&app, &room.id, "stream_ended").await;
-        }
-    }
+    };
+    tracing::debug!(target: "omnirec_lib::commands", room_id = %id, live = info.is_live, "房间刷新完成");
+    // 与监控/录像复核共用同一份离线证据、顺序去重、增长复核和开停录门槛。
+    crate::monitor::apply_refreshed_room(
+        &app,
+        &state.db,
+        &state.broker,
+        &state.recorder,
+        &room,
+        info,
+        Some(epoch),
+    )
+    .await;
 
     let room = state
         .db
         .get_room(&id)?
         .ok_or_else(|| AppError::Internal("房间不存在".into()))?;
     // 单房间刷新只推这一行；集合级变化（添加/导入/移除）才用 rooms://changed。
-    state.recorder.broadcast_room(&app, &room.id);
+    if room.removed_at.is_none() {
+        state.recorder.broadcast_room(&app, &room.id);
+    }
     Ok(RoomView {
         recording: state.recorder.active(&room.id),
         error: state.recorder.last_error(&room.id),
@@ -1569,15 +1618,50 @@ pub async fn record_start(
     let room = state
         .db
         .get_room(&id)?
+        .filter(|room| room.removed_at.is_none())
         .ok_or_else(|| AppError::Internal("房间不存在".into()))?;
-    if !room.is_live {
+    let epoch = crate::monitor::room_epoch(&room.id);
+    // 手动开录也是用户明确发起的真实操作：库中旧在播标记先做一次实时复核，
+    // 读取失败或已离线时不拿旧快照启动；不改变长期自动录制偏好。
+    let reference = room_ref(&room);
+    let fetched = crate::proxy::notice::with_rooms(
+        vec![room.id.clone()],
+        state.broker.room_info_fresh(&reference),
+    )
+    .await;
+    let info = match fetched {
+        Ok(info) => info,
+        Err(crate::platform::PlatformError::NotLive) => {
+            tracing::warn!(target: "omnirec_lib::commands", room_id = %id, "手动开录被拒绝：房间未开播");
+            return Err(AppError::Internal("房间未开播".into()));
+        }
+        Err(err) => {
+            if crate::monitor::room_epoch(&room.id) == epoch {
+                let _ = state.db.touch_room(&room.id);
+            }
+            return Err(err.into());
+        }
+    };
+    if !info.is_live {
         tracing::warn!(target: "omnirec_lib::commands", room_id = %id, "手动开录被拒绝：房间未开播");
         return Err(AppError::Internal("房间未开播".into()));
     }
+    if crate::monitor::room_epoch(&room.id) != epoch
+        || state.db.room_removed(&room.id).unwrap_or(true)
+    {
+        return Err(AppError::User("房间已移除".into()));
+    }
+    state.db.update_room_info(&room.id, &info)?;
+    let fresh = state
+        .db
+        .get_room(&id)?
+        .filter(|room| room.removed_at.is_none())
+        .ok_or_else(|| AppError::User("房间已移除".into()))?;
+    state.recorder.clear_detect_error(&fresh.id);
     tracing::info!(target: "omnirec_lib::commands", room_id = %id, "手动开始录制");
-    // 手动开录视为用户重新授权自动录制。
+    // 手动开录视为用户重新授权本场自动录制（只解除本次停录抑制，不改库里的 auto_record）。
     state.recorder.resume_auto(&id);
-    match state.recorder.start(&app, &state.broker, &room).await {
+    match state.recorder.start(&app, &state.broker, &fresh).await {
         Ok(_) => Ok(()),
         Err(err) => {
             state.recorder.set_error(&id, err.localized_message());
@@ -3830,6 +3914,8 @@ mod tests {
         let jobs = crate::jobs::Jobs::new();
         let mut clips = Vec::new();
         for (i, (color, seconds)) in [("red", "200"), ("blue", "5")].into_iter().enumerate() {
+            // 合并取消走全局登记表，按 session id 建键；并行跑其它合并用例时不能共用 red/blue。
+            let session_id = format!("flv-merge-{color}");
             let file = dir.path().join(format!("{color}.flv"));
             let status = crate::process::background_async(crate::ffmpeg::binary())
                 .args([
@@ -3860,7 +3946,7 @@ mod tests {
                 *bytes.last_mut().unwrap() ^= 1;
                 std::fs::write(&file, bytes).unwrap();
             }
-            clips.push(session(color, i as i64, file));
+            clips.push(session(&session_id, i as i64, file));
         }
         db.exec_batch_for_test("CREATE TRIGGER refuse BEFORE INSERT ON media_file BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
         assert!(run_merge(&db, &jobs, dir.path(), clips.clone(), None)
@@ -5401,6 +5487,7 @@ mod tests {
             huya_item("660000", true),
             huya_item("660000", true),
             huya_item("770000", true),
+            huya_item("880000", true),
             ImportRoomInput {
                 platform: Some("bilibili".into()),
                 uid: "bili".into(),
@@ -5420,28 +5507,44 @@ mod tests {
         ];
 
         let targets = collect_huya_live_confirm_targets(&items);
-        assert_eq!(targets.len(), 2, "按房间号去重且只收集虎牙在播项");
+        assert_eq!(targets.len(), 3, "按房间号去重且只收集虎牙在播项");
         assert_eq!(targets[0].room_id.as_deref(), Some("660000"));
 
-        let confirmed = vec![
-            LiveStatus {
-                uid: "uid-660000".into(),
-                room_id: Some("660000".into()),
-                short_id: Some("alias-660000".into()),
-                uname: "虎牙主播".into(),
-                title: "标题".into(),
-                avatar_url: None,
-                cover_url: None,
-                area_name: None,
-                is_live: false,
-                video_loop: false,
-                started_at: None,
-                online: None,
-            },
-            LiveStatus {
-                uid: "uid-770000".into(),
-                room_id: Some("770000".into()),
-                short_id: Some("alias-770000".into()),
+        let outcome = crate::platform::huya_follow::ConfirmLiveOutcome {
+            reviewed: vec![
+                LiveStatus {
+                    uid: "uid-660000".into(),
+                    room_id: Some("660000".into()),
+                    short_id: Some("alias-660000".into()),
+                    uname: "虎牙主播".into(),
+                    title: "标题".into(),
+                    avatar_url: None,
+                    cover_url: None,
+                    area_name: None,
+                    is_live: false,
+                    video_loop: false,
+                    started_at: None,
+                    online: None,
+                },
+                LiveStatus {
+                    uid: "uid-770000".into(),
+                    room_id: Some("770000".into()),
+                    short_id: Some("alias-770000".into()),
+                    uname: "虎牙主播".into(),
+                    title: "标题".into(),
+                    avatar_url: None,
+                    cover_url: None,
+                    area_name: None,
+                    is_live: true,
+                    video_loop: false,
+                    started_at: Some(1_793_000_000),
+                    online: Some(99_999),
+                },
+            ],
+            unreviewed: vec![LiveStatus {
+                uid: "uid-880000".into(),
+                room_id: Some("880000".into()),
+                short_id: Some("alias-880000".into()),
                 uname: "虎牙主播".into(),
                 title: "标题".into(),
                 avatar_url: None,
@@ -5449,11 +5552,16 @@ mod tests {
                 area_name: None,
                 is_live: true,
                 video_loop: false,
-                started_at: Some(1_793_000_000),
-                online: Some(99_999),
-            },
-        ];
-        apply_huya_import_confirmations(&mut items, &confirmed);
+                started_at: Some(1_700_000_000),
+                online: Some(5),
+            }],
+        };
+        let pending = apply_huya_import_confirmations(&mut items, &outcome);
+        assert_eq!(
+            pending,
+            vec!["880000".to_string()],
+            "未复核项按具体房间号返回"
+        );
 
         for replay in &items[..2] {
             assert!(!replay.is_live, "重播必须改判为未开播");
@@ -5463,9 +5571,31 @@ mod tests {
         assert!(items[2].is_live, "真直播保持开播");
         assert_eq!(items[2].started_at, Some(1_793_000_000));
         assert_eq!(items[2].online, Some(99_999));
-        assert!(items[3].is_live, "其他平台项不受影响");
-        assert_eq!(items[3].started_at, Some(1_600_000_000));
-        assert_eq!(items[3].online, Some(10));
+        assert!(!items[3].is_live, "未复核项不能按在播登记");
+        assert_eq!(items[3].started_at, None);
+        assert_eq!(items[3].online, None);
+        assert!(items[4].is_live, "其他平台项不受影响");
+        assert_eq!(items[4].started_at, Some(1_600_000_000));
+        assert_eq!(items[4].online, Some(10));
+
+        // 未复核项登记后不得进入 outcome.started（即使开启自动录制）。
+        let db = crate::db::Db::open(Path::new(":memory:")).unwrap();
+        let settings = crate::settings::load(&db);
+        items.truncate(4);
+        let batch = import_rooms_batch(&db, items, true, true, &settings, 1).unwrap();
+        let started_keys: Vec<&str> = batch
+            .started
+            .iter()
+            .map(|room| room.room_key.as_str())
+            .collect();
+        assert_eq!(
+            started_keys,
+            vec!["770000"],
+            "只启动已确认在播项，重播与未复核项排除"
+        );
+        // 两条 660000 是同一房间，按稳定房号去重后只新增一行、另一条计为已存在。
+        assert_eq!(batch.added, 3);
+        assert_eq!(batch.existing, 1);
     }
 
     #[test]
@@ -5740,11 +5870,50 @@ mod tests {
     }
 }
 
+// ---- 代理 ----
+
+/// 只用草稿地址与平台测试代理连通性，不写配置、健康或通知，也不触发直连兜底。
+#[tauri::command]
+pub async fn proxy_test(
+    draft: omnirec_ipc::ProxyDraft,
+) -> Result<Vec<omnirec_ipc::ProxyTestResult>, AppError> {
+    crate::proxy::manager()
+        .test(draft)
+        .await
+        .map_err(AppError::User)
+}
+
+/// 当前生效配置的脱敏运行快照。
+#[tauri::command]
+pub fn proxy_runtime() -> omnirec_ipc::ProxyRuntime {
+    crate::proxy::manager().runtime()
+}
+
+/// 仅复验当前生效端点或后端登记的相关目标；不传任意 URL。
+#[tauri::command]
+pub async fn proxy_recheck(
+    platform: Option<String>,
+    target_id: Option<String>,
+) -> Result<omnirec_ipc::ProxyRuntime, AppError> {
+    crate::proxy::manager()
+        .recheck(platform, target_id)
+        .await
+        .map_err(AppError::User)
+}
+
+/// 领取当前待发的代理双路故障汇总通知；没有则返回 None。
+#[tauri::command]
+pub fn proxy_claim_notice() -> Option<omnirec_ipc::AppNotice> {
+    crate::proxy::manager().claim_notice()
+}
+
 // ---- 设置 ----
 
 #[tauri::command]
 pub fn settings_get(state: State<'_, AppState>) -> Result<Settings, AppError> {
-    Ok(crate::settings::load(&state.db))
+    let settings = crate::settings::load_strict(&state.db)?;
+    crate::settings::sync_proxy_after_reread(&state.db);
+    Ok(settings)
 }
 
 #[tauri::command]
@@ -5854,11 +6023,19 @@ pub async fn settings_update(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     settings: Settings,
+    changed_keys: Option<Vec<String>>,
+    proxy_revision: Option<u32>,
 ) -> Result<Settings, AppError> {
     let db = state.db.clone();
     let cache_dir = PathBuf::from(&state.info.cache_dir);
     let saved = match tokio::task::spawn_blocking(move || {
-        crate::settings::save(&db, &settings, &cache_dir)
+        crate::settings::save_update(
+            &db,
+            &settings,
+            &cache_dir,
+            changed_keys.as_deref(),
+            proxy_revision,
+        )
     })
     .await
     .map_err(|err| AppError::Internal(err.to_string()))?

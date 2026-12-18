@@ -20,6 +20,7 @@ use omnirec_ipc::{DouyinFollow, DouyinFollowingPage, RoomRecord};
 use super::{abogus, douyin_batch, http, PlatformError, RoomInfo};
 use crate::credential;
 use crate::db::{now_ts, Db};
+use crate::proxy::Purpose;
 use crate::recorder::EVENT_ROOMS_CHANGED;
 
 const FOLLOW_API: &str = "https://www.douyin.com/aweme/v1/web/user/following/list/";
@@ -42,6 +43,8 @@ pub(crate) struct DouyinLiveFollow {
     pub area_name: Option<String>,
     pub online: Option<u64>,
     pub started_at: Option<i64>,
+    /// 开播时间来源（start_time 可用于同场判定；create_time/未知按缺失处理）。
+    pub started_at_source: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -72,15 +75,13 @@ fn login_cookie() -> Result<String, PlatformError> {
 async fn get_json(url: &str, cookie: &str) -> Result<Value, PlatformError> {
     let cookie = reqwest::header::HeaderValue::from_str(cookie)
         .map_err(|err| PlatformError::Network(format!("抖音 Cookie 头无效：{err}")))?;
-    let response = http::client()
+    let request = http::client()
         .get(url)
         .header("User-Agent", abogus::SIGN_UA)
         .header("Referer", REFERER)
         .header("Accept-Language", "zh-CN,zh;q=0.9")
-        .header(reqwest::header::COOKIE, cookie)
-        .send()
-        .await
-        .map_err(|err| PlatformError::Network(http::request_error(url, err)))?;
+        .header(reqwest::header::COOKIE, cookie);
+    let response = http::execute("douyin", Purpose::Follow, request, true, 10).await?;
 
     let status = response.status();
     if !status.is_success() {
@@ -103,10 +104,7 @@ async fn get_json(url: &str, cookie: &str) -> Result<Value, PlatformError> {
         )));
     }
 
-    let body = response
-        .text()
-        .await
-        .map_err(|err| PlatformError::Parse(http::request_error(url, err)))?;
+    let body = http::read_text_capped(response, url).await?;
     if body.trim().is_empty() {
         return Err(PlatformError::Upstream {
             code: 0,
@@ -450,12 +448,10 @@ pub(crate) fn parse_live_follows(root: &Value) -> Result<Vec<DouyinLiveFollow>, 
         let cover_url = douyin_batch::first_url(room.get("cover"));
         let area_name = douyin_batch::text(room, &["area_name"]);
         let online = parse_online(room);
-        let started_at = room
-            .get("start_time")
-            .or_else(|| room.get("create_time"))
-            .and_then(Value::as_i64)
-            .map(douyin_batch::epoch_seconds)
-            .filter(|value| *value > 0);
+        let (started_at, started_at_source) = super::douyin::room_started_at(
+            room.get("start_time").and_then(Value::as_i64),
+            room.get("create_time").and_then(Value::as_i64),
+        );
         lives.push(DouyinLiveFollow {
             uid,
             sec_uid,
@@ -468,6 +464,7 @@ pub(crate) fn parse_live_follows(root: &Value) -> Result<Vec<DouyinLiveFollow>, 
             area_name,
             online,
             started_at,
+            started_at_source,
         });
     }
     Ok(lives)
@@ -484,15 +481,13 @@ pub(crate) async fn fetch_live_follows() -> Result<Vec<DouyinLiveFollow>, Platfo
         })?;
     let cookie = reqwest::header::HeaderValue::from_str(&cookie)
         .map_err(|err| PlatformError::Network(format!("抖音 Cookie 头无效：{err}")))?;
-    let response = http::client()
+    let request = http::client()
         .get(LIVE_FOLLOW_API)
         .header("User-Agent", abogus::SIGN_UA)
         .header("Referer", LIVE_REFERER)
         .header("Accept-Language", "zh-CN,zh;q=0.9")
-        .header(reqwest::header::COOKIE, cookie)
-        .send()
-        .await
-        .map_err(|err| PlatformError::Network(http::request_error(LIVE_FOLLOW_API, err)))?;
+        .header(reqwest::header::COOKIE, cookie);
+    let response = http::execute("douyin", Purpose::Follow, request, true, 10).await?;
 
     let status = response.status();
     if !status.is_success() {
@@ -515,10 +510,7 @@ pub(crate) async fn fetch_live_follows() -> Result<Vec<DouyinLiveFollow>, Platfo
         )));
     }
 
-    let body = response
-        .text()
-        .await
-        .map_err(|err| PlatformError::Parse(http::request_error(LIVE_FOLLOW_API, err)))?;
+    let body = http::read_text_capped(response, LIVE_FOLLOW_API).await?;
     if body.trim().is_empty() {
         return Err(PlatformError::Upstream {
             code: 0,
@@ -592,11 +584,17 @@ pub(crate) fn live_follow_to_room_info(
         .area_name
         .clone()
         .or_else(|| existing.and_then(|room| room.area_name.clone()));
-    let started_at = live.started_at.or_else(|| {
-        existing
-            .filter(|room| room.is_live)
-            .and_then(|room| room.started_at)
-    });
+    // 展示值可沿用本场历史开播时间；但历史记录来源不可比，来源标记按缺失处理。
+    let (started_at, started_at_source) = match live.started_at.filter(|value| *value > 0) {
+        Some(value) => (Some(value), live.started_at_source),
+        None => (
+            existing
+                .filter(|room| room.is_live)
+                .and_then(|room| room.started_at)
+                .filter(|value| *value > 0),
+            None,
+        ),
+    };
     RoomInfo {
         host_name,
         room_name,
@@ -607,14 +605,17 @@ pub(crate) fn live_follow_to_room_info(
         started_at,
         online: live.online,
         stable_id: Some(live.web_rid.clone()),
-        extra: serde_json::json!({
-            "roomId": live.internal_room_id,
-            "shortId": live.web_rid,
-            "uid": live.uid,
-            "secUid": live.sec_uid,
-            "liveStatus": 1,
-            "videoLoop": false,
-        }),
+        extra: super::douyin::with_start_source(
+            serde_json::json!({
+                "roomId": live.internal_room_id,
+                "shortId": live.web_rid,
+                "uid": live.uid,
+                "secUid": live.sec_uid,
+                "liveStatus": 1,
+                "videoLoop": false,
+            }),
+            started_at_source,
+        ),
     }
 }
 
@@ -1084,6 +1085,7 @@ mod tests {
             area_name: None,
             online: Some(123),
             started_at: Some(1_700_000_000),
+            started_at_source: Some(crate::platform::douyin::START_SOURCE_START),
         }
     }
 
@@ -1208,5 +1210,68 @@ mod tests {
         assert!(room.monitor_paused, "保留原有暂停监控设置");
         assert_eq!(room.view_qn, 25_000, "保留原有观看画质");
         assert_eq!(room.note, "我的备注", "保留原有备注");
+    }
+    #[test]
+    fn live_follow_tracks_start_time_source_and_falls_back_to_create_time() {
+        let mut with_start = live_item("938611933111", "u-start", "r-start");
+        with_start["room"]["start_time"] = serde_json::json!(1_700_000_000_000_i64);
+        with_start["room"]["create_time"] = serde_json::json!(1_699_000_000);
+
+        let mut with_create = live_item("938611933112", "u-create", "r-create");
+        with_create["room"]["start_time"] = serde_json::json!(0);
+        with_create["room"]["create_time"] = serde_json::json!(1_699_000_000_000_i64);
+
+        let mut invalid = live_item("938611933113", "u-invalid", "r-invalid");
+        invalid["room"]["start_time"] = serde_json::json!(-5);
+        invalid["room"]["create_time"] = serde_json::json!(0);
+
+        let lives = parse_live_follows(&live_root(vec![with_start, with_create, invalid]))
+            .expect("解析在播关注");
+        assert_eq!(lives.len(), 3);
+
+        // start_time 优先并统一到秒，可作同场判定依据。
+        assert_eq!(lives[0].started_at, Some(1_700_000_000));
+        assert_eq!(
+            lives[0].started_at_source,
+            Some(crate::platform::douyin::START_SOURCE_START)
+        );
+        let info = live_follow_to_room_info(&lives[0], None, None, None);
+        assert_eq!(info.started_at, Some(1_700_000_000));
+        assert_eq!(
+            crate::platform::douyin::start_source_of(&info.extra),
+            Some(crate::platform::douyin::START_SOURCE_START)
+        );
+
+        // start_time 无效时界面继续展示 create_time，但来源标记为 create_time。
+        assert_eq!(lives[1].started_at, Some(1_699_000_000));
+        assert_eq!(
+            lives[1].started_at_source,
+            Some(crate::platform::douyin::START_SOURCE_CREATE)
+        );
+        let info = live_follow_to_room_info(&lives[1], None, None, None);
+        assert_eq!(info.started_at, Some(1_699_000_000));
+        assert_eq!(
+            crate::platform::douyin::start_source_of(&info.extra),
+            Some(crate::platform::douyin::START_SOURCE_CREATE)
+        );
+
+        // 零/负时间不可用，缺失来源时 extra 不写来源字段。
+        assert_eq!(lives[2].started_at, None);
+        assert_eq!(lives[2].started_at_source, None);
+        let info = live_follow_to_room_info(&lives[2], None, None, None);
+        assert_eq!(info.started_at, None);
+        assert_eq!(crate::platform::douyin::start_source_of(&info.extra), None);
+        assert!(info
+            .extra
+            .get(crate::platform::douyin::START_SOURCE_FIELD)
+            .is_none());
+
+        // 历史/手工构造的关注数据没有来源：保留展示值但不标成 start_time。
+        let mut legacy = live_follow("u-legacy", "938611933114", "r-legacy");
+        legacy.started_at = Some(1_700_000_000);
+        legacy.started_at_source = None;
+        let info = live_follow_to_room_info(&legacy, None, None, None);
+        assert_eq!(info.started_at, Some(1_700_000_000));
+        assert_eq!(crate::platform::douyin::start_source_of(&info.extra), None);
     }
 }

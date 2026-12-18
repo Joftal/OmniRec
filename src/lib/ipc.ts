@@ -60,6 +60,7 @@ import type { UpdateCheckResult } from "./bindings/UpdateCheckResult";
 import type { PostResult } from "./bindings/PostResult";
 import type { AppNotice } from "./bindings/AppNotice";
 import type { RecordSession } from "./bindings/RecordSession";
+import type { RecordingInfo } from "./bindings/RecordingInfo";
 import type { SessionSummary } from "./bindings/SessionSummary";
 import type { MonitorStatus } from "./bindings/MonitorStatus";
 import type { RecordingUsage } from "./bindings/RecordingUsage";
@@ -67,6 +68,10 @@ import type { RoomView } from "./bindings/RoomView";
 import type { StreamDescriptor } from "./bindings/StreamDescriptor";
 import type { StreamOptions } from "./bindings/StreamOptions";
 import type { ViewSlotInfo } from "./bindings/ViewSlotInfo";
+import type { ProxyDraft } from "./bindings/ProxyDraft";
+import type { ProxyEntry } from "./bindings/ProxyEntry";
+import type { ProxyRuntime } from "./bindings/ProxyRuntime";
+import type { ProxyTestResult } from "./bindings/ProxyTestResult";
 
 export type {
   ActiveTask,
@@ -122,6 +127,7 @@ export type {
   TrashInfo,
   AppNotice,
   RecordSession,
+  RecordingInfo,
   RoomView,
   SessionSummary,
   MonitorStatus,
@@ -133,6 +139,10 @@ export type {
   ReleaseEntry,
   UpdateCheckResult,
   ViewSlotInfo,
+  ProxyDraft,
+  ProxyEntry,
+  ProxyRuntime,
+  ProxyTestResult,
 };
 
 // 浏览器里跑 Vite 预览时没有 Tauri 运行时，界面上要给出明确提示而不是空白。
@@ -183,9 +193,17 @@ export async function bilibiliFollowings(page = 1): Promise<FollowingPage> {
   return invoke<FollowingPage>("bilibili_followings", { page });
 }
 
-/** 按 UID 批量查询直播状态；没有返回的 UID 表示该用户没有直播间。 */
-export async function bilibiliFollowStatuses(uids: string[]): Promise<LiveStatus[]> {
-  return invoke<LiveStatus[]>("bilibili_follow_statuses", { uids });
+/** B 站批量状态的完整批次：成功项、失败 UID、因冷却未请求 UID 及冷却秒数。 */
+export type BilibiliFollowStatusBatch = {
+  statuses: LiveStatus[];
+  failedUids: string[];
+  unrequestedUids: string[];
+  cooldown: number | null;
+};
+
+/** 按 UID 批量查询直播状态；完整响应中未返回的 UID 表示该用户没有直播间。 */
+export async function bilibiliFollowStatuses(uids: string[]): Promise<BilibiliFollowStatusBatch> {
+  return invoke<BilibiliFollowStatusBatch>("bilibili_follow_statuses", { uids });
 }
 
 /** 斗鱼关注列表；每页最多 120 条，条目已带直播状态，不需要再批量查一次。 */
@@ -237,13 +255,16 @@ export async function douyinPoolAdd(
   return invoke<DouyinPoolAddResult>("douyin_pool_add", { items, monitor, autoRecord });
 }
 
+/** 导入结果：`pending` 是虎牙已登记但开播状态待确认、未计入本次自动开录的房间号。 */
+export type RoomsImportResult = ImportRoomsResult & { pending: string[] };
+
 /** 把关注列表里选中的主播导入监控列表；已存在的房间只刷新展示信息。 */
 export async function roomsImport(
   items: ImportRoomInput[],
   monitor = true,
   autoRecord = false,
-): Promise<ImportRoomsResult> {
-  return invoke<ImportRoomsResult>("rooms_import", { items, monitor, autoRecord });
+): Promise<RoomsImportResult> {
+  return invoke<RoomsImportResult>("rooms_import", { items, monitor, autoRecord });
 }
 
 export async function removedRooms(): Promise<RemovedRoom[]> {
@@ -482,6 +503,7 @@ export async function ffmpegStatus(): Promise<FfmpegStatus> {
   return invoke<FfmpegStatus>("ffmpeg_status");
 }
 
+/** 即时偏好只写这些键；代理设置（proxyEnabled / proxyUrl / proxyPlatforms）绝不随此通道提交。 */
 export type Preferences = Partial<Pick<Settings, "closeAction" | "preventSleep" | "theme" | "language">>;
 
 let settingsWrites: Promise<void> = Promise.resolve();
@@ -496,15 +518,67 @@ export function settingsPreferences(patch: Preferences): Promise<Settings> {
   return enqueueSettings(() => invoke<Settings>("settings_preferences", { patch }));
 }
 
-export function settingsChanges(before: Settings, after: Settings): Partial<Settings> {
-  return Object.fromEntries(Object.entries(after).filter(([key, value]) => before[key as keyof Settings] !== value));
-}
+// 规范化比较（平台数组按集合比较）与设置页脏检查共用同一实现。
+export { settingsChanges } from "../features/settings/settingsDiff";
 
-export function settingsUpdate(patch: Partial<Settings>): Promise<Settings> {
+export type SettingsUpdateOptions = {
+  /** 本次实际改动的 Settings 字段名（camelCase）；后端只把这些字段合并进最新持久值。 */
+  changedKeys?: string[];
+  /** 代理配置基准版本；修改代理字段时用于拒绝基于旧草稿覆盖别处刚保存的新地址。 */
+  proxyRevision?: number;
+};
+
+export function settingsUpdate(
+  patch: Partial<Settings>,
+  options?: SettingsUpdateOptions,
+): Promise<Settings> {
   return enqueueSettings(async () => {
     const current = await settingsGet();
-    return invoke<Settings>("settings_update", { settings: { ...current, ...patch } });
+    const merged = { ...current, ...patch };
+    // 只提交调用方真正改过的字段：未改字段沿用刚读到的最新值，不会被旧草稿覆盖。
+    const changedKeys = options?.changedKeys
+      ? [...new Set(options.changedKeys)].filter((key) => key in patch)
+      : Object.keys(patch);
+    const args: Record<string, unknown> = { settings: merged, changedKeys };
+    if (options?.proxyRevision !== undefined) args.proxyRevision = options.proxyRevision;
+    return invoke<Settings>("settings_update", args);
   });
+}
+
+// ---- 分平台代理 ----
+
+/** 运行快照变化通知：只提示重读，payload 无地址或令牌。 */
+export const EVENT_PROXY_CHANGED = "proxy://changed";
+
+/** 用草稿地址与平台做无凭据测试；不写配置、健康或通知。 */
+export async function proxyTest(draft: ProxyDraft): Promise<ProxyTestResult[]> {
+  return invoke<ProxyTestResult[]>("proxy_test", { draft });
+}
+
+/** 读取当前生效的代理运行快照。 */
+export async function proxyRuntime(): Promise<ProxyRuntime> {
+  return invoke<ProxyRuntime>("proxy_runtime");
+}
+
+/** 仅复验已保存配置或后端登记的目标（targetId），不接受任意 URL。 */
+export async function proxyRecheck(
+  platform?: string | null,
+  targetId?: string | null,
+): Promise<ProxyRuntime> {
+  return invoke<ProxyRuntime>("proxy_recheck", {
+    platform: platform ?? null,
+    targetId: targetId ?? null,
+  });
+}
+
+/** 领取一次待发代理汇总通知；没有可领取的摘要时返回 null。 */
+export async function proxyClaimNotice(): Promise<AppNotice | null> {
+  return invoke<AppNotice | null>("proxy_claim_notice");
+}
+
+/** proxy://changed 只表示状态有变，接收方必须先完成订阅再读取完整快照。 */
+export function onProxyChanged(handler: () => void): Promise<UnlistenFn> {
+  return listen(EVENT_PROXY_CHANGED, () => handler());
 }
 
 /** 日志运行状态：实际目录、当前文件、丢弃计数与最近错误。 */

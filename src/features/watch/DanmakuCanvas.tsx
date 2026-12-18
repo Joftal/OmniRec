@@ -23,10 +23,17 @@ import {
   pruneStaleLiveEntries,
   pruneStaleLiveScrollQueue,
 } from "./danmakuLiveGuard";
-import { paintReplayEmote, ReplayEmotes, type ReplayEmote } from "./replayEmote";
+import {
+  createReplayImageDecoder,
+  paintReplayEmote,
+  ReplayEmotes,
+  type ReplayEmote,
+} from "./replayEmote";
 import { planReplayFrame, type ReplayCursorState } from "./replayCursor";
 import { superChatTier } from "./superChatStyle";
-import { createEmoteFailureCache } from "./emoteFailureCache";
+import { createEmoteFailureCache, type EmoteFailureCache } from "./emoteFailureCache";
+import { platformImage } from "../../lib/platformImage";
+import { useProxyRuntime } from "../../lib/proxy";
 import { buildSuperChatCard, resolveRelayoutTop, splitScrollItemsForCard } from "./danmakuRelayout";
 
 type Props = {
@@ -256,6 +263,22 @@ export default function DanmakuCanvas({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const { t } = useTranslation();
+  // 所有表情都来自 B 站弹幕协议（历史回放帧图集由后端走 B 站图片路线）。
+  const proxyRuntime = useProxyRuntime();
+  const proxyKey = proxyRuntime
+    ? `${proxyRuntime.enabled}:${proxyRuntime.revision}:${proxyRuntime.configRevision}`
+    : "pending";
+  const proxyKeyRef = useRef(proxyKey);
+  proxyKeyRef.current = proxyKey;
+  const failedEmotesRef = useRef<EmoteFailureCache | null>(null);
+  const animatedFailedRef = useRef<EmoteFailureCache | null>(null);
+  if (!failedEmotesRef.current) failedEmotesRef.current = createEmoteFailureCache();
+  if (!animatedFailedRef.current) animatedFailedRef.current = createEmoteFailureCache();
+  useEffect(() => {
+    // 路线或签发版本变化后清掉失败冷却，让新预加载/动图重新按当前出口取图。
+    failedEmotesRef.current?.clear();
+    animatedFailedRef.current?.clear();
+  }, [proxyKey]);
   const enabledRef = useRef(enabled);
   enabledRef.current = enabled;
   const pausedRef = useRef(paused);
@@ -287,6 +310,7 @@ export default function DanmakuCanvas({
           if (pausedRef.current) redrawRef.current?.();
         },
         danmakuEmoteFrames,
+        createReplayImageDecoder((url) => platformImage("bilibili", url)),
       );
     }
     return replayEmotesRef.current;
@@ -405,27 +429,43 @@ export default function DanmakuCanvas({
     // 表情图集缓存跨 effect 存活；只有静态 <img> 缓存随绘制循环清理。
     const replayEmotes = ensureReplayEmotes();
     const images = new Map<string, HTMLImageElement>();
-    const failedEmotes = createEmoteFailureCache();
+    const failedEmotes = failedEmotesRef.current!;
     const loadingEmotes = new Set<string>();
     const preloadEmote = (emote: Emote | null | undefined) => {
       if (!emote || images.has(emote.url) || failedEmotes.isCoolingDown(emote.url) || loadingEmotes.has(emote.url)) return;
       loadingEmotes.add(emote.url);
       if (images.size >= 200) images.clear();
-      const image = new Image();
-      image.decoding = "async";
-      image.referrerPolicy = "no-referrer";
-      image.onload = () => {
-        loadingEmotes.delete(emote.url);
-        if (!disposed) {
-          images.set(emote.url, image);
-          if (pausedRef.current) redrawRef.current?.();
-        }
-      };
-      image.onerror = () => {
-        loadingEmotes.delete(emote.url);
-        if (!disposed) failedEmotes.markFailed(emote.url);
-      };
-      image.src = emote.url;
+      const epoch = proxyKeyRef.current;
+      // 先向平台图片入口换成本机/已选出口地址，失败只记占位，绝不把远端地址塞进 Image.src。
+      void platformImage("bilibili", emote.url)
+        .then((resolved) => {
+          if (disposed) return;
+          loadingEmotes.delete(emote.url);
+          if (epoch !== proxyKeyRef.current) return;
+          if (!resolved) {
+            failedEmotes.markFailed(emote.url);
+            return;
+          }
+          const image = new Image();
+          image.decoding = "async";
+          image.referrerPolicy = "no-referrer";
+          image.onload = () => {
+            loadingEmotes.delete(emote.url);
+            if (disposed || epoch !== proxyKeyRef.current) return;
+            images.set(emote.url, image);
+            if (pausedRef.current) redrawRef.current?.();
+          };
+          image.onerror = () => {
+            loadingEmotes.delete(emote.url);
+            if (!disposed && epoch === proxyKeyRef.current) failedEmotes.markFailed(emote.url);
+          };
+          image.src = resolved;
+        })
+        .catch(() => {
+          if (disposed) return;
+          loadingEmotes.delete(emote.url);
+          if (epoch === proxyKeyRef.current) failedEmotes.markFailed(emote.url);
+        });
     };
     const preloadEmotes = (emotes: readonly Emote[]) => {
       for (const emote of emotes) preloadEmote(emote);
@@ -433,10 +473,20 @@ export default function DanmakuCanvas({
 
     // 直播动图使用浏览器原生 img；回放按录像时钟绘制解码后的图集帧。
     const animatedNodes = new Map<LaidSegment, HTMLImageElement>();
-    const animatedFailed = createEmoteFailureCache();
+    const animatedPending = new Map<LaidSegment, object>();
+    const animatedFailed = animatedFailedRef.current!;
     const clearAnimated = () => {
+      animatedPending.clear();
       for (const node of animatedNodes.values()) node.remove();
       animatedNodes.clear();
+    };
+    const releaseAnimated = (laid: LaidSegment[]) => {
+      for (const segment of laid) {
+        if (segment.kind !== "emote" || !segment.emote.animated) continue;
+        animatedPending.delete(segment);
+        animatedNodes.get(segment)?.remove();
+        animatedNodes.delete(segment);
+      }
     };
     const animatedReady = (segment: LaidSegment): boolean => {
       if (segment.kind !== "emote") return false;
@@ -455,29 +505,57 @@ export default function DanmakuCanvas({
         if (animatedFailed.isCoolingDown(segment.emote.url)) continue;
         let node = animatedNodes.get(segment);
         if (!node) {
-          if (animatedNodes.size >= MAX_LIVE_ANIMATED_NODES) continue;
-          node = document.createElement("img");
-          node.alt = "";
-          node.decoding = "async";
-          node.referrerPolicy = "no-referrer";
-          node.draggable = false;
-          node.style.position = "absolute";
-          node.style.left = "0";
-          node.style.top = "0";
-          node.style.width = `${segment.width}px`;
-          node.style.height = `${segment.height}px`;
-          node.style.maxWidth = "none";
-          node.style.pointerEvents = "none";
-          node.style.userSelect = "none";
-          node.style.willChange = "transform";
-          node.onerror = () => {
-            animatedFailed.markFailed(segment.emote.url);
-            node?.remove();
-            animatedNodes.delete(segment);
-          };
-          node.src = segment.emote.url;
-          overlay?.appendChild(node);
-          animatedNodes.set(segment, node);
+          if (
+            animatedPending.has(segment) ||
+            animatedNodes.size + animatedPending.size >= MAX_LIVE_ANIMATED_NODES
+          ) {
+            continue;
+          }
+          const token = {};
+          const epoch = proxyKeyRef.current;
+          const emoteUrl = segment.emote.url;
+          animatedPending.set(segment, token);
+          // 动图节点同样先经平台图片入口；异步返回时核对代次/释放状态，过期结果不落节点。
+          void platformImage("bilibili", emoteUrl)
+            .then((resolved) => {
+              if (animatedPending.get(segment) !== token) return;
+              animatedPending.delete(segment);
+              if (disposed || epoch !== proxyKeyRef.current) return;
+              if (!resolved) {
+                animatedFailed.markFailed(emoteUrl);
+                return;
+              }
+              if (animatedNodes.has(segment) || animatedNodes.size >= MAX_LIVE_ANIMATED_NODES) return;
+              const image = document.createElement("img");
+              image.alt = "";
+              image.decoding = "async";
+              image.referrerPolicy = "no-referrer";
+              image.draggable = false;
+              image.style.position = "absolute";
+              image.style.left = "0";
+              image.style.top = "0";
+              image.style.width = `${segment.width}px`;
+              image.style.height = `${segment.height}px`;
+              image.style.maxWidth = "none";
+              image.style.pointerEvents = "none";
+              image.style.userSelect = "none";
+              image.style.willChange = "transform";
+              image.style.visibility = "hidden";
+              image.onerror = () => {
+                if (epoch === proxyKeyRef.current) animatedFailed.markFailed(emoteUrl);
+                image.remove();
+                if (animatedNodes.get(segment) === image) animatedNodes.delete(segment);
+              };
+              image.src = resolved;
+              overlay?.appendChild(image);
+              animatedNodes.set(segment, image);
+            })
+            .catch(() => {
+              if (animatedPending.get(segment) !== token) return;
+              animatedPending.delete(segment);
+              if (!disposed && epoch === proxyKeyRef.current) animatedFailed.markFailed(emoteUrl);
+            });
+          continue;
         }
         const segmentX = left + segment.x;
         const segmentY = top + (itemHeight - segment.height) / 2;
@@ -487,13 +565,6 @@ export default function DanmakuCanvas({
         }
         node.style.visibility = "visible";
         node.style.transform = `translate3d(${segmentX}px, ${segmentY}px, 0)`;
-      }
-    };
-    const releaseAnimated = (laid: LaidSegment[]) => {
-      for (const segment of laid) {
-        if (segment.kind !== "emote" || !segment.emote.animated) continue;
-        animatedNodes.get(segment)?.remove();
-        animatedNodes.delete(segment);
       }
     };
     // 回放游标：只按播放位置单调推进，seek 时重置。
@@ -1485,8 +1556,6 @@ export default function DanmakuCanvas({
       scQueue.length = 0;
       clearAnimated();
       images.clear();
-      failedEmotes.clear();
-      animatedFailed.clear();
       loadingEmotes.clear();
       clearDanmakuSpriteCache();
     };

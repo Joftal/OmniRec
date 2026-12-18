@@ -1,924 +1,406 @@
-# 分平台 HTTPS 代理功能开发实施方案
+# 262 · 分平台 HTTP/HTTPS 代理开发实施方案
 
-> **状态**：待确认 v8（已按第七轮架构审查补充） · **适用基线**：`8432c74` · **架构设计文档**：[261-分平台HTTPS代理架构设计文档](261-分平台HTTPS代理架构设计文档.md)
-
----
-
-## 1. 分批规划与文件所有权
-
-### 1.1 阶段依赖
-
-```mermaid
-flowchart LR
-  P1A["Phase 1A: 契约、代理核心、健康中心、子进程环境"] --> P1B["Phase 1B: 显式路由迁移、Monitor 句柄、broker 接口"]
-  P1B --> P2A["Phase 2A: 认证、更新、监控探测与全局通知"]
-  P1B --> P2B["Phase 2B: 录制等待恢复、观看/弹幕重试、统一建连"]
-  P1B --> P2C["Phase 2C: 图片通道、命令、启动退出、运行时事件"]
-  P2A --> P3["Phase 3: 前端设置页、图片接入、通知/重试 UI"]
-  P2B --> P3
-  P2C --> P3
-  P3 --> P4["Phase 4: 双端门禁与真机验收"]
-```
-
-**分批原则**：
-
-- 1A、1B 串行，负责所有跨模块接口：完整 `PlatformHttp` 契约、`Monitor` 句柄、`StreamBroker` 路由重置、共享代理健康中心/订阅、代理核心 API、错误类型与 i18n；
-- 1B 完成后，2A、2B、2C 的独占文件集合不重叠，且只依赖 1A/1B 已存在的接口，可以并行开发；跨模块协作通过 `ProxyHealthHub` 广播/订阅与 `ProxyManager` 完成，不互相调用未定义接口；
-- `state.rs`、`lib.rs`、`monitor.rs` 等跨阶段串行文件在表中注明，后置阶段只做增量修改。
-
-### 1.2 文件所有权
-
-| 阶段 | 目标 | 独占文件 |
-| --- | --- | --- |
-| **1A** | IPC 契约、平台注册表、代理核心（客户端池、本地中转、原始 CONNECT 诊断、弹幕建连、FFmpeg 路由）、健康中心/订阅、子进程环境清理、设置/凭据绑定与校验、全部代理后端文案 | [Cargo.toml](../src-tauri/Cargo.toml)、[Cargo.lock](../src-tauri/Cargo.lock)（包版本不变，根包依赖边会更新）、[ipc-types/src/lib.rs](../src-tauri/ipc-types/src/lib.rs)、`src/lib/bindings/*.ts`（生成）、[platform/mod.rs](../src-tauri/src/platform/mod.rs)、`platform/registry.rs`（新增）、`proxy/mod.rs`、`proxy/bridge.rs`、`proxy/ws.rs`、`proxy/diagnose.rs`（新增，reqwest 错误原始 CONNECT 复判）、`proxy/http.rs`（分类/客户端画像，可拆）、`proxy/health.rs`（新增，含共享 `ProxyHealthHub`）、[process.rs](../src-tauri/src/process.rs)、[settings.rs](../src-tauri/src/settings.rs)、[db.rs](../src-tauri/src/db.rs)（仅新增加密辅助方法）、[i18n.rs](../src-tauri/src/i18n.rs)、[lib.rs](../src-tauri/src/lib.rs)（仅新增 `mod proxy;`） |
-| **1B** | 删除无参数 `client()`，完整保留现有请求 API 并迁移约 50 处调用点与自定义 `.send()` 错误映射（原子取得 Client+RouteContext）；短链错误透传；抽出 `Monitor` 句柄与命令通道；`broker` 路由重置；`state.rs` 先持有 Monitor 句柄与常驻 `StreamServer`；`danmaku` 增加结构化的状态/重试接口桩 | [platform/http.rs](../src-tauri/src/platform/http.rs)、[bilibili.rs](../src-tauri/src/platform/bilibili.rs)、[douyin.rs](../src-tauri/src/platform/douyin.rs)、[douyu.rs](../src-tauri/src/platform/douyu.rs)、[huya.rs](../src-tauri/src/platform/huya.rs)、[douyin_follow.rs](../src-tauri/src/platform/douyin_follow.rs)、[douyu_follow.rs](../src-tauri/src/platform/douyu_follow.rs)、[huya_follow.rs](../src-tauri/src/platform/huya_follow.rs)、[account.rs](../src-tauri/src/account.rs)、[credential.rs](../src-tauri/src/credential.rs)（仅错误分类辅助/无业务改动）、[danmaku.rs](../src-tauri/src/danmaku.rs)（仅 HTTP 调用 + `retry_room`/状态/事件接口桩）、[douyin_ws.rs](../src-tauri/src/douyin_ws.rs)（仅 HTTP 调用/错误映射）、[broker.rs](../src-tauri/src/broker.rs)、[monitor.rs](../src-tauri/src/monitor.rs)（Monitor 句柄抽取、路由/健康空实现）、[state.rs](../src-tauri/src/state.rs)（保存 `monitor` 句柄与 `server` 字段；2C 再增量修改）、[commands.rs](../src-tauri/src/commands.rs)（仅 `room_add` 短链 `Result` 透传的窄改动；2C 再增量修改） |
-| **2A** | 三个认证模块与 B 站扫码改用统一客户端并统一错误映射/健康上报；更新器独立开关与 UA；动图表情走 B 站路由；监控代理健康探测（双目标/无重定向/端点验证）、健康 epoch 上报、清理、全局合并通知（含启动前端就绪握手与稳定健康窗口）；代理错误不标记账号失效 | [douyu_auth.rs](../src-tauri/src/douyu_auth.rs)、[huya_auth.rs](../src-tauri/src/huya_auth.rs)、[douyin_auth.rs](../src-tauri/src/douyin_auth.rs)、[account.rs](../src-tauri/src/account.rs)、[updater.rs](../src-tauri/src/updater.rs)、[emote_frames.rs](../src-tauri/src/emote_frames.rs)、[monitor.rs](../src-tauri/src/monitor.rs)（2A 增量） |
-| **2B** | 录制 FFmpeg 路由/中转 guard/`MediaClock` 确认媒体时间轴（以实测分片时长锚定、运行期 sidecar、JSONL 归一化与崩溃恢复）/`waiting_proxy` 等待恢复与唤醒/恢复预算事务化/计数器分离；观看路由、稳定错误码、重试与通知抑制；四平台弹幕统一建连、单 runner 驻留/Exhausted 不关闭 writer/状态事件；结构化错误与脱敏 | `recorder/timeline.rs`（新增）、[recorder.rs](../src-tauri/src/recorder.rs)、[recorder/recovery_tests.rs](../src-tauri/src/recorder/recovery_tests.rs)、[view.rs](../src-tauri/src/view.rs)、[danmaku.rs](../src-tauri/src/danmaku.rs)、[douyin_ws.rs](../src-tauri/src/douyin_ws.rs)、[filename.rs](../src-tauri/src/filename.rs)（`.timeline.json` 受管旁挂/长度预算）（`postprocess.rs`/`replay_index.rs` 仅按回归验证结果做适配，不改变输出语义） |
-| **2C** | 图片通道、release 常驻 StreamServer 访问、命令（含 `app_ui_ready`/`proxy_recheck`/`danmaku_retry`/`danmaku_status` 接入）、设置保存/凭据命令后的热更新（事务+写锁）、启动初始化、退出顺序、健康事件转发、不含 token 的运行时事件载荷 | [stream/server.rs](../src-tauri/src/stream/server.rs)、[commands.rs](../src-tauri/src/commands.rs)、[state.rs](../src-tauri/src/state.rs)、[lib.rs](../src-tauri/src/lib.rs)、[lifecycle.rs](../src-tauri/src/lifecycle.rs)（如需退出顺序接入） |
-| **3** | 设置页「网络与代理」、凭据卡片（origin 变化提示）、健康徽章/重新检测、全局通知映射、图片地址改写与启动门禁接入全部图片入口、观看/弹幕重试 UI、设置改动比较、中英文案与回归测试 | [ipc.ts](../src/lib/ipc.ts)、`src/lib/proxyImage.ts`（新增）、[App.tsx](../src/App.tsx)、[appNotices.ts](../src/lib/appNotices.ts)（`connectNoticeBridge.onSubscribed`）、[SettingsView.tsx](../src/features/settings/SettingsView.tsx)、`src/features/settings/NetworkSection.tsx`（新增）、[settingsDiff.ts](../src/features/settings/settingsDiff.ts)、[appNoticeFormat.ts](../src/lib/appNoticeFormat.ts)、[MonitorPage.tsx](../src/features/monitor/MonitorPage.tsx)、[ImportFollowsDialog.tsx](../src/features/monitor/ImportFollowsDialog.tsx)、[DouyinPoolDialog.tsx](../src/features/monitor/DouyinPoolDialog.tsx)、[WatchPage.tsx](../src/features/watch/WatchPage.tsx)、[DanmakuCanvas.tsx](../src/features/watch/DanmakuCanvas.tsx)、[replayEmote.ts](../src/features/watch/replayEmote.ts)、[RoomRecordingsPage.tsx](../src/features/media/RoomRecordingsPage.tsx)、[TasksPage.tsx](../src/features/tasks/TasksPage.tsx)、[zh-CN.json](../src/i18n/zh-CN.json)、[en-US.json](../src/i18n/en-US.json)、[ui-regression.test.mjs](../scripts/ui-regression.test.mjs) |
-| **4** | macOS arm64 与 Windows 11 x64 构建、Clippy、全量单测、真实 FFmpeg 集成测试、双端真机验收 | 无源码改动 |
-
-> [!IMPORTANT]
-> `account.rs`、`commands.rs`、`danmaku.rs`、`douyin_ws.rs`、`monitor.rs`、`state.rs` 在多个阶段出现，但相邻阶段均为串行（1A/1B 必先于 2A/2B/2C）；同一并行批次内一个文件只属于一个阶段。`commands.rs` 在 1B 只做 `room_add` 短链错误透传的窄改动，其余代理命令统一由 2C 增量修改。`i18n.rs` 的后端代理相关文案全部在 1A 准备，避免 2A/2C 并行冲突；前端 `appNoticeFormat.ts`/i18n JSON 归 Phase 3。
+> 2026-12-18 · 对齐 [261 首版设计 v10](261-分平台HTTPS代理架构设计文档.md) 和 [263 预期功能与使用场景](263-分平台代理预期功能与使用场景.md) · 源码基线 `1441389`，应用代码与 `8432c74` 相同。
 >
-> **Phase 1A 结构体字段适配特例**：给 `AppNotice`/`RecordingInfo`/`ViewSlotInfo` 新增字段会使所有结构体字面量立即编译失败，而这些构造点分布在 [recorder.rs](../src-tauri/src/recorder.rs)、[view.rs](../src-tauri/src/view.rs)、[account.rs](../src-tauri/src/account.rs)、[douyu_auth.rs](../src-tauri/src/douyu_auth.rs)、[huya_auth.rs](../src-tauri/src/huya_auth.rs)、[douyin_auth.rs](../src-tauri/src/douyin_auth.rs) 等后续阶段文件（以及各文件测试）。1A 必须对这些文件只做机械补字段/改用构造器（或为结构体提供 `Default`/构造函数并保持字段默认值）以保证 1A 独立编译；不做业务改动。后续 2A/2B 各自阶段再增量修改。`active_count()` 保持“有活动 FFmpeg 的会话数”语义即可让现有防休眠/托盘调用点自动排除等待；2B 提供 `waiting_count()`/`active_sessions_count()` 并修改 `begin_shutdown_if_idle`/`shutdown_all`，2C 只在需要处增加命令与注释。`recorder/timeline.rs` 归 2B 新增；`postprocess.rs`/`replay_index.rs` 若验证发现必须适配则归 2B。
+> **当前状态为本地实现与 macOS 验收。** 产品行为以 261 为准，日常场景见 263。第 1～10 节保留实施方案和验收标准，第 11 节记录当前代码的选择、实测范围和待验证项。
 
----
+## 1. 开发顺序和交付边界
 
-## 2. 依赖与接口契约
+首版只配置一个免认证的 HTTP 或 HTTPS 上游。已勾选平台的登录、Cookie 维护、关注、监控、信息更新、取流、录像、观看、弹幕和远端图片统一选路。所有业务在**临时网络故障**时允许自动直连，无独立关闭兜底选项。先确认故障来源，再判断哪一步可以安全重做。配置错误暂停相关请求，明确策略拒绝只暂停受限目标。应用更新沿用 [updater.rs](../src-tauri/src/updater.rs) 原路径。
 
-### 2.1 Cargo 依赖（不新增外部包）
-
-[Cargo.lock](../src-tauri/Cargo.lock) 已锁定以下传递依赖，1A 只需在 [Cargo.toml](../src-tauri/Cargo.toml) 显式声明，版本与锁文件一致：
-
-- `tokio-rustls = "=0.26.6"`
-- `rustls = { version = "=0.23.46", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }`：锁文件中 `rustls` 的加密后端是 `aws-lc-rs`；构造配置时用 `ClientConfig::builder_with_provider(aws_lc_rs::default_provider().into())`，不依赖进程全局默认值
-- `rustls-platform-verifier = "=0.7.1"`：生产用于 WS 外层代理 TLS/WS rustls 验证，与 reqwest 的 `rustls` feature 保持同一平台系统信任验证器
-- `rustls-pki-types = "=1.15.1"`
-- **不再增加 `hyper-util` 直接依赖**：核查锁定版本源码确认 `hyper_util::client::legacy::connect::proxy::TunnelError` 未公开且只区分 `ProxyAuthRequired`/`TunnelUnsuccessful`，不含 HTTP 状态码，无法可靠区分 CONNECT 4xx/5xx 或代理/目标 TLS 阶段；reqwest 错误复判改由 `proxy/diagnose.rs` 原始 CONNECT 完成（§3.1）。
-- 以上新增直接依赖包均已存在于 `Cargo.lock`；不新增/变更包版本，但根包 `omnirec` 的依赖边会更新（`Cargo.lock` 文本会有变化，不是“无改动”）。`rustls-native-certs` 继续作为传递依赖存在，不再作为生产直接依赖使用。
-
-`axum` 维持现有特性；图片通道查询参数用 `OriginalUri` + `url::form_urlencoded::parse` 解析。`tokio-tungstenite` 现有 feature `["rustls-tls-native-roots", "native-tls"]` 保持不变；**内层 WS 默认继续使用 `NativeTls`**，不无声切换 TLS 栈。
-
-### 2.2 IPC 契约（`ipc-types/src/lib.rs`）
-
-`Settings` 追加字段（凭据**不**进入 `Settings`）：
-
-```rust
-#[serde(default)]
-pub proxy_enabled: bool,
-#[serde(default)]
-pub proxy_url: String,
-/// 升序去重
-#[serde(default)]
-pub proxy_platforms: Vec<String>,
-#[serde(default)]
-pub proxy_updater: bool,
-/// 只读：后端保存时忽略前端传入的值
-#[serde(default)]
-pub proxy_has_auth: bool,
-/// 只读：后端保存时忽略前端传入的值
-#[serde(default)]
-pub proxy_username: String,
-```
-
-新增/调整导出类型（改动后运行 `bash scripts/gen-bindings.sh`）：
-
-```rust
-pub struct PlatformDescriptor {
-    pub id: String,
-    pub name_zh: String,
-    pub name_en: String,
-    /// domestic 或 global
-    pub region: String,
-    pub proxy_recommended: bool,
-}
-
-pub struct ProxyCredentialsInput {
-    pub username: String,
-    pub password: String,
-}
-
-pub struct ProxyTestInput {
-    pub proxy_url: String,
-    #[serde(default)]
-    pub username: String,
-    /// 凭据优先级：内嵌 URL > 显式非空 password > use_saved_password 按草稿规范 origin 查 map
-    #[serde(default)]
-    pub password: Option<String>,
-    #[serde(default)]
-    pub use_saved_password: bool,
-    /// None 表示通用 HTTPS 探测
-    #[serde(default)]
-    pub target_platform: Option<String>,
-}
-
-pub struct ProxyTestResult {
-    pub ok: bool,
-    #[ts(type = "number")]
-    pub latency_ms: u64,
-    pub status_code: Option<u16>,
-    pub target: String,
-    pub error_code: Option<String>,
-    pub message: String,
-}
-
-pub struct ProxyPlatformHealth {
-    pub platform: String,
-    /// ok、down 或 config_error
-    pub state: String,
-    pub error_code: Option<String>,
-    #[ts(type = "number | null")]
-    pub since: Option<i64>,
-}
-
-pub struct ProxyRuntimeInfo {
-    pub enabled: bool,
-    pub platforms: Vec<String>,
-    /// 更新器检查是否走代理（独立于平台勾选）
-    pub proxy_updater: bool,
-    #[ts(type = "number")]
-    pub generation: u64,
-    /// 健康/快照单调修订号：健康、配置错误、平台健康 epoch 变化也递增；用于前端丢弃同 generation 的旧回包
-    #[ts(type = "number")]
-    pub health_revision: u64,
-    /// 例如 http://127.0.0.1:54321/p/<token>（仅命令返回，事件不携带）
-    pub image_proxy_base: String,
-    pub health: Vec<ProxyPlatformHealth>,
-    /// 顶层配置错误稳定错误码（存储地址损坏/客户端构建失败固定为 proxy_config_invalid；无错误为 None）
-    pub config_error: Option<String>,
-}
-
-/// network://proxy-changed 事件载荷（不含 token / imageProxyBase）
-pub struct ProxyRuntimeUpdate {
-    pub enabled: bool,
-    pub platforms: Vec<String>,
-    pub proxy_updater: bool,
-    #[ts(type = "number")]
-    pub generation: u64,
-    #[ts(type = "number")]
-    pub health_revision: u64,
-    pub health: Vec<ProxyPlatformHealth>,
-    /// 稳定错误码，与 ProxyRuntimeInfo.config_error 一致
-    pub config_error: Option<String>,
-}
-
-/// 弹幕连接状态（供观看页/监控详情展示与重试按钮）
-pub struct DanmakuStatus {
-    pub room_id: String,
-    /// idle | connecting | connected | retrying | exhausted | config_error
-    pub state: String,
-    /// 稳定错误码（如 proxy_auth_failed/proxy_connect_failed）
-    pub error_code: Option<String>,
-}
-```
-
-`ViewSlotInfo` 追加只读稳定错误码字段（其他字段不变）：
-
-```rust
-/// 槽位错误为代理错误时的稳定错误码（proxy_*）；普通错误为 None
-#[serde(default)]
-pub error_code: Option<String>,
-```
-
-`RecordingInfo`（在 [ipc-types/src/lib.rs](../src-tauri/ipc-types/src/lib.rs) 现有类型上追加，带 `#[serde(default)]`）：
-
-```rust
-/// 录制是否处于代理故障等待恢复状态（无 FFmpeg 子进程但保留同一会话）
-#[serde(default)]
-pub waiting_proxy: bool,
-/// 等待原因稳定错误码（如 proxy_connect_failed/proxy_tunnel_failed/proxy_auth_failed），前端按语言本地化；非等待时为 None
-#[serde(default)]
-pub waiting_reason: Option<String>,
-/// 进入等待的 epoch 秒（用于冻结/标注“已录时长”，避免把等待时间计入）；非等待时为 None
-#[serde(default)]
-#[ts(type = "number | null")]
-pub waiting_since: Option<i64>,
-```
-
-`AppNotice`（追加结构化全局代理通知字段，其他 kind 用默认值）：
-
-```rust
-#[serde(default)]
-pub platforms: Vec<String>,
-#[serde(default)]
-pub error_code: Option<String>,
-```
-
-全局代理通知只使用新的 kind **`proxy_unavailable`**（`room_id=""`、`host_name=""`、`detail` 可选补充说明），不再设计 `proxy_recovered` kind；恢复只通过 `network://proxy-changed` 健康事件更新 UI 状态。
-
-- 以上结构体均带 `#[derive(Debug, Clone, Serialize, Deserialize, TS)]`、`#[serde(rename_all = "camelCase")]` 及 `#[ts(export, export_to = "../../../src/lib/bindings/")]`；
-- 凭据 origin 不匹配当前地址时 `Settings` 返回 `proxy_has_auth=false` / `proxy_username=""`，前端必须显示「原凭据不适用于新地址，请重新输入」提示（不声称已删除旧密文，撤销恢复旧地址后凭据重新生效）；
-- 健康状态只有 `ok` / `down` / `config_error`（删除含糊的 `recovering`）；`config_error` 不周期探测，等配置/凭据变化或 `proxy_recheck`；
-- `Settings.proxy_has_auth`/`proxy_username` 仅反映**当前 `proxy_url` origin 对应条目**的凭据；数据库按 origin 分条保存（最多 8 条 LRU；淘汰时保护**当前 origin**，地址切换带入新 origin 的同一事务还保护**旧当前 origin**供本次撤销，其他被淘汰旧 origin 撤销后需重输；UI/文档说明上限），origin 变更后旧 origin 条目保留但不生效，撤销恢复旧 origin 后重新生效；地址栏内嵌新凭据写入新 origin 条目、不覆盖旧 origin；`proxy_credentials_clear` 清空全部条目；`ProxyTestInput.use_saved_password` 按**草稿解析出的规范化 origin**在该 origin map 中查找对应条目（内嵌凭据/显式非空 password 优先；用户名取显式非空值否则已保存值；不回传密码/不改状态）；`proxy_test` 保持匿名、不注入 Cookie、不改全局状态/健康中心；
-- `ProxyPlatformHealth.state`：`ok` / `down`（可重试：`proxy_connect_failed`、`proxy_rejected`、**经端点控制面验证确认的 `proxy_tunnel_failed`**）/ `config_error`（仅 `proxy_auth_failed`、`proxy_tls_failed`、配置损坏/构建失败）；初始走代理平台为 `ok`；健康中心内部按平台维护 `health_epoch`（IPC 不必单独暴露）与 `failed_authority`，并通过顶层 `health_revision` 暴露最新修订号；
-- `ProxyTestResult`：`target_platform=None` 时固定测试 `https://www.gstatic.com/generate_204`，仅 `status_code == 204` 为 `ok=true`，其他 HTTP 状态 `ok=false` 并返回 `test_unexpected_status`；`target_platform=Some` 使用平台 `probe_url` 的**不自动重定向**临时客户端，收到初始任意 HTTP 响应（含 3xx/4xx/5xx）即 `ok=true` 并记录 `status_code`，代理连接/TLS/407/拒绝/经端点级确认的 `proxy_tunnel_failed`/超时返回 `ok=false` 与对应 `proxy_*`/`test_timeout` 错误码；
-
-> [!NOTE]
-> 测试命令只接受注册表内的平台 ID，不接受任意网址；`proxy_test` 必须匿名请求、不注入平台 Cookie、不把草稿/密码写入全局状态/健康中心/日志。平台探测地址见 261 §4.1（轻量 favicon/接口），健康探测同样以不自动重定向的请求收到任意初始 HTTP 响应视为控制面可达；探测自身 CONNECT 5xx/畸形/EOF/超时则按端点级 `proxy_tunnel_failed` 失败处理。
-
-### 2.3 代理核心 API（`proxy` 模块）
-
-```rust
-pub enum HttpProfile { PlatformApi, AuthDefault, AuthNoRedirect, AssetNoRedirect, Updater }
-/// 内层 WS TLS：保持现状默认 NativeTls；Rustls 仅在未来逐平台验证后启用
-pub enum WsTlsMode { NativeTls, Rustls }
-
-/// 可实例化的管理器；全局单例只是它的薄封装，测试使用独立实例或在受控测试夹具中注入。
-pub struct ProxyManager { /* 运行时配置、客户端池、中转、桥注册表、健康中心引用 */ }
-
-impl ProxyManager {
-    pub fn new(tls: TlsRoots) -> Self;
-    pub fn apply(&self, cfg: ProxyRuntimeConfig) -> ProxyApplyOutcome;
-    pub fn generation(&self) -> u64;
-    pub fn subscribe_runtime(&self) -> tokio::sync::watch::Receiver<ProxyRuntimeSnapshot>;
-    pub fn is_proxied(&self, platform: &str) -> bool;
-    /// 原子解析平台当前生效客户端与完整路由上下文（proxied / generation / health_epoch）；
-    /// 所有自定义请求/认证/emote/探测都只能通过本方法取得客户端，禁止分开调用客户端与上下文
-    pub fn resolve_http(&self, platform: &str, profile: HttpProfile)
-        -> Result<(reqwest::Client, RouteContext), ProxyError>;
-    /// 更新器独立开关下原子解析 (Client, RouteContext)
-    pub fn resolve_updater(&self) -> Result<(reqwest::Client, RouteContext), ProxyError>;
-    /// 内部经 map_proxy_error/verify_and_map_tunnel(..., ReportHealth) 返回结构化 PlatformError
-    pub async fn ffmpeg_route(&self, platform: &str) -> Result<FfmpegRoute, PlatformError>;
-    /// 内部经 map_proxy_error/verify_and_map_tunnel(..., ReportHealth) 返回结构化 PlatformError
-    pub async fn ws_connect(
-        &self,
-        platform: &str,
-        request: tokio_tungstenite::tungstenite::http::Request<()>,
-        tls: WsTlsMode,
-    ) -> Result<WsStream, PlatformError>;
-    /// 原始底层诊断（同端点/凭据/外层 TLS，5s、不发送业务数据、不递归上报/写健康）：
-    /// HTTPS 目标执行 CONNECT；HTTP 目标只验证代理 TCP/外层 TLS 与端点控制面
-    pub async fn diagnose_connect(
-        &self,
-        target_host: &str,
-        target_port: u16,
-        target_scheme: &str,
-    ) -> ProxyDiagnosis;
-    /// 端点控制面验证（5s 单飞，按端点指纹 + 平台聚合）：用平台 probe_url 的 HTTPS authority 做
-    /// CONNECT/最小探测；失败返回端点级 ProxyErrorKind，成功返回 None（目标级错误）
-    pub async fn verify_endpoint_control(&self, platform: &str) -> Option<ProxyErrorKind>;
-    pub async fn test(&self, input: &ResolvedProxyTest) -> ProxyTestResult;
-    pub fn shutdown_bridges(&self);
-}
-
-pub struct ProxyDiagnosis {
-    /// None 表示代理控制面可达（HTTPS CONNECT 200 / HTTP 代理连接与外层 TLS/HTTP 响应可达，原错误在目标侧）；
-    /// Some(proxy_connect_failed / proxy_tls_failed / proxy_auth_failed / proxy_rejected / proxy_tunnel_failed)
-    /// 注意 proxy_tunnel_failed 需再经 verify_endpoint_control 确认端点级后才进入 PlatformError::Proxy
-    pub kind: Option<ProxyErrorKind>,
-    pub connect_status: Option<u16>,
-}
-
-/// apply 原子替换后广播给录制/观看/弹幕；路由/凭据/开关/平台列表变化时 generation 递增；
-/// 健康/配置错误变化不递增 generation，但递增 health_revision；订阅者按 generation 判断配置变化、
-/// 按 health watch/epoch 处理恢复，避免同 generation 的旧健康结果覆盖新状态。
-pub struct ProxyRuntimeSnapshot {
-    pub enabled: bool,
-    pub platforms: Vec<String>,
-    pub generation: u64,
-    pub health_revision: u64,
-}
-
-/// 生产固定使用系统平台验证器（rustls-platform-verifier）；测试提供 DER 根证书列表，
-/// 同时用于构造 rustls RootCertStore、reqwest add_root_certificate/预配置 ClientConfig 与 native-tls 证书
-pub enum TlsRoots {
-    Native,
-    #[cfg(test)]
-    Custom {
-        rustls_der: Vec<Vec<u8>>,
-        native_der: Vec<Vec<u8>>,
-    },
-}
-
-pub struct FfmpegRoute {
-    /// 取得路由时原子捕获的 RouteContext（proxied / generation / health_epoch）
-    pub context: RouteContext,
-    pub input_args: Vec<String>,
-    pub env: Vec<(&'static str, String)>,
-    pub guard: FfmpegProxyGuard,
-}
-
-impl FfmpegProxyGuard {
-    /// 只返回本 guard 会话 nonce 在本次启动后记录的最近上游代理错误
-    pub fn last_error(&self) -> Option<ProxyErrorKind>;
-}
-
-pub struct ProxyApplyOutcome {
-    pub changed_platforms: Vec<String>,
-    /// 生效配置是否变化（不含仅健康状态变化）；仅 updater 变化不递增 image generation
-    pub runtime_changed: bool,
-    pub generation: u64,
-    pub health_revision: u64,
-    /// 客户端/TLS/中转构建失败时进入 config_error，不 panic
-    pub config_error: Option<ProxyErrorKind>,
-}
-
-pub fn validate_and_normalize_url(raw: &str, required: bool)
-    -> Result<ValidatedProxyInput, ProxyError>;
-
-pub enum ErrorReporting { ReportHealth, Silent }
-
-/// 请求/会话发起时原子捕获的代理路由上下文；generation 丢弃配置切换后的陈旧结果，
-/// health_epoch 丢弃健康恢复/状态推进后的陈旧失败或成功（健康变化不递增 generation）。
-pub struct RouteContext { pub proxied: bool, pub generation: u64, pub health_epoch: u64 }
-
-/// 统一错误映射入口（async：proxied 时可能执行原始 CONNECT 诊断）。
-/// 1. 直连错误按普通网络错误；
-/// 2. 诊断使用 err.url() 实际失败 URL（重定向后为最终目标），按 scheme/host:port 分类；
-/// 3. 407/连接/TLS/4xx 等明确控制面结果按 PlatformError::Proxy 返回；
-/// 4. CONNECT 5xx/畸形/EOF/超时返回内部 proxy_tunnel_failed，再调用 verify_endpoint_control：
-///    端点级 -> PlatformError::Proxy(proxy_tunnel_failed)；目标级 -> PlatformError::Network；
-/// 只有 ReportHealth、确实 proxied 且 ctx 的 generation+health_epoch 均匹配当前健康中心状态时，
-/// 才调用一次 health.mark_failure_at(..., failed_authority)；旧上下文 no-op 并降级为普通 Network/业务错误。
-pub async fn map_reqwest_error(
-    platform: &str,
-    ctx: RouteContext,
-    err: reqwest::Error,
-    reporting: ErrorReporting,
-) -> PlatformError;
-
-/// 桥 / WS / FFmpeg 路由等非 reqwest 错误的统一入口（仅用于明确分类，不得传 proxy_tunnel_failed）；
-/// Silent 只分类不上报；ctx.generation/health_epoch 落后时同降级。
-pub fn map_proxy_error(
-    platform: &str,
-    kind: ProxyErrorKind,
-    failed_authority: Option<&str>,
-    ctx: RouteContext,
-    reporting: ErrorReporting,
-) -> PlatformError;
-
-/// proxy_tunnel_failed 的异步验证入口：先执行/复用 verify_endpoint_control（按端点指纹+平台单飞），
-/// 端点级才返回 PlatformError::Proxy(proxy_tunnel_failed) 并按 (generation, health_epoch) 上报 down；
-/// 目标级返回普通 Network 且不写代理健康。桥/WS/FFmpeg guard 的 tunnel_failed 必须走本入口。
-pub async fn verify_and_map_tunnel(
-    platform: &str,
-    failed_authority: Option<&str>,
-    ctx: RouteContext,
-    reporting: ErrorReporting,
-) -> PlatformError;
-
-/// HTTP 响应统一辅助（url 为本次响应实际请求 URL，用于 scheme/authority）：
-/// - HTTP 目标：当前上下文 proxied 的 407 返回 Some(PlatformError::Proxy(proxy_auth_failed)) 并上报；
-/// - HTTPS 目标：隧道已建立，407 也属于源站响应，按普通业务错误返回 None 并 mark_ok_at；
-/// - 其他任意可判定隧道已建立的响应（HTTP 目标非 407；HTTPS 目标任意状态含 3xx/4xx/5xx）
-///   按完整 ctx 调用幂等 health.mark_ok_at(platform, authority, ctx) 并返回 None；
-///   failed_authority 与本次 authority 不匹配时不误清 CDN 故障；
-/// - Silent 不写健康，仅当前上下文 HTTP 目标 407 返回 Proxy(auth)；旧上下文不写健康。
-pub fn map_proxy_response(
-    platform: &str,
-    url: &str,
-    ctx: RouteContext,
-    status: reqwest::StatusCode,
-    reporting: ErrorReporting,
-) -> Option<PlatformError>;
-```
-
-- `map_reqwest_error`/`map_proxy_error`/`verify_and_map_tunnel`/`map_proxy_response` 是**唯一**公共分类/上报入口，不再暴露“只分类、调用方自行记得上报”的第二套函数；`PlatformHttp` 发送辅助与认证模块默认 `ReportHealth`，监控分支不再重复手工 `mark_failure`（`mark_failure`/`mark_ok` 本身仍幂等）；健康探测、`proxy_test`、图片通道、emote_frames、updater 显式传 `Silent`。
-- 非 2xx HTTP 响应映射同样集中在 `PlatformHttp`/发送辅助：先调用 `map_proxy_response`（HTTP 目标 407 → auth；HTTPS 目标 407 → 源站业务错误 + mark_ok；非 407 → 按上下文幂等 `mark_ok_at`），再保留原有平台状态码分类；探测/测试的 `Silent` 路径不上报健康。
-- `proxy/diagnose.rs` 契约：`diagnose_connect` 与 `proxy/bridge.rs`/`proxy/ws.rs` 共用原始 CONNECT 读写/状态映射函数，生产使用 `TlsRoots::Native` 平台验证器；仅在 reqwest 经代理发送错误路径调用（HTTP 407 响应不诊断）；**诊断目标以 `err.url()` 为准**并按端点指纹 + 目标 authority 做 1–2 秒单飞/短 TTL 缓存；另实现 `verify_endpoint_control(platform)` 对平台 `probe_url` authority 做 5 秒控制面验证（按端点指纹 + 平台单飞），供 `proxy_tunnel_failed` 复判；诊断/验证请求不写入健康中心、不触发通知、不携带任何平台 Cookie。
-
-`PlatformError` 新增携带错误码的代理变体（261 §7.1）：
-
-```rust
-pub enum PlatformError {
-    // ...现有变体...
-    Proxy { kind: ProxyErrorKind, message: String },
-}
-// code(): proxy_connect_failed / proxy_auth_failed / proxy_tls_failed / proxy_rejected / proxy_tunnel_failed / proxy_config_invalid
-// 注：proxy_tunnel_failed 仅在 verify_endpoint_control 确认端点级后经 PlatformError::Proxy 返回；目标级映射为普通 Network 错误
-// down 可重试：proxy_connect_failed / proxy_rejected / proxy_tunnel_failed（端点级）
-// config_error 仅 proxy_auth_failed / proxy_tls_failed / proxy_config_invalid
-// is_throttle() = true；is_rate_limited()/is_auth_expired()/is_risk_blocked() = false
-// broker.note_failure 对 PlatformError::Proxy 不写入失败冷却（由健康中心/会话等待逻辑处理）
-```
-
-`ProxyHealthHub`（`proxy/health.rs`，1A 实现）：
-
-```rust
-pub struct ProxyNoticePayload {
-    pub platforms: Vec<String>,
-    pub error_code: Option<String>,
-    pub detail: Option<String>,
-}
-
-pub struct ProxyHealthEvent {
-    pub platform: String,
-    pub state: String,
-    pub error_code: Option<String>,
-    pub since: Option<i64>,
-    pub runtime_generation: u64,
-    /// 本次健康状态/失败目标的单调 epoch；每次状态变化、reset、sync_runtime 均推进
-    pub health_epoch: u64,
-    /// 全局健康/配置错误修订号（健康变化也递增，用于事件与前端快照排序）
-    pub health_revision: u64,
-    pub failed_authority: Option<String>,
-}
-
-impl ProxyHealthHub {
-    /// 以当前状态记一次失败/成功（内部/测试便捷入口）；failed_authority 传入触发失败的 authority
-    pub fn mark_failure(&self, platform: &str, kind: ProxyErrorKind, failed_authority: Option<&str>);
-    pub fn mark_ok(&self, platform: &str, authority: Option<&str>);
-    /// 同时校验 generation 与 health_epoch：二者均匹配当前状态且平台在当前走代理集合时才生效；
-    /// 旧 generation/旧 epoch 的迟到失败或成功直接 no-op（不写健康、不触发通知、不改周期）
-    pub fn mark_failure_at(
-        &self, platform: &str, kind: ProxyErrorKind, failed_authority: Option<&str>,
-        generation: u64, health_epoch: u64,
-    );
-    pub fn mark_ok_at(&self, platform: &str, authority: Option<&str>, generation: u64, health_epoch: u64);
-    /// 同步当前走代理平台集合与运行时代际：新增平台初始化为 ok/epoch=0；取消勾选只从健康快照移除，
-    /// 相关平台 epoch 推进（作废在途结果），不当作恢复、不重置通知周期
-    pub fn sync_runtime(&self, platforms: &[String], generation: u64);
-    /// 端点配置指纹（总开关/规范化 origin/生效凭据指纹）变化时调用：更新 fingerprint/generation，
-    /// 推进 epoch/health_revision，清空 failing_platforms/待发通知并回到 Idle（已武装）
-    pub fn begin_endpoint_config(&self, fingerprint: u64, generation: u64);
-    /// 顶层配置损坏/构建失败（即使没有走代理平台/仅 updater）：记录顶层错误并进入当前 fingerprint 的 Pending 周期，
-    /// payload 可为 platforms=[] + proxy_config_invalid；仅当前 generation 生效；恢复/指纹变化走 begin_endpoint_config
-    pub fn mark_config_error(&self, generation: u64);
-    /// 清除顶层构建型 config_error（proxy_recheck 同指纹重建成功后），不改变 fingerprint/通知周期；
-    /// 若 Pending 中已无任何失败则丢弃待发
-    pub fn clear_config_error(&self, generation: u64);
-    /// 仅重置指定平台健康显示（例如配置重建后的候选 ok），推进该平台 epoch，不改变 failing_platforms/通知周期
-    pub fn reset_platform(&self, platform: &str);
-    pub fn reset_all(&self);
-    pub fn health_revision(&self) -> u64;
-    pub fn snapshot(&self) -> Vec<ProxyPlatformHealth>;
-    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<ProxyHealthEvent>;
-    pub fn mark_ui_ready(&self);
-    /// Pending 时按“当前仍失败的走代理平台”动态构造 payload；若仅顶层配置错误则返回 platforms=[]/
-    /// error_code=proxy_config_invalid；已无任何故障则静默进入 Consumed/稳定窗口并返回 None
-    pub fn pending_unavailable_notice(&self) -> Option<ProxyNoticePayload>;
-    /// 已发送或因 notify_error=false 被抑制：转 Consumed，不会补发
-    pub fn mark_notice_delivered(&self);
-    /// proxy_recheck 使用：不改 fingerprint、不清 failing_platforms，只唤醒 worker 立即探测
-    pub fn request_recheck(&self);
-}
-
-/// 通知重新武装所需连续健康窗口（默认 300 秒）；期间再次失败只重置窗口，不进入 Pending。
-pub const NOTICE_STABLE_HEALTHY_WINDOW: Duration = Duration::from_secs(300);
-```
-
-- `mark_failure`/`mark_failure_at`/`mark_ok`/`mark_ok_at` 幂等：状态/错误码/失败目标或 failing 集合变化时才递增 health_revision 并广播；状态/错误码已相同仍确保 platform 加入 failing_platforms 但不重复广播；`mark_ok` 即使健康状态已经是 `ok`（例如路由 reset 后的候选 ok）也必须从 failing_platforms 移除并在集合清空时结束周期；**对当前不在走代理集合（`sync_runtime` 未包含该平台）、generation 落后或 health_epoch 不匹配的迟到旧 guard/在途结果/探测结果直接 no-op**，不为直连/新配置平台新建健康/通知；`proxy_connect_failed`/`proxy_rejected`/`proxy_tunnel_failed` 进入 `down`（记录 failed_authority）；`proxy_auth_failed`/`proxy_tls_failed`/`proxy_config_invalid` 进入 `config_error`；
-- 恢复清除规则：`mark_ok_at` 带 authority；若当前 `failed_authority` 非空，只有 authority 与之匹配（或恢复探针确认固定 probe 与 failed_authority 均可达时由 worker 传特殊确认）才清故障，API 域名成功不能清掉流媒体 CDN 故障；`mark_ok_at` 清除后推进该平台 health_epoch 与全局 health_revision，使恢复前发起的尝试全部失效；
-- 通知周期状态机：`begin_endpoint_config` 是唯一“指纹变化立即回到 Idle（已武装）”入口；`mark_ok` 从 failing_platforms 移除该平台，集合清空时不立即武装，而是进入 Consumed 并设 `rearm_at = now + NOTICE_STABLE_HEALTHY_WINDOW`（默认 300 秒）；稳定窗口内有新失败只加入集合并重置窗口，不进入 Pending；窗口连续无失败到期才回 Idle（已武装）；`sync_runtime`/`reset_platform`/`reset_all` 只动健康显示与 epoch，不当作恢复、不结束周期；顶层 `mark_config_error(generation)` 在无平台失败时也建立 Pending（发送时 `platforms=[]`、`error_code=proxy_config_invalid`），有平台失败时与其他失败合并发送；`proxy_recheck` 不改变周期，只请求 worker 立即探测；`notify_error=false` 由 worker 调 `mark_notice_delivered` 消费（进入 Consumed/稳定窗口，不补发）；
-- `ProxyManager::apply` 如果客户端/TLS/中转构建失败，或 `load` 发现 `proxy_enabled=true` 但存储地址非法/空，设置顶层 `config_error=proxy_config_invalid` 并调用健康中心标记所有当前走代理平台为 `config_error`（无走代理平台时仍保留顶层错误并调用 `mark_config_error(generation)` 建立一次全局配置错误通知），不 panic、不降级直连；`begin_endpoint_config` 仅指纹变化时调用（重置健康与周期），平台列表变化走 `sync_runtime` 并 reset 变更平台健康（推进其 health_epoch）；`resolve_http`/`resolve_updater` 同样返回配置错误；**apply 在单一内部写锁内完成运行时快照切换、`sync_runtime(platforms, generation)`/`begin_endpoint_config(fingerprint, generation)` 更新健康中心代际与集合、reset 变更平台健康并标记 config_error，完成后再释放锁并广播 runtime/health watch/事件；并发到达的旧上下文上报要么在代际/epoch 更新前被随后 reset 清除，要么在更新后 no-op，订阅者读取到的始终是完整的当前 generation/health_epoch/健康**；同指纹重建（proxy_recheck 修复构建失败）成功后调用 `clear_config_error`，不清空 fingerprint/周期；
-- 全局 `proxy::health()` 提供给监控健康 worker、录制/观看/弹幕订阅、命令与事件构建器。
-
-全局便捷函数（`proxy::global()`、`resolve_http(...)`、`resolve_updater()`、`proxy::health()` 等）只转发到全局单例与健康中心。**测试接缝**：`ProxyManager` 可独立实例化；涉及生产 `PlatformHttp`/监控/录制集成测试通过 `proxy::test_override`（`#[cfg(test)]` mutex）或在子进程中使用独立全局配置，禁止并行测试写真实全局状态导致串扰。
-
-### 2.4 共享请求模块的新写法（1B，完整保留现有 API）
-
-```rust
-pub struct PlatformHttp { platform: String } // 每次发送时解析当前客户端，不缓存旧 reqwest::Client；支持动态 room.platform
-
-pub fn for_platform(platform: &str) -> PlatformHttp;
-
-impl PlatformHttp {
-    /// 唯一客户端/上下文入口：在一次运行时快照内原子解析当前客户端与完整 RouteContext（proxied/generation/health_epoch）
-    pub fn resolve(&self) -> Result<(reqwest::Client, RouteContext), PlatformError>;
-    /// 用 resolve() 返回的同一个 client 构造请求，禁止另行获取 client 或 route_context
-    pub fn request(&self, client: &reqwest::Client, method: reqwest::Method, url: &str) -> Result<reqwest::RequestBuilder, PlatformError>;
-    pub async fn map_error(&self, err: reqwest::Error, ctx: RouteContext) -> PlatformError; // 内部 await map_reqwest_error(..., ReportHealth)，使用 err.url()
-    pub fn map_response(&self, url: &str, status: reqwest::StatusCode, ctx: RouteContext) -> Option<PlatformError>; // 内部 map_proxy_response(..., ReportHealth)，按 scheme 处理 407
-
-    pub async fn get_json<T: DeserializeOwned>(
-        &self, url: &str, referer: &str, extra_headers: &[(&str, &str)]
-    ) -> Result<T, PlatformError>;
-    pub async fn get_json_with_date<T: DeserializeOwned>(
-        &self, url: &str, referer: &str, extra_headers: &[(&str, &str)]
-    ) -> Result<Fetched<T>, PlatformError>;
-    pub async fn get_json_anon<T: DeserializeOwned>(
-        &self, url: &str, referer: &str, extra_headers: &[(&str, &str)]
-    ) -> Result<T, PlatformError>;
-    pub async fn get_json_with_headers<T: DeserializeOwned>(
-        &self, url: &str, referer: &str, extra_headers: &[(&str, &str)]
-    ) -> Result<FetchedWithHeaders<T>, PlatformError>;
-    pub async fn get_json_with_headers_anon<T: DeserializeOwned>(
-        &self, url: &str, referer: &str, extra_headers: &[(&str, &str)]
-    ) -> Result<FetchedWithHeaders<T>, PlatformError>;
-    pub async fn get_text(
-        &self, url: &str, referer: &str, extra_headers: &[(&str, &str)]
-    ) -> Result<(String, Option<i64>), PlatformError>;
-    pub async fn get_text_preserving_precondition(
-        &self, url: &str, referer: &str, extra_headers: &[(&str, &str)]
-    ) -> Result<(String, Option<i64>), PlatformError>;
-    pub async fn post_form_json<T: DeserializeOwned>(
-        &self, url: &str, referer: &str, origin: Option<&str>,
-        form: &[(&str, String)], extra_headers: &[(&str, &str)]
-    ) -> Result<Fetched<T>, PlatformError>;
-    pub async fn post_json<T: DeserializeOwned>(
-        &self, url: &str, referer: &str, origin: &str,
-        body: &impl serde::Serialize, extra_headers: &[(&str, &str)]
-    ) -> Result<Fetched<T>, PlatformError>;
-    pub async fn post_octets(
-        &self, url: &str, body: Vec<u8>, headers: &[(&str, &str)]
-    ) -> Result<Vec<u8>, PlatformError>;
-    pub async fn post_form_json_with_headers<T: DeserializeOwned>(
-        &self, url: &str, referer: &str, origin: &str, cookie: &str,
-        form: &[(&str, String)]
-    ) -> Result<FetchedWithHeaders<T>, PlatformError>;
-}
-```
-
-- 以上签名和返回类型与当前 [platform/http.rs](../src-tauri/src/platform/http.rs) 保持一致（包括 `Fetched`/`FetchedWithHeaders`/Date 头/`extra_headers`/请求体上限/Cookie 注入/状态码映射）；每次发送内部只调用一次 `resolve()`，确保实际使用的 client 与 `RouteContext` 来自同一快照；
-- 非 2xx 状态映射中，按目标 scheme 处理 `407`：**HTTP 目标**经代理收到 407 映射为 `PlatformError::Proxy(proxy_auth_failed)` 并上报；**HTTPS 目标**收到 407 是源站响应（隧道已建立），按业务错误映射并调用 `mark_ok_at`；其他业务状态保留原映射；直连请求不分类代理错误；
-- `request()` 返回的构建器供自定义 `.send()` 调用点使用：调用方必须先 `let (client, ctx) = for_platform(p).resolve()?`，用同一个 `client` 构造请求，发送失败 `await map_error(err, ctx)`、响应调用 `map_response(actual_url, status, ctx)`，并保留自定义 Cookie、体积上限和 401/403/412/429 分类；不得绕过代理错误分类与健康上报；request build/body/decode 错误不进入代理诊断；`huya.rs` 等外层 `tokio::time::timeout` 包裹 `.send()` 的地方改为 `RequestBuilder::timeout(...)` 等让 reqwest 返回可分类 timeout error 的写法（再进入 `map_reqwest_error` 诊断），禁止外层 `Elapsed` 吞掉代理错误；响应体读取超时归普通网络/Parse，不判代理故障；`map_reqwest_error` 内部从 `err.url()` 取实际失败 URL（重定向后的目标）做诊断；
-- **短链与返回 Option 的辅助函数**：`bilibili::expand_short_link` 改 `Result<Option<String>, PlatformError>`，`commands::room_add` 透传代理错误（不得 `.ok()?` 退化为“无法识别输入”）；`douyin::ensure_ttwid_cookie` 等审计 `.ok()?`，主链路必须透传，只有显式声明的可选探测才允许 Silent 吞错；
-- `map_reqwest_error`/`map_proxy_error`/`verify_and_map_tunnel`/`map_proxy_response` 在 `PlatformHttp` 错误处理、认证模块、`douyin_ws` 自定义请求等所有生产出口调用并传 `ReportHealth`；`updater`/`emote_frames`/图片通道/`proxy_test`/健康探测传 `Silent`；不再提供两个不同的公共映射函数；`proxy_tunnel_failed` 必须走 `verify_and_map_tunnel`，不能在桥/WS/FFmpeg 分支直接当普通网络错误吞掉；
-- 开发构建中，如果请求域名不属于该平台的 `api_domains`，就记一条 `WARN`（只用于诊断，不改变路由）；注册表单测额外断言所有平台 API/认证/更新器 URL 为 HTTPS（HTTP 拉流由桥处理）；
-- 删除无参数的 `client()` 与旧的同名全局函数，保证漏改的调用点编译失败；
-- 现有测试中的 `client().get(...)` 改为 `let (client, ctx) = for_platform("<platform>").resolve()?; client.get(...)` 并通过相同发送辅助处理。
-
-### 2.5 `broker` / `monitor` / `danmaku` 对外接口（1B 定义）
-
-```rust
-impl StreamBroker {
-    /// 清除该平台的流缓存、房间信息缓存、失败冷却、平台级限速闸门时间，并递增平台 epoch；
-    /// 保留在途锁对象，但在途结果因 epoch 变化被丢弃（1B 完整实现）
-    pub fn reset_platform_route(&self, platform: &str);
-}
-
-pub struct MonitorHandle { /* 命令通道 + 健康中心 + 状态快照 */ }
-
-impl MonitorHandle {
-    /// 代理路由变化：清平台冷却、单房退避、缺失计数、手动探测状态与健康状态，并错峰立即检查
-    pub fn on_proxy_route_changed(&self, platform: &str);
-    /// 代理配置错误重置/手动重新检测后触发立即检查
-    pub fn on_proxy_recheck(&self, platform: Option<&str>);
-    /// 当前各平台代理健康状态
-    pub fn proxy_health(&self) -> Vec<ProxyPlatformHealth>;
-}
-
-// 1B 在 monitor.rs 抽取 MonitorHandle 并让 monitor::spawn 返回 Arc<MonitorHandle>；
-// 1B 先返回空实现/默认状态，2A 实现探测、清理与通知；state.rs 1B 保存句柄，2C 提供命令访问。
-
-impl DanmakuHub {
-    /// 手动重试：重置计数/状态并 notify 同一 runner；已停止但 refs>0 返回 true；无连接/已关闭返回 false
-    pub fn retry_room(&self, room_id: &str) -> bool;
-    /// 录制等待恢复/续录时调用：即使处于 Exhausted/ConfigError 也重置计数并唤醒同一 runner 重连，复用 writer
-    pub fn wake_for_recording(&self, room_id: &str);
-    /// 查询当前弹幕连接状态；无连接返回 None
-    pub fn status(&self, room_id: &str) -> Option<DanmakuStatus>;
-    // 状态变化发 danmaku://state(DanmakuStatus)；订阅由 DanmakuHub 内部维护
-}
-
-pub const EVENT_DANMAKU_STATE: &str = "danmaku://state";
-```
-
----
-
-## 3. 分阶段实施细节
-
-### 3.1 Phase 1A：契约、代理核心、健康中心与子进程环境
-
-1. **平台注册表 `platform/registry.rs`**：
-   - 按 261 §4.1 填写四平台元数据：轻量 `probe_url`（B 站 `room/v1/Room/get_info`、抖音/斗鱼/虎牙 favicon）、`api_domains`（含抖音 `bytedance.com` 覆盖 `ttwid.bytedance.com`）、`image_cdn_hosts`、`image_referer`（初始 `None`）；
-   - 提供 `all()`、`find(id)`、`is_valid(id)`、`domain_belongs(platform, host)`、`is_allowed_image_host(platform, host)`；
-   - 通配符按点分边界匹配：`*.hdslb.com` 匹配 `i0.hdslb.com`，不匹配 `evilhdslb.com`；host 归一化小写、拒绝尾点/IP/非默认端口；
-   - 单测核对所有生产 API 域名常量（含 `ttwid.bytedance.com`）均在对应 `api_domains` 中。
-2. **子进程环境统一清理（[process.rs](../src-tauri/src/process.rs)）**：
-   - 在 `background()` 中对 `http_proxy`、`https_proxy`、`all_proxy`、`no_proxy` 及大写同名共 8 个变量调用 `env_remove`，`background_async` 自动继承；
-   - 盘点并迁移仍直接调用 `std::process::Command::new` 拉起 FFmpeg/探测器的生产代码（测试代码不要求）；外部浏览器打开链接不走该清理（由系统浏览器决定）；
-   - 该清理无条件生效（即使代理总开关关闭）。
-3. **代理地址、凭据与 origin 绑定（[settings.rs](../src-tauri/src/settings.rs)、[db.rs](../src-tauri/src/db.rs)）**：
-   - **显式端口校验**：先用原始 authority（去 scheme、切掉 `/?#`、去 userinfo、处理 `[ipv6]:port`）检查是否出现 `:<digits>`，再用 `url::Url::parse` 解析；不能直接要求 `Url::port().is_some()`（url 2.5 会把 `:80`/`:443` 规范化为 `None`）；协议只允许 `http`/`https`，`socks5://` 等明确报错；路径只允许空或 `/`；不允许查询参数、片段、控制字符；IPv6 保留方括号；去掉首尾空白和末尾单斜杠；
-   - 规范化后的 URL 按 `url` 序列化（默认端口省略），统一 `origin()` 为 `scheme://host[:port]`（默认端口省略）；凭据绑定、撤销比较、运行时匹配全部使用同一个函数；
-   - 内嵌 `user:pass@` 从 URL 拆出并 percent-decode；用户名非空、不含 `:`/控制字符、<=255 字节；密码非空、不含控制字符、<=1024 字节；校验错误不包含密码原文；
-   - 凭据结构为 origin 分条的有界 map（最多 8 条 LRU）`{ origin: { username, password } }`，整体加密为 `enc:v1:` 保存于 `network.proxy_auth`；条目带 `last_used_ms`；`validate_and_normalize_url` 返回 `embedded_auth` 与 `origin`；
-   - 校验模式：`proxy_enabled=true` 时强制地址非空且格式合法（`required=true`）；`proxy_enabled=false` 时允许地址为空并**跳过代理格式强制校验**（保留/清理原值并只限制长度/无控制字符），确保数据库地址损坏时用户能先关闭总开关保存设置；`proxy_test` 始终校验草稿；
-   - `load`：读取并解密 map；**仅当当前 `proxy_url` origin 在 map 中**才回显 `proxy_has_auth=true`/`proxy_username`；其他 origin 条目保留但绝不用于当前地址；解密失败/JSON 损坏记 `WARN` 按空 map 处理且**保留损坏密文不覆盖**（普通设置保存不写 `network.proxy_auth`），显式 `proxy_credentials_set`/`clear` 才修复/清空；过滤未注册平台并记 WARN、排序去重；`proxy_url` 非法/空但 `proxy_enabled=true` 时不静默变直连：在 `ProxyRuntimeConfig` 标记 `config_invalid`（顶层 `config_error=proxy_config_invalid`），受影响平台进入 Fail-Closed `config_error` 并记 `WARN`，不 panic；`Settings.proxy_url` 回显保存的原始字符串（正常保存必为规范化无凭据地址）供用户修正，不把它改成空或关闭；
-   - `save`：忽略前端只读字段；**即使总开关关闭也先尝试按正常规则解析 URL 并剥离内嵌凭据**（合法则规范化保存并写凭据条目）；仅当关闭状态下 URL 为空，或提交的非法字符串与数据库当前已存的损坏原值完全一致时允许原样保存（用于关闭损坏配置/保存其他设置），**新输入的非法地址仍拒绝并提示**；地址 origin 变化只改变当前生效 origin，**不删除任何已有 origin 条目**；地址栏内嵌新 `user:pass@` 时只写入/覆盖新 origin 条目，保留旧 origin 供撤销；LRU 淘汰在写回时执行，排除当前 origin、以及“本次 origin 切换”前的旧当前 origin（保证撤销）；仅改平台/更新器/大小写但 origin 不变保留生效；保存时 `proxy_platforms` 含未知注册表 ID 时拒绝并返回用户校验错误，合法 ID 排序去重（`load` 则过滤旧库未知 ID 并 WARN）；
-   - **原子持久化与写锁**：`settings::save` 把 `network.proxy_*` 设置键与（仅当有地址内嵌凭据变化时的）加密凭据 map 放进同一个 `db.set_settings` 事务；`proxy_credentials_set/clear` 也写 map 并构造返回 `Settings`；应用层引入 `proxy_write_lock: tokio::sync::Mutex<()>`，覆盖“spawn_blocking 读改写数据库 + `ProxyManager::apply` + 健康/事件更新”的整段，`settings_update`/`proxy_credentials_set`/`proxy_credentials_clear` 共用该锁，确保运行时应用顺序与数据库提交顺序一致；DB/TLS/客户端构建在 spawn_blocking 中完成，快速路径不阻塞 UI 线程；
-   - `proxy_credentials_set` 写入数据库当前已保存且有效的 `proxy_url` 对应 origin 条目；`proxy_credentials_clear` 清空整个 map（物理删除密文，不可撤销，前端二次确认）；`set_proxy_credentials` 要求数据库当前保存的 `proxy_url` 有效，前端在地址草稿未保存/非法或与已保存地址 origin/URL 不一致时禁用保存凭据；
-   - 新增 `clear_proxy_credentials(db)`、`load_proxy_runtime(db) -> ProxyRuntimeConfig`（含 origin、当前 origin 生效凭据、平台、updater、config_invalid、端点配置指纹：`enabled` + 规范化 origin + 生效凭据哈希；指纹不暴露密码）；
-   - `defaults()` 补齐新字段；旧库缺键回落默认值。
-4. **客户端池与画像（`proxy/http.rs` / `proxy/mod.rs`）**：
-   - 直连客户端：5 种画像全部 `.no_proxy()`（认证/更新器/emote/图片通道也一样）；
-   - 代理客户端：`Proxy::all(url)`，有凭据时 `.basic_auth()`；**不附 loopback `NoProxy`**（防止目标/重定向落入 `127.0.0.1`/`localhost`/`::1` 时绕过代理直连本机）；为带自动跳转的画像配置自定义 redirect policy，拒绝回环/链路本地/未指定/私有网段字面量变体与 userinfo（非法跳转按目标/业务错误处理，不直连）；按「代理 origin + 凭据指纹」缓存；只改勾选列表不重建；同一时刻只保留当前配置对应池或做有界淘汰，防止反复编辑地址/凭据累积旧连接池；
-   - 客户端构建失败返回 `ProxyError`，由 `apply` 记录为配置错误，不 panic；同指纹 `apply` 可作为 `proxy_recheck` 的重建入口（重建客户端/中转、成功后 `clear_config_error`，不重置 fingerprint/通知周期）；
-   - 更新器 UA 由调用方按 `OmniRec/{version}` 在请求上设置，不固化在客户端；`resolve_http(platform, profile)` 与 `resolve_updater()` 在一次快照读取内原子返回 `(Client, RouteContext)`；禁止再暴露分开的 `route_context`/`http_client` 组合；
-   - `ProxyManager::apply` 只对平台路由/地址/凭据/总开关/平台列表变化递增 image generation；仅 updater 开关变化时输出 `runtime_changed=true` 但 generation 不变/事件仍发以更新 `ProxyRuntimeInfo.proxy_updater`；**任何健康/配置错误/epoch 变化不递增 generation，而是递增 `health_revision` 并广播事件**；apply 在同一原子快照内计算 `endpoint_fingerprint`，先更新运行时快照/当前 generation 与健康中心 epoch/health_revision，再调用 `begin_endpoint_config(fingerprint, generation)`（仅指纹变化）或 `sync_runtime(platforms, generation)`，不得误重置通知周期；释放内部写锁后再广播 watch/事件；
-   - 应用新配置失败（地址非法或客户端/中转构建失败）时，**不能保留旧可用配置继续发请求**：运行时快照替换为 `config_invalid` 并记录顶层 `config_error=proxy_config_invalid`；受影响平台 `resolve_http`/`resolve_updater` 直接返回 `ProxyError`/`proxy_config_invalid`（不发起任何网络），并在健康中心把当前走代理平台标为 `config_error`；未选入走代理的平台直连客户端仍可用，总开关关闭/更新器开关关闭等未使用代理的路径仍直连（仅 `.no_proxy()` 直连客户端自身构建失败属全局内部错误时也返回配置错误）；进行中的旧会话按“不打断录制”沿用旧桥/旧路由直到重连或收尾。
-4b. **原始 CONNECT 诊断与端点控制面验证 `proxy/diagnose.rs`**：
-   - 抽出与 `proxy/bridge.rs`、`proxy/ws.rs` 共用的 CONNECT 握手/状态分类函数（读取响应头上限 16 KiB、不吞隧道后续字节、只接受 200；407→auth；4xx 非 407→rejected；5xx/EOF/畸形/响应读取超时→tunnel_failed；连接/超时→connect_failed；HTTPS 代理外层 TLS 证书/握手失败→tls_failed）；
-   - `ProxyManager::diagnose_connect(target_host, target_port, target_scheme)` 使用当前代理端点/生效凭据/`TlsRoots`，5 秒总超时，不发业务数据、不带 Cookie、不写健康中心/日志明文密码：**HTTPS 目标**发完整 CONNECT 并按响应状态判定（200 返回 `kind=None` 表示代理控制面可达、原错误按目标侧处理；5xx/畸形/EOF/超时返回 `Some(proxy_tunnel_failed)` 待进一步验证）；**HTTP 目标**只建立代理 TCP 连接（必要时外层 TLS），连接/TLS 失败按前者分类，成功返回 `kind=None`（原错误按普通网络/目标错误处理）；需要区分端点级时由上层 `map_reqwest_error` 用平台调用 `verify_endpoint_control(platform)`；HTTP 目标经 reqwest 收到非 407 HTTP 响应不进入诊断，按平台/业务响应处理（已知限制写入文档，平台 API 必须 HTTPS）；
-   - **`verify_endpoint_control(platform)`**：使用同一代理端点/凭据/`TlsRoots`，对平台 `probe_url` 的 HTTPS authority 做 5 秒最小 CONNECT（或 HTTP 探针）验证，按「端点指纹 + 平台」1–2 秒单飞聚合；失败（连接/TLS/407/4xx/5xx/畸形/EOF/超时）返回端点级 `ProxyErrorKind`（5xx/EOF/畸形/超时归一为 `proxy_tunnel_failed`；4xx→rejected；407→auth 等），成功（CONNECT 200 或收到任何 HTTP 响应）返回 `None`（目标级错误）；HTTP 目标/桥/WS/FFmpeg guard 的 `proxy_tunnel_failed` 统一经此验证；
-   - `map_reqwest_error` 仅在 proxied 且**发送/接收请求错误**（非 request build/body/decode 错误，非 HTTP 407 响应）时 await 诊断；**诊断目标优先取 `err.url()`（reqwest 实际失败 URL，重定向后为最终目标），仅缺失时才回退原入参 URL**；按「端点指纹 + 目标 scheme/host:port」短 TTL（1–2 秒）单飞合并；诊断得到 `tunnel_failed` 时调用 `verify_endpoint_control`（或复用单飞结果）再分类为 `PlatformError::Proxy(proxy_tunnel_failed)` 或普通 `Network`；诊断失败/竞态配置切换导致无法确定时回落普通 `Network`（不误报 auth；连接失败可判 `proxy_connect_failed`）；**所有映射先比较 `ctx.generation` 与 `ctx.health_epoch`：不匹配时只返回降级的普通 Network/业务错误，不写健康/通知**；
-   - `map_reqwest_error`/`verify_and_map_tunnel` 为 `async fn`；`map_proxy_error` 同步供明确类型（connect/TLS/auth/rejected）复用，调用方传入发起 attempt 时捕获的完整 `RouteContext`；`map_proxy_response` 按目标 scheme 处理 407（仅 HTTP 目标可能是代理 auth；HTTPS 目标 407 为源站响应并 mark_ok）与成功 `mark_ok_at`；测试覆盖 `ReportHealth`/`Silent` 只上报一次/零上报、旧 generation/health_epoch no-op、重定向后诊断目标、HTTPS 源站 407、CONNECT 502 端点级/目标级；
-5. **本地中转 `proxy/bridge.rs`**：
-   - 每个「代理 origin + 凭据指纹」共享一个实例；监听 `127.0.0.1:0`，32 字节随机令牌；每个 guard 生成独立会话 nonce，本地 Basic 用户名为 `omnirec-<nonce>`、密码为令牌，常量时间校验用户名格式/密码；未鉴权返回 407 + `Proxy-Authenticate: Basic realm="omnirec"` + `Connection: close`；
-   - 请求头读取超时 5 秒、上限 16 KiB；上游连接/外层 TLS/CONNECT 响应头超时 10 秒、响应头上限 16 KiB；读取 CONNECT 响应不吞掉隧道后续字节；
-   - 目标校验拒绝回环、链路本地、未指定/组播及常见私有网段字面量与非规范本机变体（`localhost.`、IPv4-mapped IPv6、十进制/缩写 IP 等；不解析域名，域名交上游）；IPv6 方括号解析正确；代理服务器本身在回环允许（Clash 场景）；威胁模型文档中明确令牌并非目标白名单，同用户进程拿到令牌仍可经代理访问任意公网 host:port；
-   - 上游连接失败/外层 TLS 证书失败/连接超时分别记录 `proxy_connect_failed`/`proxy_tls_failed`/`proxy_connect_failed`；CONNECT 407 记录 `proxy_auth_failed` 并回本地 502；4xx（非 407）记录 `proxy_rejected`；5xx/畸形/EOF/响应读取超时记录 `proxy_tunnel_failed`（是否端点级由 `verify_and_map_tunnel` 验证，见 §2.3），均回本地 502；上游错误写入**按会话 nonce 分开的**错误快照（`ProxyErrorKind` + 单调序号/时间），guard 只读取本人 nonce 且序号晚于 guard 创建的错误；**并发安全的成功清理**：每次上游尝试启动记录 `start_seq`，只有明确成功（CONNECT 200、CONNECT 隧道内收到目标 HTTP 响应、或回退分支收到 2xx/3xx/非歧义成功响应）才清空 `seq < start_seq` 的旧错误，若期间已有更新失败则保留；绝对地址回退的 4xx/5xx 等歧义响应不清除旧错误；guard 释放清理该 nonce，带 TTL 兜底；
-   - **HTTP 目标默认 CONNECT-first**：收到 `GET http://host/...` 后先向上游发送 `CONNECT host:port`；上游 200 → 在隧道内发送 origin-form 请求（`GET /path HTTP/1.1` + `Host`），之后响应状态全部属于目标；上游 CONNECT 的控制面状态按上一条规则分类；
-   - **绝对地址回退分支**（仅当上游对 CONNECT 返回 `405`/`501` 时启用）：每连接单请求，仅 GET/HEAD/OPTIONS，拒绝带请求体/chunked；剥离客户端 Proxy-* 头、注入上游 Basic、校验并转发目标，强制请求与响应 `Connection: close` 并保留 body framing；流式转发响应；同一连接第二个请求不会被透传；**上游 407 必须拦截为 `proxy_auth_failed` 并返回本地 502，不得透传给 FFmpeg**；其余 4xx/5xx 与源站响应不可区分，只作为目标 HTTP 响应透传，不记录为 `proxy_rejected`/`proxy_tunnel_failed`，不据此写健康或恢复；仅 2xx/3xx 按并发序号清旧错误；
-   - 并发限制：全局单实例 256、单会话 32（常量可调）；超限仅关闭本地连接并记录诊断日志，不写入代理错误快照、不触发健康中心/通知（避免多路 HLS 高并发误判代理故障）；accept 循环用 `Weak` 或显式关闭句柄避免与桥结构形成引用环；关闭时广播 watch 信号并中止在途连接任务；
-   - `FfmpegProxyGuard(Option<Arc<LocalConnectBridge>>, session_nonce)` 暴露 `last_error()`；`ProxyManager::shutdown_bridges()` 关闭所有已注册桥（含旧配置 guard 仍持有的桥）。
-6. **统一弹幕建连 `proxy/ws.rs`**：
-   - `ProxyTransport` 实现 `AsyncRead + AsyncWrite + Unpin + Send`；直连/代理都调用 `client_async_tls_with_config` 返回同一 `WsStream` 类型；
-   - 代理路径：TCP 连代理；`https://` 代理先做外层 rustls 握手（SNI 为代理主机名/IP，去方括号；生产使用 `rustls-platform-verifier` 构建配置，与 reqwest 同一平台信任验证）；发送 CONNECT 并附 Basic 凭据；响应头上限 16 KiB 且不吞后续字节；只接受 200，407 映射 `proxy_auth_failed`，其他状态映射 `proxy_rejected`/`proxy_tunnel_failed`（tunnel_failed 经 `verify_and_map_tunnel` 确认）；
-   - 内层 TLS 使用调用方指定 `WsTlsMode`；四平台默认 `NativeTls`（保持当前行为）；`TlsRoots::Custom { rustls_der, native_der }` 为 NativeTls/Rustls 测试提供自签根证书；
-   - 整流程外层 10 秒超时；错误明确区分代理连接/代理 TLS/代理认证/代理拒绝/端点级隧道失败/目标握手；`ws_connect` 在入口原子捕获当前 `RouteContext`（generation+health_epoch），明确错误经 `map_proxy_error`、隧道失败经 `verify_and_map_tunnel` 转成 `PlatformError` 返回并只上报一次（旧上下文降级普通错误/不写健康），目标侧握手错误保留普通错误（不误报代理）；HTTP 前置接口错误由调用方通过 `PlatformHttp` 统一入口得到结构化 `PlatformError`；
-7. **FFmpeg 路由 `ffmpeg_route`**：
-   - 直连：返回空参数、空环境、空 guard、当前 `RouteContext`；
-   - 走代理：**所有代理形态统一** `effective = http://omnirec-<nonce>:<令牌>@127.0.0.1:<端口>` 并返回共享中转 guard，不再有直接传上游 HTTP 代理的路径；
-   - 环境变量：`http_proxy`、`HTTP_PROXY` 设为 `effective`；`no_proxy`、`NO_PROXY` 设为 `127.0.0.1,localhost,::1`；输入选项 `["-http_proxy", effective]`；
-   - 取得路由原子返回 `RouteContext`（`proxied`/`generation`/`health_epoch`），调用方启动前复核并把完整上下文存入 `Active`/`SlotState`/`FfmpegProxyGuard`；路由/桥获取失败按该上下文经统一映射返回 `PlatformError`（`proxy_tunnel_failed` 走 `verify_and_map_tunnel`）；旧 generation 或旧 health_epoch 的结果不写当前健康。
-8. **共享健康中心 `proxy/health.rs`**：
-   - `ProxyHealthHub` 保存当前走代理平台的 `ProxyPlatformHealth`（`ok` / `down` / `config_error`，`error_code`、`since`）与内部 `health_epoch`、`failed_authority`、当前 generation、全局 `health_revision`，实现 §2.3 的完整 API；`sync_runtime`/`begin_endpoint_config`/`reset_platform` 在健康中心锁内更新 generation/平台集合并推进相关 platform `health_epoch` 与 `health_revision`（begin 还清空周期与旧失败，令通知回到 Idle 已武装）；`mark_failure`/`mark_failure_at` 幂等更新健康并加入本轮 `failing_platforms`（仅当平台在当前走代理集合且 generation+health_epoch 均匹配才生效）；`proxy_connect_failed`/`proxy_rejected`/`proxy_tunnel_failed`（仅端点级）进入 `down`；`proxy_auth_failed`/`proxy_tls_failed`/`proxy_config_invalid` 进入 `config_error`；`mark_ok`/`mark_ok_at` 幂等恢复健康并从 `failing_platforms` 移除（同一上下文校验；若 `failed_authority` 非空，仅 authority 匹配或恢复探针确认全部目标可达时才清除）；
-   - 纯状态机计算探测间隔 15/30/60 秒封顶、`due_probe(now)`、配置错误不探测（`proxy_rejected`/`proxy_tunnel_failed` 可探测）；`config_error` 由配置/凭据变更或探测/请求成功清除；`proxy_recheck` 只设立即探测标志，不先改状态；monitor 调度前读健康快照，`down`/`config_error` 平台跳过请求（启动期已损坏配置也不先发首轮请求），恢复清理后错峰唤醒；
-   - 通知状态机按 §2.3：`Idle/Pending/Consumed + failing_platforms + endpoint_fingerprint + rearm_at(health_revision)`；`pending_unavailable_notice` 在发送时按当前仍失败的走代理平台动态生成 payload（`platforms` 升序；`error_code` 优先级：config 错误优先于 down 错误，down 顺序 `proxy_connect_failed` > `proxy_rejected` > `proxy_tunnel_failed`；`detail` 可选）；平台取消勾选无其他失败时丢弃但不重置周期；`begin_endpoint_config` 才立即重置；集合清空后进入 Consumed 并设 `rearm_at = now + NOTICE_STABLE_HEALTHY_WINDOW`（默认 300 秒），窗口内新失败不发新通知并重置窗口，连续健康到期才回 Idle（已武装）；`notify_error=false` 标记 Consumed 不补发；
-   - 前端就绪握手：`mark_ui_ready()` 由幂等 `app_ui_ready()` 调用；worker 仅在 `ui_ready` 后调用 `pending_unavailable_notice()`；`mark_notice_delivered()` 统一处理已发送或 notify 关闭的消费；若 worker 尚未启动，`ui_ready`/pending 状态保留到 worker 启动后处理；
-   - 订阅事件携带平台、状态、错误码、generation、health_epoch、health_revision、failed_authority，供录制/观看/弹幕/命令与 `network://proxy-changed` 事件转发任务使用；`sync_runtime` 增删健康展示不改周期但推进相关 epoch；`request_recheck` 唤醒 worker；`clear_config_error(generation)` 供 `proxy_recheck` 同指纹重建成功后清除构建型顶层错误，不重置周期。
-9. **后端文案（[i18n.rs](../src-tauri/src/i18n.rs)）**：
-   - 一次性补齐全部代理错误与 `proxy_config_invalid`/`proxy_rejected`/`proxy_tunnel_failed`/`test_unexpected_status`/`test_timeout`、地址校验错误、凭据 origin 不匹配与清除确认提示、健康通知（仅 `proxy_unavailable` 及平台/错误类型参数）、中转上游错误、会话重试/等待/配置错误/媒体时间轴状态文案、代理测试结果的中英文；**稳定错误码到展示文案的映射集中管理**（`ProxyErrorKind::code()`/i18n），`RecordingInfo.waiting_reason`、`ProxyRuntimeInfo.config_error`、`DanmakuStatus.error_code`、`ViewSlotInfo.error_code`、`AppNotice.error_code` 只传稳定错误码；不添加恢复通知文案。
-
-### 3.2 Phase 1B：显式路由迁移、Monitor 句柄与接口桩
-
-1. 在 [platform/http.rs](../src-tauri/src/platform/http.rs) 实现 §2.4 完整 `PlatformHttp`。保留每个现有方法的参数、Cookie 注入、体积上限、状态码映射与返回类型；删除 `client()` 与旧全局函数。每次发送通过 `resolve()` 原子取得 `(Client, RouteContext)`；所有发送失败统一 `await map_error(err, ctx)`（内部 `map_reqwest_error(..., ReportHealth)`，使用 `err.url()` 诊断），收到响应先调用 `map_response(url, status, ctx)` 按 scheme 处理 407/成功恢复再走原非 2xx 分类；`read_body_capped` 等响应体读取错误不判代理故障。同步迁移 `PlatformHttp` 外仍保留的 `.send()`/client 直接调用入口（含 `huya.rs` 探测的外层 4s timeout 改为统一请求超时包装）；不得分开调用 `resolve_http` 与构造请求。短链 `bilibili::expand_short_link` 改 `Result<Option<String>, PlatformError>`，同步适配 `commands::room_add` 透传代理错误；审计 `.ok()?`/`if let Ok` 网络调用（如 `ensure_ttwid_cookie`）。
-2. 迁移以下文件的全部调用点（按当前基线统计，包含直接 `.send()` 的自定义请求）：
-
-| 文件 | 平台 | 调用点数（约） | 备注 |
-| --- | --- | --- | --- |
-| [account.rs](../src-tauri/src/account.rs) | `bilibili` | 11 | 扫码/续期显式 Cookie/Set-Cookie 保持 |
-| [bilibili.rs](../src-tauri/src/platform/bilibili.rs) | `bilibili` | 10 | 短链跳转改 `Result<Option<String>, PlatformError>`，保持最终域名校验并透传代理错误；`commands.rs::room_add` 同步适配 |
-| [huya.rs](../src-tauri/src/platform/huya.rs) | `huya` | 7 | 房间页/取流反码保持体积上限；4s 探测超时改统一发送辅助，禁止吞掉代理错误 |
-| [douyu.rs](../src-tauri/src/platform/douyu.rs) | `douyu` | 6 | Date 头签名保持 |
-| [douyin_follow.rs](../src-tauri/src/platform/douyin_follow.rs) | `douyin` | 5 | 自定义 Cookie/401/403/412/429 分类与 body 上限保持 |
-| [douyin.rs](../src-tauri/src/platform/douyin.rs) | `douyin` | 4 | 含 ttwid 注册、页面/enter 自定义请求，统一错误映射 |
-| [danmaku.rs](../src-tauri/src/danmaku.rs) | 对应房间平台 | 4 | 仅 HTTP 调用；新增 `retry_room`/`status`/`EVENT_DANMAKU_STATE` 接口桩与错误结构化封装类型 |
-| [douyin_ws.rs](../src-tauri/src/douyin_ws.rs) | `douyin` | 3 | 页面/短链请求错误映射 |
-| [douyu_follow.rs](../src-tauri/src/platform/douyu_follow.rs) | `douyu` | 2 | |
-| [huya_follow.rs](../src-tauri/src/platform/huya_follow.rs) | `huya` | 2 | WUP 二进制 POST 保留 headers |
-
-3. 测试中的 `client().get(...)` 改为 `let (client, ctx) = for_platform("<platform>").resolve()?; client.request(...)`，并使用同样错误映射；补并发 apply 测试证明同一请求的 client 与 RouteContext 来自同一快照、以及热更新交错时不会出现旧上下文配新客户端。
-4. [broker.rs](../src-tauri/src/broker.rs) 完整实现 `reset_platform_route`：清 `groups`、`infos`、`failures`、`gates` 时间戳并递增 `platform_epochs`，保留在途共享锁；`note_failure` 对 `PlatformError::Proxy` 不写入平台失败冷却；补跨平台隔离、在途 epoch 丢弃与代理错误不冷却单测。
-5. [monitor.rs](../src-tauri/src/monitor.rs) 抽取 `Monitor`/`MonitorHandle` 与命令通道/唤醒 `Notify`：`monitor::spawn` 返回句柄；1B 提供 `on_proxy_route_changed`、`on_proxy_recheck`、`proxy_health` 的空/基础实现并接入 [state.rs](../src-tauri/src/state.rs)（`AppState` 保存 `monitor` 句柄与常驻 `server: Arc<StreamServer>`；后者当前仅 debug 字段）；2A 实现真实代理逻辑并在 `monitor::spawn` 内启动**独立于房间监控循环与间隔的 proxy health worker**（即使 `monitor.interval_sec=0`、无房间、平台监控暂停也运行，消费健康中心、按 15/30/60s 探测、发唯一一条不可用通知）以及 `proxy-changed` 事件转发任务（订阅健康中心，合并 `ProxyRuntimeUpdate` 并 `emit`；不依赖 monitor 循环持有 StreamServer token）；监控循环改为可被命令/健康探测唤醒，不能只靠 `sleep(TICK)`。
-6. 本阶段结束时代理默认关闭；在未设置代理环境变量时全量 `cargo test --locked --lib` 通过。**注意**：直连客户端增加 `.no_proxy()` 且子进程清空代理环境变量，按产品口径是有意行为变化；走代理客户端不再有 loopback `NoProxy`（由桥/redirect policy 显式拒绝回环目标）；基线测试若在设置 `HTTPS_PROXY` 的环境运行，需要按新契约断言直连。**`Cargo.lock` 会因根包新增直接依赖边而变化（包版本不变），不能要求 diff 为空，只要求无新版本/锁文件可 `--locked` 构建。** 测试使用非回环合成域名（如 `platform.test`）经 127.0.0.1 Mock 代理应答/隧道，避免命中直连 NoProxy 或被桥/调试目标校验拒绝；直连断言访问 127.0.0.1 本地目标，代理计数为零；另补“走代理请求重定向到 127.0.0.1 不得直连本地服务”测试。
-
-### 3.3 Phase 2A：认证、更新、监控探测与全局通知
-
-1. **认证模块与统一错误映射**：
-   - [douyu_auth.rs](../src-tauri/src/douyu_auth.rs)：删除私有客户端，改用 `proxy::resolve_http("douyu", AuthNoRedirect)`（保留 15s 超时、无跳转、gzip、UA、响应体上限与现有 Probe/Transient 分类）；
-   - [huya_auth.rs](../src-tauri/src/huya_auth.rs)：改用 `resolve_http("huya", AuthDefault)`；
-   - [douyin_auth.rs](../src-tauri/src/douyin_auth.rs)：改用 `resolve_http("douyin", AuthDefault)`；
-   - [account.rs](../src-tauri/src/account.rs)：确认扫码/刷新/复验全部走 `bilibili` 路由；
-   - 认证模块中所有 `.send()`/响应分支在发送前用 `let (client, ctx) = resolve_http(...)` 原子取得客户端与 RouteContext，改用 `await proxy::map_reqwest_error(..., ctx, ..., ErrorReporting::ReportHealth)` 与 `map_proxy_response(..., ctx, ...)`（`err.url()` 诊断；`proxy_tunnel_failed` 走 `verify_and_map_tunnel`）：代理错误转为带 `proxy_*` 错误码的 `AppError::Platform`/刷新状态消息（不转为 `AppError::User`、不误标登录失效，代理错误时**不得 emit `credential_expired`**），由统一入口一次上报健康中心；成功收到可判定隧道已建立的响应会按完整上下文 `mark_ok_at`（HTTPS 源站 407 不判代理错误）；各平台补 HTTP 目标 407、HTTPS 源站 407、连接拒绝、代理 TLS 失败、CONNECT 5xx 端点级/目标级单测与“只上报一次”断言。保持原有 Probe/Transient 语义：代理错误可显示为暂时无法验证但状态保留具体 `proxy_*` 消息/状态，不写成账号过期。
-2. **账号不误判**：在各平台复验/续期分支确认 `PlatformError::Proxy` 只视为「暂时无法验证」：不标记失效、不发登录失效通知；认证状态/错误消息显示具体代理错误；代理错误不得把账号标记为 expired。
-3. **更新器**：[updater.rs](../src-tauri/src/updater.rs) 生产路径每次检查用 `let (client, ctx) = proxy::resolve_updater()` 原子取得客户端与上下文，每次请求携带 `OmniRec/{version}` UA；总开关关闭或 updater 开关关闭时直连 `.no_proxy()`。代理错误通过 `map_reqwest_error(..., ctx, ..., ErrorReporting::Silent)`（`err.url()` 诊断，`proxy_tunnel_failed` 走 `verify_and_map_tunnel`）生成具体错误/离线结果（不上报健康中心、不触发平台代理通知；旧 generation/health_epoch 降级普通网络错误）。补 Mock 代理测试验证开关优先级（总开关关闭 + updater=true 仍直连；总开关开启 + 平台列表为空 + updater=true 走代理）。
-4. **动图表情**：[emote_frames.rs](../src-tauri/src/emote_frames.rs) 固定使用 `resolve_http("bilibili", AssetNoRedirect)`（保持禁跳转、8 秒、4 MiB 上限、不注入账号 Cookie；对共享 UA 变化做真实 CDN 验证）；用同一次 resolve 的 `(client, ctx)` 发请求，代理错误通过 `Silent` 映射返回可用错误文案，不上报健康中心/不触发通知、旧上下文降级普通错误。
-5. **监控健康探测与恢复（[monitor.rs](../src-tauri/src/monitor.rs)）**：
-   - 实现 `on_proxy_route_changed`/`on_proxy_recheck`：`on_proxy_route_changed` 清平台 `not_before`、单房 schedule 退避/错误、`missing`/`unfollow_misses`、`manual_probe` 状态、follow snapshot 中受影响项；调用 `broker.reset_platform_route(platform)`；把该平台房间下次检查设为 `now + 0..2s` 错峰；通过 `Notify` 立即唤醒循环；`on_proxy_recheck` 只清 schedule 退避并错峰立即检查，**不调用 `reset_platform` 把健康直接改成 ok**（健康由探测成功后的 `mark_ok` 更新）；
-   - 所有请求错误分支（`run_douyin_follow_cycle`、各平台 `run_batch_check`、`check_room_with_live`、`check_room_error`、手动房探测降级/fallback）先识别 `PlatformError::Proxy`：
-     - `PlatformHttp` 的统一错误映射已按 `ReportHealth` 调用一次 `mark_failure`（幂等），监控分支不再重复手工上报；读健康状态决定是否暂停；
-     - 可重试 `proxy_connect_failed`/`proxy_rejected`/端点级 `proxy_tunnel_failed`：暂停该平台批量/单房检查，不累加房间退避，不触发批量冷却；
-     - 配置错误 `proxy_auth_failed`/`proxy_tls_failed`/`proxy_config_invalid`：进入 `config_error`，暂停检查但不安排周期探测；
-     - 注意 `PlatformError::Proxy(proxy_rejected/proxy_tunnel_failed)` 不再被误归为 `config_error`；目标级不可达是普通 Network；成功收到可判定隧道已建立的平台响应由统一响应辅助 `mark_ok`（校验 generation+health_epoch+failed_authority）清除健康故障；
-   - **独立 proxy health worker**（`monitor::spawn` 内额外 spawn，与房间调度循环/间隔无关）：
-     - 监控调度（1B 后循环）在把房间放入批量/单房检查前查询健康快照：平台 `down`/`config_error` 直接跳过且不写房间退避/冷却（启动期已是配置错误也不先发首轮请求）；健康恢复清理后重新排期并 `Notify` 唤醒；
-     - 每秒消费健康中心状态；**等 `app_ui_ready` 握手后**才调用 `pending_unavailable_notice()` 取当前 payload；若为 `notify_error=false` 或按 §2.3 无可发故障则直接 `mark_notice_delivered()` 消费（不发送、不补发）；否则构造唯一 `AppNotice { kind: "proxy_unavailable", platforms, error_code, detail, ... }` emit 后 `mark_notice_delivered()`（`platforms` 可为空表示仅顶层配置错误）；前端 ready 前只保留 Pending；恢复/全部 `mark_ok`/配置修复丢弃待发；**恢复后进入 Consumed 稳定窗口（默认 300 秒，`rearm_at`），窗口内再次失败不重新 Pending、不发新通知**；周期内其他失败/其他平台/房间/探测失败全部静默；**不发恢复通知**；
-     - 对 `down`（含 `proxy_rejected`/端点级 `proxy_tunnel_failed`）平台且无在途 probe，按 15/30/60 秒封顶探测；每次 probe 启动时用 `resolve_http(platform, PlatformApi)` 原子捕获 `(client, ctx)`（含 generation+health_epoch），使用**不自动跟随重定向**的客户端匿名请求 `probe_url`（单请求 `.timeout(5s)`、不注入 Cookie、丢弃响应体，收到任意初始 HTTP 响应含 3xx/4xx/5xx 即该目标隧道可达）；若当前 `failed_authority` 非空且与 probe authority 不同，另行用最小 CONNECT/HEAD 请求验证该 authority 可达；探针自身遇到 CONNECT 5xx/畸形/EOF/超时（`proxy_tunnel_failed`）或 `PlatformError::Proxy` 直接视为端点级故障（不降级普通网络）；仅当固定 probe 与 failed_authority 均可达才 `mark_ok_at`，否则 `mark_failure_at`；所有结果携带 probe 启动时 ctx，若 generation/health_epoch 已变则 no-op；普通网络/业务错误仅在明确判定目标可达时恢复，探测自身失败不递归触发；
-     - `config_error` 不周期探测；`proxy_recheck` 通过 `request_recheck` 唤醒立即探测（存储地址非法不改状态；构建型错误由命令层同指纹重建成功后再探测）；探测成功统一走恢复清理（清 schedule/退避、错峰唤醒、健康广播）；
-     - 处理来自 `PlatformHttp`、认证、弹幕、录制/观看桥上报的 `mark_failure`/`mark_ok`；即使 `monitor.interval_sec=0`、无房间、平台监控暂停也持续工作；
-   - 恢复时调用统一清理（清 schedule/退避、`broker.reset_platform_route`、健康中心 `mark_ok`（带 authority 与完整 ctx）广播；录制器通过订阅自行清失败冷却/唤醒等待会话；观看/弹幕订阅更新；事件转发任务推送 `network://proxy-changed` 并带新 healthRevision；**不发恢复通知**）；
-   - 所有批量任务结果携带平台路由 epoch/健康 epoch，回传时若 epoch/健康代际已变则丢弃，避免旧路由失败结果污染恢复后的状态；
-   - 配置/凭据变更（`ProxyManager::apply` 指纹变化）时健康中心重置候选项并推进 epoch、monitor 立即检查；`proxy_recheck` 保持原 `config_error`/`down` 直到探测结果成功才 `mark_ok`；**`proxy_recheck` 不清除当前通知周期**（同一配置下重检失败不重复发不可用通知；只有端点指纹变化或恢复后经过稳定健康窗口再次故障才开新周期）；平台勾选变化走 `sync_runtime`/`on_proxy_route_changed`，不重置通知周期；
-   - 实现 `proxy_health()` 从健康中心返回快照（含 healthRevision 由事件/运行时合并）。
-
-### 3.4 Phase 2B：录制、观看、弹幕
-
-1. **录制（[recorder.rs](../src-tauri/src/recorder.rs)、新增 `recorder/timeline.rs`）**：
-   - `start_inner` 循环记录当前 `RouteContext`（`proxied`/`generation`/`health_epoch`）；线路解析完成、取得 `FfmpegRoute` 后复核路由上下文与凭据代次，不一致则丢弃候选重新解析（复用现有最多 3 次循环并改为准确提示，不误报“登录状态正在变更”）；开录阶段遇到 `PlatformError::Proxy`（含 `ffmpeg_route` config_invalid）不记入 `start_failures`/录制失败冷却（`start_failure_is_counted` 对代理错误返回 false），由健康中心/监控暂停与等待设置修复接管；
-   - 调用同步 `build_command` 前 `ffmpeg_route(platform).await`；走代理时统一使用中转路线（无密码 HTTP 代理也走桥），把 `input_args` 插在 `-i` 之前、`env` 设置到异步 Command；`FfmpegProxyGuard` 与 `FfmpegRoute.context` 一并存入 `Active`；`respawn_inner` 重新取得路由并替换 guard/context；
-   - **`MediaClock` 与 sidecar（`recorder/timeline.rs`）**：
-     - `MediaTimeline { version, anchor_wall_ms: i64, intervals: Vec<ClockInterval { id, active_start_wall_ms, active_end_wall_ms: Option<i64>, provisional_media_start_ms, provisional_media_end_ms: Option<i64>, confirmed_media_start_ms, confirmed_media_end_ms: Option<i64>, measured_media_ms: Option<i64>, end_reason, measured: bool }> }`；`MediaClock` 同时提供实时 provisional 时间（`provisional_media_ms(now)`，供录制中写 JSONL）与权威 confirmed 媒体时间（由已完成 interval 的实测分片媒体时长累计）。**watcher 一旦观测到 child 退出（`poll_exit` Some）、决定主动结束旧 child（stalled kill、画质升级替换）或进入等待，立即停止该 interval 的临时推进；旧 child 确认退出后测量本 interval 新落盘分片的实际容器/媒体时长，写入 `measured_media_ms` 与 `confirmed_media_end_ms = confirmed_media_start_ms + measured_media_ms`，原子写 sidecar（`NamedTempFile` + `sync_all` + persist）；下一段 spawn 时从其 `confirmed_media_end_ms` 开始，而不是从墙钟累计值开始**；无媒体输出/空分片/实测为 0 的 interval 不推进 confirmed 时间；stalled 看门狗判定无文件增长时先把 provisional 停在最后一次确认增长时刻（之后若恢复增长可另起临时区间/退出时按实测校正）；`wall_to_media_ms(wall)` 与 `media_to_wall_ms(media)` 基于 confirmed intervals 互逆映射（等待/未闭合尾部钳到最近 interval 端点）；首次 spawn 前创建 sidecar；内容损坏/缺失按旧行为并 WARN；暂停/恢复/退出检测/实测校正时写 `<录像stem>.timeline.json`（目录与录像同目录）；
-     - 第一次 spawn 前创建 sidecar 并把 `.timeline.json` 加入 [filename.rs](../src-tauri/src/filename.rs) `recording_stem_in_use` 的受管旁挂扩展列表（与 `split.json`/`ffmpeg.pid` 同列），确保同名去重/路径预算正确；`start_inner` 启动 FFmpeg/建会话失败清理占位文件与空弹幕时同步删除 sidecar；`cleanup_empty_recording_files` 一并删除空录制的 sidecar；sidecar 在 manifest 写入 `media_timeline` 成功或会话恢复/终态清理完成后删除；finalize 失败保留 manifest 时保留 sidecar；启动恢复为终态/清单缺失但会话已终结的遗留 sidecar 做安全清扫（只按同 stem 且无活跃同 stem 会话判断）；
-     - 启动恢复 `recover_parts`：`recover_split_manifest`/`recover_terminal_session` 读取 sidecar 得到 `MediaTimeline`，旧 manifest 无 `media_timeline` 时按旧算法；最后一个未闭合 interval 若存在分片，按其实际可读时长补齐 `confirmed_media_end_ms`，无法测量则记 WARN 并只对未闭合尾部保持旧行为；新 manifest 写 `media_timeline: Some(...)`；恢复生成 `SplitManifest` 时也写入 timeline 字段，避免二次崩溃丢失；`timeline.json` 不进入媒体库/缩略图/合并输入；
-     - **时间基准与 JSONL 归一化**：第一段 spawn 成功为媒体 0；`RecordWriter` 改造为持有 `Arc<MediaClock>`（`new(path, rules, clock)`），`push` 使用 `clock.provisional_media_ms(now)` 写 `t` 并受时钟暂停期间丢弃消息约束，同时记录当前 interval 边界；在 finalize 前与崩溃恢复后强制执行 `normalize_danmaku_timeline`：按 sidecar `intervals[]` 把 JSONL 的 provisional `t` 映射到 confirmed 区间（同 interval 内保留相对偏移，超出 `confirmed_media_end_ms` 的 stall 尾部消息丢弃，下一 interval 的记录整体平移到其 `confirmed_media_start_ms`）；ASS 烧录/回放索引/弹幕切片只能消费归一化后的 JSONL；旧测试用固定时钟适配；`RecordWriter` 继续提供 `started_epoch_ms()`，新 manifest 同时写 `writer_started_ms`（writer 打开墙钟）与 `media_timeline` 以兼容已有 `writer_started_ms.is_some()` 判断；所有“是否有弹幕轨”判断用 `writer_started_ms.is_some() || media_timeline.is_some()`，切片时优先 `media_timeline`；仅旧 manifest 无 `media_timeline` 时走旧墙钟算法；
-     - **切片对齐算法**：`clip_plans` 规划前将 `part_epoch`（分片 mtime）、`title_changes`、`now` 通过基于 confirmed intervals 的 `wall_to_media_ms` 映射到确认媒体时间（标题变化落在暂停区间时钳到暂停边界、排序去重，过滤边界不落在分片间隙导致 0 长度片段）；规划出的媒体边界经 `media_to_wall_ms` 还原为 `ClipPlan.started_at/ended_at` 墙钟值用于历史展示（禁止把媒体毫秒写入数据库绝对时间字段）；`slice_recording_tracks` 若 `manifest.media_timeline.is_some()`，使用归一化后的 JSONL `t` 与 `clip_windows`（各成品实际容器时长累计）得到的媒体偏移做 `slice_danmaku(offset, end_offset)`，不再减 `writer_started_ms`/`clip.started_at`；**新分支若 `danmaku_windows` 为空/数量不匹配，返回错误并保留主 JSONL 与 manifest 供重试，禁止回退旧墙钟切片**；旧 manifest 走原分支；`postprocess`/ASS/回放索引消费归一化后的 JSONL `t`，保留回归测试；测试断言以固定假 FFmpeg/同步源实测校准，单 interval 容差上限 5 秒（覆盖 R-01 的建连/GOP/尾帧 2–5 秒差），并验证 30 秒 stall 才退出、多次失败 spawn、多次 respawn 后偏移不累计、长等待完全扣除；画质升级/主动 stopped 重启旧 child 同样暂停/校正时钟；
-   - **代理故障进入 waiting（同 watcher 内状态机）**：
-     - `Active` 改为 `child: Option<Child>`、`guard: Option<FfmpegProxyGuard>`、`context: Option<RouteContext>`（本次 child 的 proxied/generation/health_epoch）、`waiting_proxy: bool`、`waiting_reason: Option<String>`（稳定错误码）、`waiting_since: Option<i64>`、`wait_notify: Arc<tokio::sync::Notify>`、`clock: Arc<MediaClock>`、`timeline_path: PathBuf`；`RecordingInfo` 同步设置 waiting 字段（含 `waiting_since`）；
-     - FFmpeg 退出（含 `rw_timeout`/stall/非 0/早退）或 `plan_for_respawn` 失败时，**先读取 `guard.last_error()` 再释放 guard**，结合启动时 `context` 判断代理错误：`proxy_connect_failed`/`proxy_rejected`/`proxy_auth_failed`/`proxy_tls_failed`/`proxy_config_invalid` 以及经 §7.1 端点级验证确认的 `proxy_tunnel_failed` 进入 waiting，目标级不可达/普通网络不进入；明确错误经 `map_proxy_error`、`proxy_tunnel_failed` 经 `verify_and_map_tunnel` 映射/上报（同时校验 generation 与 health_epoch；旧上下文降级/no-op；平台不代理时也 no-op）；进入 waiting 不调用 `finalize`、不 `note_hard_failure`/`record_failure`、不递增 `restarts`/`stalls`/`eof_retries`；确认旧 child 已退出（若 stalled 则 kill_and_wait），设 `child=None`、移除 `.ffmpeg.pid`、调用 `clock.suspend_measured(now, measured_media_ms)` 写入实测时长并校正 sidecar（若退出观测时尚未暂停）、记录 `waiting_since`、广播房间；保留会话、分片、弹幕 writer；
-     - **进入 waiting 前的路由判定**：先读当前 `ProxyRuntimeSnapshot`/健康快照；若当前平台已不再走代理（总开关关闭/取消勾选/改直连），旧代理错误不上报、不进入 waiting，转入普通断流续录/失败流程（按当前直连路由走原有预算/最终收尾）；若仍走代理但 `generation` 或 `health_epoch` 与 `active.context` 不同（配置已变或健康已推进），**旧 guard 错误不写入当前健康周期**，直接用新路由尝试恢复，新路由失败才按新错误上报并记录新上下文进入等待；上下文一致且仍走代理直接进入等待；健康 hub 对非走代理平台或旧上下文 no-op；
-     - 把 `respawn_inner`/`platform_state`/`platform_confirmed_offline` 改为返回可区分结果（`Live`/`ConfirmedOffline`/`ProxyError(kind)`/`OtherError`），现有 watcher 的 `stalled` 分支（respawn 失败不再直接 `finalize("stalled")`）、`EOF` 分支（`platform_state` 不把代理错误压成 Unknown 后收尾）、异常退出分支都先识别代理错误转 waiting；guard 在分支 teardown 前读取；
-     - **等待循环**：同一 watcher 调用 `wait_for_proxy_recovery(app, broker, room_id)`：循环 `tokio::select!` 订阅 `ProxyHealthHub::subscribe`（本平台变为 `ok` 且 epoch 更新）、`ProxyManager::subscribe_runtime()`（generation 变化）、`wait_notify.notified()`（用 `notify_one` 或先注册 notified 再检查，避免丢唤醒）、现有 shutdown 信号；进入 select 前先完成检查（stop_reason/room_removed/shutdown/health 状态/上下文 generation+health_epoch/是否仍代理）避免丢唤醒；收到 stop_reason（stopped/stream_ended/disk_lost/disk_full）→ 直接 finalize 对应 reason；room_removed → stopped；shutdown → 直接 break 让 `shutdown_all` 收尾（不在 watcher 内 finalize）；若运行中路由快照显示平台已改直连/全局关闭，退出等待并按普通断流流程重启直连；否则尝试恢复：获取新路由与 `broker.plan_for_respawn`（允许绕过冷却），若平台明确下播则 finalize stream_ended；若仍直播则同一 session/继续 `start_number` 启动子进程、`clock.spawn_at(now)`（从 confirmed 媒体起点开始新 interval）、写 pid、安装新 guard/context、清 waiting 字段（含 `waiting_since`）并继续正常 watcher 循环；若仍是代理/配置/其他错误保持 waiting 并更新等待错误码，不消耗预算；`proxy_recheck` 只有探测成功触发 `mark_ok` 才经健康订阅进入恢复（不强制唤醒失败配置）；
-     - 配置错误（仅 `proxy_auth_failed`/`proxy_tls_failed`/`proxy_config_invalid`；`proxy_rejected`/`proxy_connect_failed`/端点级 `proxy_tunnel_failed` 为可重试 down）同样进入 waiting；配置/凭据变更（runtime generation 变化，包括取消勾选变直连）唤醒一次重试；`proxy_recheck` 成功或健康 `mark_ok` 唤醒；不安排周期重试；从 waiting 恢复的尝试不消耗重启预算，直到产生有效媒体；
-     - **恢复预算事务化**：所有可能进入 waiting 的 respawn/恢复路径（watcher 正常/异常/EOF/stalled 分支、wait 循环恢复）在尝试前快照 `restarts`/`eof_retries`/`stalls`（并记录是否本次为恢复尝试）；仅当新 child 实际产出媒体（分片增长/确认媒体时长 > 0）或持续健康达到阈值后才提交对应计数；进入 waiting、spawn 后未产出媒体即因代理错误退出、取消/退出时回滚本次尝试预增的计数（包括 `replace_respawn_child` install 时对 `restarts` 的预增与 clean-EOF 分支随后调用的 `bump_eof_retry`）；`replace_respawn_child`/`respawn_inner` 需返回本次尝试是否提交预算，watcher 持有待提交快照；测试连续多轮“spawn 成功但代理立即失败 → waiting → 唤醒”仍保持同一会话且预算不耗尽；
-     - 恢复/配置变化时清除该平台录制侧 `hard_failures`/`start_failures`/普通失败冷却；清除错误显示等；脱敏覆盖 `omnirec-<nonce>:<token>@`/上游密码；等待期间不因 waiting 发失败通知；
-   - **等待会话与退出/计数**：
-     - `is_recording(room_id)` = active map 包含（运行+等待）→ 防重复开录；`active()` 返回 `RecordingInfo` 带 `waiting_proxy`/`waiting_reason`/`waiting_since`（稳定错误码与进入等待时间）；
-     - `active_count()` 只统计 `child.is_some()` 的运行中会话（现有 lib 防休眠自动排除等待）；新增 `waiting_count()`；新增 `active_sessions_count()` = active map len；`begin_shutdown_if_idle` 改用 `active_sessions_count()!=0` 拦截退出/自动退出；`starting_count` 不变；关闭弹窗/任务中心/退出拦截把等待任务列入并可停止；托盘状态在 `waiting_count()>0` 时显示“等待代理”（不阻止休眠，monitor::spawn 的托盘快照同时读取 `recorder.waiting_count()`）；
-     - `stop()`：设置 stop_reason 后发送 `wait_notify.notify_one()`（存储许可，避免与进入 select 丢唤醒），等待态无 child 不调用 `request_stop`；`begin_shutdown`/`signal_shutdown_stops` 对 `child=None` 只设 `app_exit` 并唤醒，不 unwrap；`shutdown_all` 先 drain watchers（等待 watcher 看到 shutdown 直接退出），再遍历所有 active：`child=Some` 走现有轮询/强杀/`poll_exit`；`child=None` 直接以 placeholder status + `app_exit` 调用 `finalize`；`finalize_active` 全程不要求 child 存在；`poll_exit`/`stalled`/`kill_and_wait`/`elapsed` 等访问 child 的方法统一 `Option` 处理；
-     - `room_remove` 流程已有 `is_recording→stop`，等待态经 stop 信号 finalize 后再 purge；崩溃恢复：无 pid → `reap_orphans` 放行，`close_orphan_sessions`/`recover_parts` 读取 sidecar 合并分片并清理；等待中进程退出不写 failed 通知；
-   - 错误快照/展示：`guard.last_error()` 经统一映射得到稳定 `ProxyErrorKind`（`proxy_tunnel_failed` 必须走 `verify_and_map_tunnel` 区分端点级/目标级）；错误内容通过 `AppError`/`RecordingInfo.waiting_reason` 返回稳定错误码，前端/任务中心本地化展示；经端点级确认的 `proxy_tunnel_failed` 可作为 `RecordingInfo.waiting_reason` 进入 waiting。
-2. **观看（[view.rs](../src-tauri/src/view.rs)）**：
-   - `start_once` 加锁前完成 `ffmpeg_route(platform).await`，将 input args/env 传入 `view_ffmpeg_args` 构造逻辑；`FfmpegProxyGuard` 与 `FfmpegRoute.context`（完整 RouteContext）存入 `SlotState`；替换/teardown/关闭时释放；
-   - `SlotState` 增加 `error_code: Option<String>`（映射 `ViewSlotInfo.error_code`）、`attempt_context: Option<RouteContext>` 与最近一次失败类型；路由/起播失败与 FFmpeg 退出/`Ready::Timeout`/`Ready::Exited` 时**读取 guard.last_error 之后才 teardown**（增加 `start_once -> AttemptOutcome` 或在 supervise 的 teardown 前读取并转 `PlatformError`），明确代理错误经 `map_reqwest_error`/`map_proxy_error`、`proxy_tunnel_failed` 经 `verify_and_map_tunnel(..., ReportHealth)` 只上报一次；**若当前 generation 或 health_epoch 与 attempt_context 不同，旧尝试的错误不写新健康、不按旧配置判 `config_error`，按新路由重试一次**；普通/目标级错误不误报代理；保存稳定错误码与本地化文案；
-   - 可重试 `down`（含 `proxy_rejected`、端点级 `proxy_tunnel_failed`）：自动重连（`MAX_RETRIES=10`、退避 1–8 秒）；未达上限时订阅 `ProxyHealthHub`（本平台 `mark_ok` 且 epoch 更新）与 `ProxyManager::subscribe_runtime`（generation 变化）提前唤醒退避，下一次尝试使用新路由/新桥；健康恢复不重置 attempts；runtime generation 变化且槽位仍在重试中时重置 attempts/唤醒；重试计数在手动 `viewRetry`、线路/画质切换时清零；达到上限进入 `error`；
-   - **配置错误（仅 407/TLS/配置损坏；当前上下文有效时）**：立即停止自动重试（不进入 10 次循环），设置终止 `error`、`error_code` 为该 proxy_* 码并保留重试按钮；runtime generation 变化只重置计数，不自动重启终止 error 槽位；用户手动 `viewRetry` 重启/重置；`proxy_recheck` 或健康 `mark_ok` 不自动重启 error 槽位；
-   - **代理类失败不得调用 `notify_failure` emit `view_failed`**（非代理错误保持原通知）；前端显示明确错误与重试入口。
-3. **弹幕（[danmaku.rs](../src-tauri/src/danmaku.rs)、[douyin_ws.rs](../src-tauri/src/douyin_ws.rs)）**：
-   - 类型别名改为 `proxy::WsStream`；四平台 WS 建连统一 `proxy.ws_connect(platform, request, WsTlsMode::NativeTls)`（斗鱼保留原有 native_tls 行为；B 站/虎牙/抖音也走统一入口，现有 `douyin_ws` 直接 `connect_async` 改走统一入口）；保留多端口轮询、匿名回退、平台认证重试与 10 秒超时；
-   - **结构化错误传播**：把 `run_room`/`run_douyu_room`/`run_huya_room`/`run_douyin_room` 及平台 once/helper 的 `Result<_, String>` 统一改为 `Result<_, DanmakuFailure>`（包含 `kind: Option<ProxyErrorKind>`/稳定 error_code 与本地化 message，或直接携带 `PlatformError`；非代理错误 `kind=None`）；HTTP 前置请求经 `PlatformHttp` 得 `PlatformError::Proxy`，`ws_connect` 返回 `PlatformError`（`proxy_tunnel_failed` 已在内部经端点验证）；日志仍脱敏；
-   - **单 runner 状态机**：`RoomConn` 增加 `state: Connecting|Connected|Retrying|Exhausted|ConfigError`、`error_code: Option<String>`、`failure_streak`、`retry_notify: Arc<Notify>`、`generation/health watch 接收器`、`runner_spawned: AtomicBool`；每次建连尝试原子捕获完整 `RouteContext`（generation+health_epoch），失败后若当前 generation 或 health_epoch 已变则丢弃旧尝试的配置错误分类、直接按新配置重试一次（不写新健康/不进入旧配置的 ConfigError）；`retain` 创建唯一 runner task 后，task 在 Normal/Retrying/Exhausted/ConfigError 间循环：成功连接一次清零代理失败计数；代理可重试 `down`（含端点级 `proxy_tunnel_failed`）连续失败达 10 次或当前上下文配置错误时**不结束 task、不 finish writer、不置 closed**，设置状态并进入 `select!`（`retry_notify`/generation 变化/健康 `mark_ok`/`closed`/shutdown）挂起等待；`retry_notify` 使用 `notify_one` 或进入等待前注册 notified，避免 retry_room 与进入挂起之间的丢唤醒；`retry_room` 重置计数/状态并唤醒同一 runner（天然单飞，不 spawn 第二连接；若 runner panicked 已结束且 refs>0，则用 `runner_spawned` CAS 后单飞重启一次）；仅 `release` 使 refs 归零置 closed、录制 `detach_record`/会话收尾、`shutdown_all` 时 finish writer；`RecordWriter` 持有 `Arc<MediaClock>`，等待/时钟暂停时丢弃消息不写；关闭/移除房间时 runner 退出前不 finish 非本房间 writer；
-   - 新上限只针对**代理可重试失败**（`proxy_connect_failed`/`proxy_rejected`/端点级 `proxy_tunnel_failed`）；普通非代理断线保留现有自动重连策略（不因本次功能在无代理时引入 10 次停止）；当前上下文的配置错误（407/TLS/配置损坏）立即进入 `ConfigError` 不自动重试；runtime generation 或 health_epoch 变化只重置仍在 `Retrying` 的退避/计数并尽快尝试一次，不自动唤醒 `Exhausted`/`ConfigError`（除非该房间有录制正在恢复续录）；录制等待恢复/续录时调用 `DanmakuHub::wake_for_recording(room_id)` 重置计数并唤醒同一 runner 重建连接，复用原 `RecordWriter`（不新建 writer、无重复行）；`RecordWriter` 在录制等待期间保留且暂停；
-   - **状态事件与查询**：状态/错误码变化时 `app.emit("danmaku://state", DanmakuStatus)`（也覆盖 idle/关闭），`DanmakuHub::status(room_id)` 返回当前；`retry_room` 对 `refs>0` 且 `Exhausted/ConfigError/Retrying`（或 runner 已退出）生效返回 true，对不存在/closed 返回 false；前端据此显示「重试弹幕」；
-   - `douyin_ws.rs` 页面/短链请求错误统一 `await map_reqwest_error`/`map_proxy_error` 分类并隐藏 URL；测试中的 `connect_async` 替换为同一入口或独立 `ProxyManager` 实例；`TlsRoots::Custom` 同时支持 NativeTls/Rustls 测试根。
-
-### 3.5 Phase 2C：图片通道、命令、启动与退出
-
-1. **图片通道（[stream/server.rs](../src-tauri/src/stream/server.rs)）**：
-   - 新增 `image_proxy_base()`，注册 `/p/{token}/{platform}` 路由；`StreamServer` 可访问全局 `ProxyManager` 与运行时 generation；
-   - 按 261 §5.5 实现校验链：常量时间令牌、Host/Origin（允许空 Origin 与现有源白名单）、注册平台、`u` 先规范化协议相对地址/http→https（已知 CDN 规则）再只允许 http/https 绝对 URL 无凭据/默认端口的 host 命中白名单、URL 长度校验、`u` 必须且只能出现一次（目标 URL 自身查询参数不拆；重复 `u`/非法控制参数拒绝）、Referer 按平台配置（默认 None；如需按 host 配置则扩展规则）、不注入账号 Cookie、最终只接受 200、Content-Type 非 svg 且为 image/*、8 MiB 流式上限；
-   - **手动重定向**：每个在途回源使用关闭自动跳转的 `AssetNoRedirect` 客户端，由 `/p` 手动跟随最多 3 跳；每跳将相对 `Location` 基于当前 URL 解析后重新执行完整校验（http/https、无 userinfo、默认端口、长度、`image_cdn_hosts` 白名单、http→https 规范化），维度含总字节上限 8 MiB；循环/缺 Location/超 3 跳/跳出白名单直接 403，不跟随；仅最终 200 缓存；
-   - **代理配置失败时 Fail-Closed**：该平台当前路由为代理但配置损坏/客户端构建失败时 `/p` 返回 502，不降级直连；
-   - **图片白名单/目录门禁**：新增真实四平台 API 样本 + 图片 URL 回放测试（头像、封面、静态/动图表情），核对 `image_cdn_hosts` 不遗漏；日志区分“host 未登记”(403) 与“上游失败”(502)；因为开启代理后所有平台图片都走 `/p`，漏配 host 会同时影响未勾选平台，必须作为新增平台/发布前阻断项；
-   - 并发：全局 `Semaphore(16)`、单平台 `Semaphore(8)`；非阻塞计数的等待队列上限 256、排队超时；超限返回 503；在途合并（共享回源任务不因首个等待者取消而取消）；LRU 256 项/32 MiB/10 分钟且**只缓存最终 200 成功图片**（502/503/校验失败不缓存）；缓存键使用服务端当前 generation + platform + 初始 url（忽略客户端 `g` 作为键，仅当前端缓存失效参数）；
-   - 返回头 `Cache-Control: private, max-age=600`、`X-Content-Type-Options: nosniff`；回源失败 502；校验失败 403/400；补真实来源 Web 请求（不带 Origin）与 CORS 兼容测试；图片请求的代理错误仅返回 502/记录脱敏日志，**不调用健康中心 mark_failure、不触发通知**；
-   - 使用只分类不上报的 `AssetNoRedirect` 请求辅助，避免图片失败把平台代理状态标成 Down；每次回源通过 `resolve_http(platform, AssetNoRedirect)` 原子取得 client/ctx，但不做健康上报。
-2. **命令（[commands.rs](../src-tauri/src/commands.rs)，并在 [lib.rs](../src-tauri/src/lib.rs) 注册）**：
-   - `platforms_list() -> Vec<PlatformDescriptor>`；
-   - `app_ui_ready() -> Result<(), AppError>`：调用健康中心幂等 `mark_ui_ready()` 并唤醒 worker 处理 Pending；`App.tsx` 在 `connectNoticeBridge` 的 `listen()` Promise resolve 且未卸载后调用；命令失败只记 WARN/可重试，不影响 UI 状态展示；
-   - `proxy_runtime_get() -> ProxyRuntimeInfo`（含 `proxy_updater`、generation、`health_revision`、`image_proxy_base`、健康快照、顶层 `config_error` 稳定码；从 `state.server` 取 base，从 `state.monitor`/健康中心取健康与 revision）；
-   - `proxy_test(input) -> Result<ProxyTestResult, AppError>`：用草稿构造**临时独立 ProxyManager/临时客户端与独立诊断上下文**（不读取全局代理配置做诊断、不修改全局状态/健康中心/缓存、不注入 Cookie、不输出密码）；凭据优先级：内嵌 URL > 显式非空 `password` > `use_saved_password` 按**草稿规范化 origin**查 map（用户名取显式非空值否则已保存值）；草稿非法/无条目按未提供密码处理并提示；按 261 §7.4 判定 `ok`（平台目标使用不自动跳转的临时客户端，收到任意初始 HTTP 响应含 3xx 即可达；`proxy_tunnel_failed` 按端点级验证结果返回）；错误码/文案结构化；所有分类/日志使用 `Silent` 映射；
-   - `proxy_credentials_set(input) -> Result<Settings, AppError>`、`proxy_credentials_clear() -> Result<Settings, AppError>`：与 `settings_update` 共用 `proxy_write_lock`，覆盖 DB 写 + runtime apply 全程；`set` 要求数据库当前保存的 `proxy_url` 有效并写其 origin 条目；`clear` 清空整个 origin map（物理删除、不可撤销、前端二次确认）；成功后返回含只读凭据状态的最新 `Settings`；
-   - `proxy_recheck() -> Result<ProxyRuntimeInfo, AppError>`：在 `proxy_write_lock` 下对当前配置再校验；若存储地址仍非法直接返回 `AppError::Platform { code: "proxy_config_invalid" }`（不探测/不改状态/不发通知）；**若地址合法但当前存在顶层构建型 `config_error`（客户端/TLS/中转构建失败，含空平台/仅 updater），先读取数据库配置以同一端点指纹重新执行 `ProxyManager::apply` 重建客户端/中转**：成功则 `clear_config_error(generation)` 并继续走探测，失败保持配置错误；随后调用健康中心 `request_recheck()` 让 worker 立即探测 `down`/`config_error` 平台并通知 monitor 立即检查；**探测结果出来前健康状态保持原样**；不改变端点指纹/通知周期（失败不重复通知）；不自动重启已进入 error 的观看槽位或已停止弹幕；返回当前 runtime 快照；
-   - `danmaku_retry(room_id) -> Result<bool, AppError>`：调用 `state.danmaku.retry_room`；`danmaku_status(room_id) -> Option<DanmakuStatus>`：查询当前状态；
-   - `settings_update` 保存时若 URL origin 变化导致凭据对当前地址失效，返回的 Settings 体现 `proxyHasAuth=false` 并触发 UI 提示（旧 origin 条目保留用于撤销，不物理删除；URL 内嵌新凭据也只写新 origin 条目；设置与凭据事务同提交）。
-3. **热更新**：抽出公共函数 `apply_proxy_runtime(app, state)`，在 `settings_update`、`proxy_credentials_set`、`proxy_credentials_clear` 成功后（持有 `proxy_write_lock` 的同一临界区内）调用：
-   - `load_proxy_runtime(db)` → 在 spawn_blocking 中 `ProxyManager::apply`；读取 `ProxyApplyOutcome.config_error`（含损坏地址/构建失败）设置顶层 `config_error=proxy_config_invalid`、标记所有当前走代理平台为 `config_error` 并保持 Fail-Closed；仅指纹变化时调用 `health.begin_endpoint_config(fingerprint, generation)`（推进 epoch/healthRevision、清周期到 Idle 已武装），平台列表变化调用 `health.sync_runtime(platforms, generation)`（推进相关平台 epoch/healthRevision）；订阅者经 `ProxyRuntimeSnapshot` generation/healthRevision 变化收到唤醒；
-   - 对每个 `changed_platforms` 调用 `broker.reset_platform_route(platform)`、`monitor.on_proxy_route_changed(platform)` 并清该平台健康显示（`reset_platform` 推进 epoch）；通过 runtime snapshot/健康事件通知录制/观看/弹幕订阅者：清除该平台冷却、唤醒所有 `waiting_proxy` 录制（包括取消勾选改直连）、重置仍在重试中的观看/弹幕计数与退避（**不自动重启终止 error 的观看槽位/已停止弹幕**）；已建立的长连接/FFmpeg 会话继续旧路由/旧桥直到自然结束，不追溯中断；所有在途上下文因 generation 或 health_epoch 变化失效；
-   - `runtime_changed` 或仅 updater 变化时发送 `network://proxy-changed`（`ProxyRuntimeUpdate`，不含 imageProxyBase token；字段含 `config_error`、`generation`、`health_revision`）；仅 health/配置错误变化不递增 generation，但 **每次 healthRevision/健康 epoch 变化也发同一事件**更新健康徽章/配置错误；
-   - 健康状态变化（含恢复/配置错误/重新检测/窗口到期重新武装）由健康事件转发任务触发同一事件；载荷统一由共享 helper 构造，不依赖监控持有 StreamServer；前端按 `(generation, health_revision)` 比较，旧回包不得覆盖新事件。
-4. **启动（[state.rs](../src-tauri/src/state.rs)）**：
-   - 打开数据库→加载设置→加载 `ProxyRuntimeConfig`/解密凭据→**在启动任何账号续期/复验循环、监控或后台网络任务之前先应用代理配置（ProxyManager/健康中心）**；现有 `state.rs` 在 `StreamServer` 创建前就 spawn 了账号维护循环，2C 必须把代理初始化提前到这些 spawn 之前（或把这些 spawn 移到 proxy 应用之后），保证第一轮请求走正确路由且启动期错误能进入健康中心等待 worker；
-   - 旧库/损坏或非法配置不 panic；`proxy_enabled=true` 且地址非法/为空时进入 Fail-Closed 顶层 `config_error`（即使无走代理平台/仅 updater 也显示；受影响代理请求不降级直连、不发起网络请求，未勾选平台的直连与 updater=false 的直连更新不受影响）并 WARN；`StreamServer` 在 release 常驻于 `AppState` 供 `image_proxy_base()`；
-   - 图片通道服务启动不晚于前端运行时快照可读取时刻（`AppState::init` 返回前 `StreamServer` 已 start）；健康 worker 的 Pending 通知等待 `app_ui_ready`；`monitor::spawn` 同时启动事件转发任务与 health worker，即使监控间隔 0。
-5. **退出（[lib.rs](../src-tauri/src/lib.rs)）**：
-   - 在现有统一退出流程（`drain_app_tasks` 等）中，先完成 `recorder.shutdown_all` 与 `view.shutdown_all`（停止全部 FFmpeg 并正常收尾，包括等待中无 child 会话），再调用 `shutdown_all_bridges()` 关闭所有中转（含旧配置 guard 持有的实例）；退出超时/强制退出路径尽力调用；确保不再续录；
-   - 等待中的录制状态在退出时按 `app_exit` 收尾（无 child 等待态同样释放资源、写入收尾状态、清理 pid/sidecar）；`shutdown_all` 不再对 None child 轮询/kill。
-6. **运行时事件**：`network://proxy-changed` 发送 `ProxyRuntimeUpdate`（不含 token，含 `config_error`、`generation`、`health_revision`）；前端监听后按 `(generation, health_revision)` 更新快照/健康徽章，事件早于首次快照到达或携带更高 revision 则重拉 `proxy_runtime_get`；`AppNotice` 全局通知使用结构化 `platforms`/`error_code` 字段且仅由健康 worker 在 ui_ready 后发最多一条（恢复后需稳定健康窗口才重新武装）；不发送恢复通知；`danmaku://state` 由 DanmakuHub 独立发送，`App.tsx` 只转发/订阅所需事件。
-
-### 3.6 Phase 3：前端
-
-1. **[ipc.ts](../src/lib/ipc.ts)**：
-   - `settingsChanges` 改为按内容比较：数组/对象用稳定 `JSON.stringify`，避免 `proxyPlatforms` 每次被误判为修改；忽略只读字段（`proxyHasAuth`/`proxyUsername`）在脏计数与差异中的影响；[settingsDiff.ts](../src/features/settings/settingsDiff.ts) 的 `countDeferredSettingChanges` 同样排除只读代理字段；
-   - 新增 `platformsList`、`proxyRuntimeGet`、`proxyTest`、`proxyCredentialsSet`、`proxyCredentialsClear`、`proxyRecheck`、`danmakuRetry`、`danmakuStatus`、`appUiReady`、`onProxyChanged`（`ProxyRuntimeUpdate` 载荷）、`onDanmakuState`（`DanmakuStatus` 载荷）；绑定类型重新生成。
-2. **`src/lib/proxyImage.ts`**：
-   - 模块级保存运行时快照；[App.tsx](../src/App.tsx) **先订阅事件再获取快照**并比较 `(generation, health_revision)`；`network://proxy-changed` 载荷为不含 token 的 `ProxyRuntimeUpdate`（含 healthRevision），与已获取的 `imageProxyBase` 合并；事件早于首次快照到达或 revision 更高时触发一次 `proxy_runtime_get` 重拉；支持健康事件只更新健康/`config_error` 不重刷 URL；并发/乱序重拉用序号与 `(generation, healthRevision)` 丢弃旧响应，**同 generation 下旧 healthRevision 的快照不得覆盖较新事件**；
-   - **通知握手**：[appNotices.ts](../src/lib/appNotices.ts) 的 `connectNoticeBridge` 新增 `onSubscribed?: () => void`，仅在 `options.subscribe` 的 Promise resolve 且未 dispose 时调用一次（订阅失败/StrictMode 立即清理不调用）；`App.tsx` 在该回调中调用 `appUiReady()`；即使已无监听器或后端已 ready 也允许幂等重试，失败仅 warn，页面状态不阻塞；
-   - 提供 `useProxyRuntime()` 与 `useProxyRuntimeReady()`；运行时快照到达前图片组件暂停渲染远端图片（显示占位或等待），防止首屏绕过本地通道；代理关闭可立即渲染原图；占位/本地资源不等；
-   - **快照拉取失败/超时**：保留占位并显示一次性重试提示（重新调用 `proxyRuntimeGet`），不得在未知代理状态回退为原始远端 URL；只有确认代理关闭才直接渲染原图；
-   - `resolvePlatformImageUrl(platform, url)`：代理关闭→原样；非绝对 http(s)/远端回环（127.0.0.1/localhost/::1 任意端口，含 `localhost.`）/data/blob/asset/`http://127.0.0.1:*` 缩略图→原样；协议相对地址补 `https:`、已知 CDN `http:` 升级 `https:` 后再校验；仅当运行时快照已加载且开启时改写为 `${imageProxyBase}/${platform}?u=...&g=${generation}`，**无论平台是否勾选**；未加载完成时返回不可渲染标记或调用方等待 ready；
-   - 平台上下文随组件传入，组件必须订阅 hook（或在 App 传入版本号触发重渲染），确保开关/代际/平台变化后重新计算 URL。
-3. **图片入口接入（8 个文件/入口，统一共享组件）**：新增共享 `PlatformImage` 组件/hook（统一门禁、改写、onError 占位与运行时订阅），接入 `MonitorPage.tsx`（含 `StableImage` 的预加载 `new Image()`）、`ImportFollowsDialog.tsx`、`DouyinPoolDialog.tsx`、`WatchPage.tsx`、`RoomRecordingsPage.tsx`（注意本地缩略图不改写）、`TasksPage.tsx`、`DanmakuCanvas.tsx`（静态表情 `preloadEmote` 与动图 `syncAnimated`）、`replayEmote.ts`/`danmaku_emote_frames` 路由确认；保留现有 `onError` 占位逻辑，不新增重试风暴；禁止页面绕过组件直接输出远端平台图片，防止漏改导致绕过本地通道。
-4. **设置页**：
-   - 新增 `NetworkSection.tsx`，在 [SettingsView.tsx](../src/features/settings/SettingsView.tsx) 注册 `PageKey` 的 `"network"`、侧栏和 5 条搜索索引；
-   - 代理服务器/平台分流/应用更新卡片走现有延迟保存与撤销；身份验证卡片调用独立命令立即生效，不计入 `settingsDiff` 改动数、不参与撤销；保存成功后清空密码并刷新只读状态；
-   - **地址草稿与凭据一致性**：当前代理地址草稿规范化后与数据库当前保存地址不一致、未保存或非法时禁用「保存凭据」并提示先保存地址；代理地址 origin 变化保存成功后展示「原凭据不适用于新地址，请重新输入」，并说明撤销恢复旧地址后原凭据仍可用；地址栏内嵌新凭据也写入新 origin 条目、旧 origin 仍可撤销恢复；「清除凭据」需二次确认并提示会清空所有 origin 凭据且不可撤销；保存结果 `proxyHasAuth=false`/`proxyUsername=""`；总开关关闭时允许保存损坏/空地址（提示格式问题但不阻断关闭）；
-   - 「测试连接」用 `requestSequence.ts` 防旧结果覆盖新结果，凭据优先级与 §2.2 一致（内嵌 > 显式 password > 草稿 origin 的已保存密码），显示 status_code、error_code、耗时与具体原因（通用目标非 204 显示目标异常，平台目标不跟随重定向收到任意初始 HTTP 响应含 3xx 视为链路可达，代理错误码本地化）；不显示/回显密码；
-   - 平台列表为空、总开关关闭、更新器独立开关等场景显示明确提示；能力边界/非目标（Basic only、无 SOCKS5/PAC/系统代理导入）与风险提示；
-   - 健康徽章展示顶层 `config_error` 与各平台 `ok/down/config_error` 及错误类型（由稳定错误码翻译，`proxy_rejected` 显示规则/节点拒绝，`proxy_tunnel_failed` 显示代理节点/规则无法建立隧道而非“源站不可用”），`config_error` 时提供「重新检测」按钮调用 `proxyRecheck`（构建型配置错误重建客户端/中转；结果返回前保持原状态+进行中文案；损坏地址直接提示修改设置）；全局通知不随平台重复；
-   - 遵循 [254-设计Token与防回退规范](254-设计Token与防回退规范.md)。
-5. **观看/弹幕/录制等待 UI**：
-   - WatchPage 槽位错误用 `ViewSlotInfo.error_code` 翻译并显示明确代理错误与「重试」（复用 `viewRetry`；config_error 直接显示错误不自动重试）；
-   - 观看页/监控房间详情订阅 `onDanmakuState` 并用 `danmakuStatus(roomId)` 初始化，状态 `exhausted`/`config_error` 时显示具体错误与「重试弹幕」调用 `danmakuRetry`；修改设置仅清理重试中状态，终止错误仍等用户点击；
-   - 监控行内与任务中心用 `RecordingInfo.waitingProxy`/`waitingReason`/`waitingSince`（稳定码本地化）展示「代理不可用，等待恢复」/具体原因；等待期间冻结或按已确认媒体时长显示已录时长（不得继续按墙钟累加），退出拦截纳入等待任务并允许停止；托盘/监控快照通过 `waiting_count()` 显示等待状态（不阻止休眠）；
-   - 设置页/网络页检测到顶层 `config_error` 时显示横幅与可操作指引（关闭总开关或修正地址/凭据）。
-6. **通知映射**：[appNoticeFormat.ts](../src/lib/appNoticeFormat.ts) 只新增 `proxy_unavailable`（归属 `notifyError` 开关、结构化 `platforms`/`errorCode` 翻译为平台名与错误类型；`NoticeInput` 兼容旧通知缺省字段；`platforms=[]` 时显示通用「代理配置损坏/不可用」文案而不渲染空平台列表；标题/正文参数化、toast 类型 warning）；恢复不新增通知文案/kind；`zh-CN.json`/`en-US.json` 对称补齐所有新增文案；`notify_error=false` 时后端消费不发送但健康徽章仍更新；启动阶段 `appUiReady` 后由后端保证唯一通知送达。
-7. **文案与测试**：
-   - 语言文件对称；`ui-regression.test.mjs` 新增：
-     - `resolvePlatformImageUrl` 在关闭、未加载、快照失败、回环/本地缩略图、协议相对/http 升级、勾选平台、未勾选平台、跨代际情况下的行为；
-     - 运行时快照就绪前图片不渲染远端 URL（门禁逻辑），拉取失败不回退原始 URL；事件 `ProxyRuntimeUpdate` 合并/早到重拉/乱序丢弃；`config_error` 字段透传；
-     - `settingsChanges` 对内容相同数组不报改动、只读字段不计脏；总开关关闭时损坏地址可保存；
-     - 凭据字段不进入延迟保存改动计数；地址草稿未保存/不一致时保存凭据按钮禁用；origin 变化提示、内嵌凭据旧 origin 撤销恢复、清除凭据二次确认；
-     - 搜索索引 5 个锚点存在；`proxy_unavailable` 结构化通知格式化（4 平台合并一条、不生成恢复通知、errorCode 本地化）与开关判定；错误码/重试入口/waitingProxy/waitingReason 展示数据；`connectNoticeBridge` 订阅 resolve 后才调用 `appUiReady`（未 resolve/订阅失败/已 dispose 不调用）；`DanmakuStatus` 事件更新/重试按钮状态。
-
----
-
-## 4. 测试方案
-
-### 4.1 Rust 自动化测试（离线、可并行）
-
-原则：
-
-- 代理核心/健康中心测试使用**独立 `ProxyManager`/`ProxyHealthHub` 实例**；涉及全局单例的集成测试通过测试 override mutex 或子进程隔离，不能并行修改全局状态；
-- Mock 代理/Mock 目标监听 `127.0.0.1:0`，但经代理访问的目标 URL/authority 使用**非回环合成主机名**（如 `api.platform.test`、`media.platform.test`），由 Mock 代理直接应答或隧道到本地 TLS/HTTP 服务；走代理客户端不附 loopback `NoProxy`（loopback 目标由桥/redirect policy 显式拒绝），合成主机名不会命中直连 NoProxy/桥目标校验，也不需要改 `/etc/hosts` 或生产安全策略；直连测试访问 127.0.0.1 本地目标并断言 Mock 代理命中数为 0；需要 TLS 的测试通过 `TlsRoots::Custom` 同时注入 rustls 与 native-tls 根证书（证书 SAN 覆盖合成主机名）；另以独立用例断言**走代理请求/重定向到 127.0.0.1 时不命中本地目标服务且不绕过代理**；
-- 修改环境变量的测试由父测试用 `std::env::current_exe()` 拉起子进程执行；
-- 真实 FFmpeg/平台测试明确标记 `#[ignore]` 或环境依赖并记录跳过原因。
-
-| 模块 | 用例 | 断言 |
+| 阶段 | 交付物及依赖 | 完成条件 |
 | --- | --- | --- |
-| `platform::registry` | `metadata_covers_production_hosts_and_probe_lightweight` | 四平台元数据完整；`ttwid.bytedance.com` 属于 `douyin`；通配符点分边界；bilibili 探测地址非 `getInfoByRoom`；image host 规则拒绝 Spoof 域名；生产平台 API/认证/更新器 URL 全为 HTTPS；真实四平台头像/封面/静态/动图表情 URL 样本全部命中 `image_cdn_hosts`（新增平台/替换 CDN 时阻断） |
-| `proxy` | `validate_url_auth_and_credential_origin_matrix` | http/https/IPv6 合法；**`http://host:80`、`https://host:443`、`http://[::1]:80` 显式默认端口合法**；缺协议/缺显式端口、路径、查询、`socks5://` 明确错误；内嵌凭据 percent-decode；用户名/密码非法字符与长度拒绝；错误不含密码；origin 规范化一致；凭据按 origin 最多 8 条 LRU，超过 8 条淘汰最久未用（非当前/非本次旧 origin）；满 8 条时切到新 origin 并内嵌凭据，新旧 origin 都保留、撤销可恢复；origin 变化旧 origin 条目保留但不用于新地址、恢复旧 origin 后生效；仅改平台/updater/大小写保留生效；`clear` 清空全部条目；未知平台 ID 保存拒绝、load 过滤；`proxy_enabled=false` 时合法 URL 仍规范化并剥离内嵌凭据；历史损坏原值保持不变+关闭可保存、新非法输入拒绝；开启时非法拒绝 |
-| `proxy` | `invalid_stored_config_fails_closed` | DB 中 `proxy_enabled=true` + 空/非法/`socks5://` 地址（含已勾选平台、仅 updater=true、无走代理平台三种组合）：启动顶层 `config_error=proxy_config_invalid` 并可观测，受影响平台请求直接返回配置错误，无任何直连/代理出网；`ProxyApplyOutcome.config_error` 正确；无平台/仅 updater 也通过 `mark_config_error` 产生一次 `platforms=[]`+`proxy_config_invalid` 通知；`proxy_recheck` 返回 `proxy_config_invalid`、不探测/不发新通知；用户保存 `proxy_enabled=false`（空/非法地址）成功解除；`proxy_enabled=false` 不报错 |
-| `proxy` | `proxy_test_ok_semantics` | 通用目标 204→ok；其他 HTTP 状态→ok=false + test_unexpected_status/status_code；平台目标 200/301/403/404/500 初始响应均 ok=true 并记录 status_code（临时客户端不自动跟随重定向）；代理 connect/TLS/407/拒绝/经端点级确认的 proxy_tunnel_failed→ok=false + 对应 proxy_* 码；代理可达但目标超时→test_timeout；HTTP 目标代理 407 响应映射 auth；不携带 Cookie、上报/状态零改动、不改全局状态；凭据优先级内嵌>显式>草稿 origin 已保存 |
-| `settings` | `proxy_settings_atomic_credentials_and_disabled_recovery` | settings_update 与内嵌凭据 map 同一事务提交（模拟失败不出现半套状态）；`proxy_write_lock` 并发 settings/credential 写串行且 runtime apply 顺序一致；损坏 auth map 的普通设置保存不覆盖密文，显式 set/clear 才修复/清空；`proxy_credentials_set` 草稿 origin 不匹配/地址非法拒绝；只读字段被忽略且返回当前 origin 生效凭据状态；`settingsDiff`/`settingsChanges` 内容比较与只读字段不计脏 |
-| `proxy` | `bridge_capacity_overflow_is_silent` | 超过单会话 32/全局 256 连接只关闭本地连接，不写错误快照/不改变健康/不触发通知；多会话 HLS 压力下正常会话可继续 |
-| `proxy` | `routes_checked_platform_via_proxy_and_unchecked_direct` | 勾选平台命中 Mock 代理；未勾选平台直连 Mock 目标，代理零命中；总开关关闭时全部直连；空平台列表全直连 |
-| `proxy` | `direct_client_ignores_proxy_env`（子进程） | 子进程设置 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` 指向不可达端口，直连客户端（平台 API/认证/更新器/emote/图片辅助）仍成功；总开关关闭同样成功 |
-| `process` | `background_scrubs_proxy_env`（子进程） | `background()` 子进程环境不含 8 个代理变量（含 `no_proxy`/`NO_PROXY`） |
-| `proxy` | `classify_http_and_https_proxy_failures_via_raw_diagnostic` | 经代理请求失败后 Mock 代理观察原始 CONNECT/端点验证：TCP 拒绝/超时→proxy_connect_failed；HTTPS 代理自签/过期证书→proxy_tls_failed；CONNECT 407→proxy_auth_failed；403/404→proxy_rejected（down）；CONNECT 502/503/畸形/EOF/超时且 probe 控制面验证也失败→**proxy_tunnel_failed 端点级（down）**；同一 502 但 probe 目标 CONNECT 200/HTTP 可达→**普通 Network（目标级）**；CONNECT 200 后目标 TLS 证书/超时→普通网络错误；HTTP 目标经代理返回 407→auth；直连错误不判代理；401/403 目标业务响应不判代理；诊断不计入健康、不递归、短路聚合；不再依赖 `hyper-util` 私有错误 |
-| `proxy` | `redirect_resolution_and_https_origin_407` | 重定向到不同主机后失败，诊断必须按 `err.url()` 的实际最终目标而非原始 URL 执行（A 成功/B CONNECT 403 → rejected）；HTTPS 目标经隧道收到源站 407 不判代理 auth、按源站业务错误并 mark_ok；HTTP 目标 407 映射 auth；无 `err.url()` 才回退原 URL |
-| `proxy` | `resolve_http_atomic_under_hot_reload` | 并发 `apply` 与请求解析交错时，每个请求取得的 `(Client, RouteContext)` 来自同一快照；请求实际走新客户端时不会携带旧 generation/旧 health_epoch；旧上下文上报 no-op；全局 generation 变化但健康 epoch 不变时客户端解析仍一致 |
-| `proxy` | `health_epoch_and_rearm_hysteresis` | 恢复后旧请求/旧探测（同 runtime generation、旧 health_epoch）迟到失败不重新 Down；旧成功不覆盖较新故障；`health_revision` 随状态变化递增且前端丢弃旧值；集合清空后进入 Consumed + 300 秒稳定窗口，窗口内再故障只重置窗口不发 Pending，窗口到期后才重新武装；`begin_endpoint_config` 立即武装；failed_authority 不匹配的成功响应不清除 CDN 故障 |
-| `proxy` | `health_reporting_and_success_matrix` | `map_reqwest_error`/`map_proxy_error`/`verify_and_map_tunnel`/`map_proxy_response` 统一入口：PlatformHttp/认证/WS/桥/路由 ReportHealth 只上报一次；图片/emote/updater/proxy_test/探测 Silent 零上报；可判定隧道已建立的响应（HTTP 目标非 407；HTTPS 目标任意状态含源站 407）按完整 ctx 调幂等 mark_ok；Silent 响应不恢复健康；`proxy_rejected`/端点级 `proxy_tunnel_failed` 进入 down，`proxy_config_invalid`/auth/TLS 进入 config_error；`map_reqwest_error` async 签名与 `huya` 外层超时不再吞错误；旧 generation/health_epoch no-op |
-| `proxy::bridge` | `bridge_issues_basic_challenge_then_accepts` | 无凭据收到含 `Proxy-Authenticate: Basic` 的 407；带正确本地凭据后隧道打通 |
-| `proxy::bridge` | `bridge_rejects_targets_and_caps_connections` | 回环/链路本地/未指定/组播/私有网段字面量、`localhost.`、IPv4-mapped、十进制/缩写 IP 变体目标被拒；超过 256 并发被拒；代理本身在 127.0.0.1 仍可用；走代理 reqwest 客户端重定向到 127.0.0.1 不直连本地服务 |
-| `proxy::bridge` | `http_target_connect_first_and_absolute_fallback` | HTTP 目标默认 CONNECT-first（200 后隧道内 origin-form 请求，目标 4xx/5xx 不判代理）；上游 CONNECT 405/501 才回退绝对地址；回退分支拦截上游 407→本地 502+auth_failed、不透传 407；回退的 403/404/502 只透传为目标响应、不记录 proxy_rejected/tunnel_failed、不清错误快照；强制 `Connection: close`、单请求、拒绝请求体/chunked、CONNECT 响应不吞字节 |
-| `proxy::bridge` | `bridge_upstream_errors_surface_to_guard_and_clear_on_success` | CONNECT 407/4xx/5xx/连接失败/外层 TLS 失败写入对应 nonce 错误快照（4xx→rejected、5xx/EOF/超时→tunnel_failed、TCP/超时→connect_failed、代理 TLS→tls_failed），本地返回 502；guard 读取到正确 kind；旧会话/其他会话错误不串入；并发序号清理仅由明确成功（CONNECT 200、隧道内目标响应、回退 2xx/3xx）清除早于 start_seq 的旧错误，较早成功不清掉期间新失败；歧义回退 4xx/5xx 不清旧错误；guard 释放清理、TTL 兜底 |
-| `proxy::bridge` | `bridge_upgrades_to_https_upstream_and_timeouts` | 自签 TLS Mock 代理握手/CONNECT 成功（使用与 reqwest 一致的测试根构建）；上游超时/头超限正确失败不挂死 |
-| `proxy::bridge` | `old_bridge_survives_reload_until_guard_drops` | 持有旧 guard 时切换配置旧隧道继续；最后一个 guard 释放后旧监听关闭；`shutdown_bridges` 关闭全部（含在途连接）；无引用环泄漏 |
-| `proxy::ws` | `ws_direct_and_proxied_share_stream_type_and_map_407` | 直连/代理收发成功；代理 407→`PlatformError::Proxy(auth)` 不回退直连；403→rejected；502/畸形/EOF 经端点验证：端点级→`PlatformError::Proxy(proxy_tunnel_failed)`（down），目标级→普通网络；CONNECT 响应不吞隧道字节；NativeTls/Rustls 自签测试根可握手；生产外层 TLS 使用 platform verifier 配置；ReportHealth 只上报一次且校验 generation/health_epoch |
-| `proxy` | `ffmpeg_route_matrix_and_generation` | 直连为空；**任何走代理的形态（无密码 http/https/有凭据/IPv6）都返回本地中转 URL + 每 guard 独立 nonce + guard/last_error/完整 RouteContext**；本地凭据校验通过桥 407 握手；旧 generation 或旧 health_epoch guard 错误经映射降级不写新健康；tunnel_failed 端点级经验证才进入 Proxy |
-| `proxy::health` | `health_hub_backoff_state_machine_and_episode` | 15/30/60s 封顶；配置错误不探测、`proxy_rejected`/端点级 `proxy_tunnel_failed` 可探测；`proxy_recheck` 探测成功前保持原状态；monitor 对 down/config_error 平台跳过请求；探针覆盖固定 probe 与 failed_authority，不自动跟随重定向，收到初始任意 HTTP 响应算目标可达，探针自身 CONNECT 5xx 判端点级失败；API 成功不能清 CDN failed_authority 故障；四平台/不同错误类型 payload 在发送时聚合且只发一次；顶层配置损坏形成 `platforms=[]`+`proxy_config_invalid` 一次通知；`app_ui_ready` 幂等，ready 前 Pending、全部恢复则丢弃；`notify_error=false` 消费不补发；恢复后进入 Consumed+300s 稳定窗口，窗口内再故障不 Pending、到期后重新武装；`sync_runtime`/`reset_platform` 不结束周期/不等同恢复但推进 epoch；非走代理平台、旧 generation、旧 health_epoch 的 mark_*_at no-op；`begin_endpoint_config` 指纹变化立即回 Idle；`clear_config_error` 不清指纹/周期；`request_recheck` 不改周期；健康变化不递增 generation 但递增 health_revision |
-| `settings` | `proxy_settings_roundtrip_sealed_credentials_and_corrupt_data` | 凭据落盘 `enc:v1:` 为 origin→凭据 map（最多 8 条 LRU，带 last_used，保护当前与切换前旧 origin）；只读字段忽略；origin 变化旧条目保留但 `has_auth=false`、撤销恢复旧 URL 生效；内嵌新凭据保留旧 origin 供撤销；满额切 origin 撤销不丢旧凭据；`clear` 清空全部；密钥/JSON/URL 损坏不 panic，损坏密文保留至显式 set/clear 修复，启用非法 URL 进入 Fail-Closed 且关闭开关后可保存；旧库默认关闭；URL 保存/凭据命令写锁+事务 |
-| `settings` | `master_switch_and_empty_platform_precedence` | 总开关关闭/空平台/勾选平台下平台、更新器、图片通道的优先级符合矩阵；`ProxyRuntimeInfo.proxy_updater`/`health_revision` 正确；总开关关闭时文档/测试明确 WebView 图片保持现状可跟随系统代理、不宣称其绕过系统代理 |
-| `broker` | `reset_platform_route_only_touches_target_platform` | 只清目标平台 groups/infos/failures/gates 并递增 epoch；在途旧结果被丢弃 |
-| `monitor` | `monitor_handle_wakeup_and_proxy_down_recovery` | 句柄可立即唤醒 1 秒循环；ProxyDown 覆盖抖音流/批量/单房/手动探测所有分支不累加退避；探测匿名不带 Cookie、任意 HTTP 响应算通；恢复清 broker/schedule 冷却；在途旧 epoch 结果丢弃；`monitor_interval_sec=0` 或无房间时健康探测/通知仍运行 |
-| `monitor` | `proxy_notifications_are_global_and_once` | 4 平台同时/不同错误类型故障只发 1 条结构化 `proxy_unavailable`（发送时聚合；`platforms` 升序，`error_code` 固定优先级含 `proxy_tunnel_failed`）；**启动即故障时等待 `app_ui_ready`，未 ready 不 emit，ready 后且仍有故障才发；ready 前全部恢复则丢弃**；恢复只更新健康/事件、0 条恢复通知；**恢复后 Consumed+300s 稳定健康窗口内反复 ok/down 不重复 Pending/通知，窗口到期才重新武装**；`proxy_recheck` 重复失败不重复通知且状态保持；仅平台勾选/updater 变化不重置/不补发；`notify_error=false` 消费不补发；仅端点指纹变化立即 Idle；部分域名阻断（API probe 可达但 failed_authority 不可达）不误恢复、不刷通知；观看代理失败不产生额外 `view_failed`；AppNotice 结构化翻译测试 |
-| `credential` | `proxy_errors_never_mark_credentials_expired` | 各平台代理错误不改变账号状态、不发 `credential_expired`；认证模块通过统一 async `map_reqwest_error`/`map_proxy_response` 返回带稳定 `proxy_*` 错误的可读消息并只上报一次健康；非 407 响应 mark_ok；不转成 `AppError::User` |
-| `recorder` | `proxy_outage_enters_waiting_state_and_resumes_same_session` | 代理故障不 finalize、不记 failure/hard_failure、不递增 restarts/stalls/eof（开录前代理错误也不计 start_failure）；stalled/EOF/respawn 分支识别 guard/ProxyError 转等待，**端点级确认的 `proxy_tunnel_failed` 转等待、目标级不转**；同一 session 分片编号连续续录；**MediaClock 以实测分片时长锚定 confirmed interval，首次观测 child 退出/stall/主动停旧 child 或等待前停止临时推进；stalled 30s 后才退出、失败 spawn、多次 respawn 不累计偏移，单 interval 容差≤5s；JSONL 归一化（stall 尾部丢弃/下段平移）后才供切片/ASS/回放；clip_plans 基于 confirmed wall↔media；新分支窗口缺失不回退墙钟；旧 manifest 兼容；质量升级 gap 扣除**；进入等待前判定 RouteContext：平台已直连不进入 waiting（走普通断流/失败流程），仍代理但 generation/health_epoch 已变更旧错误不写新健康并按新路由尝试/上报再等待，非走代理/旧上下文健康上报 no-op；**恢复预算事务化：连续多轮 spawn 成功但代理立即失败 → 唤醒重试不耗尽 restarts/eof，进入 waiting 回滚预增计数**；等待期间移除 `.ffmpeg.pid`、暂停 writer 丢弃消息、IPC `waiting_proxy`/`waiting_reason`/`waiting_since` 正确；`active_count()` 只计运行中、`waiting_count()`/`active_sessions_count()`/`is_recording`/托盘等待态正确；stop/删房/shutdown 唤醒并 finalize，`shutdown_all` 无 child 直接 app_exit 不 panic；配置错误等 generation/ok；等待/崩溃恢复读 sidecar 补齐未闭合 interval、合并、清理 sidecar、不误删；健康恢复清冷却；长等待/长 stall 后单文件/分段与 ASS/回放回归对齐 |
-| `recorder::timeline` | `media_clock_sidecar_reservation_recovery_and_cleanup` | `.timeline.json` 与视频同 stem 被 `reserve_unique_path` 视为已占用（不会分配同名新录制）；原子写入可读；intervals 含 provisional/confirmed 边界、实测时长与结束原因；wall_to_media 基于 confirmed 单调；未闭合尾部按实际可读时长补齐、无法测量 WARN 并只退回尾部旧行为；旧/损坏 sidecar 回落旧行为并 WARN；finalize/恢复成功/空清理删除 sidecar，finalize 失败保留 manifest 时保留 sidecar；媒体库/合并/缩略图忽略 sidecar |
-| `view` | `proxy_route_retry_limit_clear_error_and_manual_retry` | 可重试故障（含 `proxy_rejected`、端点级 `proxy_tunnel_failed`）自动重试至上限后 error 带 `ViewSlotInfo.error_code` 稳定码与明确文案；`viewRetry` 重置；未到上限 mark_ok/generation/health_epoch 事件提前唤醒但不重置 attempts；generation 或 health_epoch 变化重置重试中计数/唤醒，终止 error 不自动重启；旧上下文 attempt 错误不写新健康/不判新配置 error；**仅当前上下文 407/TLS/配置损坏立即 error 不重试 10 次**；guard.last_error 在 teardown 前读取且只上报一次（tunnel_failed 走 verify_and_map_tunnel）；代理类失败不发 `view_failed`（非代理失败保留） |
-| `danmaku` | `proxy_ws_retry_limit_and_retry_room` | 代理可重试失败（含端点级 `proxy_tunnel_failed`）连续 10 次进入 `exhausted`，**runner task 驻留不退出、不 finish writer、不 closed**；`retry_room` 重置并唤醒同一 runner（并发调用单飞、不双连接，写原 writer 无重复行）；**仅当前上下文 407/TLS/配置损坏立即 `config_error` 不自动重试**；普通非代理断线保持原自动重连；结构化错误贯穿平台 once 函数；`DanmakuStatus` 事件/查询状态正确；runtime generation/health_epoch 只唤醒 Retrying，停止态不自动，旧上下文失败不判新配置 ConfigError；录制恢复 `wake_for_recording` 重建连接复用 writer；RecordWriter MediaClock 暂停丢消息；NativeTls 默认模式保持 |
-| `stream::server` | `image_channel_validation_concurrency_dedupe_cache` | 令牌/平台/回环白名单/userinfo/SVG/8MiB/非默认端口/超长 URL/重复 `u`/控制参数均拒绝；无自动跳转；手动跟随最多 3 跳且每跳重校验 host/端口/scheme，跳出白名单/循环/超跳数拒绝；协议相对/http→https 规范化；目标 URL 自身查询参数保留；真实四平台图片 URL 样本回放白名单；并发队列上限与超时；同地址回源一次且等待者取消不取消共享任务；只缓存最终 200 成功、失败不缓存；服务端 generation 缓存键命中与失效；代理配置损坏时 `/p` 返回 502 不直连；本地缩略图不改写；Origin 为空可加载；图片代理失败不上报健康中心/不触发通知 |
-| `platform::http` | `redact_strips_proxy_credentials_and_bridge_token` | 日志/错误/ffmpeg 尾行不出现 `user:pass`、校验错误不泄露密码、`omnirec-<nonce>:<token>@` 被脱敏；proxy_test 结果/诊断日志不泄露密码 |
-| `eviction`/集成 | `http_client_hot_reload_and_no_stale_platform_http` | 已存在 `PlatformHttp`/自定义调用点在配置切换后新请求走新路由且 `(Client, RouteContext)` 原子一致；旧在途请求可完成；不缓存旧客户端；runtime snapshot/generation/healthRevision 订阅者收到变更；旧 generation 或旧 health_epoch 的迟到 407/失败/成功不写新健康、不触发通知、不把新配置判 config_error/ConfigError/waiting；视图/弹幕/录制按新路由/新 epoch 重试一次；`proxy_recheck` 对构建型 config_error 同指纹重建成功并清除错误（含空平台/仅 updater） |
-| `audit` | `downstream_proxy_error_codes_and_bindings` | 所有 `is_throttle/is_rate_limited/is_risk_blocked/is_auth_expired` 调用点对 PlatformError::Proxy 行为符合预期；broker 不写失败冷却；`ts-rs` 导出含 Settings/ProxyRuntimeInfo/ProxyRuntimeUpdate/ProxyPlatformHealth/ProxyTestResult/ProxyTestInput/ProxyCredentialsInput/PlatformDescriptor/RecordInfo waiting/waiting_since/ViewSlotInfo.error_code/DanmakuStatus/AppNotice 新字段，生成绑定与 `git diff` 干净；任务事件/前端错误码映射覆盖；`waiting_since`/healthRevision 进入绑定；`b23` 短链代理失败在 `room_add` 返回 proxy_* 而非“无法识别输入” |
-| `app` | `proxy_ui_ready_and_danmaku_events` | `connectNoticeBridge` subscribe resolve 且未 dispose 才调 onSubscribed；subscribe reject/StrictMode cleanup 不调用；`app_ui_ready` 幂等触发 worker；`DanmakuStatus` 状态/错误码事件与 `danmaku_status` 查询一致；前端测试订阅后调用顺序 |
+| P0 传输原型 | 受控双出口环境、失败样本、支持的媒体路径 | 能追踪实际出口、验证两层证书、区分错误来源并验证子请求。记录失败构建及原因，确定媒体实现路线 |
+| P1 配置和契约 | 三项设置、启动顺序、暂停记录、IPC 绑定 | 旧库、损坏库、并发保存、重启和撤销可离线验证 |
+| P2 路由和 HTTP | 基于 P1 实现选路、复核、缓存、通知归并核心，接入 P0 的传输结论 | 用可控时钟和模拟服务验证出口、作用范围、迟到结果、操作预算和事件次数 |
+| P3 账号、关注和监控 | 迁移 P2 上的业务调用，统一离线证据和提交条件 | 四个平台均能保留登录状态、部分成功数据和开停录规则 |
+| P4 媒体、弹幕和图片 | 采用 P0 通过的通道，接入 P2 的上下文和 P3 的平台前置请求 | 取流、拉流和重建能逐次对账。槽位和弹幕生命周期独立，图片没有旁路 |
+| P5 录制和成品 | 复用 P3 的房态判定、P4 的进程及传输证据 | 同场续录、固定截止、停止、收尾、时长、字幕及异常恢复可复测 |
+| P6 界面和提醒 | 汇总 P1～P5 的真实运行状态 | 设置可保存撤销，用户看得出受影响的业务。每次双路故障至多收到一次提示 |
+| P7 联合验收 | 自动化、macOS 与 Windows 记录 | 逐项执行第 10 节 A01～A32，记录 S01～S56 的结果、限制和复测证据 |
 
-**真实 FFmpeg 集成测试**（`#[ignore]`，需要本机 FFmpeg，双端 Phase 4 必跑并记录版本）：
+每阶段保持可编译和现有测试可运行。原型验证期间可独立做配置、分类和状态机测试。先迁移调用方再删除原有旁路，四类出网通道和提示未接齐时不向用户开放一项只能覆盖部分流量的设置。复用现有调度器、房间互斥、任务中心和播放服务，避免额外创建逐房测速、逐图重试或第二套录像管理器。
 
-| 用例 | 断言 |
+## 2. P0 先验证媒体和连接能力
+
+### 2.1 建立可重复的证据
+
+在隔离测试目录准备源站、两个可区分的出口和可切换 HTTP/HTTPS 的免认证测试代理。通过测试专用解析和信任链控制域名，生产目标校验保持开启。为每轮加入无敏感信息的测试编号。代理记录建连、CONNECT 及明文转发次数，源站按出口记录请求种类、媒体字节和是否收到不应出现的头。对照应用记录的操作、进程、尝试和时间。仅凭 CONNECT 日志、网页测试成功或 FFmpeg 返回 0 都无法证明下载路径。
+
+| 路径 | 操作 | 应取得的证据 |
+| --- | --- | --- |
+| HTTP(S) 接口 | 两种上游分别请求 HTTP 和 HTTPS 目标，含跳转、只读 POST、流式响应中断 | 明文目标使用绝对地址转发，HTTPS 目标使用 CONNECT。能区分代理 TCP、外层 TLS、代理响应、目标 TLS、业务响应和读体失败 |
+| WSS | 在两种上游、临时直连和普通直连上分别建连、订阅、收消息、取消，包含斗鱼端口 | 前置 HTTP 与握手出口一致。外层、内层证书和主机名分别验证。按目标拒绝并能使用其他合法端口 |
+| 录制和观看 | 两个入口分别拉 HTTP/HTTPS FLV、单 TS、跨域 HLS。覆盖主清单、子清单、初始化段、分片、密钥、跳转、Range、并发与重连 | 源站看见预期出口及实际字节。代理正常时直接回源为零。临时直连时上游业务流量为零。核对内容可解码，未向新域转发敏感头 |
+| 拒绝与异常 | 代理和目标分别换成不可信、过期、主机名错误的证书。注入本机挑战、上游 407、CONNECT 403/503、源站 403、端口未监听、中转过载 | 外层证书错误阻断已选平台，内层错误拒绝该目标连接。本机 407 只处理本机授权。明确限制及兼容性错误均无自动直连。保留各阶段的独立结果 |
+| 录制进度 | 生成只有文件头、仅音频、音视频、短尾、断流续写、编码变化的样本 | 区分启动与写入。记录首个有效包、最后进度、分片长度、重建前后编号、合并时长及可播放性 |
+
+### 2.2 媒体方案选择
+
+261 已记录 macOS 上 FFmpeg 9.1（GnuTLS）经模拟 HTTP 代理读取 HTTP HLS 和单个 HTTPS TS 成功。**同一临时证书下，HTTPS HLS 的清单能读，后续分片证书校验失败。** 这个结果尚不能确定失败根因。真实 HTTPS 上游、完整 Rust 中转、真实平台与 Windows 仍待验证。
+
+1. 优先验证 §6.1 的透明中转。记录实际选用的 FFmpeg 路径标识、版本、TLS 后端和构建参数。分别验证可信链成功、错误链与域名不符遭拒、本机授权、跨域请求头及每个子请求的实际出口。更换 FFmpeg 后重新核对能力，旧结果不可直接套用。
+2. 若 FFmpeg 无法可靠传递校验参数、约束跨域头或保证全部子请求的出口，单独验证由 Rust 按同一路由获取媒体、改写清单并向 FFmpeg 提供受限本机资源。覆盖相对地址、变体、轮换、跳转、密钥、Range、背压、取消和延迟。验证后选定一种可维护的主路径，避免同时建设两套完整下载器。
+3. 不兼容时仅尝试已验证且允许的候选。没有候选就给出兼容性原因，保留其他业务。禁止关闭证书验证、跳过主机名校验、将不兼容算成波动或偷偷换直连。受影响路径未通过前不宣称支持。将结论及复现步骤附在对应构建的验收记录中。
+
+**依赖核对**　以 [Cargo.toml](../src-tauri/Cargo.toml) 和 [Cargo.lock](../src-tauri/Cargo.lock) 为准。现有 `reqwest`、`tokio`、`tokio-tungstenite`、`native-tls`、`url` 和 `axum` 可复用。若原型直接使用 `tokio-rustls`、`rustls`、`httparse` 等，显式声明所需直接依赖和功能并核对锁文件变化。不依赖传递依赖的内部错误类型。先验证客户端能提供哪些阶段信息，缺失时按 §4.2 复核。
+
+## 3. P1 配置、启动和前后端契约
+
+### 3.1 读取、保存和暂停记录
+
+在 [state.rs](../src-tauri/src/state.rs) 的 `AppState::init` 中，数据库可用后先读代理配置及暂停记录，再发布 `ProxyManager` 初始快照，之后才能启动账号维护、监控和其他平台任务。现有账号循环早于 `StreamServer::start`，不能等图片服务或设置页打开后再初始化路由。无法读配置时仍提供本地界面和修复入口。
+
+| 位置 | 改动 |
 | --- | --- |
-| `ffmpeg_https_target_through_bridge_with_challenge` | FFmpeg 目标 URL 使用合成非回环主机名（由 127.0.0.1 Mock 上游代理/隧道提供自签 HTTPS 内容，证书 SAN 覆盖该名），经本地桥完成 407 挑战后成功读取；仅测试目标 TLS 关闭校验或在测试环境注入信任；**不依赖真实 DNS、不访问回环目标绕过桥目标校验** |
-| `ffmpeg_http_target_through_bridge_connect_first_and_fallback` | 合成主机名的明文 HTTP FLV/HLS 经中转成功：默认走 CONNECT-first（上游 CONNECT 200 后隧道内 origin-form 请求，多分片连续拉取）；Mock 上游仅支持绝对地址（CONNECT 405/501）时回退绝对地址分支仍成功；回退分支源站 403/404 不被判 proxy_rejected/down；强制 close/单请求/不吞隧道字节覆盖；桥并发/错误快照/新 nonce 隔离覆盖 |
-| `ffmpeg_http_proxy_via_bridge_without_auth` | 无凭据 HTTP 代理也经本地中转：完成本地 407 挑战后经上游无认证代理拉取 FLV/HLS；验证 IPv4/IPv6 代理字面量与错误快照路径（不再有直接传上游代理路径） |
-| `ffmpeg_proxy_auth_error_surfaces` | Mock 上游 CONNECT 407（或绝对地址回退分支上游 407）时 FFmpeg 失败且 guard/会话读取到 `proxy_auth_failed`，不会把上游 407 透传给 FFmpeg 造成本地令牌反复重试 |
-| `ffmpeg_tunnel_failure_endpoint_vs_target` | Mock 上游对目标 CONNECT 返回 502：当同一代理对平台 probe 目标也 502 时，guard 经 `verify_endpoint_control` 得到端点级 `proxy_tunnel_failed` 并进入 down/waiting；仅目标 host 返回 502、probe 目标 CONNECT 200 时按普通目标级网络错误，不判代理 Down |
-| `ffmpeg_env_and_no_proxy_behavior` | 按平台断言：Unix 上仅大写 `HTTP_PROXY` 不走代理；Windows 记录实际行为，生产注入同时设置大小写并传 `-http_proxy`；`no_proxy` 排除回环能力验证（验证 261 §2.3 前提） |
+| [settings.rs](../src-tauri/src/settings.rs)、[db.rs](../src-tauri/src/db.rs) | 复用 `app_setting`，只新增 `network.proxy_enabled`、`network.proxy_url`、`network.proxy_platforms`。默认 `false`、空字符串、JSON 空数组。代理键单独返回读取结果，不能用 `all_settings().unwrap_or_default()` 掩盖错误 |
+| [platform/mod.rs](../src-tauri/src/platform/mod.rs) | 从 `registry()` 导出稳定 ID 与所需元数据，补公开检测目标、媒体与图片允许范围。选项排序去重，保存拒绝未知 ID。新增平台默认未勾选 |
+| `proxy/config.rs`（拟新增） | 先检查原文中的控制字符、协议、用户信息、路径、查询、片段和显式端口。只接受 `http`、`https`、有效主机、1～65535 端口及可选根路径。保留显式 80/443 和 IPv6 方括号。前后端使用同一批样例，后端最终裁决。错误不回显原文 |
+| [commands.rs](../src-tauri/src/commands.rs)、[ipc.ts](../src/lib/ipc.ts) | 沿用 `settings_get`、`settings_update` 与写队列。给更新附带实际变更字段及代理配置基准版本。`settings_preferences` 只更新即时偏好，不能带入地址草稿。同步所有调用方及撤销路径 |
 
-### 4.2 双端真机验收
+**读取判定**　三个键均不存在才采用旧库默认值。确知关闭时允许普通直连及清空损坏值。启用时要求合法地址，允许零勾选。地址损坏仅暂停已选平台，开关或启用范围不明时暂停可能受影响的平台。启动读取失败不写回默认值。运行中重读失败保留上次有效配置。重读或显式修复才能解除存储错误，网络测试不能修复损坏值。拒绝将含凭据的损坏值回传前端。
 
-在本机启动一个可记录访问日志的测试代理（支持 HTTP 绝对地址、CONNECT、Basic 认证、HTTPS TLS 代理可选、上游 407/拒绝故障注入与吞吐统计），macOS 与 Windows 11 按下表执行；真实平台测试使用已登录真实账号与在播样本（不参考历史文档）：
+**保存顺序**　后端串行处理写入，读取最新值并合并本次补丁。代理字段有并发冲突时保留草稿并要求重新核对，其他偏好保留最新值。校验、准备不可变快照、在一次事务中写设置并清理应失效的暂停记录、提交、原子发布、通知订阅者。写入失败继续用旧快照。复用 `spawn_blocking` 与 `apply_validated`，保留已有 FFmpeg 路径单次校验。保存无需网络在线。成功保存后再撤销也走同一条提交路径。
 
-| 编号 | 场景 | 通过标准 |
+**独立的暂停记录**　建议在同一数据库用内部表保存当前有效端点标识、错误码，以及目标限制所需的平台、规范主机、端口、传输方式和受影响用途。仅保存明确的代理认证、证书、协议等配置错误和目标策略拒绝。普通波动、测速和通知留在内存。记录不进设置快照、撤销或日志，禁止保存目标完整 URL、用户票据及房号。
+
+- 接受限制时立即阻止受影响的新请求。记录写入与配置提交按同一顺序串行，复核端点与版本，防止旧请求重新写入已清理的限制。落库失败保留内存暂停并明确报告存储异常，重启保护需专门验证写入失败和异常退出情形。
+- 重启只恢复与生效配置匹配的记录。损坏或冲突时提示复核，限制在可判定的影响范围内。更换端点、明确停用、取消相应平台或原故障复验成功后清除对应记录。取消一家不解除其他已选平台的共享暂停。保存无关设置、访问平台首页不解除目标拒绝。
+
+### 3.2 接口和版本
+
+在 [ipc-types/src/lib.rs](../src-tauri/ipc-types/src/lib.rs) 定义可序列化类型，Rust 字段用 snake_case，IPC 用 camelCase。在 [lib.rs](../src-tauri/src/lib.rs) 注册命令并在 `src/lib/ipc.ts` 包装。同步结构体字面量、默认值、测试工厂和绑定。新增可选信息对旧数据使用缺省值，避免手写第二套 TS 类型。
+
+| 接口或类型 | 最小约定 |
+| --- | --- |
+| `Settings` | `proxyEnabled`、`proxyUrl`、`proxyPlatforms`。版本信息随读取结果或独立快照传递，不占用户设置项 |
+| `proxy_test(draft)` | 只取草稿地址和平台，返回逐项耗时、阶段、传输结论与业务状态。零勾选仅检查代理 TCP 及必要的外层 TLS，不访问平台 |
+| `proxy_runtime()`、`proxy://changed` | 快照含版本、读取异常、平台、用途、状态、原因码、受限目标 ID 及主机端口、下次复核时间、不同出口的连接数。事件只提示重读，无 URL、令牌、原始错误或登录信息 |
+| `proxy_recheck(platform?, targetId?)` | 仅复验当前生效端点及登记的相关目标。校验 ID 所属端点、平台和版本，拒绝任意 URL。返回复验范围与状态。测试与重检只走代理，不携带 Cookie，不触发兜底或通知 |
+| `RecordingInfo`、`RecordSession` | 在录增加 `phase`、`waitingReason`、`waitingSinceMs`、`deadlineMs`、`mediaDurationMs`。新增时刻用 Unix 毫秒，时长用毫秒。历史 `reason` 增加两种超时码，保留原 `startedAt`、`endedAt`、`QualitySegment.at` 的秒单位 |
+| `ViewSlotInfo`、弹幕状态 | 保留槽位、`status`、`retryAt`，增加可判定的错误码与等待原因。弹幕按房间提供状态查询和失效通知，区分视频与弹幕故障 |
+| `AppNotice` | `proxy_unavailable` 携带可选 `incidentId`、平台、用途、等待录制数、原因码。保留单房通知兼容字段。增加按事件领取待发摘要的命令，见 §8.2 |
+| 图片资源 | 增加批量签发命令，输入平台和候选图片，返回短期本机资源地址或逐项错误。仅返回给请求窗口，不广播 |
+
+运行快照变化与配置变更分开计数。`proxy_test` 和 `proxy_recheck` 分别使用独立的请求序号，旧测试结果不能覆盖新草稿或已生效状态。前端先完成事件订阅再取快照，读取期间多次失效只追加一次刷新。页面卸载、切平台、编辑下一版草稿后忽略旧返回。运行状态和倒计时不参与设置脏检查，不触发保存。
+
+## 4. P2 统一选路、错误分类与缓存
+
+### 4.1 操作边界
+
+建议 `AppState` 持有共享 `ProxyManager`，在 `proxy` 模块内分开配置、选路、传输证据、探测及通知归并。平台静态适配器保持无可变全局配置。给 `PlatformAdapter::room_info / stream_plan / stream_groups`、账号循环、关注、短链及媒体入口显式传入网络上下文。每个调用者只负责创建业务操作和定义可重建步骤。
+
+| 数据 | 由谁提供 | 使用约束 |
 | --- | --- | --- |
-| E2E-P1 | 表单校验、草稿测试与凭据 origin | 缺协议/端口、路径/查询、`socks5://` 被明确拦截；`http://host:80`/`https://host:443` 显式默认端口可保存；未保存即可测试表单草稿并显示耗时/status_code/error_code（通用目标非 204→失败、平台目标 4xx→链路可达、407/TLS/拒绝/超时分别显示）；草稿 origin 无已保存条目时使用已保存密码提示重输；测试不携带平台 Cookie、不上报健康、不触发通知；地址草稿未保存/与已保存地址不一致时禁用保存凭据；保存凭据生效；修改 origin 后旧凭据对新地址失效并提示重输，旧密码不会发往新主机；撤销恢复旧地址后旧凭据重新生效；满 8 条 origin 时内嵌新凭据保存后撤销仍可恢复旧凭据；清除凭据二次确认并清空全部 origin 条目且不可撤销；测试/错误日志不泄露密码 |
-| E2E-P2 | 总开关/空平台/精确分流/环境变量 | B 站勾选、抖音未勾选：代理日志只出现 B 站域名，抖音正常；终端设置 `HTTPS_PROXY` 启动时全部应用通道直连且无代理命中；总开关关闭时应用自建通道全部直连（WebView 图片保持现状、可跟随系统代理，按文档口径验证）；总开关开启但平台全不选时平台流量全直连、平台图片经 `/p` 直连、更新器按开关生效；无直连旁路（已勾选平台请求/重定向到回环地址不直连本地服务；目标侧日志/代理对照验证） |
-| E2E-P3 | 录制、观看、弹幕全链路 | 勾选平台开播房间观看并短录 15 秒：代理日志有 API、拉流 `CONNECT`、弹幕 `CONNECT`；`ffprobe` 校验音视频解码与片尾完整，弹幕正常显示/落盘；覆盖无密码 HTTP 代理、有密码 HTTP 代理、HTTPS 代理均经本地中转且错误可结构化读取 |
-| E2E-P4 | 热更新不断录与代际 | 带凭据代理录制中修改代理并保存：录制不中断、文件完整、旧桥存活至该会话结束；之后新开录制使用新代理；保存凭据/清除凭据立即生效；录制启动代际变化能重新解析 |
-| E2E-P5 | 代理故障、自动恢复与重试上限 | 停掉测试代理：界面显示代理不可用，**全应用仅 1 条全局不可用通知、无恢复通知**（观看槽位不额外弹 `view_failed` 代理通知），账号状态不变，无任何直连兜底；重新启动代理且不改设置，60 秒（按探测刚错过的容差实测记录）内监控自动恢复、进行中的录制同一会话续录（分片连续、弹幕时间轴/切分/ASS 对齐、弹幕重连）/等待不阻止系统睡眠但退出拦截可见、可手动停止等待录制；观看/弹幕自动重试达上限后分别显示明确错误和重试按钮，弹幕状态经事件/查询一致，修复后手动重试成功且复用原 writer 无重复行；`proxy_rejected` 策略拒绝（CONNECT 403）在代理切换节点后自动探测恢复；**死节点返回 CONNECT 502 且平台 probe 也 502 → proxy_tunnel_failed 端点级、进入 down/录制 waiting、绝不当作 mark_ok**；仅流媒体域名不可达但 API probe 可达 → 目标级普通网络、不判代理 down、不刷通知；恢复后 5 分钟稳定窗口内反复短暂失败不重复通知；**录制中代理故障发生经 rw_timeout 30 秒才退出后，恢复时间轴/弹幕/ASS 不偏移累计；多轮 spawn 后立即代理失败不耗尽 restart/eof 预算** |
-| E2E-P6 | 图片路由与真实图片加载 | 代理开启后：勾选平台头像/封面/静态/动图表情出现在代理日志并全部真实渲染成功；未勾选平台图片经本地 `/p` 加载但不出现在代理日志；媒体库本地缩略图不被改写且正常显示；CDN 301/302 在白名单内可逐跳加载、跳出白名单被拒；真实四平台样本无 host 漏配；启动首屏不会在快照前直接加载远端图；快照获取失败不回退原始远端 URL；图片失败不触发代理通知；关闭代理后恢复原地址加载（WebView 可能跟随系统代理的边界符合文档口径） |
-| E2E-P7 | 凭据独立保存与撤销 | 保存/清除凭据立即生效，不在设置页撤销范围内、不计入脏改动数；按 origin 分条保存；修改代理地址 origin 后旧凭据对新地址失效并提示重输、旧 origin 条目保留供撤销恢复；地址内嵌新凭据保留旧 origin 供撤销；清除凭据二次确认后清空全部 origin 条目且不可撤销；空平台列表/总开关关闭下凭据保留但不生效 |
-| E2E-P8 | 更新器开关 | 总开关关闭时无论 updater 开关均直连；总开关开启 + 空平台列表 + updater=true 时检查更新出现在代理日志；关闭 updater 后不出现在代理日志；更新器失败不触发平台代理通知 |
-| E2E-P9 | 退出顺序 | 经中转录制/观看时正常退出：停止会话后关闭中转，录制正常收尾，没有续录或异常退出日志；等待代理恢复中的录制退出按 app_exit 收尾、不因无 child 卡住/panic、无残留 `.ffmpeg.pid`/timeline sidecar；强制退出/超时路径不产生残留进程 |
-| E2E-P10 | 配置错误（407/TLS）、启动通知与重新检测 | 配错密码/自签 HTTPS 代理/损坏数据库配置（enabled=true，含无平台勾选仅 updater 场景）：启动后无直连出网，管理可见顶/平台配置错误；前端 `listen` 订阅完成后才调 `app_ui_ready`，监听器就绪后仍能收到唯一 1 条通知（不丢失、无恢复通知）；ready 前已恢复则无通知；**模拟构建型顶层 config_error（地址合法但客户端/TLS/中转构建失败，空平台/仅 updater）后点击「重新检测」：同指纹重建成功则清除错误，不再永久卡死；存储地址非法时仍直接提示修正**；重复点击「重新检测」失败不重复发通知且状态不闪成正常；代理/探测日志不再按 15/30/60 秒重复请求；界面显示明确 config_error 与操作指引；观看/弹幕立即停止自动重试并显示错误/重试入口（不重试 10 次）；损坏配置可先关闭总开关保存解除；修改凭据/设置后恢复探测与检查 |
-| E2E-P11 | 隐私与证据脱敏 | 检查应用日志、`ffmpeg.log`、任务中心、代理测试错误：不出现明文代理密码、平台 Cookie 或本地中转令牌（令牌 argv 暴露在威胁模型中单独记录）；证据日志脱敏后归档 |
-| E2E-P12 | 升级/迁移兼容与损坏数据恢复 | 用不含 `network.*` 键的真实旧库启动：代理默认关闭、行为正常、直连忽略环境变量；便携版迁移 `data/omnirec.db` 与 `data/secret.bin` 后代理凭据正常解密并绑定 origin；手工置入非法 `proxy_url` + enabled=true：顶层 Fail-Closed 可见、无直连、可关闭总开关保存后修改地址恢复；手工损坏 `proxy_auth` 密文：普通设置保存不覆盖密文、显式保存凭据修复；损坏/遗留 `.timeline.json` 不阻止旧录像恢复；卸载/安装不破坏代理数据（安装器不涉及代理但验证数据连续性） |
-| E2E-P13 | HTTP 拉流、重定向与热更新竞态 | 抖音等使用明文 HTTP FLV/HLS 的平台经代理真实录制/观看：桥默认 CONNECT-first，上游仅支持绝对地址时回退，回退分支上游 407 被拦截为代理认证错误、源站 404 不误判代理 Down；经代理 HTTPS API 302 到另一主机且新主机 CONNECT 被拒时诊断命中新主机；录制中快速连续保存地址/凭据/平台勾选，在途请求健康结果不写错新配置、不出现旧客户端配新上下文导致的漏报/误报；前端同 generation 的旧健康快照不覆盖较新 healthRevision 事件 |
+| 操作身份 | 调用方提供平台 ID、用途、操作编号、房间或账号代次、可重放条件、取消信号和总截止 | 平台随调用链传递，不能由共享 CDN 或跳转域名重新推断。请求、翻页、扫码事务和长连接的边界分别确定 |
+| 路由快照 | 选路器给出实际出口、端点标识、`configRevision`、`scopeRevision`、尝试序号 | 保存配置有实质变化才改变配置版本。范围版本只在涉及的出口或阻断变化时增加。其他平台勾选变更可复核后复用未受影响的结果 |
+| 目标 | 每一步提交规范主机、端口、传输方式、用途 | 新目标、重定向、候选、更换端口和 HLS 子请求都要检查策略。代理出口传递目标主机名，代理主机由本机解析 |
+| 结果 | 传输层返回 `scope / stage / code / retryable / delivery` 及尝试身份 | 区分未发出、可能已提交、收到响应，另记响应体是否完整。转换成 `PlatformError`、[AppError](../src-tauri/src/error.rs) 或展示文案前先分类 |
 
----
+**按顺序执行一次操作。**
 
-## 5. 发布门禁与兼容检查
+1. 取消、任务失效或总预算耗尽就结束。配置不可判定先暂停可能受影响的平台。明确关闭或未勾选走普通直连。已选平台先查当前端点配置错误，再查目标限制。二者都优先于临时直连。若目标受限，先按平台现有顺序选择未受限候选。
+2. 对其余请求使用该范围的最新决定。正常或未检测时直接用代理发业务请求。临时故障才允许直连。双路受阻交给共用复核及业务等待。已经到复核时间且此前空闲的范围，下一次请求先合并验证。
+3. 同一操作最多安全换线一次，使用剩余预算，禁止同时发出两份业务请求和递归兜底。较短的原始超时优先。若剩余时间不足，留给下一次安全操作。业务重试、传输库内部重发和重定向都要纳入审查，尤其禁止自动重发可能已提交的确认和换票。
+4. 独立查询和下一页重新选路。关联扫码步骤保持本次身份。在一次取流及下载、一次弹幕前置及握手中固定出口。换线从安全边界重建依赖出口的标识、签名和地址。只有媒体异常时允许单独为该次重建指定直连，不能改变整个监控 API 的路由。
+5. 交付前复核版本、身份、取消、尝试序号及目标。独立请求结果过期时丢弃或按剩余预算重取。已有健康长连接继续原出口，HLS 滚动更新属于同一会话。已提交的账号事务按 §5.1 核实。旧连接可以更新本会话的写入进度，不能改写新配置的健康或缓存。
 
-1. **绑定与文档**：
-   - `bash scripts/gen-bindings.sh` 后执行 `git diff --exit-code src/lib/bindings`；
-   - `pnpm check:i18n`、`pnpm check:design:strict`、`pnpm check:docs` 全部通过。
-2. **前端**：
-   - `pnpm build`；
-   - `node --test scripts/ci/release-regression.test.mjs scripts/watch-layout.test.mjs scripts/ui-regression.test.mjs`。
-3. **Rust（macOS 与 Windows 11 都要执行）**：
-   - `cargo fmt --check`；
-   - `cargo clippy --all-targets --locked -- -D warnings`；
-   - `cargo test --locked --lib`；
-   - `cargo test --manifest-path ipc-types/Cargo.toml --locked`；
-   - `cargo test --manifest-path installer-win/Cargo.toml --locked`；
-   - 真实 FFmpeg 集成测试：`cargo test --locked --lib -- --ignored ffmpeg_`（两端必跑并记录 FFmpeg 版本/配置；按平台断言环境变量行为，不允许静默跳过）。
-4. **兼容性与发布说明**：
-   - 不含 `network.*` 的旧数据库启动，代理默认关闭；**直连始终忽略环境变量代理**需写入版本说明/更新提示；
-   - 便携版迁移 `data/omnirec.db` 与 `data/secret.bin` 后凭据绑定 origin 正常解密；
-   - 总开关关闭/开启空平台列表/开启并勾选平台的优先级矩阵有自动化覆盖；
-   - 只支持 HTTP/HTTPS 代理与 Basic 认证、不支持 SOCKS5/PAC/系统代理导入的说明进入设置页、错误文案与发布说明；
-   - 旧限于环境变量的用户升级指引（到「网络与代理」手动配置）写入更新日志；
-   - `Cargo.lock` 允许因根包新增直接依赖边而变化（包版本不变，必须 `--locked` 可构建）；不得把“Cargo.lock 无变化”作为门禁；
-   - 通知只发 `proxy_unavailable`（每故障周期一条），不包含恢复通知；恢复后需默认 300 秒稳定健康窗口才重新武装；`AppNotice` 新字段、`ProxyRuntimeInfo`/`ProxyRuntimeUpdate`/`ProxyPlatformHealth`/`ProxyTestResult`/`DanmakuStatus`/`RecordingInfo`（含 `waiting_since`）/`ViewSlotInfo` 的绑定生成与前端测试纳入门禁；
-   - 发布说明包含：代理诊断/错误分类改为原始 CONNECT 复判（不再依赖 hyper-util）；`proxy_tunnel_failed` 经平台控制面验证区分端点级/目标级，端点级进入 down/waiting；HTTP 拉流桥默认 CONNECT-first 并保留 405/501 回退；健康 epoch/healthRevision 防迟到结果、恢复后稳定健康窗口防抖；`proxy_recheck` 支持同指纹重建修复构建型错误且不假恢复；平台勾选不重置通知周期；关闭代理可保存损坏地址；MediaClock 以实测分片媒体时长锚定 confirmed interval、JSONL 归一化及 sidecar 恢复/清理；恢复预算事务化与 `active_count`/`waiting_count`/退出语义；总开关关闭时 WebView 图片保持现状（可跟随系统代理）的边界口径；
-   - 手工/真机验证 `.timeline.json` 不进入媒体库、空录制/终态恢复后清理、Mock/真机代理测试使用非回环合成域名或真实平台域名且走代理客户端不会因 loopback `NoProxy` 绕过代理；真实四平台图片样本回放覆盖所有 CDN host。
+### 4.2 故障证据和恢复
 
----
-
-## 6. 修订记录
-
-| 版本 | 日期 | 内容 |
+| 最先取得的可靠证据 | 状态更新 | 下一步 |
 | --- | --- | --- |
-| v1 | 2026-12-17 | 初版方案 |
-| v2 | 2026-12-17 | 按代码审计修订：拆分 1A/1B，接口提前定义，2A/2B/2C 文件不重叠；改为显式平台路由并列出迁移清单；子进程环境统一在共用启动函数中清理；FFmpeg 路由先异步取得；弹幕连接类型统一；中转实现 407 挑战并逐请求解析；凭据改为独立命令；图片通道补充并发、合并和全平台路由；新增代理健康探测、通知合并和账号不误判；测试改为独立实例、子进程隔离环境变量，并加入真实 FFmpeg 集成测试 |
-| v3 | 2026-12-17 | 按第二轮代码审计与产品确认修订：完整恢复现有 `PlatformHttp` API/自定义 `.send()` 错误映射；Monitor 句柄/命令唤醒与共享健康中心、broker 清失败冷却；新增 `waiting_proxy` 同会话续录、观看/弹幕重试上限与明确错误/手动重试；判定 407/TLS/拒绝为 config_error 停止周期探测、全局每故障周期最多 1 条不可用+1 条恢复通知；凭据绑定 origin 且改 origin 清凭据；总开关/空平台/更新器优先级矩阵与环境变量永久忽略；中转共享粒度、超时、响应 close、上游错误快照、引用环与目标限制；reqwest 分类改用 hyper-util；弹幕 TLS 保持 NativeTls 并提供双 TLS 测试根；平台注册表/探测地址/图片白名单与启动门禁、release StreamServer 常驻、完整文件所有权与大量测试/E2E 补充 |
-| v4 | 2026-12-17 | 按第三轮审查补充：显式端口基于原始 authority 校验（支持 `:80`/`:443` 默认端口）与统一 origin；凭据 origin 失效但保留密文兼容撤销、草稿 URL 未保存禁用保存凭据、后端写锁串行；所有走代理 FFmpeg 统一经本地中转并增加每会话 nonce 错误快照；录制等待时间轴暂停/恢复、移除/恢复 `.ffmpeg.pid`、`RecordingInfo.waitingProxy/waitingReason`、等待弹幕重建与崩溃恢复；`mark_failure` 统一出口与健康上报矩阵、独立 proxy health worker；config_error 观看/弹幕立即停止重试；生产 TLS 统一 `rustls-platform-verifier` 与 DER 测试根；图片 URL 规范化/快照失败 Fail-Closed/不上报健康；全局通知仅 1 条结构化 `proxy_unavailable`（`AppNotice.platforms/errorCode`），移除恢复通知；Cargo.lock 依赖边说明与测试/E2E 补充 |
-| v5 | 2026-12-17 | 按第四轮审查补充：损坏/非法配置启用时 Fail-Closed；凭据改 per-origin 有界 map（最多 8 条 LRU），地址内嵌新凭据/撤销不丢旧 origin，`proxy_credentials_clear` 清空全部并二次确认；统一 `MediaClock` 覆盖检测/探测/respawn/启动空窗并同步切分清单/切片窗口/ASS/回放索引；明确 waiting 会话 `active_count`/`waiting_count`/防休眠/退出语义、stalled/EOF 分支拦截；弹幕达上限不 finish writer、可重建连接写原 writer；`proxy_rejected` 改可重试 down、config_error 仅 407/TLS/配置损坏；`app_ui_ready` 握手防启动通知丢失；`proxy_recheck` 不重置通知周期；单一 `map_reqwest_error(reporting)` 入口；事件载荷改为不含 token 的 `ProxyRuntimeUpdate`；`proxy_test` ok 语义；桥单会话 32/全局 256 并发且溢出不误报；`proxyPlatforms` 保存校验；对应测试与 E2E 补充 |
-| v6 | 2026-12-17 | 按第五轮审查补充：明确 1A 新 IPC 字段对全部结构体构造点的机械适配；新增录制期 `.timeline.json` sidecar 持久化、启动恢复读取、`SplitManifest` 兼容与清理，并把 `MediaClock` 归属 `recorder/timeline.rs`；区分 `running_count`/`waiting_count`/`active_sessions_count`，等待计入退出拦截/自动退出但不阻止休眠；RoomConn 显式状态机/Exhausted 不 finish/single-flight retry；桥成功清除 per-nonce 旧错误；通知周期仅按端点配置指纹重置、`app_ui_ready` 幂等/未就绪可观测；顶层 `config_error` 可观测与损坏配置行为；凭据 LRU/草稿 origin 查询/损坏覆盖/clear 口径明确；`proxy_rejected` 单平台隔离文案；补充 51–60 项自查与对应测试 |
-| v7 | 2026-12-17 | 按第六轮代码级审查补充：移除不可用的 hyper-util 分类方案，新增 `proxy/diagnose.rs` 原始 CONNECT 复判（HTTPS 目标 CONNECT、HTTP 目标只验证代理 TCP/外层 TLS）与 async `map_reqwest_error`/`map_proxy_error`/`map_proxy_response`（携带 RouteContext/generation，旧代际错误降级不写健康；成功响应 mark_ok_at）；桥/WS/诊断统一 4xx→down/5xx→普通网络，并发成功按 start_seq 只清旧错误；设置+凭据单事务与写锁、关闭代理可保存历史损坏地址（新非法输入拒绝）、损坏密文保留、LRU 保护切换前旧 origin、未知平台保存拒绝/load 过滤；细化 `.timeline.json` 占位/生命周期、首次 exit 即暂停/覆盖画质升级、wall↔media 双向映射、切片缺失窗口不回退墙钟、实测容差；`Active.child: Option`、route_generation 等待竞态与旧代际错误丢弃、wait_notify/typed respawn、active_count/waiting_count/active_sessions_count 与 shutdown_all 无 child 处理；弹幕单 runner 驻留 + 结构化错误 + 代际检查 + `DanmakuStatus`/事件；观看 `error_code`/guard 读取/generation 防陈旧/抑制 view_failed；通知状态机（发送时聚合、平台开关不重置、recheck 保持状态、notify 消费）与 `connectNoticeBridge.onSubscribed`；启动顺序提前到账号循环前、监控跳过故障平台、开录代理错误不耗冷却、图片 `/p` Fail-Closed/只缓存成功；Mock 测试改非回环合成主机名；更新 IPC/测试/E2E/门禁 |
-| v8 | 2026-12-17 | 按第七轮架构审查补充：`proxy_tunnel_failed` 改为经 `verify_endpoint_control` 区分端点级/目标级，端点级进入 `PlatformError::Proxy`/down/探测/`waiting_proxy`，探测自身 CONNECT 5xx 直接失败；桥对 HTTP 目标默认 CONNECT-first、仅 405/501 回退绝对地址，回退拦截 407 且其余 4xx/5xx 不判代理 Down/不清错误快照；`RouteContext` 增 `health_epoch`，`ProxyHealthHub` 增 epoch/failed_authority/healthRevision 与 300 秒稳定健康窗口，`mark_*_at` 双重校验，恢复探针覆盖固定 probe+失败 authority；`resolve_http`/`resolve_updater` 原子返回 `(Client, RouteContext)`，移除分开的 route_context/http_client；诊断改用 `err.url()`、407 按 scheme；`MediaClock` 改用实测分片时长锚定 confirmed interval、stall 停止临时推进、JSONL 先归一化；恢复预算事务化并回滚等待前预增计数；图片通道手动逐跳白名单重定向并加真实样本门禁；走代理客户端移除 loopback NoProxy、加 redirect policy；L1 短链 `expand_short_link` 改 Result 并在 `room_add` 透传；`proxy_recheck` 支持同指纹重建修复构建型错误；IPC 增 `healthRevision`/`waiting_since`；`filename.rs` 纳入 2B 所有权；补充新测试与 E2E-P13 |
+| 代理端口拒绝连接、临时解析超时、建连重置或外层握手超时 | 代理端点临时不可达，首次使用也可能发生 | 允许安全直连，合并端点复核。持续失败提示检查端口。仅凭连接被拒无法确定填错地址 |
+| 隧道超时、EOF、CONNECT 502/503/504、持续无数据 | 先定位到原目标与用途 | 无凭据复核同目标和平台公开目标，同一代理阶段都出现临时传输故障才扩大到平台。优先尝试其他可用代理候选，确认网络波动再换线 |
+| 明确代理 407、代理 TLS 证书或名称错误、确认的协议或代理主机配置错误 | 暂停使用该端点的平台，持久化原因，取消对应定时复核 | 等用户修复或主动复验。禁止继续新建临时直连，稳定连接按原生命周期处理 |
+| 代理明确拒绝某 CONNECT 主机或端口 | 记录端点、平台、主机、端口、传输方式，暂停这一目标 | 其他候选可用则继续。首页成功、代理整体掉线及用途变化都不能绕过。显式复验该目标或相应配置变更才能解除 |
+| 源站 403/412/429/5xx、风控、登录失效、下播或业务错误 | 传输已到达源站，保留业务结果与原有退避 | 不据此换线。直连收到业务拒绝也说明该路径能到达源站，清除此范围双路阻断 |
+| 目标 TLS 错误、本机授权或过载、FFmpeg 不兼容、磁盘错误、用户停止 | 进入各自处理路径 | 不影响代理健康，不自动换出口。单张坏图只显示占位 |
+| 没有可靠阶段或来源 | 暂按普通错误保留代理优先 | 可在原配置下做一次无敏感参数复核。无法证明临时故障时不启用自动直连 |
+
+- 客户端隐藏 CONNECT 详情时，只复核到原请求实际用到的阶段。明文 HTTP 只查到代理建连，不能另发 CONNECT 推断拒绝。普通 HTTP 403、5xx 或 FFmpeg 退出码本身不能判定代理故障。已确认的证书、认证和策略错误优先于随后发生的超时。复核不带原始签名、房号或 Cookie，不读业务缓存，也不递归触发复核。
+- 共享到代理端点的建连证据，分开保存平台、用途和目标的结果。直连可用性必须独立判断。只有同范围代理、直连网络均证实失败且无允许候选，才登记双路受阻。临时直连后来断开时先重新验证代理。未访问的平台、没有安全验证方式的直连路径保持未确认。
+- 建议建连和单次复核各最多 3 秒，受原总时限约束。通用请求保留 10 秒、独立认证保留各自时限，虎牙短探测不延长。一次复核结束后按约 5、15、30、60 秒退避，之后约 60 秒并加约 10% 抖动。同范围至多 1 个复核，全局建议至多 4 个。双路受阻时两条轻量验证可独立调度，哪条恢复先用哪条，同时可用优先代理。
+- 使用平台注册表中验证过的公开轻量地址或原失败目标的无凭据握手。验证强制指定出口。端点 TCP 成功只解除建连层失败，不能代表原 CONNECT、媒体或弹幕成功。无法无凭据验证业务层时标记「待业务验证」，临时故障可放行一次同范围代理试用。配置及目标暂停不做自动试用。草稿测试永不写健康，手动重检失败保留已有暂停。
+- 当前版本下对应阶段验证通过立即更新新请求，先唤醒录制、观看，再处理账号与批量监控。保留业务冷却与错峰。无受影响任务或近期请求时停定时器，关闭、撤销勾选、换地址或退出时取消无关探测。唤醒先检查录制截止。通知稳定期不参与业务选路。
+
+### 4.3 HTTP 和 StreamBroker
+
+**请求迁移**　[platform/http.rs](../src-tauri/src/platform/http.rs) 当前 `send_inner` 会重新取得全局 `client()`。改为在同一上下文创建、执行和读完响应体。覆盖带头或日期读取、匿名请求、保留 412 的文本、表单、JSON、二进制 WUP、Range 探测、认证模块自建客户端及直接 `.send()`。按平台、端点、出口、TLS 与跳转策略复用池，不为每个房间建池。普通和临时直连显式 `no_proxy()`，代理客户端只配置指定上游，不依赖环境代理。按实际出口和端点隔离连接复用。
+
+**逐跳检查**　保留 gzip、UA、Referer、Origin、时钟校准和通用 16 MiB 解码后上限，认证更小上限继续有效。对每次改目标在发送前复核端口、允许域和头部。斗鱼认证维持手动回调校验，虎牙认证最多 5 跳，抖音保留现有跳转约束。跨域、协议变化剥离原站 Cookie、授权及代理头，重新按 [credential.rs](../src-tauri/src/credential.rs) 的平台、HTTPS 目标及操作授权决定可用内容。匿名、图片及探测禁止自动带登录态。中途断流先报告读体阶段，不能转成空结果、解析失败或凭据失效。
+
+**缓存交付**　[broker.rs](../src-tauri/src/broker.rs) 保留房态 15 秒、取流 60 秒、同房 1.5 秒间隔。对缓存、负缓存、在途合并和返回值均校验平台、范围版本、实际出口与依赖的凭据代次。取流结果同时带来源和候选，关注快照、匿名标识也按相应身份隔离。合并任务中途换线，按最终出口重新核对复用范围，不能在旧键下写新结果。等待者拿到返回值再次复核，FFmpeg 启动前还要复核一次。
+
+- 例见 S05。通过 7890 取流时用户已保存 7891，旧请求即使成功也不能启动尚未起播的新任务。已有有效媒体的 7890 进程保留，待自然重连再用 7891。
+- `room_refresh` 的 `invalidate` 当前会清失败冷却。按原因拆分，只清相关网络失败与失效地址，保留平台限流、`Retry-After`、同房间隔及开录冷却。按需使用 `room_info_fresh`、`invalidate_address`、`plan_for_respawn`，禁止用每次探测反复申请放行。图片失败不能清空取流缓存。
+
+## 5. P3 账号、关注、房态和开停录
+
+### 5.1 登录和维护
+
+| 改动位置 | 要保留的业务边界 |
+| --- | --- |
+| [account.rs](../src-tauri/src/account.rs) | B 站扫码、手动校验、nav、续期查询、换票和确认逐步标明是否可重放。新凭据先落库再确认旧凭据，确认失败保留新凭据。原有复验、续期和失败退避独立计时 |
+| [douyu_auth.rs](../src-tauri/src/douyu_auth.rs)、[huya_auth.rs](../src-tauri/src/huya_auth.rs) | 迁移专用客户端、回调、扫码和维护循环。保留长期凭据及换票条件，斗鱼缺长期凭据时仍只复验。虎牙到期检查恢复时合并执行一次 |
+| [douyin_auth.rs](../src-tauri/src/douyin_auth.rs) | 手动 Cookie 验证成功后才替换原账号。保留先复验再按周期轮换，不增加扫码。网络失败不清 Cookie |
+| [AccountSection.tsx](../src/features/settings/AccountSection.tsx) | 隐藏窗口、双路受阻、等待修复或结果不明时停止约 1.6 秒轮询。恢复须核对窗口可见性、二维码有效期和操作身份。不能安全继续时由用户重新扫码，禁止自动换码 |
+
+**重放规则**　只读校验和明确未发送的步骤可按预算重建一次。可能提交过的回调、确认或换票只允许用本次操作的有效凭据安全核实。无法核实则保留原已验证账号，提示本次结果未确认。旧账号仍可访问不能证明新账号登录成功。网络变化不改凭据代次，不触发过期通知或降档。确实失效才交给各平台原有处理。
+
+**写入顺序**　沿用账号写锁、Cookie 比对、操作编号、取消与去重。已完成换票的有效结果即使发生路由变更，仍须核实当前账号和代次再提交。登出、重登或取消后的旧结果不能提交。仅因代理阻断到期的维护在恢复后合并补查，不补发每轮定时任务。
+
+### 5.2 导入与批查
+
+将 [ImportFollowsDialog.tsx](../src/features/monitor/ImportFollowsDialog.tsx) 的整页重载拆为新操作、继续读取和失败重试。同一弹窗、平台、账号和操作保留完成页、游标、选择与导入选项。游标失效时重读，按稳定身份去重并复核选择。关闭、切平台或换账号立即废弃旧上下文。网络恢复只恢复读取，`rooms_import` 仍由用户提交。已有手动房沿用去重与补充批量标记逻辑。
+
+| 平台与入口 | 数据返回和提交规则 |
+| --- | --- |
+| [哔哩哔哩](../src-tauri/src/platform/bilibili.rs) | 在 `StatusBatch` 的成功项和冷却时间之外补充失败 UID 与未请求范围。`bilibili_follow_statuses` 当前只取 `batch.statuses`，改为返回完整批次信息。分页完成再查状态，每片最多 200 UID、每波最多 6 片。直连重试占用原来的重试机会，不叠加 400 毫秒重试。只重查失败范围。完整响应中的真实缺项走原缺项规则，缺有效房号不可导入 |
+| [斗鱼](../src-tauri/src/platform/douyu_follow.rs) | 分页结果标明覆盖范围与下一页，排除轮播。未读页不计连续缺失，手动房顺带匹配未命中保留错峰单查。处理别名、房号、页面和取流表单时保持平台上下文 |
+| [虎牙](../src-tauri/src/platform/huya_follow.rs) | 保留 WUP。导入只对已选在播项复核，`confirm_live` 将失败数改为具体房间结果，维持最多 6 路并发。`rooms_import` 可登记待确认项，排除在 `outcome.started` 外。重播按非直播处理。高清 Range 超时标未知，不能隐藏档位 |
+| [抖音](../src-tauri/src/platform/douyin_follow.rs) | 首屏失败暂停。首屏成功可先导入在播项，后续失败保留进度。[合并逻辑](../src/features/monitor/douyinFollowMerge.ts) 保留有效在播信息。个人资料、匿名标识、全量分页和在播流都接入。待首播池只在确认在播、取得有效标识且关联未移除后转正一次 |
+
+前三个平台等列表就绪再提交。各平台将未查、查失败、查到但缺项与明确离线分开传至前端和监控。批次失败不得主动降级为全量逐房补查、取关或清空待首播池。`room_add` 先识别分享链接所属平台，B 站 `expand_short_link` 改为能区分非短链、展开成功和网络错误的结果。覆盖抖音短链、`ttwid`、房间页与进入接口，避免把超时报成房间不存在。
+
+### 5.3 监控、手动刷新与录制复核共用判定
+
+1. 在 [monitor.rs](../src-tauri/src/monitor.rs) 的 `run_batch_check`、`run_douyin_follow_cycle`、`check_room_error` 和 `commands::room_refresh` 区分网络暂停。进入 `fallback_single_checks` 前处理受阻范围，所有返回路径释放在途标记。`tick` 和恢复唤醒共用调度资格，按平台错峰查最新状态。`monitor_interval_sec = 0` 或暂停时不由恢复事件启动监控或新录制，已有录制仍能复核。
+2. `apply_room_info`、`Db::update_room_info` 和刷新路径区分有效值、明确清空与未获得。成功时刻独立于 `Schedule.last_checked_at`、`touch_room`。查询失败保留上次有效资料与时间，首次无数据标尚未更新。主播资料失败不得用 B 站占位名覆盖历史昵称。有效标题才参与过滤与切分，人数仍按 10 秒节流。保留同场开播证据，确认结束后不带给下一场。
+3. 为每次真实房态响应分配判定 ID，缓存与在途合并的多个消费者共用 ID。按房间、本场和顺序去重。`recorder::platform_state` 读库失败返回未知，`platform_confirmed_offline`、监控和手动刷新共用最新证据。首次离线待复核，新在播清零，未知不增加。两次独立有效离线后查文件增长，仍在增长则丢弃本轮证据，增长未知暂缓，磁盘异常独立处理。进程退出、空候选和网络失败均不能证明下播。
+4. 拆开 `confirm_offline` 的计数与 `note_offline_seen`、`resume_auto` 等副作用，确认不再增长并复查最新状态后才提交一次。将已确认结束绑定旧会话，防止新场在播撤销旧场结束。测速和恢复不得清除手动停录抑制。
+5. 导入、转正、手动刷新、延迟开录在写库和启动前复核身份、操作序号、软删除、房间监控、自动录制、标题规则、手停、冷却和收尾互斥。关键读取失败或只有旧在播快照时不自动启动。手动 `record_start` 也需复核陈旧房态，不改变长期自动录制偏好。`room_remove` 取消等待、观看及关联请求，清理缓存和关注池关联。重加同房不能复用旧任务。
+
+## 6. P4 媒体、观看、弹幕和图片
+
+### 6.1 录制与观看共用的网络输入
+
+以下是透明中转通过 P0 后的实施步骤。若 P0 选择受控下载，由同一接口提供受限本机输入，沿用目标限制、会话归因、证书与出口验收，移除不适用的 FFmpeg 上游参数。
+
+| 环节 | 实现约束 |
+| --- | --- |
+| 创建输入 | `recorder::start_inner`、`respawn_inner`、画质升级和 `view::start_once` 共用一个构造入口。核对计划、凭据、路由及任务代次，绑定进程尝试与会话。启动前失效则释放资源并重取流 |
+| 子进程 | 在 [process.rs](../src-tauri/src/process.rs) 增加媒体输入专用环境清理，移除大小写 `http_proxy`、`https_proxy`、`all_proxy`、`no_proxy`。选中平台的代理与临时直连都在 `-i` 前传指向本机中转的 `-http_proxy`，仅为该子进程补充同一中转的兼容变量。未选或关闭时不注入。保留进程树回收机制，不改主进程、用户脚本和离线处理命令 |
+| 本机授权 | 与播放服务分离，只监听 `127.0.0.1:0`，按配置复用监听器，每次进程尝试独立高熵短期令牌。缺授权时返回本机 407 挑战。上游 407 单独记录并转换为本机失败，禁止循环挑战或将本机授权带到上游 |
+| 转发 | 只接受授权会话的 CONNECT 或明文绝对地址 GET/HEAD。检查 Host、端口、Range、消息边界，剥离本机授权和逐跳头。代理出口先按协议建立与上游的连接，再转发 CONNECT 或绝对地址请求。临时直连出口直接连接已验证目标，明文请求改用源站路径 |
+| 范围 | 将候选与平台登记域名、端口结合校验，每次新隧道或明文请求重查当前会话端点的限制，包括跳转、子清单、分片和密钥。目标拒绝回环、私网、特殊地址。直连验证解析结果并固定到已验证地址。远端解析只能验证主机、端口和字面地址，须使用可信代理。允许代理服务器自身在本机或局域网 |
+| 资源 | 建议头部上限 16 KiB、单会话 32 路、实例 256 路，握手限时，流式转发并支持取消。限额命中报告本地负载。进程退出即撤销令牌，取回该尝试的错误证据后释放。改地址让旧监听器随最后一个使用者退出，防止任务循环持有自身 |
+
+**隧道可见范围**　中转只看到 CONNECT 对端和传输进度，不解密目标流量。目标证书、路径、跨站头和隧道内响应由实际下载端验证。约束网络输入协议和请求头，保留斗鱼 `candidate_headers` 中需要的 `dy_did`，禁止扩展为完整登录 Cookie。无法证明跨域密钥或分片的头部隔离时，按 P0 处理兼容性。
+
+**故障归因**　按进程尝试、目标、阶段及顺序保存证据。一次 CONNECT 成功不能清除目标传输失败，一个并发分片成功也不能抹掉另一目标的拒绝。仅备用节点被拒且视频仍增长时保持进程。必需流中断时回收该进程，优先用允许的兼容候选。已知限制优先于后来发生的全局临时降级，临时直连中的 HLS 也不得直连该受限目标。已建隧道不主动拆除。换地址后旧进程只在自己的端点和会话内归因。
+
+### 6.2 观看与弹幕
+
+- [view.rs](../src-tauri/src/view.rs) 保留 4 槽，`supervise` 维护每槽代次、约 12 秒起播检查、1～8 秒退避与最多 10 次重试。在锁外取流和建中转，安装前核对房间、代次和取消。`wait_ready` 确认起播才清零次数。一次安全换线计同一轮。双路受阻时共用复核并保留上限，提前唤醒不重置次数。配置或目标暂停不轮询。耗尽进入手动重试终态。
+- 切换画质、线路、房间或关闭，按代取消旧连接、清理进程、日志任务、本机 HLS 目录和播放注册。只允许仍在等待的代次响应恢复，防止 `restart_supervisor` 或旧回包重新打开终态槽位。观看计数独立于录制的 5 分钟。
+- [danmaku.rs](../src-tauri/src/danmaku.rs) 与 [douyin_ws.rs](../src-tauri/src/douyin_ws.rs) 统一四平台 WSS 建连工厂。前置 HTTP 与握手共用出口。直连使用目标 TCP，代理链依次为连接代理、必要时外层 TLS、CONNECT、目标 TLS 和 WebSocket 握手。响应头限长限时，保留读过头部的后续字节。保留各平台原 TLS 选择、订阅、心跳与退避，斗鱼保留显式 NativeTls 和 8501～8506 候选。
+- 每次换线重新获取前置数据。网络错误不消耗 B 站鉴权失败次数，`open_with_anon_fallback` 仅在明确允许的鉴权失败时切匿名。`DanmakuHub` 每房一个 `RoomConn` 和连接任务，观看与录制共享引用。暂停期间保留 writer，重检与手动重试只唤醒原任务。停录才解绑其写入端，引用归零取消建连、等待与订阅。单独的弹幕故障不停止视频。
+
+### 6.3 图片和动图
+
+1. 让正式版 `AppState` 同样能使用 [StreamServer](../src-tauri/src/stream/server.rs) 的图片路由。复用 Host、Origin 和令牌校验。受信 IPC 先按平台验证远端资源，再绑定资源 ID、短期有效期和路由版本。回环入口只接受已签发资源，禁止任意 URL 回源。
+2. 总开关开启时，所有平台的远端图都经本机图片入口，未勾选的平台由后端明确直连。关闭时保留 WebView 原加载行为。状态未就绪用占位等待，失效后重新签发，加载失败不能把远端 URL 填回 `src`。模型中保留原始来源，可信本地缩略图直接显示。外部数据中的回环地址不能当作本地资源。
+3. 建议统一 `platformImage(platform, url)`。排查 `MonitorPage` 的 `StableImage` 预加载、`ImportFollowsDialog`、`DouyinPoolDialog`、`WatchPage`、`TasksPage`、`RoomRecordingsPage`、[DanmakuCanvas](../src/features/watch/DanmakuCanvas.tsx) 与 [replayEmote](../src/features/watch/replayEmote.ts) 的静态标签、动态节点及 `new Image()`。历史表情也要传来源平台。[emote_frames.rs](../src-tauri/src/emote_frames.rs) 使用 B 站图片路线，保留禁跳转、4 MiB 上限及 3 路并发。
+4. 协议相对地址补 HTTPS，按域名边界和端口逐跳检查，建议最多 3 跳。拒绝未知域、非 HTTP(S)、不允许的降级及内网目标。直连校验解析结果并绑定实际连接。禁止平台 Cookie，限制并发、时长、解码后字节和图片类型。按平台、资源、出口、版本合并回源，仅限量缓存成功结果。切换后更新预加载、失败占位、签发地址和动图缓存，已有画面可保留。仅按同平台、主机及用途归并失败。
+
+### 6.4 日志和退出
+
+`view::ffmpeg_log` 当前会先把原始 stderr 写盘。改为异步持续读取，在写盘、保存尾行和转发前统一过滤。同步核查 `recorder::drain_stderr`、中转、[invoke.ts](../src/lib/invoke.ts)、任务事件与导出。限制单行、缓冲及频率，日志失败仍持续排空管道。只留时间、平台、用途、阶段、原因码和脱敏关联标识。禁止持久化 Cookie、票据、二维码、完整 URL、地址原文、本机令牌和命令行。进程参数对本机同用户可能可见，限制本机授权范围与有效期。
+
+退出时先阻止新任务，取消探测和待发通知，唤醒等待任务并收尾，停止观看、录制与弹幕，确认子进程退出后释放中转、图片资源和连接池。验证最后一个旧会话关闭后端口、任务、文件句柄和 PID 标记均回收。
+
+## 7. P5 录制状态、截止和录像时间
+
+### 7.1 一个房间只有一个控制录制状态的监视任务
+
+在 [recorder.rs](../src-tauri/src/recorder.rs) 复用 `Active`、`spawn_watcher`、房间互斥及现有恢复登记。让 `child` 可为空，保留当前会话、进程尝试代次、最近有效媒体、停止原因与可选等待窗口。`respawn` 的布尔值改为明确区分接续、网络等待、修复等待、取消、正常收尾和普通失败。首次启动、卡住、EOF、异常退出、画质升级失败都经过同一判断。
+
+| 阶段 | 进入和离开条件 | 写入或清理 |
+| --- | --- | --- |
+| 试启动 | `start_inner` 预留房间并启动。确认首个有效音频或视频写入再报开录 | 保留恢复所需元数据。无媒体且重试失败清理进程、PID、writer、空记录和占位，不建 5 分钟等待。发现可能可恢复内容交恢复流程 |
+| 录制中 | 媒体持续增长就保留进程。配置变化、接口故障、弹幕断开和代理恢复本身不重启 | 更新有效进度。保留既有用户主动切换及账号恢复后的画质升级入口 |
+| 重连中 | 先处理明确停止、移除、退出、磁盘故障和已确认结束。回收旧进程后复核网络、房态、凭据和候选 | 取回本次中转证据，移除旧 `.ffmpeg.pid`。失效旧地址，同一出口重新取流及拉流。临时直连马上成功无需先进入等待 |
+| 等待网络 | 已有有效媒体，当前确实断流，确认同范围双路均不可用且没有允许候选 | 首次确认阻断才创建窗口，保持原 `sessionId`、分片和停止权。允许 `child = None`。恢复唤醒后进入重连，截止继续有效 |
+| 等待修复 | 已有媒体且断流，配置错误或必需目标受限且无可用候选 | 不自动直连、不周期复核受阻目标。允许用户改配置、主动重检、停用或取消勾选。与等待网络互转共用原截止 |
+| 收尾 | 取消、明确结束、超时或不可继续的其他原因 | 取消在途操作并回收迟到进程，按最终原因结算一次，完成必要封口和房间状态提交后释放互斥 |
+
+普通直连任务沿用现有失败预算。保留 30 秒读写超时、60 秒无增长检测及 `MAX_RESTARTS`、`MAX_STALL_RESTARTS`、`MAX_EOF_RETRIES`。先分类再扣普通预算，网络换线、等待和未成功的恢复尝试不预扣或重置普通次数。保留普通错误处理。等待时不单独发起画质重启。
+
+### 7.2 固定截止与同场判断
+
+1. 首次确认阻断时只写一次 `waitingSinceMs` 和 `deadlineMs = waitingSinceMs + 300000`。停止或变更事件先订阅再复查，独立计时器与取消信号可随时打断网络和起播等待。所有尝试受剩余时间约束。运行时使用能计入休眠的单调时间源或平台唤醒校正，Unix 毫秒供展示。注入可控时钟验证休眠跨截止和系统时间回拨，回拨不能延长窗口。
+2. 用户停止、关闭自动录制触发停录、移除、退出或磁盘异常立即结束等待。暂停监控或检测间隔为 0 保留已有任务的复核权。主动关闭代理或取消勾选可改走普通直连，原窗口继续。恢复后若平台限流，移除已解除的双路故障并尊重平台退避，截止仍有效。
+3. 用 `room_info_fresh` 或同等可靠结果确认同一平台和规范房间仍在播。首次离线待 §5.3 复核，未知不能证明在播。已确认下播或可靠场次 ID、可比较开播时间明确变化则结束旧场。时间先统一到秒并保留来源。斗鱼关注 `show_time` 与单房缺值、抖音 `start_time` 与 `create_time` 回退不能盲目比较。缺可靠标识时执行已确认的同房规则，保留快速重开可能串场的风险。
+4. 每个异步返回、安装进程及确认进度时复核停止原因、房间、会话、尝试序号和截止。只有 `now < deadline` 且同场有效媒体**已写入**才解除窗口。第 299 秒符合条件可继续，第 300 秒仍只有文件头就收尾。换原因、重检、改地址、拿到流地址、启动子进程和空分片都不重置。恢复有效写入后发生独立中断，才有新窗口。
+5. `install_respawn_child`、`replace_respawn_child` 和 `recheck_quality` 服从同一个监视任务。先回收旧进程，再安装新进程并写新 PID，更新增长基线。过期尝试不得写入已结算会话。停止与到期竞态只允许一个收尾者，防止重复写库和通知。
+
+### 7.3 兼容续写、计数和后处理
+
+- `respawn_prefs` 与 `pick_candidate` 优先匹配原格式、编码，允许兼容降档。按 [segment::next_part_index](../src-tauri/src/segment.rs) 在已占用最大编号之后续写 `.omnirec-ts`。验证前段哈希不变。不能仅因两个 `codec` 都为空就判兼容。优先读取实际媒体信息，无法确认或不兼容时复用 `container_changed` 与画质升级的同场分组逻辑，另开文件和会话 ID，保留 `group_id`。新段实际写入后才交接，失败不留空段、不重复开录通知、不丢失原停止权及截止。
+- 无进程等待仍在 `active` 集合内，`is_recording`、`active_all`、`active_count`、磁盘巡检、托盘、[任务中心](../src-tauri/src/task_center.rs)、退出确认及 [空闲退出](../src-tauri/src/lifecycle.rs) 均包含它。防休眠沿用 `preventSleep`。停止、退出、`drain_watchers` 和进程清理须处理空 `child`。重新启动应用只恢复已有文件，丢弃旧计时器。
+- `finalize_active` 先区分实际停止原因与文件结果。按截止时的阻断原因写 `network_wait_timeout` 或 `proxy_repair_timeout`。只有可播放、封口且历史登记成功才用 `finished` 并提示已保存，不伪造进程退出码。合并、磁盘或登记失败保留可恢复资料，提示实际错误。后处理失败保留源视频并单列步骤失败。
+- 两种超时都从 `finished` 的默认清失败计数逻辑排除，既不新增普通失败，也不清旧冷却。只有 `stream_ended` 且已确认下播才执行 `mark_ended`、600 秒静默及相应通知。缩略图、适用的自动 ASS 与后处理沿用原流程。收尾后由监控重新核实资格，允许时新建任务，不复用已结束的会话。
+
+### 7.4 缺口、成品时长和弹幕共用一份记录
+
+**先分清三个时间点。** S39 的最后一帧在 14:00:00，14:00:35 确认双路受阻，14:02:00 恢复有效写入。等待走了 85 秒，媒体少了约 120 秒，原截止为 14:05:35。不能用等待时长作为字幕偏移。
+
+| 改动处 | 实施方式 |
+| --- | --- |
+| 进程、界面 | 持续读 FFmpeg `-progress` 的 stdout，结合本次分片实际增长和有效音视频判断，停滞冻结。进度只作估算。两处 [MonitorPage](../src/features/monitor/MonitorPage.tsx) `LiveDuration` 和任务中心共用有效时长，倒计时另算。仅实际写入才追加 `QualitySegment`，保持 `at` 为 Unix 秒 |
+| 断点和文件名 | 只在实际缺口时原子写带版本的 `<stem>.timeline.json`，保存会话、有效区间、分片范围、恢复位置及校正状态。仅边界或校正时更新。封口复用 `SplitManifest` 可选字段。纳入 [filename.rs](../src-tauri/src/filename.rs) 路径长度、占位及冲突校验，排除在媒体、缩略图和合并输入外 |
+| 切分与测时 | `plan_clips` 对中断短片按有效长度推进。缺口期间多次有效改标题取最后一次，对齐到有媒体的分片边界。按大小仍用字节。利用已记录进度、`clip_windows` 和 [post.rs](../src-tauri/src/post.rs) 测时，只补测存疑断点，续录无需逐片 ffprobe。成品总时长不能单独推出每个断点 |
+| 写库及汇总 | `finalize_active`、分段恢复、`Db::finish_session_with_post` 分开传实际起止与 `duration_ms`。有缺口时禁止用墙钟差填入时长或用起点加片长倒推结束时刻。缺实测时用有效区间估算并标明。房间汇总和历史同口径 |
+| 弹幕与字幕 | 以 `RecordWriter` 原始偏移为基础，记录其起点与媒体区间的关系。断流时暂停录像写入端，观看可继续。封口时从原始 JSONL 去除停滞尾部与缺口消息，映射到有效区间。原子写校正结果并记录输入标识、版本，更新条数与索引。`slice_recording_tracks`、回放、画质定位、[自动 ASS 和烧录](../src-tauri/src/postprocess.rs) 用相同映射 |
+| 恢复 | `reap_orphans` 确认旧进程无写入后，`recover_parts`、`recover_terminal_session`、`recover_split_manifest` 覆盖单片、多片、未闭合尾部及旧清单。原始文件保留到校正与登记完成，重复恢复不能二次平移。缺工具、记录损坏或时长不可靠时先保全可用媒体和弹幕，标待确认或待校准，暂缓依赖精确时间的步骤并允许重试 |
+
+## 8. P6 设置、运行状态与故障提醒
+
+### 8.1 页面接入
+
+- 在 [SettingsView.tsx](../src/features/settings/SettingsView.tsx) 的 `PageKey`、应用分组、图标、导航、搜索和页面渲染中接入「代理」。建议单独创建 `ProxySection`，使用现有 Arc 控件和 [设计规范](254-设计Token与防回退规范.md)，同步中英文文案。总开关、地址、平台多选属于可编辑草稿。测试、运行快照和倒计时独立展示。
+- `settingsChanges` 与 [settingsDiff.ts](../src/features/settings/settingsDiff.ts) 共用规范化比较，数组按内容比较。页内撤销丢弃草稿，离开时自动保存，校验或写库失败保留页面。已保存后的底部撤销只提交对应字段的旧值，已发请求无法撤回。关闭可保留地址和勾选，开启零勾选提示「尚未选择平台」。
+- 保存前始终说明首次端口被拒也可能直连，平台可看到本机出口 IP，登录及续期可能受影响，断流期间可能漏录。说明 HTTP 代理到上游没有额外加密，系统 VPN、TUN 或透明转发仍可能改变出口。外部浏览器、应用更新、本地回放、合并及字幕导出保留原方式。
+- 标明「未保存」的测试结果与「当前生效」的状态。草稿地址测试不更新运行状态。重检操作仅针对已保存配置及后端登记的目标。按实际用途展示未检测、代理可用、正在尝试直连、临时直连、双路不可用、配置错误和目标受限。提供修复原因、重检入口、最近检测与下次复核时间、旧路线活跃连接数。首页成功不能把所有用途标为可用。
+- 账号、导入、监控、观看和弹幕就地显示等待、失败范围或重试入口。录制行和任务详情显示阶段、原因、已录时长、剩余时间和停止入口。倒计时前端计算，后台决定是否到期。界面重载后按当前快照重建，不每秒写库。
+
+### 8.2 跨平台合并通知
+
+在 P2 的后台归并核心维护当前端点的一次故障，成员关联平台、用途、真实业务操作、可选房间及录制会话。只接收仍阻断实际业务的双路网络失败。探测、临时直连成功、修复提示、恢复和超时仅更新状态。单张图片失败不参与，整项图片服务经验证双路不可达才参与。手动发起且仍等待重试的查询或开录、仅有账号维护受阻时也能参与，等待录像数可以为零。
+
+| 时点 | 后端处理 | 前端处理 |
+| --- | --- | --- |
+| 成员变化 | 先按房间偏好过滤，批量请求保留房间归属，静默项及其等待数不入摘要。仅有静默项时不消耗通知机会。非房间账号业务按全局偏好 | 受阻页面可显示状态，不因单房失败各弹一条 |
+| 首个合格阻断 | 建立 `incidentId`，建议固定 3 秒汇总，晚到项不延时。期间全部解除就取消未发摘要 | `app://notice` 的代理事件只提示有待领摘要，重复监听同一事件不能直接弹窗 |
+| 领取 | 只在当前端点、汇总到期、偏好已就绪且仍有合格成员时原子领取一次。现场重算去重平台、用途和唯一等待会话数。全局 `notifyError` 已关时记为不发送，重新开启不补发 | 先注册监听并加载偏好，再补查仍有效的待发摘要。仅领取成功者交付。前台只发可跳转「设置 → 代理」的 Toast，后台只尝试一次系统通知。权限不可用保留状态。等待数为零省略录制数量 |
+| 已发送后 | 晚到平台、用途和等待数只更新详情。用户取消、任务过期、改为修复或恢复直连时移出阻断成员 | 可更新已有应用内提示，不再弹新提示。重载、前后台切换与重新检测不补发 |
+| 全部解除 | 建议稳定 60 秒后结束已提示周期。期间反复故障沿用原 ID。关闭、换地址取消旧待发项，取消勾选只移除对应成员 | 状态立即更新，不另发恢复通知。等待通知去重的时间不影响业务恢复 |
+
+[appNotices.ts](../src/lib/appNotices.ts) 的 `connectNoticeBridge` 需暴露监听注册完成信号，保留系统权限异步初始化。代理事件不得沿用尚未加载时默认放行的偏好。[appNoticeFormat.ts](../src/lib/appNoticeFormat.ts) 与 [App.tsx](../src/App.tsx) 增加独立汇总格式与单通道选择。拦住同一代理故障产生的 `view_failed`、录制 `failed`、账号错误和前端 `notify.error` 重复提示。按结构化原因区分，真正的磁盘告警、登录失效和普通非网络操作错误仍按原规则处理。
+
+## 9. P7 验证方式与交付记录
+
+### 9.1 开发回归
+
+| 层次 | 测试组织 |
+| --- | --- |
+| Rust 单元 | 配置表驱动样例，注入时钟、请求结果和尝试代次，覆盖优先级、退避、授权重放、迟到结果、通知领取、等待截止和收尾竞态。避免真实等待 5 分钟 |
+| Rust 集成 | 临时数据库和媒体目录，固定平台响应及可控双出口服务。统计代理和直接回源、批次、候选、并发、在途任务、房间副作用和数据库变更。异常退出后重复恢复两次 |
+| 媒体集成 | 合成音视频、字幕和时间样本配合实际 FFmpeg，保留版本、TLS 构建、解码结果、进程代次、文件哈希、区间和时长。分别执行普通直连、代理与临时直连 |
+| 前端回归 | 在现有 Node 测试中覆盖数组差异、撤销、事件乱序、通知领取、静默、倒计时、权限失败和图片入口。增加源码检查，限制平台模块新增独立 HTTP 客户端、WSS 直连、媒体启动及远端图片旁路。保留单独的更新器、本地资源和测试例外 |
+| 开发版联调 | macOS 和 Windows 分别运行，覆盖真实平台授权测试场景、后台维护、并发录制与观看、启动早于 UI、休眠、退出和重启。模拟环境证明精确故障，开发版核对真实链路和可见行为 |
+
+实现后按仓库 [CI](../.github/workflows/ci.yml) 复查绑定和前后端。以下命令从仓库根目录执行，绑定首次生成后检查并纳入变更，再次生成应无漂移。
+
+```bash
+cargo fmt --manifest-path src-tauri/ipc-types/Cargo.toml --check
+cargo clippy --manifest-path src-tauri/ipc-types/Cargo.toml --all-targets --locked -- -D warnings
+bash scripts/gen-bindings.sh
+git status --short -- src/lib/bindings
+pnpm check:docs
+pnpm check:i18n
+pnpm check:design:strict
+pnpm build
+node --test scripts/ci/release-regression.test.mjs scripts/watch-layout.test.mjs scripts/ui-regression.test.mjs scripts/proxy-*.test.mjs
+(
+  cd src-tauri || exit 1
+  cargo fmt --check
+  cargo clippy --all-targets --locked -- -D warnings
+  cargo test --locked --lib
+  cargo fmt --manifest-path installer-win/Cargo.toml --check
+  cargo clippy --manifest-path installer-win/Cargo.toml --all-targets --locked -- -D warnings
+  cargo test --manifest-path installer-win/Cargo.toml --locked
+)
+```
+
+### 9.2 双端验证与发布条件
+
+按 [AGENTS.md](../AGENTS.md) 使用隔离测试房间、账号样本、数据库与录像目录，先备份数据库。默认 `pnpm app:dev`，仅明确要求时构建包验收。首次桌面自动化先执行 `agent-desktop status`、`agent-desktop skills get desktop` 和 `agent-desktop skills get platform`。验证后正常关闭 OmniRec 并结束开发会话。Windows 使用项目指定测试机，先同步与 Mac 一致的 `main` 提交并核对干净工作区，在交互 Session 1 启动。避免接触真实 Cookie、账号数据和用户录像。
+
+每条验收记录至少写明编号、平台与构建、前置配置、故障注入时刻、预期、实测、证据位置和结论。网络项记录两侧业务与探测次数，媒体项记录会话与进程变化、分片编号及实测时长，提醒项分别记录 Toast 和系统通知次数。证据只保留脱敏数据。对 3 秒、60 秒、退避与资源限额等建议参数，用实测首个直连耗时、恢复延迟、额外请求量和录像缺口决定是否调整。**5 分钟截止及不绕过明确限制属于已确认规则。**
+
+下表是发布前验收清单。缺出口证据、证书或跨域检查不通过、受限目标被直连、重复提交账号操作、已录媒体丢失、误开停录或重复通知时，记录未通过及复现条件，修复后重测。未在对应系统和构建验证的能力标为未验证，不能用另一系统通过的结果代替。
+
+## 10. 从 261 验收项到 263 日常场景
+
+编号沿用 [261 §9.3～9.4](261-分平台HTTPS代理架构设计文档.md) 和 [263 场景对照表](263-分平台代理预期功能与使用场景.md)。按主要验证位置分工，同一项涉及多条路径时同时核对。除明确列为普通直连的对照组，故障样例均从已选平台发起。
+
+| 编号 | 场景 | 主要位置 | 构造及关键断言 |
+| --- | --- | --- | --- |
+| A01 | S02、S03、S04 | P1、P6 设置 | 旧库升级，输入缺协议、认证、非法端口、IPv6、显式 80/443，测试草稿、保存和两种撤销。非法值零写入，测试不影响生效设置，零勾选只测地址，关闭或零勾选无自动探测 |
+| A02 | S01、S06、S07 | P1～P4 全链路 | 四平台单选、交叉、全选并设干扰环境变量。正常时已选平台各业务均有代理数据且直接回源为零。未选不命中应用代理，更新、外部打开、回环与本地任务保持原行为 |
+| A03 | S20、S21、S22、S23、S24、S25 | P3 账号 | 分别在发出前、提交后丢响应、新票已落库、扫码取消与换账号时断网。确认和换票不重复，不回滚新凭据，不误报过期。真实失效仍走原处理 |
+| A04 | S27、S28、S29、S30、S31、S32 | P3 导入 | B 站 450 人中间 200 人失败时更新 250 人。斗鱼轮播和虎牙重播不开录，虎牙复核失败标待确认。抖音待首播只转正一次。恢复不会自动提交导入 |
+| A05 | S08、S28、S33、S34 | P2、P3 刷新 | 并发批查和手动刷新时断开代理、直连正常。共享同范围复核，无全量单查。检查标题、昵称、头像、人数、在播、线路和画质的有效更新，代理提醒为零 |
+| A06 | S15、S16、S22、S54、S56 | P2～P4 归因 | 注入源站 403/412/429、登录失效、5xx、单 CDN 和坏图。平台冷却仍在，无规避性换线。直连能到平台但需登录不算双路失败，局部故障不扩散 |
+| A07 | S11、S12 | P1、P2 暂停 | 注入上游 407、代理证书或协议错误、损坏地址，重启后再令代理离线。暂停期间自动直连、周期探测与双路通知均为零。重检成功或明确取消勾选可恢复相关请求 |
+| A08 | S17、S18、S19、S37 | P2、P6 汇总 | 斗鱼、抖音双路失败，B 站直连成功。固定窗口内只汇总前两家，晚到虎牙不再弹。两秒恢复取消未发提醒。仅手动操作受阻时可提醒且省略零录制数 |
+| A09 | S08、S09、S38、S52、S53 | P4、P5 重建 | FLV、跨域 HLS、WSS 各自中断再恢复。前置与实际媒体同出口，旧分片哈希不变，弹幕不重复。恢复后健康直连 PID 不变，新操作和自然重连用代理 |
+| A10 | S37、S39、S40 | P5 截止 | 模拟第 299 秒有效写入、第 300 秒仅文件头、第 301 秒迟到。兼容时仅第一例保留会话，后两例单次收尾且无残留进程。首播无内容不等待也无空录像 |
+| A11 | S42、S43、S45、S46 | P3、P5 同场 | 同场、明确新场、确认下播、斗鱼缺标识分别复核。仅同场或同房仍在播且未确认结束可续。用户停止、移除、退出及睡过截止优先，手停不因恢复重开 |
+| A12 | S49、S50、S51 | P5 时间轴 | 录 120 秒、断 90 秒、再录 60 秒。成品约 180 秒，恢复后第 10 秒的弹幕约在第 130 秒。核对画质、回放、ASS、标题切分和恢复后无累计偏移 |
+| A13 | S07、S54、S56 | P4、P6 图片 | 同一图片域名分别来自不同平台，覆盖启动预加载、封面、列表、回放与动图。无原 URL 抢跑或失败回填，拒绝非法跳转。本地缩略图不上网，日志无敏感数据 |
+| A14 | S04、S05、S09、S34、S56 | P1、P2、P4 并发 | 录制中改地址、改勾选、撤销并重检，延迟旧响应。新请求使用最新配置，旧结果不改健康、缓存和资料。最后一个旧会话结束后监听器、令牌与连接回收 |
+| A15 | S06、S11 | P1 启动 | 模拟缺键、未知平台、读表失败、无关偏好并发保存及账号早于 UI 启动。首个请求不绕过路由，读取失败不覆盖旧值。已知关闭或未选可直连，重读和修复有效 |
+| A16 | S22、S26、S31、S48 | P2、P3 HTTP | 短链跨域、抖音匿名注册和关注读体中断、虎牙 Range 超时。保留网络错误来源，不误判房间不存在、未登录或无该画质。跨域无敏感头泄露 |
+| A17 | S53 | P4 弹幕 | 同房观看加录制，握手中断、真实鉴权失败、反复重检及解绑后回包。网络不触发匿名降级。每房只有一个连接任务、一个录制 writer，引用归零全部回收 |
+| A18 | S05、S08、S09 | P2、P4 缓存 | 两个并发取流中途换线，代理先恢复。验证缓存命中方和等待方均复核实际出口与代次。旧签名、临时身份和未启动计划不能写入新任务，平台冷却仍在 |
+| A19 | S28、S29、S30、S33、S34、S35、S42 | P3 房态 | 监控、刷新和录像复核消费同一离线结果只计一次。部分失败不增加缺失、不推进最后成功时间、不覆盖有效昵称及资料。在途标记归零 |
+| A20 | S11、S12、S14、S39、S41 | P4、P5 修复 | 断流时注入 407、外层 TLS 或唯一媒体目标拒绝，双路与修复等待互转。第 120 秒改原因仍剩 180 秒。修复阶段受限目标自动直连和周期重试均为零，到期保留可用内容 |
+| A21 | S39、S45、S46、S47 | P5 任务 | 仅剩无子进程的等待任务。托盘、退出、任务和防休眠遵循活动计数与偏好。暂停监控仍可续，关闭自动录制、退出和掉盘立即中止等待 |
+| A22 | S13、S14、S53 | P2、P4 限制 | CONNECT 403 拒绝斗鱼 8501 或媒体 A，8502 或 B 仍可用。再令代理离线并令 HLS 子请求、跳转命中 A，直连 A 次数为零。首页成功不能解限，原目标重检成功才解除对应限制 |
+| A23 | S49、S50、S51 | P5 恢复 | 单段、多段、连续失速、等待崩溃、校时中断、损坏记录和旧清单重复恢复。无二次平移、空段、文件覆盖或旁挂入库，原件可追溯 |
+| A24 | S12、S14、S55、S56 | P0、P4 兼容 | 两种上游分别测跨域 HLS、密钥、并发分片、错误证书和名称、本机授权及过载。按阶段核对出口，旧成功不清新失败，令牌不外传，日志落盘前已过滤。失败构建不标兼容 |
+| A25 | S17、S18、S19、S47 | P6 通知 | 启动偏好未就绪、静默房间、系统权限不足、重复领取、UI 重载、前后台切换和超时。每轮两个通道合计至多一次。关闭不补发，恢复无新提醒，独立磁盘和账号异常仍保留 |
+| A26 | S35、S42 | P3、P5 下播 | 进程退出后一次离线、读库错误、两次离线但仍增长都不结束也不清手停。停止增长后取得两次新的独立有效离线，只结算一次 |
+| A27 | S48 | P5 分段 | 同编码兼容降档保留会话。换编码或兼容性未知时新会话复用 `group_id`。新段失败和升级回退不丢旧段、不留空记录、不延长窗口。代理恢复不主动升档 |
+| A28 | S44、S47、S51 | P5 收尾 | 两种超时分别测成功登记、后处理失败、磁盘或历史写入失败。仅可用且登记成功显示已保存。原因码、缩略图和后处理正确，失败计数与冷却不动，无下播静默及重复提醒 |
+| A29 | S25、S27、S28、S29、S30、S31 | P3 分页 | 同账号重试、游标过期、切账号、B 站限流中止、斗鱼虎牙次页失败、抖音离线页失败。选择不串号，未查保持未知，前三家等列表就绪，抖音在播可先导入 |
+| A30 | S32、S36、S44、S45 | P3、P5 接管 | 关闭全局检测、手停、标题过滤、删除重加、仅有旧房态时恢复不得自动开录。重新确认且规则允许时新建会话。手动操作按原规则执行 |
+| A31 | S52、S53 | P4 观看 | 4 槽中一槽起播失败、切房或重试耗尽，另一路录制等待。旧连接不复活，其余槽位不受影响。起播成功才重置次数，观看不改变录制截止 |
+| A32 | S03、S09、S10、S51、S54、S56 | P1～P6 资源 | 空闲、零勾选、首次端口拒绝、大批坏图、重检失败、缺 ffprobe。无逐房逐图测速。测试和重检本身无直连无通知，首次业务可按临时故障直连。续录不等逐片扫描，无法校准仍保留原件 |
+
+## 11. 本地实施与验收记录
+
+**2026-12-18，macOS 开发版，基线 `1441389`。** 代码保留在本地工作区。使用独立的数据库、日志、WebView、缓存和录像目录。故障注入使用本机模拟代理、源站和合成媒体。另通过只允许指定目标的本机 HTTP 代理访问公开测试房间，未加载个人账号。以下结论只覆盖列出的路径。
+
+### 11.1 实现选择
+
+- 配置及暂停记录分别进入 `app_setting` 和 `proxy_block_state`。启动时先装载路由，再启动平台任务。前端通过 `proxy_runtime` 和 `proxy://changed` 同步状态。`proxy_test` 检测草稿，`proxy_recheck` 只复验已保存的端点及登记目标。公开目标的手动重检有独立状态，具体业务可用性由业务请求确认。
+- 媒体采用 §2.2 的 Rust 受控下载方案。本机 FFmpeg 9.1 使用 GnuTLS。原型中 HTTPS 单个 TS 校验通过，但相同测试信任链下，原生 HTTPS HLS 清单后的分片仍失败。已选平台的上游请求、跳转和清单改写交给 Rust，FFmpeg 只读会话授权的本机资源。未选平台保留正常媒体输入，清除子进程继承的环境代理。应用更新路径保持原样。
+- 受控输入会读取响应前缀，识别标注为 TS、FLV 或音频但实际返回 HLS 清单的候选。重新拉取裸流或分片时如果内容变成清单，完整请求和 Range 请求都拒绝透传。B 站从 `bilivideo.com`、`bilivideo.cn` 及其子域产生的候选可访问 `https://<32 位十六进制标签>.v.smtcdns.net:443`。该例外只适用于 B 站的上述来源，跨域继续移除 Cookie。
+- 录制和观看共用候选选择逻辑。准备输入时才发现目标受限或媒体不兼容，会按原有偏好尝试同一份计划中的其余地址。每个 URL 只试一次，每轮最多 5 个地址，共用 20 秒预算。这个上限用于限制启动延迟，后续需要结合真实网络复核。准备超时按媒体错误处理，不能单独授权直连。配置错误和线路代次变化会立即中止这轮尝试。
+- 录制以实际媒体进度确认续录。网络等待和修复等待共用首次受阻后的 300 秒截止。监控、手刷和录像复查共用房态证据。判断停录所用的分片增长采样独立于卡流检测。抖音回退的 `create_time` 只供展示，来源不可比时按缺少场次标识处理。
+- 通知固定汇总 3 秒，解除后保留 60 秒去重。图片业务采用保守判据，同一平台同一线路 120 秒内至少两个不同图片主机分别出现明确双路网络失败，且没有成功证据时才参与汇总。单图失败显示占位。这个阈值是本地实现的取值，后续需结合真实 CDN 数据复核。
+
+### 11.2 已执行的检查
+
+主仓库使用第 9.1 节的命令复查。Rust 格式化、严格 Clippy 检查通过，主库默认测试通过 1,089 项，失败 0 项，默认忽略 47 项，其中 27 项本机媒体测试另行执行。IPC 绑定测试 77 项、Node 回归 101 项、安装器在 macOS 可执行的单元测试 41 项通过。重新生成的绑定无差异。前端构建、设计规范、263 份文档及 1,512 个翻译键检查通过。安装器单元测试不能代替 Windows 真机验收。
+
+| 覆盖范围 | 环境、操作与实测结果 | 证据与边界 |
+| --- | --- | --- |
+| A01、A07、A15 | `pnpm app:dev` 打开设置。启用但地址为空时拦截离开，页内撤销恢复原值。预填测试地址后，零勾选只测地址。勾选 B 站和斗鱼后，草稿测试均返回 407，生效配置保持关闭。保存、离开自动保存和保存后撤销与隔离数据库一致。 | macOS 辅助功能未能在 WebView 输入框写入文本，地址由隔离库预填。非法地址、认证信息、IPv6 和显式端口用前后端自动化验证。 |
+| A02、A05、A06 | 四平台全部 16 种勾选组合，每组每平台一次，共 64 次本机 HTTP 请求。指定代理和直连源站各收到 32 次，干扰环境代理收到 0 次。源站返回 403、429 时保持原出口，未监听的代理端口触发安全直连。 | `platform::http::tests::proxy_http_acceptance_matrix` 及隔离出口计数。这里只验证通用 HTTP 传输。 |
+| A02、A05、A06 | 最终开发版在已保存三家平台的基础上临时勾选抖音，经本机 HTTP 代理测试四个公开 HTTPS 目标，显示 4 个可达、0 个失败。B 站根路径返回 404，其余三家返回 200。数据库仍是三家，撤销后界面恢复。另用项目自带的四个公开测试房间分别调用 `room_info`，均取得主播名和房间标题。 | 逐平台核对 CONNECT 双向字节数和运行快照，四个平台的房态用途均为 `proxy`。仅验证匿名读取，不代表认证后接口或全部区域均可用。 |
+| A07、A14、A22 | 在 B 站登录入口请求二维码时模拟代理 407。随后打开斗鱼登录和重启后再次打开 B 站登录，均无新增上游请求。修复后手动重检可清除暂停。模拟 CONNECT 403 后登录弹窗只显示一条修复提示，设置页列出登录主机及端口。复验该目标后解除，页面显示“复核通过，等待实际请求”。另测同平台 8501、8502 同时受限，仅解除 8501，8502 仍拒绝。 | 开发版辅助功能快照、隔离库、模拟代理计数及 `proxy` 模块测试。未使用真实扫码或账号。 |
+| A09、A14、A18、A24 | 通过实际媒体输入模块给 FFmpeg 提供 6 秒合成样本。普通直连、指定代理、临时直连分别解码 FLV、TS 和跨域 HLS，9 组各得到 144 帧。代理组的清单、变体和 6 个分片均命中指定代理，跨域分片没有 Cookie。自动复核约 5.1 秒后，新请求回到代理，原直连的会话租约仍在，释放后归零。 | 本机独立集成进程与 `proxy::media` 测试。临时直连使用测试专用回环源，生产的公网地址校验未放宽。恢复实测检查了路由与会话租约，未以真实直播 PID 做长时间对照。 |
+| A09、A17、A24 | 用项目自带的 B 站公开房间匿名获取候选，通过本机 HTTP 代理分别拉取 HTTPS FLV、HLS/TS、HLS/fMP4，再交给 FFmpeg 解码到空输出。最终同轮三种输入各解出 35 帧。B 站和虎牙的真实 WSS 握手均成功，随即关闭连接。 | 另三家测试房间当时未开播。WSS 只测握手，未发弹幕、未订阅。HLS/fMP4 初测限制首秒时未解出视频帧，按帧数复测成功，但仍观察到 H.264 参考帧告警，不能据此判断长时录制连续性。 |
+| A09、A22、A24 | 发现 B 站 TS 候选实际是 HLS 清单，另有 FLV 和 fMP4 线路跳转到原先未登记的 CDN。修复后检查了改写后的本机清单和代理侧字节。再用合成清单分别冒充 TS、FLV，连续读取两次都只返回本机分片地址，随后各解出 144 帧。 | `proxy::media` 测试覆盖无后缀、真实裸流前缀、Range 重取、跨域、受限重定向和域名边界。公开样本只在内存中短时解码。 |
+| A22、A31 | 模拟首个候选建立隧道时返回 403，第二个候选通过原代理取得 545,764 字节 TS 数据。首个目标仍为受限状态。 | 独立进程使用实际候选选择、媒体输入和路由管理器。模拟代理仅记录一次被拒的 CONNECT 和一次允许的 GET。`broker::media_candidate_tests` 另覆盖重复地址、全部拒绝、旧计划和预算耗尽。 |
+| A03、A04、A16、A19、A26、A29、A30 | 账号事务、分页导入、冷却、房态去重、旧响应和录制增长检查使用离线样例。 | `account`、`platform`、`commands`、`monitor::evidence` 和 `recorder` 中的测试，未真实换票或导入生产账号关注列表。 |
+| A08、A13、A17、A25、A31、A32 | 覆盖通知汇总、偏好、静默与重复领取，图片签发和跳转，弹幕建连错误及观看槽位重试。 | `proxy::notice`、`stream::images`、`proxy::websocket`、`view` 和 `scripts/proxy-*.test.mjs`。系统通知权限与真实弹幕订阅、消息接收及重连仍需联调。 |
+| A10～A12、A20、A21、A23、A27、A28 | 用可控时钟检查 299 秒、300 秒边界，网络和修复等待互转不延长截止。合成时间轴按录 120 秒、断 90 秒、再录 60 秒，校正后总长 180 秒，恢复 10 秒后的弹幕落在第 130 秒。另测重复恢复与超时收尾。 | `recorder::tests`、`recorder::timeline`、`recorder::gap_tests` 和 `recorder::recovery_tests`。尚未用真实直播连续断网 5 分钟或让主机实际休眠。 |
+
+**并行媒体回归的复查**　从默认忽略的用例中单独选取 27 项本机 FFmpeg 测试。首次并行执行时，FLV 合并用例未生成回执，基线 `1441389` 也可复现。两条测试都用了 `red` 和 `blue` 作为会话编号，导致进程内的合并取消登记冲突。给 FLV 测试编号加独立前缀后重跑，原断言保留。另有一次孤儿进程回收用例并行失败，单独连续三次通过，原因尚未确认。整组串行及修正编号后的三线程并行均通过 27 项。
+
+### 11.3 首轮开发验收时的待验证项
+
+Windows 真机按用户决定暂缓，未推送代码。真实平台授权账号、完整 Cookie 轮换及关注列表、真实 HTTPS 上游和不同区域 CDN 的证书与出口、其余三家平台实际拉流、四槽观看和长时并发录像、系统休眠唤醒及前后台真实通知交付仍需按第 10 节复测。自动化通过只证明各项已覆盖断言，不能据此宣告 A01～A32 全部完成。
+
+### 11.4 真实账号验收后的修订
+
+[264 首次验收](264-分平台代理macOS真实账号与直播验收报告.md) 补充了四平台账号状态、关注导入、真实拉流和分屏测试。[265 专项复验](265-分平台代理六项修复与macOS复验.md) 记录了 F1～F6 的修复和剩余风险。第 11.1～11.3 节保留首轮实施记录。本次仅在 macOS 验收。
+
+- 录制和观看在预读后实际起播失败时复用本轮候选去重与预算，优先同画质。斗鱼受控裸 FLV 避免 Range 重开，斗鱼和虎牙只为核实过的根 FLV 首次 302 增加特例。单目标响应头超时不影响其他平台出口。
+- 已保存且未确认下播的正常退出记录为 `finished / stream_interrupted`。网络等待和修复等待都使用首次正进度的单调时间与墙钟，另查实际字节增长。
+- `room.online_written_at` 单独记录人数写入时间。暂停记录保存成功后同步清理已修复范围，保留其余限制和未修复错误。

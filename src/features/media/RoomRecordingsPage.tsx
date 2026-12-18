@@ -12,6 +12,7 @@ import PageEmpty from "../../components/ui/PageEmpty";
 import EmptyArt from "../../components/ui/EmptyArt";
 import { useNotify } from "../../lib/notify";
 import { useDanmakuPrefs } from "../../lib/danmakuPrefs";
+import { usePlatformImage } from "../../lib/platformImage";
 import { burnOptionsFromSettings } from "../../lib/burnOptions";
 import BurnDialog, { burnBlockKey } from "./BurnDialog";
 import { FilterChip, PageBody, PageHeader, PageSearch, PageShell, PageToolbar } from "../../components/ui/PageShell";
@@ -281,6 +282,7 @@ export default function RoomRecordingsPage({
   onClose: () => void;
 }) {
   const [failedAvatar, setFailedAvatar] = useState<string | null>(null);
+  const avatarSrc = usePlatformImage(room.platform, room.avatarUrl);
   const { t } = useTranslation();
   // 回放页的临时覆盖只属于本页；离开就恢复全局默认。
   useEffect(() => () => useDanmakuPrefs.getState().resetOverride(), []);
@@ -1444,11 +1446,11 @@ export default function RoomRecordingsPage({
           </button>
         }
         prefix={
-          room.avatarUrl && room.avatarUrl !== failedAvatar ? (
+          room.avatarUrl && avatarSrc && avatarSrc !== failedAvatar ? (
             <img
               referrerPolicy="no-referrer"
-              src={room.avatarUrl}
-              onError={() => setFailedAvatar(room.avatarUrl)}
+              src={avatarSrc}
+              onError={() => setFailedAvatar(avatarSrc)}
               alt=""
               draggable={false}
               className="h-9 w-9 rounded-panel border border-line object-cover"

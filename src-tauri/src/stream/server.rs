@@ -9,29 +9,42 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 
-/// 只服务本机回环的 HLS 缓存目录。
+use super::images::{ImageHub, ProxyTransport, ServeOutcome, MAX_BATCH_ITEMS};
+
+/// 只服务本机回环的 HLS 缓存目录与受限图片资源。
 ///
 /// 安全模型：
 /// 1. 只绑定 127.0.0.1，端口随机；
-/// 2. 路径前缀带一次性 token，会话结束即作废；
+/// 2. 路径前缀带一次性 token，会话结束即作废；图片另用独立随机令牌与资源 ID；
 /// 3. 校验 Host，拒绝非回环访问；
-/// 4. Origin 只放行 Tauri 自身与开发服务器两个来源。
+/// 4. Origin 只放行 Tauri 自身与开发服务器两个来源；
+/// 5. 图片入口只接受签发过的资源，不接受任意 URL 参数。
 pub struct StreamServer {
     token: String,
+    image_token: String,
     port: u16,
     sessions: RwLock<HashMap<String, Arc<SessionDir>>>,
+    images: Arc<ImageHub>,
 }
 
 impl StreamServer {
     pub async fn start() -> anyhow::Result<Arc<Self>> {
+        let hub = Arc::new(ImageHub::new(Arc::new(ProxyTransport)));
+        Self::start_with_hub(hub).await
+    }
+
+    async fn start_with_hub(hub: Arc<ImageHub>) -> anyhow::Result<Arc<Self>> {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
         let port = listener.local_addr()?.port();
         let token = uuid::Uuid::new_v4().simple().to_string();
+        let image_token = uuid::Uuid::new_v4().simple().to_string();
 
         let server = Arc::new(Self {
             token,
+            image_token,
             port,
             sessions: RwLock::new(HashMap::new()),
+            images: hub,
         });
 
         let app = router(server.clone());
@@ -43,6 +56,12 @@ impl StreamServer {
 
         tracing::info!(port, "回环播放服务已启动，监听 127.0.0.1");
         Ok(server)
+    }
+
+    /// 校验并签发图片回环地址；失败返回 None（调用方展示占位）。
+    pub fn issue_image(&self, platform: &str, url: &str) -> Option<String> {
+        self.images
+            .issue(self.port, &self.image_token, platform, url)
     }
 
     pub fn port(&self) -> u16 {
@@ -106,7 +125,139 @@ fn router(state: Arc<StreamServer>) -> Router {
             "/s/{token}/{session}/{*path}",
             get(serve_file).options(preflight),
         )
+        .route("/i/{token}/{id}", get(serve_image).options(image_preflight))
         .with_state(state)
+}
+
+fn is_image_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn image_cors(mut res: Response, origin: &str) -> Response {
+    if !origin.is_empty() {
+        if let Ok(value) = HeaderValue::from_str(origin) {
+            res.headers_mut()
+                .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+            res.headers_mut()
+                .append(header::VARY, HeaderValue::from_static("Origin"));
+        }
+    }
+    res
+}
+
+async fn image_preflight(
+    State(state): State<Arc<StreamServer>>,
+    Path((token, _id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    if token != state.image_token || !is_loopback_host(&headers, state.port) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let origin = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    if !allowed_origin(&origin) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let mut res = StatusCode::NO_CONTENT.into_response();
+    res.headers_mut().extend(cors_headers(&headers, &origin));
+    res
+}
+
+async fn serve_image(
+    State(state): State<Arc<StreamServer>>,
+    Path((token, id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    // 令牌与资源 ID 都是访问凭据，只记结果不落明文。
+    if token != state.image_token {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if !is_loopback_host(&headers, state.port) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let origin = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    if !origin.is_empty() && !allowed_origin(&origin) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if !is_image_id(&id) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match state.images.serve(&id).await {
+        ServeOutcome::NotFound => StatusCode::NOT_FOUND.into_response(),
+        ServeOutcome::Gone => {
+            let mut res = StatusCode::GONE.into_response();
+            res.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            res.headers_mut().insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            image_cors(res, &origin)
+        }
+        ServeOutcome::Image {
+            mime,
+            body,
+            placeholder,
+        } => {
+            let len = body.len();
+            let mut res = Response::new(Body::from(body));
+            let h = res.headers_mut();
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+            h.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            h.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static(if placeholder {
+                    "no-store"
+                } else {
+                    "private, max-age=60"
+                }),
+            );
+            h.insert(
+                "x-omnirec-image-status",
+                HeaderValue::from_static(if placeholder { "placeholder" } else { "ok" }),
+            );
+            if let Ok(value) = HeaderValue::from_str(&len.to_string()) {
+                h.insert(header::CONTENT_LENGTH, value);
+            }
+            image_cors(res, &origin)
+        }
+    }
+}
+
+/// 批量签发图片回环资源：输入（平台 ID，候选远端地址），未通过平台/地址校验的项返回 None。
+pub fn issue_images(server: &StreamServer, items: &[(String, String)]) -> Vec<Option<String>> {
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, (platform, url))| {
+            if index >= MAX_BATCH_ITEMS {
+                return None;
+            }
+            server.issue_image(platform, url)
+        })
+        .collect()
+}
+
+/// 受信 IPC：仅供当前窗口批量申请短期图片回环地址，不广播、不记录结果。
+/// 使用拥有的 AppHandle 取状态，保持 async 命令返回 `Vec<Option<String>>`。
+#[tauri::command]
+pub async fn proxy_images(
+    app: tauri::AppHandle,
+    items: Vec<(String, String)>,
+) -> Vec<Option<String>> {
+    use tauri::Manager as _;
+    let state = app.state::<crate::state::AppState>();
+    issue_images(&state.server, &items)
 }
 
 struct SessionDir {
@@ -606,6 +757,229 @@ mod tests {
                 .get(reqwest::header::CONTENT_RANGE)
                 .and_then(|v| v.to_str().ok()),
             Some("bytes */20")
+        );
+    }
+
+    struct StaticTransport {
+        revision: std::sync::atomic::AtomicU64,
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    const TEST_PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 7, 7];
+
+    #[async_trait::async_trait]
+    impl super::super::images::ImageTransport for StaticTransport {
+        fn revision(&self, _platform: &str) -> u64 {
+            self.revision.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn scope(
+            &self,
+            _platform: &str,
+            _url: &url::Url,
+        ) -> Option<super::super::images::ExitScope> {
+            let revision = self.revision.load(std::sync::atomic::Ordering::SeqCst);
+            Some(super::super::images::ExitScope {
+                revision,
+                key: format!("static:{revision}"),
+            })
+        }
+        async fn fetch_hop(
+            &self,
+            _platform: &str,
+            _url: &url::Url,
+            _max_bytes: usize,
+        ) -> Result<super::super::images::FetchedHop, super::super::images::FetchError> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(super::super::images::FetchError::Network);
+            }
+            Ok(super::super::images::FetchedHop {
+                status: 200,
+                location: None,
+                content_type: Some("image/png".into()),
+                body: axum::body::Bytes::from_static(TEST_PNG),
+            })
+        }
+    }
+
+    async fn start_image_server() -> (Arc<StreamServer>, Arc<StaticTransport>) {
+        let transport = Arc::new(StaticTransport {
+            revision: std::sync::atomic::AtomicU64::new(3),
+            fail: std::sync::atomic::AtomicBool::new(false),
+        });
+        let hub = Arc::new(ImageHub::new(transport.clone()));
+        let server = StreamServer::start_with_hub(hub).await.unwrap();
+        (server, transport)
+    }
+
+    #[tokio::test]
+    async fn image_route_enforces_host_origin_token_and_batch_admission() {
+        let (server, _transport) = start_image_server().await;
+        let items = vec![
+            (
+                "bilibili".to_string(),
+                "//i0.hdslb.com/bfs/face/a.png".to_string(),
+            ),
+            (
+                "bilibili".to_string(),
+                "https://evil.example/a.png".to_string(),
+            ),
+            (
+                "unknown".to_string(),
+                "https://i0.hdslb.com/a.png".to_string(),
+            ),
+            (
+                "huya".to_string(),
+                "https://huyaimg.msstatic.com/avatar/b.jpg".to_string(),
+            ),
+            (
+                "bilibili".to_string(),
+                "https://127.0.0.1/a.png".to_string(),
+            ),
+        ];
+        let issued = issue_images(&server, &items);
+        assert_eq!(issued.len(), items.len());
+        assert!(issued[0].is_some());
+        assert!(issued[1].is_none() && issued[2].is_none() && issued[4].is_none());
+        assert!(issued[3].is_some());
+        let url = issued[0].clone().unwrap();
+        assert!(url.starts_with(&format!("http://127.0.0.1:{}/i/", server.port())));
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let ok = client.get(&url).send().await.unwrap();
+        assert_eq!(ok.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            ok.headers().get(reqwest::header::CONTENT_TYPE).unwrap(),
+            "image/png"
+        );
+        assert_eq!(ok.headers().get("x-omnirec-image-status").unwrap(), "ok");
+        assert_eq!(
+            ok.headers()
+                .get(reqwest::header::X_CONTENT_TYPE_OPTIONS)
+                .unwrap(),
+            "nosniff"
+        );
+        assert_eq!(ok.bytes().await.unwrap().as_ref(), TEST_PNG);
+
+        // 允许的 Tauri Origin 可读取并得到精确回显的 CORS；非法 Origin 拒绝。
+        let with_origin = client
+            .get(&url)
+            .header(reqwest::header::ORIGIN, "tauri://localhost")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(with_origin.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            with_origin
+                .headers()
+                .get(reqwest::header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .unwrap(),
+            "tauri://localhost"
+        );
+        let bad_origin = client
+            .get(&url)
+            .header(reqwest::header::ORIGIN, "https://evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_origin.status(), reqwest::StatusCode::FORBIDDEN);
+        let bad_host = client
+            .get(&url)
+            .header(reqwest::header::HOST, "evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_host.status(), reqwest::StatusCode::FORBIDDEN);
+        let tail = url.rsplit('/').next().unwrap();
+        let wrong_token = format!(
+            "http://127.0.0.1:{}/i/{}/{}",
+            server.port(),
+            "0".repeat(32),
+            tail
+        );
+        assert_eq!(
+            client.get(&wrong_token).send().await.unwrap().status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
+        // 任意 URL 参数不会改变已签发资源，也不会让未知资源回源。
+        let arbitrary = format!(
+            "http://127.0.0.1:{}/i/{}/{}?url=https://evil.example/x.png",
+            server.port(),
+            server.image_token,
+            "f".repeat(32)
+        );
+        assert_eq!(
+            client.get(&arbitrary).send().await.unwrap().status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
+        assert_eq!(tail.len(), 32);
+        // 超过批量上限的项按失败返回，但保持返回长度与输入一致。
+        let oversize: Vec<(String, String)> = (0..MAX_BATCH_ITEMS + 2)
+            .map(|_| {
+                (
+                    "bilibili".to_string(),
+                    "https://i0.hdslb.com/a.png".to_string(),
+                )
+            })
+            .collect();
+        let result = issue_images(&server, &oversize);
+        assert_eq!(result.len(), MAX_BATCH_ITEMS + 2);
+        assert!(result[..MAX_BATCH_ITEMS].iter().all(Option::is_some));
+        assert!(result[MAX_BATCH_ITEMS..].iter().all(Option::is_none));
+    }
+
+    #[tokio::test]
+    async fn image_route_expires_on_revision_change_and_serves_placeholder_on_failure() {
+        let (server, transport) = start_image_server().await;
+        let first = server
+            .issue_image("bilibili", "https://i0.hdslb.com/a.png")
+            .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        assert_eq!(
+            client.get(&first).send().await.unwrap().status(),
+            reqwest::StatusCode::OK
+        );
+
+        transport
+            .revision
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let gone = client.get(&first).send().await.unwrap();
+        assert_eq!(gone.status(), reqwest::StatusCode::GONE);
+        assert_eq!(
+            gone.headers().get(reqwest::header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+
+        // 重新签发后生效；回源失败返回 200 占位图并带占位标记，不把上游错误暴露为坏图。
+        transport
+            .fail
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let resigned = server
+            .issue_image("bilibili", "https://i0.hdslb.com/a.png")
+            .unwrap();
+        assert_ne!(first, resigned);
+        let placeholder = client.get(&resigned).send().await.unwrap();
+        assert_eq!(placeholder.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            placeholder
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .unwrap(),
+            "image/png"
+        );
+        assert_eq!(
+            placeholder.headers().get("x-omnirec-image-status").unwrap(),
+            "placeholder"
+        );
+        assert_eq!(
+            placeholder
+                .headers()
+                .get(reqwest::header::CACHE_CONTROL)
+                .unwrap(),
+            "no-store"
+        );
+        assert_eq!(
+            placeholder.bytes().await.unwrap(),
+            super::super::images::placeholder_png()
         );
     }
 }

@@ -16,6 +16,8 @@ use serde::Deserialize;
 use serde_json::json;
 use url::Url;
 
+use crate::proxy::Purpose;
+
 use super::http;
 use super::{
     Codec, PlatformAdapter, PlatformError, PlatformId, RoomInfo, RoomRef, StreamCandidate,
@@ -262,11 +264,11 @@ impl PlatformAdapter for DouyuAdapter {
     }
 
     async fn room_info(&self, room: &RoomRef) -> Result<RoomInfo, PlatformError> {
-        let room_key = self.real_room_key(&room.room_key).await?;
+        let room_key = self.real_room_key(&room.room_key, Purpose::Room).await?;
         let referer = Self::referer(&room_key);
         let url = format!("{ROOM_HOST}/betard/{room_key}");
         // 不存在的房间返回的是 HTML 错误页，所以先取文本再解析。
-        let (body, _) = http::get_text(&url, &referer, &[]).await?;
+        let (body, _) = http::get_text("douyu", Purpose::Room, &url, &referer, &[]).await?;
         let betard: Betard = serde_json::from_str(&body)
             .map_err(|_| PlatformError::RoomNotFound(format!("斗鱼房间 {room_key}")))?;
         let data = betard
@@ -309,12 +311,12 @@ impl PlatformAdapter for DouyuAdapter {
     }
 
     async fn stream_plan(&self, room: &RoomRef, qn: u32) -> Result<StreamPlan, PlatformError> {
-        let room_key = self.real_room_key(&room.room_key).await?;
+        let room_key = self.real_room_key(&room.room_key, Purpose::Stream).await?;
         let referer = Self::referer(&room_key);
         let rate = rate_for_qn(qn);
         let did = effective_did(&self.did);
 
-        let enc = fetch_encryption(&did, &referer).await?;
+        let enc = fetch_encryption(Purpose::Stream, &did, &referer).await?;
         let ts = enc.date.unwrap_or_else(crate::clock::now_secs);
         let enc_data = enc.data.ok_or_else(|| PlatformError::Upstream {
             code: enc.error,
@@ -336,6 +338,7 @@ impl PlatformAdapter for DouyuAdapter {
         )?;
 
         let first = request_play(
+            Purpose::Stream,
             &room_key,
             &referer,
             &did,
@@ -389,6 +392,7 @@ impl PlatformAdapter for DouyuAdapter {
                 data.clone()
             } else {
                 let fetched = request_play(
+                    Purpose::Stream,
                     &room_key,
                     &referer,
                     &did,
@@ -478,9 +482,14 @@ struct EncFetched {
     date: Option<i64>,
 }
 
-async fn fetch_encryption(did: &str, referer: &str) -> Result<EncFetched, PlatformError> {
+async fn fetch_encryption(
+    purpose: Purpose,
+    did: &str,
+    referer: &str,
+) -> Result<EncFetched, PlatformError> {
     let url = format!("{ENC_API}?did={did}");
-    let fetched: http::Fetched<EncResponse> = http::get_json_with_date(&url, referer, &[]).await?;
+    let fetched: http::Fetched<EncResponse> =
+        http::get_json_with_date("douyu", purpose, &url, referer, &[]).await?;
     Ok(EncFetched {
         error: fetched.data.error,
         msg: fetched.data.msg,
@@ -502,6 +511,7 @@ fn alternate_play(response: Result<PlayFetched, PlatformError>) -> Option<PlayDa
 
 #[allow(clippy::too_many_arguments)]
 async fn request_play(
+    purpose: Purpose,
     room_key: &str,
     referer: &str,
     did: &str,
@@ -524,7 +534,7 @@ async fn request_play(
         ("ive", "0".to_string()),
     ];
     let fetched: http::Fetched<PlayResponse> =
-        http::post_form_json(&url, referer, Some(ROOM_HOST), &form, &[]).await?;
+        http::post_form_json("douyu", purpose, &url, referer, Some(ROOM_HOST), &form, &[]).await?;
     Ok(PlayFetched {
         error: fetched.data.error,
         msg: fetched.data.msg,
@@ -827,12 +837,12 @@ fn is_room_token(value: &str) -> bool {
 
 impl DouyuAdapter {
     /// 别名房间（/xxkk）要先从房间页抠出真实数字 id。
-    async fn real_room_key(&self, key: &str) -> Result<String, PlatformError> {
+    async fn real_room_key(&self, key: &str, purpose: Purpose) -> Result<String, PlatformError> {
         if key.chars().all(|ch| ch.is_ascii_digit()) {
             return Ok(key.to_string());
         }
         let url = format!("{ROOM_HOST}/{key}");
-        let (body, _) = match http::get_text(&url, REFERER_HOME, &[]).await {
+        let (body, _) = match http::get_text("douyu", purpose, &url, REFERER_HOME, &[]).await {
             Ok(value) => value,
             // 别名不存在时房间页返回 404；如果原样透传，用户会看到内部 URL 和
             // HTTP 状态码。这里收敛成和「页面里抠不到 room_id」一样的房间不存在。

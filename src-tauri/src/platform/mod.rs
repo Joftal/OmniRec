@@ -161,6 +161,9 @@ pub enum PlatformError {
     /// 它不是平台返回的错误，调用方不该把它计入失败次数。
     #[error("平台请求过快，请 {retry_after} 秒后重试")]
     Throttled { retry_after: u64 },
+    /// 代理路由拒绝/受限；具体原因码由 proxy 管理器给出。
+    #[error("代理路由受限：{0}")]
+    Proxy(#[from] crate::proxy::Blocked),
 }
 
 impl PlatformError {
@@ -174,7 +177,19 @@ impl PlatformError {
             PlatformError::Network(_) => "network",
             PlatformError::Parse(_) => "parse",
             PlatformError::Throttled { .. } => "platform_throttled",
+            PlatformError::Proxy(blocked) => match blocked.code.as_str() {
+                "proxy_unavailable" => "proxy_unavailable",
+                "proxy_config" => "proxy_config",
+                "proxy_restricted" => "proxy_restricted",
+                "proxy_stale" => "proxy_stale",
+                _ => "proxy_unknown",
+            },
         }
+    }
+
+    /// 是否是代理路由层给出的阻断/拒绝（区别于普通网络错误）。
+    pub fn is_proxy_blocked(&self) -> bool {
+        matches!(self, PlatformError::Proxy(_))
     }
 
     /// broker 冷却剩余秒数；只有本地合成的冷却错误才有值。
@@ -291,6 +306,14 @@ fn registry() -> &'static Vec<Arc<dyn PlatformAdapter>> {
             Arc::new(douyin::DouyinAdapter::new()),
         ]
     })
+}
+
+/// 当前注册的平台 ID（顺序与 registry 一致），供配置校验/前端选项使用。
+pub(crate) fn registered_ids() -> Vec<String> {
+    registry()
+        .iter()
+        .map(|adapter| adapter.id().to_string())
+        .collect()
 }
 
 /// 把用户输入（房间号 / 短号 / 直播链接）解析成房间引用。

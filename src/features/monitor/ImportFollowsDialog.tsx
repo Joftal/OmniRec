@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Dialog, DialogContent } from "../../components/arc/dialog/dialog";
 import { Checkbox } from "../../components/arc/checkbox/checkbox";
@@ -9,23 +9,27 @@ import { useNotify } from "../../lib/notify";
 import {
   bilibiliFollowings,
   bilibiliFollowStatuses,
+  credentialsList,
   describeError,
   douyinFollowPage,
   douyinLiveFollows,
   douyinPoolAdd,
   douyuFollowPage,
   huyaFollowPage,
+  onAccountRefresh,
   roomsImport,
+  type BilibiliFollowStatusBatch,
   type DouyinFollow,
   type DouyinPoolAddResult,
   type FollowingUser,
   type ImportRoomInput,
-  type ImportRoomsResult,
   type LiveStatus,
   type RoomView,
+  type RoomsImportResult,
 } from "../../lib/ipc";
 import { canTriggerFollowImport, mergeDouyinFollow } from "./douyinFollowMerge";
 import { planDouyinImport } from "./importFollowPlan";
+import { usePlatformImage } from "../../lib/platformImage";
 
 type Props = {
   open: boolean;
@@ -39,12 +43,30 @@ type Props = {
 type Filter = "all" | "live" | "room" | "new" | "existing";
 type Phase = "follows" | "status" | "ready" | "followError" | "statusError";
 type Source = "bilibili" | "douyu" | "douyin" | "huya";
+type LoadOp = { id: number; source: Source; accountKey: string };
 
 const FILTERS: Filter[] = ["all", "live", "room", "new", "existing"];
 const SOURCES: Source[] = ["bilibili", "douyu", "douyin", "huya"];
 
 function wait(ms: number) {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+/** 当前平台账号身份；同一弹窗内按账号隔离上下文，换账号后旧响应全部作废。 */
+async function currentAccountKey(platform: Source): Promise<string> {
+  try {
+    const list = await credentialsList();
+    const item = list.find((entry) => entry.platform === platform);
+    if (!item) return `${platform}:none`;
+    return `${platform}:${item.accountId || item.uid || item.accountName || "unknown"}`;
+  } catch {
+    return `${platform}:unknown`;
+  }
+}
+
+/** 抖音游标被平台判定失效时的错误特征；命中后从头重读并按稳定 UID 去重。 */
+function isCursorRejected(message: string): boolean {
+  return /cursor|游标|max_time|min_time|参数(错误|无效|失效)|invalid|expired|过期/i.test(message);
 }
 
 /** 把关注池条目转成列表用的直播状态；离线项没有 web_rid，roomId 留空。 */
@@ -65,10 +87,11 @@ function douyinStatus(item: DouyinFollow): LiveStatus {
   };
 }
 
-function FollowAvatar({ user }: { user: FollowingUser }) {
+function FollowAvatar({ platform, user }: { platform: string; user: FollowingUser }) {
   const [failed, setFailed] = useState(false);
+  const src = usePlatformImage(platform, user.avatarUrl);
   const initial = (user.uname || "?").slice(0, 1).toUpperCase();
-  if (!user.avatarUrl || failed) {
+  if (!src || failed) {
     return (
       <span className="grid h-8 w-8 shrink-0 place-items-center rounded-full border border-line bg-raised text-caption font-medium text-muted">
         {initial}
@@ -77,7 +100,7 @@ function FollowAvatar({ user }: { user: FollowingUser }) {
   }
   return (
     <img
-      src={user.avatarUrl}
+      src={src}
       alt=""
       loading="lazy"
       referrerPolicy="no-referrer"
@@ -90,12 +113,9 @@ function FollowAvatar({ user }: { user: FollowingUser }) {
 /**
  * 关注导入（B 站 / 斗鱼 / 抖音 / 虎牙）。
  *
- * B 站关注列表每页 50 条，拉完后用一次批量状态接口补齐直播间；斗鱼关注接口直接带
- * 直播状态，每页 120 条，不再逐房间请求 betard。抖音关注每页 20 条，用 max_time
- * 游标翻页；在播且能拿到 web_rid 的直接建房，离线或缺少 web_rid 的先进关注池，
- * 由后台扫描开播后再转成正式房间。虎牙关注接口同样自带直播状态，每页 120 条，
- * 用数字房号作为稳定键。导入本身只写本地库；已存在的房间只刷新展示字段，不覆盖
- * 画质、线路、备注和标签。
+ * 同一弹窗、平台和账号内保留已加载页、游标、勾选与导入选项：失败页可续取，
+ * B 站只补查失败/因冷却未请求的 UID，抖音游标失效时从头重读并按 UID 去重。
+ * 关闭、切平台或换账号立即废弃旧上下文；网络恢复只恢复读取，不自动提交导入。
  */
 export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImported }: Props) {
   const { t } = useTranslation();
@@ -114,24 +134,53 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
   const [monitor, setMonitor] = useState(true);
   const [autoRecord, setAutoRecord] = useState(false);
   const [importing, setImporting] = useState(false);
-  const [result, setResult] = useState<ImportRoomsResult | null>(null);
+  const [result, setResult] = useState<RoomsImportResult | null>(null);
   const [poolResult, setPoolResult] = useState<DouyinPoolAddResult | null>(null);
   const [followErrorMessage, setFollowErrorMessage] = useState("");
-  const [reload, setReload] = useState(0);
-  const activeLoad = useRef<{ retrying: boolean } | null>(null);
-  const pooledUids = useRef<Set<string>>(new Set());
+  const [pendingUids, setPendingUids] = useState<Set<string>>(new Set());
+  const [pendingImport, setPendingImport] = useState<Set<string>>(new Set());
+  const [cooldownUntil, setCooldownUntil] = useState(0);
+  const [cooldownLeft, setCooldownLeft] = useState(0);
+  const [resuming, setResuming] = useState(false);
+  const [sessionNonce, setSessionNonce] = useState(0);
 
-  // 关闭时复位，下次打开直接从 B 站开始；切换平台由下面的加载 effect 负责重新拉取。
+  const opRef = useRef<LoadOp | null>(null);
+  const opSeq = useRef(0);
+  const pooledUids = useRef<Set<string>>(new Set());
+  const biliUsers = useRef<Map<string, FollowingUser>>(new Map());
+  const biliList = useRef({ nextPage: 1, pages: 1, done: false });
+  const pageRef = useRef({ nextPage: 1, pages: 0 });
+  const followStatuses = useRef<Map<string, LiveStatus>>(new Map());
+  const douyinRef = useRef({
+    meta: new Map<string, DouyinFollow>(),
+    firstDone: false,
+    cursor: null as string | null,
+    pages: 0,
+    errorText: "",
+  });
+  const pendingRef = useRef<Set<string>>(new Set());
+  const cooldownRef = useRef(0);
+  const resumeRef = useRef<(() => Promise<void>) | null>(null);
+  const resumingRef = useRef(false);
+
+  // 关闭时复位到 B 站；重新打开、切平台或换账号由下面的 effect 建立全新上下文。
   useEffect(() => {
     if (!open) setSource("bilibili");
   }, [open]);
 
-  useLayoutEffect(() => {
-    if (!open) return;
-    const load = { retrying: false };
-    activeLoad.current = load;
+  useEffect(() => {
+    // 作废旧操作：迟到响应因 op 不一致被丢弃，旧勾选/结果/游标不会混入新上下文。
+    opRef.current = null;
+    resumeRef.current = null;
+    resumingRef.current = false;
     pooledUids.current = new Set();
-    let cancelled = false;
+    biliUsers.current = new Map();
+    biliList.current = { nextPage: 1, pages: 1, done: false };
+    pageRef.current = { nextPage: 1, pages: 0 };
+    followStatuses.current = new Map();
+    douyinRef.current = { meta: new Map(), firstDone: false, cursor: null, pages: 0, errorText: "" };
+    pendingRef.current = new Set();
+    cooldownRef.current = 0;
     setPhase("follows");
     setUsers([]);
     setStatuses(new Map());
@@ -146,175 +195,336 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
     setImporting(false);
     setResult(null);
     setPoolResult(null);
+    setPendingImport(new Set());
+    setPendingUids(new Set());
+    setCooldownUntil(0);
+    setCooldownLeft(0);
+    setResuming(false);
     setFollowErrorMessage("");
+    if (!open) return;
 
-    void (async () => {
-      if (source === "bilibili") {
-        const byUid = new Map<string, FollowingUser>();
-        const absorb = (items: FollowingUser[]) => {
-          for (const item of items) byUid.set(item.uid, item);
-          return Array.from(byUid.values());
-        };
-        let all: FollowingUser[] = [];
-        try {
-          const first = await bilibiliFollowings(1);
-          if (cancelled) return;
-          all = absorb(first.items);
-          const count = first.total || all.length;
-          const pageSize = first.pageSize || 50;
-          const pages = Math.max(1, Math.ceil(count / pageSize));
-          setTotal(count);
-          setUsers(all);
-          setPageProgress({ done: 1, total: pages });
-          for (let page = 2; page <= pages; page += 1) {
-            await wait(180);
-            if (cancelled) return;
-            const next = await bilibiliFollowings(page);
-            if (cancelled) return;
-            all = absorb(next.items);
-            setUsers(all);
-            setPageProgress({ done: page, total: pages });
-          }
-        } catch (err) {
-          if (!cancelled) {
-            setFollowErrorMessage(describeError(err));
-            setPhase("followError");
-          }
-          return;
-        }
-        if (cancelled) return;
-        setPhase("status");
-        try {
-          const live = await bilibiliFollowStatuses(all.map((user) => user.uid));
-          if (cancelled) return;
-          setStatuses(new Map(live.map((item) => [item.uid, item])));
-          setPhase("ready");
-        } catch {
-          if (!cancelled) setPhase("statusError");
-        }
-        return;
+    const op: LoadOp = { id: (opSeq.current += 1), source, accountKey: "" };
+    opRef.current = op;
+    const alive = () => opRef.current === op;
+
+    const applyBiliBatch = (uids: string[], batch: BilibiliFollowStatusBatch) => {
+      setStatuses((current) => {
+        const next = new Map(current);
+        for (const item of batch.statuses) next.set(item.uid, item);
+        return next;
+      });
+      // 完整响应中缺失的 UID 走原缺项规则；只把失败/因冷却未请求的 UID 标为待查。
+      const returned = new Set(batch.statuses.map((item) => item.uid));
+      const incomplete = new Set([...batch.failedUids, ...batch.unrequestedUids]);
+      const pending = new Set(pendingRef.current);
+      for (const uid of uids) {
+        if (returned.has(uid)) pending.delete(uid);
+        else if (incomplete.has(uid)) pending.add(uid);
+        else pending.delete(uid);
       }
+      pendingRef.current = pending;
+      setPendingUids(new Set(pending));
+      if (batch.cooldown && batch.cooldown > 0) {
+        cooldownRef.current = Math.max(cooldownRef.current, Date.now() + batch.cooldown * 1000);
+        setCooldownUntil(cooldownRef.current);
+      }
+    };
 
-      if (source === "douyin") {
-        // 抖音：先打一枪在播流，~0.3s 拿到全部正在开播的关注主播并立刻展示与可勾选；
-        // 随后后台按 20 条/页翻 following/list 补齐离线关注，不阻塞首屏导入。
-        const meta = new Map<string, DouyinFollow>();
-        const publish = () => {
-          if (cancelled) return;
-          const items = Array.from(meta.values()).map((item) =>
-            pooledUids.current.has(item.uid) && !item.inPool
-              ? { ...item, inPool: true }
-              : item,
-          );
-          for (const item of items) meta.set(item.uid, item);
-          setDouyinMeta(new Map(items.map((item) => [item.uid, item])));
-          setUsers(
-            items.map((item) => ({ uid: item.uid, uname: item.uname, avatarUrl: item.avatarUrl })),
-          );
-          setStatuses(new Map(items.map((item) => [item.uid, douyinStatus(item)])));
-          setTotal(items.length);
-        };
-        try {
-          const live = await douyinLiveFollows();
-          if (cancelled) return;
-          for (const item of live) meta.set(item.uid, item);
-          publish();
-          setPageProgress({ done: 0, total: 1 });
-        } catch (err) {
-          if (cancelled) return;
-          // 首屏在播流都失败（通常是登录失效）时直接早停，不再白翻 76 页。
+    const publishBili = () => setUsers(Array.from(biliUsers.current.values()));
+
+    async function loadBiliList(): Promise<boolean> {
+      const ref = biliList.current;
+      try {
+        while (!ref.done) {
+          if (!alive()) return false;
+          const page = ref.nextPage;
+          setPhase("follows");
+          const next = await bilibiliFollowings(page);
+          if (!alive()) return false;
+          for (const item of next.items) biliUsers.current.set(item.uid, item);
+          publishBili();
+          const count = next.total || biliUsers.current.size;
+          const pages = Math.max(1, Math.ceil(count / (next.pageSize || 50)));
+          ref.pages = pages;
+          setTotal(count);
+          setPageProgress({ done: page, total: pages });
+          if (page >= pages) {
+            ref.done = true;
+            break;
+          }
+          ref.nextPage = page + 1;
+          await wait(180);
+        }
+        return true;
+      } catch (err) {
+        if (alive()) {
+          // 失败页保留为 nextPage：重试从该页续取，已加载列表与勾选不变。
           setFollowErrorMessage(describeError(err));
           setPhase("followError");
-          return;
+          resumeRef.current = async () => {
+            if (await loadBiliList()) await startBiliStatuses();
+          };
         }
-        try {
-          let cursor: string | null = null;
-          let pages = 0;
-          for (;;) {
-            const page = await douyinFollowPage(cursor);
-            if (cancelled) return;
-            pages += 1;
-            for (const item of page.items) {
-              meta.set(item.uid, mergeDouyinFollow(meta.get(item.uid), item));
-            }
-            publish();
-            setPageProgress({ done: pages, total: page.hasMore ? pages + 1 : pages });
-            if (!page.hasMore || !page.nextCursor || page.nextCursor === cursor) break;
-            cursor = page.nextCursor;
-            await wait(180);
-            if (cancelled) return;
-          }
-        } catch (err) {
-          if (cancelled) return;
-          setFollowErrorMessage(describeError(err));
-          if (meta.size === 0) {
-            // 没有在播项兜底且第 1 页都失败：没有可展示的列表，进入错误态给出重试入口。
-            setPhase("followError");
-            return;
-          }
-          // 翻页中途失败不清空已拉到的在播与前序关注，保留列表可继续勾选导入。
-        }
-        if (!cancelled) setPhase("ready");
+        return false;
+      }
+    }
+
+    async function retryBiliStatuses(initial: boolean): Promise<void> {
+      if (!alive() || Date.now() < cooldownRef.current) return;
+      const uids = initial ? Array.from(biliUsers.current.keys()) : Array.from(pendingRef.current);
+      if (uids.length === 0) {
+        setPhase("ready");
         return;
       }
-
-      // 斗鱼 / 虎牙：关注接口已经带状态，按页累积成 LiveStatus，再用 roomId 作为稳定键。
-      const live = new Map<string, LiveStatus>();
-      const publish = () => {
-        if (cancelled) return;
-        const items = Array.from(live.values());
-        // 虎牙用账号 UID 作为行键，房号只用于展示/建房；斗鱼没有 UID，继续用房号。
-        const rowKey = (status: LiveStatus) =>
-          source === "huya" ? status.uid : (status.roomId ?? status.uid);
-        setUsers(
-          items.map((status) => ({
-            uid: rowKey(status),
-            uname: status.uname,
-            avatarUrl: status.avatarUrl,
-          })),
-        );
-        setStatuses(new Map(items.map((status) => [rowKey(status), status])));
-        setTotal(items.length);
-      };
-      const absorb = (items: LiveStatus[]) => {
-        for (const status of items) {
-          live.set(status.roomId ?? status.uid, status);
-        }
-      };
+      if (initial) setPhase("status");
+      setFollowErrorMessage("");
       try {
-        const first = source === "huya" ? await huyaFollowPage(1) : await douyuFollowPage(1);
-        if (cancelled) return;
-        absorb(first.items);
-        const pages = Math.max(
-          1,
-          first.pageCount || Math.ceil(Math.max(first.total, first.items.length) / (first.pageSize || 120)),
-        );
-        publish();
-        setPageProgress({ done: 1, total: pages });
-        for (let page = 2; page <= pages; page += 1) {
-          await wait(180);
-          if (cancelled) return;
-          const next = source === "huya" ? await huyaFollowPage(page) : await douyuFollowPage(page);
-          if (cancelled) return;
-          absorb(next.items);
-          publish();
-          setPageProgress({ done: page, total: pages });
+        const batch = await bilibiliFollowStatuses(uids);
+        if (!alive()) return;
+        applyBiliBatch(uids, batch);
+        setPhase("ready");
+        if (pendingRef.current.size > 0) {
+          resumeRef.current = () => retryBiliStatuses(false);
+        } else {
+          resumeRef.current = null;
         }
       } catch (err) {
-        if (!cancelled) {
-          setFollowErrorMessage(describeError(err));
-          setPhase("followError");
+        if (!alive()) return;
+        for (const uid of uids) pendingRef.current.add(uid);
+        setPendingUids(new Set(pendingRef.current));
+        setFollowErrorMessage(describeError(err));
+        setPhase(initial ? "statusError" : "ready");
+        resumeRef.current = () => retryBiliStatuses(false);
+      }
+    }
+
+    async function startBiliStatuses(): Promise<void> {
+      resumeRef.current = () => retryBiliStatuses(true);
+      await retryBiliStatuses(true);
+    }
+
+    async function startBili(): Promise<void> {
+      if (await loadBiliList()) await startBiliStatuses();
+    }
+
+    const publishDouyin = () => {
+      const d = douyinRef.current;
+      const items = Array.from(d.meta.values()).map((item) =>
+        pooledUids.current.has(item.uid) && !item.inPool ? { ...item, inPool: true } : item,
+      );
+      for (const item of items) d.meta.set(item.uid, item);
+      setDouyinMeta(new Map(items.map((item) => [item.uid, item])));
+      setUsers(items.map((item) => ({ uid: item.uid, uname: item.uname, avatarUrl: item.avatarUrl })));
+      setStatuses(new Map(items.map((item) => [item.uid, douyinStatus(item)])));
+      setTotal(items.length);
+    };
+
+    async function loadDouyinPages(restart: boolean): Promise<"ok" | "error" | "stale"> {
+      const d = douyinRef.current;
+      if (!d.firstDone) return "stale";
+      if (restart) {
+        // 游标失效：从头重读，仍按 uid 合并去重，勾选是否有效交给有效性复核。
+        d.cursor = null;
+        d.pages = 0;
+        setPageProgress({ done: 0, total: 1 });
+      }
+      const seen = new Set<string>();
+      try {
+        for (;;) {
+          if (!alive()) return "stale";
+          const cursor = d.cursor;
+          const page = await douyinFollowPage(cursor);
+          if (!alive()) return "stale";
+          d.pages += 1;
+          for (const item of page.items) {
+            seen.add(item.uid);
+            d.meta.set(item.uid, mergeDouyinFollow(d.meta.get(item.uid), item));
+          }
+          publishDouyin();
+          setPageProgress({ done: d.pages, total: page.hasMore ? d.pages + 1 : d.pages });
+          if (!page.hasMore || !page.nextCursor || page.nextCursor === cursor) {
+            if (restart) {
+              // 只移除本次重读未出现、且不是首屏有效在播的旧项。
+              for (const [uid, item] of Array.from(d.meta.entries())) {
+                if (!seen.has(uid) && !(item.isLive && item.webRid)) d.meta.delete(uid);
+              }
+              publishDouyin();
+            }
+            d.cursor = null;
+            d.errorText = "";
+            setPhase("ready");
+            setFollowErrorMessage("");
+            resumeRef.current = null;
+            return "ok";
+          }
+          d.cursor = page.nextCursor;
+          await wait(180);
         }
+      } catch (err) {
+        if (!alive()) return "stale";
+        d.errorText = describeError(err);
+        setFollowErrorMessage(d.errorText);
+        // 首屏已成功时保留已加载列表与勾选，可先导入在播项，稍后从失败游标续取。
+        setPhase(d.firstDone ? "ready" : "followError");
+        resumeRef.current = () => resumeDouyin();
+        return "error";
+      }
+    }
+
+    async function resumeDouyin(): Promise<void> {
+      const d = douyinRef.current;
+      if (!d.firstDone) {
+        await startDouyin();
         return;
       }
-      if (!cancelled) setPhase("ready");
+      const hadCursor = d.cursor;
+      const outcome = await loadDouyinPages(false);
+      if (outcome !== "error" || !alive()) return;
+      if (hadCursor !== null && isCursorRejected(d.errorText)) {
+        await loadDouyinPages(true);
+      }
+    }
+
+    async function startDouyin(): Promise<void> {
+      const d = douyinRef.current;
+      d.firstDone = false;
+      d.cursor = null;
+      d.pages = 0;
+      d.errorText = "";
+      setPhase("follows");
+      try {
+        // 首屏优先：在播流先到即可展示与勾选，后续离线关注在后台补齐。
+        const live = await douyinLiveFollows();
+        if (!alive()) return;
+        for (const item of live) d.meta.set(item.uid, item);
+        d.firstDone = true;
+        publishDouyin();
+        setPageProgress({ done: 0, total: 1 });
+        setFollowErrorMessage("");
+      } catch (err) {
+        if (!alive()) return;
+        setFollowErrorMessage(describeError(err));
+        setPhase("followError");
+        resumeRef.current = () => startDouyin();
+        return;
+      }
+      resumeRef.current = async () => {
+        await loadDouyinPages(false);
+      };
+      await loadDouyinPages(false);
+    }
+
+    const publishFollowList = () => {
+      const items = Array.from(followStatuses.current.values());
+      const rowKey = (status: LiveStatus) =>
+        source === "huya" ? (status.uid || status.roomId || "") : (status.roomId ?? status.uid);
+      setUsers(items.map((status) => ({ uid: rowKey(status), uname: status.uname, avatarUrl: status.avatarUrl })));
+      setStatuses(new Map(items.map((status) => [rowKey(status), status])));
+      setTotal(items.length);
+    };
+
+    const startFollowPages = async () => {
+      const ref = pageRef.current;
+      const rowKey = (status: LiveStatus) =>
+        source === "huya" ? (status.uid || status.roomId || "") : (status.roomId ?? status.uid);
+      try {
+        for (;;) {
+          if (!alive()) return;
+          if (ref.pages > 0 && ref.nextPage > ref.pages) break;
+          const page = ref.nextPage;
+          setPhase("follows");
+          const next = source === "huya" ? await huyaFollowPage(page) : await douyuFollowPage(page);
+          if (!alive()) return;
+          for (const status of next.items) {
+            const key = rowKey(status);
+            if (key) followStatuses.current.set(key, status);
+          }
+          const pages = Math.max(
+            1,
+            next.pageCount || Math.ceil(Math.max(next.total, next.items.length) / (next.pageSize || 120)),
+          );
+          ref.pages = pages;
+          publishFollowList();
+          setPageProgress({ done: page, total: pages });
+          ref.nextPage = page + 1;
+          if (page >= pages) break;
+          await wait(180);
+        }
+        if (!alive()) return;
+        setPhase("ready");
+        setFollowErrorMessage("");
+        resumeRef.current = null;
+      } catch (err) {
+        if (!alive()) return;
+        // 失败页保留为 nextPage：已加载列表、勾选和选项保留，重试从该页续取。
+        setFollowErrorMessage(describeError(err));
+        setPhase("followError");
+        resumeRef.current = () => startFollowPages();
+      }
+    };
+
+    void (async () => {
+      const key = await currentAccountKey(source);
+      if (!alive()) return;
+      op.accountKey = key;
+      if (source === "bilibili") await startBili();
+      else if (source === "douyin") await startDouyin();
+      else await startFollowPages();
     })();
 
     return () => {
-      cancelled = true;
-      activeLoad.current = null;
+      if (opRef.current === op) opRef.current = null;
     };
-  }, [open, reload, source]);
+  }, [open, source, sessionNonce]);
+
+  // 切账号：立即废弃旧上下文（含勾选/结果/游标），按新账号重开本次弹窗读取。
+  useEffect(() => {
+    if (!open) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void onAccountRefresh(async () => {
+      if (disposed) return;
+      const key = await currentAccountKey(source);
+      const op = opRef.current;
+      if (disposed || !op || !op.accountKey || op.accountKey === key) return;
+      setSessionNonce((value) => value + 1);
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [open, source]);
+
+  // 冷却倒计时只控制重试入口，不自动发请求，更不自动提交导入。
+  useEffect(() => {
+    if (cooldownUntil <= Date.now()) {
+      setCooldownLeft(0);
+      return;
+    }
+    const tick = () => setCooldownLeft(Math.max(0, Math.ceil((cooldownUntil - Date.now()) / 1000)));
+    tick();
+    const timer = window.setInterval(tick, 500);
+    return () => window.clearInterval(timer);
+  }, [cooldownUntil]);
+
+  async function runResume() {
+    if (resumingRef.current) return;
+    const fn = resumeRef.current;
+    if (!fn) return;
+    resumingRef.current = true;
+    setResuming(true);
+    try {
+      await fn();
+    } finally {
+      resumingRef.current = false;
+      setResuming(false);
+    }
+  }
 
   const existing = useMemo(() => {
     const keys = new Set<string>();
@@ -365,6 +575,19 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
     if (isExisting(user, status)) return false;
     return !!status?.roomId;
   };
+
+  // 列表合并、状态补查或游标重读后，只保留仍可导入的勾选；稳定身份未失效的选择不动。
+  useEffect(() => {
+    setSelected((current) => {
+      if (current.size === 0) return current;
+      const next = new Set<string>();
+      for (const user of users) {
+        if (current.has(user.uid) && canImport(user, statuses.get(user.uid))) next.add(user.uid);
+      }
+      return next.size === current.size ? current : next;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [users, statuses, source, existing, batchUpgradableKeys, douyinMeta]);
 
   const filtered = useMemo(() => {
     const text = query.trim().toLowerCase();
@@ -433,34 +656,11 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
     });
   }
 
-  async function retryStatuses() {
-    const load = activeLoad.current;
-    if (!load || load.retrying || phase !== "statusError") return;
-    // 斗鱼和抖音没有独立的「关注 -> 状态」第二阶段，整页重载即可。
-    if (source !== "bilibili") {
-      setReload((value) => value + 1);
-      return;
-    }
-    load.retrying = true;
-    setPhase("status");
-    try {
-      const live = await bilibiliFollowStatuses(users.map((user) => user.uid));
-      if (activeLoad.current !== load) return;
-      setStatuses(new Map(live.map((item) => [item.uid, item])));
-      setPhase("ready");
-    } catch (err) {
-      if (activeLoad.current !== load) return;
-      setPhase("statusError");
-      notify.error(err);
-    } finally {
-      load.retrying = false;
-    }
-  }
-
   async function submit() {
-    const load = activeLoad.current;
+    const op = opRef.current;
     if (
-      !load ||
+      !op ||
+      op.source !== source ||
       importing ||
       !canTriggerFollowImport({ phase, source, userCount: users.length, importing })
     ) {
@@ -482,9 +682,15 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
     setImporting(true);
     setResult(null);
     setPoolResult(null);
+    setPendingImport(new Set());
     try {
-      let imported: ImportRoomsResult | null = null;
+      let imported: RoomsImportResult | null = null;
       let pooled: DouyinPoolAddResult | null = null;
+      const acceptImport = (value: RoomsImportResult) => {
+        if (opRef.current !== op) return;
+        setResult(value);
+        setPendingImport(new Set(value.pending ?? []));
+      };
 
       if (source === "douyin") {
         // 在播有 web_rid 的直接建房；已存在的手动房走 roomsImport 升级补批量标记；
@@ -492,13 +698,13 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
         const plan = planDouyinImport(rooms.map((view) => view.room), chosen);
         if (plan.roomInputs.length > 0) {
           imported = await roomsImport(plan.roomInputs, monitor, autoRecord);
-          if (activeLoad.current === load) setResult(imported);
+          acceptImport(imported);
         }
 
         if (plan.pending.length > 0) {
           pooled = await douyinPoolAdd(plan.pending, monitor, autoRecord);
           for (const item of plan.pending) pooledUids.current.add(item.uid);
-          if (activeLoad.current === load) {
+          if (opRef.current === op) {
             setPoolResult(pooled);
             setDouyinMeta((current) => {
               const next = new Map(current);
@@ -525,10 +731,10 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
           internalRoomId: null,
         }));
         imported = await roomsImport(items, monitor, autoRecord);
-        if (activeLoad.current === load) setResult(imported);
+        acceptImport(imported);
       }
 
-      if (activeLoad.current === load) setSelected(new Set());
+      if (opRef.current === op) setSelected(new Set());
       await onImported?.();
       if (imported && imported.failed.length > 0) {
         notify.warning(t("monitor.importFollow.failedTitle"), imported.failed[0].message);
@@ -541,6 +747,9 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
               existing: imported.existing,
             }),
           );
+          if ((imported.pending?.length ?? 0) > 0) {
+            parts.push(t("monitor.importFollow.pendingDone", { n: imported.pending.length }));
+          }
         }
         if (pooled) {
           parts.push(
@@ -555,7 +764,7 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
     } catch (err) {
       notify.error(err);
     } finally {
-      if (activeLoad.current === load) setImporting(false);
+      if (opRef.current === op) setImporting(false);
     }
   }
 
@@ -661,16 +870,23 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
                 />
               </div>
             </div>
-            {phase === "followError" || phase === "statusError" ? (
+            {phase === "followError" ||
+            phase === "statusError" ||
+            (phase === "ready" &&
+              ((source === "bilibili" && pendingUids.size > 0) ||
+                (source === "douyin" && followErrorMessage.trim() !== ""))) ? (
               <Button
                 size="sm"
                 variant="secondary"
-                onClick={() => {
-                  if (phase === "followError") setReload((value) => value + 1);
-                  else void retryStatuses();
-                }}
+                disabled={
+                  resuming ||
+                  (phase === "ready" && source === "bilibili" && cooldownLeft > 0)
+                }
+                onClick={() => void runResume()}
               >
-                {t("monitor.importFollow.retry")}
+                {phase === "ready"
+                  ? t("monitor.importFollow.continueRead")
+                  : t("monitor.importFollow.retry")}
               </Button>
             ) : null}
           </div>
@@ -694,11 +910,25 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
           ) : null}
           {phase === "statusError" ? (
             <InlineAlert tone="warning" className="mt-3">
-              {t("monitor.importFollow.statusFailed")}
+              {followErrorMessage.trim() || t("monitor.importFollow.statusFailed")}
+            </InlineAlert>
+          ) : null}
+          {source === "bilibili" && phase === "ready" && pendingUids.size > 0 ? (
+            <InlineAlert tone="warning" className="mt-3">
+              {cooldownLeft > 0
+                ? t("monitor.importFollow.statusPendingCooldown", { n: pendingUids.size, s: cooldownLeft })
+                : t("monitor.importFollow.statusPending", { n: pendingUids.size })}
             </InlineAlert>
           ) : null}
           {result || poolResult ? (
-            <InlineAlert tone={result && result.failed.length > 0 ? "warning" : "success"} className="mt-3">
+            <InlineAlert
+              tone={
+                result && (result.failed.length > 0 || (result.pending?.length ?? 0) > 0)
+                  ? "warning"
+                  : "success"
+              }
+              className="mt-3"
+            >
               {result
                 ? t("monitor.importFollow.doneBody", {
                     added: result.added,
@@ -712,6 +942,9 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
                     updated: poolResult.updated,
                   })
                 : null}
+              {result && (result.pending?.length ?? 0) > 0
+                ? " · " + t("monitor.importFollow.pendingDone", { n: result.pending.length })
+                : ""}
               {result && result.failed.length > 0
                 ? " · " + t("monitor.importFollow.failedCount", { n: result.failed.length })
                 : ""}
@@ -787,6 +1020,8 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
                 const batchJoin = isBatchUpgradable(user, status);
                 const selectable = canImport(user, status);
                 const checked = selected.has(user.uid);
+                const statusPending = source === "bilibili" && pendingUids.has(user.uid);
+                const pendingConfirm = !!status?.roomId && pendingImport.has(status.roomId);
                 return (
                   <div
                     key={user.uid}
@@ -801,16 +1036,22 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
                       onCheckedChange={() => toggle(user)}
                       aria-label={user.uname}
                     />
-                    <FollowAvatar user={user} />
+                    <FollowAvatar platform={source} user={user} />
                     <div className="min-w-0 flex-1 overflow-hidden">
                       <div className="flex min-w-0 items-center gap-2">
                         <span className="min-w-0 truncate text-body font-medium text-ink" title={user.uname}>
                           {user.uname}
                         </span>
-                        {status?.isLive ? (
+                        {status?.isLive && !pendingConfirm ? (
                           <Chip tone="live" dot>
                             {t("monitor.importFollow.live")}
                           </Chip>
+                        ) : null}
+                        {statusPending ? (
+                          <Chip tone="warn">{t("monitor.importFollow.statusPendingChip")}</Chip>
+                        ) : null}
+                        {pendingConfirm ? (
+                          <Chip tone="warn">{t("monitor.importFollow.pendingConfirmChip")}</Chip>
                         ) : null}
                         {pooled ? (
                           <Chip tone="accent">{t("monitor.importFollow.poolChip")}</Chip>
@@ -822,11 +1063,13 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
                         ) : null}
                       </div>
                       <div className="mt-0.5 truncate text-caption text-faint" title={status?.title}>
-                        {pooled
-                          ? t("monitor.importFollow.poolHint")
-                          : status?.roomId
-                            ? status.title || t("monitor.importFollow.unnamed")
-                            : t("monitor.importFollow.noRoom")}
+                        {statusPending
+                          ? t("monitor.importFollow.statusPendingHint")
+                          : pooled
+                            ? t("monitor.importFollow.poolHint")
+                            : status?.roomId
+                              ? status.title || t("monitor.importFollow.unnamed")
+                              : t("monitor.importFollow.noRoom")}
                       </div>
                     </div>
                     <div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
@@ -836,13 +1079,15 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
                         </span>
                       ) : null}
                       <span className="tnum min-w-[52px] whitespace-nowrap text-right text-caption text-faint">
-                        {pooled
-                          ? t("monitor.importFollow.offline")
-                          : status?.isLive && (status.online ?? 0) > 0
-                            ? t("monitor.importFollow.online", { n: status.online })
-                            : status?.roomId
-                              ? t("monitor.importFollow.offline")
-                              : "—"}
+                        {statusPending
+                          ? "—"
+                          : pooled
+                            ? t("monitor.importFollow.offline")
+                            : status?.isLive && (status.online ?? 0) > 0
+                              ? t("monitor.importFollow.online", { n: status.online })
+                              : status?.roomId
+                                ? t("monitor.importFollow.offline")
+                                : "—"}
                       </span>
                     </div>
                   </div>

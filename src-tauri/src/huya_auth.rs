@@ -20,14 +20,15 @@ use base64::Engine;
 use omnirec_ipc::{AppNotice, QrPoll, QrTicket, RefreshStatus};
 use rand::RngExt;
 use reqwest::header::{HeaderMap, ORIGIN, REFERER, SET_COOKIE};
-use reqwest::redirect::Policy;
-use reqwest::{Client, Response, StatusCode};
+use reqwest::{Response, StatusCode};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::account::Account;
 use crate::db::{now_ts, CredentialRow, CredentialSecretRow, Db};
 use crate::error::AppError;
+use crate::platform::PlatformError;
+use crate::proxy::Purpose;
 
 const QR_API: &str = "https://udblgn.huya.com/qrLgn";
 const LOGIN_API: &str = "https://udblgn.huya.com/web";
@@ -66,11 +67,48 @@ struct QrSession {
 
 /// 二维码只活 225 秒；用 Vec 保存少量会话，读取时顺手清理过期项。
 static QR_SESSIONS: Mutex<Vec<(String, QrSession)>> = Mutex::new(Vec::new());
+/// 扫码已确认并取得设备/登录 Cookie、但只读 checkLogin 被网络中断时的待核实凭据。
+static QR_PENDING_LOGINS: Mutex<Vec<(String, BTreeMap<String, String>)>> = Mutex::new(Vec::new());
+
+fn store_pending_login(qr_id: &str, jar: &BTreeMap<String, String>) {
+    let mut pending = QR_PENDING_LOGINS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    if let Some((_, entry)) = pending.iter_mut().find(|(key, _)| key == qr_id) {
+        *entry = jar.clone();
+    } else {
+        pending.push((qr_id.to_string(), jar.clone()));
+        if pending.len() > 16 {
+            pending.remove(0);
+        }
+    }
+}
+
+fn peek_pending_login(qr_id: &str) -> Option<BTreeMap<String, String>> {
+    let pending = QR_PENDING_LOGINS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    pending
+        .iter()
+        .find(|(key, _)| key == qr_id)
+        .map(|(_, jar)| jar.clone())
+}
+
+fn forget_pending_login(qr_id: &str) {
+    let mut pending = QR_PENDING_LOGINS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    pending.retain(|(key, _)| key != qr_id);
+}
 
 /// 失效所有未完成的虎牙二维码会话（粘贴 Cookie / 退登 / 开启新一轮扫码时调用）。
 pub fn invalidate_qr() {
     QR_GENERATION.fetch_add(1, Ordering::SeqCst);
     lock_sessions().clear();
+    QR_PENDING_LOGINS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clear();
     if let Ok(mut confirmed) = QR_CONFIRMED.lock() {
         confirmed.clear();
     }
@@ -87,17 +125,20 @@ fn now_ms() -> i64 {
         .unwrap_or_else(|_| now_ts() * 1000)
 }
 
-fn hy_client() -> &'static Client {
-    static CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
-    CLIENT.get_or_init(|| {
-        Client::builder()
-            .user_agent(crate::platform::http::USER_AGENT)
-            .timeout(Duration::from_secs(15))
-            .gzip(true)
-            .redirect(Policy::limited(5))
-            .build()
-            .expect("构建虎牙 HTTP 客户端失败")
-    })
+/// 虎牙账号请求统一经 P2H 执行入口，显式保留 Origin/Referer/Cookie 头与最多 5 跳约束。
+async fn execute_huya(
+    request: reqwest::RequestBuilder,
+    replay: bool,
+) -> Result<Response, AppError> {
+    crate::platform::http::execute(
+        "huya",
+        Purpose::Account,
+        request.timeout(Duration::from_secs(15)),
+        replay,
+        5,
+    )
+    .await
+    .map_err(AppError::from)
 }
 
 fn base_headers() -> HeaderMap {
@@ -232,33 +273,26 @@ fn sdid_of(cookie: &str) -> String {
 }
 
 /// 读取响应体，但绝不一次性把远端内容全读进内存。
-/// Content-Length 只能提前拒绝明显超限的响应；chunk 循环负责兜底没有长度或长度撒谎的响应。
+/// 超限仍按平台上游错误展示；读体中途断流保留 P2H 的网络/解析阶段错误，不冒充登录失效。
+#[cfg(test)]
 fn safe_http_error(err: reqwest::Error) -> reqwest::Error {
     err.without_url()
 }
 
-async fn read_body_limited(mut resp: Response, what: &str) -> Result<Vec<u8>, AppError> {
-    if let Some(len) = resp.content_length() {
-        if len > MAX_BODY as u64 {
-            return Err(upstream(format!("{what}过大")));
-        }
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|err| {
-        tracing::warn!(error = %safe_http_error(err), what, "读取虎牙响应失败");
-        upstream("虎牙接口暂时不可用，请稍后重试")
-    })? {
-        if body.len() + chunk.len() > MAX_BODY {
-            return Err(upstream(format!("{what}过大")));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
+async fn read_body_limited(resp: Response, url: &str, what: &str) -> Result<Vec<u8>, AppError> {
+    crate::platform::http::read_body_capped_limit(resp, url, MAX_BODY)
+        .await
+        .map_err(|err| match err {
+            PlatformError::Parse(message) if message.contains("响应体超过上限") => {
+                upstream(format!("{what}过大"))
+            }
+            other => AppError::from(other),
+        })
 }
 
-async fn response_json(resp: Response) -> Result<Value, AppError> {
+async fn response_json(resp: Response, url: &str) -> Result<Value, AppError> {
     let status = resp.status();
-    let bytes = read_body_limited(resp, "虎牙接口返回内容").await?;
+    let bytes = read_body_limited(resp, url, "虎牙接口返回内容").await?;
     if !status.is_success() {
         return Err(upstream(format!("虎牙接口返回 HTTP {status}")));
     }
@@ -360,42 +394,48 @@ async fn post_huya(
     url: &str,
     body: &Value,
     cookie: &str,
+    replay: bool,
 ) -> Result<(BTreeMap<String, String>, Value), AppError> {
-    let resp = hy_client()
+    let request = crate::platform::http::client()
         .post(url)
         .headers(base_headers())
         .header(reqwest::header::COOKIE, cookie)
-        .json(body)
-        .send()
-        .await
-        .map_err(|err| {
-            tracing::warn!(error = %safe_http_error(err), "请求虎牙接口失败");
-            upstream("虎牙接口暂时不可用，请稍后重试")
-        })?;
+        .json(body);
+    let resp = execute_huya(request, replay).await.inspect_err(|err| {
+        tracing::warn!(
+            platform = "huya",
+            code = err.code(),
+            error = %crate::account::safe_error_text(err),
+            "请求虎牙接口失败"
+        );
+    })?;
     let mut jar = BTreeMap::new();
     absorb_cookies(resp.headers(), &mut jar);
-    let value = response_json(resp).await?;
+    let value = response_json(resp, url).await?;
     Ok((jar, value))
 }
 
 async fn get_huya(
     url: &str,
     cookie: &str,
+    replay: bool,
 ) -> Result<(BTreeMap<String, String>, String, StatusCode), AppError> {
-    let resp = hy_client()
+    let request = crate::platform::http::client()
         .get(url)
         .headers(base_headers())
-        .header(reqwest::header::COOKIE, cookie)
-        .send()
-        .await
-        .map_err(|err| {
-            tracing::warn!(error = %safe_http_error(err), "请求虎牙接口失败");
-            upstream("虎牙接口暂时不可用，请稍后重试")
-        })?;
+        .header(reqwest::header::COOKIE, cookie);
+    let resp = execute_huya(request, replay).await.inspect_err(|err| {
+        tracing::warn!(
+            platform = "huya",
+            code = err.code(),
+            error = %crate::account::safe_error_text(err),
+            "请求虎牙接口失败"
+        );
+    })?;
     let status = resp.status();
     let mut jar = BTreeMap::new();
     absorb_cookies(resp.headers(), &mut jar);
-    let bytes = read_body_limited(resp, "虎牙响应").await?;
+    let bytes = read_body_limited(resp, url, "虎牙响应").await?;
     let text = String::from_utf8(bytes).map_err(|_| upstream("虎牙接口响应不是有效 UTF-8"))?;
     Ok((jar, text, status))
 }
@@ -413,7 +453,8 @@ async fn fetch_qr_id(
             "page": page_encode(MAIN_REFERER),
         }),
     );
-    let (extra, value) = post_huya(&format!("{QR_API}/getQrId"), &body, &jar_cookie(jar)).await?;
+    let (extra, value) =
+        post_huya(&format!("{QR_API}/getQrId"), &body, &jar_cookie(jar), true).await?;
     if return_code(&value) != 0 {
         return Err(upstream(format!(
             "生成虎牙二维码失败：{}",
@@ -429,18 +470,20 @@ async fn fetch_qr_id(
 
 async fn fetch_qr_png(qr_id: &str, jar: &BTreeMap<String, String>) -> Result<Vec<u8>, AppError> {
     let url = format!("{QR_API}/getQrImg?k={}&appId={APP_ID}", page_encode(qr_id));
-    let resp = hy_client()
-        .get(url)
+    let request = crate::platform::http::client()
+        .get(&url)
         .headers(base_headers())
-        .header(reqwest::header::COOKIE, jar_cookie(jar))
-        .send()
-        .await
-        .map_err(|err| {
-            tracing::warn!(error = %safe_http_error(err), "下载虎牙二维码失败");
-            upstream("虎牙二维码下载失败，请稍后重试")
-        })?;
+        .header(reqwest::header::COOKIE, jar_cookie(jar));
+    let resp = execute_huya(request, true).await.inspect_err(|err| {
+        tracing::warn!(
+            platform = "huya",
+            code = err.code(),
+            error = %crate::account::safe_error_text(err),
+            "下载虎牙二维码失败"
+        );
+    })?;
     let status = resp.status();
-    let bytes = read_body_limited(resp, "虎牙二维码图片").await?;
+    let bytes = read_body_limited(resp, &url, "虎牙二维码图片").await?;
     if !status.is_success() || bytes.len() < 8 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
         return Err(upstream("虎牙二维码图片格式异常"));
     }
@@ -538,6 +581,7 @@ fn remember_confirmed(qr_id: &str) {
 fn expire_session(qr_id: &str) {
     let mut sessions = lock_sessions();
     sessions.retain(|(key, _)| key != qr_id);
+    forget_pending_login(qr_id);
 }
 
 /// 用户关闭/刷新扫码面板时立即释放内存里的设备 Cookie 与轮询状态。
@@ -567,6 +611,24 @@ pub async fn qr_poll(db: &Db, app: &AppHandle, qr_id: &str) -> Result<QrPoll, Ap
         expire_session(qr_id);
         return Ok(qr_state("expired", "二维码已过期，请刷新", 0));
     }
+    // 已取得登录 Cookie、只差 checkLogin 核实的本次操作：恢复后直接继续核实，
+    // 不重新轮询、不再次提交换票或回调。
+    if let Some(pending_jar) = peek_pending_login(qr_id) {
+        let _confirm = QR_CONFIRM_LOCK.lock().await;
+        if is_confirmed(qr_id) {
+            return Ok(QrPoll {
+                state: "confirmed".into(),
+                message: "虎牙登录成功".into(),
+                expires_in: 0,
+                credential: credential_info(db, "huya"),
+            });
+        }
+        if peek_session(qr_id).is_none() {
+            forget_pending_login(qr_id);
+            return Ok(qr_state("expired", "二维码已取消，请刷新", 0));
+        }
+        return finish_login(db, app, qr_id, pending_jar, "resume").await;
+    }
     let body = request_body(
         &session.jar,
         "70003",
@@ -578,10 +640,12 @@ pub async fn qr_poll(db: &Db, app: &AppHandle, qr_id: &str) -> Result<QrPoll, Ap
             "page": page_encode(MAIN_REFERER),
         }),
     );
+    // 扫码轮询一次一查：禁止透明重放，网络/代理失败保留会话由前端恢复后沿用原码。
     let (extra, value) = post_huya(
         &format!("{QR_API}/tryQrLogin"),
         &body,
         &jar_cookie(&session.jar),
+        false,
     )
     .await?;
     if !extra.is_empty() {
@@ -664,9 +728,27 @@ async fn confirm_login(
         page_encode(&login_time),
         page_encode(&sign)
     );
-    let (extra, _, status) = get_huya(&callback, &jar_cookie(&jar)).await?;
+    // 回调换取登录 Cookie 可能已在平台提交：禁止透明重放，失败后停用本次票据。
+    let (extra, _, status) = match get_huya(&callback, &jar_cookie(&jar), false).await {
+        Ok(value) => value,
+        Err(err) => {
+            expire_session(qr_id);
+            tracing::warn!(
+                platform = "huya",
+                code = err.code(),
+                error = %crate::account::safe_error_text(&err),
+                "虎牙扫码回调中断，本次登录结果不明"
+            );
+            return Ok(qr_state("error", "无法确认本次登录结果，请重新扫码", 0));
+        }
+    };
     if !status.is_success() {
-        return Ok(qr_state("error", "虎牙登录回调失败，请刷新重试", 0));
+        expire_session(qr_id);
+        return Ok(qr_state(
+            "error",
+            "虎牙登录回调失败，无法确认本次登录结果，请重新扫码",
+            0,
+        ));
     }
     for (name, value) in extra {
         jar.insert(name, value);
@@ -703,12 +785,27 @@ async fn finish_login(
     method: &str,
 ) -> Result<QrPoll, AppError> {
     let mut cookie = jar_cookie(&jar);
+    // 已取得的登录 Cookie 先挂到本次二维码操作上：只读 checkLogin 被网络中断时，
+    // 恢复后直接继续核实，绝不重复回调或换票。
+    store_pending_login(qr_id, &jar);
     // 回调链有时要第二次请求才落全 Cookie；给服务端三次机会，避免刚扫码成功就报失败。
     let mut account = None;
     for attempt in 0..3 {
-        let (check, extra) = check_login_with_cookies(&cookie).await?;
+        let (check, extra) = match check_login_with_cookies(&cookie).await {
+            Ok(value) => value,
+            Err(err) => {
+                tracing::warn!(
+                    platform = "huya",
+                    code = err.code(),
+                    error = %crate::account::safe_error_text(&err),
+                    "虎牙扫码登录态核实被网络中断，保留待核实凭据"
+                );
+                return Err(err);
+            }
+        };
         if merge_cookie_jar(&mut jar, extra) {
             cookie = jar_cookie(&jar);
+            store_pending_login(qr_id, &jar);
         }
         match check {
             Check::LoggedIn(found) => {
@@ -721,15 +818,13 @@ async fn finish_login(
                 }
             }
             Check::Transient => {
-                return Ok(qr_state(
-                    "error",
-                    "虎牙登录态校验暂时失败，请稍后刷新重试",
-                    0,
-                ));
+                expire_session(qr_id);
+                return Ok(qr_state("error", "无法确认本次登录结果，请重新扫码", 0));
             }
         }
     }
     let Some(account) = account else {
+        expire_session(qr_id);
         return Ok(qr_state(
             "error",
             "虎牙登录成功，但没有拿到完整登录 Cookie，请刷新重试",
@@ -744,15 +839,29 @@ async fn finish_login(
     let _guard = crate::account::credential_write_guard();
     let active_generation = QR_GENERATION.load(Ordering::SeqCst);
     if !peek_session(qr_id).is_some_and(|session| session.generation == active_generation) {
+        forget_pending_login(qr_id);
         return Ok(qr_state("expired", "二维码已取消，请刷新", 0));
     }
-    let row = crate::account::store_account_locked(
+    let row = match crate::account::store_account_locked(
         db,
         "huya",
         &cookie,
         &account,
         login_secret(&cookie).as_ref(),
-    )?;
+    ) {
+        Ok(row) => row,
+        Err(err) => {
+            expire_session(qr_id);
+            return Ok(qr_state(
+                "error",
+                format!(
+                    "保存登录状态失败：{}",
+                    crate::account::safe_error_text(&err)
+                ),
+                0,
+            ));
+        }
+    };
     remember_confirmed(qr_id);
     expire_session(qr_id);
     // 新账号使用自己的复验窗口，不能沿用上一个账号的 6 小时计时。
@@ -822,7 +931,8 @@ async fn check_login_with_cookies(
     cookie: &str,
 ) -> Result<(Check, BTreeMap<String, String>), AppError> {
     let url = format!("{CHECK_LOGIN}&callback=cb");
-    let (jar, body, status) = get_huya(&url, cookie).await?;
+    // checkLogin 是只读核验：显式使用调用方 Cookie 快照，可安全换线一次。
+    let (jar, body, status) = get_huya(&url, cookie, true).await?;
     let check = if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
         Check::LoggedOut
     } else if !status.is_success() {
@@ -882,6 +992,7 @@ fn merge_cookie_jar(jar: &mut BTreeMap<String, String>, extra: BTreeMap<String, 
 enum RefreshFailure {
     Invalid,
     Transient,
+    ProxyBlocked(AppError),
 }
 
 fn classify_return(value: &Value) -> Result<(), RefreshFailure> {
@@ -906,9 +1017,15 @@ async fn cred_login(
         "sdid": sdid,
         "data": { "page": page_encode(MAIN_REFERER) },
     });
-    let (jar, value) = post_huya(&format!("{LOGIN_API}/credLogin"), &body, cookie)
-        .await
-        .map_err(|_| RefreshFailure::Transient)?;
+    // 换票请求禁止透明重放；代理阻断保留结构化错误，由外层暂停等待恢复。
+    let (jar, value) =
+        match post_huya(&format!("{LOGIN_API}/credLogin"), &body, cookie, false).await {
+            Ok(value) => value,
+            Err(err) if crate::account::error_is_proxy_blocked(&err) => {
+                return Err(RefreshFailure::ProxyBlocked(err));
+            }
+            Err(_) => return Err(RefreshFailure::Transient),
+        };
     classify_return(&value)?;
     Ok((jar, value))
 }
@@ -928,9 +1045,15 @@ async fn cookie_exchange(
         "sdid": sdid,
         "data": { "page": page_encode(MAIN_REFERER) },
     });
-    let (jar, value) = post_huya(&format!("{LOGIN_API}/cookieExchange"), &body, cookie)
-        .await
-        .map_err(|_| RefreshFailure::Transient)?;
+    // 换票请求禁止透明重放；代理阻断保留结构化错误，由外层暂停等待恢复。
+    let (jar, value) =
+        match post_huya(&format!("{LOGIN_API}/cookieExchange"), &body, cookie, false).await {
+            Ok(value) => value,
+            Err(err) if crate::account::error_is_proxy_blocked(&err) => {
+                return Err(RefreshFailure::ProxyBlocked(err));
+            }
+            Err(_) => return Err(RefreshFailure::Transient),
+        };
     classify_return(&value)?;
     let write_flag = value_bool(data_of(&value), "writeCookieFlag");
     Ok((jar, value, write_flag))
@@ -955,6 +1078,7 @@ pub(crate) async fn prepare_cookie(cookie: &str) -> Result<(Account, String), Ap
             Err(RefreshFailure::Transient) => {
                 return Err(upstream("虎牙接口暂时不可用，无法校验 Cookie"));
             }
+            Err(RefreshFailure::ProxyBlocked(err)) => return Err(err),
         }
     }
     loop {
@@ -980,6 +1104,7 @@ pub(crate) async fn prepare_cookie(cookie: &str) -> Result<(Account, String), Ap
                     Err(RefreshFailure::Transient) => {
                         return Err(upstream("虎牙接口暂时不可用，无法校验 Cookie"));
                     }
+                    Err(RefreshFailure::ProxyBlocked(err)) => return Err(err),
                 }
             }
             Check::LoggedOut => return Err(user("虎牙 Cookie 已失效或未登录")),
@@ -1045,6 +1170,7 @@ fn notify_expired(app: &AppHandle, account_name: &str) {
         host_name: account_name.to_string(),
         detail: Some("huya".into()),
         suppress: false,
+        ..Default::default()
     };
     if let Err(err) = app.emit(crate::recorder::EVENT_APP_NOTICE, notice) {
         tracing::warn!(error = %err, "虎牙登录失效通知发送失败");
@@ -1102,19 +1228,20 @@ fn silent_refresh_outcome(outcome: &RefreshOutcome) -> SilentRefreshOutcome {
     }
 }
 
-async fn refresh_once(db: &Db, app: &AppHandle, force: bool) -> RefreshOutcome {
+/// 返回 Err 仅表示被代理阻断且未写任何失败状态；恢复后由维护循环合并补查一次。
+async fn refresh_once(db: &Db, app: &AppHandle, force: bool) -> Result<RefreshOutcome, AppError> {
     let Some(row) = db
         .credentials()
         .ok()
         .and_then(|rows| rows.into_iter().find(|row| row.platform == "huya"))
     else {
-        return RefreshOutcome::NoCredential;
+        return Ok(RefreshOutcome::NoCredential);
     };
     let Some(secret) = db.credential_secret("huya").ok().flatten() else {
-        return RefreshOutcome::NotRefreshable;
+        return Ok(RefreshOutcome::NotRefreshable);
     };
     if secret.refresh_token.trim().is_empty() {
-        return RefreshOutcome::NotRefreshable;
+        return Ok(RefreshOutcome::NotRefreshable);
     }
     let before = crate::account::load_refresh_status(db, "huya");
     if !refresh_due(
@@ -1124,7 +1251,7 @@ async fn refresh_once(db: &Db, app: &AppHandle, force: bool) -> RefreshOutcome {
         row.updated_at,
         now_ts(),
     ) {
-        return RefreshOutcome::Fresh;
+        return Ok(RefreshOutcome::Fresh);
     }
 
     let _guard = REFRESH_LOCK.lock().await;
@@ -1134,14 +1261,14 @@ async fn refresh_once(db: &Db, app: &AppHandle, force: bool) -> RefreshOutcome {
         .ok()
         .and_then(|rows| rows.into_iter().find(|row| row.platform == "huya"))
     else {
-        return RefreshOutcome::NoCredential;
+        return Ok(RefreshOutcome::NoCredential);
     };
     let Some(secret) = db.credential_secret("huya").ok().flatten() else {
-        return RefreshOutcome::NotRefreshable;
+        return Ok(RefreshOutcome::NotRefreshable);
     };
     let udb_cred = secret.refresh_token;
     if udb_cred.trim().is_empty() {
-        return RefreshOutcome::NotRefreshable;
+        return Ok(RefreshOutcome::NotRefreshable);
     }
     let before = crate::account::load_refresh_status(db, "huya");
     if !refresh_due(
@@ -1151,7 +1278,7 @@ async fn refresh_once(db: &Db, app: &AppHandle, force: bool) -> RefreshOutcome {
         row.updated_at,
         now_ts(),
     ) {
-        return RefreshOutcome::Fresh;
+        return Ok(RefreshOutcome::Fresh);
     }
     let sdid = if secret.device_id.trim().is_empty() {
         sdid_of(&row.cookie)
@@ -1196,6 +1323,14 @@ async fn refresh_once(db: &Db, app: &AppHandle, force: bool) -> RefreshOutcome {
         Err(RefreshFailure::Transient) => {
             tracing::warn!("虎牙 cookieExchange 临时失败，尝试 credLogin");
         }
+        Err(RefreshFailure::ProxyBlocked(err)) => {
+            tracing::warn!(
+                platform = "huya",
+                code = err.code(),
+                "虎牙 cookieExchange 被代理阻断，保留原状态等待恢复"
+            );
+            return Err(err);
+        }
     }
 
     // exchange 即使返回 0 也可能只是「没登录」；只有 checkLogin 才算数。
@@ -1209,19 +1344,34 @@ async fn refresh_once(db: &Db, app: &AppHandle, force: bool) -> RefreshOutcome {
                 Check::LoggedIn(found) => account = Some(found),
                 Check::LoggedOut => {}
                 Check::Transient => {
-                    return record_transient(
+                    return Ok(record_transient(
                         db,
                         &row,
                         &before,
                         "虎牙登录态校验暂时失败，稍后自动重试",
                     )
-                    .await;
+                    .await);
                 }
             }
         }
-        Err(_) => {
-            return record_transient(db, &row, &before, "虎牙登录态校验暂时失败，稍后自动重试")
-                .await;
+        Err(err) if crate::account::error_is_proxy_blocked(&err) => {
+            tracing::warn!(
+                platform = "huya",
+                code = err.code(),
+                "虎牙登录态校验被代理阻断，保留原状态等待恢复"
+            );
+            return Err(err);
+        }
+        Err(err) => {
+            tracing::warn!(
+                platform = "huya",
+                code = err.code(),
+                error = %crate::account::safe_error_text(&err),
+                "虎牙登录态校验请求中断，记录临时失败"
+            );
+            return Ok(
+                record_transient(db, &row, &before, "虎牙登录态校验暂时失败，稍后自动重试").await,
+            );
         }
     }
 
@@ -1248,30 +1398,54 @@ async fn refresh_once(db: &Db, app: &AppHandle, force: bool) -> RefreshOutcome {
                             Check::LoggedIn(found) => account = Some(found),
                             Check::LoggedOut => {}
                             Check::Transient => {
-                                return record_transient(
+                                return Ok(record_transient(
                                     db,
                                     &row,
                                     &before,
                                     "虎牙登录态校验暂时失败，稍后自动重试",
                                 )
-                                .await;
+                                .await);
                             }
                         }
                     }
-                    Err(_) => {
-                        return record_transient(
+                    Err(err) if crate::account::error_is_proxy_blocked(&err) => {
+                        tracing::warn!(
+                            platform = "huya",
+                            code = err.code(),
+                            "虎牙 credLogin 后校验被代理阻断，保留原状态等待恢复"
+                        );
+                        return Err(err);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            platform = "huya",
+                            code = err.code(),
+                            error = %crate::account::safe_error_text(&err),
+                            "虎牙 credLogin 后校验请求中断，记录临时失败"
+                        );
+                        return Ok(record_transient(
                             db,
                             &row,
                             &before,
                             "虎牙登录态校验暂时失败，稍后自动重试",
                         )
-                        .await;
+                        .await);
                     }
                 }
             }
             Err(RefreshFailure::Invalid) => {}
             Err(RefreshFailure::Transient) => {
-                return record_transient(db, &row, &before, "虎牙续期临时失败，稍后自动重试").await;
+                return Ok(
+                    record_transient(db, &row, &before, "虎牙续期临时失败，稍后自动重试").await,
+                );
+            }
+            Err(RefreshFailure::ProxyBlocked(err)) => {
+                tracing::warn!(
+                    platform = "huya",
+                    code = err.code(),
+                    "虎牙 credLogin 被代理阻断，保留原状态等待恢复"
+                );
+                return Err(err);
             }
         }
     }
@@ -1281,7 +1455,7 @@ async fn refresh_once(db: &Db, app: &AppHandle, force: bool) -> RefreshOutcome {
         if !cookie_is_current(&row) {
             drop(guard);
             tracing::info!("虎牙续期失败期间 Cookie 已更新，丢弃本次结果");
-            return RefreshOutcome::Discarded;
+            return Ok(RefreshOutcome::Discarded);
         }
         let status = RefreshStatus {
             checked_at: now_ts(),
@@ -1293,7 +1467,7 @@ async fn refresh_once(db: &Db, app: &AppHandle, force: bool) -> RefreshOutcome {
         write_status(db, &status);
         mark_expired_locked(db, app, &row);
         drop(guard);
-        return RefreshOutcome::Invalid;
+        return Ok(RefreshOutcome::Invalid);
     };
 
     let changed = merged != row.cookie;
@@ -1304,7 +1478,7 @@ async fn refresh_once(db: &Db, app: &AppHandle, force: bool) -> RefreshOutcome {
         let _guard = crate::account::credential_write_guard();
         if !cookie_is_current(&row) {
             tracing::info!("虎牙续期期间 Cookie 已更新，丢弃本轮结果");
-            return RefreshOutcome::Discarded;
+            return Ok(RefreshOutcome::Discarded);
         }
         let updated = CredentialRow {
             cookie: merged.clone(),
@@ -1320,7 +1494,7 @@ async fn refresh_once(db: &Db, app: &AppHandle, force: bool) -> RefreshOutcome {
         }
         if let Err(err) = db.save_login(&updated, secret.as_ref()) {
             tracing::warn!(error = %err, "保存虎牙续期 Cookie 失败");
-            return RefreshOutcome::Transient;
+            return Ok(RefreshOutcome::Transient);
         }
         crate::credential::set("huya", &merged);
         crate::credential::set_status("huya", "ok");
@@ -1352,7 +1526,7 @@ async fn refresh_once(db: &Db, app: &AppHandle, force: bool) -> RefreshOutcome {
         let _guard = crate::account::credential_write_guard();
         if crate::credential::get("huya").as_deref() != Some(merged.as_str()) {
             tracing::info!("虎牙写续期状态前发现 Cookie 已更新，丢弃本次结果");
-            return RefreshOutcome::Discarded;
+            return Ok(RefreshOutcome::Discarded);
         }
         write_status(db, &status);
     }
@@ -1376,9 +1550,9 @@ async fn refresh_once(db: &Db, app: &AppHandle, force: bool) -> RefreshOutcome {
         }
     }
     if changed || rotated {
-        RefreshOutcome::Refreshed
+        Ok(RefreshOutcome::Refreshed)
     } else {
-        RefreshOutcome::Fresh
+        Ok(RefreshOutcome::Fresh)
     }
 }
 
@@ -1406,7 +1580,7 @@ async fn record_transient(
 
 /// 设置页「立即检查」：强制走一遍续期链路；手动 Cookie（无 udb_cred）执行一次真实登录态复验。
 pub async fn refresh_now(db: &Db, app: &AppHandle) -> Result<RefreshStatus, AppError> {
-    let outcome = refresh_once(db, app, true).await;
+    let outcome = refresh_once(db, app, true).await?;
     match outcome {
         RefreshOutcome::NoCredential => Err(user("尚未登录虎牙")),
         RefreshOutcome::NotRefreshable => {
@@ -1415,7 +1589,7 @@ pub async fn refresh_now(db: &Db, app: &AppHandle) -> Result<RefreshStatus, AppE
                 .ok()
                 .and_then(|rows| rows.into_iter().find(|row| row.platform == "huya"))
                 .map(|row| row.cookie);
-            revalidate_inner(db, app, true).await;
+            revalidate_inner(db, app, true).await?;
             let status = crate::account::load_refresh_status(db, "huya");
             if status.checked_at > 0 && status.outcome != "never" {
                 Ok(status)
@@ -1450,9 +1624,30 @@ pub async fn maintenance_loop(db: std::sync::Arc<Db>, app: AppHandle) {
     tokio::time::sleep(Duration::from_secs(5)).await;
     loop {
         // 先复验再续期：复验内置 6 小时节流与 10 分钟瞬态重试，失效且有长期 udb_cred 时
-        // 会立刻触发强制恢复；后续 refresh_once 按 last_refreshed_at 判断 20 分钟窗口。
+        // 会立刻触发强制恢复；复验若因代理阻断会等待恢复并合并补查一次。后续 refresh_once
+        // 按 last_refreshed_at 判断 20 分钟窗口。
         revalidate(&db, &app).await;
-        let outcome = refresh_once(&db, &app, false).await;
+        let outcome = match refresh_once(&db, &app, false).await {
+            Ok(outcome) => outcome,
+            Err(err) if crate::account::error_is_proxy_blocked(&err) => {
+                tracing::warn!(
+                    platform = "huya",
+                    code = err.code(),
+                    "虎牙续期因代理不可用暂停，等待恢复后合并补查"
+                );
+                crate::account::wait_for_account_route("huya", CHECK_LOGIN).await;
+                continue;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    platform = "huya",
+                    code = err.code(),
+                    error = %crate::account::safe_error_text(&err),
+                    "虎牙续期请求中断，稍后重试"
+                );
+                RefreshOutcome::Transient
+            }
+        };
         let wait = if outcome == RefreshOutcome::NoCredential
             || outcome == RefreshOutcome::NotRefreshable
         {
@@ -1478,24 +1673,46 @@ pub(crate) fn reset_revalidation_clock() {
 /// 每 6 小时独立复验一次。cookieExchange 失败不一定代表登录失效，
 /// 所以用 checkLogin 单独判断，避免把网络问题写成「需要重新登录」。
 async fn revalidate(db: &Db, app: &AppHandle) {
-    revalidate_inner(db, app, false).await;
+    loop {
+        match revalidate_inner(db, app, false).await {
+            Ok(()) => break,
+            Err(err) if crate::account::error_is_proxy_blocked(&err) => {
+                tracing::warn!(
+                    platform = "huya",
+                    code = err.code(),
+                    "虎牙登录态复验因代理不可用暂停，等待恢复后合并补查"
+                );
+                crate::account::wait_for_account_route("huya", CHECK_LOGIN).await;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    platform = "huya",
+                    code = err.code(),
+                    error = %crate::account::safe_error_text(&err),
+                    "虎牙登录态复验请求中断，保留原状态"
+                );
+                break;
+            }
+        }
+    }
 }
 
-async fn revalidate_inner(db: &Db, app: &AppHandle, force: bool) {
+/// 返回 Err 仅表示代理阻断且未写入失败状态，恢复后由外层合并补查。
+async fn revalidate_inner(db: &Db, app: &AppHandle, force: bool) -> Result<(), AppError> {
     let Some(row) = db
         .credentials()
         .ok()
         .and_then(|rows| rows.into_iter().find(|row| row.platform == "huya"))
     else {
-        return;
+        return Ok(());
     };
     if !force && !has_login_cookie(&row.cookie) {
-        return;
+        return Ok(());
     }
     let now = now_ts();
     let last = REVALIDATED_AT.load(Ordering::Relaxed);
     if !force && last > 0 && now - last < REVALIDATE_EVERY {
-        return;
+        return Ok(());
     }
     REVALIDATED_AT.store(now, Ordering::Relaxed);
     match check_login(&row.cookie).await {
@@ -1503,7 +1720,7 @@ async fn revalidate_inner(db: &Db, app: &AppHandle, force: bool) {
             let guard = crate::account::credential_write_guard();
             if !cookie_is_current(&row) {
                 drop(guard);
-                return;
+                return Ok(());
             }
             let recovered = row.status == "expired";
             if recovered {
@@ -1564,12 +1781,28 @@ async fn revalidate_inner(db: &Db, app: &AppHandle, force: bool) {
                         let guard = crate::account::credential_write_guard();
                         if !cookie_is_current(&row) {
                             drop(guard);
-                            return;
+                            return Ok(());
                         }
                     }
                     // 仍有长期 udb_cred 时先静默续期，不先标 expired、不发失效通知；
                     // 只有续期明确返回 Invalid 时 refresh_once 才会标记过期并告警一次。
-                    let outcome = refresh_once(db, app, true).await;
+                    let outcome = match refresh_once(db, app, true).await {
+                        Ok(outcome) => outcome,
+                        Err(err) if crate::account::error_is_proxy_blocked(&err) => {
+                            // 尚未完成续期/核实：恢复旧复验窗口，恢复后合并补查，不误标过期。
+                            REVALIDATED_AT.store(last, Ordering::Relaxed);
+                            return Err(err);
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                platform = "huya",
+                                code = err.code(),
+                                error = %crate::account::safe_error_text(&err),
+                                "虎牙静默续期请求中断，保留原状态"
+                            );
+                            return Ok(());
+                        }
+                    };
                     match silent_refresh_outcome(&outcome) {
                         SilentRefreshOutcome::KeptOk => tracing::info!(
                             platform = "huya",
@@ -1588,7 +1821,7 @@ async fn revalidate_inner(db: &Db, app: &AppHandle, force: bool) {
                     let guard = crate::account::credential_write_guard();
                     if !cookie_is_current(&row) {
                         drop(guard);
-                        return;
+                        return Ok(());
                     }
                     mark_expired_locked(db, app, &row);
                     let status = RefreshStatus {
@@ -1603,12 +1836,32 @@ async fn revalidate_inner(db: &Db, app: &AppHandle, force: bool) {
                 }
             }
         }
-        Ok(Check::Transient) | Err(_) => {
+        Ok(Check::Transient) => {
             // 瞬态网络失败不锁死整整 6 小时：回退到 10 分钟后重试。
             let retry_clock = now.saturating_sub(REVALIDATE_EVERY.saturating_sub(600));
             REVALIDATED_AT.store(retry_clock, Ordering::Relaxed);
         }
+        Err(err) if crate::account::error_is_proxy_blocked(&err) => {
+            REVALIDATED_AT.store(last, Ordering::Relaxed);
+            tracing::warn!(
+                platform = "huya",
+                code = err.code(),
+                "虎牙登录态复验被代理阻断，保留原状态等待恢复"
+            );
+            return Err(err);
+        }
+        Err(err) => {
+            tracing::warn!(
+                platform = "huya",
+                code = err.code(),
+                error = %crate::account::safe_error_text(&err),
+                "虎牙登录态复验请求中断，保留原状态"
+            );
+            let retry_clock = now.saturating_sub(REVALIDATE_EVERY.saturating_sub(600));
+            REVALIDATED_AT.store(retry_clock, Ordering::Relaxed);
+        }
     }
+    Ok(())
 }
 
 /// 登录确认后给命令层用：把刚写入的账号信息转成界面条目。
@@ -1869,6 +2122,66 @@ mod tests {
         assert!(!encoded.contains('+'));
         assert!(!encoded.contains('/'));
         assert!(!encoded.contains('='));
+    }
+
+    #[test]
+    fn pending_login_resumes_without_repeating_callback_and_is_cleared_on_cancel() {
+        let qr_id = "unit-pending-login-resume";
+        let mut jar = new_device_jar();
+        jar.insert("udb_uid".into(), "42".into());
+        jar.insert("udb_biztoken".into(), "token".into());
+        store_pending_login(qr_id, &jar);
+        assert_eq!(
+            peek_pending_login(qr_id).and_then(|saved| saved.get("udb_uid").cloned()),
+            Some("42".into())
+        );
+        {
+            let mut sessions = lock_sessions();
+            sessions.push((
+                qr_id.to_string(),
+                QrSession {
+                    jar: new_device_jar(),
+                    created_at: now_ts(),
+                    generation: QR_GENERATION.load(Ordering::Acquire),
+                },
+            ));
+        }
+        qr_cancel(qr_id);
+        assert!(peek_pending_login(qr_id).is_none());
+        assert!(peek_session(qr_id).is_none());
+    }
+
+    #[test]
+    fn huya_network_keeps_five_hop_policy_and_explicit_cookie_headers() {
+        let source = include_str!("huya_auth.rs");
+        let production = source.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let compact: String = production
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        assert!(
+            !production.contains(".send()"),
+            "虎牙账号请求必须统一走 P2H execute"
+        );
+        assert!(!production.contains("hy_client"));
+        assert!(compact.contains("http::execute(\"huya\",Purpose::Account"));
+        let execute_block = production
+            .split("async fn execute_huya")
+            .nth(1)
+            .unwrap()
+            .split("fn base_headers")
+            .next()
+            .unwrap();
+        assert!(execute_block.contains("5,"), "虎牙认证最多 5 跳");
+        assert!(
+            compact.contains("post_huya(&format!(\"{LOGIN_API}/credLogin\"),&body,cookie,false)")
+        );
+        assert!(compact
+            .contains("post_huya(&format!(\"{LOGIN_API}/cookieExchange\"),&body,cookie,false)"));
+        assert!(compact.contains("get_huya(&callback,&jar_cookie(&jar),false)"));
+        assert!(compact.contains(
+            "post_huya(&format!(\"{QR_API}/tryQrLogin\"),&body,&jar_cookie(&session.jar),false"
+        ));
     }
 
     #[test]

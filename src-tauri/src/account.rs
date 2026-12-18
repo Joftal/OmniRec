@@ -21,6 +21,7 @@ use crate::credential;
 use crate::db::{now_ts, CredentialRefreshRow, CredentialRow, Db};
 use crate::error::AppError;
 use crate::platform::{http, PlatformError};
+use crate::proxy::Purpose;
 
 const PASSPORT: &str = "https://passport.bilibili.com";
 const API: &str = "https://api.bilibili.com";
@@ -53,6 +54,50 @@ pub(crate) fn credential_write_guard() -> std::sync::MutexGuard<'static, ()> {
     CREDENTIAL_WRITE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 代理阻断类错误只携带稳定错误码，日志里不得再拼接目标地址或代理地址。
+pub(crate) fn error_is_proxy_blocked(err: &AppError) -> bool {
+    matches!(err, AppError::Platform { code, .. } if code.starts_with("proxy_"))
+}
+
+pub(crate) fn safe_error_text(err: &AppError) -> String {
+    if error_is_proxy_blocked(err) {
+        err.code().to_string()
+    } else {
+        short_error(&err.to_string())
+    }
+}
+
+/// 代理阻断期间不消费业务退避：等对应平台的账号路线恢复后只做一次合并补查。
+pub(crate) async fn wait_for_account_route(platform: &str, url: &str) {
+    let manager = crate::proxy::manager();
+    let target = url::Url::parse(url)
+        .ok()
+        .and_then(|parsed| crate::proxy::Target::from_url(&parsed));
+    let mut runtime = manager.subscribe();
+    let _ = runtime.borrow_and_update();
+    loop {
+        if manager
+            .route(platform, Purpose::Account, target.as_ref())
+            .is_ok()
+        {
+            // 路线已可用时再确认一次，避免运行状态尚未发布完成导致空转。
+            tokio::select! {
+                _ = runtime.changed() => {}
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+            }
+            if manager
+                .route(platform, Purpose::Account, target.as_ref())
+                .is_ok()
+            {
+                return;
+            }
+        }
+        if runtime.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 /// 在持有 `credential_write_guard()` 时把凭据从 ok 翻成 expired。
@@ -341,9 +386,11 @@ pub async fn bilibili_qr_start() -> Result<QrTicket, AppError> {
     let generation = qr_operation().replace();
     tracing::info!(platform = "bilibili", "开始获取登录二维码");
     let url = format!("{PASSPORT}/x/passport-login/web/qrcode/generate?source=main-fe-header");
-    let envelope: Envelope<QrData> = http::get_json_anon(&url, REFERER, &[])
-        .await
-        .map_err(AppError::from)?;
+    // 扫码开始尚未提交账号数据：代理不可用时允许安全换线一次。
+    let envelope: Envelope<QrData> =
+        http::get_json_anon("bilibili", Purpose::Account, &url, REFERER, &[])
+            .await
+            .map_err(AppError::from)?;
     let data = match (envelope.code, envelope.data) {
         (0, Some(data)) => data,
         (code, _) => {
@@ -431,8 +478,9 @@ pub async fn bilibili_qr_poll(db: &Db, qrcode_key: &str) -> Result<QrPoll, AppEr
         return Ok(qr_expired());
     }
     let url = qr_poll_url(key)?;
+    // 扫码轮询绑定本次 qrcode_key：禁止透明重放，失败后由上层在恢复时沿用原码再查。
     let fetched: http::FetchedWithHeaders<Envelope<PollData>> =
-        http::get_json_with_headers_anon(&url, REFERER, &[])
+        http::get_json_with_headers_anon("bilibili", Purpose::Account, &url, REFERER, &[])
             .await
             .map_err(AppError::from)?;
 
@@ -531,8 +579,30 @@ pub async fn bilibili_qr_poll(db: &Db, qrcode_key: &str) -> Result<QrPoll, AppEr
         );
         let account = match bilibili_nav(&merged).await {
             Ok(account) => account,
+            Err(err) if error_is_proxy_blocked(&err) => {
+                // 已扫确认只差只读 nav 核实：保留本次操作，恢复后继续查询，不误判过期。
+                tracing::warn!(
+                    platform = "bilibili",
+                    code = err.code(),
+                    "扫码确认后校验被代理阻断，保留本次二维码待恢复"
+                );
+                return Err(err);
+            }
+            Err(err) if err.code() == "network" => {
+                tracing::warn!(
+                    platform = "bilibili",
+                    code = err.code(),
+                    "扫码确认后校验网络中断，保留本次二维码待重试"
+                );
+                return Err(err);
+            }
             Err(err) => {
-                tracing::warn!(platform = "bilibili", error = %err, "扫码成功但账号校验失败");
+                tracing::warn!(
+                    platform = "bilibili",
+                    error = %safe_error_text(&err),
+                    "扫码成功但账号校验失败"
+                );
+                qr_operation().cancel(key);
                 return Ok(qr_error(format!("登录校验失败：{err}")));
             }
         };
@@ -545,8 +615,15 @@ pub async fn bilibili_qr_poll(db: &Db, qrcode_key: &str) -> Result<QrPoll, AppEr
                 Ok(Some(row)) => row,
                 Ok(None) => return Ok(qr_expired()),
                 Err(err) => {
-                    tracing::warn!(platform = "bilibili", error = %err, "扫码成功但保存账号失败");
-                    return Ok(qr_error(format!("保存登录状态失败：{err}")));
+                    tracing::warn!(
+                        platform = "bilibili",
+                        error = %safe_error_text(&err),
+                        "扫码成功但保存账号失败"
+                    );
+                    return Ok(qr_error(format!(
+                        "保存登录状态失败：{}",
+                        safe_error_text(&err)
+                    )));
                 }
             }
         };
@@ -701,6 +778,7 @@ fn notify_credential_expired(app: &tauri::AppHandle, account_name: &str) {
         host_name: account_name.to_string(),
         detail: Some("bilibili".into()),
         suppress: false,
+        ..Default::default()
     };
     if let Err(err) = app.emit(crate::recorder::EVENT_APP_NOTICE, notice) {
         tracing::warn!(platform = "bilibili", error = %err, "账号过期通知发送失败");
@@ -798,14 +876,35 @@ fn write_refresh_result(db: &Db, result: &Result<RefreshOutcome, AppError>) {
             save_refresh_status(db, "bilibili", &status);
         }
         Err(err) => {
+            if error_is_proxy_blocked(err) {
+                // 仅因代理阻断未能开始的续期检查不写失败状态，也不推进业务退避；
+                // 恢复后由维护循环合并补查一次。
+                tracing::info!(
+                    platform = "bilibili",
+                    code = err.code(),
+                    "续期检查被代理阻断，保留原续期状态等待恢复"
+                );
+                return;
+            }
             let key_stale = matches!(
                 err,
                 AppError::Platform { code, .. } if *code == "refresh_key_stale"
             );
+            let unconfirmed = matches!(
+                err,
+                AppError::Platform { code, .. } if *code == "refresh_unconfirmed"
+            );
             let status = RefreshStatus {
                 checked_at: now_ts(),
-                outcome: if key_stale { "key_stale" } else { "failed" }.to_string(),
-                message: Some(short_error(&err.to_string())),
+                outcome: if unconfirmed {
+                    "unconfirmed"
+                } else if key_stale {
+                    "key_stale"
+                } else {
+                    "failed"
+                }
+                .to_string(),
+                message: Some(safe_error_text(err)),
                 key_stale,
                 last_refreshed_at: load_refresh_status(db, "bilibili").last_refreshed_at,
             };
@@ -861,10 +960,16 @@ async fn refresh_bilibili_with_tokens(
     let old_jct = old_jct.to_string();
 
     let info_url = format!("{PASSPORT}/x/passport-login/web/cookie/info");
-    let info: Envelope<CookieInfoData> =
-        http::get_json(&info_url, REFERER, &[("Cookie", &original)])
-            .await
-            .map_err(AppError::from)?;
+    // cookie/info 是只读检查：可按预算安全换线；显式携带本次快照 Cookie，避免读错账号。
+    let info: Envelope<CookieInfoData> = http::get_json(
+        "bilibili",
+        Purpose::Account,
+        &info_url,
+        REFERER,
+        &[("Cookie", &original)],
+    )
+    .await
+    .map_err(AppError::from)?;
     let need_refresh = match (info.code, info.data) {
         (0, Some(data)) => data.refresh,
         (-101, _) => {
@@ -899,7 +1004,10 @@ async fn refresh_bilibili_with_tokens(
         .map(str::to_string)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let probe_cookie = credential::merge(&original, &format!("buvid3={buvid3}"));
+    // correspond 只取一次性 refresh_csrf 页面，只读且可安全换线。
     let (html, _) = match http::get_text_preserving_precondition(
+        "bilibili",
+        Purpose::Account,
         &correspond_url,
         REFERER,
         &[("Cookie", &probe_cookie)],
@@ -910,7 +1018,7 @@ async fn refresh_bilibili_with_tokens(
         Err(err) if correspond_key_stale(&err) => {
             tracing::warn!(
                 platform = "bilibili",
-                error = %err,
+                code = err.code(),
                 "续期公钥疑似失效：correspond 页面拒绝请求"
             );
             return Err(AppError::Platform {
@@ -939,8 +1047,12 @@ async fn refresh_bilibili_with_tokens(
         ("refresh_token", old_token.clone()),
         ("source", "main_web".to_string()),
     ];
+    // 换票是一次性提交：底层禁止透明重放。传输失败时只核实当前旧凭据状态，
+    // 不重发换票；无法确认则保留旧凭据并标记待复核。
     let refreshed: http::FetchedWithHeaders<Envelope<RefreshData>> =
-        http::post_form_json_with_headers(
+        match http::post_form_json_with_headers(
+            "bilibili",
+            Purpose::Account,
             &refresh_url,
             REFERER,
             "https://www.bilibili.com",
@@ -948,7 +1060,38 @@ async fn refresh_bilibili_with_tokens(
             &refresh_form,
         )
         .await
-        .map_err(AppError::from)?;
+        {
+            Ok(value) => value,
+            Err(err) => {
+                let app_err = AppError::from(err);
+                if error_is_proxy_blocked(&app_err) || app_err.code() == "network" {
+                    let verification = bilibili_nav(&original).await;
+                    let detail = match &verification {
+                        Ok(account) => format!(
+                            "当前账号 {} 仍可访问，但本次换票是否完成尚未确认，已保留原凭据",
+                            account.name
+                        ),
+                        Err(AppError::User(_)) => {
+                            "当前凭据未能通过只读核验，但本次换票是否完成未知，已保留原凭据"
+                                .to_string()
+                        }
+                        Err(err) => {
+                            format!("只读核实也未完成（{}），已保留原凭据", safe_error_text(err))
+                        }
+                    };
+                    tracing::warn!(
+                        platform = "bilibili",
+                        code = app_err.code(),
+                        "换票请求结果不明，不重发换票，保留当前凭据待复核"
+                    );
+                    return Err(AppError::Platform {
+                        code: "refresh_unconfirmed",
+                        message: format!("{detail}，请稍后重新检查"),
+                    });
+                }
+                return Err(app_err);
+            }
+        };
     if refreshed.data.code != 0 {
         return Err(AppError::Platform {
             code: "platform_upstream",
@@ -1018,6 +1161,8 @@ async fn refresh_bilibili_with_tokens(
     let confirm_form = [("csrf", new_jct), ("refresh_token", old_token.clone())];
     let mut confirm_failed = false;
     match http::post_form_json_with_headers::<Envelope<serde_json::Value>>(
+        "bilibili",
+        Purpose::Account,
         &confirm_url,
         REFERER,
         "https://www.bilibili.com",
@@ -1040,7 +1185,7 @@ async fn refresh_bilibili_with_tokens(
             confirm_failed = true;
             tracing::warn!(
                 platform = "bilibili",
-                error = %err,
+                code = err.code(),
                 "确认续期请求失败，保留已落库的新 Cookie 等下次重试"
             )
         }
@@ -1074,6 +1219,7 @@ async fn refresh_bilibili_with_tokens(
 pub async fn refresh_loop(db: std::sync::Arc<Db>, app: tauri::AppHandle) {
     use rand::RngExt;
 
+    let nav_url = format!("{API}/x/web-interface/nav");
     let mut failures = 0u32;
     loop {
         match refresh_bilibili_cookie(&db, &app).await {
@@ -1083,12 +1229,23 @@ pub async fn refresh_loop(db: std::sync::Arc<Db>, app: tauri::AppHandle) {
                     tracing::info!(platform = "bilibili", "后台续期完成");
                 }
             }
+            Err(err) if error_is_proxy_blocked(&err) => {
+                // 代理阻断不是业务失败：等路线恢复后立即合并补查一次，保留原退避计数。
+                tracing::warn!(
+                    platform = "bilibili",
+                    code = err.code(),
+                    "自动续期因代理不可用暂停，等待恢复后合并补查"
+                );
+                wait_for_account_route("bilibili", &nav_url).await;
+                continue;
+            }
             Err(err) => {
                 failures = failures.saturating_add(1);
                 tracing::warn!(
                     platform = "bilibili",
                     failures,
-                    error = %err,
+                    code = err.code(),
+                    error = %safe_error_text(&err),
                     "自动续期暂时失败，稍后重试"
                 );
             }
@@ -1122,7 +1279,9 @@ pub async fn refresh_now(db: &Db, app: &tauri::AppHandle) -> Result<RefreshStatu
                 .ok()
                 .and_then(|rows| rows.into_iter().find(|r| r.platform == "bilibili"))
                 .map(|row| row.cookie);
-            revalidate(db, app).await;
+            if let Some(err) = revalidate_pass(db, app).await {
+                return Err(err);
+            }
             let row = db
                 .credentials()
                 .ok()
@@ -1172,9 +1331,16 @@ pub async fn refresh_now(db: &Db, app: &tauri::AppHandle) -> Result<RefreshStatu
 /// 用指定 Cookie 查当前身份；未登录时返回中文原因，方便直接展示。
 pub async fn bilibili_nav(cookie: &str) -> Result<Account, AppError> {
     let url = format!("{API}/x/web-interface/nav");
-    let envelope: Envelope<NavData> = http::get_json(&url, REFERER, &[("Cookie", cookie)])
-        .await
-        .map_err(AppError::from)?;
+    // 显式使用调用方给出的 Cookie 快照；只读 nav 可安全换线，网络错误保持结构化向上传递。
+    let envelope: Envelope<NavData> = http::get_json(
+        "bilibili",
+        Purpose::Account,
+        &url,
+        REFERER,
+        &[("Cookie", cookie)],
+    )
+    .await
+    .map_err(AppError::from)?;
     let data = match (envelope.code, envelope.data) {
         (0, Some(data)) if data.is_login => data,
         (code, _) => {
@@ -1326,11 +1492,29 @@ pub(crate) fn clear_platform_stream_cache(app: &tauri::AppHandle, platform: &str
 }
 
 pub async fn revalidate(db: &Db, app: &tauri::AppHandle) {
+    let nav_url = format!("{API}/x/web-interface/nav");
+    loop {
+        match revalidate_pass(db, app).await {
+            None => break,
+            Some(err) => {
+                tracing::warn!(
+                    platform = "bilibili",
+                    code = err.code(),
+                    "登录态复验因代理不可用暂停，等待恢复后合并补查"
+                );
+                wait_for_account_route("bilibili", &nav_url).await;
+            }
+        }
+    }
+}
+
+/// 返回 Some 仅表示被代理阻断、尚未完成任何验证；恢复后由外层合并补查一次。
+async fn revalidate_pass(db: &Db, app: &tauri::AppHandle) -> Option<AppError> {
     let rows = match db.credentials() {
         Ok(rows) => rows,
         Err(err) => {
             tracing::warn!(error = %err, "读取平台凭据失败，跳过登录态复验");
-            return;
+            return None;
         }
     };
     let mut checked = 0usize;
@@ -1388,12 +1572,21 @@ pub async fn revalidate(db: &Db, app: &tauri::AppHandle) {
                 }
             }
             Err(err) => {
+                if error_is_proxy_blocked(&err) {
+                    tracing::warn!(
+                        platform = "bilibili",
+                        code = err.code(),
+                        "B 站登录态复验被代理阻断，保留原状态等待恢复"
+                    );
+                    return Some(err);
+                }
                 let was_ok = row.status == "ok";
                 if was_ok {
                     tracing::warn!(
                         platform = "bilibili",
                         account = %row.account_name,
-                        error = %err,
+                        code = err.code(),
+                        error = %safe_error_text(&err),
                         "B 站登录态复验失败"
                     );
                 } else {
@@ -1402,8 +1595,8 @@ pub async fn revalidate(db: &Db, app: &tauri::AppHandle) {
                     tracing::debug!(
                         platform = "bilibili",
                         account = %row.account_name,
-                        error = %err,
-                        "B 站登录态仍为过期"
+                        code = err.code(),
+                        "B 站登录态仍为过期或复验中断"
                     );
                 }
                 // 网络抖动、平台临时错误不代表 Cookie 失效：保留上次状态，等下一轮。
@@ -1436,6 +1629,7 @@ pub async fn revalidate(db: &Db, app: &tauri::AppHandle) {
     }
     // 复验只改状态，不改 Cookie；这里不要整表重载内存凭据，否则会和用户
     // 同时保存的新 Cookie 抢写，可能把刚保存的凭据冲回旧值。
+    None
 }
 
 #[cfg(test)]
@@ -1780,14 +1974,20 @@ mod tests {
             }
         });
         let url = format!("http://127.0.0.1:{}/correspond/1/ab", addr.port());
-        let err = http::get_text_preserving_precondition(&url, REFERER, &[])
-            .await
-            .expect_err("HTTP 412 应返回错误");
+        let err = http::get_text_preserving_precondition(
+            "bilibili",
+            Purpose::Account,
+            &url,
+            REFERER,
+            &[],
+        )
+        .await
+        .expect_err("HTTP 412 应返回错误");
         assert!(
             correspond_key_stale(&err),
             "correspond 遇到 412 必须识别为 key stale: {err}"
         );
-        let normal = http::get_text(&url, REFERER, &[])
+        let normal = http::get_text("bilibili", Purpose::Account, &url, REFERER, &[])
             .await
             .expect_err("普通请求 HTTP 412 应返回错误");
         assert!(
@@ -1877,21 +2077,17 @@ mod tests {
             "B 站扫码轮询必须走匿名请求"
         );
 
-        let url = "https://passport.bilibili.com/x/passport-login/web/qrcode/generate";
-        let mut anon = http::client().get(url).build().unwrap();
-        http::attach_cookie_header(&mut anon, url, Some("SESSDATA=old-account"), false);
         assert!(
-            anon.headers().get("cookie").is_none(),
-            "匿名扫码请求绝不携带旧账号 SESSDATA"
+            start.contains("http::get_json_anon(\"bilibili\", Purpose::Account"),
+            "B 站扫码生成必须使用新平台与账号用途签名并保持匿名"
         );
-        let mut authed = http::client().get(url).build().unwrap();
-        http::attach_cookie_header(&mut authed, url, Some("SESSDATA=old-account"), true);
-        assert_eq!(
-            authed
-                .headers()
-                .get("cookie")
-                .and_then(|value| value.to_str().ok()),
-            Some("SESSDATA=old-account")
+        assert!(
+            poll.contains("http::get_json_with_headers_anon(\"bilibili\", Purpose::Account"),
+            "B 站扫码轮询必须使用新签名并保持匿名、禁止透明重放"
+        );
+        assert!(
+            !start.contains("http::get_json(") && !poll.contains("http::get_json_with_headers("),
+            "扫码流程不能改用会注入旧账号 Cookie 的接口"
         );
     }
 
@@ -1908,6 +2104,73 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("omnirec-qr-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         Db::open(&dir.join("qr.db")).unwrap()
+    }
+
+    #[test]
+    fn proxy_blocked_refresh_failure_keeps_previous_status_and_unconfirmed_is_recorded() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Db::open(&root.path().join("omnirec.db")).unwrap();
+        record_refresh_result(&db, &Ok(RefreshOutcome::Fresh));
+        let fresh = load_refresh_status(&db, "bilibili");
+        assert_eq!(fresh.outcome, "fresh");
+
+        let blocked = AppError::Platform {
+            code: "proxy_unavailable",
+            message: "proxy blocked".into(),
+        };
+        assert!(error_is_proxy_blocked(&blocked));
+        assert_eq!(safe_error_text(&blocked), "proxy_unavailable");
+        record_refresh_result(&db, &Err(blocked));
+        let kept = load_refresh_status(&db, "bilibili");
+        assert_eq!(kept.outcome, "fresh", "代理阻断不得写成续期失败");
+        assert_eq!(kept.checked_at, fresh.checked_at);
+        assert_eq!(kept.message, fresh.message);
+
+        let unconfirmed = AppError::Platform {
+            code: "refresh_unconfirmed",
+            message: "本次换票结果未确认".into(),
+        };
+        assert!(!error_is_proxy_blocked(&unconfirmed));
+        record_refresh_result(&db, &Err(unconfirmed));
+        let pending = load_refresh_status(&db, "bilibili");
+        assert_eq!(pending.outcome, "unconfirmed");
+        assert!(!pending.key_stale);
+        assert!(pending
+            .message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("未确认"));
+        assert!(!error_is_proxy_blocked(&AppError::User("网络失败".into())));
+    }
+
+    #[test]
+    fn account_network_uses_proxy_aware_execution_without_private_clients() {
+        let source = include_str!("account.rs");
+        let production = source.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let compact: String = production
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        assert!(
+            !production.contains(".send()"),
+            "账号模块不得绕过 统一 HTTP 请求入口 直接发送请求"
+        );
+        assert!(
+            !production.contains("reqwest::Client::builder"),
+            "账号模块不得自建独立 HTTP 客户端"
+        );
+        assert!(compact.contains("http::get_json(\"bilibili\",Purpose::Account"));
+        assert!(compact.contains("http::get_json_anon(\"bilibili\",Purpose::Account"));
+        assert!(compact.contains("http::get_json_with_headers_anon(\"bilibili\",Purpose::Account"));
+        assert!(compact
+            .contains("http::get_text_preserving_precondition(\"bilibili\",Purpose::Account"));
+        assert!(compact.contains("http::post_form_json_with_headers(\"bilibili\",Purpose::Account"));
+        assert!(
+            production.matches("\"Cookie\"").count() >= 3,
+            "认证/续期请求必须保留各自的显式 Cookie 头"
+        );
+        assert!(compact.contains("post_form_json_with_headers(\"bilibili\",Purpose::Account,&refresh_url,REFERER,\"https://www.bilibili.com\",&probe_cookie"));
+        assert!(compact.contains("post_form_json_with_headers::<Envelope<serde_json::Value>>(\"bilibili\",Purpose::Account,&confirm_url,REFERER,\"https://www.bilibili.com\",&merged"));
     }
 
     #[test]

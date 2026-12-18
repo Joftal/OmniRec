@@ -1,10 +1,17 @@
-//! 共享 HTTP 客户端：统一 UA、超时、gzip，并保留后续接 Cookie/代理的位置。
+//! 共享 HTTP 客户端：统一 UA、超时、gzip，并在每次请求前交给代理管理器选路。
+//!
+//! `client()` 只用来构造 `RequestBuilder`；生产请求统一走 [`execute`]，
+//! 由它按平台、用途、实际出口与端点复用连接池，逐跳校验目标并处理跳转。
 
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 
 use crate::platform::PlatformError;
+use crate::proxy::{Blocked, Fault, ProxyManager, Purpose, Route, Target};
 
 /// 平台接口对 UA 比较敏感，统一在这里维护。
 pub const USER_AGENT: &str =
@@ -13,17 +20,96 @@ pub const USER_AGENT: &str =
 /// 平台接口响应体上限（16 MiB），防止异常或无限响应导致内存暴涨。
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
+/// 通用请求总时限（与旧共享客户端保持一致）。
+const DEFAULT_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// 走代理时给代理建连/外层握手留 3 秒，尽量给安全直连留出剩余预算。
+const PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// 未显式限制时最多跟随 10 跳（与 reqwest 默认策略一致）。
+const DEFAULT_REDIRECTS: usize = 10;
+
+/// 仅用于无代理构造 `RequestBuilder`；真正的连接由 [`execute`] 按路由选择。
 pub fn client() -> &'static reqwest::Client {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .user_agent(USER_AGENT)
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(10))
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(DEFAULT_TOTAL_TIMEOUT)
             .gzip(true)
+            .no_proxy()
+            .retry(reqwest::retry::never())
             .build()
             .expect("构建 HTTP 客户端失败")
     })
+}
+
+/// 连接池按「平台 + 选中端点 + 实际是否直连」隔离；用途不参与建池。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PoolKey {
+    platform: String,
+    endpoint: Option<String>,
+    direct: bool,
+}
+
+fn pool() -> &'static Mutex<HashMap<PoolKey, reqwest::Client>> {
+    static POOL: OnceLock<Mutex<HashMap<PoolKey, reqwest::Client>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn build_route_client(route: &Route) -> Result<reqwest::Client, PlatformError> {
+    let uses_proxy = !route.direct && route.endpoint.is_some();
+    let mut builder = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .connect_timeout(if uses_proxy {
+            PROXY_CONNECT_TIMEOUT
+        } else {
+            CONNECT_TIMEOUT
+        })
+        .timeout(DEFAULT_TOTAL_TIMEOUT)
+        .gzip(true)
+        .redirect(reqwest::redirect::Policy::none())
+        // 关闭 reqwest/hyper 的协议层自动重试，失败重试只由上层在安全边界决定。
+        .retry(reqwest::retry::never());
+    if uses_proxy {
+        let endpoint = route
+            .endpoint
+            .as_deref()
+            .ok_or_else(|| PlatformError::Network("代理端点缺失".into()))?;
+        // 不回显端点原文，避免地址/凭据进入日志与错误。
+        let proxy = reqwest::Proxy::all(endpoint)
+            .map_err(|_| PlatformError::Network("代理地址无法用于 HTTP 客户端".into()))?;
+        builder = builder.proxy(proxy);
+    } else {
+        // 普通直连与临时直连都必须显式忽略环境变量代理。
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .map_err(|_| PlatformError::Network("构建路由 HTTP 客户端失败".into()))
+}
+
+fn route_client(route: &Route) -> Result<reqwest::Client, PlatformError> {
+    let key = PoolKey {
+        platform: route.platform.clone(),
+        endpoint: route.endpoint.clone(),
+        direct: route.direct,
+    };
+    if let Ok(guard) = pool().lock() {
+        if let Some(client) = guard.get(&key) {
+            return Ok(client.clone());
+        }
+    }
+    let client = build_route_client(route)?;
+    if let Ok(mut guard) = pool().lock() {
+        // 每个平台每类出口（直连/代理）只保留当前端点的一份池；换代理地址时
+        // 替换旧端点池，避免历史代理地址无限累积。旧客户端仍被在途请求持有。
+        guard.retain(|existing, _| {
+            existing.platform != key.platform || existing.direct != key.direct
+        });
+        guard.insert(key, client.clone());
+    }
+    Ok(client)
 }
 
 pub(crate) async fn read_body_capped(
@@ -34,11 +120,34 @@ pub(crate) async fn read_body_capped(
 }
 
 /// 与 [`read_body_capped`] 相同，但允许认证模块按自己的 `MAX_BODY` 边读边限流。
+///
+/// 读取中途断流属于传输失败（保留读体阶段），不能伪装成解析失败或空结果。
+fn response_context(response: &reqwest::Response) -> Option<ResponseContext> {
+    response.extensions().get::<ResponseContext>().cloned()
+}
+
+fn report_success(context: &ResponseContext) {
+    let manager = crate::proxy::manager();
+    if manager.current(&context.route) {
+        manager.success(&context.route, &context.target);
+    }
+}
+
+fn report_body_failure(context: &ResponseContext) {
+    let manager = crate::proxy::manager();
+    if manager.current(&context.route) {
+        // 中途断流/解码失败不足以证明代理端点临时故障，保持代理优先且不自动直连。
+        let _ = manager.failed(&context.route, &context.target, Fault::Other);
+    }
+}
+
+/// 响应头到达不等于传输完整；只有读体结束才上报成功，中途断流单独上报失败。
 pub(crate) async fn read_body_capped_limit(
     mut response: reqwest::Response,
     url: &str,
     max_bytes: usize,
 ) -> Result<Vec<u8>, PlatformError> {
+    let context = response_context(&response);
     if let Some(len) = response.content_length() {
         if len > max_bytes as u64 {
             return Err(PlatformError::Parse(format!(
@@ -49,20 +158,46 @@ pub(crate) async fn read_body_capped_limit(
         }
     }
     let mut buf = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|err| PlatformError::Parse(request_error(url, err)))?
-    {
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(PlatformError::Parse(format!(
-                "{} → 响应体超过上限（>{max_bytes} 字节）",
-                redact_url(url)
-            )));
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if buf.len().saturating_add(chunk.len()) > max_bytes {
+                    return Err(PlatformError::Parse(format!(
+                        "{} → 响应体超过上限（>{max_bytes} 字节）",
+                        redact_url(url)
+                    )));
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) => {
+                if let Some(context) = &context {
+                    report_success(context);
+                }
+                break;
+            }
+            Err(err) => {
+                let detail = format!(
+                    "{} → 读取响应体失败：{}",
+                    redact_url(url),
+                    err.without_url()
+                );
+                if let Some(context) = &context {
+                    report_body_failure(context);
+                }
+                return Err(PlatformError::Network(detail));
+            }
         }
-        buf.extend_from_slice(&chunk);
     }
     Ok(buf)
+}
+
+/// 读取文本响应体并保留读体失败阶段（用于 HTML 页面等非 JSON 场景）。
+pub(crate) async fn read_text_capped(
+    response: reqwest::Response,
+    url: &str,
+) -> Result<String, PlatformError> {
+    let bytes = read_body_capped(response, url).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// 带响应元信息的结果。斗鱼签名要求用服务器时间（响应 Date 头）而不是本地时钟，
@@ -252,33 +387,631 @@ fn parse_date(headers: &reqwest::header::HeaderMap) -> Option<i64> {
         .map(|date| date.timestamp().as_second())
 }
 
-async fn send(
-    request: reqwest::RequestBuilder,
-    url: &str,
-) -> Result<reqwest::Response, PlatformError> {
-    send_inner(request, url, true, true).await
+// ---------------------------------------------------------------------------
+// 路由上下文（scoped / pinned）
+// ---------------------------------------------------------------------------
+
+struct ScopeState {
+    route: Route,
+    next: Option<Route>,
 }
 
-/// 发匿名请求：不注入本地登录 Cookie。
+tokio::task_local! {
+    /// 只随当前 future 链传播，不跨 `tokio::spawn`。
+    static ROUTE_SCOPE: Arc<Mutex<ScopeState>>;
+    /// `pinned` 用来在作用域结束后取回本次操作中发现的新线路。
+    static NEXT_SINK: Arc<Mutex<Option<Route>>>;
+}
+
+fn current_scope() -> Option<Arc<Mutex<ScopeState>>> {
+    ROUTE_SCOPE.try_with(Arc::clone).ok()
+}
+
+fn record_scope_next(scope: &Option<Arc<Mutex<ScopeState>>>, route: Route) {
+    let state = scope.as_ref().and_then(|scope| scope.lock().ok());
+    if let Some(mut state) = state {
+        let _ = state.next.get_or_insert_with(|| route.clone());
+    }
+    let _ = NEXT_SINK.try_with(|sink| {
+        if let Ok(mut slot) = sink.lock() {
+            let _ = slot.get_or_insert(route);
+        }
+    });
+}
+
+/// 查询当前实际会使用的路由（优先外层 scoped 固定路由），供依赖出口的缓存键使用。
+pub(crate) fn route_for(
+    platform: &str,
+    purpose: Purpose,
+    target: Option<&Target>,
+) -> Result<Route, PlatformError> {
+    let scoped = current_scope()
+        .and_then(|scope| scope.lock().ok().map(|state| state.route.clone()))
+        .filter(|route| route.platform == platform);
+    if let Some(route) = scoped {
+        return Ok(route);
+    }
+    crate::proxy::manager()
+        .route(platform, purpose, target)
+        .map_err(PlatformError::from)
+}
+
+/// 取流 / WS 等长操作的固定路由作用域。
 ///
-/// 弹幕接口（room_init / getDanmuInfo / getConf）只依赖 WBI 签名与房间 token，
-/// 带上登录 Cookie 反而可能触发风控或拿到与匿名链路不同的 token；WS 握手本身
-/// 也不带 Cookie，所以 REST 阶段保持一致。
-async fn send_anon(
-    request: reqwest::RequestBuilder,
-    url: &str,
+/// 作用域内请求不再自行换线重发；失败时只更新健康并记录可用新线路。
+pub async fn scoped<F: Future>(route: Route, f: F) -> F::Output {
+    let state = Arc::new(Mutex::new(ScopeState { route, next: None }));
+    ROUTE_SCOPE.scope(state, f).await
+}
+
+/// 与 [`scoped`] 相同，并收集本次操作中管理器允许尝试的新线路。
+pub async fn pinned<F: Future>(route: Route, f: F) -> (F::Output, Option<Route>) {
+    let sink = Arc::new(Mutex::new(None));
+    let output = scoped(route, NEXT_SINK.scope(Arc::clone(&sink), f)).await;
+    let next = sink.lock().ok().and_then(|slot| slot.clone());
+    (output, next)
+}
+
+// ---------------------------------------------------------------------------
+// 请求执行
+// ---------------------------------------------------------------------------
+
+struct ExecOptions {
+    replay: bool,
+    redirects: usize,
+    /// 发送前由 send_inner 自动注入过保存的 Cookie；跨域/协议变化时可重新评估。
+    auto_cookie: bool,
+}
+
+/// 附加在最终响应上的路由上下文，供读体结束时上报传输成功/失败。
+#[derive(Clone)]
+struct ResponseContext {
+    route: Route,
+    target: Target,
+}
+
+/// 高层助手传给 `send_inner` 的执行选项。
+#[derive(Clone, Copy)]
+struct SendOptions {
+    inject_cookie: bool,
+    throttle_precondition: bool,
+    replay: bool,
+    redirects: usize,
+}
+
+fn is_followable_redirect(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
+}
+
+fn same_origin(previous: &reqwest::Url, next: &reqwest::Url) -> bool {
+    previous.scheme() == next.scheme()
+        && previous.host_str() == next.host_str()
+        && previous.port_or_known_default() == next.port_or_known_default()
+}
+
+fn strip_sensitive_headers(headers: &mut reqwest::header::HeaderMap) {
+    for name in [
+        reqwest::header::COOKIE,
+        reqwest::header::AUTHORIZATION,
+        reqwest::header::PROXY_AUTHORIZATION,
+        reqwest::header::HOST,
+    ] {
+        headers.remove(name);
+    }
+    headers.remove("cookie2");
+    headers.remove("www-authenticate");
+}
+
+fn drop_payload_headers(headers: &mut reqwest::header::HeaderMap) {
+    for name in [
+        reqwest::header::CONTENT_TYPE,
+        reqwest::header::CONTENT_LENGTH,
+        reqwest::header::CONTENT_ENCODING,
+        reqwest::header::TRANSFER_ENCODING,
+    ] {
+        headers.remove(name);
+    }
+}
+
+/// 自动注入保存的 Cookie 时，只允许发给显式平台自己的 HTTPS 域名。
+fn saved_cookie_for_platform_url(platform: &str, url: &reqwest::Url) -> Option<String> {
+    if url.scheme() != "https" {
+        return None;
+    }
+    let host = url.host_str()?;
+    if crate::credential::platform_for_host(host) != Some(platform) {
+        return None;
+    }
+    crate::credential::cookie_for_url(url.as_str())
+}
+
+fn error_stage(err: &reqwest::Error) -> &'static str {
+    if err.is_connect() || err.is_dns() {
+        "连接失败"
+    } else if err.is_timeout() {
+        "请求超时"
+    } else if err.is_body() || err.is_decode() {
+        "读取响应体失败"
+    } else if err.is_redirect() {
+        "重定向失败"
+    } else {
+        "请求失败"
+    }
+}
+
+/// 只有明确在建立连接阶段失败，才能证明请求字节尚未发出。
+fn provably_unsent(err: &reqwest::Error) -> bool {
+    err.is_connect() || err.is_dns() || err.is_builder()
+}
+
+fn url_has_credentials(url: &reqwest::Url) -> bool {
+    !url.username().is_empty() || url.password().is_some()
+}
+
+fn platform_allows_redirect_host(platform: &str, host: &str) -> bool {
+    if crate::credential::platform_for_host(host) == Some(platform) {
+        return true;
+    }
+    let lower = host.to_ascii_lowercase();
+    if platform == "douyin" && (lower == "amemv.com" || lower.ends_with(".amemv.com")) {
+        return true;
+    }
+    crate::platform::adapter_for(platform).is_ok_and(|adapter| {
+        reqwest::Url::parse(&format!("https://{host}/")).is_ok_and(|url| adapter.matches(&url))
+    })
+}
+
+/// 逐跳限制：仅同平台/同主机、默认端口或原端口，禁止凭据、降级与未知协议。
+fn validate_redirect_target(
+    platform: &str,
+    previous: &reqwest::Url,
+    next: &reqwest::Url,
+) -> Result<(), PlatformError> {
+    let reject = |reason: &str| {
+        PlatformError::Network(format!(
+            "{} → 拒绝跳转：{reason}",
+            redact_url(previous.as_str())
+        ))
+    };
+    if !matches!(next.scheme(), "http" | "https") {
+        return Err(reject("不支持的协议"));
+    }
+    if url_has_credentials(next) {
+        return Err(reject("地址包含凭据"));
+    }
+    if previous.scheme() == "https" && next.scheme() == "http" {
+        return Err(reject("禁止 HTTPS 降级"));
+    }
+    let Some(host) = next.host_str() else {
+        return Err(reject("缺少主机"));
+    };
+    let same_host = previous
+        .host_str()
+        .is_some_and(|prev| prev.eq_ignore_ascii_case(host));
+    if !same_host && !platform_allows_redirect_host(platform, host) {
+        return Err(reject("目标主机不属于当前平台"));
+    }
+    let Some(next_port) = next.port_or_known_default() else {
+        return Err(reject("缺少端口"));
+    };
+    if next_port == 0 {
+        return Err(reject("端口非法"));
+    }
+    let default_port = if next.scheme() == "https" { 443 } else { 80 };
+    let same_port = previous.port_or_known_default() == Some(next_port);
+    if next_port != default_port && !same_port {
+        return Err(reject("端口不在允许范围"));
+    }
+    Ok(())
+}
+
+async fn classify_failure(
+    manager: &ProxyManager,
+    route: &Route,
+    target: &Target,
+    err: &reqwest::Error,
+    deadline: std::time::Instant,
+) -> Fault {
+    if err.is_body() || err.is_decode() || err.is_redirect() || err.is_builder() {
+        return Fault::Other;
+    }
+    if err.is_connect() || err.is_dns() || err.is_timeout() || err.is_request() {
+        if route.endpoint.is_some() {
+            // 无凭据复核本身也受原请求剩余预算限制，单次最多 3 秒；超时按普通错误处理。
+            let remaining = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .filter(|remaining| !remaining.is_zero());
+            let Some(remaining) = remaining else {
+                return Fault::Other;
+            };
+            let budget = remaining.min(Duration::from_secs(3));
+            return match tokio::time::timeout(budget, manager.diagnose(route, target)).await {
+                Ok(fault) => fault,
+                Err(_) => Fault::Other,
+            };
+        }
+        return Fault::TemporaryTarget;
+    }
+    Fault::Other
+}
+
+fn blocked_to_error(blocked: Blocked, network_detail: String) -> PlatformError {
+    if blocked.code == "proxy_unknown" {
+        PlatformError::Network(network_detail)
+    } else {
+        PlatformError::Proxy(blocked)
+    }
+}
+
+fn stale_proxy_error() -> PlatformError {
+    PlatformError::Proxy(Blocked {
+        code: "proxy_stale".to_string(),
+    })
+}
+
+async fn execute_request(
+    platform: &str,
+    purpose: Purpose,
+    request: reqwest::Request,
+    options: ExecOptions,
 ) -> Result<reqwest::Response, PlatformError> {
-    send_inner(request, url, false, true).await
+    let manager = crate::proxy::manager();
+    let initial_url = request.url().clone();
+    if url_has_credentials(&initial_url) {
+        return Err(PlatformError::Network(format!(
+            "{} → 请求地址不能包含凭据",
+            redact_url(initial_url.as_str())
+        )));
+    }
+    let initial_target = Target::from_url(&initial_url).ok_or_else(|| {
+        PlatformError::Network(format!(
+            "{} → 不支持的请求地址",
+            redact_url(initial_url.as_str())
+        ))
+    })?;
+    let total_budget = request.timeout().copied().unwrap_or(DEFAULT_TOTAL_TIMEOUT);
+    let deadline = std::time::Instant::now() + total_budget;
+    let scope = current_scope();
+    let scoped_route = scope
+        .as_ref()
+        .and_then(|state| state.lock().ok().map(|guard| guard.route.clone()))
+        .filter(|route| route.platform == platform);
+    let in_scope = scoped_route.is_some();
+    let mut route = match scoped_route {
+        Some(route) => route,
+        None => manager
+            .route(platform, purpose, Some(&initial_target))
+            .map_err(PlatformError::from)?,
+    };
+    let mut retry_base = request.try_clone();
+    let mut next_request = Some(request);
+    let mut failover_used = false;
+
+    'attempt: loop {
+        let mut current_req = next_request.take().ok_or_else(|| {
+            PlatformError::Network(format!(
+                "{} → 请求重试状态丢失",
+                redact_url(initial_url.as_str())
+            ))
+        })?;
+        let mut current_url = current_req.url().clone();
+        let mut current_target = Target::from_url(&current_url).ok_or_else(|| {
+            PlatformError::Network(format!(
+                "{} → 不支持的请求地址",
+                redact_url(current_url.as_str())
+            ))
+        })?;
+        let mut redirects_used = 0usize;
+
+        loop {
+            if !manager.current(&route) {
+                return Err(stale_proxy_error());
+            }
+            if let Err(blocked) = manager.check_target(&route, &current_target) {
+                return Err(PlatformError::Proxy(blocked));
+            }
+            let now = std::time::Instant::now();
+            let Some(remaining) = deadline
+                .checked_duration_since(now)
+                .filter(|d| !d.is_zero())
+            else {
+                return Err(PlatformError::Network(format!(
+                    "{} → 请求超时：总时限已用尽",
+                    redact_url(current_url.as_str())
+                )));
+            };
+            *current_req.timeout_mut() = Some(remaining);
+            let backup = current_req.try_clone();
+            let client = route_client(&route)?;
+            tracing::debug!(
+                target: "omnirec_lib::platform",
+                url = %redact_url(current_url.as_str()),
+                platform = %platform,
+                purpose = ?route.purpose,
+                direct = route.direct,
+                via_proxy = route.endpoint.is_some() && !route.direct,
+                "请求平台接口"
+            );
+            let result = client.execute(current_req).await;
+            let mut response = match result {
+                Ok(response) => response,
+                Err(err) => {
+                    if !manager.current(&route) {
+                        return Err(stale_proxy_error());
+                    }
+                    let fault =
+                        classify_failure(&manager, &route, &current_target, &err, deadline).await;
+                    let stage = error_stage(&err);
+                    let unsent = provably_unsent(&err);
+                    let detail = format!(
+                        "{} → {}：{}",
+                        redact_url(current_url.as_str()),
+                        stage,
+                        err.without_url()
+                    );
+                    match manager.failed(&route, &current_target, fault) {
+                        Ok(new_route) => {
+                            if in_scope {
+                                record_scope_next(&scope, new_route);
+                                return Err(stale_proxy_error());
+                            }
+                            // 一次性操作（replay=false）只有从未收到任何响应、且本次连接
+                            // 明确未发出时才允许换线，绝不在已收到重定向后重发原请求。
+                            let can_retry = !failover_used
+                                && retry_base.is_some()
+                                && (options.replay || (redirects_used == 0 && unsent));
+                            if can_retry {
+                                failover_used = true;
+                                let Some(retry_request) = retry_base.take() else {
+                                    return Err(PlatformError::Network(detail));
+                                };
+                                if let Err(blocked) =
+                                    manager.check_target(&new_route, &initial_target)
+                                {
+                                    return Err(PlatformError::Proxy(blocked));
+                                }
+                                route = new_route;
+                                next_request = Some(retry_request);
+                                continue 'attempt;
+                            }
+                            return Err(PlatformError::Network(detail));
+                        }
+                        Err(blocked) => return Err(blocked_to_error(blocked, detail)),
+                    }
+                }
+            };
+
+            if !manager.current(&route) {
+                return Err(stale_proxy_error());
+            }
+
+            // 只有明文 HTTP 经代理收到 407 才可能是上游代理要求认证；HTTPS 源站响应
+            // 位于隧道内，407 属于平台业务响应，不能据此误判代理配置错误。
+            if !route.direct
+                && route.endpoint.is_some()
+                && current_url.scheme() == "http"
+                && !current_target.tunnel
+                && response.status() == reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED
+            {
+                let detail = format!(
+                    "{} → HTTP {}",
+                    redact_url(current_url.as_str()),
+                    response.status()
+                );
+                match manager.failed(&route, &current_target, Fault::Config("proxy_auth")) {
+                    Ok(new_route) => {
+                        if in_scope {
+                            record_scope_next(&scope, new_route);
+                            return Err(stale_proxy_error());
+                        }
+                        return Err(PlatformError::Network(detail));
+                    }
+                    Err(blocked) => return Err(blocked_to_error(blocked, detail)),
+                }
+            }
+
+            let next_redirect =
+                if is_followable_redirect(response.status()) && options.redirects > 0 {
+                    match response.headers().get(reqwest::header::LOCATION) {
+                        Some(location) => {
+                            if redirects_used >= options.redirects {
+                                return Err(PlatformError::Network(format!(
+                                    "{} → 重定向次数超过上限（{}）",
+                                    redact_url(current_url.as_str()),
+                                    options.redirects
+                                )));
+                            }
+                            location
+                                .to_str()
+                                .ok()
+                                .and_then(|text| current_url.join(text).ok())
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+
+            if let Some(next_url) = next_redirect {
+                validate_redirect_target(platform, &current_url, &next_url)?;
+                let Some(next_target) = Target::from_url(&next_url) else {
+                    return Err(PlatformError::Network(format!(
+                        "{} → 跳转地址无效",
+                        redact_url(current_url.as_str())
+                    )));
+                };
+                if let Err(blocked) = manager.check_target(&route, &next_target) {
+                    return Err(PlatformError::Proxy(blocked));
+                }
+                let Some(mut next_req) = backup else {
+                    return Err(PlatformError::Network(format!(
+                        "{} → 跳转需要重放请求体，但请求体无法复制",
+                        redact_url(current_url.as_str())
+                    )));
+                };
+                let status = response.status().as_u16();
+                if status == 303 {
+                    if *next_req.method() != reqwest::Method::HEAD {
+                        *next_req.method_mut() = reqwest::Method::GET;
+                    }
+                    *next_req.body_mut() = None;
+                    drop_payload_headers(next_req.headers_mut());
+                } else if matches!(status, 301 | 302) && *next_req.method() == reqwest::Method::POST
+                {
+                    *next_req.method_mut() = reqwest::Method::GET;
+                    *next_req.body_mut() = None;
+                    drop_payload_headers(next_req.headers_mut());
+                }
+                let cross_origin = !same_origin(&current_url, &next_url);
+                if cross_origin {
+                    let preserves_body = next_req.body().is_some();
+                    let preserves_method = *next_req.method() != reqwest::Method::GET
+                        && *next_req.method() != reqwest::Method::HEAD;
+                    // 跨站 307/308 不得携带原 POST body，其他跨域带体跳转同样拒绝。
+                    if preserves_body || (matches!(status, 307 | 308) && preserves_method) {
+                        return Err(PlatformError::Network(format!(
+                            "{} → 拒绝跳转：跨站跳转不转发请求体",
+                            redact_url(current_url.as_str())
+                        )));
+                    }
+                }
+                *next_req.url_mut() = next_url.clone();
+                if cross_origin {
+                    strip_sensitive_headers(next_req.headers_mut());
+                    let redirect_cookie = if options.auto_cookie {
+                        saved_cookie_for_platform_url(platform, &next_url)
+                    } else {
+                        None
+                    };
+                    if let Some(cookie) = redirect_cookie {
+                        attach_cookie_header(
+                            &mut next_req,
+                            next_url.as_str(),
+                            Some(cookie.as_str()),
+                            true,
+                        );
+                    }
+                }
+                redirects_used += 1;
+                current_req = next_req;
+                current_url = next_url;
+                current_target = next_target;
+                continue;
+            }
+
+            if !manager.current(&route) {
+                return Err(stale_proxy_error());
+            }
+            response.extensions_mut().insert(ResponseContext {
+                route: route.clone(),
+                target: current_target.clone(),
+            });
+            return Ok(response);
+        }
+    }
+}
+
+/// 低层请求执行入口：不自动注入 Cookie，也不拦截平台 HTTP 状态。
+///
+/// `replay` 表示该操作是否可安全重放；没有外层 [`scoped`] 时，临时故障最多安全换线一次。
+pub async fn execute(
+    platform: &str,
+    purpose: Purpose,
+    request: reqwest::RequestBuilder,
+    replay: bool,
+    redirects: usize,
+) -> Result<reqwest::Response, PlatformError> {
+    let url = request
+        .try_clone()
+        .and_then(|builder| builder.build().ok())
+        .map(|request| request.url().to_string());
+    let request = match request.build() {
+        Ok(request) => request,
+        Err(err) => {
+            let target = url.as_deref().unwrap_or("");
+            return Err(PlatformError::Network(request_error(target, err)));
+        }
+    };
+    execute_request(
+        platform,
+        purpose,
+        request,
+        ExecOptions {
+            replay,
+            redirects,
+            auto_cookie: false,
+        },
+    )
+    .await
 }
 
 /// 发请求时保留 HTTP 412 为普通 `Network` 错误（携带 `HTTP 412` 文案），
 /// 供需要区分 412 的调用方（如 B 站 correspond 续期页）判断公钥是否失效；
 /// 普通平台请求仍把 412 映射成 `Throttled`，不影响批量风控冷却。
-async fn send_preserving_precondition(
+async fn send_inner(
+    platform: &str,
+    purpose: Purpose,
     request: reqwest::RequestBuilder,
     url: &str,
+    options: SendOptions,
 ) -> Result<reqwest::Response, PlatformError> {
-    send_inner(request, url, true, false).await
+    // 统一在这里挂登录态：调用方没显式给 Cookie（扫码校验、登录接口）才用本地存的，
+    // 这样既不会把同一个 Cookie 头发两遍，也避免每个适配器都去查一次凭据。
+    let mut request = request
+        .build()
+        .map_err(|err| PlatformError::Network(request_error(url, err)))?;
+    let has_explicit_cookie = request.headers().contains_key(reqwest::header::COOKIE);
+    attach_saved_cookie(&mut request, url, options.inject_cookie);
+    let auto_cookie =
+        !has_explicit_cookie && request.headers().contains_key(reqwest::header::COOKIE);
+
+    tracing::debug!(target: "omnirec_lib::platform", url = %redact_url(url), platform = %platform, purpose = ?purpose, "请求平台接口");
+    let response = execute_request(
+        platform,
+        purpose,
+        request,
+        ExecOptions {
+            replay: options.replay,
+            redirects: options.redirects,
+            auto_cookie,
+        },
+    )
+    .await?;
+
+    if !response.status().is_success() {
+        // 收到源站 HTTP 响应即证明该出口传输可达；即使业务状态是 429/412/5xx。
+        if let Some(context) = response_context(&response) {
+            report_success(&context);
+        }
+        let status = response.status();
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok());
+        tracing::warn!(
+            target: "omnirec_lib::platform",
+            url = %redact_url(url),
+            status = status.as_u16(),
+            retry_after = retry_after.unwrap_or_default(),
+            "平台接口返回非 2xx"
+        );
+        // 429/412 是平台明确在说「慢一点」：映射成带秒数的 Throttled，
+        // 批量检查才能整平台冷却，而不是把它当普通网络错误立刻重试。
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            || (options.throttle_precondition && status == reqwest::StatusCode::PRECONDITION_FAILED)
+        {
+            return Err(PlatformError::Throttled {
+                retry_after: retry_after.unwrap_or(30),
+            });
+        }
+        return Err(PlatformError::Network(format!(
+            "{} → HTTP {}",
+            redact_url(url),
+            status
+        )));
+    }
+    Ok(response)
 }
 
 /// 把给定 Cookie 注入请求的纯辅助函数，不读取任何进程级全局状态。
@@ -316,103 +1049,69 @@ pub(crate) fn attach_saved_cookie(request: &mut reqwest::Request, url: &str, inj
     attach_cookie_header(request, url, saved.as_deref(), inject_cookie);
 }
 
-async fn send_inner(
-    request: reqwest::RequestBuilder,
-    url: &str,
-    inject_cookie: bool,
-    throttle_precondition: bool,
-) -> Result<reqwest::Response, PlatformError> {
-    // 统一在这里挂登录态：调用方没显式给 Cookie（扫码校验、登录接口）才用本地存的，
-    // 这样既不会把同一个 Cookie 头发两遍，也避免每个适配器都去查一次凭据。
-    let mut request = request
-        .build()
-        .map_err(|err| PlatformError::Network(request_error(url, err)))?;
-    attach_saved_cookie(&mut request, url, inject_cookie);
-
-    tracing::debug!(target: "omnirec_lib::platform", url = %redact_url(url), "请求平台接口");
-    let response = client()
-        .execute(request)
-        .await
-        .map_err(|err| PlatformError::Network(request_error(url, err)))?;
-
-    if !response.status().is_success() {
-        let status = response.status();
-        let retry_after = response
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.trim().parse::<u64>().ok());
-        tracing::warn!(
-            target: "omnirec_lib::platform",
-            url = %redact_url(url),
-            status = status.as_u16(),
-            retry_after = retry_after.unwrap_or_default(),
-            "平台接口返回非 2xx"
-        );
-        // 429/412 是平台明确在说「慢一点」：映射成带秒数的 Throttled，
-        // 批量检查才能整平台冷却，而不是把它当普通网络错误立刻重试。
-        if status == reqwest::StatusCode::TOO_MANY_REQUESTS
-            || (throttle_precondition && status == reqwest::StatusCode::PRECONDITION_FAILED)
-        {
-            return Err(PlatformError::Throttled {
-                retry_after: retry_after.unwrap_or(30),
-            });
-        }
-        return Err(PlatformError::Network(format!(
-            "{} → HTTP {}",
-            redact_url(url),
-            status
-        )));
-    }
-    Ok(response)
-}
-
 /// 发 GET 并解析 JSON；错误统一收敛成 PlatformError，方便上层映射错误码。
 pub async fn get_json<T: DeserializeOwned>(
+    platform: &str,
+    purpose: Purpose,
     url: &str,
     referer: &str,
     extra_headers: &[(&str, &str)],
 ) -> Result<T, PlatformError> {
-    get_json_with_date(url, referer, extra_headers)
+    get_json_with_date(platform, purpose, url, referer, extra_headers)
         .await
         .map(|fetched| fetched.data)
 }
 
 pub async fn get_json_with_date<T: DeserializeOwned>(
+    platform: &str,
+    purpose: Purpose,
     url: &str,
     referer: &str,
     extra_headers: &[(&str, &str)],
 ) -> Result<Fetched<T>, PlatformError> {
-    get_json_fetched(url, referer, extra_headers, true).await
+    get_json_fetched(platform, purpose, url, referer, extra_headers, true, true).await
 }
 
 /// 匿名 JSON GET：不注入登录 Cookie，供弹幕 REST 接口使用。
 pub async fn get_json_anon<T: DeserializeOwned>(
+    platform: &str,
+    purpose: Purpose,
     url: &str,
     referer: &str,
     extra_headers: &[(&str, &str)],
 ) -> Result<T, PlatformError> {
-    get_json_fetched(url, referer, extra_headers, false)
+    get_json_fetched(platform, purpose, url, referer, extra_headers, false, true)
         .await
         .map(|fetched| fetched.data)
 }
 
 async fn get_json_fetched<T: DeserializeOwned>(
+    platform: &str,
+    purpose: Purpose,
     url: &str,
     referer: &str,
     extra_headers: &[(&str, &str)],
     inject_cookie: bool,
+    replay: bool,
 ) -> Result<Fetched<T>, PlatformError> {
     let mut request = client().get(url).header("Referer", referer);
     for (name, value) in extra_headers {
         request = request.header(*name, *value);
     }
 
-    let response = if inject_cookie {
-        send(request, url).await?
-    } else {
-        send_anon(request, url).await?
-    };
+    let response = send_inner(
+        platform,
+        purpose,
+        request,
+        url,
+        SendOptions {
+            inject_cookie,
+            throttle_precondition: true,
+            replay,
+            redirects: DEFAULT_REDIRECTS,
+        },
+    )
+    .await?;
     let date = parse_date(response.headers());
     let bytes = read_body_capped(response, url).await?;
     let data = serde_json::from_slice::<T>(&bytes)
@@ -426,40 +1125,34 @@ pub struct FetchedWithHeaders<T> {
     pub set_cookies: Vec<String>,
 }
 
-#[allow(dead_code)] // 保留显式注入 Cookie 的版本，扫码换号与弹幕已统一走匿名接口。
-pub async fn get_json_with_headers<T: DeserializeOwned>(
-    url: &str,
-    referer: &str,
-    extra_headers: &[(&str, &str)],
-) -> Result<FetchedWithHeaders<T>, PlatformError> {
-    get_json_with_headers_fetched(url, referer, extra_headers, true).await
-}
-
 /// 匿名 JSON GET 并带回 Set-Cookie；B 站扫码轮询用它避免向 passport 注入旧账号 Cookie。
+///
+/// 一次性扫码轮询禁止透明重放；只有明确未发出时底层才允许换线。
 pub async fn get_json_with_headers_anon<T: DeserializeOwned>(
+    platform: &str,
+    purpose: Purpose,
     url: &str,
     referer: &str,
     extra_headers: &[(&str, &str)],
-) -> Result<FetchedWithHeaders<T>, PlatformError> {
-    get_json_with_headers_fetched(url, referer, extra_headers, false).await
-}
-
-async fn get_json_with_headers_fetched<T: DeserializeOwned>(
-    url: &str,
-    referer: &str,
-    extra_headers: &[(&str, &str)],
-    inject_cookie: bool,
 ) -> Result<FetchedWithHeaders<T>, PlatformError> {
     let mut request = client().get(url).header("Referer", referer);
     for (name, value) in extra_headers {
         request = request.header(*name, *value);
     }
 
-    let response = if inject_cookie {
-        send(request, url).await?
-    } else {
-        send_anon(request, url).await?
-    };
+    let response = send_inner(
+        platform,
+        purpose,
+        request,
+        url,
+        SendOptions {
+            inject_cookie: false,
+            throttle_precondition: true,
+            replay: false,
+            redirects: DEFAULT_REDIRECTS,
+        },
+    )
+    .await?;
     let set_cookies = response
         .headers()
         .get_all(reqwest::header::SET_COOKIE)
@@ -475,42 +1168,56 @@ async fn get_json_with_headers_fetched<T: DeserializeOwned>(
 
 /// 取文本（HTML 页面）；虎牙与斗鱼的取流参数都从页面上抠。
 pub async fn get_text(
+    platform: &str,
+    purpose: Purpose,
     url: &str,
     referer: &str,
     extra_headers: &[(&str, &str)],
 ) -> Result<(String, Option<i64>), PlatformError> {
-    get_text_fetched(url, referer, extra_headers, false).await
+    get_text_fetched(platform, purpose, url, referer, extra_headers, false, true).await
 }
 
 /// 取文本并把 HTTP 412 保留为 `Network`（文案含 `HTTP 412`），供 B 站续期 correspond 页
 /// 识别公钥失效；其他接口继续走 `Throttled` 冷却语义。
 pub async fn get_text_preserving_precondition(
+    platform: &str,
+    purpose: Purpose,
     url: &str,
     referer: &str,
     extra_headers: &[(&str, &str)],
 ) -> Result<(String, Option<i64>), PlatformError> {
-    get_text_fetched(url, referer, extra_headers, true).await
+    get_text_fetched(platform, purpose, url, referer, extra_headers, true, true).await
 }
 
 async fn get_text_fetched(
+    platform: &str,
+    purpose: Purpose,
     url: &str,
     referer: &str,
     extra_headers: &[(&str, &str)],
     preserve_precondition: bool,
+    replay: bool,
 ) -> Result<(String, Option<i64>), PlatformError> {
     let mut request = client().get(url).header("Referer", referer);
     for (name, value) in extra_headers {
         request = request.header(*name, *value);
     }
 
-    let response = if preserve_precondition {
-        send_preserving_precondition(request, url).await?
-    } else {
-        send(request, url).await?
-    };
+    let response = send_inner(
+        platform,
+        purpose,
+        request,
+        url,
+        SendOptions {
+            inject_cookie: true,
+            throttle_precondition: !preserve_precondition,
+            replay,
+            redirects: DEFAULT_REDIRECTS,
+        },
+    )
+    .await?;
     let date = parse_date(response.headers());
-    let bytes = read_body_capped(response, url).await?;
-    let body = String::from_utf8_lossy(&bytes).into_owned();
+    let body = read_text_capped(response, url).await?;
     Ok((body, date))
 }
 
@@ -519,6 +1226,8 @@ async fn get_text_fetched(
 /// 公共助手不硬编码任何平台的 Origin；需要携带 Origin 的调用方显式传入
 /// `origin`（例如斗鱼 getH5PlayV1 传 `https://www.douyu.com`）。
 pub async fn post_form_json<T: DeserializeOwned>(
+    platform: &str,
+    purpose: Purpose,
     url: &str,
     referer: &str,
     origin: Option<&str>,
@@ -534,7 +1243,19 @@ pub async fn post_form_json<T: DeserializeOwned>(
         request = request.header(*name, *value);
     }
 
-    let response = send(request, url).await?;
+    let response = send_inner(
+        platform,
+        purpose,
+        request,
+        url,
+        SendOptions {
+            inject_cookie: true,
+            throttle_precondition: true,
+            replay: true,
+            redirects: DEFAULT_REDIRECTS,
+        },
+    )
+    .await?;
     let date = parse_date(response.headers());
     let bytes = read_body_capped(response, url).await?;
     let data = serde_json::from_slice::<T>(&bytes)
@@ -544,6 +1265,8 @@ pub async fn post_form_json<T: DeserializeOwned>(
 
 /// 以 JSON body POST 并解析 JSON（B 站批量直播状态走这条路）。
 pub async fn post_json<T: DeserializeOwned>(
+    platform: &str,
+    purpose: Purpose,
     url: &str,
     referer: &str,
     origin: &str,
@@ -559,7 +1282,19 @@ pub async fn post_json<T: DeserializeOwned>(
         request = request.header(*name, *value);
     }
 
-    let response = send(request, url).await?;
+    let response = send_inner(
+        platform,
+        purpose,
+        request,
+        url,
+        SendOptions {
+            inject_cookie: true,
+            throttle_precondition: true,
+            replay: true,
+            redirects: DEFAULT_REDIRECTS,
+        },
+    )
+    .await?;
     let date = parse_date(response.headers());
     let bytes = read_body_capped(response, url).await?;
     let data = serde_json::from_slice::<T>(&bytes)
@@ -572,6 +1307,8 @@ pub async fn post_json<T: DeserializeOwned>(
 /// WUP 把登录态放在请求体的 UserId.sCookie 里，HTTP 头不再注入本地 Cookie，
 /// 避免同一份 Cookie 走两条路径、也避免被 CDN 侧按浏览器 Cookie 处理。
 pub async fn post_octets(
+    platform: &str,
+    purpose: Purpose,
     url: &str,
     body: Vec<u8>,
     headers: &[(&str, &str)],
@@ -580,7 +1317,19 @@ pub async fn post_octets(
     for (name, value) in headers {
         request = request.header(*name, *value);
     }
-    let response = send_anon(request, url).await?;
+    let response = send_inner(
+        platform,
+        purpose,
+        request,
+        url,
+        SendOptions {
+            inject_cookie: false,
+            throttle_precondition: true,
+            replay: true,
+            redirects: DEFAULT_REDIRECTS,
+        },
+    )
+    .await?;
     read_body_capped(response, url).await
 }
 
@@ -588,7 +1337,10 @@ pub async fn post_octets(
 ///
 /// 与 post_form_json 的区别：不需要先单独传 Origin/Cookie 参数，返回值带 Set-Cookie；
 /// 续期必须用调用方刚刚轮换出来的 Cookie，不能被内存里的旧值覆盖。
+/// 票据确认等一次性操作禁止透明重放。
 pub async fn post_form_json_with_headers<T: DeserializeOwned>(
+    platform: &str,
+    purpose: Purpose,
     url: &str,
     referer: &str,
     origin: &str,
@@ -602,7 +1354,19 @@ pub async fn post_form_json_with_headers<T: DeserializeOwned>(
         .header("Cookie", cookie)
         .form(form);
 
-    let response = send(request, url).await?;
+    let response = send_inner(
+        platform,
+        purpose,
+        request,
+        url,
+        SendOptions {
+            inject_cookie: true,
+            throttle_precondition: true,
+            replay: false,
+            redirects: DEFAULT_REDIRECTS,
+        },
+    )
+    .await?;
     let set_cookies = response
         .headers()
         .get_all(reqwest::header::SET_COOKIE)
@@ -618,7 +1382,10 @@ pub async fn post_form_json_with_headers<T: DeserializeOwned>(
 
 #[cfg(test)]
 mod tests {
-    use super::{client, read_body_capped_limit, redact_url, request_error};
+    use super::{
+        client, read_body_capped_limit, read_text_capped, redact_url, request_error,
+        validate_redirect_target, DEFAULT_REDIRECTS,
+    };
 
     #[test]
     fn urls_in_logs_keep_keys_but_drop_secrets() {
@@ -797,6 +1564,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_body_capped_limit_reports_body_stage_on_midstream_disconnect() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 1024];
+            let _ = socket.read(&mut req).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\npartial",
+                )
+                .await;
+            let _ = socket.shutdown().await;
+        });
+        let url = format!("http://127.0.0.1:{}/cut", addr.port());
+        let response = client().get(&url).send().await.unwrap();
+        let err = read_body_capped_limit(response, &url, 1024)
+            .await
+            .expect_err("响应体中途断开必须失败");
+        assert!(
+            matches!(err, super::PlatformError::Network(_)),
+            "读体断流应是网络错误：{err}"
+        );
+        assert!(
+            err.to_string().contains("读取响应体失败"),
+            "应保留读体阶段：{err}"
+        );
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn read_text_capped_keeps_utf8_lossy_behavior() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 1024];
+            let _ = socket.read(&mut req).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nok\xff",
+                )
+                .await;
+        });
+        let url = format!("http://127.0.0.1:{}/text", addr.port());
+        let response = client().get(&url).send().await.unwrap();
+        let text = read_text_capped(response, &url).await.unwrap();
+        assert!(text.starts_with("ok"));
+        let _ = server.await;
+    }
+
+    #[tokio::test]
     async fn post_form_json_only_sends_explicit_origin() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
@@ -839,10 +1664,17 @@ mod tests {
             });
             let url = format!("http://127.0.0.1:{}/form", addr.port());
             let form = vec![("a", "b".to_string())];
-            let _: super::Fetched<serde_json::Value> =
-                super::post_form_json(&url, "https://example.com/", origin, &form, &[])
-                    .await
-                    .expect("本地表单 POST 应成功");
+            let _: super::Fetched<serde_json::Value> = super::post_form_json(
+                "douyu",
+                crate::proxy::Purpose::Follow,
+                &url,
+                "https://example.com/",
+                origin,
+                &form,
+                &[],
+            )
+            .await
+            .expect("本地表单 POST 应成功");
             server.await.unwrap()
         }
 
@@ -858,5 +1690,314 @@ mod tests {
             with_origin.contains("\r\norigin: https://www.douyu.com"),
             "显式传入的 Origin 必须保留：{with_origin}"
         );
+    }
+
+    #[test]
+    fn default_redirect_budget_matches_legacy_client() {
+        assert_eq!(DEFAULT_REDIRECTS, 10);
+    }
+
+    #[test]
+    fn redirect_validation_blocks_credentials_downgrade_foreign_hosts_and_ports() {
+        let url = |raw: &str| reqwest::Url::parse(raw).unwrap();
+        let prev = url("https://live.bilibili.com/1");
+        assert!(
+            validate_redirect_target("bilibili", &prev, &url("https://live.bilibili.com/2"))
+                .is_ok()
+        );
+        assert!(
+            validate_redirect_target("bilibili", &prev, &url("https://www.bilibili.com/2")).is_ok()
+        );
+        assert!(
+            validate_redirect_target("bilibili", &prev, &url("http://live.bilibili.com/2"))
+                .is_err()
+        );
+        assert!(validate_redirect_target(
+            "bilibili",
+            &prev,
+            &url("https://user:pass@live.bilibili.com/2")
+        )
+        .is_err());
+        assert!(
+            validate_redirect_target("bilibili", &prev, &url("https://evil.example/2")).is_err()
+        );
+        assert!(validate_redirect_target(
+            "bilibili",
+            &prev,
+            &url("https://live.bilibili.com:8443/2")
+        )
+        .is_err());
+        assert!(
+            validate_redirect_target("bilibili", &prev, &url("ftp://live.bilibili.com/2")).is_err()
+        );
+
+        let short = url("https://b23.tv/abc");
+        assert!(
+            validate_redirect_target("bilibili", &short, &url("https://live.bilibili.com/6"))
+                .is_ok()
+        );
+        let dy = url("https://v.douyin.com/abc/");
+        assert!(
+            validate_redirect_target("douyin", &dy, &url("https://webcast.amemv.com/share/x"))
+                .is_ok()
+        );
+        assert!(
+            validate_redirect_target("douyin", &dy, &url("https://live.douyin.com/123")).is_ok()
+        );
+        // 本地回环同主机同端口（测试服务）允许；跨端口拒绝。
+        let local = url("http://127.0.0.1:18080/a");
+        assert!(
+            validate_redirect_target("bilibili", &local, &url("http://127.0.0.1:18080/b")).is_ok()
+        );
+        assert!(
+            validate_redirect_target("bilibili", &local, &url("http://127.0.0.1:18081/b")).is_err()
+        );
+    }
+
+    const MATRIX_CHILD_ENV: &str = "OMNIREC_HTTP_MATRIX_CHILD";
+    const MATRIX_TEST_NAME: &str = "platform::http::tests::proxy_http_acceptance_matrix";
+
+    async fn read_mock_head(socket: &mut tokio::net::TcpStream) -> Option<String> {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while buf.len() < 16 * 1024 {
+            let read = socket.read(&mut chunk).await.ok()?;
+            if read == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..read]);
+            if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                return Some(String::from_utf8_lossy(&buf).into_owned());
+            }
+        }
+        None
+    }
+
+    async fn write_mock_reply(socket: &mut tokio::net::TcpStream, status: u16, body: &str) {
+        use tokio::io::AsyncWriteExt;
+        let reason = if status == 200 {
+            "OK"
+        } else {
+            "Proxy Authentication Required"
+        };
+        let reply = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = socket.write_all(reply.as_bytes()).await;
+        let _ = socket.shutdown().await;
+    }
+
+    async fn spawn_http_mock(
+        proxy: bool,
+        mode_407: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> std::net::SocketAddr {
+        use std::sync::atomic::Ordering;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mode_407 = std::sync::Arc::clone(&mode_407);
+                let hits = std::sync::Arc::clone(&hits);
+                tokio::spawn(async move {
+                    let Some(head) = read_mock_head(&mut socket).await else {
+                        return;
+                    };
+                    let target = head
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    let matrix = target.contains("/matrix/");
+                    if matrix {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if proxy && matrix && mode_407.load(Ordering::SeqCst) {
+                        write_mock_reply(&mut socket, 407, "proxy auth required").await;
+                    } else {
+                        let kind = if proxy { "proxy" } else { "direct" };
+                        write_mock_reply(&mut socket, 200, &format!("{kind}:{target}")).await;
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    async fn run_proxy_matrix_child() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let mode_407 = Arc::new(AtomicBool::new(false));
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let origin_hits = Arc::new(AtomicUsize::new(0));
+        let proxy = spawn_http_mock(true, Arc::clone(&mode_407), Arc::clone(&proxy_hits)).await;
+        let origin = spawn_http_mock(
+            false,
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&origin_hits),
+        )
+        .await;
+        let proxy_url = format!("http://{proxy}");
+        let origin_base = format!("http://{origin}");
+        let platforms = ["bilibili", "douyu", "huya", "douyin"];
+        let manager = crate::proxy::manager();
+        let config = |platforms: Vec<String>, url: String| crate::proxy::config::ProxyConfig {
+            enabled: true,
+            url,
+            platforms,
+            error: None,
+        };
+
+        // 4 平台 × 16 种勾选组合 = 64 次响应；选中走代理、未选走直连。
+        let mut responses = 0usize;
+        for mask in 0u8..16 {
+            let selected: Vec<String> = platforms
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| mask & (1 << index) != 0)
+                .map(|(_, platform)| platform.to_string())
+                .collect();
+            manager.apply(config(selected, proxy_url.clone()));
+            for (index, platform) in platforms.iter().enumerate() {
+                let path = format!("/matrix/{mask}/{platform}");
+                let url = format!("{origin_base}{path}");
+                let response = super::execute(
+                    platform,
+                    crate::proxy::Purpose::Room,
+                    super::client().get(&url),
+                    true,
+                    0,
+                )
+                .await
+                .unwrap();
+                let body = super::read_text_capped(response, &url).await.unwrap();
+                let want = if mask & (1 << index) != 0 {
+                    "proxy:"
+                } else {
+                    "direct:"
+                };
+                assert!(
+                    body.starts_with(want) && body.contains(&path),
+                    "mask={mask} platform={platform} body={body}"
+                );
+                responses += 1;
+            }
+        }
+        assert_eq!(responses, 64);
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 32);
+        assert_eq!(origin_hits.load(Ordering::SeqCst), 32);
+
+        // 明文 HTTP 代理返回 407：仅选中平台暂停，未选平台仍直连。
+        mode_407.store(true, Ordering::SeqCst);
+        manager.apply(config(
+            vec!["bilibili".into(), "douyu".into()],
+            proxy_url.clone(),
+        ));
+        let proxy_before = proxy_hits.load(Ordering::SeqCst);
+        let origin_before = origin_hits.load(Ordering::SeqCst);
+        let url = format!("{origin_base}/matrix/407/bilibili");
+        let err = super::execute(
+            "bilibili",
+            crate::proxy::Purpose::Room,
+            super::client().get(&url),
+            true,
+            0,
+        )
+        .await
+        .expect_err("明文代理 407 应归类为代理配置错误");
+        assert!(err.is_proxy_blocked(), "{err}");
+        assert_eq!(err.code(), "proxy_config");
+        let url = format!("{origin_base}/matrix/407/douyu");
+        let paused = super::execute(
+            "douyu",
+            crate::proxy::Purpose::Room,
+            super::client().get(&url),
+            true,
+            0,
+        )
+        .await
+        .expect_err("配置错误应暂停其他选中平台");
+        assert_eq!(paused.code(), "proxy_config");
+        let url = format!("{origin_base}/matrix/407/huya");
+        let body = super::read_text_capped(
+            super::execute(
+                "huya",
+                crate::proxy::Purpose::Room,
+                super::client().get(&url),
+                true,
+                0,
+            )
+            .await
+            .unwrap(),
+            &url,
+        )
+        .await
+        .unwrap();
+        assert!(body.starts_with("direct:"), "{body}");
+        assert_eq!(
+            proxy_hits.load(Ordering::SeqCst),
+            proxy_before + 1,
+            "暂停后不得再请求代理"
+        );
+        assert_eq!(
+            origin_hits.load(Ordering::SeqCst),
+            origin_before + 1,
+            "只有未选平台走直连"
+        );
+
+        // 代理端口拒绝：选中平台自动安全直连。
+        mode_407.store(false, Ordering::SeqCst);
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = dead.local_addr().unwrap().port();
+        drop(dead);
+        manager.apply(config(
+            vec!["bilibili".into()],
+            format!("http://127.0.0.1:{dead_port}"),
+        ));
+        let url = format!("{origin_base}/matrix/refused/bilibili");
+        let response = super::execute(
+            "bilibili",
+            crate::proxy::Purpose::Room,
+            super::client().get(&url),
+            true,
+            0,
+        )
+        .await
+        .expect("代理端口拒绝后应自动直连");
+        let body = super::read_text_capped(response, &url).await.unwrap();
+        assert!(body.starts_with("direct:"), "{body}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn proxy_http_acceptance_matrix() {
+        if std::env::var_os(MATRIX_CHILD_ENV).is_some() {
+            run_proxy_matrix_child().await;
+            return;
+        }
+        // 仅在子进程内设置干扰环境代理并配置独立进程的全局管理器；父进程环境与共享 manager 不变。
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_proxy = format!("http://127.0.0.1:{}", dead.local_addr().unwrap().port());
+        drop(dead);
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([MATRIX_TEST_NAME, "--exact", "--nocapture"])
+            .env(MATRIX_CHILD_ENV, "1");
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            command.env(key, &dead_proxy);
+        }
+        let status = command.status().unwrap();
+        assert!(status.success(), "隔离代理回归子进程失败：{status}");
     }
 }

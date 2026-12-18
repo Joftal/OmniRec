@@ -1,0 +1,548 @@
+//! 统一媒体入口：已选平台的受控下载。
+//!
+//! 每次 `prepare` 为一路媒体在 `127.0.0.1:0` 启动独立授权资源服务：FFmpeg 只拿到带短期随机令牌的
+//! 本机资源地址，不获得回源任意地址的能力。Rust 端固定使用传入 `Route` 的实际出口（代理或临时直连），
+//! 流式转发 FLV/TS、解析改写 HLS 清单（变体、密钥、初始化段、分片），每个新目标都重新执行域名/端口/
+//! 地址策略与会话限制检查，并用 `Purpose::Media` 按目标记账；流内绝不换线，阻断后由进程退出重取流。
+
+mod egress;
+mod hls;
+mod policy;
+mod server;
+mod session;
+#[cfg(test)]
+mod tests;
+
+pub(crate) mod diagnostics {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    /// 一次虎牙受控流请求的脱敏诊断事件。只含短期序号、状态、布尔值和时间/字节计数，
+    /// 不携带 URL、令牌、房间号、代理地址或上游错误原文。
+    #[derive(Clone, Debug)]
+    pub(crate) struct DiagnosticEvent {
+        pub(crate) diagnostic_id: u64,
+        pub(crate) state: &'static str,
+        pub(crate) status: u16,
+        pub(crate) range: bool,
+        pub(crate) duration_ms: u64,
+        pub(crate) bytes: u64,
+        pub(crate) egress: &'static str,
+        pub(crate) code: Option<&'static str>,
+    }
+
+    pub(crate) struct DiagnosticSession {
+        pub(crate) id: u64,
+        /// 来自源站的明确拒绝独立于代理阻断，不能触发出口切换。
+        rejected: Mutex<Option<(u16, u64)>>,
+        #[cfg(test)]
+        events: Mutex<Vec<DiagnosticEvent>>,
+    }
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+    /// 仅虎牙受控会话分配一个短期序号；序号与地址、令牌或 URL 无关。
+    pub(crate) fn session(platform: &str) -> Option<Arc<DiagnosticSession>> {
+        if !platform.eq_ignore_ascii_case("huya") {
+            return None;
+        }
+        Some(Arc::new(DiagnosticSession {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            rejected: Mutex::new(None),
+            #[cfg(test)]
+            events: Mutex::new(Vec::new()),
+        }))
+    }
+
+    impl DiagnosticSession {
+        pub(super) fn note_status(&self, status: u16, headers: &reqwest::header::HeaderMap) {
+            if !matches!(status, 401 | 403 | 412 | 429) {
+                return;
+            }
+            let delay = headers
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(30)
+                .clamp(5, 600);
+            if let Ok(mut slot) = self.rejected.lock() {
+                if slot.is_none_or(|(_, old)| delay > old) {
+                    *slot = Some((status, delay));
+                }
+            }
+        }
+        pub(crate) fn rejection(&self) -> Option<(u16, u64)> {
+            self.rejected.lock().ok().and_then(|v| *v)
+        }
+
+        pub(crate) fn record(&self, event: DiagnosticEvent) {
+            debug_assert_eq!(event.diagnostic_id, self.id);
+            #[cfg(test)]
+            if let Ok(mut events) = self.events.lock() {
+                events.push(event.clone());
+            }
+            tracing::info!(
+                target: "omnirec_lib::proxy::media::diag",
+                diagnostic_id = event.diagnostic_id,
+                state = event.state,
+                status = event.status,
+                range = event.range,
+                duration_ms = event.duration_ms,
+                bytes = event.bytes,
+                egress = event.egress,
+                code = event.code.unwrap_or("-"),
+                "虎牙受控媒体流诊断"
+            );
+        }
+
+        #[cfg(test)]
+        pub(crate) fn events(&self) -> Vec<DiagnosticEvent> {
+            self.events
+                .lock()
+                .map(|guard| guard.clone())
+                .unwrap_or_default()
+        }
+    }
+}
+
+use std::sync::{Arc, Mutex};
+
+use tokio::net::TcpListener;
+use tokio::sync::{watch, Semaphore};
+use url::Url;
+
+use crate::error::AppError;
+use crate::platform::{StreamCandidate, StreamFormat};
+use crate::proxy::{Fault, Purpose, Route, Target};
+
+use egress::{build_egress, TlsExtra};
+use hls::ResourceKind;
+use policy::{sanitize_candidate_headers, Origin, Policy};
+use session::{random_token, resource_name, Core, Resources, Session, SESSION_CONCURRENCY};
+
+/// 路由管理层返回的结构化阻断结果（脱离具体管理器类型，便于合成测试）。
+#[derive(Clone, Debug)]
+pub(crate) struct Verdict {
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
+}
+
+/// 媒体会话向路由管理器记账的最小接口；生产实现调用 `crate::proxy::manager()`。
+pub(crate) trait Backend: Send + Sync {
+    fn current(&self, route: &Route) -> bool;
+    fn check_target(&self, route: &Route, target: &Target) -> Result<(), Verdict>;
+    fn success(&self, route: &Route, target: &Target);
+    /// 返回 `Ok(())` 表示管理器允许尝试新线路；本会话不会在流内换线，只转为 `proxy_retry`。
+    fn failed(&self, route: &Route, target: &Target, fault: Fault) -> Result<(), Verdict>;
+    fn revision(&self, platform: &str, purpose: Purpose) -> u64;
+    /// 持有该线路的活跃连接计数守卫，随会话释放。
+    fn hold_active(&self, route: &Route) -> Box<dyn Send>;
+}
+
+struct LiveBackend;
+
+fn intern_code(raw: &str) -> &'static str {
+    match raw {
+        "proxy_config" => "proxy_config",
+        "proxy_restricted" => "proxy_restricted",
+        "proxy_unavailable" => "proxy_unavailable",
+        "proxy_retry" => "proxy_retry",
+        "proxy_stale" => "proxy_stale",
+        "proxy_unknown" => "proxy_unknown",
+        "media_incompatible" => "media_incompatible",
+        _ => "proxy_unknown",
+    }
+}
+
+fn verdict_from_blocked(blocked: super::Blocked) -> Verdict {
+    Verdict {
+        code: intern_code(&blocked.code),
+        message: blocked.to_string(),
+    }
+}
+
+impl Backend for LiveBackend {
+    fn current(&self, route: &Route) -> bool {
+        super::manager().current(route)
+    }
+
+    fn check_target(&self, route: &Route, target: &Target) -> Result<(), Verdict> {
+        // 已稳定媒体会话使用专用检查：仍服从该会话端点的已知目标限制，但不因全局恢复或
+        // 修改代理地址/勾选而中断；首次 prepare 与起播前由 `current()` 另行复核。
+        super::manager()
+            .check_session_target(route, target)
+            .map_err(verdict_from_blocked)
+    }
+
+    fn success(&self, route: &Route, target: &Target) {
+        super::manager().success(route, target);
+    }
+
+    fn failed(&self, route: &Route, target: &Target, fault: Fault) -> Result<(), Verdict> {
+        super::manager()
+            .failed(route, target, fault)
+            .map(|_| ())
+            .map_err(verdict_from_blocked)
+    }
+
+    fn revision(&self, platform: &str, purpose: Purpose) -> u64 {
+        super::manager().revision(platform, purpose)
+    }
+
+    fn hold_active(&self, route: &Route) -> Box<dyn Send> {
+        Box::new(super::manager().active(route))
+    }
+}
+
+#[derive(Clone)]
+enum InputInner {
+    /// 已选平台（代理或临时直连）：受控下载会话。
+    Controlled(Arc<Session>),
+    /// 未选或关闭代理的普通直连：保持原有 FFmpeg 网络输入，不创建任何本机中转。
+    OrdinaryDirect {
+        route: Route,
+        backend: Arc<dyn Backend>,
+    },
+}
+
+/// 媒体输入：受控下载持有整路本机服务与短期令牌的 RAII 租约（最后一个克隆释放时关闭监听与连接）；
+/// 普通直连只携带原始候选地址、候选头与路由快照。
+#[derive(Clone)]
+pub struct MediaInput {
+    /// 交给 FFmpeg 的地址：受控下载为本机已授权资源地址，普通直连为原始播放地址。
+    pub url: String,
+    /// 交给 FFmpeg 的请求头：受控下载为空（上游头只留在 Rust 侧），普通直连沿用候选头。
+    pub headers: Vec<(String, String)>,
+    inner: InputInner,
+}
+
+impl MediaInput {
+    pub(crate) fn huya_rejection(&self) -> Option<(u16, u64)> {
+        match &self.inner {
+            InputInner::Controlled(session) => session.core.diagnostic.as_ref()?.rejection(),
+            InputInner::OrdinaryDirect { .. } => None,
+        }
+    }
+    /// 虎牙受控拉流的短期不敏感序号，用于关联媒体层与调用方诊断；同一输入克隆共享，
+    /// 最后一个输入释放即失效。普通直连与其他平台返回 `None`。
+    pub(crate) fn diagnostic_id(&self) -> Option<u64> {
+        match &self.inner {
+            InputInner::Controlled(session) => {
+                session.core.diagnostic.as_ref().map(|session| session.id)
+            }
+            InputInner::OrdinaryDirect { .. } => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn diagnostic_events(&self) -> Vec<diagnostics::DiagnosticEvent> {
+        match &self.inner {
+            InputInner::Controlled(session) => session
+                .core
+                .diagnostic
+                .as_ref()
+                .map(|session| session.events())
+                .unwrap_or_default(),
+            InputInner::OrdinaryDirect { .. } => Vec::new(),
+        }
+    }
+
+    /// 最近一次结构化阻断错误码；未发生阻断（含普通直连）时为 `None`。
+    pub fn failure(&self) -> Option<&'static str> {
+        match &self.inner {
+            InputInner::Controlled(session) => session.core.failure_code(),
+            InputInner::OrdinaryDirect { .. } => None,
+        }
+    }
+
+    /// 该路输入对应的路由快照是否仍是管理器当前决定，且未发生阻断。
+    /// 仅用于启动前复核；已经稳定的流不会因为保存设置或全局恢复而自行退出。
+    pub fn current(&self) -> bool {
+        match &self.inner {
+            InputInner::Controlled(session) => session.current(),
+            InputInner::OrdinaryDirect { route, backend } => backend.current(route),
+        }
+    }
+}
+
+/// 清除媒体子进程继承的代理环境变量（变量名大小写不敏感），不修改主进程环境。
+pub fn clean_env(cmd: &mut tokio::process::Command) {
+    const NAMES: [&str; 4] = ["http_proxy", "https_proxy", "all_proxy", "no_proxy"];
+    for (key, _) in std::env::vars_os() {
+        let Some(name) = key.to_str() else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if NAMES.contains(&lower.as_str()) {
+            cmd.env_remove(&key);
+        }
+    }
+    for name in NAMES {
+        cmd.env_remove(name);
+        cmd.env_remove(name.to_ascii_uppercase());
+    }
+}
+
+/// 放在 `-i` 之前的媒体输入参数：
+/// - 受控下载：限制 FFmpeg 输入协议为本地 http（含 TLS/crypto 供 HLS 使用），不注入 `-http_proxy` 或中转环境变量；
+/// - 普通直连：不增加任何协议限制（HTTPS 等原有输入保持原样），只传递安全的 `-headers`。
+pub fn input_args(input: &MediaInput) -> Vec<String> {
+    let mut args = Vec::new();
+    if let InputInner::Controlled(session) = &input.inner {
+        args.push("-protocol_whitelist".to_string());
+        args.push("http,tcp,tls,crypto".to_string());
+        if session.flv_seekable_zero {
+            args.push("-seekable".to_string());
+            args.push("0".to_string());
+        }
+    }
+    if !input.headers.is_empty() {
+        let mut raw = String::new();
+        for (name, value) in &input.headers {
+            let name_ok = !name.is_empty()
+                && !name.contains(['\r', '\n', ':'])
+                && name.bytes().all(|b| b.is_ascii_graphic());
+            if !name_ok || value.contains(['\r', '\n']) {
+                continue;
+            }
+            raw.push_str(name);
+            raw.push_str(": ");
+            raw.push_str(value);
+            raw.push_str("\r\n");
+        }
+        if !raw.is_empty() {
+            args.push("-headers".to_string());
+            args.push(raw);
+        }
+    }
+    args
+}
+
+fn platform_error(code: &'static str, message: impl Into<String>) -> AppError {
+    AppError::Platform {
+        code,
+        message: message.into(),
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct PrepareOptions {
+    pub(crate) backend: Option<Arc<dyn Backend>>,
+    pub(crate) allow_loopback: bool,
+    pub(crate) tls_extra: TlsExtra,
+}
+
+/// 构造一路受控媒体输入。返回的 `MediaInput` 必须存活到对应 FFmpeg 进程退出。
+pub async fn prepare(route: &Route, candidate: &StreamCandidate) -> Result<MediaInput, AppError> {
+    prepare_with(route, candidate, PrepareOptions::default()).await
+}
+
+pub(crate) async fn prepare_with(
+    route: &Route,
+    candidate: &StreamCandidate,
+    options: PrepareOptions,
+) -> Result<MediaInput, AppError> {
+    let diagnostic = diagnostics::session(&route.platform);
+    prepare_with_diagnostic(route, candidate, options, diagnostic).await
+}
+
+/// 录制预读失败时也需要拿到服务端建议的冷却时间。观看仍使用原 prepare 入口。
+pub(crate) async fn prepare_recording(
+    route: &Route,
+    candidate: &StreamCandidate,
+    on_denied: impl FnOnce(u16, u64),
+) -> Result<MediaInput, AppError> {
+    let diagnostic = diagnostics::session(&route.platform);
+    let result = prepare_with_diagnostic(
+        route,
+        candidate,
+        PrepareOptions::default(),
+        diagnostic.clone(),
+    )
+    .await;
+    if result.is_err() {
+        if let Some((status, delay)) = diagnostic.and_then(|d| d.rejection()) {
+            on_denied(status, delay);
+        }
+    }
+    result
+}
+
+async fn prepare_with_diagnostic(
+    route: &Route,
+    candidate: &StreamCandidate,
+    options: PrepareOptions,
+    diagnostic: Option<Arc<diagnostics::DiagnosticSession>>,
+) -> Result<MediaInput, AppError> {
+    let raw_url = candidate
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| platform_error("media_incompatible", "流候选缺少播放地址"))?;
+    let backend: Arc<dyn Backend> = options
+        .backend
+        .clone()
+        .unwrap_or_else(|| Arc::new(LiveBackend));
+    if !backend.current(route) {
+        return Err(platform_error(
+            "proxy_stale",
+            "取流线路已失效，需要重新取流",
+        ));
+    }
+    // 普通直连（总开关关闭或未勾选）：route 没有选中上游端点，保留 FFmpeg 原始网络输入，
+    // 不建本机服务、不套受控域名/端口策略，也不限制 HTTPS 等原有协议。
+    if route.endpoint.is_none() {
+        let headers = candidate
+            .headers
+            .iter()
+            .filter(|(name, value)| {
+                !name.is_empty()
+                    && !name.contains(['\r', '\n', ':'])
+                    && !value.contains(['\r', '\n'])
+            })
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        return Ok(MediaInput {
+            url: raw_url.to_string(),
+            headers,
+            inner: InputInner::OrdinaryDirect {
+                route: route.clone(),
+                backend,
+            },
+        });
+    }
+    let mut url =
+        Url::parse(raw_url).map_err(|_| platform_error("media_incompatible", "流候选地址无效"))?;
+    url.set_fragment(None);
+    let root_flv_candidate = candidate.format == StreamFormat::Flv && url.path().ends_with(".flv");
+    // 受控原始根（FLV、TS、AudioOnly）在探测与每次拉取时统一按正文识别是否为 HLS 清单，
+    // 不能只靠后缀或格式标签；已知 Hls 候选仍走严格清单校验。
+    let root_kind = match candidate.format {
+        StreamFormat::Flv | StreamFormat::HttpTs | StreamFormat::AudioOnly => ResourceKind::Raw,
+        StreamFormat::Hls => ResourceKind::Playlist,
+        StreamFormat::Dash => {
+            return Err(platform_error(
+                "media_incompatible",
+                "受控媒体下载暂不支持 DASH 候选",
+            ));
+        }
+    };
+    let policy = Policy::new(&route.platform, &url, options.allow_loopback)
+        .map_err(|reason| platform_error("media_incompatible", reason.message()))?;
+    // 媒体故障与限制统一按 Purpose::Media 记账，保留传入路线的实际出口与版本快照。
+    let media_route = if route.purpose == Purpose::Media {
+        route.clone()
+    } else {
+        let mut derived = route.clone();
+        derived.purpose = Purpose::Media;
+        derived.revision = backend.revision(&route.platform, Purpose::Media);
+        derived
+    };
+    let initial_target = Target::from_url(&url)
+        .ok_or_else(|| platform_error("media_incompatible", "媒体目标无效"))?;
+    if let Err(verdict) = backend.check_target(&media_route, &initial_target) {
+        return Err(platform_error(verdict.code, verdict.message));
+    }
+    let candidate_origin = Origin::from_url(&url)
+        .ok_or_else(|| platform_error("media_incompatible", "媒体来源无效"))?;
+    let candidate_headers = sanitize_candidate_headers(&candidate.headers);
+    let (egress, adapter, tunnel_token) =
+        build_egress(route, &options.tls_extra, options.allow_loopback).await?;
+    #[cfg(test)]
+    let adapter_port = match &adapter {
+        Some(listener) => Some(listener.local_addr().map_err(AppError::Io)?.port()),
+        None => None,
+    };
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .map_err(AppError::Io)?;
+    let port = listener.local_addr().map_err(AppError::Io)?.port();
+    let token = random_token();
+    let root_id = uuid::Uuid::new_v4().simple().to_string();
+    let mut resources = Resources::default();
+    resources.insert(root_id.clone(), &url, root_kind);
+    let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+    let active = backend.hold_active(&media_route);
+    let core = Arc::new(Core {
+        port,
+        token,
+        candidate_headers: Mutex::new(candidate_headers),
+        candidate_origin,
+        policy,
+        media_route,
+        root_flv_candidate,
+        backend: backend.clone(),
+        egress,
+        diagnostic,
+        resources: Mutex::new(resources),
+        failure: Mutex::new(None),
+        tunnel_failures: Mutex::new(std::collections::HashMap::new()),
+        tunnel_token,
+        #[cfg(test)]
+        adapter_port,
+        tunnel_grants: Mutex::new(std::collections::HashMap::new()),
+        prefetched: Mutex::new(None),
+        sem: Arc::new(Semaphore::new(SESSION_CONCURRENCY)),
+        shutdown_tx,
+        tasks: Mutex::new(Vec::new()),
+        active: Mutex::new(Some(active)),
+    });
+    let mut handles = Vec::new();
+    handles.push(tokio::spawn(server::run_http_server(
+        listener,
+        Arc::downgrade(&core),
+    )));
+    if let Some(adapter_listener) = adapter {
+        handles.push(tokio::spawn(egress::run_adapter(
+            adapter_listener,
+            Arc::downgrade(&core),
+        )));
+    }
+    if let Ok(mut tasks) = core.tasks.lock() {
+        tasks.extend(handles);
+    }
+
+    let probe = match root_kind {
+        ResourceKind::Playlist => server::probe_playlist(&core, &url)
+            .await
+            .map(|()| ResourceKind::Playlist),
+        ResourceKind::Raw => match server::probe_raw(&core, &root_id, &url).await {
+            Ok(server::RawProbe::Raw) => Ok(ResourceKind::Raw),
+            Ok(server::RawProbe::Playlist) => Ok(ResourceKind::Playlist),
+            Err(failure) => Err(failure),
+        },
+    };
+    let final_kind = match probe {
+        Ok(kind) => kind,
+        Err(failure) => {
+            core.shutdown();
+            return Err(platform_error(failure.code, failure.message));
+        }
+    };
+    let final_name = resource_name(&url, final_kind);
+    if final_kind != root_kind {
+        if let Ok(mut guard) = core.resources.lock() {
+            guard.update_kind(&root_id, final_kind);
+        }
+        if final_kind == ResourceKind::Playlist {
+            if let Ok(mut guard) = core.prefetched.lock() {
+                guard.take();
+            }
+        }
+    }
+    let local_url = core.local_url(&root_id, &final_name);
+    let flv_seekable_zero = route.platform.eq_ignore_ascii_case("douyu")
+        && root_flv_candidate
+        && final_kind == ResourceKind::Raw;
+    let session = Arc::new(Session {
+        core,
+        original_route: route.clone(),
+        flv_seekable_zero,
+    });
+    Ok(MediaInput {
+        url: local_url,
+        headers: Vec::new(),
+        inner: InputInner::Controlled(session),
+    })
+}

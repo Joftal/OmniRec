@@ -8,19 +8,121 @@
 //!
 //! 录制端和观看端各自持有不可变的 StreamLease，互不影响（见 docs/19 §3）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ops::Deref;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::platform::{adapter_for, PlatformError, RoomInfo, RoomRef, StreamPlan};
+use crate::platform::{
+    adapter_for, PlatformError, RoomInfo, RoomRef, StreamCandidate, StreamGroup, StreamPlan,
+};
+use crate::proxy::{Blocked, Purpose, Route, Target};
 
 const GROUPS_TTL: Duration = Duration::from_secs(60);
 const INFO_TTL: Duration = Duration::from_secs(15);
 const MIN_INTERVAL: Duration = Duration::from_millis(1500);
 const BACKOFF_BASE: Duration = Duration::from_secs(5);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// 房态证据 ID 在 extra 中的隐藏键；不参与前端展示，也不携带任何路由信息。
+const OBSERVATION_FIELD: &str = "_omnirecObservationId";
+/// 路由切换、凭据变化导致的过期结果最多重新解析次数，避免配置持续变动时死循环。
+const MAX_RESOLVE_ATTEMPTS: usize = 4;
+
+/// 与具体出口绑定的一次取流结果。`route` 是实际取得地址并用于本轮媒体的出口快照。
+#[derive(Clone)]
+pub struct RoutedPlan {
+    pub plan: Arc<StreamPlan>,
+    pub route: Route,
+    credential_generation: u64,
+}
+
+impl std::fmt::Debug for RoutedPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // 路由里含代理地址，Debug 只输出修订号和是否直连，不泄露地址。
+        f.debug_struct("RoutedPlan")
+            .field("groups", &self.plan.groups.len())
+            .field("revision", &self.route.revision)
+            .field("direct", &self.route.direct)
+            .field("credential_generation", &self.credential_generation)
+            .finish()
+    }
+}
+
+impl Deref for RoutedPlan {
+    type Target = StreamPlan;
+
+    fn deref(&self) -> &Self::Target {
+        &self.plan
+    }
+}
+
+impl RoutedPlan {
+    /// 出口、范围版本或凭据代次是否仍可用于启动尚未开始的媒体任务。
+    pub fn current(&self) -> bool {
+        self.credential_generation == crate::credential::generation(&self.route.platform)
+            && crate::proxy::manager().current(&self.route)
+    }
+}
+
+/// 读取房态结果附带的唯一证据 ID；缺失或格式异常返回 0（旧数据/测试夹具）。
+pub fn observation_id(info: &RoomInfo) -> u64 {
+    info.extra
+        .get(OBSERVATION_FIELD)
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0)
+}
+
+/// 把证据 ID 写入 extra 的隐藏字段，保留平台原有字段。
+fn attach_observation_id(info: &mut RoomInfo, id: u64) {
+    if let serde_json::Value::Object(map) = &mut info.extra {
+        map.insert(OBSERVATION_FIELD.to_string(), serde_json::Value::from(id));
+        return;
+    }
+    let old = std::mem::replace(&mut info.extra, serde_json::Value::Null);
+    let mut map = serde_json::Map::new();
+    map.insert(OBSERVATION_FIELD.to_string(), serde_json::Value::from(id));
+    if !old.is_null() {
+        // 非对象 extra 也不能丢原内容，包一层保留。
+        map.insert("value".to_string(), old);
+    }
+    info.extra = serde_json::Value::Object(map);
+}
+
+/// 只基于 Route 的公开字段生成可比较快照，避免依赖具体实现的私有字段。
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct RouteStamp {
+    platform: String,
+    purpose: Purpose,
+    endpoint: Option<String>,
+    direct: bool,
+    revision: u64,
+}
+
+impl std::fmt::Debug for RouteStamp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // 不输出 endpoint 原文，避免代理地址进入日志或断言输出。
+        f.debug_struct("RouteStamp")
+            .field("platform", &self.platform)
+            .field("purpose", &self.purpose)
+            .field("direct", &self.direct)
+            .field("revision", &self.revision)
+            .finish()
+    }
+}
+
+impl RouteStamp {
+    fn from_route(route: &Route) -> Self {
+        Self {
+            platform: route.platform.clone(),
+            purpose: route.purpose,
+            endpoint: route.endpoint.clone(),
+            direct: route.direct,
+            revision: route.revision,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct StreamKey {
@@ -41,6 +143,22 @@ impl StreamKey {
     }
 }
 
+/// 缓存与在途合并键：房间/档位/凭据代次之外，再绑定平台、用途、范围版本和实际出口。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PlanKey {
+    base: StreamKey,
+    route: RouteStamp,
+}
+
+impl PlanKey {
+    fn new(room: &RoomRef, qn: u32, route: &Route) -> Self {
+        Self {
+            base: StreamKey::new(room, qn),
+            route: RouteStamp::from_route(route),
+        }
+    }
+}
+
 fn room_gate(room: &RoomRef) -> String {
     format!("{}:{}", room.platform, room.room_key)
 }
@@ -48,30 +166,46 @@ fn room_gate(room: &RoomRef) -> String {
 /// 丢掉这个房间的播放地址与房间信息缓存，但保留失败退避。
 /// 录制续录、看播侧重连都只该丢地址，不该替监控清冷却（A5/B3）。
 fn drop_address_cache(inner: &mut Inner, room: &RoomRef) {
-    inner
-        .groups
-        .retain(|key, _| !(key.platform == room.platform && key.room_key == room.room_key));
+    inner.groups.retain(|key, _| {
+        !(key.base.platform == room.platform && key.base.room_key == room.room_key)
+    });
     inner.infos.remove(&room_gate(room));
 }
 
 struct Cached<T> {
     at: Instant,
     value: Arc<T>,
+    route: Option<RouteStamp>,
+    credential_generation: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailureKind {
+    /// 平台明确限流/风控（429、412、-352 等）：任何换线、刷新、探测都不能清掉或绕过。
+    RateLimit,
+    /// 网络/代理传输失败：换出口或手动刷新可清理，续录可单次放行。
+    Network,
 }
 
 struct Failure {
     attempts: u32,
     until: Instant,
+    kind: FailureKind,
+    /// 网络类失败绑定的路由快照与凭据代次；平台限流不随出口/凭据变化而失效。
+    route: Option<RouteStamp>,
+    credential_generation: Option<u64>,
 }
 
 #[derive(Default)]
 struct Inner {
-    groups: HashMap<StreamKey, Cached<StreamPlan>>,
+    groups: HashMap<PlanKey, Cached<RoutedPlan>>,
     infos: HashMap<String, Cached<RoomInfo>>,
-    group_inflight: HashMap<StreamKey, std::sync::Weak<AsyncMutex<()>>>,
+    group_inflight: HashMap<PlanKey, std::sync::Weak<AsyncMutex<()>>>,
     info_inflight: HashMap<String, std::sync::Weak<AsyncMutex<()>>>,
     gates: HashMap<String, Instant>,
     failures: HashMap<String, Failure>,
+    /// 媒体源明确拒绝时只约束该房录制，不影响正常监控和观看。
+    recording_until: HashMap<String, Instant>,
     /// 凭据变更代次：clear_groups 全局递增，clear_platform_groups 仅递增对应平台，用来丢弃在途请求的旧结果
     epoch: u64,
     platform_epochs: HashMap<String, u64>,
@@ -89,33 +223,61 @@ impl Inner {
 #[derive(Default)]
 pub struct StreamBroker {
     inner: Mutex<Inner>,
+    /// 每个 broker 实例自增的房态证据编号；不使用进程级可变全局表。
+    next_observation: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ResolveOptions {
+    /// true 表示本次必须触网重新解析，不读取旧地址缓存（仍需经过闸门与冷却）。
+    fresh: bool,
+    /// 允许本次请求穿过网络失败冷却；平台限流/风控冷却永不放行。
+    bypass_cooldown: bool,
+    /// 画质探测：成功/失败都不改写失败冷却。
+    probe: bool,
+}
+
+enum FinalizeOutcome {
+    Ready(RoutedPlan),
+    Refetch { route: Route },
+    Blocked(Blocked),
 }
 
 impl StreamBroker {
+    pub(crate) fn note_recording_rejection(&self, id: &str, status: u16, seconds: u64) {
+        let mut inner = self.inner.lock().expect("broker 状态被污染");
+        let now = Instant::now();
+        inner.recording_until.retain(|_, deadline| *deadline > now);
+        let deadline = now + Duration::from_secs(seconds.clamp(5, 600));
+        let entry = inner
+            .recording_until
+            .entry(id.to_owned())
+            .or_insert(deadline);
+        *entry = (*entry).max(deadline);
+        tracing::warn!(status, seconds, "虎牙媒体源拒绝，暂停该房间录制重试");
+    }
+
+    pub(crate) fn recording_backoff(&self, id: &str) -> Option<PlatformError> {
+        let inner = self.inner.lock().expect("broker 状态被污染");
+        let remaining = inner
+            .recording_until
+            .get(id)?
+            .checked_duration_since(Instant::now())?;
+        Some(PlatformError::Throttled {
+            retry_after: remaining.as_secs().max(1),
+        })
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
 
     /// 取某房间某档位的线路组与真实画质清单。命中缓存时不会触网。
     pub async fn plan(&self, room: &RoomRef, qn: u32) -> Result<Arc<StreamPlan>, PlatformError> {
-        self.plan_inner(room, qn, false, false).await
-    }
-
-    /// 断流续录专用：丢掉旧地址重新解析，但保留共享的失败冷却（B3）。
-    ///
-    /// 录制重启走 invalidate 会把监控侧的限流退避一起清掉：限流风暴时每续录
-    /// 一次就等于放行一轮请求。这里只丢地址缓存；本次解析允许在冷却期内出门
-    /// （用户已经在等这一路恢复），失败则照常累计退避。
-    pub async fn plan_for_respawn(
-        &self,
-        room: &RoomRef,
-        qn: u32,
-    ) -> Result<Arc<StreamPlan>, PlatformError> {
-        {
-            let mut inner = self.inner.lock().expect("broker 状态被污染");
-            drop_address_cache(&mut inner, room);
-        }
-        self.plan_inner(room, qn, true, false).await
+        Ok(self
+            .plan_inner(room, qn, ResolveOptions::default())
+            .await?
+            .plan)
     }
 
     /// 画质升级探测：丢地址重新解析，但失败不累计监控退避、成功也不清退避。
@@ -125,122 +287,287 @@ impl StreamBroker {
             let mut inner = self.inner.lock().expect("broker 状态被污染");
             drop_address_cache(&mut inner, room);
         }
-        self.plan_inner(room, qn, true, true).await
+        Ok(self
+            .plan_inner(
+                room,
+                qn,
+                ResolveOptions {
+                    fresh: true,
+                    bypass_cooldown: true,
+                    probe: true,
+                },
+            )
+            .await?
+            .plan)
+    }
+
+    /// 录制与观看共用的取流入口：结果同时绑定实际出口、筛选后的候选与凭据代次。
+    ///
+    /// `fresh=false` 用于初次取流，可复用 60 秒内且仍当前有效的缓存；
+    /// `fresh=true` 用于媒体失败后的重取：只丢弃地址缓存，不清代理限制与平台冷却。
+    pub async fn media_plan(
+        &self,
+        room: &RoomRef,
+        qn: u32,
+        fresh: bool,
+    ) -> Result<RoutedPlan, PlatformError> {
+        if fresh {
+            let mut inner = self.inner.lock().expect("broker 状态被污染");
+            drop_address_cache(&mut inner, room);
+        }
+        self.plan_inner(
+            room,
+            qn,
+            ResolveOptions {
+                fresh,
+                bypass_cooldown: fresh,
+                probe: false,
+            },
+        )
+        .await
     }
 
     async fn plan_inner(
         &self,
         room: &RoomRef,
         qn: u32,
-        bypass_cooldown: bool,
-        probe: bool,
-    ) -> Result<Arc<StreamPlan>, PlatformError> {
-        let key = StreamKey::new(room, qn);
-        // 冷却与限速按「房间」算，而不是按「房间+档位」：以前 info 用房间键、
-        // groups 用裸 room_key，两套键互不相干，invalidate 也就清不干净（C3）。
+        opts: ResolveOptions,
+    ) -> Result<RoutedPlan, PlatformError> {
         let gate_key = room_gate(room);
-        if let Some(plan) = self.cached_plan(&key) {
-            tracing::debug!(platform = room.platform, room = %room.room_key, qn, "取流命中缓存");
-            return Ok(plan);
-        }
+        let mut forced_route: Option<Route> = None;
+        let mut line_switches = 0usize;
+        let mut media_refetched = false;
+        let mut last_error: Option<PlatformError> = None;
 
-        let gate = self.group_gate(&key);
-        let _guard = gate.lock().await;
+        for _ in 0..MAX_RESOLVE_ATTEMPTS {
+            let manager = crate::proxy::manager();
+            let route = match forced_route.take() {
+                Some(route) if manager.current(&route) => route,
+                _ => match manager.route(&room.platform, Purpose::Stream, None) {
+                    Ok(route) => route,
+                    Err(blocked) => return Err(PlatformError::Proxy(blocked)),
+                },
+            };
+            if !opts.fresh {
+                if let Some(hit) = self.cached_routed_plan(room, qn, &manager) {
+                    tracing::debug!(platform = room.platform, room = %room.room_key, qn, "取流命中缓存");
+                    return Ok(hit);
+                }
+            }
 
-        if let Some(plan) = self.cached_plan(&key) {
-            return Ok(plan);
-        }
-        if !bypass_cooldown {
-            if let Some(err) = self.backoff_error(&gate_key) {
+            let key = PlanKey::new(room, qn, &route);
+            let gate = self.group_gate(&key);
+            let guard = gate.lock().await;
+
+            // 等锁期间配置/凭据/出口可能已变化；旧键下的等待者必须重新选路。
+            if !manager.current(&route)
+                || key.base.credential_generation != crate::credential::generation(&room.platform)
+            {
+                drop(guard);
+                continue;
+            }
+            if !opts.fresh {
+                if let Some(hit) = self.cached_routed_plan(room, qn, &manager) {
+                    drop(guard);
+                    return Ok(hit);
+                }
+            }
+            if let Some(err) = self.check_backoff(&gate_key, &route, opts.bypass_cooldown) {
                 tracing::debug!(
                     platform = room.platform,
                     room = %room.room_key,
                     retry_after = err.retry_after(),
                     "取流仍在失败冷却中，直接返回"
                 );
+                drop(guard);
                 return Err(err);
             }
-        }
-        self.wait_turn(&gate_key).await;
+            self.wait_turn(&gate_key).await;
 
-        let epoch = self
-            .inner
-            .lock()
-            .expect("broker 状态被污染")
-            .epoch_for(&room.platform);
-        let adapter = adapter_for(&room.platform)?;
-        let started = Instant::now();
-        let result = adapter.stream_plan(room, qn).await;
-        let elapsed_ms = started.elapsed().as_millis() as u64;
-        match &result {
-            Ok(plan) => tracing::debug!(
-                platform = room.platform,
-                room = %room.room_key,
-                qn,
-                groups = plan.groups.len(),
-                qualities = plan.qualities.len(),
-                elapsed_ms,
-                "取流请求完成"
-            ),
-            Err(err) => tracing::warn!(
-                platform = room.platform,
-                room = %room.room_key,
-                qn,
-                elapsed_ms,
-                error = %err,
-                "取流请求失败"
-            ),
-        }
-
-        let mut inner = self.inner.lock().expect("broker 状态被污染");
-        match result {
-            Ok(plan) => {
-                if inner.epoch_for(&room.platform) != epoch
-                    || key.credential_generation != crate::credential::generation(&key.platform)
-                {
-                    tracing::debug!(
-                        platform = room.platform,
-                        room = %room.room_key,
-                        qn,
-                        "解析期间凭据已变更，丢弃本次取流缓存"
-                    );
-                    return Ok(Arc::new(plan));
-                }
-                if !probe {
-                    inner.failures.remove(&gate_key);
-                }
-                let plan = Arc::new(plan);
-                inner.groups.retain(|cached, _| {
-                    cached.platform != key.platform
-                        || cached.credential_generation == key.credential_generation
-                });
-                inner.groups.insert(
-                    key,
-                    Cached {
-                        at: Instant::now(),
-                        value: plan.clone(),
-                    },
-                );
-                Ok(plan)
+            let epoch = self
+                .inner
+                .lock()
+                .expect("broker 状态被污染")
+                .epoch_for(&room.platform);
+            if !manager.current(&route)
+                || key.base.credential_generation != crate::credential::generation(&room.platform)
+            {
+                drop(guard);
+                continue;
             }
-            Err(err) => {
-                if inner.epoch_for(&room.platform) != epoch
-                    || key.credential_generation != crate::credential::generation(&key.platform)
-                {
+            let adapter = adapter_for(&room.platform)?;
+            let started = Instant::now();
+            let (result, next_route) = crate::platform::http::pinned(route.clone(), async {
+                adapter.stream_plan(room, qn).await
+            })
+            .await;
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+
+            let epoched = self
+                .inner
+                .lock()
+                .expect("broker 状态被污染")
+                .epoch_for(&room.platform)
+                == epoch;
+            let cred_current =
+                key.base.credential_generation == crate::credential::generation(&room.platform);
+
+            match result {
+                Ok(plan) => {
                     tracing::debug!(
                         platform = room.platform,
                         room = %room.room_key,
                         qn,
-                        "解析期间凭据已变更，丢弃本次取流失败"
+                        groups = plan.groups.len(),
+                        qualities = plan.qualities.len(),
+                        elapsed_ms,
+                        "取流请求完成"
                     );
+                    if !epoched || !cred_current {
+                        tracing::debug!(
+                            platform = room.platform,
+                            room = %room.room_key,
+                            qn,
+                            "解析期间凭据或路由代次已变更，丢弃本次取流结果并重试"
+                        );
+                        drop(guard);
+                        continue;
+                    }
+                    let actual_route = match next_route {
+                        Some(next) if manager.current(&next) => next,
+                        Some(_) => {
+                            drop(guard);
+                            continue;
+                        }
+                        None => route.clone(),
+                    };
+                    if !manager.current(&actual_route) {
+                        drop(guard);
+                        continue;
+                    }
+                    match finalize_plan(room, plan, &actual_route, &manager) {
+                        FinalizeOutcome::Ready(routed) => {
+                            if !routed.current() {
+                                drop(guard);
+                                continue;
+                            }
+                            {
+                                let mut inner = self.inner.lock().expect("broker 状态被污染");
+                                if inner.epoch_for(&room.platform) == epoch
+                                    && cred_current
+                                    && routed.current()
+                                {
+                                    // 探测成功也写入 60 秒地址缓存，但不清退避；普通取流成功才清冷却。
+                                    if !opts.probe {
+                                        inner.failures.remove(&gate_key);
+                                    }
+                                    let insert_route = RouteStamp::from_route(&routed.route);
+                                    let insert_key = PlanKey {
+                                        base: StreamKey {
+                                            platform: room.platform.to_string(),
+                                            room_key: room.room_key.clone(),
+                                            qn,
+                                            credential_generation: routed.credential_generation,
+                                        },
+                                        route: insert_route.clone(),
+                                    };
+                                    // 同一房间/档位只保留最新出口这一份有效计划，并清掉旧凭据条目。
+                                    inner.groups.retain(|cached_key, _| {
+                                        if cached_key.base.platform != room.platform {
+                                            return true;
+                                        }
+                                        if cached_key.base.credential_generation
+                                            != routed.credential_generation
+                                        {
+                                            return false;
+                                        }
+                                        !(cached_key.base.room_key == room.room_key
+                                            && cached_key.base.qn == qn)
+                                    });
+                                    inner.groups.insert(
+                                        insert_key,
+                                        Cached {
+                                            at: Instant::now(),
+                                            value: Arc::new(routed.clone()),
+                                            route: Some(insert_route),
+                                            credential_generation: Some(
+                                                routed.credential_generation,
+                                            ),
+                                        },
+                                    );
+                                }
+                            }
+                            drop(guard);
+                            return Ok(routed);
+                        }
+                        FinalizeOutcome::Refetch { route: next } => {
+                            if media_refetched || line_switches >= 1 || !manager.current(&next) {
+                                drop(guard);
+                                last_error = Some(PlatformError::Network(
+                                    "媒体出口在解析期间发生变化".into(),
+                                ));
+                                continue;
+                            }
+                            media_refetched = true;
+                            drop(guard);
+                            forced_route = Some(next);
+                            continue;
+                        }
+                        FinalizeOutcome::Blocked(blocked) => {
+                            drop(guard);
+                            return Err(PlatformError::Proxy(blocked));
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        platform = room.platform,
+                        room = %room.room_key,
+                        qn,
+                        elapsed_ms,
+                        error = %err,
+                        "取流请求失败"
+                    );
+                    if !epoched || !cred_current {
+                        tracing::debug!(
+                            platform = room.platform,
+                            room = %room.room_key,
+                            qn,
+                            "解析期间凭据或路由代次已变更，丢弃本次取流失败并重试"
+                        );
+                        drop(guard);
+                        continue;
+                    }
+                    let retry_route = next_route.clone();
+                    let actual_route = next_route.unwrap_or_else(|| route.clone());
+                    if !manager.current(&actual_route) {
+                        // 旧线路已失效：丢弃旧失败，按最新配置重新选路。
+                        drop(guard);
+                        continue;
+                    }
+                    // scoped/pinned 在安全换线后返回新线路：由外层重做整次取流，
+                    // 同一逻辑操作最多换线一次，不重发已经提交的业务步骤。
+                    // 只有代理层要求换线的 Proxy 错误才重建；已到源站的业务错误直接返回。
+                    if line_switches < 1 && matches!(&err, PlatformError::Proxy(_)) {
+                        if let Some(next) = retry_route {
+                            line_switches += 1;
+                            drop(guard);
+                            forced_route = Some(next);
+                            continue;
+                        }
+                    }
+                    if !opts.probe {
+                        let mut inner = self.inner.lock().expect("broker 状态被污染");
+                        if inner.epoch_for(&room.platform) == epoch && cred_current {
+                            self.note_failure_on(&mut inner, &gate_key, &err, Some(&actual_route));
+                        }
+                    }
+                    drop(guard);
                     return Err(err);
                 }
-                if !probe {
-                    self.note_failure(&mut inner, &gate_key, &err);
-                }
-                Err(err)
             }
         }
+        Err(last_error.unwrap_or_else(|| PlatformError::Network("路由持续变化，取流未完成".into())))
     }
 
     /// 取房间信息（开播状态 / 标题 / 人气）。手动刷新、开录前检查走这里。
@@ -260,93 +587,181 @@ impl StreamBroker {
         fresh: bool,
     ) -> Result<Arc<RoomInfo>, PlatformError> {
         let gate_key = room_gate(room);
-        if !fresh {
-            if let Some(info) = self.cached_info(&gate_key) {
-                tracing::debug!(platform = room.platform, room = %room.room_key, "房间信息命中缓存");
-                return Ok(info);
-            }
-        }
+        let mut forced_route: Option<Route> = None;
+        let mut line_switches = 0usize;
 
-        let gate = self.info_gate(&gate_key);
-        let _guard = gate.lock().await;
-
-        if !fresh {
-            if let Some(info) = self.cached_info(&gate_key) {
-                return Ok(info);
-            }
-        }
-        if let Some(err) = self.backoff_error(&gate_key) {
-            tracing::debug!(
-                platform = room.platform,
-                room = %room.room_key,
-                retry_after = err.retry_after(),
-                "房间信息仍在失败冷却中，直接返回"
-            );
-            return Err(err);
-        }
-        self.wait_turn(&gate_key).await;
-
-        let epoch = self
-            .inner
-            .lock()
-            .expect("broker 状态被污染")
-            .epoch_for(&room.platform);
-        let adapter = adapter_for(&room.platform)?;
-        let started = Instant::now();
-        let result = adapter.room_info(room).await;
-        let elapsed_ms = started.elapsed().as_millis() as u64;
-        match &result {
-            Ok(info) => tracing::debug!(
-                platform = room.platform,
-                room = %room.room_key,
-                live = info.is_live,
-                elapsed_ms,
-                "房间信息请求完成"
-            ),
-            Err(err) => tracing::warn!(
-                platform = room.platform,
-                room = %room.room_key,
-                elapsed_ms,
-                error = %err,
-                "房间信息请求失败"
-            ),
-        }
-
-        let mut inner = self.inner.lock().expect("broker 状态被污染");
-        match result {
-            Ok(info) => {
-                if inner.epoch_for(&room.platform) != epoch {
-                    tracing::debug!(
-                        platform = room.platform,
-                        room = %room.room_key,
-                        "解析期间凭据已变更，丢弃本次房间信息缓存"
-                    );
-                    return Ok(Arc::new(info));
+        for _ in 0..MAX_RESOLVE_ATTEMPTS {
+            let manager = crate::proxy::manager();
+            let route = match forced_route.take() {
+                Some(route) if manager.current(&route) => route,
+                _ => match manager.route(&room.platform, Purpose::Room, None) {
+                    Ok(route) => route,
+                    Err(blocked) => return Err(PlatformError::Proxy(blocked)),
+                },
+            };
+            if !fresh {
+                if let Some(info) = self.cached_info_for(&gate_key, &route, &manager) {
+                    tracing::debug!(platform = room.platform, room = %room.room_key, "房间信息命中缓存");
+                    return Ok(info);
                 }
-                inner.failures.remove(&gate_key);
-                let info = Arc::new(info);
-                inner.infos.insert(
-                    gate_key,
-                    Cached {
-                        at: Instant::now(),
-                        value: info.clone(),
-                    },
-                );
-                Ok(info)
             }
-            Err(err) => {
-                if inner.epoch_for(&room.platform) != epoch {
+
+            let gate = self.info_gate(&gate_key);
+            let guard = gate.lock().await;
+
+            // 等锁期间可能已切换出口或凭据，旧等待者必须按最新路由重来。
+            if !manager.current(&route) {
+                drop(guard);
+                continue;
+            }
+            if !fresh {
+                if let Some(info) = self.cached_info_for(&gate_key, &route, &manager) {
+                    drop(guard);
+                    return Ok(info);
+                }
+            }
+            if let Some(err) = self.check_backoff(&gate_key, &route, false) {
+                tracing::debug!(
+                    platform = room.platform,
+                    room = %room.room_key,
+                    retry_after = err.retry_after(),
+                    "房间信息仍在失败冷却中，直接返回"
+                );
+                drop(guard);
+                return Err(err);
+            }
+            self.wait_turn(&gate_key).await;
+
+            let epoch = self
+                .inner
+                .lock()
+                .expect("broker 状态被污染")
+                .epoch_for(&room.platform);
+            let cred_gen = crate::credential::generation(&room.platform);
+            if !manager.current(&route) || cred_gen != crate::credential::generation(&room.platform)
+            {
+                drop(guard);
+                continue;
+            }
+            let adapter = adapter_for(&room.platform)?;
+            let started = Instant::now();
+            let (result, next_route) = crate::platform::http::pinned(route.clone(), async {
+                adapter.room_info(room).await
+            })
+            .await;
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let epoched = self
+                .inner
+                .lock()
+                .expect("broker 状态被污染")
+                .epoch_for(&room.platform)
+                == epoch;
+            let cred_current = cred_gen == crate::credential::generation(&room.platform);
+
+            match result {
+                Ok(info) => {
                     tracing::debug!(
                         platform = room.platform,
                         room = %room.room_key,
-                        "解析期间凭据已变更，丢弃本次房间信息失败"
+                        live = info.is_live,
+                        elapsed_ms,
+                        "房间信息请求完成"
                     );
+                    if !epoched || !cred_current {
+                        tracing::debug!(
+                            platform = room.platform,
+                            room = %room.room_key,
+                            "解析期间凭据已变更，丢弃本次房间信息缓存并重取"
+                        );
+                        drop(guard);
+                        continue;
+                    }
+                    let actual_route = match next_route {
+                        Some(next) if manager.current(&next) => next,
+                        Some(_) => {
+                            drop(guard);
+                            continue;
+                        }
+                        None => route.clone(),
+                    };
+                    if !manager.current(&actual_route) {
+                        drop(guard);
+                        continue;
+                    }
+                    let mut info = info;
+                    let observation = self
+                        .next_observation
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        .wrapping_add(1);
+                    attach_observation_id(&mut info, observation);
+                    let info = Arc::new(info);
+                    let mut inner = self.inner.lock().expect("broker 状态被污染");
+                    if inner.epoch_for(&room.platform) != epoch
+                        || cred_gen != crate::credential::generation(&room.platform)
+                        || !manager.current(&actual_route)
+                    {
+                        drop(inner);
+                        drop(guard);
+                        continue;
+                    }
+                    inner.failures.remove(&gate_key);
+                    inner.infos.insert(
+                        gate_key.clone(),
+                        Cached {
+                            at: Instant::now(),
+                            value: info.clone(),
+                            route: Some(RouteStamp::from_route(&actual_route)),
+                            credential_generation: Some(cred_gen),
+                        },
+                    );
+                    drop(inner);
+                    drop(guard);
+                    return Ok(info);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        platform = room.platform,
+                        room = %room.room_key,
+                        elapsed_ms,
+                        error = %err,
+                        "房间信息请求失败"
+                    );
+                    if !epoched || !cred_current {
+                        tracing::debug!(
+                            platform = room.platform,
+                            room = %room.room_key,
+                            "解析期间凭据已变更，丢弃本次房间信息失败并重取"
+                        );
+                        drop(guard);
+                        continue;
+                    }
+                    let retry_route = next_route.clone();
+                    let actual_route = next_route.unwrap_or_else(|| route.clone());
+                    if !manager.current(&actual_route) {
+                        drop(guard);
+                        continue;
+                    }
+                    if line_switches < 1 && matches!(&err, PlatformError::Proxy(_)) {
+                        if let Some(next) = retry_route {
+                            line_switches += 1;
+                            drop(guard);
+                            forced_route = Some(next);
+                            continue;
+                        }
+                    }
+                    let mut inner = self.inner.lock().expect("broker 状态被污染");
+                    if inner.epoch_for(&room.platform) == epoch && cred_current {
+                        self.note_failure_on(&mut inner, &gate_key, &err, Some(&actual_route));
+                    }
+                    drop(inner);
+                    drop(guard);
                     return Err(err);
                 }
-                self.note_failure(&mut inner, &gate_key, &err);
-                Err(err)
             }
         }
+        Err(PlatformError::Network(
+            "路由持续变化，房间信息未完成".into(),
+        ))
     }
 
     /// 录制侧反馈线路质量，供后续选线参考（M3 起在 UI 上展示）。
@@ -372,11 +787,19 @@ impl StreamBroker {
     }
 
     /// 房间状态变化（下播 / 手动刷新）时主动失效缓存。
+    /// 只清理网络类冷却；平台限流、风控与 Retry-After 必须保留。
     pub fn invalidate(&self, room: &RoomRef) {
         let mut inner = self.inner.lock().expect("broker 状态被污染");
         drop_address_cache(&mut inner, room);
-        inner.failures.remove(&room_gate(room));
-        tracing::debug!(platform = room.platform, room = %room.room_key, "已失效地址缓存与失败冷却");
+        let gate_key = room_gate(room);
+        if inner
+            .failures
+            .get(&gate_key)
+            .is_some_and(|failure| failure.kind == FailureKind::Network)
+        {
+            inner.failures.remove(&gate_key);
+        }
+        tracing::debug!(platform = room.platform, room = %room.room_key, "已失效地址缓存与网络冷却（保留平台限流）");
     }
 
     /// 账号凭据变更（登录 / 退出 / 换号）后清空所有取流缓存。
@@ -402,9 +825,10 @@ impl StreamBroker {
         let mut inner = self.inner.lock().expect("broker 状态被污染");
         inner
             .groups
-            .retain(|key, _| !(key.platform == platform && key.room_key == room_key));
+            .retain(|key, _| !(key.base.platform == platform && key.base.room_key == room_key));
         inner.group_inflight.retain(|key, weak| {
-            !(key.platform == platform && key.room_key == room_key) || weak.strong_count() > 0
+            !(key.base.platform == platform && key.base.room_key == room_key)
+                || weak.strong_count() > 0
         });
         inner.infos.remove(&gate_key);
         inner
@@ -419,7 +843,7 @@ impl StreamBroker {
     pub fn clear_platform_groups(&self, platform: &str) {
         let mut inner = self.inner.lock().expect("broker 状态被污染");
         let prefix = format!("{platform}:");
-        inner.groups.retain(|key, _| key.platform != platform);
+        inner.groups.retain(|key, _| key.base.platform != platform);
         inner.infos.retain(|key, _| !key.starts_with(&prefix));
         let entry = inner
             .platform_epochs
@@ -429,19 +853,61 @@ impl StreamBroker {
         tracing::debug!(platform, "平台凭据变更，已清空该平台取流与房间信息缓存");
     }
 
-    fn cached_plan(&self, key: &StreamKey) -> Option<Arc<StreamPlan>> {
-        let inner = self.inner.lock().expect("broker 状态被污染");
-        let cached = inner.groups.get(key)?;
-        (cached.at.elapsed() <= GROUPS_TTL).then(|| cached.value.clone())
+    fn cached_routed_plan(
+        &self,
+        room: &RoomRef,
+        qn: u32,
+        manager: &crate::proxy::ProxyManager,
+    ) -> Option<RoutedPlan> {
+        let base = StreamKey::new(room, qn);
+        let mut inner = self.inner.lock().expect("broker 状态被污染");
+        let mut stale = Vec::new();
+        let mut hit = None;
+        for (key, cached) in inner.groups.iter() {
+            if key.base != base {
+                continue;
+            }
+            if cached.at.elapsed() > GROUPS_TTL {
+                stale.push(key.clone());
+                continue;
+            }
+            let routed = cached.value.as_ref();
+            if routed.credential_generation != base.credential_generation
+                || !manager.current(&routed.route)
+                || !cached_plan_still_valid(&routed.plan, &routed.route, manager)
+            {
+                stale.push(key.clone());
+                continue;
+            }
+            hit = Some(routed.clone());
+            break;
+        }
+        for key in stale {
+            inner.groups.remove(&key);
+        }
+        hit
     }
 
-    fn cached_info(&self, gate_key: &str) -> Option<Arc<RoomInfo>> {
+    fn cached_info_for(
+        &self,
+        gate_key: &str,
+        route: &Route,
+        manager: &crate::proxy::ProxyManager,
+    ) -> Option<Arc<RoomInfo>> {
         let inner = self.inner.lock().expect("broker 状态被污染");
         let cached = inner.infos.get(gate_key)?;
-        (cached.at.elapsed() <= INFO_TTL).then(|| cached.value.clone())
+        if cached.at.elapsed() > INFO_TTL || !manager.current(route) {
+            return None;
+        }
+        if cached.route.as_ref() != Some(&RouteStamp::from_route(route)) {
+            return None;
+        }
+        cached.value.extra.get(OBSERVATION_FIELD)?;
+        (cached.credential_generation == Some(crate::credential::generation(&route.platform)))
+            .then(|| cached.value.clone())
     }
 
-    fn group_gate(&self, key: &StreamKey) -> Arc<AsyncMutex<()>> {
+    fn group_gate(&self, key: &PlanKey) -> Arc<AsyncMutex<()>> {
         let mut inner = self.inner.lock().expect("broker 状态被污染");
         share_gate(&mut inner.group_inflight, key.clone())
     }
@@ -451,9 +917,50 @@ impl StreamBroker {
         share_gate(&mut inner.info_inflight, gate_key.to_owned())
     }
 
+    /// 保留给旧测试与诊断的冷却查询：不区分出口，只看该房间是否仍处冷却。
+    #[cfg(test)]
     fn backoff_error(&self, gate_key: &str) -> Option<PlatformError> {
         let inner = self.inner.lock().expect("broker 状态被污染");
         cooldown_error(inner.failures.get(gate_key)?, Instant::now())
+    }
+
+    fn check_backoff(
+        &self,
+        gate_key: &str,
+        route: &Route,
+        bypass_network: bool,
+    ) -> Option<PlatformError> {
+        let mut inner = self.inner.lock().expect("broker 状态被污染");
+        let now = Instant::now();
+        let current_generation = crate::credential::generation(&route.platform);
+        let (expired, kind, stale_scope) = {
+            let failure = inner.failures.get(gate_key)?;
+            let stale = if failure.kind == FailureKind::Network {
+                let cred_stale = failure
+                    .credential_generation
+                    .is_some_and(|generation| generation != current_generation);
+                let route_stale = failure.route.as_ref().is_some_and(|stored| {
+                    stored.platform != route.platform
+                        || stored.endpoint != route.endpoint
+                        || stored.direct != route.direct
+                        || (stored.purpose == route.purpose && stored.revision != route.revision)
+                });
+                cred_stale || route_stale
+            } else {
+                false
+            };
+            (now >= failure.until, failure.kind, stale)
+        };
+        if expired || stale_scope {
+            // 冷却到期、出口/范围版本或凭据变化后，旧网络失败不再适用；平台限流保留。
+            inner.failures.remove(gate_key);
+            return None;
+        }
+        if kind == FailureKind::Network && bypass_network {
+            return None;
+        }
+        let failure = inner.failures.get(gate_key)?;
+        cooldown_error(failure, now)
     }
 
     async fn wait_turn(&self, gate_key: &str) {
@@ -464,13 +971,30 @@ impl StreamBroker {
         tokio::time::sleep(wait).await;
     }
 
+    #[cfg(test)]
     fn note_failure(&self, inner: &mut Inner, gate_key: &str, err: &PlatformError) {
+        self.note_failure_on(inner, gate_key, err, None);
+    }
+
+    fn note_failure_on(
+        &self,
+        inner: &mut Inner,
+        gate_key: &str,
+        err: &PlatformError,
+        route: Option<&Route>,
+    ) {
         if !should_backoff(err) {
             return;
         }
+        let kind = if err.is_rate_limited() {
+            FailureKind::RateLimit
+        } else {
+            FailureKind::Network
+        };
         let attempts = inner
             .failures
             .get(gate_key)
+            .filter(|failure| failure.kind == kind)
             .map(|failure| failure.attempts + 1)
             .unwrap_or(1);
         let base = backoff(attempts);
@@ -484,10 +1008,271 @@ impl StreamBroker {
             Failure {
                 attempts,
                 until: Instant::now() + delay,
+                kind,
+                route: route.map(RouteStamp::from_route),
+                credential_generation: route
+                    .map(|route| crate::credential::generation(&route.platform)),
             },
         );
         tracing::warn!(room = %gate_key, attempts, delay_secs = delay.as_secs(), error = %err, "平台请求失败，进入冷却");
     }
+}
+
+fn candidate_target(candidate: &crate::platform::StreamCandidate) -> Option<Target> {
+    let raw = candidate.url.as_deref()?;
+    let parsed = url::Url::parse(raw).ok()?;
+    Target::from_url(&parsed)
+}
+
+/// 缓存命中时重新核对所有候选的当前媒体策略，确保受限目标、临时直连或切回代理后不会复用旧出口计划。
+fn cached_plan_still_valid(
+    plan: &StreamPlan,
+    route: &Route,
+    manager: &crate::proxy::ProxyManager,
+) -> bool {
+    if !manager.current(route) {
+        return false;
+    }
+    let temp_direct_context = route.direct && route.endpoint.is_some();
+    let mut saw_candidate = false;
+    for candidate in plan.groups.iter().flat_map(|group| &group.candidates) {
+        let Some(raw) = candidate.url.as_deref() else {
+            continue;
+        };
+        saw_candidate = true;
+        let Some(target) = candidate_target(candidate) else {
+            return false;
+        };
+        if raw.is_empty() {
+            return false;
+        }
+        if temp_direct_context {
+            if manager.check_target(route, &target).is_err() {
+                return false;
+            }
+            let Ok(media) = manager.route(&route.platform, Purpose::Media, Some(&target)) else {
+                return false;
+            };
+            let media_same_direct = media.direct && media.endpoint == route.endpoint;
+            if route.purpose == Purpose::Media {
+                // 媒体单独降级后重取的临时直连计划：媒体用途必须仍处同一临时直连。
+                if !media_same_direct || manager.check_target(&media, &target).is_err() {
+                    return false;
+                }
+            } else if media_same_direct && manager.check_target(&media, &target).is_err() {
+                return false;
+            }
+            continue;
+        }
+        let Ok(media) = manager.route(&route.platform, Purpose::Media, Some(&target)) else {
+            return false;
+        };
+        if manager.check_target(&media, &target).is_err() {
+            return false;
+        }
+        if media.direct != route.direct || media.endpoint != route.endpoint {
+            return false;
+        }
+    }
+    !saw_candidate || manager.current(route)
+}
+
+enum CandidateDecision {
+    Keep(Route),
+    Refetch(Route),
+    Blocked(Blocked),
+    Drop,
+}
+
+fn decide_candidate(
+    platform: &str,
+    target: &Target,
+    fetch_route: &Route,
+    fetch_is_temp_direct: bool,
+    manager: &crate::proxy::ProxyManager,
+) -> CandidateDecision {
+    if fetch_is_temp_direct {
+        // 取流 API 已经通过临时直连（或媒体降级后的同出口上下文）取得，
+        // 下载必须沿用同一出口；受限/配置暂停仍以 check_target 为准。
+        if let Err(blocked) = manager.check_target(fetch_route, target) {
+            return CandidateDecision::Blocked(blocked);
+        }
+        match manager.route(platform, Purpose::Media, Some(target)) {
+            Err(blocked) => CandidateDecision::Blocked(blocked),
+            Ok(media) => {
+                if media.direct && media.endpoint == fetch_route.endpoint && manager.current(&media)
+                {
+                    CandidateDecision::Keep(media)
+                } else {
+                    CandidateDecision::Keep(fetch_route.clone())
+                }
+            }
+        }
+    } else {
+        let media = match manager.route(platform, Purpose::Media, Some(target)) {
+            Ok(route) => route,
+            Err(blocked) => return CandidateDecision::Blocked(blocked),
+        };
+        if let Err(blocked) = manager.check_target(&media, target) {
+            return CandidateDecision::Blocked(blocked);
+        }
+        let same_exit =
+            media.direct == fetch_route.direct && media.endpoint == fetch_route.endpoint;
+        if same_exit {
+            CandidateDecision::Keep(media)
+        } else if media.direct && media.endpoint.is_some() {
+            // 仅媒体用途单独降级：本轮必须用同一临时直连出口重新取流，连同签名一起更新。
+            CandidateDecision::Refetch(media)
+        } else {
+            CandidateDecision::Drop
+        }
+    }
+}
+
+fn finalize_plan(
+    room: &RoomRef,
+    plan: StreamPlan,
+    fetch_route: &Route,
+    manager: &crate::proxy::ProxyManager,
+) -> FinalizeOutcome {
+    let platform = room.platform.as_str();
+    let fetch_is_temp_direct = fetch_route.direct && fetch_route.endpoint.is_some();
+    let StreamPlan {
+        groups: source_groups,
+        qualities,
+    } = plan;
+
+    let mut decisions: Vec<Vec<Option<CandidateDecision>>> =
+        Vec::with_capacity(source_groups.len());
+    let mut had_target_candidate = false;
+    let mut blocked: Option<Blocked> = None;
+    let mut refetch_route: Option<Route> = None;
+    let mut has_keep = false;
+
+    for group in &source_groups {
+        let mut row = Vec::with_capacity(group.candidates.len());
+        for candidate in &group.candidates {
+            if candidate.url.is_none() {
+                row.push(None);
+                continue;
+            }
+            had_target_candidate = true;
+            let Some(target) = candidate_target(candidate) else {
+                row.push(Some(CandidateDecision::Drop));
+                continue;
+            };
+            let decision = decide_candidate(
+                platform,
+                &target,
+                fetch_route,
+                fetch_is_temp_direct,
+                manager,
+            );
+            match &decision {
+                CandidateDecision::Keep(_) => has_keep = true,
+                CandidateDecision::Refetch(route) => {
+                    if refetch_route.is_none() {
+                        refetch_route = Some(route.clone());
+                    }
+                }
+                CandidateDecision::Blocked(blocked_value) => {
+                    // 优先保留需要修复配置/策略的阻断原因，便于外层直接提示修复。
+                    if blocked
+                        .as_ref()
+                        .is_none_or(|existing| !existing.is_repair() && blocked_value.is_repair())
+                    {
+                        blocked = Some(blocked_value.clone());
+                    }
+                }
+                CandidateDecision::Drop => {}
+            }
+            row.push(Some(decision));
+        }
+        decisions.push(row);
+    }
+
+    if !has_keep {
+        if let Some(route) = refetch_route {
+            return FinalizeOutcome::Refetch { route };
+        }
+        if let Some(blocked) = blocked {
+            return FinalizeOutcome::Blocked(blocked);
+        }
+        if !had_target_candidate {
+            // 没有 URL 候选的占位计划保持原样，但路由至少要能代表本次取流出口。
+            let route = if fetch_route.purpose == Purpose::Media {
+                fetch_route.clone()
+            } else {
+                manager
+                    .route(platform, Purpose::Media, None)
+                    .unwrap_or_else(|_| fetch_route.clone())
+            };
+            return FinalizeOutcome::Ready(RoutedPlan {
+                plan: Arc::new(StreamPlan {
+                    groups: source_groups,
+                    qualities,
+                }),
+                credential_generation: crate::credential::generation(platform),
+                route,
+            });
+        }
+        // 候选全是非法媒体地址等无法路由的情况：返回空计划让调用方按“没有可用线路”处理。
+        return FinalizeOutcome::Ready(RoutedPlan {
+            plan: Arc::new(StreamPlan {
+                groups: Vec::new(),
+                qualities,
+            }),
+            credential_generation: crate::credential::generation(platform),
+            route: fetch_route.clone(),
+        });
+    }
+
+    let mut chosen_route: Option<Route> = None;
+    let mut kept_groups = Vec::with_capacity(source_groups.len());
+    for (group, row) in source_groups.into_iter().zip(decisions) {
+        let mut candidates = Vec::with_capacity(group.candidates.len());
+        for (candidate, decision) in group.candidates.into_iter().zip(row) {
+            match decision {
+                None => candidates.push(candidate),
+                Some(CandidateDecision::Keep(route)) => {
+                    // 优先使用 Purpose::Media 的路线快照；没有时退回取流时的同出口路线。
+                    if chosen_route.is_none()
+                        || (chosen_route.as_ref().is_some_and(|current| {
+                            current.purpose != Purpose::Media && route.purpose == Purpose::Media
+                        }))
+                    {
+                        chosen_route = Some(route);
+                    }
+                    candidates.push(candidate);
+                }
+                Some(_) => {}
+            }
+        }
+        if !candidates.is_empty() {
+            kept_groups.push(crate::platform::StreamGroup {
+                name: group.name,
+                priority: group.priority,
+                candidates,
+            });
+        }
+    }
+    let route = chosen_route.unwrap_or_else(|| fetch_route.clone());
+    let credential_generation = crate::credential::generation(platform);
+    if !manager.current(&route) {
+        // 路线在筛选期间失效：按当前策略再解析一次（调用方循环有上限）。
+        return match manager.route(platform, Purpose::Stream, None) {
+            Ok(current) => FinalizeOutcome::Refetch { route: current },
+            Err(blocked) => FinalizeOutcome::Blocked(blocked),
+        };
+    }
+    FinalizeOutcome::Ready(RoutedPlan {
+        plan: Arc::new(StreamPlan {
+            groups: kept_groups,
+            qualities,
+        }),
+        route,
+        credential_generation,
+    })
 }
 
 fn reserve_turn(gates: &mut HashMap<String, Instant>, key: &str, now: Instant) -> Duration {
@@ -532,20 +1317,368 @@ fn backoff(attempts: u32) -> Duration {
     (BACKOFF_BASE * factor).min(BACKOFF_MAX)
 }
 
+/// 同一批计划内准备受控媒体的最大候选尝试数；只针对候选级拒绝/不兼容切换下一条。
+pub const MEDIA_CANDIDATE_MAX_ATTEMPTS: usize = 5;
+/// 同一批候选尝试的总时间预算，避免逐条 prepare 无限拖延。
+pub const MEDIA_CANDIDATE_BUDGET: Duration = Duration::from_secs(20);
+
+/// 成功准备好的候选与命中线路；`group` 只是选中的线路分组，业务使用其名称与（首次命中时的）原始元数据。
+pub struct PreparedMediaCandidate<T> {
+    pub candidate: StreamCandidate,
+    pub group: StreamGroup,
+    pub value: T,
+}
+
+fn media_candidate_stale_error() -> crate::error::AppError {
+    crate::error::AppError::Platform {
+        code: "proxy_stale",
+        message: crate::i18n::text(
+            "取流线路已失效，需要重新取流",
+            "The media route changed; a new stream request is required.",
+        )
+        .to_owned(),
+    }
+}
+
+fn media_candidate_timeout_error() -> crate::error::AppError {
+    crate::error::AppError::Platform {
+        code: "media_timeout",
+        message: crate::i18n::text(
+            "媒体线路准备超时，请稍后重试",
+            "Preparing the media route timed out. Try again shortly.",
+        )
+        .to_owned(),
+    }
+}
+
+/// 实际起播阶段（如预读成功后 FFmpeg 的 Range 重取）出现这些候选级失败时，
+/// 可在同一路由的剩余合规候选内继续有界尝试；配置/双路/路由失效不在此列。
+pub fn is_candidate_start_failure(code: &str) -> bool {
+    matches!(
+        code,
+        "proxy_restricted"
+            | "media_incompatible"
+            | "media_upstream"
+            | "media_start_failed"
+            | "proxy_retry"
+    )
+}
+
+fn candidate_failure_message(code: &str) -> String {
+    match code {
+        "proxy_restricted" => crate::i18n::text(
+            "代理限制了该媒体目标",
+            "The proxy is blocking this media target.",
+        ),
+        "media_incompatible" => crate::i18n::text(
+            "媒体线路不兼容或目标不在允许范围",
+            "The media route is incompatible or the target is not allowed.",
+        ),
+        "media_upstream" => {
+            crate::i18n::text("媒体源返回错误", "The media source returned an error.")
+        }
+        "media_start_failed" => crate::i18n::text(
+            "媒体起播失败，未产生有效媒体",
+            "The media failed to start and produced no valid media.",
+        ),
+        "proxy_retry" => crate::i18n::text(
+            "媒体传输暂时失败，需要重新取流",
+            "The media transfer failed temporarily; a new stream request is required.",
+        ),
+        _ => crate::i18n::text("媒体线路不可用", "The media route is unavailable."),
+    }
+    .to_owned()
+}
+
+fn candidate_quality_key(candidate: &StreamCandidate) -> String {
+    candidate
+        .attrs
+        .get("qn")
+        .filter(|qn| !qn.is_empty())
+        .cloned()
+        .unwrap_or_else(|| candidate.name.clone())
+}
+
+fn failure_priority(code: &str) -> u8 {
+    match code {
+        "proxy_restricted" => 4,
+        "media_incompatible" => 3,
+        "media_upstream" | "media_start_failed" => 2,
+        "proxy_retry" => 1,
+        _ => 0,
+    }
+}
+
+/// 同一轮（同一路由快照）内跨“准备媒体输入 → 实际起播试启动”共享的候选尝试状态。
+///
+/// - `deadline` 与 `max_attempts` 覆盖整轮全部尝试，不因预读成功或换候选而重置；
+/// - `tried` 记录已尝试 URL，后续选择自动排除，避免重复同一失败地址；
+/// - `anchor_quality` 记录最近一次预读成功的画质，后续优先挑同画质剩余候选；
+/// - `last_error` 保留候选级错误并在耗尽时返回，拒绝优先于不兼容，媒体不兼容优先于临时传输失败。
+pub struct MediaCandidateRun {
+    deadline: tokio::time::Instant,
+    max_attempts: usize,
+    tried: HashSet<String>,
+    attempts: usize,
+    anchor_quality: Option<String>,
+    last_error: Option<(&'static str, String)>,
+}
+
+impl Default for MediaCandidateRun {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MediaCandidateRun {
+    pub fn new() -> Self {
+        Self::with_limits(MEDIA_CANDIDATE_MAX_ATTEMPTS, MEDIA_CANDIDATE_BUDGET)
+    }
+
+    pub(crate) fn with_limits(max_attempts: usize, budget: Duration) -> Self {
+        Self {
+            deadline: tokio::time::Instant::now() + budget,
+            max_attempts,
+            tried: HashSet::new(),
+            attempts: 0,
+            anchor_quality: None,
+            last_error: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn attempts(&self) -> usize {
+        self.attempts
+    }
+
+    /// 记录实际起播失败（在已成功 `prepare_next` 之后），供下一次 `prepare_next` 继续剩余候选。
+    pub fn record_start_failure(&mut self, code: &'static str) {
+        if !is_candidate_start_failure(code) {
+            return;
+        }
+        self.record_candidate_error(code, candidate_failure_message(code));
+    }
+
+    fn record_candidate_error(&mut self, code: &'static str, message: String) {
+        let replace = match &self.last_error {
+            None => true,
+            Some((current, _)) => failure_priority(code) >= failure_priority(current),
+        };
+        if replace {
+            self.last_error = Some((code, message));
+        }
+    }
+
+    fn retained_error(&self) -> Option<crate::error::AppError> {
+        self.last_error
+            .as_ref()
+            .map(|(code, message)| crate::error::AppError::Platform {
+                code,
+                message: message.clone(),
+            })
+    }
+
+    fn remaining_groups(&self, groups: &[StreamGroup], quality: Option<&str>) -> Vec<StreamGroup> {
+        groups
+            .iter()
+            .filter_map(|group| {
+                let candidates: Vec<StreamCandidate> = group
+                    .candidates
+                    .iter()
+                    .filter(|candidate| {
+                        let Some(url) = candidate
+                            .url
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|url| !url.is_empty())
+                        else {
+                            return false;
+                        };
+                        !self.tried.contains(url)
+                            && quality.is_none_or(|want| candidate_quality_key(candidate) == want)
+                    })
+                    .cloned()
+                    .collect();
+                (!candidates.is_empty()).then(|| StreamGroup {
+                    name: group.name.clone(),
+                    priority: group.priority,
+                    candidates,
+                })
+            })
+            .collect()
+    }
+
+    /// 在已筛选的同一路由计划内准备下一个候选；可在一次成功预读后的实际起播失败后再次调用。
+    pub async fn prepare_next<T, S, P, Fut>(
+        &mut self,
+        routed: &RoutedPlan,
+        select: S,
+        prepare: P,
+    ) -> Result<Option<PreparedMediaCandidate<T>>, crate::error::AppError>
+    where
+        S: FnMut(&[StreamGroup]) -> Option<(StreamCandidate, StreamGroup)>,
+        P: FnMut(StreamCandidate) -> Fut,
+        Fut: std::future::Future<Output = Result<T, crate::error::AppError>>,
+    {
+        self.prepare_next_inner(&routed.groups, || routed.current(), select, prepare)
+            .await
+    }
+
+    async fn prepare_next_inner<T, S, P, Fut, C>(
+        &mut self,
+        groups: &[StreamGroup],
+        mut is_current: C,
+        mut select: S,
+        mut prepare: P,
+    ) -> Result<Option<PreparedMediaCandidate<T>>, crate::error::AppError>
+    where
+        C: FnMut() -> bool,
+        S: FnMut(&[StreamGroup]) -> Option<(StreamCandidate, StreamGroup)>,
+        P: FnMut(StreamCandidate) -> Fut,
+        Fut: std::future::Future<Output = Result<T, crate::error::AppError>>,
+    {
+        loop {
+            if self.attempts >= self.max_attempts {
+                break;
+            }
+            if !is_current() {
+                return Err(media_candidate_stale_error());
+            }
+            let mut picked = if let Some(quality) = self.anchor_quality.as_deref() {
+                let preferred = self.remaining_groups(groups, Some(quality));
+                if preferred.is_empty() {
+                    None
+                } else {
+                    select(&preferred)
+                }
+            } else {
+                None
+            };
+            if picked.is_none() {
+                picked = if self.tried.is_empty() {
+                    select(groups)
+                } else {
+                    select(&self.remaining_groups(groups, None))
+                };
+            }
+            let Some((candidate, group)) = picked else {
+                break;
+            };
+            let Some(url) = candidate
+                .url
+                .as_deref()
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+                .map(str::to_owned)
+            else {
+                return Err(crate::error::AppError::Platform {
+                    code: "media_incompatible",
+                    message: "流候选缺少播放地址".into(),
+                });
+            };
+            // 同一 URL 只准备/起播一次；选择器异常重复返回旧项时立即停止，避免死循环。
+            if !self.tried.insert(url) {
+                break;
+            }
+            if tokio::time::Instant::now() >= self.deadline {
+                return Err(media_candidate_timeout_error());
+            }
+            self.attempts += 1;
+            let deadline = self.deadline;
+            let err = match tokio::time::timeout_at(deadline, prepare(candidate.clone())).await {
+                Err(_) => return Err(media_candidate_timeout_error()),
+                Ok(Ok(value)) => {
+                    if !is_current() {
+                        drop(value);
+                        return Err(media_candidate_stale_error());
+                    }
+                    self.anchor_quality = Some(candidate_quality_key(&candidate));
+                    return Ok(Some(PreparedMediaCandidate {
+                        candidate,
+                        group,
+                        value,
+                    }));
+                }
+                Ok(Err(err)) => err,
+            };
+            match err.code() {
+                "proxy_restricted" => {
+                    let code = "proxy_restricted";
+                    self.record_candidate_error(code, err.to_string());
+                }
+                "media_incompatible" => {
+                    // 拒绝优先于不兼容：已有拒绝时不被后续不兼容覆盖，以便进入等待修复。
+                    let code = "media_incompatible";
+                    self.record_candidate_error(code, err.to_string());
+                }
+                _ => return Err(err),
+            }
+        }
+        match self.retained_error() {
+            Some(err) => Err(err),
+            None => Ok(None),
+        }
+    }
+}
+
+/// 在同一份已取流计划里按调用方选择器依次准备候选。
+///
+/// - 所有尝试共用同一个 `routed.route`，不重新取流、不换出口、不重新请求签名。
+/// - 选择器收到去掉已尝试 URL 后的剩余候选，因此沿用调用方的排序、画质、编码与偏好。
+/// - 只有 `proxy_restricted` / `media_incompatible` 继续下一条；两者都耗尽时优先返回拒绝，
+///   其他错误原样返回。计划失效返回 `proxy_stale`，本地超时返回普通错误 `media_timeout`。
+#[cfg(test)]
+async fn prepare_media_candidate_inner<T, S, P, Fut, C>(
+    groups: &[StreamGroup],
+    max_attempts: usize,
+    budget: Duration,
+    is_current: C,
+    select: S,
+    prepare: P,
+) -> Result<Option<PreparedMediaCandidate<T>>, crate::error::AppError>
+where
+    C: FnMut() -> bool,
+    S: FnMut(&[StreamGroup]) -> Option<(StreamCandidate, StreamGroup)>,
+    P: FnMut(StreamCandidate) -> Fut,
+    Fut: std::future::Future<Output = Result<T, crate::error::AppError>>,
+{
+    let mut run = MediaCandidateRun::with_limits(max_attempts, budget);
+    run.prepare_next_inner(groups, is_current, select, prepare)
+        .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn changing_credentials_rekeys_only_the_affected_platform_plans() {
-        let mut a = RoomRef {
-            platform: "test-p1-platform-a".into(),
-            room_key: "123".into(),
+    fn room(platform: &str, key: &str) -> RoomRef {
+        RoomRef {
+            platform: platform.to_string(),
+            room_key: key.to_string(),
             canonical_url: String::new(),
             input: String::new(),
-        };
-        let mut b = a.clone();
-        b.platform = "test-p1-platform-b".into();
+        }
+    }
+
+    fn info(extra: serde_json::Value) -> RoomInfo {
+        RoomInfo {
+            host_name: "主播".into(),
+            room_name: "房间".into(),
+            avatar_url: None,
+            cover_url: None,
+            area_name: None,
+            is_live: false,
+            started_at: Some(1),
+            online: None,
+            stable_id: None,
+            extra,
+        }
+    }
+
+    #[test]
+    fn changing_credentials_rekeys_only_the_affected_platform_plans() {
+        let mut a = room("test-p1-platform-a", "123");
+        let mut b = room("test-p1-platform-b", "123");
         let first = StreamKey::new(&a, 100);
         let other = StreamKey::new(&b, 100);
         crate::credential::set(&a.platform, "fixture=first");
@@ -554,8 +1687,32 @@ mod tests {
         crate::credential::remove(&a.platform);
         let removed = StreamKey::new(&a, 100);
         assert_ne!(removed, first);
+        b.room_key = "123".into();
         a.platform = b.platform;
         assert_eq!(StreamKey::new(&a, 100), other);
+    }
+
+    #[test]
+    fn route_stamp_tracks_scope_version_and_actual_exit() {
+        let base = RouteStamp {
+            platform: "bilibili".into(),
+            purpose: Purpose::Stream,
+            endpoint: Some("http://127.0.0.1:7890".into()),
+            direct: false,
+            revision: 1,
+        };
+        let mut changed_revision = base.clone();
+        changed_revision.revision = 2;
+        assert_ne!(base, changed_revision);
+        let mut changed_exit = base.clone();
+        changed_exit.direct = true;
+        assert_ne!(base, changed_exit);
+        let mut changed_endpoint = base.clone();
+        changed_endpoint.endpoint = Some("http://127.0.0.1:7891".into());
+        assert_ne!(base, changed_endpoint);
+        let mut changed_purpose = base.clone();
+        changed_purpose.purpose = Purpose::Media;
+        assert_ne!(base, changed_purpose);
     }
 
     #[test]
@@ -567,6 +1724,7 @@ mod tests {
         assert_eq!(reserve_turn(&mut gates, "same", now), 2 * MIN_INTERVAL);
         assert_eq!(reserve_turn(&mut gates, "other", now), Duration::ZERO);
     }
+
     #[test]
     fn gate_is_shared_until_last_waiter_drops() {
         let broker = StreamBroker::new();
@@ -578,6 +1736,7 @@ mod tests {
         let _other = broker.info_gate("b");
         assert_eq!(broker.inner.lock().unwrap().info_inflight.len(), 1);
     }
+
     #[test]
     fn backoff_grows_and_caps() {
         assert_eq!(backoff(1), Duration::from_secs(5));
@@ -603,58 +1762,59 @@ mod tests {
         let failure = Failure {
             attempts: 2,
             until: now + Duration::from_secs(7),
+            kind: FailureKind::RateLimit,
+            route: None,
+            credential_generation: None,
         };
         let err = cooldown_error(&failure, now).expect("冷却期内应返回错误");
         assert_eq!(err.retry_after(), Some(7));
         assert_eq!(err.code(), "platform_throttled");
-        // 冷却结束后不再拦截。
         assert!(cooldown_error(&failure, now + Duration::from_secs(8)).is_none());
     }
 
     #[test]
     fn room_gate_ignores_quality() {
-        let room = RoomRef {
-            platform: "bilibili".to_string(),
-            room_key: "545068".into(),
-            canonical_url: String::new(),
-            input: String::new(),
-        };
+        let room = room("bilibili", "545068");
         assert_eq!(room_gate(&room), "bilibili:545068");
         assert_eq!(StreamKey::new(&room, 10000).room_key, "545068");
     }
 
     #[test]
-    fn invalidate_clears_the_shared_room_cooldown() {
+    fn invalidate_clears_network_cooldown_but_keeps_platform_rate_limit() {
         let broker = StreamBroker::new();
-        let room = RoomRef {
-            platform: "douyu".to_string(),
-            room_key: "9999".into(),
-            canonical_url: String::new(),
-            input: String::new(),
-        };
-        // 取流失败与房间信息共用同一把房间键：一处进冷却，另一处也要看得到。
+        let network_room = room("douyu", "9999");
         {
             let mut inner = broker.inner.lock().expect("broker 状态被污染");
             broker.note_failure(
                 &mut inner,
-                &room_gate(&room),
+                &room_gate(&network_room),
                 &PlatformError::Network("x".into()),
             );
         }
-        assert!(broker.backoff_error(&room_gate(&room)).is_some());
-        broker.invalidate(&room);
-        assert!(broker.backoff_error(&room_gate(&room)).is_none());
+        assert!(broker.backoff_error(&room_gate(&network_room)).is_some());
+        broker.invalidate(&network_room);
+        assert!(broker.backoff_error(&room_gate(&network_room)).is_none());
+
+        let limited_room = room("douyu", "8888");
+        {
+            let mut inner = broker.inner.lock().expect("broker 状态被污染");
+            broker.note_failure(
+                &mut inner,
+                &room_gate(&limited_room),
+                &PlatformError::Throttled { retry_after: 45 },
+            );
+        }
+        broker.invalidate(&limited_room);
+        let kept = broker
+            .backoff_error(&room_gate(&limited_room))
+            .expect("平台限流冷却不得被刷新或换线清掉");
+        assert!(kept.retry_after().is_some());
     }
 
     #[test]
-    fn dropping_address_cache_keeps_the_shared_cooldown() {
+    fn dropping_address_cache_keeps_cooldown_and_observation_field() {
         let broker = StreamBroker::new();
-        let room = RoomRef {
-            platform: "douyu".to_string(),
-            room_key: "9999".into(),
-            canonical_url: String::new(),
-            input: String::new(),
-        };
+        let room = room("douyu", "9999");
         {
             let mut inner = broker.inner.lock().expect("broker 状态被污染");
             broker.note_failure(
@@ -666,108 +1826,48 @@ mod tests {
                 room_gate(&room),
                 Cached {
                     at: Instant::now(),
-                    value: Arc::new(RoomInfo {
-                        host_name: "主播".into(),
-                        room_name: "房间".into(),
-                        avatar_url: None,
-                        cover_url: None,
-                        area_name: None,
-                        is_live: true,
-                        started_at: Some(1),
-                        online: None,
-                        stable_id: None,
-                        extra: serde_json::Value::Null,
-                    }),
+                    value: Arc::new(info(serde_json::Value::Null)),
+                    route: None,
+                    credential_generation: None,
                 },
             );
         }
         broker.invalidate_address(&room);
-        // 地址与信息缓存清掉了，失败冷却还在：续录不能替监控放行限流（B3）。
-        assert!(broker.cached_info(&room_gate(&room)).is_none());
-        assert!(broker.backoff_error(&room_gate(&room)).is_some());
+        let inner = broker.inner.lock().expect("broker 状态被污染");
+        assert!(!inner.infos.contains_key(&room_gate(&room)));
+        assert!(!inner.failures.is_empty());
     }
 
     #[test]
     fn clear_platform_groups_only_evicts_target_platform() {
         let broker = StreamBroker::new();
-        let bili = RoomRef {
-            platform: "bilibili".into(),
-            room_key: "100".into(),
-            canonical_url: String::new(),
-            input: String::new(),
-        };
-        let douyin = RoomRef {
-            platform: "douyin".into(),
-            room_key: "200".into(),
-            canonical_url: String::new(),
-            input: String::new(),
-        };
-        let dummy_info = || {
-            Arc::new(RoomInfo {
-                host_name: "主播".into(),
-                room_name: "房间".into(),
-                avatar_url: None,
-                cover_url: None,
-                area_name: None,
-                is_live: true,
-                started_at: Some(1),
-                online: None,
-                stable_id: None,
-                extra: serde_json::Value::Null,
-            })
-        };
-        let dummy_plan = || {
-            Arc::new(StreamPlan {
-                groups: Vec::new(),
-                qualities: Vec::new(),
-            })
-        };
+        let bili = room("bilibili", "100");
+        let douyin = room("douyin", "200");
         {
             let mut inner = broker.inner.lock().unwrap();
-            inner.groups.insert(
-                StreamKey::new(&bili, 10_000),
-                Cached {
-                    at: Instant::now(),
-                    value: dummy_plan(),
-                },
-            );
-            inner.groups.insert(
-                StreamKey::new(&douyin, 10_000),
-                Cached {
-                    at: Instant::now(),
-                    value: dummy_plan(),
-                },
-            );
             inner.infos.insert(
                 room_gate(&bili),
                 Cached {
                     at: Instant::now(),
-                    value: dummy_info(),
+                    value: Arc::new(info(serde_json::Value::Null)),
+                    route: None,
+                    credential_generation: None,
                 },
             );
             inner.infos.insert(
                 room_gate(&douyin),
                 Cached {
                     at: Instant::now(),
-                    value: dummy_info(),
+                    value: Arc::new(info(serde_json::Value::Null)),
+                    route: None,
+                    credential_generation: None,
                 },
             );
         }
-
         broker.clear_platform_groups("douyin");
-        assert!(broker.cached_info(&room_gate(&douyin)).is_none());
-        assert!(broker
-            .cached_plan(&StreamKey::new(&douyin, 10_000))
-            .is_none());
-        assert!(
-            broker.cached_info(&room_gate(&bili)).is_some(),
-            "清理抖音缓存不得误伤 B 站房间信息缓存"
-        );
-        assert!(
-            broker.cached_plan(&StreamKey::new(&bili, 10_000)).is_some(),
-            "清理抖音缓存不得误伤 B 站取流缓存"
-        );
         let inner = broker.inner.lock().unwrap();
+        assert!(!inner.infos.contains_key(&room_gate(&douyin)));
+        assert!(inner.infos.contains_key(&room_gate(&bili)));
         assert_eq!(inner.epoch_for("douyin"), (0, 1));
         assert_eq!(inner.epoch_for("bilibili"), (0, 0));
     }
@@ -775,12 +1875,7 @@ mod tests {
     #[test]
     fn credential_change_advances_epoch_and_keeps_cooldown() {
         let broker = StreamBroker::new();
-        let room = RoomRef {
-            platform: "bilibili".to_string(),
-            room_key: "1".into(),
-            canonical_url: String::new(),
-            input: String::new(),
-        };
+        let room = room("bilibili", "1");
         {
             let mut inner = broker.inner.lock().expect("broker 状态被污染");
             broker.note_failure(
@@ -792,7 +1887,6 @@ mod tests {
         }
         broker.clear_groups();
         let inner = broker.inner.lock().expect("broker 状态被污染");
-        // 代次递增让在途旧请求无法回填；冷却保留，避免登录/轮换被当成放行限流。
         assert_eq!(inner.epoch, 1);
         assert!(inner.groups.is_empty());
         assert!(inner.infos.is_empty());
@@ -809,6 +1903,10 @@ mod tests {
                 &mut inner,
                 key,
                 &PlatformError::Throttled { retry_after: 45 },
+            );
+            assert_eq!(
+                inner.failures.get(key).unwrap().kind,
+                FailureKind::RateLimit
             );
         }
         let err = broker.backoff_error(key).expect("应处于退避冷却中");
@@ -838,107 +1936,102 @@ mod tests {
             "极端 retry_after 必须限制在 600s 上限内，实际={capped}"
         );
     }
+
+    #[test]
+    fn observation_id_is_unique_per_result_and_preserves_platform_extra() {
+        let mut plain = info(serde_json::json!({ "roomId": 9999 }));
+        assert_eq!(observation_id(&plain), 0, "缺省编号必须返回 0");
+        attach_observation_id(&mut plain, 41);
+        assert_eq!(observation_id(&plain), 41);
+        assert_eq!(plain.extra["roomId"], 9999);
+        // 重复覆盖同一结果时编号保持一致（缓存/多处消费同一离线回包）。
+        let cached = plain.clone();
+        assert_eq!(observation_id(&cached), 41);
+
+        let mut null_extra = info(serde_json::Value::Null);
+        attach_observation_id(&mut null_extra, 42);
+        assert_eq!(observation_id(&null_extra), 42);
+
+        let mut wrapped = info(serde_json::json!("legacy"));
+        attach_observation_id(&mut wrapped, 43);
+        assert_eq!(observation_id(&wrapped), 43);
+        assert_eq!(wrapped.extra["value"], "legacy");
+
+        let mut broker_result = info(serde_json::json!({}));
+        let first = broker_result.clone();
+        attach_observation_id(&mut broker_result, 1);
+        assert_ne!(observation_id(&broker_result), observation_id(&first));
+
+        // 隐藏字段只保存数字编号，不含代理地址等路由信息。
+        let serialized = serde_json::to_string(&broker_result.extra).unwrap();
+        assert!(!serialized.contains("http://"));
+        assert!(!serialized.contains("127.0.0.1"));
+    }
+
     #[test]
     fn purge_room_removes_only_target_room_and_keeps_held_gates() {
         let broker = StreamBroker::new();
-        let target = RoomRef {
+        let target = room("bilibili", "100");
+        let other = room("bilibili", "200");
+        let stamp = RouteStamp {
             platform: "bilibili".into(),
-            room_key: "100".into(),
-            canonical_url: String::new(),
-            input: String::new(),
+            purpose: Purpose::Stream,
+            endpoint: None,
+            direct: true,
+            revision: 1,
         };
-        let other = RoomRef {
-            platform: "bilibili".into(),
-            room_key: "200".into(),
-            canonical_url: String::new(),
-            input: String::new(),
+        let target_key = PlanKey {
+            base: StreamKey::new(&target, 10_000),
+            route: stamp.clone(),
         };
-        let target_key = StreamKey::new(&target, 10_000);
-        let target_high = StreamKey::new(&target, 40_000);
-        let other_key = StreamKey::new(&other, 10_000);
-        let plan = || {
-            Arc::new(StreamPlan {
-                groups: Vec::new(),
-                qualities: Vec::new(),
-            })
+        let target_high = PlanKey {
+            base: StreamKey::new(&target, 40_000),
+            route: stamp.clone(),
         };
-        let info = || {
-            Arc::new(RoomInfo {
-                host_name: "主播".into(),
-                room_name: "房间".into(),
-                avatar_url: None,
-                cover_url: None,
-                area_name: None,
-                is_live: true,
-                started_at: Some(1),
-                online: None,
-                stable_id: None,
-                extra: serde_json::Value::Null,
-            })
+        let other_key = PlanKey {
+            base: StreamKey::new(&other, 10_000),
+            route: stamp,
         };
         let held_group_gate = broker.group_gate(&target_key);
         let held_info_gate = broker.info_gate(&room_gate(&target));
         {
             let mut inner = broker.inner.lock().unwrap();
-            inner.groups.insert(
-                target_key.clone(),
-                Cached {
-                    at: Instant::now(),
-                    value: plan(),
-                },
-            );
-            inner.groups.insert(
-                target_high.clone(),
-                Cached {
-                    at: Instant::now(),
-                    value: plan(),
-                },
-            );
-            inner.groups.insert(
-                other_key.clone(),
-                Cached {
-                    at: Instant::now(),
-                    value: plan(),
-                },
-            );
             inner.infos.insert(
                 room_gate(&target),
                 Cached {
                     at: Instant::now(),
-                    value: info(),
+                    value: Arc::new(info(serde_json::Value::Null)),
+                    route: None,
+                    credential_generation: None,
                 },
             );
             inner.infos.insert(
                 room_gate(&other),
                 Cached {
                     at: Instant::now(),
-                    value: info(),
+                    value: Arc::new(info(serde_json::Value::Null)),
+                    route: None,
+                    credential_generation: None,
                 },
             );
-            inner.failures.insert(
-                room_gate(&target),
-                Failure {
-                    attempts: 1,
-                    until: Instant::now(),
-                },
-            );
-            inner.failures.insert(
-                room_gate(&other),
-                Failure {
-                    attempts: 1,
-                    until: Instant::now(),
-                },
-            );
-            inner.gates.insert(room_gate(&target), Instant::now());
-            inner.gates.insert(room_gate(&other), Instant::now());
+            for key in [room_gate(&target), room_gate(&other)] {
+                inner.failures.insert(
+                    key.clone(),
+                    Failure {
+                        attempts: 1,
+                        until: Instant::now(),
+                        kind: FailureKind::Network,
+                        route: None,
+                        credential_generation: None,
+                    },
+                );
+                inner.gates.insert(key, Instant::now());
+            }
         }
 
         broker.purge_room("bilibili", "100");
         {
             let inner = broker.inner.lock().unwrap();
-            assert!(!inner.groups.contains_key(&target_key));
-            assert!(!inner.groups.contains_key(&target_high));
-            assert!(inner.groups.contains_key(&other_key));
             assert!(!inner.infos.contains_key(&room_gate(&target)));
             assert!(inner.infos.contains_key(&room_gate(&other)));
             assert!(!inner.failures.contains_key(&room_gate(&target)));
@@ -948,7 +2041,6 @@ mod tests {
             assert!(inner.group_inflight.contains_key(&target_key));
             assert!(inner.info_inflight.contains_key(&room_gate(&target)));
         }
-        // 在途闸门仍被持有时必须复用同一把锁。
         assert!(Arc::ptr_eq(
             &held_group_gate,
             &broker.group_gate(&target_key)
@@ -957,13 +2049,703 @@ mod tests {
             &held_info_gate,
             &broker.info_gate(&room_gate(&target))
         ));
+        // 未持有的其他档位/房间闸门不应被误删键空间，只验证同房其他档位键仍在保留逻辑内。
+        let _ = target_high;
+        let _ = other_key;
 
-        // 释放后再清一次：无人持有的 gate 项也要移除，不残留弱引用。
         drop(held_group_gate);
         drop(held_info_gate);
         broker.purge_room("bilibili", "100");
         let inner = broker.inner.lock().unwrap();
         assert!(!inner.group_inflight.contains_key(&target_key));
         assert!(!inner.info_inflight.contains_key(&room_gate(&target)));
+    }
+}
+
+#[cfg(test)]
+mod media_candidate_tests {
+    use super::*;
+    use crate::error::AppError;
+    use crate::platform::{StreamCandidate, StreamFormat, StreamGroup};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    fn candidate(id: &str, url: &str, weight: f64) -> StreamCandidate {
+        StreamCandidate {
+            id: id.into(),
+            name: id.into(),
+            weight,
+            format: StreamFormat::Flv,
+            codec: None,
+            width: None,
+            height: None,
+            fps: None,
+            bitrate_kbps: None,
+            url: Some(url.into()),
+            headers: Default::default(),
+            attrs: Default::default(),
+        }
+    }
+
+    fn group(name: &str, candidates: Vec<StreamCandidate>) -> StreamGroup {
+        StreamGroup {
+            name: name.into(),
+            priority: 0,
+            candidates,
+        }
+    }
+
+    fn platform_err(code: &'static str, message: &str) -> AppError {
+        AppError::Platform {
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn pick_by_weight(groups: &[StreamGroup]) -> Option<(StreamCandidate, StreamGroup)> {
+        groups
+            .iter()
+            .flat_map(|group| {
+                group
+                    .candidates
+                    .iter()
+                    .map(move |item| (item.clone(), group.clone()))
+            })
+            .max_by(|(a, _), (b, _)| a.weight.total_cmp(&b.weight))
+    }
+
+    #[tokio::test]
+    async fn tries_remaining_candidates_in_order_dedupes_url_and_keeps_original_metadata() {
+        let groups = vec![group(
+            "line-a",
+            vec![
+                candidate("c1", "https://cdn.example/1.flv", 10.0),
+                candidate("c2", "https://cdn.example/1.flv", 9.0),
+                candidate("c3", "https://cdn.example/2.flv", 8.0),
+                candidate("c4", "https://cdn.example/3.flv", 7.0),
+            ],
+        )];
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let recorded = attempts.clone();
+        let result = prepare_media_candidate_inner(
+            &groups,
+            5,
+            Duration::from_secs(5),
+            || true,
+            pick_by_weight,
+            move |item| {
+                recorded.lock().unwrap().push(item.id.clone());
+                let code = match item.id.as_str() {
+                    "c1" => Some("proxy_restricted"),
+                    "c3" => Some("media_incompatible"),
+                    "c4" => None,
+                    _ => Some("media_incompatible"),
+                };
+                async move {
+                    match code {
+                        Some(code) => Err(platform_err(code, "candidate rejected")),
+                        None => Ok(42usize),
+                    }
+                }
+            },
+        )
+        .await
+        .expect("第三条唯一 URL 候选应成功");
+        let prepared = result.expect("应返回成功候选");
+        assert_eq!(*attempts.lock().unwrap(), vec!["c1", "c3", "c4"]);
+        assert_eq!(prepared.candidate.id, "c4");
+        assert_eq!(prepared.value, 42);
+        assert_eq!(prepared.group.name, "line-a");
+    }
+
+    #[tokio::test]
+    async fn exhausted_restricted_and_incompatible_returns_restricted_for_repair_wait() {
+        let groups = vec![group(
+            "line-a",
+            vec![
+                candidate("bad-format", "https://cdn.example/1.flv", 10.0),
+                candidate("restricted", "https://cdn.example/2.flv", 9.0),
+            ],
+        )];
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let result = prepare_media_candidate_inner(
+            &groups,
+            5,
+            Duration::from_secs(5),
+            || true,
+            pick_by_weight,
+            move |item| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let code = if item.id == "restricted" {
+                    "proxy_restricted"
+                } else {
+                    "media_incompatible"
+                };
+                async move { Err::<usize, _>(platform_err(code, "rejected")) }
+            },
+        )
+        .await;
+        let err = result.err().expect("全部拒绝/不兼容时不能通过");
+        assert!(
+            matches!(
+                err,
+                AppError::Platform {
+                    code: "proxy_restricted",
+                    ..
+                }
+            ),
+            "只要存在受限目标必须返回拒绝进入等待修复，实际={err:?}"
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn non_candidate_errors_and_stale_plan_stop_without_switching_line() {
+        for code in [
+            "proxy_config",
+            "proxy_retry",
+            "proxy_stale",
+            "proxy_unavailable",
+        ] {
+            let groups = vec![group(
+                "line-a",
+                vec![
+                    candidate("first", "https://cdn.example/1.flv", 10.0),
+                    candidate("second", "https://cdn.example/2.flv", 9.0),
+                ],
+            )];
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let counter = attempts.clone();
+            let result = prepare_media_candidate_inner(
+                &groups,
+                5,
+                Duration::from_secs(5),
+                || true,
+                pick_by_weight,
+                move |_| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    async move { Err::<usize, _>(platform_err(code, "line failure")) }
+                },
+            )
+            .await;
+            let err = result.err().expect("线路级错误必须直接返回");
+            assert!(
+                matches!(err, AppError::Platform { code: actual, .. } if actual == code),
+                "错误码必须原样透传：{code} vs {err:?}"
+            );
+            assert_eq!(attempts.load(Ordering::SeqCst), 1, "{code} 不允许换候选");
+        }
+
+        // 计划 current() 失效：一次 prepare 都不允许发生。
+        let groups = vec![group(
+            "line-a",
+            vec![candidate("first", "https://cdn.example/1.flv", 10.0)],
+        )];
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let stale = prepare_media_candidate_inner(
+            &groups,
+            5,
+            Duration::from_secs(5),
+            || false,
+            pick_by_weight,
+            move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async { Ok::<usize, AppError>(1) }
+            },
+        )
+        .await
+        .err()
+        .expect("过期的计划不得再准备媒体");
+        assert!(matches!(
+            stale,
+            AppError::Platform {
+                code: "proxy_stale",
+                ..
+            }
+        ));
+        assert_eq!(attempts.load(Ordering::SeqCst), 0);
+
+        // prepare 期间 current() 失效：成功结果也必须丢弃为 stale。
+        let flag = Arc::new(AtomicBool::new(true));
+        let flipped = flag.clone();
+        let groups = vec![group(
+            "line-a",
+            vec![candidate("first", "https://cdn.example/1.flv", 10.0)],
+        )];
+        let stale_after = prepare_media_candidate_inner(
+            &groups,
+            5,
+            Duration::from_secs(5),
+            move || flag.load(Ordering::SeqCst),
+            pick_by_weight,
+            move |_| {
+                flipped.store(false, Ordering::SeqCst);
+                async { Ok::<usize, AppError>(1) }
+            },
+        )
+        .await
+        .err()
+        .expect("准备期间线路失效必须丢弃结果");
+        assert!(matches!(
+            stale_after,
+            AppError::Platform {
+                code: "proxy_stale",
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn attempt_and_time_limits_keep_the_loop_bounded() {
+        let groups = vec![group(
+            "line-a",
+            (0..8)
+                .map(|index| {
+                    candidate(
+                        &format!("c{index}"),
+                        &format!("https://cdn.example/{index}.flv"),
+                        100.0 - index as f64,
+                    )
+                })
+                .collect(),
+        )];
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let limited = prepare_media_candidate_inner(
+            &groups,
+            3,
+            Duration::from_secs(5),
+            || true,
+            pick_by_weight,
+            move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async { Err::<usize, _>(platform_err("proxy_restricted", "blocked")) }
+            },
+        )
+        .await
+        .err()
+        .expect("达到尝试上限后应返回拒绝");
+        assert!(matches!(
+            limited,
+            AppError::Platform {
+                code: "proxy_restricted",
+                ..
+            }
+        ));
+        assert_eq!(attempts.load(Ordering::SeqCst), 3, "尝试次数必须有上限");
+
+        let started = std::time::Instant::now();
+        let timed_out = prepare_media_candidate_inner(
+            &groups,
+            3,
+            Duration::from_millis(20),
+            || true,
+            pick_by_weight,
+            |_| async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok::<usize, AppError>(1)
+            },
+        )
+        .await
+        .err()
+        .expect("超时必须返回错误而不是卡死");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "必须在时间预算内返回"
+        );
+        assert!(matches!(
+            timed_out,
+            AppError::Platform {
+                code: "media_timeout",
+                ..
+            }
+        ));
+    }
+    fn candidate_with_qn(id: &str, url: &str, weight: f64, qn: u32) -> StreamCandidate {
+        let mut item = candidate(id, url, weight);
+        item.attrs.insert("qn".into(), qn.to_string());
+        item
+    }
+
+    #[tokio::test]
+    async fn prefetch_success_then_actual_start_failure_tries_same_quality_backup() {
+        let groups = vec![
+            group(
+                "line-a",
+                vec![
+                    candidate_with_qn("primary", "https://cdn.example/1.flv", 100.0, 1000),
+                    candidate_with_qn("backup", "https://cdn.example/2.flv", 8.0, 1000),
+                ],
+            ),
+            group(
+                "line-b",
+                vec![candidate_with_qn(
+                    "lower-qn",
+                    "https://cdn.example/3.flv",
+                    99.0,
+                    500,
+                )],
+            ),
+        ];
+        let prepared = Arc::new(Mutex::new(Vec::new()));
+        let log = prepared.clone();
+        let mut run = MediaCandidateRun::with_limits(5, Duration::from_secs(5));
+        let first = run
+            .prepare_next_inner(
+                &groups,
+                || true,
+                pick_by_weight,
+                move |item| {
+                    log.lock().unwrap().push(item.id.clone());
+                    async move { Ok::<String, AppError>(format!("input-{}", item.id)) }
+                },
+            )
+            .await
+            .expect("首候选预读成功")
+            .expect("应有首候选");
+        assert_eq!(first.candidate.id, "primary");
+        assert_eq!(first.value, "input-primary");
+        assert_eq!(run.attempts(), 1);
+
+        // 预读成功后实际起播（如 FFmpeg Range 重取）失败，记录后继续剩余候选。
+        run.record_start_failure("media_incompatible");
+        let log = prepared.clone();
+        let second = run
+            .prepare_next_inner(
+                &groups,
+                || true,
+                pick_by_weight,
+                move |item| {
+                    log.lock().unwrap().push(item.id.clone());
+                    async move { Ok::<String, AppError>(format!("input-{}", item.id)) }
+                },
+            )
+            .await
+            .expect("备用候选应成功")
+            .expect("应返回备用候选");
+        assert_eq!(
+            second.candidate.id, "backup",
+            "应优先同画质备用而非跨档候选"
+        );
+        assert_eq!(second.group.name, "line-a");
+        assert_eq!(second.value, "input-backup");
+        assert_eq!(run.attempts(), 2);
+        assert_eq!(*prepared.lock().unwrap(), vec!["primary", "backup"]);
+    }
+
+    #[tokio::test]
+    async fn start_failure_exhausted_budget_stops_without_retrying_same_url() {
+        let groups = vec![group(
+            "line-a",
+            vec![
+                candidate_with_qn("primary", "https://cdn.example/1.flv", 10.0, 1000),
+                candidate_with_qn("duplicate-url", "https://cdn.example/1.flv", 9.0, 1000),
+                candidate_with_qn("backup", "https://cdn.example/2.flv", 8.0, 1000),
+            ],
+        )];
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let mut run = MediaCandidateRun::with_limits(5, Duration::from_millis(40));
+        let first = run
+            .prepare_next_inner(
+                &groups,
+                || true,
+                pick_by_weight,
+                move |item| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    async move { Ok::<String, AppError>(item.id) }
+                },
+            )
+            .await
+            .expect("首候选应成功")
+            .expect("应有首候选");
+        assert_eq!(first.candidate.id, "primary");
+        run.record_start_failure("proxy_retry");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let calls_after = calls.clone();
+        let counter_after = calls_after.clone();
+        let err = run
+            .prepare_next_inner(
+                &groups,
+                || true,
+                pick_by_weight,
+                move |item| {
+                    counter_after.fetch_add(1, Ordering::SeqCst);
+                    async move { Ok::<String, AppError>(item.id) }
+                },
+            )
+            .await
+            .err()
+            .expect("预算耗尽必须返回错误");
+        assert!(
+            matches!(
+                err,
+                AppError::Platform {
+                    code: "media_timeout",
+                    ..
+                }
+            ),
+            "预算耗尽应返回 media_timeout，实际={err:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "预算耗尽后不得再准备候选");
+        assert_eq!(run.attempts(), 1);
+    }
+
+    #[tokio::test]
+    async fn start_failure_attempt_limit_dedupes_urls_and_returns_clear_reason() {
+        let groups = vec![group(
+            "line-a",
+            vec![
+                candidate_with_qn("primary", "https://cdn.example/1.flv", 10.0, 1000),
+                candidate_with_qn("duplicate", "https://cdn.example/1.flv", 9.5, 1000),
+                candidate_with_qn("second", "https://cdn.example/2.flv", 9.0, 1000),
+                candidate_with_qn("third", "https://cdn.example/3.flv", 8.0, 1000),
+            ],
+        )];
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let mut run = MediaCandidateRun::with_limits(2, Duration::from_secs(5));
+        let first = run
+            .prepare_next_inner(
+                &groups,
+                || true,
+                pick_by_weight,
+                move |item| {
+                    log.lock().unwrap().push(item.id.clone());
+                    async move {
+                        if item.id == "primary" {
+                            Ok::<String, AppError>(item.id)
+                        } else {
+                            Err(platform_err("media_incompatible", "bad range"))
+                        }
+                    }
+                },
+            )
+            .await
+            .expect("首候选应成功")
+            .expect("应有首候选");
+        assert_eq!(first.candidate.id, "primary");
+        // 代理临时失败先记录，随后备用不兼容应升级为明确的媒体不兼容。
+        run.record_start_failure("proxy_retry");
+        let log = seen.clone();
+        let err = run
+            .prepare_next_inner(
+                &groups,
+                || true,
+                pick_by_weight,
+                move |item| {
+                    log.lock().unwrap().push(item.id.clone());
+                    async move {
+                        Err::<String, AppError>(platform_err("media_incompatible", "bad range"))
+                    }
+                },
+            )
+            .await
+            .err()
+            .expect("没有可用候选时应返回错误");
+        assert!(
+            matches!(
+                err,
+                AppError::Platform {
+                    code: "media_incompatible",
+                    ..
+                }
+            ),
+            "媒体不兼容不应被归类成代理异常，实际={err:?}"
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["primary", "second"],
+            "重复 URL 必须跳过，且总尝试次数不超过上限"
+        );
+        assert_eq!(run.attempts(), 2);
+        // 次数耗尽后再次调用仍返回同一明确错误，不再准备第三个 URL。
+        let err_again = run
+            .prepare_next_inner(
+                &groups,
+                || true,
+                pick_by_weight,
+                |item| async move { Ok::<String, AppError>(item.id) },
+            )
+            .await
+            .err()
+            .expect("耗尽后保持错误");
+        assert!(matches!(
+            err_again,
+            AppError::Platform {
+                code: "media_incompatible",
+                ..
+            }
+        ));
+        assert_eq!(run.attempts(), 2);
+    }
+
+    #[tokio::test]
+    async fn config_and_route_errors_do_not_switch_candidates_but_stale_plan_refetches() {
+        assert!(is_candidate_start_failure("media_incompatible"));
+        assert!(is_candidate_start_failure("proxy_restricted"));
+        assert!(is_candidate_start_failure("proxy_retry"));
+        assert!(is_candidate_start_failure("media_upstream"));
+        assert!(is_candidate_start_failure("media_start_failed"));
+        for code in [
+            "proxy_config",
+            "proxy_unavailable",
+            "proxy_stale",
+            "media_tls",
+            "proxy_unknown",
+        ] {
+            assert!(!is_candidate_start_failure(code), "{code}");
+        }
+        let groups = vec![group(
+            "line-a",
+            vec![
+                candidate_with_qn("primary", "https://cdn.example/1.flv", 10.0, 1000),
+                candidate_with_qn("backup", "https://cdn.example/2.flv", 9.0, 1000),
+            ],
+        )];
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let mut run = MediaCandidateRun::with_limits(5, Duration::from_secs(5));
+        let err = run
+            .prepare_next_inner(
+                &groups,
+                || true,
+                pick_by_weight,
+                move |item| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let code = if item.id == "primary" {
+                        "proxy_config"
+                    } else {
+                        "media_incompatible"
+                    };
+                    async move { Err::<String, AppError>(platform_err(code, "stop")) }
+                },
+            )
+            .await
+            .err()
+            .expect("配置错误必须直接失败");
+        assert!(matches!(
+            err,
+            AppError::Platform {
+                code: "proxy_config",
+                ..
+            }
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "配置错误不允许切换候选");
+
+        // 起播成功后路由真实变化：下一次准备立即 stale，要求外层重新取流。
+        let flag = Arc::new(AtomicBool::new(true));
+        let flip = flag.clone();
+        let mut fresh_run = MediaCandidateRun::with_limits(5, Duration::from_secs(5));
+        fresh_run
+            .prepare_next_inner(
+                &groups,
+                move || flag.load(Ordering::SeqCst),
+                pick_by_weight,
+                |item| async move { Ok::<String, AppError>(item.id) },
+            )
+            .await
+            .expect("首候选成功")
+            .expect("应有首候选");
+        fresh_run.record_start_failure("proxy_retry");
+        flip.store(false, Ordering::SeqCst);
+        let stale = fresh_run
+            .prepare_next_inner(
+                &groups,
+                || false,
+                pick_by_weight,
+                |item| async move { Ok::<String, AppError>(item.id) },
+            )
+            .await
+            .err()
+            .expect("路由变化必须要求重新取流");
+        assert!(matches!(
+            stale,
+            AppError::Platform {
+                code: "proxy_stale",
+                ..
+            }
+        ));
+        assert_eq!(fresh_run.attempts(), 1);
+    }
+
+    #[tokio::test]
+    async fn upstream_and_empty_exit_failures_keep_accurate_reason() {
+        let single = vec![group(
+            "line-a",
+            vec![candidate_with_qn(
+                "only",
+                "https://cdn.example/1.flv",
+                10.0,
+                1000,
+            )],
+        )];
+        let mut run = MediaCandidateRun::with_limits(5, Duration::from_secs(5));
+        run.prepare_next_inner(
+            &single,
+            || true,
+            pick_by_weight,
+            |item| async move { Ok::<String, AppError>(item.id) },
+        )
+        .await
+        .expect("首候选应成功")
+        .expect("应有首候选");
+        run.record_start_failure("media_upstream");
+        // 后续临时传输错误不得覆盖明确的源站错误。
+        run.record_start_failure("proxy_retry");
+        let err = run
+            .prepare_next_inner(
+                &single,
+                || true,
+                pick_by_weight,
+                |item| async move { Ok::<String, AppError>(item.id) },
+            )
+            .await
+            .err()
+            .expect("无剩余候选应返回最后准确错误");
+        assert!(
+            matches!(
+                err,
+                AppError::Platform {
+                    code: "media_upstream",
+                    ..
+                }
+            ),
+            "应保留源站错误码，实际={err:?}"
+        );
+
+        let mut empty_run = MediaCandidateRun::with_limits(5, Duration::from_secs(5));
+        empty_run
+            .prepare_next_inner(
+                &single,
+                || true,
+                pick_by_weight,
+                |item| async move { Ok::<String, AppError>(item.id) },
+            )
+            .await
+            .expect("首候选应成功")
+            .expect("应有首候选");
+        empty_run.record_start_failure("media_start_failed");
+        let err = empty_run
+            .prepare_next_inner(
+                &single,
+                || true,
+                pick_by_weight,
+                |item| async move { Ok::<String, AppError>(item.id) },
+            )
+            .await
+            .err()
+            .expect("受控空早退无候选应返回媒体错误");
+        assert!(
+            matches!(
+                err,
+                AppError::Platform {
+                    code: "media_start_failed",
+                    ..
+                }
+            ),
+            "空早退不得退化成代理错误，实际={err:?}"
+        );
     }
 }

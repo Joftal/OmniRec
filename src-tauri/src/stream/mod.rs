@@ -1,5 +1,6 @@
 #[cfg(debug_assertions)]
 pub mod demo;
+pub(crate) mod images;
 pub mod server;
 
 pub use server::StreamServer;

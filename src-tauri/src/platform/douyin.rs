@@ -7,7 +7,7 @@
 //!
 //! 实测与坑见 docs/25 §2。这里只做「房间信息 + 流候选」，不开连接、不写文件。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use async_trait::async_trait;
 use omnirec_ipc::QualityInfo;
@@ -18,8 +18,10 @@ use url::Url;
 use crate::credential;
 use crate::platform::{http, PlatformAdapter, PlatformError, PlatformId, RoomInfo, RoomRef};
 use crate::platform::{Codec, StreamCandidate, StreamFormat, StreamGroup, StreamPlan};
+use crate::proxy::{Purpose, Target};
 
 use super::abogus;
+use super::douyin_batch;
 
 const HOME: &str = "https://live.douyin.com";
 const ENTER: &str = "https://live.douyin.com/webcast/room/web/enter/";
@@ -30,16 +32,93 @@ const AID: &str = "6383";
 /// 匿名 ttwid 缓存有效期：定期刷新避免长驻进程一直复用失效或被风控的 ttwid。
 const ANON_TTWID_TTL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
 
+const TTWID_REGISTER_URL: &str = "https://ttwid.bytedance.com/ttwid/union/register/";
+
+/// RoomInfo.extra 中记录开播时间来源：只有 start_time 可用于抖音同场判定。
+pub(crate) const START_SOURCE_FIELD: &str = "_omnirecStartSource";
+pub(crate) const START_SOURCE_START: &str = "start_time";
+pub(crate) const START_SOURCE_CREATE: &str = "create_time";
+
+fn usable_epoch_seconds(value: Option<i64>) -> Option<i64> {
+    value
+        .map(douyin_batch::epoch_seconds)
+        .filter(|seconds| *seconds > 0)
+}
+
+/// 展示用开播时间：start_time 优先，缺失或非正数时退回 create_time；来源单独标记。
+pub(crate) fn room_started_at(
+    start_time: Option<i64>,
+    create_time: Option<i64>,
+) -> (Option<i64>, Option<&'static str>) {
+    if let Some(started) = usable_epoch_seconds(start_time) {
+        (Some(started), Some(START_SOURCE_START))
+    } else if let Some(created) = usable_epoch_seconds(create_time) {
+        (Some(created), Some(START_SOURCE_CREATE))
+    } else {
+        (None, None)
+    }
+}
+
+pub(crate) fn start_source_of(extra: &serde_json::Value) -> Option<&'static str> {
+    match extra
+        .get(START_SOURCE_FIELD)
+        .and_then(serde_json::Value::as_str)
+    {
+        Some(START_SOURCE_START) => Some(START_SOURCE_START),
+        Some(START_SOURCE_CREATE) => Some(START_SOURCE_CREATE),
+        _ => None,
+    }
+}
+
+pub(crate) fn with_start_source(
+    mut extra: serde_json::Value,
+    source: Option<&'static str>,
+) -> serde_json::Value {
+    if let (Some(source), Some(map)) = (source, extra.as_object_mut()) {
+        map.insert(
+            START_SOURCE_FIELD.to_string(),
+            serde_json::Value::String(source.to_string()),
+        );
+    }
+    extra
+}
+
+/// 匿名 ttwid 缓存按实际出口/端点/路由版本隔离，换代理或重选路后不复用旧标识。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct TtwidCacheKey {
+    platform: String,
+    purpose: Purpose,
+    endpoint: Option<String>,
+    direct: bool,
+    revision: u64,
+}
+
+fn ttwid_cache_key(purpose: Purpose) -> Result<TtwidCacheKey, PlatformError> {
+    let url = Url::parse(TTWID_REGISTER_URL).expect("固定 ttwid 地址应合法");
+    let target = Target::from_url(&url)
+        .ok_or_else(|| PlatformError::Parse("抖音匿名标识注册地址缺少主机".into()))?;
+    let route = http::route_for("douyin", purpose, Some(&target))?;
+    Ok(TtwidCacheKey {
+        platform: route.platform,
+        purpose: route.purpose,
+        endpoint: route.endpoint,
+        direct: route.direct,
+        revision: route.revision,
+    })
+}
+
 /// 匿名访问时页面经常直接返回验证码中间页，不会下发 ttwid。
-/// 这里走字节的 union register 主动注册一个，带 TTL 进程内复用，避免每轮监控都注册。
-pub(crate) async fn anon_ttwid() -> Option<String> {
-    static TTWID: std::sync::OnceLock<tokio::sync::Mutex<Option<(String, std::time::Instant)>>> =
-        std::sync::OnceLock::new();
-    let cache = TTWID.get_or_init(|| tokio::sync::Mutex::new(None));
+/// 这里走字节的 union register 主动注册一个，按路由出口隔离并带 TTL 复用。
+pub(crate) async fn anon_ttwid_for(purpose: Purpose) -> Result<Option<String>, PlatformError> {
+    static TTWID: std::sync::OnceLock<
+        tokio::sync::Mutex<HashMap<TtwidCacheKey, (String, std::time::Instant)>>,
+    > = std::sync::OnceLock::new();
+    let cache = TTWID.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()));
+    let key = ttwid_cache_key(purpose)?;
     let mut guard = cache.lock().await;
-    if let Some((ref value, fetched_at)) = *guard {
+    if let Some((value, fetched_at)) = guard.get(&key) {
         if fetched_at.elapsed() < ANON_TTWID_TTL {
-            return Some(value.clone());
+            return Ok(Some(value.clone()));
         }
     }
     let body = json!({
@@ -51,28 +130,50 @@ pub(crate) async fn anon_ttwid() -> Option<String> {
         "cbUrlProtocol": "https",
         "union": true,
     });
-    let response = http::client()
-        .post("https://ttwid.bytedance.com/ttwid/union/register/")
+    let request = http::client()
+        .post(TTWID_REGISTER_URL)
         .header("User-Agent", abogus::SIGN_UA)
         .header("Content-Type", "application/json")
-        .json(&body)
-        .send()
-        .await
-        .ok()?;
+        .json(&body);
+    let response = http::execute("douyin", purpose, request, true, 10).await?;
     let ttwid = response
         .headers()
         .get_all(reqwest::header::SET_COOKIE)
         .iter()
         .filter_map(|value| value.to_str().ok())
-        .find_map(|text| text.split(';').next()?.strip_prefix("ttwid="))?
-        .trim()
-        .to_string();
-    if ttwid.is_empty() {
-        return None;
-    }
+        .find_map(|text| text.split(';').next()?.strip_prefix("ttwid="))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    // 读完响应体并保留读体阶段错误，中途断流不能伪装成「没有 ttwid」或登录失效。
+    let _ = http::read_body_capped(response, TTWID_REGISTER_URL).await?;
+    let Some(ttwid) = ttwid else {
+        return Ok(None);
+    };
     tracing::debug!(ttwid_len = ttwid.len(), "抖音匿名 ttwid 注册完成");
-    *guard = Some((ttwid.clone(), std::time::Instant::now()));
-    Some(ttwid)
+    guard.retain(|_, (_, fetched_at)| fetched_at.elapsed() < ANON_TTWID_TTL);
+    if guard.len() >= 16 {
+        guard.clear();
+    }
+    guard.insert(key, (ttwid.clone(), std::time::Instant::now()));
+    Ok(Some(ttwid))
+}
+
+/// 弹幕兼容入口：默认用途 Danmaku；房间/取流内部使用 [`anon_ttwid_for`] 传递外层用途。
+pub(crate) async fn anon_ttwid() -> Result<Option<String>, PlatformError> {
+    anon_ttwid_for(Purpose::Danmaku).await
+}
+
+fn merge_anon_ttwid(saved: &str, ttwid: Option<String>) -> String {
+    let Some(ttwid) = ttwid else {
+        return saved.to_string();
+    };
+    let pair = format!("ttwid={ttwid}");
+    if saved.trim().is_empty() {
+        pair
+    } else {
+        credential::merge(saved, &pair)
+    }
 }
 
 /// 检查 Cookie 串里是否已含非空 `ttwid=`。
@@ -85,19 +186,25 @@ pub(crate) fn has_non_empty_ttwid(cookie: &str) -> bool {
 }
 
 /// 无论匿名还是已登录 Cookie 缺少 `ttwid`，都自动补齐匿名 `ttwid`，避免进房/弹幕被空响应拦截。
-pub(crate) async fn ensure_ttwid_cookie(saved: &str) -> String {
+/// 网络/代理错误向上传递，不能吞成空 ttwid 后误报成登录失败。
+pub(crate) async fn ensure_ttwid_cookie_for(
+    purpose: Purpose,
+    saved: &str,
+) -> Result<String, PlatformError> {
     if has_non_empty_ttwid(saved) {
-        return saved.to_string();
+        return Ok(saved.to_string());
     }
-    let Some(ttwid) = anon_ttwid().await else {
-        return saved.to_string();
-    };
-    let pair = format!("ttwid={ttwid}");
-    if saved.trim().is_empty() {
-        pair
-    } else {
-        credential::merge(saved, &pair)
+    let ttwid = anon_ttwid_for(purpose).await?;
+    Ok(merge_anon_ttwid(saved, ttwid))
+}
+
+/// 兼容外部弹幕入口（默认用途 Danmaku）。
+pub(crate) async fn ensure_ttwid_cookie(saved: &str) -> Result<String, PlatformError> {
+    if has_non_empty_ttwid(saved) {
+        return Ok(saved.to_string());
     }
+    let ttwid = anon_ttwid().await?;
+    Ok(merge_anon_ttwid(saved, ttwid))
 }
 
 /// 将 `http://` 抖音分享短链升级为 `https://`，防止明文跳转。
@@ -142,7 +249,11 @@ impl DouyinAdapter {
     }
 
     /// v.douyin.com 短链要先跟随跳转拿到 web_rid；纯数字直接返回。
-    async fn real_room_key(&self, room: &RoomRef) -> Result<String, PlatformError> {
+    async fn real_room_key(
+        &self,
+        room: &RoomRef,
+        purpose: Purpose,
+    ) -> Result<String, PlatformError> {
         if is_web_rid(&room.room_key) {
             return Ok(room.room_key.clone());
         }
@@ -156,10 +267,7 @@ impl DouyinAdapter {
                 request = request.header(reqwest::header::COOKIE, value);
             }
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|err| PlatformError::Network(http::request_error(&target_url, err)))?;
+        let response = http::execute("douyin", purpose, request, true, 10).await?;
         check_short_link_status(response.status().as_u16())?;
         let final_url = response.url().clone();
         let rid = redirected_web_rid(&final_url);
@@ -167,12 +275,12 @@ impl DouyinAdapter {
     }
 
     /// 拿 ttwid 并请求 enter 接口。
-    async fn enter(&self, rid: &str) -> Result<EnterResponse, PlatformError> {
+    async fn enter(&self, rid: &str, purpose: Purpose) -> Result<EnterResponse, PlatformError> {
         let page_url = Self::referer(rid);
         // 登录态参与房间信息与画质：抖音对已登录账号会返回更高的清晰度档位。
         // Cookie 只发给 douyin.com；响应里的新 ttwid 仍要合并，避免旧 ttwid 过期。
         let saved = credential::cookie_for_url(&page_url).unwrap_or_default();
-        let base = ensure_ttwid_cookie(&saved).await;
+        let base = ensure_ttwid_cookie_for(purpose, &saved).await?;
         let mut page_request = http::client()
             .get(&page_url)
             .header("User-Agent", abogus::SIGN_UA)
@@ -182,10 +290,7 @@ impl DouyinAdapter {
                 page_request = page_request.header(reqwest::header::COOKIE, value);
             }
         }
-        let page = page_request
-            .send()
-            .await
-            .map_err(|err| PlatformError::Network(http::request_error(&page_url, err)))?;
+        let page = http::execute("douyin", purpose, page_request, true, 10).await?;
 
         check_access_status(page.status().as_u16())?;
         let mut cookie_parts: Vec<String> = Vec::new();
@@ -199,8 +304,8 @@ impl DouyinAdapter {
                 }
             }
         }
-        // ttwid 是必须的，缺了会拿到空响应或风控页，所以顺带把整页读掉预热。
-        let _ = page.text().await;
+        // ttwid 是必须的，缺了会拿到空响应或风控页；页面完整读完才算成功并保留读体错误。
+        let _ = http::read_body_capped(page, &page_url).await?;
 
         let fresh = cookie_parts.join("; ");
         let fresh_ttwid = cookie_parts.iter().any(|pair| pair.starts_with("ttwid="));
@@ -240,10 +345,7 @@ impl DouyinAdapter {
             }
         }
 
-        let response = request
-            .send()
-            .await
-            .map_err(|err| PlatformError::Network(http::request_error(ENTER, err)))?;
+        let response = http::execute("douyin", purpose, request, true, 10).await?;
         check_access_status(response.status().as_u16())?;
         if !response.status().is_success() {
             return Err(PlatformError::Network(format!(
@@ -251,10 +353,7 @@ impl DouyinAdapter {
                 response.status()
             )));
         }
-        let body = response
-            .text()
-            .await
-            .map_err(|err| PlatformError::Parse(http::request_error(ENTER, err)))?;
+        let body = http::read_text_capped(response, ENTER).await?;
         // 签名不对时抖音不回 4xx，而是 200 + 空 body，只能自己兜底。
         if body.trim().is_empty() {
             return Err(PlatformError::Upstream {
@@ -307,8 +406,8 @@ impl PlatformAdapter for DouyinAdapter {
     }
 
     async fn room_info(&self, room: &RoomRef) -> Result<RoomInfo, PlatformError> {
-        let rid = self.real_room_key(room).await?;
-        let entered = self.enter(&rid).await?;
+        let rid = self.real_room_key(room, Purpose::Room).await?;
+        let entered = self.enter(&rid, Purpose::Room).await?;
         let (payload, anchor, _) = match unwrap_enter(entered, &rid) {
             Ok(parts) => parts,
             // 30003 / data: null 代表明确未开播：返回离线 RoomInfo，
@@ -332,6 +431,11 @@ impl PlatformAdapter for DouyinAdapter {
             })
             .unwrap_or_else(|| format!("主播 {rid}"));
 
+        let (started_at, start_source) = if payload.status == 2 {
+            room_started_at(payload.start_time, payload.create_time)
+        } else {
+            (None, None)
+        };
         Ok(RoomInfo {
             host_name,
             room_name: payload.title.clone(),
@@ -351,29 +455,28 @@ impl PlatformAdapter for DouyinAdapter {
             area_name: None,
             // status: 2 直播中，4 已结束；room_status 同理（0 在播，2 结束）。
             is_live: payload.status == 2,
-            started_at: if payload.status == 2 {
-                payload.start_time.or(payload.create_time)
-            } else {
-                None
-            },
+            started_at,
             online: payload
                 .user_count_str
                 .as_deref()
                 .and_then(parse_count)
                 .or(payload.user_count.map(|count| count.max(0) as u64)),
             stable_id: Some(rid),
-            extra: json!({
-                "roomId": payload.id_str,
-                "status": payload.status,
-                "roomStatus": payload.room_status,
-                "secUid": anchor.as_ref().map(|user| user.sec_uid.clone()).unwrap_or_default(),
-            }),
+            extra: with_start_source(
+                json!({
+                    "roomId": payload.id_str,
+                    "status": payload.status,
+                    "roomStatus": payload.room_status,
+                    "secUid": anchor.as_ref().map(|user| user.sec_uid.clone()).unwrap_or_default(),
+                }),
+                start_source,
+            ),
         })
     }
 
     async fn stream_plan(&self, room: &RoomRef, qn: u32) -> Result<StreamPlan, PlatformError> {
-        let rid = self.real_room_key(room).await?;
-        let entered = self.enter(&rid).await?;
+        let rid = self.real_room_key(room, Purpose::Stream).await?;
+        let entered = self.enter(&rid, Purpose::Stream).await?;
         let (payload, _, _) = unwrap_enter(entered, &rid)?;
 
         let stream = payload.stream_url.as_ref().ok_or(PlatformError::NotLive)?;
@@ -558,7 +661,7 @@ pub(crate) async fn live_room_id(
     web_rid: &str,
 ) -> Result<(String, bool), crate::platform::PlatformError> {
     let adapter = DouyinAdapter::new();
-    let entered = adapter.enter(web_rid).await?;
+    let entered = adapter.enter(web_rid, Purpose::Danmaku).await?;
     let (payload, _, _) = unwrap_enter(entered, web_rid)?;
     if payload.id_str.is_empty() {
         return Err(crate::platform::PlatformError::Parse(
@@ -1582,5 +1685,41 @@ mod tests {
             Err(PlatformError::NotLive) => println!("房间未开播，跳过流候选断言"),
             Err(err) => panic!("取流失败: {err}"),
         }
+    }
+    #[test]
+    fn room_started_at_marks_reliable_start_time_and_normalizes_units() {
+        // start_time 优先且可作为同场依据；秒与毫秒统一到秒。
+        assert_eq!(
+            room_started_at(Some(1_700_000_000), Some(1_690_000_000)),
+            (Some(1_700_000_000), Some(START_SOURCE_START))
+        );
+        assert_eq!(
+            room_started_at(Some(1_700_000_000_000), None),
+            (Some(1_700_000_000), Some(START_SOURCE_START))
+        );
+        // 只有 create_time 时界面仍展示，但来源标记为 create_time（同场判定按缺失处理）。
+        assert_eq!(
+            room_started_at(None, Some(1_690_000_000)),
+            (Some(1_690_000_000), Some(START_SOURCE_CREATE))
+        );
+        assert_eq!(
+            room_started_at(Some(0), Some(1_690_000_000_000)),
+            (Some(1_690_000_000), Some(START_SOURCE_CREATE))
+        );
+        // 零/负时间不可用。
+        assert_eq!(room_started_at(Some(-5), Some(-1)), (None, None));
+        assert_eq!(room_started_at(Some(0), None), (None, None));
+
+        let mut extra = with_start_source(json!({ "roomId": "1" }), Some(START_SOURCE_START));
+        assert_eq!(start_source_of(&extra), Some(START_SOURCE_START));
+        extra = with_start_source(json!({ "roomId": "1" }), Some(START_SOURCE_CREATE));
+        assert_eq!(start_source_of(&extra), Some(START_SOURCE_CREATE));
+        let extra = with_start_source(json!({ "roomId": "1" }), None);
+        assert_eq!(start_source_of(&extra), None);
+        assert!(extra.get(START_SOURCE_FIELD).is_none());
+        assert_eq!(
+            start_source_of(&json!({ START_SOURCE_FIELD: "history" })),
+            None
+        );
     }
 }

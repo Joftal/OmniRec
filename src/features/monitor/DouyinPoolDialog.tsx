@@ -5,6 +5,7 @@ import { Checkbox } from "../../components/arc/checkbox/checkbox";
 import { Button, Switch, cx } from "../../components/ui/Controls";
 import InlineAlert from "../../components/ui/InlineAlert";
 import { useNotify } from "../../lib/notify";
+import { usePlatformImage } from "../../lib/platformImage";
 import {
   describeError,
   douyinPoolRemove,
@@ -22,10 +23,10 @@ type Props = {
 };
 
 function PoolAvatar({ item }: { item: DouyinFollow }) {
-  const [failed, setFailed] = useState(false);
-  useEffect(() => setFailed(false), [item.avatarUrl]);
+  const src = usePlatformImage("douyin", item.avatarUrl);
+  const [failed, setFailed] = useState<string | null>(null);
   const initial = (item.uname || "?").slice(0, 1).toUpperCase();
-  if (!item.avatarUrl || failed) {
+  if (!src || failed === src) {
     return (
       <span className="grid h-8 w-8 shrink-0 place-items-center rounded-full border border-line bg-raised text-caption font-medium text-muted">
         {initial}
@@ -34,11 +35,11 @@ function PoolAvatar({ item }: { item: DouyinFollow }) {
   }
   return (
     <img
-      src={item.avatarUrl}
+      src={src}
       alt=""
       loading="lazy"
       referrerPolicy="no-referrer"
-      onError={() => setFailed(true)}
+      onError={() => setFailed(src)}
       className="h-8 w-8 shrink-0 rounded-full border border-line object-cover"
     />
   );

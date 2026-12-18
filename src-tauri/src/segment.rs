@@ -14,6 +14,9 @@ use std::process::Stdio;
 
 use crate::ffmpeg;
 
+mod splice;
+pub(crate) use splice::Prepared;
+
 /// 单片时长：1080p 约 250 MB，崩溃最多丢 5 分钟。
 pub const SEGMENT_SECONDS: u32 = 300;
 
@@ -25,8 +28,7 @@ pub fn parts_pattern(final_path: &Path) -> String {
     format!("{stem}.part%04d{PART_SUFFIX}")
 }
 
-/// 某一片的名字（测试用：构造分片再验证排序与拼接）。
-#[cfg(test)]
+/// 某一片的名字（构造分片、裁剪重封装与测试共用）。
 pub fn part_name(final_path: &Path, index: u32) -> String {
     format!("{}.part{index:04}{PART_SUFFIX}", stem_of(final_path))
 }
@@ -152,7 +154,7 @@ pub async fn merge_range(
 
 // FLV 的时钟只有毫秒精度：TS 内相差一两个 tick 的音频包写出时可能变成
 // 同一个 DTS。只推迟间隔不足 1ms 的时间戳，同时平移对应 PTS，音频保持流拷贝。
-fn flv_audio_timestamps() -> String {
+pub(super) fn flv_audio_timestamps() -> String {
     let adjust =
         "if(eq(N,0)+eq(DTS,NOPTS)+eq(PREV_OUTDTS,NOPTS),0,max(0,PREV_OUTDTS+ceil(0.001/TB)-DTS))";
     format!("setts=dts='DTS+{adjust}':pts='if(eq(PTS,NOPTS),PTS,PTS+{adjust})'")
@@ -638,6 +640,22 @@ pub fn last_data_at(final_path: &str) -> Option<i64> {
     newest
 }
 
+/// 严格收集分片：目录读取或条目失败直接返回错误，供增长判定区分「未知」。
+pub(crate) fn try_collect_parts(final_path: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut parts = part_entries(final_path)?.collect::<std::io::Result<Vec<_>>>()?;
+    parts.sort_by_key(|part| part_index(part).unwrap_or(u32::MAX));
+    Ok(parts)
+}
+
+/// 严格统计分片总字节数：读目录或元数据失败返回 Err，不能当作 0 字节（停止增长）。
+pub fn try_parts_total(final_path: &Path) -> std::io::Result<u64> {
+    let mut total = 0u64;
+    for part in try_collect_parts(final_path)? {
+        total = total.saturating_add(std::fs::metadata(part)?.len());
+    }
+    Ok(total)
+}
+
 /// 分片总大小（合并彻底失败时用来填历史记录）。
 pub fn parts_total(final_path: &Path) -> u64 {
     collect_parts(final_path)
@@ -647,7 +665,7 @@ pub fn parts_total(final_path: &Path) -> u64 {
         .sum()
 }
 
-fn tail(text: &str, max: usize) -> String {
+pub(super) fn tail(text: &str, max: usize) -> String {
     let trimmed = text.trim();
     let chars: Vec<char> = trimmed.chars().collect();
     if chars.len() <= max {

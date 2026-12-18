@@ -14,6 +14,8 @@ use serde::Deserialize;
 use serde_json::json;
 use url::Url;
 
+use crate::proxy::Purpose;
+
 use super::http;
 use super::{
     Codec, PlatformAdapter, PlatformError, PlatformId, RoomInfo, RoomRef, StreamCandidate,
@@ -273,7 +275,8 @@ impl PlatformAdapter for BilibiliAdapter {
 
     async fn room_info(&self, room: &RoomRef) -> Result<RoomInfo, PlatformError> {
         let url = format!("{API}/room/v1/Room/get_info?room_id={}", room.room_key);
-        let envelope: RoomInfoEnvelope = http::get_json(&url, REFERER, &[]).await?;
+        let envelope: RoomInfoEnvelope =
+            http::get_json("bilibili", Purpose::Room, &url, REFERER, &[]).await?;
         let data = parse_room_info(envelope, &room.room_key)?;
 
         // 主播名单独取；失败不影响房间信息，降级成 UID。
@@ -281,7 +284,15 @@ impl PlatformAdapter for BilibiliAdapter {
             "{API}/live_user/v1/UserInfo/get_anchor_in_room?roomid={}",
             data.room_id
         );
-        let anchor = match http::get_json::<Envelope<AnchorData>>(&anchor_url, REFERER, &[]).await {
+        let anchor = match http::get_json::<Envelope<AnchorData>>(
+            "bilibili",
+            Purpose::Room,
+            &anchor_url,
+            REFERER,
+            &[],
+        )
+        .await
+        {
             Ok(envelope) => unwrap_envelope(envelope, "anchor")
                 .ok()
                 .and_then(|d| d.info),
@@ -320,7 +331,7 @@ impl PlatformAdapter for BilibiliAdapter {
 
     async fn stream_plan(&self, room: &RoomRef, qn: u32) -> Result<StreamPlan, PlatformError> {
         let requested_qn = request_qn(qn);
-        let data = fetch_playinfo(&room.room_key, requested_qn).await?;
+        let data = fetch_playinfo(Purpose::Stream, &room.room_key, requested_qn).await?;
         if data.live_status != 1 {
             return Err(PlatformError::NotLive);
         }
@@ -333,7 +344,7 @@ impl PlatformAdapter for BilibiliAdapter {
         // 不能拿“当前目标 10000”的响应去判断 2K/4K/杜比是否可用：
         // 登录账号请求 10000 时，平台会把 granted 封在 10000，菜单就会永远把高档标灰。
         let (quality_playurl, probed_high) = if requested_qn < QN_MAX {
-            match fetch_playinfo(&room.room_key, QN_MAX).await {
+            match fetch_playinfo(Purpose::Stream, &room.room_key, QN_MAX).await {
                 Ok(high) if high.live_status == 1 => match high.playurl_info {
                     Some(info) => (info.playurl, true),
                     None => (base.clone(), false),
@@ -512,11 +523,16 @@ impl PlatformAdapter for BilibiliAdapter {
     }
 }
 
-async fn fetch_playinfo(room_key: &str, qn: u32) -> Result<PlayInfoData, PlatformError> {
+async fn fetch_playinfo(
+    purpose: Purpose,
+    room_key: &str,
+    qn: u32,
+) -> Result<PlayInfoData, PlatformError> {
     let url = format!(
         "{API}/xlive/web-room/v2/index/getRoomPlayInfo?room_id={room_key}&protocol=0,1&format=0,1,2&codec=0,1,2&qn={qn}&platform=web&ptype=8&dolby=5&panorama=1"
     );
-    let envelope: Envelope<PlayInfoData> = http::get_json(&url, REFERER, &[]).await?;
+    let envelope: Envelope<PlayInfoData> =
+        http::get_json("bilibili", purpose, &url, REFERER, &[]).await?;
     unwrap_envelope(envelope, room_key)
 }
 
@@ -610,21 +626,31 @@ fn quality_available(qn: i64, accepted: &BTreeSet<i64>, granted: i64, probed_hig
 
 /// b23.tv 分享短链需要先跟随 302 才能拿到真实房间号。
 /// 只接受 b23 入口，且最终必须仍落在 B 站域名，避免把任意 URL 当直播链接。
-pub async fn expand_short_link(input: &str) -> Option<String> {
-    let url = Url::parse(input.trim()).ok()?;
+///
+/// 返回 `Ok(None)` 表示输入不是 b23 短链（或解析后不是合法 B 站链接）；
+/// 网络/代理失败通过 `Err` 交给调用方区分，不能伪装成「房间不存在」。
+pub async fn expand_short_link(input: &str) -> Result<Option<String>, PlatformError> {
+    let Ok(url) = Url::parse(input.trim()) else {
+        return Ok(None);
+    };
     if !is_short_link(&url) {
-        return None;
+        return Ok(None);
     }
-    let response = crate::platform::http::client().get(url).send().await.ok()?;
+    let request = crate::platform::http::client()
+        .get(url)
+        .header("User-Agent", http::USER_AGENT);
+    let response = http::execute("bilibili", Purpose::Room, request, true, 10).await?;
     let final_url = response.url().clone();
-    let host = final_url.host_str()?;
+    let Some(host) = final_url.host_str() else {
+        return Ok(None);
+    };
     if !matches!(
         host,
         "live.bilibili.com" | "m.live.bilibili.com" | "www.bilibili.com" | "bilibili.com"
     ) {
-        return None;
+        return Ok(None);
     }
-    Some(final_url.to_string())
+    Ok(Some(final_url.to_string()))
 }
 
 fn is_short_link(url: &Url) -> bool {
@@ -728,7 +754,8 @@ pub async fn fetch_followings(uid: &str, page: u32) -> Result<FollowingPage, Pla
     let url = format!(
         "{FOLLOW_API}/x/relation/followings?vmid={uid}&pn={page}&ps={FOLLOW_PAGE_SIZE}&order=desc&order_type=attention"
     );
-    let envelope: Envelope<FollowingData> = http::get_json(&url, CENTER_REFERER, &[]).await?;
+    let envelope: Envelope<FollowingData> =
+        http::get_json("bilibili", Purpose::Follow, &url, CENTER_REFERER, &[]).await?;
     let data = unwrap_envelope(envelope, "关注列表")?;
     Ok(FollowingPage {
         total: data.total,
@@ -750,10 +777,17 @@ pub async fn fetch_followings(uid: &str, page: u32) -> Result<FollowingPage, Pla
 async fn fetch_status_chunk(uids: &[String]) -> Result<Vec<LiveStatus>, PlatformError> {
     let url = format!("{API}/room/v1/Room/get_status_info_by_uids");
     let body = json!({ "uids": uids });
-    let envelope: Envelope<BTreeMap<String, StatusItem>> =
-        http::post_json(&url, REFERER, "https://live.bilibili.com", &body, &[])
-            .await?
-            .data;
+    let envelope: Envelope<BTreeMap<String, StatusItem>> = http::post_json(
+        "bilibili",
+        Purpose::Follow,
+        &url,
+        REFERER,
+        "https://live.bilibili.com",
+        &body,
+        &[],
+    )
+    .await?
+    .data;
     let data = unwrap_envelope(envelope, "直播状态")?;
     Ok(data
         .into_iter()
@@ -761,22 +795,25 @@ async fn fetch_status_chunk(uids: &[String]) -> Result<Vec<LiveStatus>, Platform
         .collect())
 }
 
-/// 按 UID 批量查询直播状态；单次最多 200 个，失败重试一次。
+/// 按 UID 批量查询直播状态；每次最多 200 个 UID、每波最多 6 片。
 ///
-/// 返回里缺失某个 UID 只表示「没有可用的直播间信息」，不能当成离线。
-#[derive(Default)]
+/// 请求成功但响应里缺失某个 UID 只表示「没有可用的直播间信息」，不能当成离线，
+/// 走原缺项规则；`failed_uids` 是请求失败的 UID，`unrequested_uids` 是因限流冷却
+/// 未请求（或触发冷却）的 UID，调用方只补查未完成部分。
+#[derive(Debug, Default, Clone)]
 pub struct StatusBatch {
     pub statuses: Vec<LiveStatus>,
+    pub failed_uids: Vec<String>,
+    pub unrequested_uids: Vec<String>,
     pub cooldown: Option<u64>,
 }
 
+type StatusChunkResult = (Vec<String>, Result<Vec<LiveStatus>, PlatformError>);
+
 impl StatusBatch {
-    fn collect_wave(
-        &mut self,
-        results: Vec<Result<Vec<LiveStatus>, PlatformError>>,
-    ) -> Option<PlatformError> {
+    fn collect_wave(&mut self, results: Vec<StatusChunkResult>) -> Option<PlatformError> {
         let mut failure = None;
-        for result in results {
+        for (chunk, result) in results {
             match result {
                 Ok(mut items) => self.statuses.append(&mut items),
                 Err(err) if err.is_rate_limited() || err.is_risk_blocked() => {
@@ -785,10 +822,16 @@ impl StatusBatch {
                         .unwrap_or(if err.is_risk_blocked() { 120 } else { 30 })
                         .max(5);
                     self.cooldown = Some(self.cooldown.unwrap_or(0).max(wait));
+                    // 触发冷却的这一片不能立刻补查，归入未完成范围等待冷却结束。
+                    self.unrequested_uids.extend(chunk);
                     failure = Some(err);
                 }
-                Err(err) if failure.is_none() => failure = Some(err),
-                Err(_) => {}
+                Err(err) => {
+                    self.failed_uids.extend(chunk);
+                    if failure.is_none() {
+                        failure = Some(err);
+                    }
+                }
             }
         }
         failure
@@ -796,6 +839,23 @@ impl StatusBatch {
 }
 
 pub async fn fetch_live_statuses(uids: &[String]) -> Result<StatusBatch, PlatformError> {
+    fetch_live_statuses_with(
+        uids,
+        |chunk| async move { fetch_status_chunk(&chunk).await },
+    )
+    .await
+}
+
+/// 底层 http 已对只读 POST 做一次安全换线重试；直连重试占用原本的预算，
+/// 这里不再追加 400ms 二次重试，失败片原样记入 `failed_uids` 交回调用方。
+async fn fetch_live_statuses_with<F, Fut>(
+    uids: &[String],
+    mut fetch_chunk: F,
+) -> Result<StatusBatch, PlatformError>
+where
+    F: FnMut(Vec<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<LiveStatus>, PlatformError>>,
+{
     let mut unique: Vec<String> = uids
         .iter()
         .map(|uid| uid.trim().to_string())
@@ -804,33 +864,36 @@ pub async fn fetch_live_statuses(uids: &[String]) -> Result<StatusBatch, Platfor
     unique.sort();
     unique.dedup();
 
-    // 每批最多并发六次请求，每次最多接受 200 个 UID。
+    // 每波最多并发六片，每片最多 200 个 UID；冷却后剩余波次整段记为未请求。
     let mut out = StatusBatch::default();
     let mut failure = None;
-    for wave in unique.chunks(STATUS_CHUNK * 6) {
-        let results =
-            futures_util::future::join_all(wave.chunks(STATUS_CHUNK).map(|chunk| async move {
-                match fetch_status_chunk(chunk).await {
-                    Err(first)
-                        if !first.is_rate_limited()
-                            && !first.is_risk_blocked()
-                            && !first.is_auth_expired() =>
-                    {
-                        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-                        fetch_status_chunk(chunk).await
-                    }
-                    other => other,
-                }
-            }))
-            .await;
-        failure = out.collect_wave(results).or(failure);
+    let mut cursor = 0usize;
+    while cursor < unique.len() {
         if out.cooldown.is_some() {
+            out.unrequested_uids
+                .extend(unique[cursor..].iter().cloned());
             break;
         }
+        let wave_end = (cursor + STATUS_CHUNK * 6).min(unique.len());
+        let chunks: Vec<Vec<String>> = unique[cursor..wave_end]
+            .chunks(STATUS_CHUNK)
+            .map(|chunk| chunk.to_vec())
+            .collect();
+        cursor = wave_end;
+        let results = futures_util::future::join_all(chunks.into_iter().map(|chunk| {
+            let fut = fetch_chunk(chunk.clone());
+            async move { (chunk, fut.await) }
+        }))
+        .await;
+        failure = out.collect_wave(results).or(failure);
     }
-    if out.statuses.is_empty() {
+    // 只有整批因登录态失效且没有任何可提交结果时才返回错误；普通网络失败保留
+    // 失败 UID 列表，由调用方按未完成范围处理，不主动降级成全量逐房补查。
+    if out.statuses.is_empty() && out.cooldown.is_none() {
         if let Some(err) = failure {
-            return Err(err);
+            if err.is_auth_expired() {
+                return Err(err);
+            }
         }
     }
     Ok(out)
@@ -1046,11 +1109,87 @@ mod tests {
             serde_json::from_value(serde_json::json!({})).unwrap(),
         );
         batch.collect_wave(vec![
-            Err(PlatformError::Throttled { retry_after: 75 }),
-            Ok(vec![item]),
+            (
+                vec!["1".into()],
+                Err(PlatformError::Throttled { retry_after: 75 }),
+            ),
+            (vec!["123".into()], Ok(vec![item])),
         ]);
         assert_eq!(batch.statuses.len(), 1);
         assert_eq!(batch.cooldown, Some(75));
+        assert_eq!(batch.unrequested_uids, vec!["1".to_string()]);
+        assert!(batch.failed_uids.is_empty());
+    }
+
+    fn status_for(uid: &str) -> LiveStatus {
+        status_from_item(
+            uid.to_string(),
+            serde_json::from_value(serde_json::json!({ "uid": uid.parse::<i64>().unwrap_or(0) }))
+                .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn failed_chunk_is_reported_once_and_only_unfinished_range_is_retried() {
+        let uids: Vec<String> = (1..=450).map(|uid| uid.to_string()).collect();
+        let mut calls = Vec::new();
+        let batch = fetch_live_statuses_with(&uids, |chunk| {
+            let index = calls.len();
+            calls.push(chunk.len());
+            async move {
+                if index == 0 {
+                    Err(PlatformError::Network("reset".into()))
+                } else {
+                    Ok(Vec::<LiveStatus>::new())
+                }
+            }
+        })
+        .await
+        .expect("部分片失败仍返回完整批次");
+        assert_eq!(calls, vec![200, 200, 50], "失败片不叠加二次 400ms 重试");
+        assert_eq!(batch.failed_uids.len(), 200);
+        assert!(batch.unrequested_uids.is_empty());
+        assert!(batch.statuses.is_empty());
+
+        let retry_uids = batch.failed_uids.clone();
+        let mut retried = 0usize;
+        let second = fetch_live_statuses_with(&retry_uids, |chunk| {
+            retried += 1;
+            async move { Ok(chunk.iter().map(|uid| status_for(uid)).collect()) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(retried, 1, "只重查失败范围，不重查已成功或完整响应缺项");
+        assert_eq!(second.statuses.len(), 200);
+        assert!(second.failed_uids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cooldown_stops_later_waves_and_reports_unrequested_uids() {
+        let uids: Vec<String> = (1..=1201).map(|uid| uid.to_string()).collect();
+        let mut calls = 0usize;
+        let batch = fetch_live_statuses_with(&uids, |_chunk| {
+            let index = calls;
+            calls += 1;
+            async move {
+                if index == 0 {
+                    Err(PlatformError::Throttled { retry_after: 45 })
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls, 6, "冷却后不发后续波次，也不立即补查");
+        assert_eq!(batch.cooldown, Some(45));
+        // unique 按字符串字典序分片：第一片 200 个触发冷却，第二波剩余 1 个未请求。
+        let mut sorted = uids.clone();
+        sorted.sort();
+        assert_eq!(batch.unrequested_uids.len(), 201);
+        assert_eq!(batch.unrequested_uids[0], sorted[0]);
+        assert!(batch.unrequested_uids.contains(sorted.last().unwrap()));
+        assert!(batch.failed_uids.is_empty());
     }
 
     #[test]

@@ -15,6 +15,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use futures_util::StreamExt;
 use omnirec_ipc::{HuyaFollowingPage, LiveStatus};
 
+use crate::proxy::Purpose;
+
 use super::huya::HuyaAdapter;
 use super::{http, PlatformAdapter, PlatformError, RoomInfo, RoomRef};
 
@@ -71,6 +73,8 @@ async fn fetch_follow_page_raw(page: u32) -> Result<HuyaFollowingPage, PlatformE
     let request = build_request(uid, &guid, &cookie, page - 1)?;
     let url = format!("{WUP_HOST}?baseinfo=default&timestamp={}", now_millis());
     let body = http::post_octets(
+        "huya",
+        Purpose::Follow,
         &url,
         request,
         &[
@@ -122,12 +126,28 @@ async fn fetch_follow_page_raw(page: u32) -> Result<HuyaFollowingPage, PlatformE
 ///   - 当 `required_uids` 为空（全是手动房）时，严格只拉第 1 页（前 120 条，在播置顶），
 ///     绝不翻第 2..50 页。
 ///
-/// 缺项交给监控回退单房检查，这里绝不把「没返回」解释成「已下播」。
+/// 一次关注批量查询的覆盖范围；`incomplete` 表示还有未读页，
+/// 未读页里的必查项不能算取关、离线或连续缺失。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FollowCoverage {
+    pub fetched_pages: u32,
+    pub page_count: u32,
+    pub next_page: Option<u32>,
+    pub incomplete: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct FollowStatusBatch {
+    pub statuses: Vec<LiveStatus>,
+    pub coverage: FollowCoverage,
+}
+
+/// 缺项由调用方按覆盖范围区分未读与真实缺项，这里绝不把「没返回」解释成「已下播」。
 pub async fn fetch_live_statuses(
     required_uids: &[String],
     probe_uids: &[String],
     probe_room_keys: &[String],
-) -> Result<Vec<LiveStatus>, PlatformError> {
+) -> Result<FollowStatusBatch, PlatformError> {
     fetch_live_statuses_with(
         required_uids,
         probe_uids,
@@ -175,7 +195,7 @@ async fn fetch_live_statuses_with<F, Fut>(
     probe_room_keys: &[String],
     inter_page_delay: Duration,
     mut fetch_page: F,
-) -> Result<Vec<LiveStatus>, PlatformError>
+) -> Result<FollowStatusBatch, PlatformError>
 where
     F: FnMut(u32) -> Fut,
     Fut: Future<Output = Result<HuyaFollowingPage, PlatformError>>,
@@ -195,8 +215,15 @@ where
         .map(|key| key.trim().to_ascii_lowercase())
         .filter(|key| !key.is_empty())
         .collect();
+    let mut coverage = FollowCoverage {
+        page_count: 1,
+        ..Default::default()
+    };
     if required.is_empty() && probes.is_empty() && probe_keys_lower.is_empty() {
-        return Ok(Vec::new());
+        return Ok(FollowStatusBatch {
+            statuses: Vec::new(),
+            coverage,
+        });
     }
 
     let max_pages = if required.is_empty() { 1 } else { MAX_PAGES };
@@ -208,22 +235,23 @@ where
         let fetched = match fetch_page(page).await {
             Ok(fetched) => fetched,
             Err(err)
-                if page >= 2
-                    && !err.is_rate_limited()
-                    && !err.is_risk_blocked()
-                    && !err.is_auth_expired()
-                    && !found.is_empty() =>
+                if !err.is_rate_limited() && !err.is_risk_blocked() && !err.is_auth_expired() =>
             {
+                // 网络类失败保留已读页，未读范围交给调用方保留旧状态，
+                // 不把未读页里的必查项算作取关，也不全量逐房补查。
                 tracing::warn!(
                     page,
                     error = %err,
-                    "虎牙关注列表翻页失败，保留前面已获取的结果，其余房间回退单房检查"
+                    "虎牙关注列表翻页失败，保留已读页并标记未读范围"
                 );
+                coverage.next_page = Some(page);
+                coverage.incomplete = true;
                 break;
             }
             Err(err) => return Err(err),
         };
-        let page_count = fetched.page_count.max(1);
+        coverage.fetched_pages = page;
+        coverage.page_count = fetched.page_count.max(1);
         for status in fetched.items {
             if required.contains(status.uid.as_str()) {
                 found_required.insert(status.uid.clone());
@@ -233,7 +261,15 @@ where
             }
         }
         let required_done = !required.is_empty() && found_required.len() >= required.len();
-        if required_done || page >= page_count || page >= max_pages {
+        if required_done || page >= coverage.page_count {
+            break;
+        }
+        if page >= max_pages {
+            // 纯手动房探测只取第 1 页是刻意限制，对探测目的而言覆盖已完成。
+            if !required.is_empty() {
+                coverage.next_page = Some(page + 1);
+                coverage.incomplete = true;
+            }
             break;
         }
         page += 1;
@@ -242,17 +278,27 @@ where
             tokio::time::sleep(inter_page_delay).await;
         }
     }
-    Ok(found.into_values().collect())
+    Ok(FollowStatusBatch {
+        statuses: found.into_values().collect(),
+        coverage,
+    })
+}
+
+/// 虎牙在播项复核结果：`reviewed` 是已确认项（重播/下播已改为非直播），
+/// `unreviewed` 是复核失败或缺少房号的具体项，不能用于开停录。
+#[derive(Debug, Default)]
+pub struct ConfirmLiveOutcome {
+    pub reviewed: Vec<LiveStatus>,
+    pub unreviewed: Vec<LiveStatus>,
 }
 
 /// 复核批量结果里「在播」的虎牙房间。
 ///
 /// 关注列表把重播也标成在播（660000 的 `is_replay=1` 在 WUP 里没有对应字段），
 /// 直接用批量结果会把回放当直播显示、甚至触发自动录制。这里只对在播项
-/// 逐房打开页面确认，离线项仍由一次关注列表覆盖；复核失败时保留批量结果，
-/// 绝不因为一次网络错误把正在直播的房间判成离线。
-/// 返回 `(复核后的状态, 复核失败数)`。
-pub async fn confirm_live(statuses: Vec<LiveStatus>) -> (Vec<LiveStatus>, usize) {
+/// 逐房打开页面确认，离线项仍由一次关注列表覆盖；复核失败的项单独返回，
+/// 导入/监控都不能拿未复核的在播项开停录。
+pub async fn confirm_live(statuses: Vec<LiveStatus>) -> ConfirmLiveOutcome {
     // 关注多时在播项可能几十上百个；限制 6 路并发，既不串行拖慢整批，
     // 也不让一次批量复核瞬间打出上百个页面请求。
     let outcomes: Vec<(LiveStatus, bool)> =
@@ -266,7 +312,7 @@ pub async fn confirm_live(statuses: Vec<LiveStatus>) -> (Vec<LiveStatus>, usize)
                 .map(str::trim)
                 .filter(|key| !key.is_empty())
             else {
-                // 在播但拿不到房号，无法复核；计数里如实记为一次失败。
+                // 在播但拿不到房号，无法复核；作为未复核项返回。
                 return (status, false);
             };
             let room = RoomRef {
@@ -285,7 +331,7 @@ pub async fn confirm_live(statuses: Vec<LiveStatus>) -> (Vec<LiveStatus>, usize)
                         target: "omnirec_lib::platform::huya_follow",
                         room = key,
                         error = %err,
-                        "虎牙单房状态复核失败，保留批量结果"
+                        "虎牙单房状态复核失败，标记待确认"
                     );
                     (status, false)
                 }
@@ -294,11 +340,19 @@ pub async fn confirm_live(statuses: Vec<LiveStatus>) -> (Vec<LiveStatus>, usize)
         .buffered(6)
         .collect()
         .await;
-    let failures = outcomes.iter().filter(|(_, ok)| !ok).count();
-    (
-        outcomes.into_iter().map(|(status, _)| status).collect(),
-        failures,
-    )
+    split_confirm_outcomes(outcomes)
+}
+
+fn split_confirm_outcomes(outcomes: Vec<(LiveStatus, bool)>) -> ConfirmLiveOutcome {
+    let mut result = ConfirmLiveOutcome::default();
+    for (status, ok) in outcomes {
+        if ok {
+            result.reviewed.push(status);
+        } else {
+            result.unreviewed.push(status);
+        }
+    }
+    result
 }
 
 /// 用单房页面信息纠正批量状态：重播/下播判未开播，在播则补人气与开播时间。
@@ -1227,8 +1281,9 @@ mod tests {
             vec![1],
             "纯手动房探测严格只拉第 1 页，绝不翻第 2..5 页"
         );
-        let uids: HashSet<String> = statuses.into_iter().map(|s| s.uid).collect();
+        let uids: HashSet<String> = statuses.statuses.into_iter().map(|s| s.uid).collect();
         assert_eq!(uids, HashSet::from(["101".to_string(), "102".to_string()]));
+        assert!(!statuses.coverage.incomplete);
     }
 
     #[tokio::test]
@@ -1260,8 +1315,9 @@ mod tests {
             vec![1],
             "关注房第 1 页找齐后必须立刻停翻，不能因未关注手动房继续翻页"
         );
-        assert_eq!(statuses.len(), 1);
-        assert_eq!(statuses[0].uid, "101");
+        assert_eq!(statuses.statuses.len(), 1);
+        assert_eq!(statuses.statuses[0].uid, "101");
+        assert!(!statuses.coverage.incomplete);
     }
 
     #[tokio::test]
@@ -1285,8 +1341,47 @@ mod tests {
         )
         .await
         .expect("第 2 页普通网络错误不应丢弃第 1 页结果");
-        let uids: HashSet<String> = statuses.into_iter().map(|s| s.uid).collect();
+        let uids: HashSet<String> = statuses.statuses.into_iter().map(|s| s.uid).collect();
         assert_eq!(uids, HashSet::from(["101".to_string()]));
+        assert!(statuses.coverage.incomplete, "第 2 页失败必须标明未读范围");
+        assert_eq!(statuses.coverage.next_page, Some(2));
+        assert_eq!(statuses.coverage.fetched_pages, 1);
+    }
+
+    #[tokio::test]
+    async fn first_page_transient_error_returns_incomplete_coverage_instead_of_full_fallback() {
+        let batch = fetch_live_statuses_with(
+            &["101".into(), "202".into()],
+            &[],
+            &[],
+            Duration::ZERO,
+            |_page| async { Err(PlatformError::Network("timeout".into())) },
+        )
+        .await
+        .expect("首屏网络失败也不降级为全量错误");
+        assert!(batch.statuses.is_empty());
+        assert!(batch.coverage.incomplete);
+        assert_eq!(batch.coverage.next_page, Some(1));
+        assert_eq!(batch.coverage.fetched_pages, 0);
+    }
+
+    #[test]
+    fn confirm_outcome_separates_unreviewed_items_for_import_and_monitor() {
+        let replay = LiveStatus {
+            is_live: false,
+            ..mock_huya_status("101", "660000", None)
+        };
+        let unreviewed = mock_huya_status("202", "770000", None);
+        let outcome =
+            split_confirm_outcomes(vec![(replay.clone(), true), (unreviewed.clone(), false)]);
+        assert_eq!(outcome.reviewed.len(), 1);
+        assert!(!outcome.reviewed[0].is_live);
+        assert_eq!(outcome.unreviewed.len(), 1);
+        assert_eq!(outcome.unreviewed[0].room_id.as_deref(), Some("770000"));
+        assert!(
+            outcome.unreviewed[0].is_live,
+            "未复核项原样带回，由调用方标记待确认"
+        );
     }
 
     #[tokio::test]

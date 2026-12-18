@@ -12,4 +12,8 @@ export type AppNotice = { kind: string, roomId: string, hostName: string, detail
 /**
  * 单房间通知关闭时为 true；前端据此静默本条通知。
  */
-suppress: boolean, };
+suppress: boolean,
+/**
+ * 代理双路故障归并事件 ID（仅 proxy_unavailable 汇总使用）
+ */
+incidentId: string | null, platforms: Array<string> | null, purposes: Array<string> | null, waitingCount: number | null, code: string | null, };
