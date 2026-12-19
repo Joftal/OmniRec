@@ -5,6 +5,10 @@
  */
 export type PostResult = {
 /**
+ * 跨文件去重结果，独立于弹幕、字幕警告。
+ */
+overlapMessage: string | null,
+/**
  * mp4 | screenshot | ass | merge
  */
 kind: string, path: string, size: number,

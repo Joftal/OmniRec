@@ -918,14 +918,18 @@ fn tick(
     let media_root = recorder.media_root();
     // 先在内存里按目录归并并跳过已收尾的房间，再把去重目录交给 blocking 线程探测：
     // 不在 tick 的 Tokio 调度线程上同步跑 disk::status(&dir)（F-32）。
-    let mut targets_by_dir: HashMap<std::path::PathBuf, Vec<(String, String)>> = HashMap::new();
-    for (id, host, file) in recorder.active_targets() {
+    let mut targets_by_dir: HashMap<std::path::PathBuf, Vec<(String, String, String)>> =
+        HashMap::new();
+    for (id, session, host, file) in recorder.active_targets() {
         // 已经在收尾的这路不用再查：ffmpeg 退出前每秒重复发一次 stop 只会刷日志（B6）。
         if recorder.stopping(&id) {
             continue;
         }
         let dir = target_dir(&file, &media_root);
-        targets_by_dir.entry(dir).or_default().push((id, host));
+        targets_by_dir
+            .entry(dir)
+            .or_default()
+            .push((id, session, host));
     }
     for (dir, targets) in targets_by_dir {
         // 同一目录上一轮探测还没结束就跳过本拍，避免慢盘/网络卷上任务堆叠。
@@ -941,7 +945,7 @@ fn tick(
             let Some(reason) = disk_stop_reason(status) else {
                 return;
             };
-            for (id, host) in targets {
+            for (id, session, host) in targets {
                 // 探测期间可能已经停录/开始收尾：重复 stop 只会刷日志。
                 if recorder.stopping(&id) {
                     continue;
@@ -959,16 +963,16 @@ fn tick(
                         "磁盘剩余空间低于红线，停止录制"
                     );
                 }
-                let app = app.clone();
-                let recorder = recorder.clone();
-                tokio::spawn(async move {
-                    let _ = recorder.stop(&app, &id, reason).await;
-                });
+                if recorder.stop_observed_session(&id, &session, reason) {
+                    recorder.broadcast_room(&app, &id);
+                }
             }
         });
     }
 
     if base <= 0 {
+        // 关闭自动检测：撤销本专项待启动/延迟补试，但不打断已有录制或同场必要恢复。
+        recorder.cancel_all_scene_starts();
         // 关闭自动检测时丢掉所有批量节奏；重新开启后按新间隔重新散开，
         // 不沿用关闭前的旧拍点。在途批量仍会回传，inflight 标记照常清。
         // 同时清掉内存关注快照，避免关闭/重开或登出后残留过期数据。
@@ -1100,6 +1104,7 @@ fn tick(
     for room in rooms {
         // 手动暂停监控的房间完全不参与轮询；已有录制继续，直到用户停止或平台断流。
         if room.monitor_paused {
+            recorder.cancel_scene_start(&room.id);
             schedule.remove(&room.id);
             continue;
         }
@@ -2635,6 +2640,14 @@ where
 /// 用户要的是「按配置间隔知道状态」，不是每 30 秒再打两个请求确认离线。
 /// started_at 必须清空，否则 apply_room_info 会沿用上一场的时间。
 fn offline_room_info(room: &omnirec_ipc::RoomRecord) -> crate::platform::RoomInfo {
+    let mut extra = serde_json::json!({
+        // 仅在已有内部 room_id 时回填；不要用 web_rid 冒充内部 room_id。
+        "roomId": room.internal_room_id,
+        "liveStatus": 0,
+        "videoLoop": false,
+    });
+    crate::scene::mark_title_from_response(&mut extra, false);
+    crate::scene::mark_started_at_from_response(&mut extra, false);
     crate::platform::RoomInfo {
         host_name: room.host_name.clone(),
         room_name: room.title.clone(),
@@ -2645,12 +2658,7 @@ fn offline_room_info(room: &omnirec_ipc::RoomRecord) -> crate::platform::RoomInf
         started_at: None,
         online: None,
         stable_id: Some(room.room_key.clone()),
-        extra: serde_json::json!({
-            // 仅在已有内部 room_id 时回填；不要用 web_rid 冒充内部 room_id。
-            "roomId": room.internal_room_id,
-            "liveStatus": 0,
-            "videoLoop": false,
-        }),
+        extra,
     }
 }
 
@@ -2670,6 +2678,24 @@ fn batch_room_info(
             value.to_string()
         }
     };
+    let title_from_response = !status.title.trim().is_empty();
+    let (started_at, start_from_response) = match status.started_at {
+        Some(value) => (Some(value), true),
+        None => (if room.is_live { room.started_at } else { None }, false),
+    };
+    let mut extra = serde_json::json!({
+        "roomId": status.room_id,
+        "shortId": status.short_id,
+        "liveStatus": if status.is_live { 1 } else { 0 },
+        "videoLoop": status.video_loop,
+    });
+    // 只有 B 站有账号 UID；斗鱼的 status.uid 就是房间号，写进 extra
+    // 会被 platform_uid_of 当成账号 UID 落库，污染「斗鱼没有 UID」的约束。
+    if platform == "bilibili" || platform == "huya" {
+        extra["uid"] = serde_json::Value::String(status.uid.clone());
+    }
+    crate::scene::mark_title_from_response(&mut extra, title_from_response);
+    crate::scene::mark_started_at_from_response(&mut extra, start_from_response);
     crate::platform::RoomInfo {
         host_name: text(&status.uname, &room.host_name),
         room_name: text(&status.title, &room.title),
@@ -2680,28 +2706,13 @@ fn batch_room_info(
         cover_url: status.cover_url.clone().or_else(|| room.cover_url.clone()),
         area_name: status.area_name.clone().or_else(|| room.area_name.clone()),
         is_live: status.is_live,
-        started_at: status
-            .started_at
-            .or(if room.is_live { room.started_at } else { None }),
+        started_at,
         online: status.online,
         stable_id: status
             .room_id
             .clone()
             .or_else(|| Some(room.room_key.clone())),
-        extra: {
-            // 只有 B 站有账号 UID；斗鱼的 status.uid 就是房间号，写进 extra
-            // 会被 platform_uid_of 当成账号 UID 落库，污染「斗鱼没有 UID」的约束。
-            let mut extra = serde_json::json!({
-                "roomId": status.room_id,
-                "shortId": status.short_id,
-                "liveStatus": if status.is_live { 1 } else { 0 },
-                "videoLoop": status.video_loop,
-            });
-            if platform == "bilibili" || platform == "huya" {
-                extra["uid"] = serde_json::Value::String(status.uid.clone());
-            }
-            extra
-        },
+        extra,
     }
 }
 
@@ -2836,8 +2847,8 @@ async fn check_room_with_live(
 /// 批量检查时先落库、推事件，再把动作扔到独立任务；单房间检查仍同步等待。
 #[derive(Clone)]
 enum RoomAction {
-    Start(Box<omnirec_ipc::RoomRecord>, u64),
-    Stop(u64),
+    Start(Box<omnirec_ipc::RoomRecord>, u64, u64),
+    Stop(u64, String),
 }
 
 /// 单房间检查：先应用状态，再同步执行开录/停录。
@@ -2850,7 +2861,8 @@ async fn check_room_info(
     info: Arc<crate::platform::RoomInfo>,
     expected_epoch: Option<u64>,
 ) -> Outcome {
-    let (outcome, action) = apply_room_info(app, db, recorder, room, info, expected_epoch).await;
+    let (outcome, action) =
+        apply_room_info(app, db, broker, recorder, room, info, expected_epoch).await;
     if let Some(action) = action {
         run_room_action(app, broker, recorder, room, action).await;
     }
@@ -2869,7 +2881,7 @@ async fn check_room_info_deferred(
     room: &omnirec_ipc::RoomRecord,
     info: Arc<crate::platform::RoomInfo>,
 ) -> Outcome {
-    let (outcome, action) = apply_room_info(app, db, recorder, room, info, None).await;
+    let (outcome, action) = apply_room_info(app, db, broker, recorder, room, info, None).await;
     if let Some(action) = action {
         let app = app.clone();
         let broker = broker.clone();
@@ -2906,12 +2918,48 @@ fn needs_room_write(room: &omnirec_ipc::RoomRecord, info: &RoomInfo) -> bool {
             .is_some_and(|id| room.internal_room_id.as_deref() != Some(id.as_str()))
 }
 
+/// 供录制复核/标题补查共用：先核对房间代次、身份与在播证据再写库并读回最新行。
+/// 写入失败返回 Err，调用方保留待核实状态；身份/代次不符或已移除返回 Ok(None)。
+pub(crate) fn commit_refreshed_observation(
+    room: &omnirec_ipc::RoomRecord,
+    info: &RoomInfo,
+    db: &Db,
+    epoch: u64,
+) -> Result<Option<omnirec_ipc::RoomRecord>, crate::error::AppError> {
+    if db.room_removed(&room.id)? || room_epoch(&room.id) != epoch {
+        return Ok(None);
+    }
+    if !evidence::matches_room(room, info) {
+        return Ok(None);
+    }
+    if needs_room_write(room, info) {
+        db.update_room_info(&room.id, info)?;
+    } else {
+        let _ = db.touch_room_throttled(&room.id, info.online, ROOM_TOUCH_INTERVAL)?;
+    }
+    Ok(db
+        .get_room(&room.id)?
+        .filter(|current| current.removed_at.is_none()))
+}
+
+fn auto_start_eligible(
+    room: &omnirec_ipc::RoomRecord,
+    effective_title: &str,
+    rolling_wait_ms: Option<i64>,
+) -> bool {
+    room.auto_record
+        && !room.monitor_paused
+        && rolling_wait_ms.is_none()
+        && auto_record_allowed(room, effective_title)
+}
+
 /// 已经拿到平台房间信息后的统一收尾：写库、判断是否需要开录/停录。
 ///
 /// 单房间轮询和 B 站批量状态都走这里，避免两条路径对「在播/离线」的判断分叉。
 async fn apply_room_info(
     app: &AppHandle,
     db: &Db,
+    broker: &StreamBroker,
     recorder: &Arc<Recorder>,
     room: &omnirec_ipc::RoomRecord,
     info: Arc<crate::platform::RoomInfo>,
@@ -2930,7 +2978,8 @@ async fn apply_room_info(
             return (Outcome::Ok, None);
         }
     }
-    if expected_epoch.is_some_and(|epoch| room_epoch(&room.id) != epoch) {
+    let epoch = room_epoch(&room.id);
+    if expected_epoch.is_some_and(|expected| epoch != expected) {
         tracing::debug!(room_id = %room.id, "房间已删除重加，忽略旧回包");
         return (Outcome::Ok, None);
     }
@@ -2948,17 +2997,28 @@ async fn apply_room_info(
         tracing::debug!(room_id = %room.id, "房态回包房间身份不符，忽略本轮状态");
         return (Outcome::Ok, None);
     }
+    // 已有 Active 的旧场基准先写入证据，避免恢复后首次新观测被当作基准。
+    recorder.seed_scene_evidence(&room.id);
     // 共享离线证据：迟到旧回包丢弃，同一判定 ID 的重复消费者不重复计数/开停录。
-    let verdict = evidence::observe(room, &info);
+    let verdict = evidence::observe_capture(room, &info, recorder.capturing_media(&room.id));
     match verdict {
         evidence::Verdict::Stale => {
-            tracing::debug!(room_id = %room.id, "收到过期房态回包，忽略");
+            tracing::debug!(room_id = %room.id, "收到过期房态回包或更早场次回包，忽略");
             return (Outcome::Ok, None);
         }
-        evidence::Verdict::DuplicateLive | evidence::Verdict::OfflineDuplicate => {
+        evidence::Verdict::OfflineDuplicate => {
+            recorder.freeze_scene_start_for_offline(&room.id);
             return (Outcome::Ok, None);
+        }
+        evidence::Verdict::DuplicateLive => {
+            // 同一次有效响应被另一消费者先消费：不重复写证据，但下方仍要完成
+            // 本轮的落库、场次判断与自动开录调度（已消费观测 != 已尝试开录）。
         }
         _ => {}
+    }
+    if !info.is_live {
+        // 有更新离线信号先冻结自动开录，复核后再决定；不能一边报离线一边补开新场。
+        recorder.freeze_scene_start_for_offline(&room.id);
     }
     let mut action = None;
     // 这一拍查通了：之前那条检测错误已经过时，清掉再推一次事件，
@@ -3006,38 +3066,94 @@ async fn apply_room_info(
             return (Outcome::Ok, None);
         }
     };
-    let epoch = room_epoch(&room.id);
     match verdict {
-        evidence::Verdict::Live => {
+        evidence::Verdict::Live | evidence::Verdict::DuplicateLive => {
+            if room_epoch(&room.id) != epoch || recorder.room_removed(&room.id) {
+                return (Outcome::Ok, None);
+            }
+            // 待核实新场：旧录像仍有效增长/采集时只挂起；旧任务已停或不存在时
+            // 才推进场次代次、清旧场抑制并交给统一调度立即尝试开录。
+            if evidence::has_pending_scene(&room.id) {
+                match recorder.confirm_pending_scene(broker, &current, &info) {
+                    crate::recorder::SceneConfirmOutcome::Confirmed(scene) => {
+                        tracing::debug!(
+                            generation = scene.generation,
+                            "已确认新场，检查自动开录条件"
+                        );
+                        recorder.wake_scene_start(app, &room.id);
+                        return (Outcome::Ok, None);
+                    }
+                    crate::recorder::SceneConfirmOutcome::Deferred => {
+                        tracing::debug!(
+                            room_id = %room.id,
+                            "新场信号待核实：旧录像仍有效录制，暂不切换或重置次数"
+                        );
+                        return (Outcome::Ok, None);
+                    }
+                    crate::recorder::SceneConfirmOutcome::NotPending => {}
+                }
+            }
             // 上一拍确认过离线、这一拍又报在播：是新一场，解掉上一场的
             // 结束静默与手动停录抑制。没有开播时间的平台全靠这个信号（H7）。
             if recorder.new_session_after_offline(&room.id) {
                 tracing::info!(room = %current.host_name, "离线后又报在播，按新一场处理");
             }
+            let start_source = crate::scene::reliable_source_for(&current.platform, &info);
+            let reliable_start = crate::scene::reliable_info_start(&current.platform, &info);
+            // 共享证据已确认本轮在播有效；只有已确认同场/新场基准才更新滚动场次。
+            recorder.confirm_rolling_scene(
+                &room.id,
+                &current.platform,
+                reliable_start,
+                start_source,
+            );
+            // 已确认新场阶段的同房观测只更新最新信息/可信标题，不重置标题补查或 5 秒补试。
+            let tracked = recorder.note_scene_live_observation(&room.id, &info);
+            let rolling_wait_ms = recorder.auto_start_rolling_remaining_ms(&room.id);
             // 有效标题才参与过滤：本次未取到标题时沿用库中最近一次有效标题。
             let effective_title = if info.room_name.trim().is_empty() {
                 current.title.as_str()
             } else {
                 info.room_name.as_str()
             };
-            // 手动停录、上一场静默、失败冷却、收尾互斥都保留。
-            if current.auto_record
-                && !current.monitor_paused
-                && auto_record_allowed(&current, effective_title)
-                && !recorder.is_recording(&room.id)
-                && !recorder.auto_suppressed(&room.id, info.started_at)
-                && !recorder.auto_blocked(&room.id, info.started_at)
+            // 手动停录、上一场静默、失败冷却、收尾互斥与滚动名额都保留。
+            let eligible_now = auto_start_eligible(&current, effective_title, rolling_wait_ms);
+            let title_pending = tracked && recorder.scene_title_missing(&room.id);
+            let user_ok =
+                current.auto_record && !current.monitor_paused && rolling_wait_ms.is_none();
+            let safety_ok = !recorder.auto_suppressed(&room.id, reliable_start.or(info.started_at))
+                && !recorder.auto_blocked(&room.id, reliable_start.or(info.started_at))
                 && !recorder.in_failure_cooldown(&room.id)
-                && !recorder.in_start_cooldown(&room.id)
-                && !recorder.is_finalizing(&room.id)
-            {
-                action = Some(RoomAction::Start(Box::new(current.clone()), epoch));
+                && !recorder.in_start_cooldown(&room.id);
+            let intent_ok = safety_ok && (eligible_now || (user_ok && title_pending));
+            let eligible =
+                intent_ok && !recorder.is_recording(&room.id) && !recorder.is_finalizing(&room.id);
+            if tracked {
+                // 新场阶段所有自动入口都走同一调度与标题门禁；不再直接开第二条。
+                if !intent_ok {
+                    let previous = recorder.last_error(&room.id);
+                    recorder.cancel_scene_start(&room.id);
+                    if previous != recorder.last_error(&room.id) {
+                        recorder.broadcast_room(app, &room.id);
+                    }
+                } else if eligible {
+                    recorder.reactivate_scene_start(app, &room.id);
+                }
+                return (Outcome::Ok, None);
+            }
+            if eligible {
+                action = Some(RoomAction::Start(
+                    Box::new(current.clone()),
+                    epoch,
+                    evidence::scene_generation(&room.id),
+                ));
             }
         }
         evidence::Verdict::OfflineReady(token) => {
             // 两次独立有效离线后复核录像是否仍在增长：增长则丢弃本轮证据并保留手停，
             // 增长未知（读目录/元数据/统计任务失败）暂缓，不能当成停止增长。
-            let growth = if recorder.is_recording(&room.id) {
+            let observed = recorder.active(&room.id);
+            let growth = if observed.is_some() {
                 recorder.flowing_async(&room.id).await
             } else {
                 crate::recorder::FileGrowth::Stopped
@@ -3057,14 +3173,14 @@ async fn apply_room_info(
             // 异步复核期间可能出现新在播/移除：提交前复查身份与令牌，副作用只结算一次。
             if db.room_removed(&room.id).unwrap_or(true)
                 || room_epoch(&room.id) != epoch
+                || observed.as_ref().map(|r| &r.session_id)
+                    != recorder.active(&room.id).as_ref().map(|r| &r.session_id)
                 || !recorder.commit_offline_end(&room.id, token)
             {
                 return (Outcome::Ok, None);
             }
-            if recorder.is_recording(&room.id) && !recorder.stopping(&room.id) {
-                // 告诉录制侧「这次是平台确认离线」，它才不会把收尾当成误停。
-                recorder.note_offline_stop(&room.id);
-                action = Some(RoomAction::Stop(epoch));
+            if let Some(recording) = observed {
+                action = Some(RoomAction::Stop(epoch, recording.session_id));
             }
         }
         _ => {}
@@ -3081,9 +3197,14 @@ async fn run_room_action(
     action: RoomAction,
 ) {
     match action {
-        RoomAction::Start(fresh_room, epoch) => {
+        RoomAction::Start(fresh_room, epoch, scene) => {
             // 排队期间房间被移除/删除重加：旧任务不得接管新房间。
             if room_epoch(&room.id) != epoch || recorder.room_removed(&room.id) {
+                return;
+            }
+            if recorder.scene_start_tracked(&room.id) {
+                // 新场阶段已登记统一待开录请求：交给同一调度处理，避免第二套开录循环。
+                recorder.wake_scene_start(app, &room.id);
                 return;
             }
             let media_root = recorder.media_root();
@@ -3102,6 +3223,15 @@ async fn run_room_action(
             })
             .await
             .unwrap_or((false, "磁盘空间不足".to_string(), false));
+            if room_epoch(&room.id) != epoch
+                || evidence::scene_generation(&room.id) != scene
+                || evidence::has_pending_scene(&room.id)
+                || evidence::has_pending_offline(&room.id)
+                || recorder.is_recording(&room.id)
+                || recorder.scene_start_tracked(&room.id)
+            {
+                return;
+            }
             if !can_start {
                 // 磁盘不够时以前是「静默不录」，用户只看到一直没开始。
                 // 现在把原因写进房间行内错误（同一个原因不重复刷）。
@@ -3149,17 +3279,13 @@ async fn run_room_action(
                 }
             }
         }
-        RoomAction::Stop(epoch) => {
-            // 停止前核对房间身份、仍在录制且未进入收尾；旧回包不得停掉新任务。
-            if room_epoch(&room.id) != epoch
-                || recorder.room_removed(&room.id)
-                || !recorder.is_recording(&room.id)
-                || recorder.stopping(&room.id)
+        RoomAction::Stop(epoch, session) => {
+            // 离线事件属于当时的采集。新的在播消息及待开录请求应继续处理。
+            if room_epoch(&room.id) == epoch
+                && !recorder.room_removed(&room.id)
+                && recorder.stop_observed_session(&room.id, &session, "stream_ended")
             {
-                return;
-            }
-            if let Err(err) = recorder.stop(app, &room.id, "stream_ended").await {
-                tracing::debug!(room = %room.host_name, %err, "平台确认离线后停止录制失败");
+                recorder.broadcast_room(app, &room.id);
             }
         }
     }
@@ -4448,6 +4574,69 @@ mod tests {
     }
 
     #[test]
+    fn batch_fallback_title_and_time_do_not_count_as_new_scene_evidence() {
+        use crate::monitor::evidence;
+        let room = batch_room();
+        let status = omnirec_ipc::LiveStatus {
+            uid: "42".into(),
+            room_id: None,
+            short_id: None,
+            uname: String::new(),
+            title: String::new(),
+            avatar_url: None,
+            cover_url: None,
+            area_name: None,
+            is_live: true,
+            video_loop: false,
+            started_at: None,
+            online: Some(2),
+        };
+        let info = batch_room_info(&status, &room, "bilibili");
+        assert_eq!(info.room_name, "旧标题");
+        assert_eq!(info.started_at, Some(100));
+        assert!(
+            crate::scene::usable_title(&info).is_none(),
+            "库中旧标题回填展示不能当本场有效标题"
+        );
+        assert!(
+            crate::scene::reliable_info_start("bilibili", &info).is_none(),
+            "库中旧开播时间回填不能作为新场依据"
+        );
+        evidence::forget(&room.id);
+        evidence::seed_scene(
+            &room.id,
+            "bilibili",
+            room.started_at,
+            None,
+            Some(room.title.as_str()),
+        );
+        assert_eq!(evidence::observe(&room, &info), evidence::Verdict::Live);
+        assert!(!evidence::has_pending_scene(&room.id));
+
+        // 本次批量响应真正带回有效标题与更晚时间，才成为待核实新场信号。
+        let fresh = omnirec_ipc::LiveStatus {
+            title: "新场标题".into(),
+            started_at: Some(200),
+            ..status.clone()
+        };
+        let fresh_info = batch_room_info(&fresh, &room, "bilibili");
+        assert_eq!(
+            crate::scene::usable_title(&fresh_info).as_deref(),
+            Some("新场标题")
+        );
+        assert_eq!(
+            crate::scene::reliable_info_start("bilibili", &fresh_info),
+            Some(200)
+        );
+        assert_eq!(
+            evidence::observe(&room, &fresh_info),
+            evidence::Verdict::Live
+        );
+        assert!(evidence::has_pending_scene(&room.id));
+        evidence::forget(&room.id);
+    }
+
+    #[test]
     fn douyu_batch_status_does_not_pollute_platform_uid() {
         let mut room = batch_room();
         room.platform = "douyu".into();
@@ -5320,5 +5509,24 @@ mod tests {
         let current = db.get_room("rm-f5").unwrap().unwrap();
         assert_eq!(current.online, Some(13));
         assert_eq!(current.last_checked_at, Some(1050));
+    }
+
+    #[test]
+    fn u07_monitor_rolling_full_skips_auto_without_bypassing_other_guards() {
+        let room = batch_room();
+        let title = "直播标题";
+        assert!(auto_start_eligible(&room, title, None));
+        assert!(!auto_start_eligible(&room, title, Some(1)));
+        let mut off = batch_room();
+        off.auto_record = false;
+        assert!(!auto_start_eligible(&off, title, None));
+        let mut paused = batch_room();
+        paused.monitor_paused = true;
+        assert!(!auto_start_eligible(&paused, title, None));
+        let mut filtered = batch_room();
+        filtered.title_include = Some("只录这个".into());
+        assert!(!auto_start_eligible(&filtered, title, None));
+        // 滚动到期恢复资格后仍需全部既有条件成立。
+        assert!(auto_start_eligible(&room, title, None));
     }
 }

@@ -54,6 +54,19 @@ pub(crate) mod diagnostics {
         }))
     }
 
+    // 其他平台录制也需保留服务器明确拒绝和 Retry-After。序号 0 仅收集拒绝，
+    // 不开启虎牙专用请求诊断，不把本地转发服务的错误当成源站响应。
+    pub(super) fn for_rejection(platform: &str) -> Arc<DiagnosticSession> {
+        session(platform).unwrap_or_else(|| {
+            Arc::new(DiagnosticSession {
+                id: 0,
+                rejected: Mutex::new(None),
+                #[cfg(test)]
+                events: Mutex::new(Vec::new()),
+            })
+        })
+    }
+
     impl DiagnosticSession {
         pub(super) fn note_status(&self, status: u16, headers: &reqwest::header::HeaderMap) {
             if !matches!(status, 401 | 403 | 412 | 429) {
@@ -213,10 +226,38 @@ pub struct MediaInput {
     pub url: String,
     /// 交给 FFmpeg 的请求头：受控下载为空（上游头只留在 Rust 侧），普通直连沿用候选头。
     pub headers: Vec<(String, String)>,
+    /// 仅受控 HLS 会话在停录卡住时允许提前关闭本会话连接；普通直连与受控原始流保持原状。
+    #[cfg(not(windows))]
+    controlled_hls: bool,
     inner: InputInner,
 }
 
 impl MediaInput {
+    /// 停录发出 SIGINT 后仍阻塞时，仅释放这一路受控 HLS 会话的本机连接与在途传输，
+    /// 让 FFmpeg 从等待网络返回并写完完整尾包。普通直连/受控原始流不做处理；
+    /// 不设置故障码、不上报路由失败，也不影响其他会话。返回本次是否实际触发关闭。
+    #[cfg(not(windows))]
+    pub(crate) fn close_controlled_hls_for_stop(&self) -> bool {
+        match &self.inner {
+            InputInner::Controlled(session) if self.controlled_hls => {
+                if session.core.is_shutdown() {
+                    return false;
+                }
+                session.core.shutdown();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// 受控入口也可能直连，传输方式不能代替实际出口。
+    pub(crate) fn diagnostic_route(&self) -> (&'static str, &'static str) {
+        match &self.inner {
+            InputInner::Controlled(session) => ("controlled", session.core.egress.kind()),
+            InputInner::OrdinaryDirect { .. } => ("direct", "direct"),
+        }
+    }
+
     pub(crate) fn huya_rejection(&self) -> Option<(u16, u64)> {
         match &self.inner {
             InputInner::Controlled(session) => session.core.diagnostic.as_ref()?.rejection(),
@@ -227,9 +268,12 @@ impl MediaInput {
     /// 最后一个输入释放即失效。普通直连与其他平台返回 `None`。
     pub(crate) fn diagnostic_id(&self) -> Option<u64> {
         match &self.inner {
-            InputInner::Controlled(session) => {
-                session.core.diagnostic.as_ref().map(|session| session.id)
-            }
+            InputInner::Controlled(session) => session
+                .core
+                .diagnostic
+                .as_ref()
+                .map(|session| session.id)
+                .filter(|id| *id != 0),
             InputInner::OrdinaryDirect { .. } => None,
         }
     }
@@ -352,16 +396,16 @@ pub(crate) async fn prepare_with_rejection(
     candidate: &StreamCandidate,
     on_denied: impl FnOnce(u16, u64),
 ) -> Result<MediaInput, AppError> {
-    let diagnostic = diagnostics::session(&route.platform);
+    let diagnostic = diagnostics::for_rejection(&route.platform);
     let result = prepare_with_diagnostic(
         route,
         candidate,
         PrepareOptions::default(),
-        diagnostic.clone(),
+        Some(diagnostic.clone()),
     )
     .await;
     if result.is_err() {
-        if let Some((status, delay)) = diagnostic.and_then(|d| d.rejection()) {
+        if let Some((status, delay)) = diagnostic.rejection() {
             on_denied(status, delay);
         }
     }
@@ -406,6 +450,8 @@ async fn prepare_with_diagnostic(
         return Ok(MediaInput {
             url: raw_url.to_string(),
             headers,
+            #[cfg(not(windows))]
+            controlled_hls: false,
             inner: InputInner::OrdinaryDirect {
                 route: route.clone(),
                 backend,
@@ -545,6 +591,8 @@ async fn prepare_with_diagnostic(
     Ok(MediaInput {
         url: local_url,
         headers: Vec::new(),
+        #[cfg(not(windows))]
+        controlled_hls: final_kind == ResourceKind::Playlist,
         inner: InputInner::Controlled(session),
     })
 }

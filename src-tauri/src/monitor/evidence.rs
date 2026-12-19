@@ -32,6 +32,30 @@ struct RoomEvidence {
     ready_token: u64,
     token_seq: u64,
     ended: bool,
+    /// 已确认场次的代次：只有确认换场才递增，重复观测不重置待开录状态。
+    scene_generation: u64,
+    /// 已确认当前场次是否已有基准/标题状态（未初始化时保留旧回退行为）。
+    scene_initialized: bool,
+    committed_start: Option<i64>,
+    committed_source: Option<&'static str>,
+    committed_title: Option<String>,
+    /// 观测到、尚待确认的新场可靠时间（旧录像仍增长时只挂起不切换）。
+    pending_start: Option<i64>,
+    /// 仍在采集时看到的新时间只能触发断流复核，不能单独证明已换场。
+    pending_during_capture: bool,
+    pending_source: Option<&'static str>,
+    pending_title: Option<String>,
+    /// 已提交确认下播后再次有效在播：无需开播时间也构成新场。
+    pending_after_offline: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SceneConfirmation {
+    pub new_scene: bool,
+    pub generation: u64,
+    pub started_at: Option<i64>,
+    pub source: Option<&'static str>,
+    pub title: Option<String>,
 }
 
 #[derive(Default)]
@@ -107,15 +131,28 @@ pub(crate) fn matches_room(room: &omnirec_ipc::RoomRecord, info: &RoomInfo) -> b
 }
 
 pub(crate) fn observe(room: &omnirec_ipc::RoomRecord, info: &RoomInfo) -> Verdict {
+    observe_capture(room, info, false)
+}
+
+pub(crate) fn observe_capture(
+    room: &omnirec_ipc::RoomRecord,
+    info: &RoomInfo,
+    capturing: bool,
+) -> Verdict {
     if !matches_room(room, info) {
         return Verdict::Stale;
     }
-    observe_with_source(
+    let title = crate::scene::usable_title(info);
+    observe_full(
         &room.id,
+        Some(room.platform.as_str()),
         crate::broker::observation_id(info),
         info.is_live,
         info.started_at,
         crate::platform::douyin::start_source_of(&info.extra),
+        title.as_deref(),
+        crate::scene::started_at_from_response(info),
+        capturing,
     )
 }
 
@@ -125,15 +162,72 @@ pub(crate) fn observe_parts(
     is_live: bool,
     started_at: Option<i64>,
 ) -> Verdict {
-    observe_with_source(room_id, obs_id, is_live, started_at, None)
+    observe_full(
+        room_id, None, obs_id, is_live, started_at, None, None, true, false,
+    )
 }
 
+#[cfg(test)]
 fn observe_with_source(
     room_id: &str,
     obs_id: u64,
     is_live: bool,
     started_at: Option<i64>,
     started_source: Option<&'static str>,
+) -> Verdict {
+    observe_full(
+        room_id,
+        None,
+        obs_id,
+        is_live,
+        started_at,
+        started_source,
+        None,
+        true,
+        false,
+    )
+}
+
+fn reliable_from_observation(
+    platform: Option<&str>,
+    started_at: Option<i64>,
+    started_source: Option<&'static str>,
+    start_from_response: bool,
+) -> Option<i64> {
+    match platform {
+        Some(platform) => crate::scene::reliable_start_seconds(
+            platform,
+            started_at,
+            started_source,
+            start_from_response,
+        ),
+        // 兼容旧的纯文本调用：create_time 来源与抖音一致，不当作可靠时间。
+        None => {
+            if started_source == Some(crate::platform::douyin::START_SOURCE_CREATE) {
+                None
+            } else {
+                crate::scene::reliable_start_seconds(
+                    "unknown",
+                    started_at,
+                    started_source,
+                    start_from_response,
+                )
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn observe_full(
+    room_id: &str,
+    platform: Option<&str>,
+    obs_id: u64,
+    is_live: bool,
+    started_at: Option<i64>,
+    started_source: Option<&'static str>,
+    title: Option<&str>,
+    start_from_response: bool,
+    capturing: bool,
 ) -> Verdict {
     let mut guard = lock();
     let entry = guard.rooms.entry(room_id.to_string()).or_default();
@@ -148,10 +242,21 @@ fn observe_with_source(
             };
         }
     }
+    // 先验证场次，再推进观测序号及在线状态。迟到的前场回包不能抹掉已收到的离线证据。
+    let reliable =
+        reliable_from_observation(platform, started_at, started_source, start_from_response);
+    if is_live
+        && reliable
+            .zip(entry.committed_start)
+            .is_some_and(|(new, old)| new < old)
+    {
+        return Verdict::Stale;
+    }
     if obs_id != 0 {
         entry.last_obs = obs_id;
     }
     if is_live {
+        let was_ended = entry.ended;
         if let Some(value) = started_at {
             if entry.session_started != Some(value) || entry.ended {
                 entry.session_started = Some(value);
@@ -167,18 +272,70 @@ fn observe_with_source(
         entry.offline_count = 0;
         entry.ready_token = 0;
         entry.last_live = Some(true);
+
+        if was_ended {
+            entry.pending_during_capture = false;
+            // 确认下播后的下一次有效在播就是新场，不要求平台提供开播时间。
+            entry.pending_after_offline = true;
+            entry.pending_start = reliable;
+            entry.pending_source = reliable.and(started_source);
+            entry.pending_title = title.map(str::to_string);
+            return Verdict::Live;
+        }
+        if entry.pending_after_offline {
+            if reliable.is_some() {
+                entry.pending_start = reliable;
+                entry.pending_source = started_source;
+            }
+            if title.is_some() {
+                entry.pending_title = title.map(str::to_string);
+            }
+            return Verdict::Live;
+        }
+        match reliable {
+            Some(new) if entry.committed_start.is_some_and(|old| new > old) => {
+                // 只保留一个待核实信号。重复回包缺标题时保留本场已核实的标题。
+                if entry.pending_start != Some(new) {
+                    entry.pending_title = None;
+                }
+                entry.pending_start = Some(new);
+                entry.pending_during_capture = capturing;
+                entry.pending_source = started_source;
+                if let Some(title) = title {
+                    entry.pending_title = Some(title.to_owned());
+                }
+            }
+            Some(new) => {
+                // 后续新鲜观测恢复旧时间时，撤销疑似换场。第一次拿到可靠时间只建基准。
+                entry.pending_start = None;
+                entry.pending_source = None;
+                entry.pending_title = None;
+                entry.scene_initialized = true;
+                entry.committed_start = Some(new);
+                if started_source.is_some() {
+                    entry.committed_source = started_source;
+                }
+                if let Some(title) = title {
+                    entry.committed_title = Some(title.to_owned());
+                }
+            }
+            None => {
+                if entry.pending_start.is_some() {
+                    // 单查缺时间不能否定仍有效的同房新场证据；有效标题可补入待确认场次。
+                    if title.is_some() {
+                        entry.pending_title = title.map(str::to_string);
+                    }
+                } else {
+                    entry.scene_initialized = true;
+                    if let Some(title) = title {
+                        entry.committed_title = Some(title.to_string());
+                    }
+                }
+            }
+        }
         return Verdict::Live;
     }
-    // 平台给出不同开播时间：视为换场，旧场离线计数作废。
-    if started_at.is_some()
-        && entry.session_started.is_some()
-        && entry.session_started != started_at
-    {
-        entry.session_started = started_at;
-        entry.session_source = started_source;
-        entry.offline_count = 0;
-        entry.ready_token = 0;
-    }
+    // 离线响应可能附带上场时间，不据此修改在播基准。
     entry.last_live = Some(false);
     // 已结算的旧场对后续离线保持静默，直到新有效在播、重新写入或房间移除。
     if entry.ended {
@@ -207,6 +364,180 @@ pub(crate) fn session_started_source(
     (entry.session_started == Some(started_at))
         .then_some(entry.session_source)
         .flatten()
+}
+
+/// 从已有 Active（恢复/手动开录）补齐已确认场次基准，避免首次新观测被当基准而漏判换场。
+pub(crate) fn seed_scene(
+    room_id: &str,
+    platform: &str,
+    started_at: Option<i64>,
+    source: Option<&'static str>,
+    title: Option<&str>,
+) {
+    let mut guard = lock();
+    let entry = guard.rooms.entry(room_id.to_string()).or_default();
+    if entry.scene_initialized {
+        return;
+    }
+    let reliable = crate::scene::reliable_start_seconds(platform, started_at, source, true);
+    entry.scene_initialized = true;
+    if let Some(start) = reliable {
+        entry.committed_start = Some(start);
+        entry.committed_source = source;
+    }
+    if let Some(title) = title.map(str::trim).filter(|value| !value.is_empty()) {
+        entry.committed_title = Some(title.to_string());
+    }
+}
+
+/// 是否观察到尚待确认的新场信号（可靠更晚开播时间，或确认下播后再次有效在播）。
+pub(crate) fn pending_after_offline(room_id: &str) -> bool {
+    lock()
+        .rooms
+        .get(room_id)
+        .is_some_and(|entry| entry.pending_after_offline)
+}
+
+/// 断流复核缺时间时只丢弃采集期间的猜测。保留断流后独立取得的关注列表时间和已提交的下播。
+pub(crate) fn dismiss_unverified_signal(room_id: &str) {
+    let mut guard = lock();
+    let Some(entry) = guard.rooms.get_mut(room_id) else {
+        return;
+    };
+    if entry.pending_during_capture && !entry.pending_after_offline {
+        entry.pending_start = None;
+        entry.pending_title = None;
+        entry.pending_source = None;
+        entry.pending_during_capture = false;
+    }
+}
+
+pub(crate) fn has_pending_scene(room_id: &str) -> bool {
+    lock()
+        .rooms
+        .get(room_id)
+        .is_some_and(|entry| entry.pending_start.is_some() || entry.pending_after_offline)
+}
+
+pub(crate) fn scene_generation(room_id: &str) -> u64 {
+    lock()
+        .rooms
+        .get(room_id)
+        .map_or(0, |entry| entry.scene_generation)
+}
+
+/// 已确认场次的标题状态：None 表示尚未初始化场景，Some(None) 表示本场缺少可信标题。
+pub(crate) fn committed_title_state(room_id: &str) -> Option<Option<String>> {
+    let guard = lock();
+    let entry = guard.rooms.get(room_id)?;
+    entry
+        .scene_initialized
+        .then(|| entry.committed_title.clone())
+}
+
+/// 房态复核/手动开录拿到本次响应的有效标题后，写回当前已确认场次。
+pub(crate) fn note_scene_title(room_id: &str, title: &str) {
+    let title = title.trim();
+    if title.is_empty() {
+        return;
+    }
+    let mut guard = lock();
+    let Some(entry) = guard.rooms.get_mut(room_id) else {
+        return;
+    };
+    entry.scene_initialized = true;
+    entry.committed_title = Some(title.to_string());
+    if entry.pending_start.is_some() || entry.pending_after_offline {
+        entry.pending_title = Some(title.to_string());
+    }
+}
+
+/// 正式确认场次转换：只在这里推进代次并清掉待核实信号，返回最新有效场次依据。
+pub(crate) fn confirm_scene(
+    room_id: &str,
+    platform: &str,
+    started_at: Option<i64>,
+    source: Option<&'static str>,
+    title: Option<&str>,
+) -> SceneConfirmation {
+    let mut guard = lock();
+    let Some(entry) = guard.rooms.get_mut(room_id) else {
+        return SceneConfirmation {
+            new_scene: false,
+            generation: 0,
+            started_at: None,
+            source: None,
+            title: None,
+        };
+    };
+    let incoming = crate::scene::reliable_start_seconds(platform, started_at, source, true);
+    let pending = entry.pending_start;
+    let after_offline = entry.pending_after_offline;
+    let pending_newer = pending.is_some_and(|pending| {
+        entry
+            .committed_start
+            .is_some_and(|committed| pending > committed)
+    });
+    let incoming_newer = incoming.is_some_and(|incoming| {
+        entry
+            .committed_start
+            .is_some_and(|committed| incoming > committed)
+    });
+    let new_scene = after_offline || pending_newer || incoming_newer;
+    if new_scene {
+        entry.scene_generation = entry.scene_generation.wrapping_add(1).max(1);
+        entry.scene_initialized = true;
+        let chosen = pending.or(incoming);
+        entry.committed_start = if after_offline {
+            chosen
+        } else {
+            chosen.or(entry.committed_start)
+        };
+        entry.committed_source = entry.pending_source.or(source);
+        if entry.committed_start.is_none() {
+            entry.committed_source = None;
+        }
+        let incoming_title = title.map(str::trim).filter(|value| !value.is_empty());
+        entry.committed_title = entry
+            .pending_title
+            .clone()
+            .or_else(|| incoming_title.map(str::to_string));
+        entry.pending_start = None;
+        entry.pending_source = None;
+        entry.pending_title = None;
+        entry.pending_after_offline = false;
+        entry.ended = false;
+    } else {
+        if let Some(title) = title.map(str::trim).filter(|value| !value.is_empty()) {
+            entry.scene_initialized = true;
+            entry.committed_title = Some(title.to_string());
+        }
+        if let Some(incoming) = incoming {
+            if entry.committed_start.is_none() {
+                entry.scene_initialized = true;
+                entry.committed_start = Some(incoming);
+                entry.committed_source = source;
+            } else if entry.committed_source.is_none() && source.is_some() {
+                entry.committed_source = source;
+            }
+        }
+    }
+    SceneConfirmation {
+        new_scene,
+        generation: entry.scene_generation,
+        started_at: entry.committed_start,
+        source: entry.committed_source,
+        title: entry.committed_title.clone(),
+    }
+}
+
+/// 仅用于测试/诊断读取待核实信号对应的可靠开播时间。
+#[cfg(test)]
+pub(crate) fn pending_scene_started_at(room_id: &str) -> Option<i64> {
+    lock()
+        .rooms
+        .get(room_id)
+        .and_then(|entry| entry.pending_start)
 }
 
 /// 新的有效媒体写入：撤销尚未结算或已结算的旧离线证据，但保留观测顺序去重。
@@ -239,6 +570,11 @@ pub(crate) fn commit_offline(room_id: &str, token: u64) -> bool {
     entry.ready_token = 0;
     entry.offline_count = 0;
     entry.ended = true;
+    // 已确认旧场下播：此前增长期间挂起的新场时间由下一次有效在播重新建立。
+    entry.pending_start = None;
+    entry.pending_source = None;
+    entry.pending_title = None;
+    entry.pending_after_offline = false;
     true
 }
 
@@ -430,5 +766,176 @@ mod tests {
             Some(START_SOURCE_CREATE)
         );
         forget("ev-src");
+    }
+
+    fn scene_room(id: &str, platform: &str, key: &str) -> omnirec_ipc::RoomRecord {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "platform": platform, "roomKey": key,
+            "canonicalUrl": format!("https://example.invalid/{key}"), "title": "旧标题",
+            "hostName": "", "note": "", "tags": "", "isLive": true, "autoRecord": true,
+            "monitorPaused": false,
+            "recordQn": 0, "viewQn": 0, "createdAt": 0, "updatedAt": 0,
+            "lastSessionDurationMs": 0, "lastSessionFileSize": 0,
+            "internalRoomId": "100"
+        }))
+        .expect("room fixture")
+    }
+
+    fn scene_info(title: &str, started_at: Option<i64>) -> RoomInfo {
+        RoomInfo {
+            host_name: "主播".into(),
+            room_name: title.into(),
+            avatar_url: None,
+            cover_url: None,
+            area_name: None,
+            is_live: true,
+            started_at,
+            online: None,
+            stable_id: Some("100".into()),
+            extra: serde_json::json!({ "roomId": "100" }),
+        }
+    }
+
+    #[test]
+    fn new_time_during_capture_cannot_survive_an_inconclusive_recheck_on_its_own() {
+        let id = "ev-while-writing";
+        let room = scene_room(id, "douyu", "100");
+        seed_scene(id, "douyu", Some(100), None, Some("旧标题"));
+        let follow = scene_info("新标题", Some(200));
+        let single = scene_info("仍在播", None);
+        assert_eq!(observe_capture(&room, &follow, true), Verdict::Live);
+        assert!(has_pending_scene(id));
+        assert_eq!(observe(&room, &single), Verdict::Live);
+        dismiss_unverified_signal(id);
+        assert!(!has_pending_scene(id));
+        assert_eq!(scene_generation(id), 0);
+        assert_eq!(observe_capture(&room, &follow, false), Verdict::Live);
+        assert_eq!(observe(&room, &single), Verdict::Live);
+        dismiss_unverified_signal(id);
+        assert_eq!(pending_scene_started_at(id), Some(200));
+        forget(id);
+    }
+
+    #[test]
+    fn douyu_new_time_pending_survives_single_query_without_time() {
+        let room = scene_room("ev-douyu", "douyu", "100");
+        forget("ev-douyu");
+        seed_scene("ev-douyu", "douyu", Some(100), None, Some("旧标题"));
+        let follow = scene_info("新标题", Some(200));
+        assert_eq!(observe(&room, &follow), Verdict::Live);
+        assert!(has_pending_scene("ev-douyu"));
+        assert_eq!(pending_scene_started_at("ev-douyu"), Some(200));
+        // 断流后单查缺开播时间：不能否定先前关注列表取得的有效新场证据。
+        let mut single = scene_info("新标题", None);
+        single.room_name = "新标题单查".into();
+        assert_eq!(observe(&room, &single), Verdict::Live);
+        assert_eq!(pending_scene_started_at("ev-douyu"), Some(200));
+        let conf = confirm_scene("ev-douyu", "douyu", None, None, None);
+        assert!(conf.new_scene);
+        assert_eq!(conf.started_at, Some(200));
+        assert_eq!(conf.generation, 1);
+        assert_eq!(conf.title.as_deref(), Some("新标题单查"));
+        assert!(!has_pending_scene("ev-douyu"));
+        // 新场已确认后，明确更早时间迟到回包直接丢弃。
+        let old = scene_info("旧回包", Some(100));
+        assert_eq!(observe(&room, &old), Verdict::Stale);
+        forget("ev-douyu");
+    }
+
+    #[test]
+    fn backfilled_title_and_start_time_cannot_establish_new_scene() {
+        let room = scene_room("ev-backfill", "bilibili", "100");
+        forget("ev-backfill");
+        seed_scene("ev-backfill", "bilibili", Some(100), None, Some("旧标题"));
+        let mut info = scene_info("旧回填标题", Some(100));
+        crate::scene::mark_title_from_response(&mut info.extra, false);
+        crate::scene::mark_started_at_from_response(&mut info.extra, false);
+        assert_eq!(observe(&room, &info), Verdict::Live);
+        assert!(!has_pending_scene("ev-backfill"));
+        assert_eq!(
+            committed_title_state("ev-backfill"),
+            Some(Some("旧标题".into())),
+            "回填标题不能覆盖已确认场次标题"
+        );
+        // 真实单查响应拿到新时间与有效标题后，才进入待核实并保留来源标题。
+        let fresh = scene_info("新场标题", Some(200));
+        assert_eq!(observe(&room, &fresh), Verdict::Live);
+        assert!(has_pending_scene("ev-backfill"));
+        let conf = confirm_scene(
+            "ev-backfill",
+            "bilibili",
+            Some(200),
+            None,
+            crate::scene::usable_title(&fresh).as_deref(),
+        );
+        assert!(conf.new_scene);
+        assert_eq!(conf.title.as_deref(), Some("新场标题"));
+        assert_eq!(
+            committed_title_state("ev-backfill"),
+            Some(Some("新场标题".into()))
+        );
+        forget("ev-backfill");
+    }
+
+    #[test]
+    fn same_scene_title_change_is_kept_but_pending_title_not_used_as_new() {
+        let room = scene_room("ev-title", "bilibili", "100");
+        forget("ev-title");
+        seed_scene("ev-title", "bilibili", Some(100), None, Some("旧标题"));
+        let same = scene_info("同场真标题", Some(100));
+        assert_eq!(observe(&room, &same), Verdict::Live);
+        assert_eq!(
+            committed_title_state("ev-title"),
+            Some(Some("同场真标题".into()))
+        );
+        let newer = scene_info("新场标题", Some(200));
+        assert_eq!(observe(&room, &newer), Verdict::Live);
+        assert_eq!(pending_scene_started_at("ev-title"), Some(200));
+        assert_eq!(
+            committed_title_state("ev-title"),
+            Some(Some("同场真标题".into())),
+            "待核实新场标题不得提前穿透旧场已确认标题"
+        );
+        forget("ev-title");
+    }
+}
+
+#[cfg(test)]
+mod scene_order_tests {
+    use super::*;
+    #[test]
+    fn fresh_correction_cancels_suspicion_but_stale_reply_cannot_change_offline_proof() {
+        let id = "283-time-correction";
+        assert_eq!(observe_parts(id, 1, true, Some(1700000000)), Verdict::Live);
+        assert_eq!(observe_parts(id, 2, true, Some(1700000500)), Verdict::Live);
+        assert_eq!(pending_scene_started_at(id), Some(1700000500));
+        assert_eq!(
+            observe_parts(id, 3, true, Some(1700000000000)),
+            Verdict::Live
+        );
+        assert!(!has_pending_scene(id));
+        assert_eq!(observe_parts(id, 4, false, None), Verdict::OfflinePending);
+        assert_eq!(observe_parts(id, 5, true, Some(1699990000)), Verdict::Stale);
+        assert!(matches!(
+            observe_parts(id, 6, false, None),
+            Verdict::OfflineReady(_)
+        ));
+    }
+    #[test]
+    fn missing_time_after_offline_requires_new_live_and_advances_only_once() {
+        let id = "283-offline-generation";
+        observe_parts(id, 1, true, None);
+        assert_eq!(observe_parts(id, 2, false, None), Verdict::OfflinePending);
+        assert_eq!(observe_parts(id, 2, false, None), Verdict::OfflineDuplicate);
+        let Verdict::OfflineReady(token) = observe_parts(id, 3, false, None) else {
+            panic!()
+        };
+        assert!(commit_offline(id, token));
+        assert_eq!(observe_parts(id, 4, true, None), Verdict::Live);
+        let scene = confirm_scene(id, "douyu", None, None, None);
+        assert!(scene.new_scene);
+        assert_eq!(scene.generation, 1);
+        assert!(!confirm_scene(id, "douyu", None, None, Some("same")).new_scene);
+        assert_eq!(scene_generation(id), 1);
     }
 }

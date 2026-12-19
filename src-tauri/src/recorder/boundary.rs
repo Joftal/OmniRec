@@ -83,6 +83,7 @@ pub(crate) fn effective_new_ms(cut: Option<&Cut>, elapsed_ms: i64) -> i64 {
 /// 旧分片号（升序、去重，排除已跳过/纯重复分片）。
 pub(crate) fn retained_old_parts(
     path: &std::path::Path,
+    retained_from: u32,
     before_part: u32,
     duplicate_parts: &[u32],
 ) -> Vec<u32> {
@@ -92,7 +93,11 @@ pub(crate) fn retained_old_parts(
     let mut retained: Vec<u32> = parts
         .iter()
         .filter_map(|part| crate::segment::part_index(part))
-        .filter(|index| *index < before_part && !duplicate_parts.contains(index))
+        // 上一次部分重叠会在收尾时裁旧尾，磁盘上仍是未裁原片。只取其
+        // 新起点后的完整分片，防止重复命中已裁内容或生成交叉裁剪计划。
+        .filter(|index| {
+            (retained_from..before_part).contains(index) && !duplicate_parts.contains(index)
+        })
         .collect();
     retained.sort_unstable();
     retained.dedup();
@@ -129,6 +134,12 @@ struct InspectOutcome {
     id: u64,
     closed: bool,
     decision: Decision,
+    /// 等待并发槽的累计耗时（毫秒，含探测槽排队）。
+    queue_ms: i64,
+    /// 本次比对总耗时（毫秒，含等待并发槽的时间）。
+    elapsed_ms: i64,
+    /// 实际 Unknown 的脱敏原因短码；非 Unknown 为 None。
+    unknown_reason: Option<&'static str>,
 }
 
 type ResultSlot = Arc<Mutex<Option<InspectOutcome>>>;
@@ -156,6 +167,12 @@ pub(crate) struct Tracker {
     fallback_samples: Vec<ProgressSample>,
     cut_recorded: bool,
     skipped_recorded: bool,
+    /// 退回旧判定时记录脱敏短码原因；不包含路径、命令或上游文本。
+    degrade_reason: Option<&'static str>,
+    /// 最近一次边界比对排队耗时（毫秒）；旧进程迟到结果不会覆盖。
+    last_queue_ms: Option<i64>,
+    /// 最近一次边界比对总耗时（毫秒）；旧进程迟到结果不会覆盖。
+    last_inspect_ms: Option<i64>,
 }
 
 /// 允许写入时给出的有效新增信息。
@@ -192,6 +209,9 @@ impl Tracker {
             fallback_samples: Vec::new(),
             cut_recorded: false,
             skipped_recorded: false,
+            degrade_reason: None,
+            last_queue_ms: None,
+            last_inspect_ms: None,
         }
     }
 
@@ -225,12 +245,43 @@ impl Tracker {
         }
     }
 
+    /// 边界降级为 `unverified` 时的脱敏原因短码；未降级返回 None。
+    pub(crate) fn degrade_reason(&self) -> Option<&'static str> {
+        self.degrade_reason
+    }
+
+    /// 最近一次边界比对排队耗时（毫秒）；尚未发起或完成为 None。
+    pub(crate) fn last_inspect_queue_ms(&self) -> Option<i64> {
+        self.last_queue_ms
+    }
+
+    /// 最近一次边界比对总耗时（毫秒，含并发排队）；尚未发起或完成为 None。
+    pub(crate) fn last_inspect_ms(&self) -> Option<i64> {
+        self.last_inspect_ms
+    }
+
+    /// 试录交接已经对同一批分片完成双轨比对，沿用该切点，避免在增长的新文件上重复判定。
+    pub(super) fn accept_handoff(&mut self, cut: Cut) {
+        if self.old_parts.contains(&cut.old_part)
+            && cut.new_part == self.start_part
+            && cut.overlap_ms > 0
+        {
+            self.phase = Phase::Valid {
+                cut: Some(cut),
+                fallback: false,
+            };
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn inject_for_test(&mut self, decision: Decision, closed: bool) {
         *self.result.lock().expect("测试结果槽被污染") = Some(InspectOutcome {
             id: self.id,
             closed,
             decision,
+            queue_ms: 0,
+            elapsed_ms: 0,
+            unknown_reason: None,
         });
     }
 
@@ -255,16 +306,19 @@ impl Tracker {
         if expired {
             self.in_flight = None;
             if !self.is_resolved() {
-                self.apply_fallback();
+                self.apply_fallback("inspect_expired");
             }
         }
     }
 
-    fn apply_fallback(&mut self) {
+    fn apply_fallback(&mut self, reason: &'static str) {
         self.phase = Phase::Valid {
             cut: None,
             fallback: true,
         };
+        if self.degrade_reason.is_none() {
+            self.degrade_reason = Some(reason);
+        }
     }
 
     fn first_progress_sample(&self) -> Option<ProgressSample> {
@@ -425,7 +479,7 @@ impl Tracker {
         );
         if !self.is_resolved() {
             self.in_flight = None;
-            self.apply_fallback();
+            self.apply_fallback("stop_unresolved");
         }
     }
 
@@ -434,7 +488,7 @@ impl Tracker {
         self.expire_in_flight();
         self.in_flight = None;
         if !self.is_resolved() {
-            self.apply_fallback();
+            self.apply_fallback("scan_failed");
         }
     }
 
@@ -443,13 +497,12 @@ impl Tracker {
         let Some(outcome) = outcome else {
             return;
         };
-        if outcome.id != self.id {
+        if outcome.id != self.id || self.is_resolved() {
             return;
         }
+        self.last_queue_ms = Some(outcome.queue_ms.max(0));
+        self.last_inspect_ms = Some(outcome.elapsed_ms.max(0));
         let flight = self.in_flight.take();
-        if self.is_resolved() {
-            return;
-        }
         match outcome.decision {
             Decision::Partial(cut) => {
                 if cut.new_part == self.start_part
@@ -462,7 +515,7 @@ impl Tracker {
                     };
                 } else {
                     // 边界与本次重建不符：不裁剪，退回旧判定。
-                    self.apply_fallback();
+                    self.apply_fallback("cut_mismatch");
                 }
             }
             Decision::Fresh => {
@@ -472,8 +525,8 @@ impl Tracker {
                 };
             }
             Decision::Unknown => {
-                // 缺工具/不确定：保全退回现有进度与文件增长判定。
-                self.apply_fallback();
+                // 工具失败/缺轨/范围不足/编码冲突/超时等：保全退回现有判定并保留具体原因。
+                self.apply_fallback(outcome.unknown_reason.unwrap_or("unknown"));
             }
             Decision::Duplicate => {
                 if !outcome.closed {
@@ -492,7 +545,7 @@ impl Tracker {
                     && part_span_within_limit(self.start_part, self.observed_last_part);
                 let bytes_covered = flight.is_none_or(|f| f.bytes == self.last_seen_bytes);
                 if !single_part {
-                    self.apply_fallback();
+                    self.apply_fallback("duplicate_later_part");
                 } else if !bytes_covered {
                     // 闭合比对期间又发现新字节：需要重新覆盖整段；退出后再查一轮。
                     self.phase = Phase::Checking;
@@ -507,7 +560,7 @@ impl Tracker {
             Decision::Pending => {
                 if outcome.closed {
                     // 闭合后仍无法确认：不裁剪，退回旧判定保全媒体。
-                    self.apply_fallback();
+                    self.apply_fallback("pending_closed");
                 } else {
                     self.phase = Phase::Checking;
                     if self.exited {
@@ -561,21 +614,54 @@ impl Tracker {
         self.last_launch_bytes = bytes;
         // 有界后台任务：不持有录制状态锁，超时/异常一律按 Unknown 回传。
         tokio::spawn(async move {
-            let decision = match tokio::time::timeout(INSPECT_TIMEOUT, async {
+            let started = Instant::now();
+            let mut boundary_queue_ms = 0i64;
+            let mut acquired = false;
+            let result = tokio::time::timeout(INSPECT_TIMEOUT, async {
+                let queue_started = Instant::now();
                 let Ok(_permit) = INSPECT_SLOTS.acquire().await else {
-                    return Decision::Unknown;
+                    boundary_queue_ms =
+                        queue_started.elapsed().as_millis().min(i64::MAX as u128) as i64;
+                    return None;
                 };
-                overlap::inspect(&path, &old_parts, new_part, closed).await
+                acquired = true;
+                boundary_queue_ms =
+                    queue_started.elapsed().as_millis().min(i64::MAX as u128) as i64;
+                Some(overlap::inspect_detailed(&path, &old_parts, new_part, closed).await)
             })
-            .await
-            {
-                Ok(decision) => decision,
-                Err(_) => Decision::Unknown,
+            .await;
+            let task_elapsed_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
+            let timed_out = result.is_err();
+            let (decision, unknown_reason, probe_queue_ms, report_elapsed_ms) = match result {
+                Ok(Some(report)) => (
+                    report.decision,
+                    report.unknown_reason,
+                    report.queue_ms,
+                    Some(report.total_ms),
+                ),
+                Ok(None) => (Decision::Unknown, Some("cancelled"), 0, None),
+                Err(_) => (
+                    Decision::Unknown,
+                    Some(overlap::reasons::TOTAL_TIMEOUT),
+                    0,
+                    None,
+                ),
+            };
+            if timed_out && !acquired {
+                boundary_queue_ms = task_elapsed_ms;
+            }
+            let queue_ms = boundary_queue_ms.saturating_add(probe_queue_ms.max(0));
+            let elapsed_ms = match report_elapsed_ms {
+                Some(report_ms) => task_elapsed_ms.max(report_ms),
+                None => task_elapsed_ms,
             };
             let outcome = InspectOutcome {
                 id,
                 closed,
                 decision,
+                queue_ms,
+                elapsed_ms,
+                unknown_reason,
             };
             if let Ok(mut guard) = slot.lock() {
                 *guard = Some(outcome);
@@ -714,8 +800,14 @@ pub(crate) fn sanitize_code(raw: &str, max: usize) -> String {
 /// 脱敏的进程诊断记录；不包含房号、签名 URL、Cookie、请求头或代理地址。
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct ProcessDiagnostic {
+    /// 平台短码（bilibili / douyu / huya / douyin 等白名单结果，已过滤）。
+    pub platform: String,
     /// 会话内进程尝试序号（从 1 开始）。
     pub seq: u32,
+    /// 目标进程的重建类别：initial / restart / resume / upgrade / unknown。
+    pub rebuild: String,
+    /// 出口类别：direct / proxy / none（受控入口的临时直连同样记为 direct）。
+    pub egress: String,
     /// 媒体层脱敏序号（受控下载才有，普通直连为 None）。
     pub media_seq: Option<u64>,
     /// CDN 代号（短码/哈希，不含原始地址）。
@@ -729,6 +821,12 @@ pub(crate) struct ProcessDiagnostic {
     pub effective_new_ms: i64,
     /// none / pending / duplicate_seen / partial / fresh / unverified / duplicate_only
     pub boundary: String,
+    /// 最近一次边界比对总耗时（毫秒，含并发排队与全部探测）；未发起或未完成为 None。
+    pub boundary_ms: Option<i64>,
+    /// 最近一次边界比对排队耗时（毫秒，含检查槽与探测槽等待）；未发起或未完成为 None。
+    pub boundary_queue_ms: Option<i64>,
+    /// 边界降级为 unverified 时的脱敏原因短码（如 tool_failed / missing_track / total_timeout / cut_mismatch）。
+    pub degrade_reason: Option<String>,
     /// clean_eof / early_exit / nonzero_exit / stopped / stalled / wait_timeout / disk_lost / unknown 等内部短码
     pub outcome: String,
     pub terminal_reason: Option<String>,
@@ -742,6 +840,9 @@ pub(crate) struct ProcessDiagnostic {
 pub(crate) struct DiagnosticFields<'a> {
     pub seq: u32,
     pub media_seq: Option<u64>,
+    pub platform: &'a str,
+    pub rebuild: &'a str,
+    pub egress: &'a str,
     pub cdn_label: &'a str,
     pub codec: &'a str,
     pub format: &'a str,
@@ -751,6 +852,9 @@ pub(crate) struct DiagnosticFields<'a> {
     pub runtime_ms: i64,
     pub effective_new_ms: i64,
     pub boundary: &'a str,
+    pub boundary_ms: Option<i64>,
+    pub boundary_queue_ms: Option<i64>,
+    pub degrade_reason: Option<&'a str>,
     pub outcome: &'a str,
     pub terminal_reason: Option<&'a str>,
     pub restarts: u32,
@@ -765,7 +869,10 @@ impl ProcessDiagnostic {
             .map(|reason| sanitize_code(reason, 32));
         let outcome = sanitize_code(fields.outcome, 32);
         Self {
+            platform: sanitize_code(fields.platform, 16),
             seq: fields.seq,
+            rebuild: sanitize_code(fields.rebuild, 24),
+            egress: sanitize_code(fields.egress, 24),
             media_seq: fields.media_seq,
             cdn: cdn_code(fields.cdn_label),
             codec: sanitize_code(fields.codec, 16),
@@ -776,6 +883,11 @@ impl ProcessDiagnostic {
             runtime_ms: fields.runtime_ms.max(0),
             effective_new_ms: fields.effective_new_ms.max(0),
             boundary: sanitize_code(fields.boundary, 24),
+            boundary_ms: fields.boundary_ms.map(|ms| ms.max(0)),
+            boundary_queue_ms: fields.boundary_queue_ms.map(|ms| ms.max(0)),
+            degrade_reason: fields
+                .degrade_reason
+                .map(|reason| sanitize_code(reason, 32)),
             outcome,
             terminal_reason,
             restarts: fields.restarts,
@@ -810,17 +922,43 @@ mod tests {
         ProgressSnapshot {
             elapsed_ms,
             last_ms,
+            last_mono: first_mono,
             first_ms,
             first_mono,
         }
     }
 
-    fn with_outcome(tracker: &mut Tracker, decision: Decision, closed: bool) {
+    fn with_detailed_outcome(
+        tracker: &mut Tracker,
+        decision: Decision,
+        closed: bool,
+        queue_ms: i64,
+        elapsed_ms: i64,
+        unknown_reason: Option<&'static str>,
+    ) {
         *tracker.result.lock().unwrap() = Some(InspectOutcome {
             id: tracker.id,
             closed,
             decision,
+            queue_ms,
+            elapsed_ms,
+            unknown_reason,
         });
+    }
+
+    fn with_outcome(tracker: &mut Tracker, decision: Decision, closed: bool) {
+        with_detailed_outcome(tracker, decision, closed, 0, 0, None);
+    }
+
+    fn with_timed_out_unknown(tracker: &mut Tracker, elapsed_ms: i64) {
+        with_detailed_outcome(
+            tracker,
+            Decision::Unknown,
+            false,
+            0,
+            elapsed_ms,
+            Some(overlap::reasons::TOTAL_TIMEOUT),
+        );
     }
 
     #[test]
@@ -837,6 +975,144 @@ mod tests {
         assert!(!code.contains("secret"));
         assert_eq!(code, cdn_code(raw));
         assert_eq!(sanitize_code("../token url", 16), "tokenurl");
+    }
+
+    #[test]
+    fn process_diagnostic_carries_platform_rebuild_egress_and_sanitized_reason() {
+        let diag = ProcessDiagnostic::from_fields(DiagnosticFields {
+            seq: 3,
+            media_seq: Some(12),
+            platform: "douyu",
+            rebuild: "resume",
+            egress: "proxy",
+            cdn_label: "https://cdn.example.com/live/secret?token=abc",
+            codec: "h264",
+            format: "flv",
+            start_part: 8,
+            exit_code: Some(0),
+            exit_ok: true,
+            runtime_ms: 9_100,
+            effective_new_ms: 4_200,
+            boundary: "unverified",
+            boundary_ms: Some(7_500),
+            boundary_queue_ms: Some(320),
+            degrade_reason: Some("total_timeout ../?token=abc"),
+            outcome: "clean_eof",
+            terminal_reason: Some("quality_upgrade /home/user"),
+            restarts: 1,
+            eof_retries: 2,
+            block_code: Some("proxy_unknown"),
+        });
+        assert_eq!(diag.platform, "douyu");
+        assert_eq!(diag.rebuild, "resume");
+        assert_eq!(diag.egress, "proxy");
+        assert_eq!(diag.boundary, "unverified");
+        assert_eq!(diag.boundary_ms, Some(7_500));
+        assert_eq!(diag.boundary_queue_ms, Some(320));
+        assert_eq!(
+            diag.terminal_reason.as_deref(),
+            Some("quality_upgradehomeuser")
+        );
+        let reason = diag.degrade_reason.as_deref().unwrap();
+        assert!(reason.starts_with("total_timeout"));
+        assert!(
+            reason
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-')),
+            "降级原因只允许安全短字符: {reason}"
+        );
+        assert!(!reason.contains(['/', '?', '.', ' ']));
+        assert!(diag.cdn.starts_with("cdn-"));
+        assert!(!diag.cdn.contains("http") && !diag.cdn.contains("secret"));
+        assert_eq!(diag.block_code.as_deref(), Some("proxy_unknown"));
+    }
+
+    #[tokio::test]
+    async fn tracker_records_degrade_reason_and_last_inspect_elapsed() {
+        let base = Instant::now();
+        let wall = 5_000_000_i64;
+        let observe = |tracker: &mut Tracker, now: Instant| {
+            tracker.observe(
+                snapshot(2_000, Some(base), wall, wall + 2_000),
+                8_000,
+                0,
+                3,
+                false,
+                now,
+                wall + 2_000,
+            );
+        };
+
+        let mut timed_out = Tracker::new(PathBuf::from("/tmp/live.flv"), vec![0, 1, 2], 3);
+        timed_out.last_launch_at = Some(base);
+        timed_out.last_launch_bytes = 8_000;
+        with_timed_out_unknown(&mut timed_out, 7_432);
+        observe(&mut timed_out, base + Duration::from_millis(7_432));
+        assert_eq!(timed_out.phase_code(), "unverified");
+        assert_eq!(timed_out.degrade_reason(), Some("total_timeout"));
+        assert_eq!(timed_out.last_inspect_queue_ms(), Some(0));
+        assert_eq!(timed_out.last_inspect_ms(), Some(7_432));
+
+        // 实际 Unknown 的具体原因、排队时间和总耗时必须原样进入跟踪状态。
+        let mut codec = Tracker::new(PathBuf::from("/tmp/live.flv"), vec![0, 1, 2], 3);
+        codec.last_launch_at = Some(base);
+        codec.last_launch_bytes = 8_000;
+        with_detailed_outcome(
+            &mut codec,
+            Decision::Unknown,
+            false,
+            150,
+            640,
+            Some(overlap::reasons::CODEC_MISMATCH),
+        );
+        observe(&mut codec, base + Duration::from_millis(1_200));
+        assert_eq!(codec.phase_code(), "unverified");
+        assert_eq!(codec.degrade_reason(), Some("codec_mismatch"));
+        assert_eq!(codec.last_inspect_queue_ms(), Some(150));
+        assert_eq!(codec.last_inspect_ms(), Some(640));
+
+        // 未知结果与错误 Cut 都明确落到脱敏降级原因，不降低原有保全语义。
+        let mut unknown = Tracker::new(PathBuf::from("/tmp/live.flv"), vec![0, 1, 2], 3);
+        unknown.last_launch_at = Some(base);
+        unknown.last_launch_bytes = 8_000;
+        with_outcome(&mut unknown, Decision::Unknown, false);
+        observe(&mut unknown, base + Duration::from_millis(1_200));
+        assert_eq!(unknown.phase_code(), "unverified");
+        assert_eq!(unknown.degrade_reason(), Some("unknown"));
+
+        let mut bad_cut = Tracker::new(PathBuf::from("/tmp/live.flv"), vec![0, 1, 2], 3);
+        bad_cut.last_launch_at = Some(base);
+        bad_cut.last_launch_bytes = 8_000;
+        with_outcome(&mut bad_cut, Decision::Partial(cut(9, 3, 1_000)), false);
+        observe(&mut bad_cut, base + Duration::from_millis(1_200));
+        assert_eq!(bad_cut.phase_code(), "unverified");
+        assert_eq!(bad_cut.degrade_reason(), Some("cut_mismatch"));
+
+        // 迟到/旧进程的结果不会覆盖当前进程的降级原因与用时。
+        let mut fresh = Tracker::new(PathBuf::from("/tmp/live.flv"), vec![0, 1, 2], 3);
+        fresh.last_launch_at = Some(base);
+        fresh.last_launch_bytes = 8_000;
+        with_outcome(&mut fresh, Decision::Fresh, false);
+        observe(&mut fresh, base + Duration::from_millis(1_200));
+        assert_eq!(fresh.degrade_reason(), None);
+        fresh.force_fallback();
+        assert_eq!(fresh.phase_code(), "fresh");
+        assert_eq!(fresh.degrade_reason(), None);
+
+        let mut stale = Tracker::new(PathBuf::from("/tmp/live.flv"), vec![0, 1, 2], 3);
+        stale.degrade_reason = None;
+        *stale.result.lock().unwrap() = Some(InspectOutcome {
+            id: stale.id + 1,
+            closed: false,
+            decision: Decision::Unknown,
+            queue_ms: 4_000,
+            elapsed_ms: 9_999,
+            unknown_reason: Some(overlap::reasons::TOOL_FAILED),
+        });
+        stale.drain_result();
+        assert_eq!(stale.degrade_reason(), None);
+        assert_eq!(stale.last_inspect_queue_ms(), None);
+        assert_eq!(stale.last_inspect_ms(), None);
     }
 
     #[test]

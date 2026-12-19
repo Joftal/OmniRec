@@ -48,6 +48,7 @@ export function isAppNoticeAllowed(kind: string, settings: NoticePreferences): b
     kind === "started" ||
     kind === "ended" ||
     kind === "quality_fallback" ||
+    kind === "quality_above" ||
     kind === "quality_upgraded"
   ) {
     return settings.notifyEnabled;
@@ -159,16 +160,22 @@ export function formatAppNotice(
             ? "credentialExpired"
             : notice.kind === "quality_fallback"
               ? "qualityFallback"
-              : notice.kind === "quality_upgraded"
-                ? "qualityUpgraded"
-                : notice.kind;
+              : notice.kind === "quality_above"
+                ? "qualityAbove"
+                : notice.kind === "quality_upgraded"
+                  ? "qualityUpgraded"
+                  : notice.kind;
 
   const rawDetail = (notice.detail ?? "").trim();
   let detail = rawDetail;
   if (notice.kind === "credential_expired") {
     const platform = rawDetail.toLowerCase();
     detail = KNOWN_PLATFORMS.has(platform) ? translate(`platformName.${platform}`) : rawDetail;
-  } else if (notice.kind === "quality_fallback" || notice.kind === "quality_upgraded") {
+  } else if (
+    notice.kind === "quality_fallback" ||
+    notice.kind === "quality_above" ||
+    notice.kind === "quality_upgraded"
+  ) {
     detail = localizeQuality(rawDetail);
   }
 
@@ -181,7 +188,9 @@ export function formatAppNotice(
   const toastType: NoticeToastType =
     notice.kind === "started" || notice.kind === "ended"
       ? "success"
-      : notice.kind === "quality_fallback" || notice.kind === "quality_upgraded"
+      : notice.kind === "quality_fallback" ||
+          notice.kind === "quality_above" ||
+          notice.kind === "quality_upgraded"
         ? "info"
         : notice.kind === "credential_expired"
           ? "warning"

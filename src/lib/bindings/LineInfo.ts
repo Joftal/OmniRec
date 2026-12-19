@@ -3,8 +3,24 @@
 /**
  * 一条可用线路（来自取流结果的分组），用于手动指定录制线路。
  */
-export type LineInfo = { name: string, priority: number,
+export type LineInfo = {
+/**
+ * 稳定的选择标识。显示名称不唯一，旧版客户端可以忽略此字段。
+ */
+lineId: string | null, name: string, priority: number,
 /**
  * 该线路首选的画质名（用于在选择器里给用户一点判断依据）
  */
-quality: string, candidates: number, };
+quality: string,
+/**
+ * 按当前录制设置预计新开录会优先选择的视频编码（h264 / h265）；无证据时 None。
+ */
+codec: string | null,
+/**
+ * 按当前录制设置预计新开录会优先选择的源流格式（flv / hls / ts）；无证据时 None。
+ */
+sourceFormat: string | null,
+/**
+ * 明确不可录时的原因短码；None 表示可用或能力仍待确认。
+ */
+unavailableReason: string | null, candidates: number, };

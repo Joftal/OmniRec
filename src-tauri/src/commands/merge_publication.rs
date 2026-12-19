@@ -121,7 +121,15 @@ pub(super) fn work_dir(parent: &Path, id: &str) -> Result<PathBuf, AppError> {
     Ok(parent.join(format!(".omnirec-merge-{id}")))
 }
 
-const EXTENSIONS: [&str; 5] = ["mp4", "concat.txt", "jsonl", "ass", "danmaku.profile.json"];
+const EXTENSIONS: [&str; 7] = [
+    "mp4",
+    "concat.txt",
+    "jsonl",
+    "ass",
+    "danmaku.profile.json",
+    "chat.raw.jsonl",
+    "chat.map.json",
+];
 
 // A stopped process cannot run NamedTempFile's destructor. All four writers use
 // tempfile's six random alphanumeric characters after these reserved prefixes.
@@ -159,6 +167,60 @@ fn clear_interrupted_writes(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+// 视频通过校验后先独立记账。写弹幕或 ASS 遇到磁盘错误时，重试只重建旁挂。
+// 保存实际扣除量而非预检值，包含接缝验证失败后的局部回退。
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct VideoCheckpoint {
+    pub token: String,
+    pub removed: Vec<i64>,
+    pub ranges: Vec<(i64, i64)>,
+    pub sha: String,
+    pub result: omnirec_ipc::PostResult,
+}
+pub(super) fn save_video(dir: &Path, video: &VideoCheckpoint) -> Result<(), AppError> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join("out.mp4"))?
+        .sync_all()?;
+    write_journal(&dir.join("video.json"), video)
+}
+pub(super) fn resume_video(
+    dir: &Path,
+    token: &str,
+    expected: &[i64],
+) -> Result<Option<VideoCheckpoint>, AppError> {
+    let file = dir.join("video.json");
+    if !file.try_exists()? {
+        return Ok(None);
+    }
+    if !dir.symlink_metadata()?.is_dir() || !file.symlink_metadata()?.is_file() {
+        return Err(AppError::Path(dir.display().to_string()));
+    }
+    let saved: VideoCheckpoint = serde_json::from_reader(std::fs::File::open(&file)?)
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    let out = dir.join("out.mp4");
+    if saved.token != token
+        || saved.removed.len() != expected.len()
+        || saved.ranges.len() != expected.len()
+        || saved
+            .removed
+            .iter()
+            .zip(expected)
+            .any(|(r, d)| *r != 0 && r != d)
+        || !out.try_exists()?
+        || crate::fsutil::file_sha256(&out)? != saved.sha
+    {
+        return Ok(None);
+    }
+    clear_interrupted_writes(dir)?;
+    for ext in &EXTENSIONS[1..] {
+        let path = out.with_extension(ext);
+        if path.try_exists()? {
+            std::fs::remove_file(path)?
+        }
+    }
+    Ok(Some(saved))
+}
 pub(super) fn prepare(dir: &Path) -> Result<PathBuf, AppError> {
     match std::fs::create_dir(dir) {
         Ok(()) => {}
@@ -168,6 +230,10 @@ pub(super) fn prepare(dir: &Path) -> Result<PathBuf, AppError> {
         {
             clear_interrupted_writes(dir)?;
             // Only clean the files named by this interrupted private workspace.
+            let previous = dir.join("video.json");
+            if previous.try_exists()? {
+                std::fs::remove_file(previous)?
+            }
             for ext in EXTENSIONS {
                 match std::fs::remove_file(dir.join("out").with_extension(ext)) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -182,7 +248,7 @@ pub(super) fn prepare(dir: &Path) -> Result<PathBuf, AppError> {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Sidecar {
-    ext: String,
+    pub(super) ext: String,
     size: u64,
     #[serde(default)]
     sha256: Option<String>,
@@ -314,6 +380,10 @@ pub(super) fn publish(
     #[cfg(unix)]
     std::fs::File::open(parent)?.sync_all()?;
     clear_interrupted_writes(&dir)?;
+    let video = dir.join("video.json");
+    if video.try_exists()? {
+        std::fs::remove_file(video)?
+    }
     match std::fs::remove_file(dir.join("ready.json")) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         result => result?,
@@ -333,6 +403,51 @@ pub(super) fn publish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_retry_reuses_only_verified_video_and_actual_cuts() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let movie = dir.join("out.mp4");
+        std::fs::write(&movie, b"video").unwrap();
+        let partial = dir.join("out.chat.raw.jsonl");
+        std::fs::write(&partial, b"incomplete").unwrap();
+        let result = omnirec_ipc::PostResult {
+            overlap_message: None,
+            kind: "merge".into(),
+            path: "out.mp4".into(),
+            size: 5,
+            duration_ms: Some(26000),
+            shortfall_ms: None,
+            warning: None,
+            message: None,
+        };
+        save_video(
+            dir,
+            &VideoCheckpoint {
+                token: "inputs".into(),
+                removed: vec![0, 0, 4000],
+                ranges: vec![(0, 10000), (0, 6000), (0, 10000)],
+                sha: crate::fsutil::file_sha256(&movie).unwrap(),
+                result,
+            },
+        )
+        .unwrap();
+        assert!(resume_video(dir, "changed", &[0, 2000, 4000])
+            .unwrap()
+            .is_none());
+        assert!(partial.exists());
+        let saved = resume_video(dir, "inputs", &[0, 2000, 4000])
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.removed, vec![0, 0, 4000]);
+        assert!(!partial.exists());
+        assert!(movie.exists());
+        std::fs::write(&movie, b"other").unwrap();
+        assert!(resume_video(dir, "inputs", &[0, 2000, 4000])
+            .unwrap()
+            .is_none());
+    }
 
     #[test]
     fn missing_destination_and_staging_restarts_instead_of_deadlocking() {

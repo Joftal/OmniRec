@@ -22,34 +22,44 @@ fn ff() -> Command {
 }
 
 fn sample(path: &Path) {
-    run(ff()
-        .args([
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=size=160x90:rate=25",
-            "-f",
-            "lavfi",
-            "-i",
-            "aevalsrc=0.08*sin(2*PI*(250*t+5*t*t)):s=48000",
-            "-t",
-            "10",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-g",
-            "50",
-            "-bf",
-            "0",
-            "-sc_threshold",
-            "0",
-            "-c:a",
-            "aac",
-            "-f",
-            "mpegts",
-        ])
-        .arg(path));
+    encoded_sample(path, "libx264", "10");
+}
+
+fn encoded_sample(path: &Path, codec: &str, seconds: &str) {
+    let mut cmd = ff();
+    cmd.args([
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x90:rate=25",
+        "-f",
+        "lavfi",
+        "-i",
+        "aevalsrc=0.08*sin(2*PI*(250*t+5*t*t)):s=48000",
+        "-t",
+        seconds,
+        "-c:v",
+        codec,
+        "-preset",
+        "veryfast",
+        "-g",
+        "50",
+        "-bf",
+        "0",
+        "-sc_threshold",
+        "0",
+        "-c:a",
+        "aac",
+        "-f",
+        "mpegts",
+    ]);
+    if codec == "libx265" {
+        cmd.args([
+            "-x265-params",
+            "open-gop=0:scenecut=0:pools=1:log-level=error",
+        ]);
+    }
+    run(cmd.arg(path));
 }
 
 fn part(input: &Path, out: &Path, id: u32, video: (u32, u32), audio: (u32, u32)) {
@@ -153,6 +163,53 @@ async fn huya_partial_across_parts_and_contained_attempt_keep_exact_content() {
         assert!(actual == expected);
     }
     assert!(before == raw(), "原始分片被修改");
+}
+
+// 用短片复现七次取流。每次发送六秒，其中后六段均重复两秒。
+// 视频 25 fps，AAC 每包 1024 个采样，起止时间取整到下一包。
+#[tokio::test]
+#[ignore = "需要本机 ffmpeg、ffprobe、libx264 和 libx265"]
+async fn six_reconnects_keep_each_frame_and_audio_packet_once() {
+    for codec in ["libx264", "libx265"] {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("original.ts");
+        let output = dir.path().join("joined.ts");
+        encoded_sample(&input, codec, "30");
+        crate::filename::reserve_unique_path(&output).unwrap();
+        let audio = |sec: u32| (sec * 48_000).div_ceil(1024);
+        let mut cuts = Vec::new();
+        for i in 0..7 {
+            let start = i * 4;
+            part(
+                &input,
+                &output,
+                i,
+                (start * 25, (start + 6) * 25),
+                (
+                    audio(start),
+                    if i == 6 { u32::MAX } else { audio(start + 6) },
+                ),
+            );
+            if i == 0 {
+                continue;
+            }
+            let decision = inspect(&output, &[i - 1], i, true).await;
+            let Decision::Partial(cut) = decision else {
+                panic!("{codec} 第 {i} 次重建未识别重叠，得到 {decision:?}");
+            };
+            assert_eq!(cut.keep_video, 100);
+            assert_eq!(cut.keep_audio, u64::from(audio(start) - audio(start - 4)));
+            cuts.push(cut);
+        }
+        let prepared = segment::Prepared::build(&output, &cuts, &[]).await.unwrap();
+        prepared.merge_range(&output, 0, None).await.unwrap();
+        for video in [true, false] {
+            let expected = hashes(&input, video);
+            let got = hashes(&output, video);
+            assert_eq!(got.len(), expected.len());
+            assert!(got == expected, "{codec} video={video} 合并内容不一致");
+        }
+    }
 }
 
 fn progress(elapsed: i64, wall: i64) -> super::timeline::Progress {
@@ -298,4 +355,63 @@ fn huya_origin_refusal_stops_recording_retries_without_changing_route() {
             >= 43
     );
     assert!(broker.recording_backoff("r2").is_none());
+}
+
+#[tokio::test]
+#[ignore = "需要本机 ffmpeg 和 ffprobe"]
+async fn whole_replay_chat_recovery_keeps_playable_part_once() {
+    use super::{recover_parts, tests::seed_recovery_session, timeline, Db};
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("original.ts");
+    let source = dir.path().join("record.flv");
+    let db = Db::open(Path::new(":memory:")).unwrap();
+    seed_recovery_session(&db, &source);
+    db.close_orphan_sessions(&Default::default()).unwrap();
+    crate::filename::reserve_unique_path(&source).unwrap();
+    sample(&input);
+    part(&input, &source, 0, (0, 200), (0, 376));
+    part(&input, &source, 1, (50, 100), (94, 188));
+    assert!(matches!(
+        inspect(&source, &[0], 1, true).await,
+        Decision::Duplicate
+    ));
+    let w = 1_700_000_000_000i64;
+    let mut tl = timeline::Timeline::default();
+    tl.set_session("s1");
+    tl.update(&source, w, 0, &progress(8000, w + 8000));
+    tl.gap(&source);
+    tl.note_duplicates(&source, w, 1, &progress(2000, w + 13000), &[1]);
+    tl.finish(&source).unwrap();
+    let chat = source.with_extension("jsonl");
+    let mut lines = String::new();
+    for (i, t) in [7500, 9000, 11200, 11200, 12700].into_iter().enumerate() {
+        lines.push_str(&format!(
+            "{}\n",
+            serde_json::json!({"t":t,"rid":i.to_string(),"rx":w+t,"c":"666","k":"chat"})
+        ));
+    }
+    std::fs::write(&chat, lines).unwrap();
+    assert_eq!(recover_parts(&db, &Default::default()).await.0, 1);
+    let read = || {
+        std::fs::read_to_string(&chat)
+            .unwrap()
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<serde_json::Value>(l).unwrap()["t"]
+                    .as_i64()
+                    .unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(read(), vec![7500, 8200, 8200, 9700]);
+    assert_eq!(hashes(&source, true).len(), 250);
+    assert_eq!(
+        std::fs::read_to_string(source.with_extension("chat.raw.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        5
+    );
+    assert_eq!(recover_parts(&db, &Default::default()).await, (0, 0));
+    assert_eq!(read(), vec![7500, 8200, 8200, 9700]);
 }

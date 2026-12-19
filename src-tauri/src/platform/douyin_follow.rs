@@ -568,7 +568,9 @@ pub(crate) fn live_follow_to_room_info(
         })
         .or_else(|| fallback_uname.and_then(non_empty))
         .unwrap_or_else(|| "抖音主播".to_string());
-    let room_name = non_empty(&live.title)
+    let live_title = non_empty(&live.title);
+    let title_from_response = live_title.is_some();
+    let room_name = live_title
         .or_else(|| existing.map(|room| room.title.clone()))
         .unwrap_or_default();
     let avatar_url = live
@@ -585,16 +587,31 @@ pub(crate) fn live_follow_to_room_info(
         .clone()
         .or_else(|| existing.and_then(|room| room.area_name.clone()));
     // 展示值可沿用本场历史开播时间；但历史记录来源不可比，来源标记按缺失处理。
-    let (started_at, started_at_source) = match live.started_at.filter(|value| *value > 0) {
-        Some(value) => (Some(value), live.started_at_source),
-        None => (
-            existing
-                .filter(|room| room.is_live)
-                .and_then(|room| room.started_at)
-                .filter(|value| *value > 0),
-            None,
-        ),
-    };
+    let (started_at, started_at_source, start_from_response) =
+        match live.started_at.filter(|value| *value > 0) {
+            Some(value) => (Some(value), live.started_at_source, true),
+            None => (
+                existing
+                    .filter(|room| room.is_live)
+                    .and_then(|room| room.started_at)
+                    .filter(|value| *value > 0),
+                None,
+                false,
+            ),
+        };
+    let mut extra = super::douyin::with_start_source(
+        serde_json::json!({
+            "roomId": live.internal_room_id,
+            "shortId": live.web_rid,
+            "uid": live.uid,
+            "secUid": live.sec_uid,
+            "liveStatus": 1,
+            "videoLoop": false,
+        }),
+        started_at_source,
+    );
+    crate::scene::mark_title_from_response(&mut extra, title_from_response);
+    crate::scene::mark_started_at_from_response(&mut extra, start_from_response);
     RoomInfo {
         host_name,
         room_name,
@@ -605,17 +622,7 @@ pub(crate) fn live_follow_to_room_info(
         started_at,
         online: live.online,
         stable_id: Some(live.web_rid.clone()),
-        extra: super::douyin::with_start_source(
-            serde_json::json!({
-                "roomId": live.internal_room_id,
-                "shortId": live.web_rid,
-                "uid": live.uid,
-                "secUid": live.sec_uid,
-                "liveStatus": 1,
-                "videoLoop": false,
-            }),
-            started_at_source,
-        ),
+        extra,
     }
 }
 

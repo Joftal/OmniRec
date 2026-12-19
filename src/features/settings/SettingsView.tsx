@@ -1190,6 +1190,9 @@ export default function SettingsView({
                 ]}
               />
             </Row>
+            <StatusStrip>
+              <p>{t("settings.recordQualityPolicy")}</p>
+            </StatusStrip>
           </Section>
 
           <Section title={t("settings.sectionViewQuality")}>

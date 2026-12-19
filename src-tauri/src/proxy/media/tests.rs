@@ -3184,22 +3184,24 @@ async fn huya_rejected_probe_keeps_retry_after_without_a_proxy_fault() {
         .await;
     }))
     .await;
-    let backend = MockBackend::make();
-    let route = route_for("huya", Some("http://127.0.0.1:9"), true);
-    let cand = candidate(&origin.url("/limit.flv"), StreamFormat::Flv, &[]);
-    let diag = diagnostics::session("huya").unwrap();
-    let result =
-        prepare_with_diagnostic(&route, &cand, options(&backend), Some(diag.clone())).await;
-    assert!(matches!(
-        result,
-        Err(AppError::Platform {
-            code: "media_upstream",
-            ..
-        })
-    ));
-    assert_eq!(diag.rejection(), Some((429, 87)));
-    assert!(backend.failures().is_empty());
-    assert_eq!(backend.active.load(Ordering::SeqCst), 0);
+    for platform in ["huya", "bilibili", "douyu", "douyin"] {
+        let backend = MockBackend::make();
+        let route = route_for(platform, Some("http://127.0.0.1:9"), true);
+        let cand = candidate(&origin.url("/limit.flv"), StreamFormat::Flv, &[]);
+        let diag = diagnostics::for_rejection(platform);
+        let result =
+            prepare_with_diagnostic(&route, &cand, options(&backend), Some(diag.clone())).await;
+        assert!(matches!(
+            result,
+            Err(AppError::Platform {
+                code: "media_upstream",
+                ..
+            })
+        ));
+        assert_eq!(diag.rejection(), Some((429, 87)));
+        assert!(backend.failures().is_empty());
+        assert_eq!(backend.active.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[tokio::test]

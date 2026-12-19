@@ -43,6 +43,7 @@ pub fn build(
         .collect();
 
     let recordings = recorder.active_all();
+    let active_sessions: HashSet<&str> = recordings.iter().map(|r| r.session_id.as_str()).collect();
     let mut running_tasks = jobs.running_records();
     let active_ids: Vec<&str> = running_tasks
         .iter()
@@ -55,6 +56,9 @@ pub fn build(
     for task in running_tasks.iter_mut().chain(&mut history_tasks) {
         crate::i18n::localize_task_message(&mut task.message);
     }
+    let startup_recovery_running = running_tasks
+        .iter()
+        .any(|task| is_finalize(task) && task.state == "running" && task.session_id.is_none());
     let mut session_cache: HashMap<&str, &RecordSession> = HashMap::new();
     // 分割录制的一场直播会写成多条 record_session；任务中心必须按 group_id
     // 聚成一条 Run，否则三个片段会出现三张卡、三个「最近完成」。
@@ -67,13 +71,24 @@ pub fn build(
             .push(session.clone());
     }
 
+    // 只有没有真实采集快照的 recording 行才需要区分「仍可能写入」与「采集已安全关闭、
+    // 只是收尾登记失败」。按行按需查询，正常录制不增加每秒查询；查询失败时保留旧保护。
+    let mut capture_closed: HashMap<String, i64> = HashMap::new();
+    for session in &sessions {
+        if session.status == "recording" && !active_sessions.contains(session.id.as_str()) {
+            if let Some(ts) = db.capture_closed_at(&session.id)? {
+                capture_closed.insert(session.id.clone(), ts);
+            }
+        }
+    }
+
     let credentials = crate::account::list(db).unwrap_or_default();
     let manifest_groups = db.split_manifest_groups().unwrap_or_default();
 
     let mut drafts: HashMap<String, RunDraft> = HashMap::new();
 
     // 1. 正在录制 / 开录中的房间先建 Run。开录中还没有 session，用 room id 做临时键。
-    for recording in recordings {
+    for recording in &recordings {
         let room = room_of(db, &mut room_cache, &recording.room_id);
         let group_key = session_cache
             .get(recording.session_id.as_str())
@@ -90,6 +105,12 @@ pub fn build(
             .copied()
             .cloned();
         draft.sessions = group_cache.get(&group_key).cloned().unwrap_or_default();
+        draft.live_session_id = Some(recording.session_id.clone());
+        draft.capture_closed =
+            closed_capture_members(&draft.sessions, &active_sessions, &capture_closed);
+        draft.finalize_manifest_ready = manifest_groups
+            .get(&group_key)
+            .is_some_and(|path| crate::recorder::split_manifest_needs_recovery(Path::new(path)));
         let title = draft
             .room
             .as_ref()
@@ -100,7 +121,7 @@ pub fn build(
             id: format!("record:{}", recording.session_id),
             kind: "record".into(),
             title,
-            detail: Some(recording.quality),
+            detail: Some(recording.quality.clone()),
             state: "running".into(),
             stage: Some("recording".into()),
             percent: 0,
@@ -170,12 +191,22 @@ pub fn build(
             .entry(key.clone())
             .or_insert_with(|| RunDraft::new(key));
         draft.room = room_of(db, &mut room_cache, &session.room_id);
-        draft.session = members
-            .iter()
-            .find(|member| member.status == "recording")
-            .cloned()
-            .or_else(|| Some(session.clone()));
+        // 真实采集快照已经确定了这一组的当前会话，不能被同秒开始的旧收尾行或 DB 随机 id 顺序覆盖。
+        if draft.live_session_id.is_none() {
+            draft.session = pick_primary_recording_session(&members, &capture_closed);
+        } else if draft.session.is_none() {
+            draft.session = draft
+                .live_session_id
+                .as_deref()
+                .and_then(|id| members.iter().find(|member| member.id == id))
+                .cloned();
+        }
         draft.sessions = members;
+        draft.capture_closed =
+            closed_capture_members(&draft.sessions, &active_sessions, &capture_closed);
+        draft.finalize_manifest_ready = manifest_groups
+            .get(&group_key)
+            .is_some_and(|path| crate::recorder::split_manifest_needs_recovery(Path::new(path)));
         draft.started_at = draft
             .sessions
             .iter()
@@ -270,25 +301,40 @@ pub fn build(
         }
         draft.tasks.push(task_view(task));
     }
+    if startup_recovery_running {
+        for draft in drafts.values_mut() {
+            draft.retry_blocked = true;
+        }
+    }
 
     // 5. 把 RunDraft 变成前端契约。任务列表按「录制 → 片段序号 → 开始时间」排，
     //    详情里就不会先看到第二段再看到第一段。
     let mut running = Vec::new();
-    let mut history_runs = Vec::new();
+    let mut history_with_sort: Vec<(RunView, CaptureSort)> = Vec::new();
     let mut queued = Vec::new();
     let mut queued_runs = 0i64;
-    let mut all_runs: Vec<RunView> = drafts
+    let mut finished_runs: Vec<(RunView, CaptureSort)> = drafts
         .into_values()
-        .map(|draft| finish_run(draft, now))
+        .map(|draft| {
+            let sort = draft.capture_sort(now);
+            (finish_run(draft, now), sort)
+        })
         .collect();
 
-    all_runs.sort_by_key(|run| std::cmp::Reverse(run.started_at));
+    // 同秒开始时由真实采集/采集结束顺序决定先后，不能落回 HashMap 或随机 UUID 顺序。
+    finished_runs.sort_by(|(a, sa), (b, sb)| {
+        b.started_at
+            .cmp(&a.started_at)
+            .then_with(|| sb.live.cmp(&sa.live))
+            .then_with(|| sb.ended_at.cmp(&sa.ended_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
 
     // 时间线不再随首屏一次性读取：1000 场历史会把 task_event 全部拉进内存，
     // 还会让一个超长任务挤掉其它 Run 的事件。详情抽屉打开时用
     // task_run_events 只读当前 Run，首屏只保留状态与四段链路。
 
-    for run in all_runs {
+    for (run, sort) in finished_runs {
         if matches!(
             run.state.as_str(),
             "recording" | "finalizing" | "running" | "queued"
@@ -303,27 +349,25 @@ pub fn build(
             }
             running.push(run);
         } else {
-            history_runs.push(run);
+            history_with_sort.push((run, sort));
         }
     }
     queued.sort_by_key(|task| task.queued_at.unwrap_or(task.started_at));
 
-    let platforms = build_platforms(
-        &room_cache,
-        &sessions,
-        &recorder.active_all(),
-        statuses,
-        &credentials,
-    );
+    let platforms = build_platforms(&room_cache, &sessions, &recordings, statuses, &credentials);
 
     // 历史名额要优先给真实录像场次，不能被没有 session 的合并/导出任务挤掉。
     // 同时先截断再算异常，避免「需要处理」引用一个列表里已经不存在的 Run。
-    history_runs.sort_by(|a, b| {
+    history_with_sort.sort_by(|(a, sa), (b, sb)| {
         b.ended_at
             .unwrap_or(b.started_at)
             .cmp(&a.ended_at.unwrap_or(a.started_at))
+            .then_with(|| sb.ended_at.cmp(&sa.ended_at))
+            .then_with(|| sb.started_at.cmp(&sa.started_at))
             .then_with(|| a.id.cmp(&b.id))
     });
+    let mut history_runs: Vec<RunView> =
+        history_with_sort.into_iter().map(|(run, _)| run).collect();
     let closed_group_count = history_runs
         .iter()
         .filter(|run| run.id.starts_with("session:"))
@@ -423,8 +467,82 @@ struct RunDraft {
     /// `Some(ms)` 表示该组有活动录制快照，值为有效媒体进度（尚未写入时内层为 None 即 0）；
     /// `None` 表示没有活动快照（例如收尾中或崩溃遗留的 recording 行）。
     live_duration_ms: Option<Option<i64>>,
+    /// 真实正在采集的会话（来自 recorder.active_all），优先于同组旧段的收尾状态。
+    live_session_id: Option<String>,
+    /// 该组内已经写入 capture_closed_at 的 recording 行：采集已安全结束，只差收尾登记。
+    capture_closed: HashMap<String, i64>,
+    /// 启动恢复正在运行期间不提供并发的手动「重试收尾」。
+    retry_blocked: bool,
     started_at: i64,
     ended_at: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CaptureSort {
+    started_at: i64,
+    ended_at: i64,
+    live: bool,
+}
+
+fn closed_capture_members(
+    members: &[RecordSession],
+    active_sessions: &HashSet<&str>,
+    capture_closed: &HashMap<String, i64>,
+) -> HashMap<String, i64> {
+    members
+        .iter()
+        .filter(|member| {
+            member.status == "recording"
+                && !active_sessions.contains(member.id.as_str())
+                && capture_closed.contains_key(&member.id)
+        })
+        .map(|member| (member.id.clone(), capture_closed[&member.id]))
+        .collect()
+}
+
+/// 一组内没有真实采集快照时选代表行：优先仍可能写入的旧格式未关闭行，其次按真实采集时间选
+/// 待恢复的已关闭行，不依赖同秒开始时随机生成的 id。
+fn pick_primary_recording_session(
+    members: &[RecordSession],
+    capture_closed: &HashMap<String, i64>,
+) -> Option<RecordSession> {
+    let recorders: Vec<&RecordSession> = members
+        .iter()
+        .filter(|member| member.status == "recording")
+        .collect();
+    let open: Vec<&RecordSession> = recorders
+        .iter()
+        .copied()
+        .filter(|member| !capture_closed.contains_key(&member.id))
+        .collect();
+    let pool = if open.is_empty() { recorders } else { open };
+    pool.into_iter()
+        .max_by(|a, b| {
+            let key = |m: &RecordSession| {
+                let closed = capture_closed.get(&m.id).copied();
+                (
+                    m.started_at,
+                    m.ended_at.or(closed).unwrap_or(i64::MIN),
+                    m.clip_index,
+                    !capture_closed.contains_key(&m.id),
+                )
+            };
+            key(a).cmp(&key(b))
+        })
+        .cloned()
+        .or_else(|| {
+            members
+                .iter()
+                .filter(|member| member.status == "recording")
+                .max_by_key(|member| {
+                    (
+                        member.started_at,
+                        member.ended_at.unwrap_or(i64::MIN),
+                        member.clip_index,
+                    )
+                })
+                .cloned()
+        })
 }
 
 impl RunDraft {
@@ -466,9 +584,63 @@ impl RunDraft {
             finalize_message: None,
             finalize_manifest_ready: false,
             live_duration_ms: None,
+            live_session_id: None,
+            capture_closed: HashMap::new(),
+            retry_blocked: false,
             started_at: 0,
             ended_at: None,
         }
+    }
+
+    fn capture_sort(&self, now: i64) -> CaptureSort {
+        let members = if self.sessions.is_empty() {
+            self.session.as_slice()
+        } else {
+            &self.sessions
+        };
+        let live = self.live_session_id.is_some()
+            || self
+                .record_task
+                .as_ref()
+                .is_some_and(|task| is_active(task) && task.stage.as_deref() != Some("starting"));
+        let mut ended_at = self.ended_at.unwrap_or(0);
+        for member in members {
+            if member.status == "recording" {
+                if Some(member.id.as_str()) == self.live_session_id.as_deref() {
+                    ended_at = ended_at.max(now);
+                } else if let Some(closed) = self.capture_closed.get(&member.id) {
+                    ended_at = ended_at.max(*closed);
+                } else if !live {
+                    ended_at = ended_at.max(member.ended_at.unwrap_or(i64::MIN));
+                }
+            } else {
+                ended_at = ended_at.max(member.ended_at.unwrap_or(member.started_at));
+            }
+        }
+        if let Some(closed) = self.capture_closed.values().copied().max() {
+            ended_at = ended_at.max(closed);
+        }
+        CaptureSort {
+            started_at: self.started_at,
+            ended_at,
+            live,
+        }
+    }
+}
+
+fn closed_capture_pending_message(manifest_ready: bool) -> String {
+    if manifest_ready {
+        crate::i18n::text(
+            "待恢复：采集已安全停止，收尾尚未登记，请重试收尾",
+            "Pending recovery: capture stopped safely, but finalization was not registered. Retry finalization.",
+        )
+        .to_string()
+    } else {
+        crate::i18n::text(
+            "待恢复：采集已安全停止，收尾尚未登记，请检查收尾清单",
+            "Pending recovery: capture stopped safely, but finalization was not registered. Check the finalize manifest.",
+        )
+        .to_string()
     }
 }
 
@@ -484,6 +656,22 @@ fn finish_run(mut draft: RunDraft, now: i64) -> RunView {
     } else {
         &draft.sessions
     };
+    let live_session_id = draft.live_session_id.clone();
+    let capture_closed = draft.capture_closed.clone();
+    let live_capture = live_session_id.is_some()
+        || draft
+            .record_task
+            .as_ref()
+            .is_some_and(|task| is_active(task) && task.stage.as_deref() != Some("starting"));
+    let live_member_id = if live_capture {
+        live_session_id
+            .clone()
+            .or_else(|| draft.session.as_ref().map(|session| session.id.clone()))
+    } else {
+        None
+    };
+    let is_closed_member =
+        |id: &str| capture_closed.contains_key(id) && live_member_id.as_deref() != Some(id);
 
     // 后处理重试成功后，session.post_state 会回到 done；烧录是独立派生任务，
     // 成功后只回到 burn_state=done。两类旧失败任务分别按各自状态清理，不能互相遮挡。
@@ -744,13 +932,25 @@ fn finish_run(mut draft: RunDraft, now: i64) -> RunView {
         task.clip_count = clip_count;
     }
 
-    // 收尾开始后，session.status 仍会在整个后处理期间保持 recording；只要已经登记了
-    // 收尾任务，就说明录制阶段结束，活动态应交给收尾/后处理/排队判定。
+    // 同场旧段在后台收尾时，组里仍有真实采集快照：它优先于旧 finalize 任务。
+    // 没有真实采集时，旧格式 recording 行有收尾任务才视为采集结束；已写
+    // capture_closed_at 的行则无论有没有 finalize 任务都不再算活动采集。
     let has_finalize_attempt = !draft.finalize_tasks.is_empty();
-    let session_active = !has_finalize_attempt
-        && group_members
-            .iter()
-            .any(|session| session.status == "recording");
+    let any_open_recording = group_members
+        .iter()
+        .any(|session| session.status == "recording" && !is_closed_member(&session.id));
+    let any_closed_recording = group_members
+        .iter()
+        .any(|session| session.status == "recording" && is_closed_member(&session.id));
+    let session_active = if live_capture {
+        true
+    } else if any_open_recording {
+        // 同组已有安全关闭的旧段时，尚未关闭的成员属于正在采集的新段；
+        // 只有旧格式的单行收尾（没有关闭依据）才沿用 finalize 任务压过 recording 的原判断。
+        any_closed_recording || !has_finalize_attempt
+    } else {
+        false
+    };
     // aborted 只表示「没有正常收尾」，磁盘满/掉盘要算失败；app_exit 单独算中断。
     let session_failure_at = group_members
         .iter()
@@ -775,15 +975,34 @@ fn finish_run(mut draft: RunDraft, now: i64) -> RunView {
         .record_task
         .as_ref()
         .is_some_and(|task| is_active(task) && task.stage.as_deref() != Some("starting"));
-    if draft.finalize_manifest_ready
+    // capture_closed_at 已落库、但最终状态登记还没成功：采集已安全停止，不能继续画成
+    // 录制中或已完成；显示待恢复，有可用清单时提供重试收尾。
+    let closed_capture_pending = !live_capture
         && !draft.finalizing
         && !session_active
         && !starting_active
         && !record_active
-    {
+        && group_members.iter().any(|session| {
+            session.status == "recording" && capture_closed.contains_key(&session.id)
+        });
+    let manifest_pending = draft.finalize_manifest_ready
+        && !draft.finalizing
+        && !session_active
+        && !starting_active
+        && !record_active;
+    if closed_capture_pending || manifest_pending {
         draft.finalize_failed = true;
         draft.finalize_finished = false;
-        if draft.finalize_message.is_none() {
+        if closed_capture_pending {
+            draft.finalize_message = Some(closed_capture_pending_message(
+                draft.finalize_manifest_ready,
+            ));
+            if let Some(task) = draft.finalize_tasks.last_mut() {
+                if matches!(task.state.as_str(), "failed" | "interrupted") {
+                    task.message = draft.finalize_message.clone();
+                }
+            }
+        } else if draft.finalize_message.is_none() {
             draft.finalize_message = Some(
                 crate::i18n::text(
                     "还有分段未完成收尾，请检查源文件后重试",
@@ -797,7 +1016,29 @@ fn finish_run(mut draft: RunDraft, now: i64) -> RunView {
             .iter()
             .any(|task| matches!(task.state.as_str(), "failed" | "interrupted"))
         {
-            if let Some(session) = draft.session.as_ref() {
+            let pending_session = if closed_capture_pending {
+                group_members
+                    .iter()
+                    .filter(|session| {
+                        session.status == "recording" && capture_closed.contains_key(&session.id)
+                    })
+                    .max_by(|a, b| {
+                        let key = |m: &RecordSession| {
+                            (
+                                m.started_at,
+                                capture_closed.get(&m.id).copied().unwrap_or(i64::MIN),
+                                m.clip_index,
+                            )
+                        };
+                        key(a).cmp(&key(b))
+                    })
+                    .cloned()
+            } else {
+                draft.session.clone()
+            };
+            if let Some(session) = pending_session {
+                let closed_at = capture_closed.get(&session.id).copied();
+                let at = session.ended_at.or(closed_at).unwrap_or(session.started_at);
                 draft.finalize_tasks.clear();
                 draft.finalize_tasks.push(TaskView {
                     id: format!("pending-finalize:{}", session.id),
@@ -810,8 +1051,8 @@ fn finish_run(mut draft: RunDraft, now: i64) -> RunView {
                     message: draft.finalize_message.clone(),
                     session_id: Some(session.id.clone()),
                     room_id: Some(session.room_id.clone()),
-                    started_at: session.ended_at.unwrap_or(session.started_at),
-                    finished_at: session.ended_at,
+                    started_at: at,
+                    finished_at: Some(at),
                     clip_index: None,
                     clip_count: 0,
                     queue: "auto".into(),
@@ -933,12 +1174,30 @@ fn finish_run(mut draft: RunDraft, now: i64) -> RunView {
         .iter()
         .map(|member| {
             if member.status == "recording" {
-                match draft.live_duration_ms {
+                if live_member_id.as_deref() == Some(member.id.as_str()) {
                     // 活动录制：只算实际写入的有效媒体进度（文件头、等待、缺口都不累计）。
-                    Some(media_ms) => media_ms.unwrap_or(0).max(0),
-                    // 活跃快照已摘掉但库行还没提交（收尾/后处理中）：沿用原墙钟展示，
-                    // 提交时会被有效时长覆盖；已录时长不会凭空归零。
-                    None => (now - member.started_at).max(0) * 1000,
+                    match draft.live_duration_ms {
+                        Some(media_ms) => media_ms.unwrap_or(0).max(0),
+                        None => (now - member.started_at).max(0) * 1000,
+                    }
+                } else if let Some(closed) = capture_closed.get(&member.id) {
+                    if live_capture {
+                        // 同组还有真实采集在跑：旧段还没登记完，不与新段叠加同一份实时进度。
+                        0
+                    } else {
+                        // 采集已安全关闭但最终时长未登记：显示到安全关闭时刻的时长，不随墙钟增长。
+                        (closed - member.started_at).max(0) * 1000
+                    }
+                } else if live_capture {
+                    // 同组旧格式遗留行不能复用新会话的媒体进度。
+                    0
+                } else {
+                    match draft.live_duration_ms {
+                        // 活跃快照已摘掉但库行还没提交（收尾/后处理中）：沿用原墙钟展示，
+                        // 提交时会被有效时长覆盖；已录时长不会凭空归零。
+                        Some(media_ms) => media_ms.unwrap_or(0).max(0),
+                        None => (now - member.started_at).max(0) * 1000,
+                    }
                 }
             } else {
                 member.duration_ms.max(0)
@@ -982,16 +1241,18 @@ fn finish_run(mut draft: RunDraft, now: i64) -> RunView {
     tasks.extend(draft.tasks);
 
     // 已登记首段可能是 finished，仍需以未完成的清单判断整场能否重试。
+    // 启动恢复或旧任务仍在处理收尾时不能并发提供手动重试。
     let finalize_retry_ready = draft.finalize_manifest_ready
+        && !draft.retry_blocked
+        && !processing_active
+        && !has_queued
         && stages
             .iter()
             .any(|stage| stage.key == "finalize" && stage.state == "failed");
 
     // 列表按全组最后活动排序；失败汇总只看失败任务或失败场次的时间。
-    let ended_at = if group_members
-        .iter()
-        .any(|member| member.status == "recording")
-    {
+    // 采集已安全关闭（capture_closed_at）的 recording 行不再让 ended_at 悬空。
+    let ended_at = if live_capture || any_open_recording {
         None
     } else {
         draft
@@ -999,7 +1260,13 @@ fn finish_run(mut draft: RunDraft, now: i64) -> RunView {
             .or_else(|| {
                 group_members
                     .iter()
-                    .filter_map(|member| member.ended_at)
+                    .filter_map(|member| {
+                        if member.status == "recording" {
+                            capture_closed.get(&member.id).copied()
+                        } else {
+                            member.ended_at
+                        }
+                    })
                     .max()
             })
             .into_iter()
@@ -1072,21 +1339,24 @@ fn build_stages(
             || (session.status == "aborted" && session.reason.as_deref() != Some("app_exit"))
     });
     let all_ended = !members.is_empty()
-        && members
-            .iter()
-            .all(|session| session.status != "recording" && session.ended_at.is_some());
+        && members.iter().all(|session| {
+            (session.status != "recording" && session.ended_at.is_some())
+                || (session.status == "recording"
+                    && draft.capture_closed.contains_key(&session.id)
+                    && draft.live_session_id.as_deref() != Some(session.id.as_str()))
+        });
     let abnormal_abort = members.iter().any(|session| {
         session.status == "aborted" && session.reason.as_deref() != Some("app_exit")
     });
     let interrupted_abort = members.iter().any(|session| {
         session.status == "aborted" && session.reason.as_deref() == Some("app_exit")
     });
-    let record_state = if any_failed {
-        "failed"
-    } else if session_active || draft.record_task.as_ref().is_some_and(is_active) {
+    let record_state = if session_active || draft.record_task.as_ref().is_some_and(is_active) {
         // recorder 可能已经把 active 摘掉，但 session 仍是 recording（正在收尾）；
-        // 这时候录制阶段不能因为 record_task 不存在就显示成「已跳过」。
+        // 同场真实采集优先于旧段失败，录制阶段仍显示活动。
         "active"
+    } else if any_failed {
+        "failed"
     } else if all_ended || draft.ended_at.is_some() {
         "done"
     } else if draft.record_task.is_some() {
@@ -2994,6 +3264,205 @@ mod tests {
             incidents.iter().all(|inc| inc.action != "retry_post"),
             "空录制异常卡不应暴露重试后处理按钮"
         );
+    }
+
+    #[test]
+    fn closed_capture_recording_row_shows_pending_recovery_and_manifest_retry() {
+        let mut session = recorded_session("pending");
+        session.status = "recording".into();
+        session.ended_at = None;
+        session.post_state = "recording".into();
+        session.started_at = 100;
+        session.file_path = Some("/tmp/missing-old.flv".into());
+        session.file_size = 0;
+        session.duration_ms = 0;
+
+        let mut draft = RunDraft::new("session:session-1".into());
+        draft.started_at = 100;
+        draft.session = Some(session.clone());
+        draft.sessions = vec![session];
+        draft.capture_closed.insert("session-1".into(), 250);
+        draft.finalize_manifest_ready = true;
+        let run = finish_run(draft, 1_000);
+
+        assert_eq!(run.state, "failed");
+        assert_eq!(run.stages[0].state, "done");
+        assert_eq!(run.stages[1].state, "failed");
+        assert!(run.finalize_retry_ready);
+        assert_eq!(run.ended_at, Some(250));
+        assert_eq!(run.duration_ms, 150_000);
+        let pending = run
+            .tasks
+            .iter()
+            .find(|task| task.kind == "finalize")
+            .expect("应有待恢复的收尾任务");
+        assert_eq!(pending.state, "failed");
+        let message = pending.message.as_deref().unwrap_or_default();
+        assert!(
+            message.contains("待恢复") || message.contains("Pending recovery"),
+            "待恢复说明缺失: {message}"
+        );
+
+        // 没有清单时仍显示待恢复，但不能给出点了必报错的重试入口。
+        let mut no_manifest = RunDraft::new("session:session-1".into());
+        let mut session = recorded_session("pending");
+        session.status = "recording".into();
+        session.ended_at = None;
+        no_manifest.started_at = 100;
+        no_manifest.session = Some(session.clone());
+        no_manifest.sessions = vec![session];
+        no_manifest.capture_closed.insert("session-1".into(), 250);
+        let run = finish_run(no_manifest, 1_000);
+        assert_eq!(run.state, "failed");
+        assert!(!run.finalize_retry_ready);
+
+        // 启动恢复期间隐藏并发重试入口。
+        let mut blocked = RunDraft::new("session:session-1".into());
+        let mut session = recorded_session("pending");
+        session.status = "recording".into();
+        session.ended_at = None;
+        blocked.started_at = 100;
+        blocked.session = Some(session.clone());
+        blocked.sessions = vec![session];
+        blocked.capture_closed.insert("session-1".into(), 250);
+        blocked.finalize_manifest_ready = true;
+        blocked.retry_blocked = true;
+        let run = finish_run(blocked, 1_000);
+        assert!(!run.finalize_retry_ready);
+    }
+
+    #[test]
+    fn same_scene_live_capture_wins_over_old_segment_finalize() {
+        let mut old = recorded_session("pending");
+        old.id = "old".into();
+        old.group_id = Some("group-live".into());
+        old.status = "recording".into();
+        old.ended_at = None;
+        old.post_state = "recording".into();
+        old.started_at = 100;
+        let mut live = recorded_session("pending");
+        live.id = "live".into();
+        live.group_id = Some("group-live".into());
+        live.status = "recording".into();
+        live.ended_at = None;
+        live.post_state = "recording".into();
+        live.quality = Some("超清".into());
+        // 同秒开始，且旧段 id 排序更靠前，仍必须由真实采集快照决定主会话。
+        live.started_at = 200;
+
+        let mut record_task = task("record:live", "record", "running", None);
+        record_task.session_id = Some("live".into());
+        record_task.stage = Some("recording".into());
+        let mut finalize = task("finalize:old", "finalize", "failed", None);
+        finalize.session_id = Some("old".into());
+        finalize.finished_at = Some(180);
+
+        let mut draft = RunDraft::new("session:group-live".into());
+        draft.started_at = 100;
+        draft.session = Some(live.clone());
+        draft.sessions = vec![old, live];
+        draft.record_task = Some(record_task);
+        draft.live_session_id = Some("live".into());
+        draft.live_duration_ms = Some(Some(30_000));
+        draft.capture_closed.insert("old".into(), 150);
+        draft.finalize_tasks = vec![finalize];
+        draft.finalize_manifest_ready = true;
+        let run = finish_run(draft, 400);
+
+        assert_eq!(run.state, "recording");
+        assert_eq!(run.stage, "recording");
+        assert_eq!(run.stages[0].state, "active");
+        assert_eq!(run.duration_ms, 30_000, "旧段不能复用新段的实时进度或叠加");
+        assert_eq!(run.ended_at, None);
+        assert_eq!(run.quality.as_deref(), Some("超清"));
+        assert!(run
+            .tasks
+            .iter()
+            .any(|task| task.id == "record:live" && task.state == "running"));
+
+        // 旧段正在收尾时，真实采集仍优先显示录制中，且不提供并发的收尾重试。
+        let mut old = recorded_session("pending");
+        old.id = "old".into();
+        old.group_id = Some("group-live".into());
+        old.status = "recording".into();
+        old.ended_at = None;
+        old.started_at = 100;
+        let mut live = recorded_session("pending");
+        live.id = "live".into();
+        live.group_id = Some("group-live".into());
+        live.status = "recording".into();
+        live.ended_at = None;
+        live.started_at = 200;
+        let mut record_task = task("record:live", "record", "running", None);
+        record_task.session_id = Some("live".into());
+        record_task.stage = Some("recording".into());
+        let mut finalize = task("finalize:old", "finalize", "running", None);
+        finalize.session_id = Some("old".into());
+        let mut draft = RunDraft::new("session:group-live".into());
+        draft.started_at = 100;
+        draft.session = Some(live.clone());
+        draft.sessions = vec![old, live];
+        draft.record_task = Some(record_task);
+        draft.live_session_id = Some("live".into());
+        draft.live_duration_ms = Some(Some(30_000));
+        draft.capture_closed.insert("old".into(), 150);
+        draft.finalize_tasks = vec![finalize];
+        draft.finalize_manifest_ready = true;
+        let run = finish_run(draft, 400);
+        assert_eq!(run.state, "recording");
+        assert_eq!(run.stage, "recording");
+        assert_eq!(
+            run.stages
+                .iter()
+                .find(|stage| stage.key == "finalize")
+                .unwrap()
+                .state,
+            "active"
+        );
+        assert!(!run.finalize_retry_ready);
+    }
+
+    #[test]
+    fn build_keeps_closed_capture_pending_recovery_separate_from_new_scene() {
+        let root = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(Db::open(Path::new(":memory:")).unwrap());
+        db.exec_batch_for_test(
+            "INSERT INTO room(id,platform,room_key,canonical_url,host_name,title,created_at,updated_at)
+             VALUES ('r','bilibili','1','https://live.bilibili.com/1','host','room',0,0);
+             INSERT INTO record_session(id,room_id,started_at,ended_at,status,file_size,post_state,capture_closed_at)
+             VALUES ('old','r',100,NULL,'recording',0,'recording',150);
+             INSERT INTO record_session(id,room_id,started_at,ended_at,status,file_size,post_state,capture_closed_at)
+             VALUES ('new','r',200,NULL,'recording',0,'recording',NULL);",
+        )
+        .unwrap();
+        let jobs = Jobs::new();
+        jobs.attach_db(db.clone());
+        let recorder = Recorder::new(db.clone(), root.path().to_owned(), None);
+        let center = build(
+            &db,
+            &recorder,
+            &jobs,
+            &Default::default(),
+            Some("ffmpeg"),
+            10,
+        )
+        .unwrap();
+
+        let running = center
+            .running
+            .iter()
+            .find(|run| run.id == "session:new")
+            .expect("新场应保持真实录制任务");
+        assert_eq!(running.state, "recording");
+        let pending = center
+            .history
+            .iter()
+            .find(|run| run.id == "session:old")
+            .expect("安全关闭但未登记的旧行应单独显示待恢复");
+        assert_eq!(pending.state, "failed");
+        assert_eq!(pending.stages[1].state, "failed");
+        assert!(!pending.finalize_retry_ready);
+        assert!(center.running.iter().all(|run| run.id != "session:old"));
     }
 
     fn history_run(id: &str, ended_at: i64) -> RunView {

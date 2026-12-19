@@ -15,21 +15,28 @@ import { useDanmakuPrefs } from "../../lib/danmakuPrefs";
 import { usePlatformImage } from "../../lib/platformImage";
 import { burnOptionsFromSettings } from "../../lib/burnOptions";
 import BurnDialog, { burnBlockKey } from "./BurnDialog";
+import ChatArchive from "./ChatArchive";
+import InlineAlert from "../../components/ui/InlineAlert";
+import { Dialog, DialogContent } from "../../components/arc/dialog/dialog";
 import { FilterChip, PageBody, PageHeader, PageSearch, PageShell, PageToolbar } from "../../components/ui/PageShell";
 import {
   isTauri,
+  mediaChatProtected,
+  mediaClipSummary,
   mediaDeleteGroup,
   mediaDeleteSource,
   mediaDanmaku,
   mediaFiles,
   mediaGroupClips,
   mediaList,
+  mediaOverlap,
   mediaPlay,
   mediaReveal,
   mediaRevealFile,
   mediaRevealSource,
   mediaStop,
   mediaStopVariant,
+  mergePreview,
   onMediaChanged,
   settingsGet,
   onMediaThumb,
@@ -53,12 +60,26 @@ import {
   type RoomRecord,
   type Settings,
 } from "../../lib/ipc";
+import {
+  formatOverlapSeconds,
+  resolveSafeOverlapMs,
+  type ClipFinishedInfo,
+  type ClipWatchUpdate,
+} from "./clipContinuity";
 
 const PAGE_SIZE = 60;
 const VOLUME_KEY = "omnirec.mediaVolume";
 // 回放弹幕按播放位置附近取窗口：长录像的整轨可达几十 MB，不能一次塞进 webview。
 const DANMAKU_WINDOW_MS = 120_000;
 const DANMAKU_MARGIN_MS = 30_000;
+
+let playbackSessionSeq = 0;
+
+/** 每次新片段/新版本/重新打开都换会话标识，供播放器事件与页面状态对账。 */
+function nextPlaybackSessionId(): string {
+  playbackSessionSeq += 1;
+  return "clip-playback-" + playbackSessionSeq;
+}
 
 const FILE_ROLE: Record<string, string> = {
   main: "media.mainFile",
@@ -259,6 +280,202 @@ function DetailAction({
   );
 }
 
+type ClipSummaryInfo = Awaited<ReturnType<typeof mediaClipSummary>>;
+type ClipSummaryState =
+  | { state: "loading" }
+  | { state: "ready"; summary: ClipSummaryInfo }
+  | { state: "failed" };
+type MergePreviewInfo = Awaited<ReturnType<typeof mergePreview>>;
+/** 合并确认框状态：只有需要转码时才会创建；failed 时保留同一框方便重试。 */
+type MergeConfirmState = {
+  groupId: string;
+  sessionIds: string[];
+  preview: MergePreviewInfo;
+  failed: boolean;
+};
+
+/** 手动切到下一段且未跳过重合时的说明；只有后端确认弹幕保护才归因为新弹幕。 */
+type RetainNotice =
+  | { kind: "protected"; prev: number; next: number }
+  | { kind: "unskipped" };
+
+/** 整场时长/去重估计保留到百分之一秒，与单段时长的整秒显示区分开。 */
+function formatDurationFine(ms: number): string {
+  const total = Math.max(0, Math.round(ms / 10));
+  const centis = total % 100;
+  const totalSeconds = Math.floor(total / 100);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const tail = (hours > 0 ? pad(minutes) : String(minutes)) + ":" + pad(seconds) + "." + pad(centis);
+  return hours > 0 ? hours + ":" + tail : tail;
+}
+
+/** 重合秒数最多保留两位小数，去掉多余的 0。 */
+function formatSeconds(ms: number): string {
+  return String(Number((Math.max(0, ms) / 1000).toFixed(2)));
+}
+
+/** 转码成片体积粗估：H.264 按 0.08 bit/像素/帧、30fps，AAC 按 192kbps，仅用于空间提示。 */
+function estimateTranscodeBytes(width: number, height: number, durationMs: number): number {
+  if (!(width > 0 && height > 0 && durationMs > 0)) return 0;
+  const bitsPerSecond = width * height * 30 * 0.08 + 192_000;
+  return Math.ceil((bitsPerSecond * (durationMs / 1000)) / 8);
+}
+
+/** 整场时长检测结果：只在展开整组或打开回放后出现；未显示整组片段时不给估计值。 */
+function DedupHint({
+  group,
+  state,
+  missingClips,
+}: {
+  group: MediaGroup;
+  state: ClipSummaryState;
+  missingClips: number;
+}) {
+  const { t } = useTranslation();
+  if (state.state === "loading") {
+    return <p className="text-meta leading-4 text-faint">{t("media.dedupChecking")}</p>;
+  }
+  if (state.state === "failed") {
+    return <p className="text-meta leading-4 text-faint">{t("media.dedupFailed")}</p>;
+  }
+  const summary = state.summary;
+  if (!summary.complete) {
+    return <p className="text-meta leading-4 text-faint">{t("media.dedupIncomplete")}</p>;
+  }
+  if (missingClips > 0) {
+    return <p className="text-meta leading-4 text-faint">{t("media.dedupNotWhole")}</p>;
+  }
+  if (summary.overlapMs <= 0) {
+    return <p className="text-meta leading-4 text-faint">{t("media.dedupNone")}</p>;
+  }
+  return (
+    <div className="rounded-badge bg-raised/60 px-1.5 py-1 text-meta leading-4">
+      <div className="font-medium text-accent-text">
+        {t("media.dedupEstimate", {
+          duration: formatDurationFine(Math.max(0, group.durationMs - summary.overlapMs)),
+        })}
+      </div>
+      <div className="text-muted">
+        {t("media.dedupDetail", { n: summary.confirmed, seconds: formatSeconds(summary.overlapMs) })}
+      </div>
+    </div>
+  );
+}
+
+/** 浅色弹窗里的规格行，与深色剧院的 DetailRow 区分主题色。 */
+function SpecRow({ label, value, mono }: { label: string; value: ReactNode; mono?: boolean }) {
+  return (
+    <div className="flex items-baseline justify-between gap-3">
+      <dt className="shrink-0 text-faint">{label}</dt>
+      <dd className={cx("min-w-0 break-words text-right text-ink", mono && "font-mono tabular-nums")}>{value}</dd>
+    </div>
+  );
+}
+
+/** 277 合并预检确认框：仅在无法无损拼接（transcode）时弹出，取消不启动转码。 */
+function MergeTranscodeDialog({
+  pending,
+  submitting,
+  onCancel,
+  onConfirm,
+}: {
+  pending: MergeConfirmState | null;
+  submitting: boolean;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const { t } = useTranslation();
+  const preview = pending?.preview;
+  const estimatedBytes = preview
+    ? estimateTranscodeBytes(preview.width, preview.height, preview.durationMs)
+    : 0;
+  const spaceText = preview
+    ? estimatedBytes > 0
+      ? t("media.mergeSpecSpaceValue", {
+          input: formatSize(preview.inputBytes),
+          output: formatSize(estimatedBytes),
+        })
+      : t("media.mergeSpecSpaceUnknown", { input: formatSize(preview.inputBytes) })
+    : "";
+  const archiveText = preview
+    ? preview.archiveBytes > 0
+      ? t("media.mergeSpecArchiveValue", { size: formatSize(preview.archiveBytes) })
+      : preview.legacyClips > 0
+        ? t("media.mergeSpecArchiveLegacyOnly")
+        : t("media.mergeSpecArchiveNone")
+    : "";
+  return (
+    <Dialog
+      open={pending !== null}
+      onOpenChange={(open) => {
+        if (!open) onCancel();
+      }}
+    >
+      <DialogContent
+        title={t("media.mergeTranscodeTitle")}
+        description={t("media.mergeTranscodeDesc")}
+        size="md"
+      >
+        {pending && preview ? (
+          <div className="space-y-3">
+            <dl className="space-y-1.5 rounded-card border border-line bg-raised/50 px-3 py-2.5 text-caption">
+              <SpecRow label={t("media.mergeSpecOutput")} value={t("media.mergeSpecOutputValue")} />
+              <SpecRow
+                label={t("media.mergeSpecResolution")}
+                value={preview.width + " × " + preview.height}
+                mono
+              />
+              <SpecRow label={t("media.mergeSpecFps")} value={t("media.mergeSpecFpsValue")} />
+              <SpecRow label={t("media.mergeSpecDuration")} value={formatDurationFine(preview.durationMs)} mono />
+              {preview.removedMs > 0 ? (
+                <SpecRow
+                  label={t("media.mergeSpecRemoved")}
+                  value={t("media.mergeSpecRemovedValue", { seconds: formatSeconds(preview.removedMs) })}
+                  mono
+                />
+              ) : null}
+              <SpecRow label={t("media.mergeSpecSpace")} value={spaceText} />
+              <SpecRow label={t("media.mergeSpecArchive")} value={archiveText} />
+            </dl>
+            {preview.legacyClips > 0 ? (
+              <p className="break-words text-meta leading-4 text-muted">
+                {t("media.mergeLegacyClips", { n: preview.legacyClips })}
+              </p>
+            ) : null}
+            <p className="text-meta leading-4 text-faint">{t("media.mergeSpecNote")}</p>
+            {preview.retained > 0 && (
+              <p className="text-meta leading-4 text-muted">{t("media.mergeRetained", { n: preview.retained })}</p>
+            )}
+            {pending.failed ? (
+              <InlineAlert tone="error">
+                {t("media.mergeFailed")} · {t("media.mergeUnchanged")}
+              </InlineAlert>
+            ) : null}
+            <InlineAlert tone="info">{t("media.mergeKeepOriginals")}</InlineAlert>
+            <div className="flex justify-end gap-2 pt-1">
+              <Button variant="ghost" onClick={onCancel}>
+                {t(submitting ? "media.mergeBackground" : "media.cancel")}
+              </Button>
+              <Button
+                variant="primary"
+                loading={submitting}
+                loadingLabel={t("media.merging")}
+                disabled={submitting}
+                onClick={onConfirm}
+              >
+                {pending.failed ? t("media.mergeRetry") : t("media.mergeTranscodeConfirm")}
+              </Button>
+            </div>
+          </div>
+        ) : null}
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 function PlatformChip({ platform, dark }: { platform: string; dark?: boolean }) {
   const { t } = useTranslation();
   return (
@@ -338,6 +555,12 @@ export default function RoomRecordingsPage({
     playback: Playback;
     variant: PlaybackVariant;
     startPaused?: boolean;
+    /** 本次回放的稳定标识；同片跨窗 seek 时沿用。 */
+    playbackId: string;
+    /** 成功跳过重合后的提示；切段/切版本/回到开头时清除。 */
+    skipNotice: { skippedMs: number } | null;
+    /** 手动切下一段未能跳过重合时的说明；切段/切版本/回到开头时清除。 */
+    retainNotice: RetainNotice | null;
   } | null>(null);
   const [burnDialogOpen, setBurnDialogOpen] = useState(false);
   const [burnItem, setBurnItem] = useState<MediaItem | null>(null);
@@ -393,6 +616,102 @@ export default function RoomRecordingsPage({
   const mountedRef = useRef(true);
   const playSeqRef = useRef(0);
   const desiredPlayRef = useRef<{ id: string; variant: PlaybackVariant } | null>(null);
+  const finishedWatchRef = useRef<
+    (ClipFinishedInfo & { itemId: string; variant: PlaybackVariant }) | null
+  >(null);
+
+  // 只接受当前播放会话的连续观看事件；旧媒体/旧片段迟到的事件按 playbackId 丢弃。
+  const handleWatchRange = useCallback((update: ClipWatchUpdate) => {
+    const current = playingRef.current;
+    if (!current || update.playbackId !== current.playbackId) return;
+    const finished = finishedWatchRef.current;
+    if (finished && finished.playbackId === update.playbackId && (!update.range || !update.range.completed)) {
+      finishedWatchRef.current = null;
+    }
+  }, []);
+
+  const handleClipFinished = useCallback((info: ClipFinishedInfo) => {
+    const current = playingRef.current;
+    if (!current || info.playbackId !== current.playbackId) return;
+    if (!info.completed || info.tailStartMs === null || info.tailEndMs === null) {
+      if (finishedWatchRef.current?.playbackId === info.playbackId) finishedWatchRef.current = null;
+      return;
+    }
+    finishedWatchRef.current = {
+      ...info,
+      itemId: current.item.id,
+      variant: current.variant,
+    };
+  }, []);
+
+  const handlePlayPositionChange = useCallback((positionMs: number) => {
+    setPlayPosition(positionMs);
+    // 拖回 0 秒即视为从头重看，收起跳过提示；保留提示从 0 秒起播，
+    // 不能因开头的进度回传被清掉，只在显式跳回开头或切段时收起。
+    if (positionMs <= 1) {
+      setPlaying((prev) => (prev?.skipNotice ? { ...prev, skipNotice: null } : prev));
+    }
+  }, []);
+
+  // 新播放会话开始时清掉上一次的完成资格。
+  useEffect(() => {
+    finishedWatchRef.current = null;
+  }, [playing?.playbackId]);
+
+  // 整场交界检测结果按组缓存；只在展开整组或打开回放时请求，不在列表自动触发。
+  const [clipSummaries, setClipSummaries] = useState<Record<string, ClipSummaryState>>({});
+  // 合并预检确认框：仅 transcode 为 true 时出现。
+  const [mergeConfirm, setMergeConfirm] = useState<MergeConfirmState | null>(null);
+  const [mergeSubmitting, setMergeSubmitting] = useState(false);
+  const summarySeqRef = useRef(new Map<string, number>());
+  const mergeSeqRef = useRef(0);
+
+  // 请求整场交界摘要：同一组只认最后一次请求，旧响应或卸载后的响应不得回写。
+  const requestClipSummary = useCallback((groupId: string) => {
+    if (!isTauri()) return;
+    const seq = (summarySeqRef.current.get(groupId) ?? 0) + 1;
+    summarySeqRef.current.set(groupId, seq);
+    setClipSummaries((prev) =>
+      prev[groupId]?.state === "ready" ? prev : { ...prev, [groupId]: { state: "loading" } },
+    );
+    void mediaClipSummary(groupId)
+      .then((summary) => {
+        if (!mountedRef.current || summarySeqRef.current.get(groupId) !== seq) return;
+        setClipSummaries((prev) => ({ ...prev, [groupId]: { state: "ready", summary } }));
+      })
+      .catch(() => {
+        if (!mountedRef.current || summarySeqRef.current.get(groupId) !== seq) return;
+        setClipSummaries((prev) => ({ ...prev, [groupId]: { state: "failed" } }));
+      });
+  }, []);
+
+  // 组被删除、合并或换房间后让旧摘要失效，在途请求返回时会被序号挡住。
+  const forgetSummary = useCallback((groupId: string) => {
+    summarySeqRef.current.set(groupId, (summarySeqRef.current.get(groupId) ?? 0) + 1);
+    setClipSummaries((prev) => {
+      if (!(groupId in prev)) return prev;
+      const next = { ...prev };
+      delete next[groupId];
+      return next;
+    });
+  }, []);
+
+  // 打开回放（含切到另一场）时按需检测该场交界；列表加载、翻页不触发。
+  useEffect(() => {
+    if (!playingGroupId) return;
+    const item = playingRef.current?.item;
+    const multi = (item?.clipCount ?? 1) > 1 || Boolean(item?.groupId && item.groupId !== item.id);
+    if (multi) requestClipSummary(playingGroupId);
+  }, [playingGroupId, requestClipSummary]);
+
+  // 换直播间时丢弃上一房间的摘要与确认框，并让在途结果失效。
+  useEffect(() => {
+    summarySeqRef.current.clear();
+    mergeSeqRef.current += 1;
+    setClipSummaries((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+    setMergeConfirm(null);
+    setMergeSubmitting(false);
+  }, [hostId]);
 
   // 剧院是覆盖层，打开后把焦点收进来并启用焦点陷阱；否则空格或 Tab 会落到背景页面。
   const theaterOpen = Boolean(playing);
@@ -644,13 +963,15 @@ export default function RoomRecordingsPage({
           for (const clip of withThumbs) byId.set(clip.id, clip);
           return Array.from(byId.values());
         });
+        // 组展开后补齐全组，按需请求整场交界摘要。
+        requestClipSummary(group.id);
       } catch (err) {
         notify.error(err);
       } finally {
         setGroupLoading((current) => current === group.id ? null : current);
       }
     },
-    [filtered, notify],
+    [filtered, notify, requestClipSummary],
   );
 
   useEffect(() => {
@@ -814,6 +1135,20 @@ export default function RoomRecordingsPage({
   };
   const prevClip = stepClip(-1);
   const nextClip = stepClip(1);
+  // 中间缺文件时 stepClip 会跳段；非紧邻片段不允许继承跳过资格。
+  const nextClipIsDirect = Boolean(
+    nextClip &&
+      playGroup &&
+      playClipIndex >= 0 &&
+      playGroup.clips[playClipIndex + 1]?.id === nextClip.id,
+  );
+  // 只有同组多段原片才提供「整场」汇总；合并成片与单段录像只展示自身的归档。
+  const playingCanWhole = Boolean(
+    playing &&
+      ((playing.item.clipCount ?? 1) > 1 ||
+        Boolean(playing.item.groupId && playing.item.groupId !== playing.item.id) ||
+        (playGroup?.clips.length ?? 0) > 1),
+  );
 
   // 删除整场是两步确认：换片段/关播放器后必须重新确认，避免误删。
   useEffect(() => {
@@ -869,6 +1204,7 @@ export default function RoomRecordingsPage({
     const current = playing;
     playSeqRef.current += 1;
     desiredPlayRef.current = null;
+    finishedWatchRef.current = null;
     setPlaying(null);
     setConfirmSourceDelete(false);
     if (current) await stopPlayback(current.item.id);
@@ -929,6 +1265,7 @@ export default function RoomRecordingsPage({
     }
     if (playing) {
       const previous = playing.item.id;
+      finishedWatchRef.current = null;
       setPlaying(null);
       await stopPlayback(previous);
     }
@@ -950,7 +1287,15 @@ export default function RoomRecordingsPage({
           ),
         );
       }
-      setPlaying({ item: syncedItem, playback, variant });
+      finishedWatchRef.current = null;
+      setPlaying({
+        item: syncedItem,
+        playback,
+        variant,
+        playbackId: nextPlaybackSessionId(),
+        skipNotice: null,
+        retainNotice: null,
+      });
     } catch (err) {
       // 已被后续点击取代的旧 mediaPlay 失败只静默丢弃，不弹错误也不改写当前播放态。
       if (seq === playSeqRef.current) {
@@ -964,30 +1309,125 @@ export default function RoomRecordingsPage({
 
   // 剧院上/下一段：不先 setPlaying(null)。保持播放器与 theaterGroup 挂载，
   // 新一段准备好后再替换，避免中间闪空、二次拉库和“点到缺文件片段就关播放”。
-  const switchClip = async (item: MediaItem) => {
+  // 只有显式标为 allowOverlap 的手动相邻下一段，才消费已看完的连续尾部范围。
+  const switchClip = async (item: MediaItem, options?: { allowOverlap?: boolean; manualNext?: boolean }) => {
     if (theaterWriteRef.current) return;
-    if (!playing || playing.item.id === item.id) {
+    const previous = playingRef.current;
+    if (!previous || previous.item.id === item.id) {
       await openPlay(item, variantForClip(item));
       return;
     }
-    const previous = playing.item.id;
+    const previousId = previous.item.id;
     const prevDesired = desiredPlayRef.current;
     const variant = variantForClip(item);
+    const adjacent =
+      Boolean(options?.allowOverlap) &&
+      item.clipIndex === previous.item.clipIndex + 1 &&
+      (item.groupId || item.id) === (previous.item.groupId || previous.item.id);
+    const finished = finishedWatchRef.current;
+    const canUseFinished =
+      adjacent &&
+      finished !== null &&
+      finished.completed &&
+      finished.playbackId === previous.playbackId &&
+      finished.itemId === previousId &&
+      finished.variant === previous.variant;
+    const watched =
+      canUseFinished && finished && finished.tailStartMs !== null && finished.tailEndMs !== null
+        ? {
+            playbackId: finished.playbackId,
+            durationMs: finished.durationMs,
+            tailStartMs: finished.tailStartMs,
+            tailEndMs: finished.tailEndMs,
+          }
+        : null;
     setPlayBusy(item.id);
     setConfirmSourceDelete(false);
     const seq = ++playSeqRef.current;
     desiredPlayRef.current = { id: item.id, variant };
     try {
-      const playback = await requestPlayback(item.id, null, variant);
-      if (!acceptPlayback(item, variant, seq)) return;
+      let skipMs = 0;
+      let overlapZero = false;
+      if (watched) {
+        try {
+          const candidate = await mediaOverlap(previousId, item.id, previous.variant, variant);
+          if (seq !== playSeqRef.current || !mountedRef.current) return;
+          overlapZero = !(candidate > 0);
+          // 等待后端确认期间若用户回拖、重播或换段，旧资格立即作废。
+          const still = finishedWatchRef.current;
+          if (
+            still &&
+            still.playbackId === watched.playbackId &&
+            still.itemId === previousId &&
+            still.variant === previous.variant &&
+            still.tailStartMs === watched.tailStartMs &&
+            still.tailEndMs === watched.tailEndMs
+          ) {
+            skipMs = resolveSafeOverlapMs(candidate, watched, item.durationMs);
+          }
+        } catch {
+          // 确认失败按无重合处理，从下一段开头播放。
+          skipMs = 0;
+        }
+        if (seq !== playSeqRef.current || !mountedRef.current) return;
+      }
+
+      let retainNotice: RetainNotice | null = null;
+      // 只有正常看完、主动点下一段、切主文件且重合未被跳过（mediaOverlap=0）时，
+      // 才询问后端该交界是否因弹幕保护而保留；整场有确认重合时也不自行归因为弹幕。
+      if (
+        watched &&
+        finished &&
+        finishedWatchRef.current === finished &&
+        options?.manualNext &&
+        variant === "main" &&
+        skipMs === 0 &&
+        overlapZero
+      ) {
+        const groupId = previous.item.groupId || previous.item.id;
+        const summaryState = clipSummaries[groupId];
+        if (summaryState && summaryState.state === "ready" && summaryState.summary.confirmed > 0) {
+          const protectedBoundary = await mediaChatProtected(previousId, item.id).catch(() => false);
+          if (seq !== playSeqRef.current || !mountedRef.current) return;
+          if (finishedWatchRef.current === finished) {
+            retainNotice = protectedBoundary
+              ? { kind: "protected", prev: previous.item.clipIndex + 1, next: item.clipIndex + 1 }
+              : { kind: "unskipped" };
+          }
+        }
+      }
+
+      let playback: Playback | null = null;
+      let appliedSkipMs = 0;
+      if (skipMs > 0) {
+        try {
+          playback = await requestPlayback(item.id, skipMs, variant);
+        } catch {
+          // 指定位置打不开时退回从头请求；旧播放页在新请求成功前保持不动。
+          playback = null;
+        }
+        if (playback && !acceptPlayback(item, variant, seq)) return;
+        if (seq !== playSeqRef.current || !mountedRef.current) return;
+        if (playback && Math.abs(playback.startMs + playback.offsetMs - skipMs) <= 1 &&
+            finishedWatchRef.current === finished && playback.durationMs > skipMs) {
+          appliedSkipMs = skipMs;
+        } else {
+          playback = null;
+        }
+      }
+      if (!playback) {
+        playback = await requestPlayback(item.id, null, variant);
+        if (!acceptPlayback(item, variant, seq)) return;
+      }
+      const resolved: Playback = playback;
       const syncedItem =
-        variant === "main" && playback.durationMs > 0 && playback.durationMs !== item.durationMs
-          ? { ...item, durationMs: playback.durationMs }
+        variant === "main" && resolved.durationMs > 0 && resolved.durationMs !== item.durationMs
+          ? { ...item, durationMs: resolved.durationMs }
           : item;
       if (syncedItem !== item) {
         setItems((prev) =>
           prev.map((entry) =>
-            entry.id === item.id ? { ...entry, durationMs: playback.durationMs } : entry,
+            entry.id === item.id ? { ...entry, durationMs: resolved.durationMs } : entry,
           ),
         );
         setTheaterGroup((prev) =>
@@ -995,14 +1435,22 @@ export default function RoomRecordingsPage({
             ? {
                 ...prev,
                 clips: prev.clips.map((clip) =>
-                  clip.id === item.id ? { ...clip, durationMs: playback.durationMs } : clip,
+                  clip.id === item.id ? { ...clip, durationMs: resolved.durationMs } : clip,
                 ),
               }
             : prev,
         );
       }
-      setPlaying({ item: syncedItem, playback, variant });
-      await mediaStop(previous).catch(() => undefined);
+      finishedWatchRef.current = null;
+      setPlaying({
+        item: syncedItem,
+        playback: resolved,
+        variant,
+        playbackId: nextPlaybackSessionId(),
+        skipNotice: appliedSkipMs > 0 ? { skippedMs: appliedSkipMs } : null,
+        retainNotice: appliedSkipMs > 0 ? null : retainNotice,
+      });
+      await mediaStop(previousId).catch(() => undefined);
     } catch (err) {
       if (seq === playSeqRef.current) {
         desiredPlayRef.current = prevDesired;
@@ -1029,7 +1477,16 @@ export default function RoomRecordingsPage({
     try {
       const playback = await requestPlayback(item.id, Math.round(positionMs), variant);
       if (!acceptPlayback(item, variant, seq)) return;
-      setPlaying({ item, playback, variant, startPaused });
+      finishedWatchRef.current = null;
+      setPlaying({
+        item,
+        playback,
+        variant,
+        startPaused,
+        playbackId: nextPlaybackSessionId(),
+        skipNotice: null,
+        retainNotice: null,
+      });
       await mediaStopVariant(item.id, previousVariant).catch(() => undefined);
     } catch (err) {
       if (seq === playSeqRef.current) {
@@ -1073,9 +1530,14 @@ export default function RoomRecordingsPage({
   ) => {
     if (theaterWriteRef.current) return;
     const seq = ++playSeqRef.current;
+    const current = playingRef.current;
+    // 跨窗手拖/从头重看都会打断上一次“已看完”资格；同片跨窗续播沿用 playbackId 与提示。
+    finishedWatchRef.current = null;
     try {
-      const variant = playing?.variant ?? "main";
+      const variant = current?.variant ?? "main";
       const startPaused = options?.startPaused ?? !videoPlayingRef.current;
+      const sameSession = current?.item.id === item.id && current.variant === variant;
+      const playbackId = sameSession ? current.playbackId : nextPlaybackSessionId();
       desiredPlayRef.current = { id: item.id, variant };
       // IPC 的 positionMs 是 i64；播放器上报的是毫秒浮点数，直接传会被拒绝。
       const playback = await requestPlayback(item.id, Math.round(positionMs), variant);
@@ -1083,10 +1545,27 @@ export default function RoomRecordingsPage({
       // 跨窗 seek 到新窗口起点（如 0ms）时新窗口可能不触发 onSeeked，
       // 必须在提交时立刻推进 seekRevision，让弹幕清屏并重建游标。
       setSeekRevision((value) => value + 1);
-      setPlaying({ item, playback, variant, startPaused });
+      setPlaying((prev) => {
+        const keepSession = Boolean(prev && prev.item.id === item.id && prev.variant === variant);
+        return {
+          item,
+          playback,
+          variant,
+          startPaused,
+          playbackId: keepSession && prev ? prev.playbackId : playbackId,
+          skipNotice: keepSession && prev && positionMs > 1 ? prev.skipNotice : null,
+          retainNotice: keepSession && prev && positionMs > 1 ? prev.retainNotice : null,
+        };
+      });
     } catch (err) {
       if (seq === playSeqRef.current) notify.error(err, t("media.playFailed"));
     }
+  };
+
+  const replaySkippedFromStart = async () => {
+    const current = playingRef.current;
+    if (!current || theaterWriteRef.current) return;
+    await seekTo(current.item, 0, { startPaused: false });
   };
 
   /** 再次烧录时如果正在看旧烧录版，需要停旧 HLS 并按当前位置打开新产物。 */
@@ -1100,10 +1579,14 @@ export default function RoomRecordingsPage({
       if (!mountedRef.current) return false;
       const playback = await requestPlayback(item.id, Math.round(positionMs), "burn");
       if (!acceptPlayback(item, "burn", seq)) return true;
+      finishedWatchRef.current = null;
       setPlaying((prev) => ({
         item: prev && prev.item.id === item.id ? { ...prev.item, ...item } : item,
         playback,
         variant: "burn",
+        playbackId: nextPlaybackSessionId(),
+        skipNotice: null,
+        retainNotice: null,
       }));
       return true;
     } catch (err) {
@@ -1122,6 +1605,7 @@ export default function RoomRecordingsPage({
       if (playingRef.current) {
         playSeqRef.current += 1;
         desiredPlayRef.current = null;
+        finishedWatchRef.current = null;
         void mediaStop(playingRef.current.item.id).catch(() => undefined);
         setPlaying(null);
         setConfirmSourceDelete(false);
@@ -1221,7 +1705,16 @@ export default function RoomRecordingsPage({
             desiredPlayRef.current = { id: fresh.id, variant };
             const playback = await requestPlayback(fresh.id, position, variant);
             if (acceptPlayback(fresh, variant, seq)) {
-              setPlaying({ item: fresh, playback, variant, startPaused });
+              finishedWatchRef.current = null;
+              setPlaying({
+                item: fresh,
+                playback,
+                variant,
+                startPaused,
+                playbackId: nextPlaybackSessionId(),
+                skipNotice: null,
+                retainNotice: null,
+              });
             }
           }
         }
@@ -1370,6 +1863,8 @@ export default function RoomRecordingsPage({
       }
       await mediaDeleteGroup(groupId, deleteFile);
       expandedGroupIdsRef.current.delete(groupId);
+      forgetSummary(groupId);
+      setMergeConfirm((prev) => (prev?.groupId === groupId ? null : prev));
       notify.success(t("media.deletedBatch", { n: clips.length || item.clipCount || 1 }));
       await loadFiles(0, { silent: true, keepDepth: true });
     } catch (err) {
@@ -1381,43 +1876,123 @@ export default function RoomRecordingsPage({
     }
   };
 
-  // 单场多段合并：把这一场的片段交给后端合并成一个文件，不再需要底部批量条。
+  // 补齐全组并按实际片序排序后预检：列表按片段分页，不能只拿当前页的几段去合并。
+  const prepareMerge = async (groupId: string) => {
+    const fetched = await mediaGroupClips(groupId);
+    const ordered = [...fetched].sort(
+      (a, b) => a.clipIndex - b.clipIndex || a.startedAt - b.startedAt,
+    );
+    if (ordered.length < 2 || ordered.some((clip, i) => clip.clipIndex !== i || !clip.hasFile || (clip.clipCount ?? 0) > ordered.length)) return null;
+    const sessionIds = ordered.map((clip) => clip.id);
+    const preview = await mergePreview(sessionIds);
+    return { sessionIds, preview };
+  };
+
+  // 真正调用合并：去重说明属于主结果，弹幕/字幕警告仍单独归类，避免去重提示被误报成弹幕失败。
+  const executeMerge = async (groupId: string, sessionIds: string[], token?: string) => {
+    const result = await sessionsMerge(sessionIds, token);
+    if (!mountedRef.current) return;
+    const size = formatSize(result.size);
+    const base = result.shortfallMs != null
+      ? t("media.mergeDoneShort", {
+          size,
+          seconds: Math.max(1, Math.round(result.shortfallMs / 1000)),
+        })
+      : t("media.mergeDone", { size });
+    // 去重说明、独立原始弹幕副本等成功提示都由后端随结果返回，前端不自行编写。
+    const notes = [result.overlapMessage, result.message]
+      .map((line) => line?.trim())
+      .filter((line): line is string => Boolean(line));
+    const done = notes.length > 0 ? base + " " + notes.join(" ") : base;
+    if (result.warning) {
+      notify.warning(done + " · " + t("media.mergeChatWarning"), result.warning);
+    } else {
+      notify.success(done);
+    }
+    expandedGroupIdsRef.current.delete(groupId);
+    forgetSummary(groupId);
+    await loadFiles(0, { silent: true, keepDepth: true });
+  };
+
+  // 合并本场：预检返回 transcode 才弹确认框；无损路径直接合并。
   const mergeGroup = async (group: MediaGroup) => {
-    if (busy) return;
+    if (busy || mergeSubmitting) return;
+    const seq = ++mergeSeqRef.current;
     setBusy("merge:" + group.id);
     try {
-      // 列表按片段分页，一场可能只加载了一部分；先补齐整组再合并，
-      // 否则只合并当前页的几段，成品会缺中间片段（文档 196-06）。
-      const clips =
-        group.clips.length < group.clipCount
-          ? await mediaGroupClips(group.id)
-          : group.clips;
-      const ordered = [...clips].sort(
-        (a, b) => a.clipIndex - b.clipIndex || a.startedAt - b.startedAt,
-      );
-      if (ordered.length < 2) {
+      const plan = await prepareMerge(group.id);
+      if (seq !== mergeSeqRef.current || !mountedRef.current) return;
+      if (!plan) {
         notify.error(t("media.mergeFailed"));
         return;
       }
-      const result = await sessionsMerge(ordered.map((clip) => clip.id));
-      const size = formatSize(result.size);
-      const completed = result.shortfallMs != null
-        ? t("media.mergeDoneShort", {
-            size,
-            seconds: Math.max(1, Math.round(result.shortfallMs / 1000)),
-          })
-        : t("media.mergeDone", { size });
-      if (result.warning) {
-        notify.warning(completed + " · " + t("media.mergeChatWarning"), result.warning);
-      } else {
-        notify.success(completed);
+      if (plan.preview.transcode) {
+        setMergeConfirm({ groupId: group.id, sessionIds: plan.sessionIds, preview: plan.preview, failed: false });
+        return;
       }
-      expandedGroupIdsRef.current.delete(group.id);
-      await loadFiles(0, { silent: true, keepDepth: true });
+      await executeMerge(group.id, plan.sessionIds, plan.preview.token);
     } catch (err) {
+      if (seq === mergeSeqRef.current && mountedRef.current) notify.error(err, t("media.mergeFailed"));
+    } finally {
+      setBusy((current) => (current === "merge:" + group.id ? null : current));
+    }
+  };
+
+  // 确认前取消不生成成片，提交后可收起弹窗并在任务中心取消。
+  const cancelMergeConfirm = () => {
+    setMergeConfirm(null);
+  };
+
+  // 用户确认转码：携带预检 token 执行；失败时保留确认框，原片未改，可重试或取消。
+  const confirmMerge = async () => {
+    const pending = mergeConfirm;
+    if (!pending || mergeSubmitting || busy) return;
+    setMergeSubmitting(true);
+    setMergeConfirm((prev) => (prev ? { ...prev, failed: false } : prev));
+    setBusy("merge:" + pending.groupId);
+    try {
+      await executeMerge(pending.groupId, pending.sessionIds, pending.preview.token);
+      if (mountedRef.current) setMergeConfirm(null);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setMergeConfirm((prev) => (prev ? { ...prev, failed: true } : prev));
       notify.error(err, t("media.mergeFailed"));
     } finally {
-      setBusy(null);
+      setMergeSubmitting(false);
+      setBusy((current) => (current === "merge:" + pending.groupId ? null : current));
+    }
+  };
+
+  // 失败后重试：重新补齐全组并预检，不复用可能已失效的 token；规格变化时留在确认框再次确认。
+  const retryMerge = async () => {
+    const pending = mergeConfirm;
+    if (!pending || mergeSubmitting || busy) return;
+    const seq = ++mergeSeqRef.current;
+    setMergeSubmitting(true);
+    setMergeConfirm((prev) => (prev ? { ...prev, failed: false } : prev));
+    setBusy("merge:" + pending.groupId);
+    try {
+      const plan = await prepareMerge(pending.groupId);
+      if (seq !== mergeSeqRef.current || !mountedRef.current) return;
+      if (!plan) {
+        setMergeConfirm((prev) => (prev ? { ...prev, failed: true } : prev));
+        notify.error(t("media.mergeFailed"));
+        return;
+      }
+      const samePlan = plan.preview.token === pending.preview.token;
+      if (plan.preview.transcode && !samePlan) {
+        setMergeConfirm({ groupId: pending.groupId, sessionIds: plan.sessionIds, preview: plan.preview, failed: false });
+        return;
+      }
+      await executeMerge(pending.groupId, plan.sessionIds, plan.preview.token);
+      if (mountedRef.current) setMergeConfirm(null);
+    } catch (err) {
+      if (seq !== mergeSeqRef.current || !mountedRef.current) return;
+      setMergeConfirm((prev) => (prev ? { ...prev, failed: true } : prev));
+      notify.error(err, t("media.mergeFailed"));
+    } finally {
+      setMergeSubmitting(false);
+      setBusy((current) => (current === "merge:" + pending.groupId ? null : current));
     }
   };
 
@@ -1570,6 +2145,7 @@ export default function RoomRecordingsPage({
               const burnRetryable = Boolean(burnRetryClip);
               const groupHasBurn = group.clips.some((clip) => clip.hasBurn);
               const missingClips = Math.max(0, group.clipCount - group.clips.length);
+              const summaryState = clipSummaries[group.id];
               return (
                 <article
                   key={group.id}
@@ -1742,13 +2318,16 @@ export default function RoomRecordingsPage({
                         ) : null}
                       </div>
                     ) : null}
+                    {group.clipCount > 1 && summaryState ? (
+                      <DedupHint group={group} state={summaryState} missingClips={missingClips} />
+                    ) : null}
                     {group.clipCount > 1 ? (
                       <Button
                         size="sm"
                         variant="secondary"
                         loading={busy === "merge:" + group.id}
                         loadingLabel={t("media.merging")}
-                        disabled={!!busy}
+                        disabled={!!busy || mergeSubmitting}
                         onClick={() => void mergeGroup(group)}
                         className="mt-1 w-full justify-center"
                       >
@@ -1866,7 +2445,10 @@ export default function RoomRecordingsPage({
                       <button
                         type="button"
                         disabled={!nextClip}
-                        onClick={() => nextClip && void switchClip(nextClip)}
+                        onClick={() =>
+                          nextClip &&
+                          void switchClip(nextClip, { allowOverlap: nextClipIsDirect, manualNext: true })
+                        }
                         title={t("media.clipIndex", { n: nextClip ? nextClip.clipIndex + 1 : playGroup.clips.length })}
                         aria-label={t("media.clipIndex", { n: nextClip ? nextClip.clipIndex + 1 : playGroup.clips.length })}
                         className="focus-ring flex h-full w-7 items-center justify-center rounded-r-card text-white/70 transition-colors hover:bg-white/10 hover:text-white disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent"
@@ -1917,6 +2499,39 @@ export default function RoomRecordingsPage({
 
               <div className="flex min-h-0 flex-1">
                 <div className="relative min-w-0 flex-1 bg-black">
+                  {playing.skipNotice || playing.retainNotice ? (
+                    <div
+                      role="status"
+                      className="absolute left-3 top-3 z-20 flex max-w-[calc(100%_-_1.5rem)] flex-wrap items-center gap-x-2 gap-y-1 rounded-badge border border-white/10 bg-black/70 px-3 py-1.5 text-caption leading-5 text-white/85 shadow-[var(--shadow-media)] backdrop-blur-sm"
+                    >
+                      {playing.skipNotice ? (
+                        <>
+                          <span>
+                            {t("media.overlapSkipped", {
+                              seconds: formatOverlapSeconds(playing.skipNotice.skippedMs),
+                            })}
+                          </span>
+                          <span aria-hidden className="text-white/35">·</span>
+                          <button
+                            type="button"
+                            onClick={() => void replaySkippedFromStart()}
+                            className="focus-ring rounded-badge font-medium text-accent-text transition-colors hover:text-white hover:underline"
+                          >
+                            {t("media.overlapReplay")}
+                          </button>
+                        </>
+                      ) : playing.retainNotice?.kind === "protected" ? (
+                        <span className="min-w-0 break-words">
+                          {t("media.overlapProtected", {
+                            prev: playing.retainNotice.prev,
+                            next: playing.retainNotice.next,
+                          })}
+                        </span>
+                      ) : playing.retainNotice ? (
+                        <span className="min-w-0 break-words">{t("media.overlapNotSkipped")}</span>
+                      ) : null}
+                    </div>
+                  ) : null}
                   {playbackSuspended ? (
                     <div role="status" className="absolute inset-0 grid place-items-center text-body text-white/70">
                       {t("media.processing")}
@@ -1924,6 +2539,9 @@ export default function RoomRecordingsPage({
                   ) : (
                     <Player
                       url={playing.playback.url}
+                      key={playing.playbackId}
+                      playbackId={playing.playbackId}
+                      watchedPrefixMs={playing.skipNotice?.skippedMs}
                       volume={volume}
                       onVolumeChange={changeVolume}
                       onFatal={(detail) => notify.error(detail, t("media.playFailed"))}
@@ -1934,9 +2552,11 @@ export default function RoomRecordingsPage({
                       seekRevision={seekRevision}
                       startPaused={playing.startPaused}
                       onSeek={(positionMs, options) => void seekTo(playing.item, positionMs, options)}
-                      onPositionChange={setPlayPosition}
+                      onPositionChange={handlePlayPositionChange}
                       onPlayingChange={setVideoPlaying}
                       onSeeked={() => setSeekRevision((value) => value + 1)}
+                      onWatchRange={handleWatchRange}
+                      onClipFinished={handleClipFinished}
                       hotkeys
                       danmakuEnabled={
                         !burnedVariant &&
@@ -2141,12 +2761,12 @@ export default function RoomRecordingsPage({
                       </div>
                     </section>
 
-                    {playing.item.danmakuPath ? (
-                      <section className="border-b border-white/10 px-4 py-3.5">
-                        <div className="flex items-baseline justify-between gap-2">
-                          <h3 className="text-micro font-semibold uppercase tracking-[0.14em] text-white/35">
-                            {t("media.danmakuTrack")}
-                          </h3>
+                    <section className="border-b border-white/10 px-4 py-3.5">
+                      <div className="flex items-baseline justify-between gap-2">
+                        <h3 className="text-micro font-semibold uppercase tracking-[0.14em] text-white/35">
+                          {t("media.danmakuTrack")}
+                        </h3>
+                        {playing.item.danmakuPath || danmakuLoading ? (
                           <span className="font-mono text-meta tabular-nums text-white/30">
                             {danmakuLoading
                               ? t("media.danmakuLoading")
@@ -2156,7 +2776,9 @@ export default function RoomRecordingsPage({
                                   ? t("media.danmakuTrackCount", { n: danmakuTrack.length })
                                   : t("media.danmakuEmpty")}
                           </span>
-                        </div>
+                        ) : null}
+                      </div>
+                      {playing.item.danmakuPath ? (
                         <button
                           type="button"
                           onClick={() =>
@@ -2172,13 +2794,18 @@ export default function RoomRecordingsPage({
                             {baseName(playing.item.danmakuPath)}
                           </span>
                         </button>
-                        {burnedVariant ? (
-                          <p className="mt-2 text-meta leading-4 text-white/35">
-                            {t("media.danmakuBurned")}
-                          </p>
-                        ) : null}
-                      </section>
-                    ) : null}
+                      ) : null}
+                      {burnedVariant ? (
+                        <p className="mt-2 text-meta leading-4 text-white/35">
+                          {t("media.danmakuBurned")}
+                        </p>
+                      ) : null}
+                      <ChatArchive
+                        key={playing.item.id}
+                        sessionId={playing.item.id}
+                        canWhole={playingCanWhole}
+                      />
+                    </section>
 
                     <section className="px-4 py-3.5">
                       <h3 className="text-micro font-semibold uppercase tracking-[0.14em] text-white/35">
@@ -2285,6 +2912,13 @@ export default function RoomRecordingsPage({
             document.body,
           )
         : null}
+
+      <MergeTranscodeDialog
+        pending={mergeConfirm}
+        submitting={mergeSubmitting}
+        onCancel={cancelMergeConfirm}
+        onConfirm={() => void (mergeConfirm?.failed ? retryMerge() : confirmMerge())}
+      />
 
       <BurnDialog
         open={burnDialogOpen}

@@ -15,7 +15,7 @@ use std::process::Stdio;
 use crate::ffmpeg;
 
 mod splice;
-pub(crate) use splice::Prepared;
+pub(crate) use splice::{whole_part_playable, Prepared};
 
 /// 单片时长：1080p 约 250 MB，崩溃最多丢 5 分钟。
 pub const SEGMENT_SECONDS: u32 = 300;

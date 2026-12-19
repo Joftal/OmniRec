@@ -50,3 +50,21 @@ export function codecLabel(codec: string | null | undefined): string {
   if (codec === "h264") return "H.264";
   return codec ? codec.toUpperCase() : "";
 }
+
+/** 录制菜单与实际编码展示使用 H.264 / H.265 的直白写法。 */
+export function recordingCodecLabel(codec: string | null | undefined): string {
+  if (codec === "h264") return "H.264";
+  if (codec === "h265") return "H.265";
+  if (codec === "av1") return "AV1";
+  return codec ? codec.toUpperCase() : "";
+}
+
+/** 源流格式短码（与成片扩展名无关）。 */
+export function sourceFormatLabel(format: string | null | undefined): string {
+  if (format === "flv") return "FLV";
+  if (format === "hls") return "HLS";
+  if (format === "ts") return "TS";
+  if (format === "dash") return "DASH";
+  if (format === "audio") return "AUDIO";
+  return format ? format.toUpperCase() : "";
+}

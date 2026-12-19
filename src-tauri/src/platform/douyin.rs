@@ -485,9 +485,10 @@ impl PlatformAdapter for DouyinAdapter {
         }
 
         let qualities = collect_qualities(stream);
-        let groups = groups_for_quality(&qualities, qn);
+        let groups =
+            groups_for_quality_with(&qualities, qn, crate::platform::recording_selection());
         if groups.is_empty() {
-            return Err(PlatformError::NotLive);
+            return Err(empty_groups_error(&payload));
         }
         Ok(StreamPlan {
             groups,
@@ -568,9 +569,9 @@ impl Image {
 #[derive(Debug, Deserialize, Default)]
 struct StreamUrl {
     #[serde(default)]
-    flv_pull_url: BTreeMap<String, String>,
+    flv_pull_url: Option<BTreeMap<String, String>>,
     #[serde(default)]
-    hls_pull_url_map: BTreeMap<String, String>,
+    hls_pull_url_map: Option<BTreeMap<String, String>>,
     #[serde(default)]
     resolution_name: BTreeMap<String, String>,
     #[serde(default)]
@@ -862,12 +863,21 @@ pub fn qn_for_key(key: &str) -> u32 {
     }
 }
 
-/// 平台新增未知 key 时给一个稳定的 2000..9999 qn，避免直接丢档。
+/// 平台新增未知 key 的稳定 qn 空间：远离 0/40000 和已知档位，也避开虎牙
+/// 100000+码率的小号段，使用接近完整的 32 位 FNV1a 结果降低碰撞概率。
+const UNKNOWN_QN_BASE: u32 = 200_000;
+const UNKNOWN_QN_SPAN: u32 = 1_000_000_000;
+
+/// 平台新增未知 key 时给一个稳定且可区分的大号段 qn，避免直接丢档或旧模 7000 碰撞。
 fn synthetic_qn(key: &str) -> u32 {
     let hash = key.bytes().fold(2_166_136_261u32, |hash, byte| {
         (hash ^ u32::from(byte)).wrapping_mul(16_777_619)
     });
-    2000 + hash % 7000
+    UNKNOWN_QN_BASE + hash % UNKNOWN_QN_SPAN
+}
+
+fn is_reserved_quality_qn(qn: u32) -> bool {
+    matches!(qn, 0 | 79 | 80 | 150 | 250 | 400 | 10_000 | 40_000)
 }
 
 fn name_for_key(key: &str) -> &'static str {
@@ -985,18 +995,19 @@ fn collect_qualities(stream: &StreamUrl) -> Vec<Quality> {
 
     if qualities.is_empty() {
         // 老接口形态：同时遍历 flv_pull_url 与 hls_pull_url_map，避免仅 HLS 房间被误判离线。
-        let mut keys: std::collections::BTreeSet<String> =
-            stream.flv_pull_url.keys().cloned().collect();
-        keys.extend(stream.hls_pull_url_map.keys().cloned());
+        let flv_map = stream.flv_pull_url.as_ref();
+        let hls_map = stream.hls_pull_url_map.as_ref();
+        let mut keys: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for map in [flv_map, hls_map].into_iter().flatten() {
+            keys.extend(map.keys().cloned());
+        }
         for key in keys {
-            let flv = stream
-                .flv_pull_url
-                .get(&key)
+            let flv = flv_map
+                .and_then(|map| map.get(&key))
                 .cloned()
                 .filter(|url| !url.trim().is_empty());
-            let hls = stream
-                .hls_pull_url_map
-                .get(&key)
+            let hls = hls_map
+                .and_then(|map| map.get(&key))
                 .cloned()
                 .filter(|url| !url.trim().is_empty());
             if flv.is_none() && hls.is_none() {
@@ -1022,19 +1033,86 @@ fn collect_qualities(stream: &StreamUrl) -> Vec<Quality> {
         }
     }
 
+    ensure_unique_quality_qns(&mut qualities);
+    let max_known_bitrate = qualities
+        .iter()
+        .filter(|quality| known_quality_rank(quality.qn).is_some())
+        .map(|quality| quality.bitrate_kbps)
+        .max()
+        .unwrap_or(0);
     qualities.sort_by(|left, right| {
-        known_quality_rank(right.qn)
-            .unwrap_or(0)
-            .cmp(&known_quality_rank(left.qn).unwrap_or(0))
+        let left_rank = known_quality_rank(left.qn).unwrap_or({
+            if max_known_bitrate > 0 && left.bitrate_kbps > max_known_bitrate {
+                7
+            } else {
+                0
+            }
+        });
+        let right_rank = known_quality_rank(right.qn).unwrap_or({
+            if max_known_bitrate > 0 && right.bitrate_kbps > max_known_bitrate {
+                7
+            } else {
+                0
+            }
+        });
+        right_rank
+            .cmp(&left_rank)
             .then_with(|| right.bitrate_kbps.cmp(&left.bitrate_kbps))
-            .then_with(|| right.qn.cmp(&left.qn))
+            .then_with(|| left.key.cmp(&right.key))
     });
     qualities
+}
+
+/// 未知 key 的哈希 qn 若与另一档碰撞，按当前档位集合稳定地探测下一个空闲值。
+fn ensure_unique_quality_qns(qualities: &mut [Quality]) {
+    let mut assigned: BTreeMap<u32, String> = BTreeMap::new();
+    for quality in qualities.iter_mut() {
+        if quality.qn == 0 {
+            continue;
+        }
+        let original = quality.qn;
+        // 已知 qn 是平台既有编号，绝不重排，只处理未知大号段碰撞。
+        if known_quality_rank(original).is_some() {
+            assigned.insert(original, quality.key.clone());
+            continue;
+        }
+        let same_key = assigned
+            .get(&original)
+            .is_some_and(|owner| owner == &quality.key);
+        if same_key {
+            continue;
+        }
+        let occupied = assigned.contains_key(&original);
+        if !occupied && !is_reserved_quality_qn(original) {
+            assigned.insert(original, quality.key.clone());
+            continue;
+        }
+        let mut candidate = original.saturating_add(1);
+        while candidate <= 40_000
+            || is_reserved_quality_qn(candidate)
+            || assigned.contains_key(&candidate)
+        {
+            candidate = candidate
+                .checked_add(1)
+                .unwrap_or(UNKNOWN_QN_BASE + UNKNOWN_QN_SPAN - 1);
+            if candidate <= 40_000 {
+                candidate = UNKNOWN_QN_BASE;
+            }
+        }
+        quality.qn = candidate;
+        assigned.insert(candidate, quality.key.clone());
+    }
 }
 
 fn quality_infos(qualities: &[Quality]) -> Vec<QualityInfo> {
     // 同一 qn 可能有 ld/md 等多个平台键，保留码率更高的展示项。
     let mut map: BTreeMap<u32, (u32, QualityInfo)> = BTreeMap::new();
+    let max_known_bitrate = qualities
+        .iter()
+        .filter(|quality| known_quality_rank(quality.qn).is_some())
+        .map(|quality| quality.bitrate_kbps)
+        .max()
+        .unwrap_or(0);
     for quality in qualities {
         if quality.qn == 0 {
             continue;
@@ -1058,11 +1136,21 @@ fn quality_infos(qualities: &[Quality]) -> Vec<QualityInfo> {
             }
         }
     }
+    let rank_of = |qn: u32, bitrate: u32| -> u8 {
+        known_quality_rank(qn).unwrap_or({
+            if max_known_bitrate > 0 && bitrate > max_known_bitrate {
+                7
+            } else {
+                0
+            }
+        })
+    };
     let mut infos: Vec<(u32, QualityInfo)> = map.into_values().collect();
     infos.sort_by(|(left_bit, left), (right_bit, right)| {
-        known_quality_rank(right.qn)
-            .unwrap_or(0)
-            .cmp(&known_quality_rank(left.qn).unwrap_or(0))
+        let left_rank = rank_of(left.qn, *left_bit);
+        let right_rank = rank_of(right.qn, *right_bit);
+        right_rank
+            .cmp(&left_rank)
             .then_with(|| right_bit.cmp(left_bit))
             .then_with(|| right.qn.cmp(&left.qn))
     });
@@ -1089,8 +1177,7 @@ fn parse_codec(text: &str) -> Codec {
 }
 
 /// 自动/40000「最高可用」选最高画质：已知清晰度按 origin > uhd > hd > sd > ld > md；
-/// 未知 sdk_key 只有在真实码率高于全部已知档时才能胜出，避免 2000..8999 的合成 qn
-/// 比 uhd(400) 更接近 40000 而被误选。
+/// 未知 sdk_key 只有在真实码率高于全部已知档时才能胜出，不靠合成编号大小排序。
 fn highest_quality(qualities: &[Quality]) -> Option<&Quality> {
     let mut best_known: Option<&Quality> = None;
     let mut max_known_bitrate = 0u32;
@@ -1116,7 +1203,7 @@ fn highest_quality(qualities: &[Quality]) -> Option<&Quality> {
                 Some(current) => {
                     let better = quality.bitrate_kbps > current.bitrate_kbps
                         || (quality.bitrate_kbps == current.bitrate_kbps
-                            && quality.qn > current.qn);
+                            && quality.key < current.key);
                     Some(if better { quality } else { current })
                 }
             };
@@ -1132,20 +1219,26 @@ fn highest_quality(qualities: &[Quality]) -> Option<&Quality> {
         }
         (Some(known), None) => Some(known),
         (None, Some(unknown)) => Some(unknown),
-        (None, None) => qualities
-            .iter()
-            .max_by_key(|quality| (quality.bitrate_kbps, quality.qn)),
+        (None, None) => qualities.iter().max_by_key(|quality| {
+            (
+                quality.bitrate_kbps,
+                std::cmp::Reverse(quality.key.as_str()),
+            )
+        }),
     }
 }
 
-/// 选档：qn=0 或 40000（最高可用哨兵）按已知清晰度序/真实码率选最高，
-/// 其余取 qn 最接近的档位。
+/// 观看选档：qn=0 或 40000（最高可用哨兵）按已知清晰度序/真实码率选最高，
+/// 其余保持旧行为取 qn 最接近的档位（显式选中的未知档先精确命中）。
 fn pick_quality(qualities: &[Quality], qn: u32) -> Option<&Quality> {
     if qualities.is_empty() {
         return None;
     }
     if qn == 0 || qn == 40_000 {
         return highest_quality(qualities);
+    }
+    if let Some(exact) = qualities.iter().find(|quality| quality.qn == qn) {
+        return Some(exact);
     }
     let mut best: Option<&Quality> = None;
     for quality in qualities {
@@ -1167,14 +1260,128 @@ fn pick_quality(qualities: &[Quality], qn: u32) -> Option<&Quality> {
     best
 }
 
+/// 录制选档（D1/D2）：先精确命中目标；缺失时先找较低已知档（从高到低），
+/// 再找最低的较高已知档。未知档不参与普通档回退，避免无法区分 HDR/普通时误选。
+fn pick_quality_recording(qualities: &[Quality], qn: u32) -> Option<&Quality> {
+    if qualities.is_empty() {
+        return None;
+    }
+    if qn == 0 || qn == 40_000 {
+        return highest_quality(qualities);
+    }
+    if let Some(exact) = qualities.iter().find(|quality| quality.qn == qn) {
+        return Some(exact);
+    }
+    let known: Vec<&Quality> = qualities
+        .iter()
+        .filter(|quality| known_quality_rank(quality.qn).is_some())
+        .collect();
+    let Some(target_rank) = known_quality_rank(qn) else {
+        // 目标未知档不在本次清单里：不做编号差猜测，退到已确认的最高已知档。
+        return known
+            .into_iter()
+            .max_by_key(|quality| {
+                (
+                    known_quality_rank(quality.qn).unwrap_or(0),
+                    quality.bitrate_kbps,
+                    std::cmp::Reverse(quality.key.as_str()),
+                )
+            })
+            .or_else(|| highest_quality(qualities));
+    };
+    let lower = known
+        .iter()
+        .copied()
+        .filter(|quality| known_quality_rank(quality.qn).unwrap_or(0) < target_rank)
+        .max_by_key(|quality| {
+            (
+                known_quality_rank(quality.qn).unwrap_or(0),
+                quality.bitrate_kbps,
+                std::cmp::Reverse(quality.key.as_str()),
+            )
+        });
+    if lower.is_some() {
+        return lower;
+    }
+    known
+        .iter()
+        .copied()
+        .filter(|quality| known_quality_rank(quality.qn).unwrap_or(0) > target_rank)
+        .min_by_key(|quality| {
+            (
+                known_quality_rank(quality.qn).unwrap_or(0),
+                quality.bitrate_kbps,
+                std::cmp::Reverse(quality.key.as_str()),
+            )
+        })
+        .or_else(|| highest_quality(qualities))
+}
+
 #[cfg(test)]
 fn build_groups(stream: &StreamUrl, qn: u32) -> Vec<StreamGroup> {
     let qualities = collect_qualities(stream);
     groups_for_quality(&qualities, qn)
 }
 
-fn groups_for_quality(qualities: &[Quality], qn: u32) -> Vec<StreamGroup> {
-    let Some(quality) = pick_quality(qualities, qn) else {
+/// 只有已确认在播（status=2）且响应中的原始地址容器显式存在并全部为空时，
+/// 才能归入地址暂未就绪。字段缺失（默认反序列化为空）、空串地址、SDK 解析失败、
+/// 以及列表非空但被清晰度/编码策略过滤空，都继续走原有 NotLive。
+fn stream_url_has_explicit_empty_addresses(stream: &StreamUrl) -> bool {
+    let mut explicitly_empty = false;
+    for map in [
+        stream.flv_pull_url.as_ref(),
+        stream.hls_pull_url_map.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !map.is_empty() {
+            return false;
+        }
+        explicitly_empty = true;
+    }
+
+    if let Some(sdk) = &stream.live_core_sdk_data {
+        let Some(pull) = &sdk.pull_data else {
+            return false;
+        };
+        let Some(raw) = &pull.stream_data else {
+            return false;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return false;
+        };
+        let Some(data) = value.get("data").and_then(serde_json::Value::as_object) else {
+            return false;
+        };
+        if !data.is_empty() {
+            return false;
+        }
+        explicitly_empty = true;
+    }
+    explicitly_empty
+}
+
+fn empty_groups_error(payload: &RoomPayload) -> PlatformError {
+    if payload.status == 2
+        && payload
+            .stream_url
+            .as_ref()
+            .is_some_and(stream_url_has_explicit_empty_addresses)
+    {
+        PlatformError::StreamNotReady("抖音本场暂未生成播放地址".into())
+    } else {
+        PlatformError::NotLive
+    }
+}
+
+fn groups_for_quality_with(qualities: &[Quality], qn: u32, recording: bool) -> Vec<StreamGroup> {
+    let picked = if recording {
+        pick_quality_recording(qualities, qn)
+    } else {
+        pick_quality(qualities, qn)
+    };
+    let Some(quality) = picked else {
         return Vec::new();
     };
 
@@ -1206,11 +1413,17 @@ fn groups_for_quality(qualities: &[Quality], qn: u32) -> Vec<StreamGroup> {
     groups
 }
 
+#[cfg(test)]
+fn groups_for_quality(qualities: &[Quality], qn: u32) -> Vec<StreamGroup> {
+    groups_for_quality_with(qualities, qn, false)
+}
+
 fn candidate(quality: &Quality, url: &str, format: StreamFormat, weight: f64) -> StreamCandidate {
     let mut attrs = BTreeMap::new();
     attrs.insert("qn".to_string(), quality.qn.to_string());
     attrs.insert("sdkKey".to_string(), quality.key.clone());
     attrs.insert("bitrateKbps".to_string(), quality.bitrate_kbps.to_string());
+    attrs.insert("label".to_string(), quality.name.clone());
 
     StreamCandidate {
         id: format!("{}-{}", quality.key, format.as_str()),
@@ -1589,7 +1802,7 @@ mod tests {
             quality("uhd", 400, 6000),
             quality("low_test", synthetic, 800),
         ];
-        assert!((2000..9000).contains(&synthetic));
+        assert!(synthetic > 40_000);
         let picked = pick_quality(&qualities, 40_000).expect("应选出最高可用档位");
         assert_eq!(
             picked.key, "uhd",
@@ -1629,6 +1842,180 @@ mod tests {
             qualities[0].hls.as_deref(),
             Some("https://pull-hls-t5.douyincdn.com/hd.m3u8")
         );
+    }
+
+    fn payload_from(value: serde_json::Value) -> RoomPayload {
+        serde_json::from_value(value).expect("RoomPayload fixture")
+    }
+
+    #[test]
+    fn explicit_empty_raw_addresses_are_stream_not_ready_only_when_live() {
+        for stream_url in [
+            json!({"flv_pull_url": {}, "hls_pull_url_map": {}}),
+            json!({"flv_pull_url": {}}),
+            json!({"hls_pull_url_map": {}}),
+            json!({"live_core_sdk_data": {"pull_data": {"stream_data": "{\"data\":{}}"}}}),
+            json!({
+                "flv_pull_url": {},
+                "hls_pull_url_map": {},
+                "live_core_sdk_data": {"pull_data": {"stream_data": "{\"data\":{}}"}}
+            }),
+        ] {
+            let payload = payload_from(json!({"status": 2, "stream_url": stream_url}));
+            assert!(
+                matches!(
+                    empty_groups_error(&payload),
+                    PlatformError::StreamNotReady(_)
+                ),
+                "显式空原始地址列表应归为未就绪"
+            );
+        }
+
+        // 未确认在播（status != 2）时即使地址列表显式为空也不能归为未就绪。
+        let offline = payload_from(json!({
+            "status": 4,
+            "stream_url": {"flv_pull_url": {}, "hls_pull_url_map": {}}
+        }));
+        assert!(matches!(
+            empty_groups_error(&offline),
+            PlatformError::NotLive
+        ));
+    }
+
+    #[test]
+    fn missing_or_malformed_or_nonempty_douyin_address_fields_stay_not_live() {
+        for raw in [
+            json!({"status": 2}),
+            json!({"status": 2, "stream_url": {}}),
+            json!({"status": 2, "stream_url": {"resolution_name": {}}}),
+            json!({"status": 2, "stream_url": {"live_core_sdk_data": {}}}),
+            json!({"status": 2, "stream_url": {"live_core_sdk_data": {"pull_data": {}}}}),
+            json!({"status": 2, "stream_url": {"live_core_sdk_data": {
+                "pull_data": {"stream_data": "not-json"}
+            }}}),
+            json!({"status": 2, "stream_url": {"live_core_sdk_data": {
+                "pull_data": {"stream_data": "{\"data\":null}"}
+            }}}),
+            json!({"status": 2, "stream_url": {"live_core_sdk_data": {
+                "pull_data": {"stream_data": "{\"other\":{}}"}
+            }}}),
+            // 原始列表非空，只是地址为空串/全部无有效媒体：属于原有分类，不是显式空列表。
+            json!({"status": 2, "stream_url": {"flv_pull_url": {"FULL_HD1": "   "}}}),
+            json!({"status": 2, "stream_url": {"live_core_sdk_data": {
+                "pull_data": {"stream_data": "{\"data\":{\"origin\":{\"main\":{\"flv\":\" \",\"hls\":\"\"}}}}}"}
+            }}}),
+            // 已有非空原始列表时，即使 SDK 显式为空也不能归为地址未生成。
+            json!({"status": 2, "stream_url": {
+                "flv_pull_url": {"FULL_HD1": "   "},
+                "live_core_sdk_data": {"pull_data": {"stream_data": "{\"data\":{}}"}}
+            }}),
+            // SDK 容器存在但缺少必要子字段，视为不完整/缺失，不能当成显式空。
+            json!({"status": 2, "stream_url": {
+                "flv_pull_url": {},
+                "live_core_sdk_data": {}
+            }}),
+        ] {
+            let payload = payload_from(raw);
+            assert!(
+                matches!(empty_groups_error(&payload), PlatformError::NotLive),
+                "缺失、畸形或非空地址不能归为未就绪: {payload:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_quality_keys_get_distinct_deterministic_qns() {
+        let keys: Vec<String> = (0..200).map(|index| format!("new_tier_{index}")).collect();
+        let mut seen = std::collections::BTreeSet::new();
+        for key in &keys {
+            let first = qn_for_key(key);
+            let again = qn_for_key(key);
+            assert_eq!(first, again, "同一个未知 key 必须稳定");
+            assert!(first > 40_000, "未知 key 不能占用 0/40000 或旧档位");
+            assert!(
+                seen.insert(first),
+                "未知 key {key} 的 qn {first} 与其它 key 冲突"
+            );
+        }
+        let mut qualities = vec![
+            Quality {
+                key: "new_a".into(),
+                name: "新档A".into(),
+                qn: 500,
+                bitrate_kbps: 1000,
+                width: None,
+                height: None,
+                fps: None,
+                codec: Codec::H264,
+                flv: Some("https://example.com/a.flv".into()),
+                hls: None,
+            },
+            Quality {
+                key: "new_b".into(),
+                name: "新档B".into(),
+                qn: 500,
+                bitrate_kbps: 1200,
+                width: None,
+                height: None,
+                fps: None,
+                codec: Codec::H264,
+                flv: Some("https://example.com/b.flv".into()),
+                hls: None,
+            },
+        ];
+        ensure_unique_quality_qns(&mut qualities);
+        assert_ne!(qualities[0].qn, qualities[1].qn);
+        assert!(!is_reserved_quality_qn(qualities[0].qn));
+        assert!(!is_reserved_quality_qn(qualities[1].qn));
+    }
+
+    #[test]
+    fn recording_super_hd_prefers_lower_sd_over_higher_bluray() {
+        let quality = |key: &str, name: &str, bitrate: u32| Quality {
+            key: key.to_string(),
+            name: name.to_string(),
+            qn: qn_for_key(key),
+            bitrate_kbps: bitrate,
+            width: Some(1920),
+            height: Some(1080),
+            fps: Some(30.0),
+            codec: Codec::H264,
+            flv: Some(format!("https://pull-flv-c13.douyincdn.com/{key}.flv")),
+            hls: None,
+        };
+        let qualities = vec![quality("uhd", "蓝光", 6000), quality("sd", "标清", 1000)];
+        // 目标超清(250)缺失：先找低档标清(150)，不能因为蓝光(400)编号更接近而上选。
+        let picked = pick_quality_recording(&qualities, 250).expect("应回退低档");
+        assert_eq!(picked.key, "sd");
+        // 只有更高档时取最低的更高档。
+        let higher = vec![
+            quality("origin", "原画", 9000),
+            quality("uhd", "蓝光", 6000),
+        ];
+        let picked = pick_quality_recording(&higher, 250).expect("应临时上选蓝光");
+        assert_eq!(picked.key, "uhd");
+        // 未知新档不参与普通目标回退，编号大也不能胜出。
+        let with_unknown = vec![
+            quality("sd", "标清", 1000),
+            quality("new_future", "未知新档", 9000),
+        ];
+        let picked = pick_quality_recording(&with_unknown, 250).expect("应选已知低档");
+        assert_eq!(picked.key, "sd");
+    }
+
+    #[test]
+    fn same_quality_flv_and_hls_candidates_keep_format_identity() {
+        let (payload, _) = fixture_room();
+        let stream = payload.stream_url.expect("stream_url");
+        let qualities = collect_qualities(&stream);
+        let groups = groups_for_quality_with(&qualities, 10_000, true);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].candidates[0].format, StreamFormat::Flv);
+        assert_eq!(groups[1].candidates[0].format, StreamFormat::Hls);
+        assert_ne!(groups[0].candidates[0].id, groups[1].candidates[0].id);
+        assert!(groups.iter().all(|group| {
+            group.candidates[0].attrs.get("qn").map(String::as_str) == Some("10000")
+        }));
     }
 
     #[test]

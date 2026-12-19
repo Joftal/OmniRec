@@ -318,7 +318,7 @@ struct RequestDiag(Option<EmitDiag>);
 impl RequestDiag {
     fn new(core: &Core, enabled: bool, range: bool) -> Self {
         let session = if enabled {
-            core.diagnostic.clone()
+            core.diagnostic.clone().filter(|diag| diag.id != 0)
         } else {
             None
         };

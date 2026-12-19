@@ -37,6 +37,8 @@ fn receipt(source: &Path, clips: Vec<ManifestClip>) -> SplitManifest {
         completed: false,
         timeline: None,
         splicing: None,
+        split_plan: None,
+        fallback: None,
     }
 }
 
@@ -920,6 +922,14 @@ async fn splicing_recovery_rejects_tampered_originals_and_keeps_manifest_and_pro
     manifest.status = "finished".into();
     manifest.reason = "network_wait_timeout".into();
     manifest.splicing = Some(splice_receipt);
+    manifest.split_plan = Some(ManifestSplitPlan {
+        on_title: false,
+        max_duration_ms: None,
+        max_size: None,
+        segment_secs: 300,
+        title_changes: Vec::new(),
+        started_at: 1001,
+    });
     manifest.timeline = Some(ManifestTimeline {
         duration_ms: 16_000,
         clip_windows: vec![(0, 16_000)],
@@ -943,4 +953,779 @@ async fn splicing_recovery_rejects_tampered_originals_and_keeps_manifest_and_pro
     assert_eq!(std::fs::read(&file).unwrap(), before);
     assert!(timeline::timeline_path(&source).is_file());
     assert_eq!(db.get_session("s1").unwrap().unwrap().file_size, 0);
+}
+
+fn restore_with_mtime(path: &Path, bytes: &[u8], modified: std::time::SystemTime) {
+    std::fs::write(path, bytes).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+}
+
+fn write_cut_fallback_fixture(source: &Path) {
+    for index in 0..3u32 {
+        let path = PathBuf::from(segment::part_name(source, index));
+        std::fs::write(path, [index as u8 + 1; 100]).unwrap();
+    }
+    let w = 1_700_000_000_000i64;
+    let cut = overlap::Cut {
+        old_part: 0,
+        keep_video: 10,
+        keep_audio: 10,
+        new_part: 1,
+        audio_shift_us: 0,
+        overlap_ms: 4_000,
+        video_offset_us: 0,
+    };
+    let timeline_json = serde_json::json!({
+        "version": 1,
+        "session_id": "s1",
+        "writer_start_ms": w,
+        "runs": [
+            {"media_start_ms": 0, "media_end_ms": 10_000, "wall_start_ms": w,
+             "wall_end_ms": w + 10_000, "first_part": 0, "last_part": 0, "recovered": false},
+            {"media_start_ms": 10_000, "media_end_ms": 16_000, "wall_start_ms": w + 14_000,
+             "wall_end_ms": w + 20_000, "first_part": 1, "last_part": 1, "recovered": false}
+        ],
+        "gaps": [],
+        "cuts": [serde_json::to_value(&cut).unwrap()],
+        "duplicate_parts": [2],
+        "raw_runs": [
+            {"media_start_ms": 0, "media_end_ms": 10_000, "wall_start_ms": w,
+             "wall_end_ms": w + 10_000, "first_part": 0, "last_part": 0, "recovered": false},
+            {"media_start_ms": 10_000, "media_end_ms": 20_000, "wall_start_ms": w + 10_000,
+             "wall_end_ms": w + 20_000, "first_part": 1, "last_part": 1, "recovered": false},
+            {"media_start_ms": 20_000, "media_end_ms": 25_000, "wall_start_ms": w + 25_000,
+             "wall_end_ms": w + 30_000, "first_part": 2, "last_part": 2, "recovered": true}
+        ],
+        "raw_gaps": [
+            {"from_wall_ms": w + 20_000, "to_wall_ms": w + 25_000,
+             "resume_part": 2, "resume_media_ms": 20_000}
+        ]
+    });
+    std::fs::write(timeline::timeline_path(source), timeline_json.to_string()).unwrap();
+}
+
+fn write_cut_only_fallback_fixture(source: &Path) {
+    for index in 0..2u32 {
+        let path = PathBuf::from(segment::part_name(source, index));
+        std::fs::write(path, [index as u8 + 5; 100]).unwrap();
+    }
+    let w = 1_700_000_000_000i64;
+    let cut = overlap::Cut {
+        old_part: 0,
+        keep_video: 10,
+        keep_audio: 10,
+        new_part: 1,
+        audio_shift_us: 0,
+        overlap_ms: 4_000,
+        video_offset_us: 0,
+    };
+    let timeline_json = serde_json::json!({
+        "version": 1,
+        "session_id": "s1",
+        "writer_start_ms": w,
+        "runs": [
+            {"media_start_ms": 0, "media_end_ms": 10_000, "wall_start_ms": w,
+             "wall_end_ms": w + 10_000, "first_part": 0, "last_part": 0, "recovered": false},
+            {"media_start_ms": 10_000, "media_end_ms": 16_000, "wall_start_ms": w + 14_000,
+             "wall_end_ms": w + 20_000, "first_part": 1, "last_part": 1, "recovered": false}
+        ],
+        "gaps": [],
+        "cuts": [serde_json::to_value(&cut).unwrap()],
+        "duplicate_parts": []
+    });
+    std::fs::write(timeline::timeline_path(source), timeline_json.to_string()).unwrap();
+}
+
+fn fallback_test_manifest(source: &Path, clips: Vec<ManifestClip>) -> SplitManifest {
+    let mut manifest = receipt(source, clips);
+    manifest.status = "finished".into();
+    manifest.reason = "stream_ended".into();
+    manifest
+}
+
+#[test]
+fn f1_gap_title_changes_and_danmaku_map_to_effective_media_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("live.flv");
+    let w = 1_700_000_000_000i64;
+    let timeline_json = serde_json::json!({
+        "version": 1,
+        "session_id": "s1",
+        "writer_start_ms": w,
+        "runs": [
+            {"media_start_ms": 0, "media_end_ms": 100_000, "wall_start_ms": w,
+             "wall_end_ms": w + 100_000, "first_part": 0, "last_part": 0, "recovered": false},
+            {"media_start_ms": 100_000, "media_end_ms": 160_000, "wall_start_ms": w + 210_000,
+             "wall_end_ms": w + 270_000, "first_part": 1, "last_part": 1, "recovered": true}
+        ],
+        "gaps": [
+            {"from_wall_ms": w + 100_000, "to_wall_ms": w + 210_000,
+             "resume_part": 1, "resume_media_ms": 100_000}
+        ]
+    });
+    std::fs::write(timeline::timeline_path(&source), timeline_json.to_string()).unwrap();
+    let timeline = timeline::Timeline::load(&source).unwrap().unwrap();
+    let metas = vec![
+        (0u32, 100u64, (w / 1000) + 100),
+        (1u32, 100u64, (w / 1000) + 270),
+    ];
+    let policy = SplitPolicy {
+        on_title: true,
+        max_duration: None,
+        max_size: None,
+        segment_secs: 300,
+    };
+    // 空档内改标题落在前一段媒体末尾，不产生无媒体空段。
+    let plans = plan_clips_timed(
+        &metas,
+        w / 1000,
+        &policy,
+        &[w / 1000 + 150],
+        w / 1000 + 270,
+        &timeline,
+    );
+    assert_eq!(plans.len(), 2);
+    assert_eq!(plans[0].media, Some((0, 100_000)));
+    assert_eq!(plans[1].media, Some((100_000, 160_000)));
+    assert_eq!(plans[0].end, Some(1));
+    assert_eq!(plans[1].reason.as_deref(), Some("title"));
+    assert_eq!(plans[1].started_at, (w / 1000) + 100);
+
+    let master = source.with_extension("jsonl");
+    std::fs::write(
+        &master,
+        b"{\"t\":0,\"c\":\"a\"}\n{\"t\":95000,\"c\":\"b\"}\n{\"t\":150000,\"c\":\"gap\"}\n{\"t\":220000,\"c\":\"resume+10s\"}\n",
+    )
+    .unwrap();
+    let kept = timeline.calibrate(&master).unwrap();
+    assert_eq!(kept, 3);
+    let times: Vec<i64> = std::fs::read_to_string(&master)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|value| value.get("t").and_then(serde_json::Value::as_i64))
+        .collect();
+    assert_eq!(times, vec![0, 95_000, 110_000]);
+    // 再次校正幂等，不重复平移。
+    assert_eq!(timeline.calibrate(&master).unwrap(), 3);
+    let times_again: Vec<i64> = std::fs::read_to_string(&master)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|value| value.get("t").and_then(serde_json::Value::as_i64))
+        .collect();
+    assert_eq!(times_again, times);
+}
+
+#[tokio::test]
+async fn raw_fallback_requires_matching_originals_and_persists_manifest_before_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("live.flv");
+    write_cut_fallback_fixture(&source);
+    let timeline = timeline::Timeline::load(&source).unwrap().unwrap();
+    let splice_receipt = splicing::receipt_from_timeline(&source, "s1", &timeline)
+        .await
+        .unwrap();
+    let mut base = fallback_test_manifest(&source, vec![clip("s1", &source, 0, None)]);
+    base.version = 5;
+    base.splicing = Some(splice_receipt);
+    base.timeline = Some(ManifestTimeline {
+        duration_ms: 16_000,
+        clip_windows: vec![(0, 16_000)],
+        danmaku_calibrated: false,
+        tracks_ready: false,
+        duration_measured: false,
+    });
+    let file = manifest_path(&source);
+    write_manifest(&file, &base).unwrap();
+    let timeline_file = timeline::timeline_path(&source);
+    let before_timeline = std::fs::read(&timeline_file).unwrap();
+
+    // 原件指纹不符：拒绝回退规划，时间轴与清单保持原样。
+    let part1 = PathBuf::from(segment::part_name(&source, 1));
+    let original = std::fs::read(&part1).unwrap();
+    let original_mtime = std::fs::metadata(&part1).unwrap().modified().unwrap();
+    std::fs::write(&part1, b"tampered").unwrap();
+    assert!(
+        prepare_raw_fallback_from_manifest(&base, &source, &timeline, 1000)
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read(&timeline_file).unwrap(), before_timeline);
+    assert!(read_manifest(&file).unwrap().fallback.is_none());
+    restore_with_mtime(&part1, &original, original_mtime);
+
+    let plan = prepare_raw_fallback_from_manifest(&base, &source, &timeline, 1000)
+        .await
+        .unwrap();
+    assert_eq!(
+        plan.manifest.fallback.as_ref().unwrap().state,
+        FALLBACK_STATE_PENDING
+    );
+    assert!(plan.manifest.splicing.is_none());
+    assert_eq!(plan.plans.len(), 1);
+    assert_eq!((plan.plans[0].start, plan.plans[0].end), (0, None));
+    // 原片计划纳入被跳过的重复片并保留原有效总时长。
+    assert_eq!(plan.timeline.duration_ms(), 25_000);
+    assert!(plan.timeline.cuts().is_empty());
+    assert!(plan.timeline.duplicate_parts().is_empty());
+    assert_eq!(plan.manifest.timeline.as_ref().unwrap().duration_ms, 25_000);
+    assert_eq!(
+        plan.manifest
+            .fallback
+            .as_ref()
+            .unwrap()
+            .previous_splicing
+            .as_ref()
+            .unwrap()
+            .originals
+            .len(),
+        3
+    );
+
+    // 清单无法落盘时不得切换时间轴或进入清理；旧裁剪时间轴仍可验证。
+    let bad_file = dir.path().join("missing-dir").join("live.split.json");
+    assert!(commit_raw_fallback_switch(&bad_file, &source, plan)
+        .await
+        .is_err());
+    assert_eq!(std::fs::read(&timeline_file).unwrap(), before_timeline);
+    assert_eq!(
+        timeline::Timeline::load(&source).unwrap().unwrap().cuts(),
+        timeline.cuts()
+    );
+
+    let plan = prepare_raw_fallback_from_manifest(&base, &source, &timeline, 1000)
+        .await
+        .unwrap();
+    let switched = commit_raw_fallback_switch(&file, &source, plan)
+        .await
+        .unwrap();
+    assert_eq!(
+        switched.manifest.fallback.as_ref().unwrap().state,
+        FALLBACK_STATE_APPLIED
+    );
+    let raw_timeline = timeline::Timeline::load(&source).unwrap().unwrap();
+    assert!(raw_timeline.cuts().is_empty());
+    assert!(raw_timeline.duplicate_parts().is_empty());
+    assert_eq!(raw_timeline.duration_ms(), 25_000);
+    assert!(raw_timeline.has_gap());
+    let saved = read_manifest(&file).unwrap();
+    assert!(saved.splicing.is_none());
+    assert_eq!(
+        saved.fallback.as_ref().unwrap().state,
+        FALLBACK_STATE_APPLIED
+    );
+}
+
+#[tokio::test]
+async fn fallback_raw_plan_recomputes_duration_split_and_keeps_duplicate_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("live.flv");
+    write_cut_fallback_fixture(&source);
+    let w_secs = 1_700_000_000i64;
+    for (index, secs) in [(0u32, w_secs + 10), (1, w_secs + 20), (2, w_secs + 30)] {
+        let path = PathBuf::from(segment::part_name(&source, index));
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs as u64))
+            .unwrap();
+    }
+    let timeline = timeline::Timeline::load(&source).unwrap().unwrap();
+    let splice_receipt = splicing::receipt_from_timeline(&source, "s1", &timeline)
+        .await
+        .unwrap();
+    let mut base = fallback_test_manifest(&source, vec![clip("s1", &source, 0, None)]);
+    base.version = 5;
+    base.splicing = Some(splice_receipt);
+    base.split_plan = Some(ManifestSplitPlan {
+        on_title: false,
+        max_duration_ms: Some(10_000),
+        max_size: None,
+        segment_secs: 60,
+        title_changes: Vec::new(),
+        started_at: w_secs,
+    });
+    let plan = prepare_raw_fallback_from_manifest(&base, &source, &timeline, w_secs + 30)
+        .await
+        .unwrap();
+    assert_eq!(plan.plans.len(), 3);
+    assert_eq!(
+        plan.plans.iter().map(|clip| clip.media).collect::<Vec<_>>(),
+        vec![
+            Some((0, 10_000)),
+            Some((10_000, 20_000)),
+            Some((20_000, 25_000))
+        ]
+    );
+    assert_eq!((plan.plans[0].start, plan.plans[0].end), (0, Some(1)));
+    assert_eq!((plan.plans[1].start, plan.plans[1].end), (1, Some(2)));
+    assert_eq!((plan.plans[2].start, plan.plans[2].end), (2, None));
+    assert_eq!(plan.manifest.clips.len(), 3);
+    assert_eq!(
+        plan.manifest.timeline.as_ref().unwrap().clip_windows,
+        vec![(0, 10_000), (10_000, 20_000), (20_000, 25_000)]
+    );
+    assert_eq!(plan.manifest.timeline.as_ref().unwrap().duration_ms, 25_000);
+}
+
+#[tokio::test]
+async fn pending_fallback_recovery_completes_switch_merges_once_and_notifies_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("live.flv");
+    write_cut_only_fallback_fixture(&source);
+    let timeline = timeline::Timeline::load(&source).unwrap().unwrap();
+    let splice_receipt = splicing::receipt_from_timeline(&source, "s1", &timeline)
+        .await
+        .unwrap();
+    let mut base = fallback_test_manifest(&source, vec![clip("s1", &source, 0, None)]);
+    base.version = 5;
+    base.splicing = Some(splice_receipt);
+    let file = manifest_path(&source);
+    let plan = prepare_raw_fallback_from_manifest(&base, &source, &timeline, 1000)
+        .await
+        .unwrap();
+    assert!(plan.manifest.timeline.is_none());
+    // 模拟断电在「pending 清单已写入、原片时间轴尚未替换」之间。
+    write_manifest(&file, &plan.manifest).unwrap();
+    assert_eq!(
+        timeline::Timeline::load(&source).unwrap().unwrap().cuts(),
+        timeline.cuts()
+    );
+    let db = Db::open(Path::new(":memory:")).unwrap();
+    seed_recovery_session(&db, &source);
+    db.set_split_manifest("s1", file.to_str()).unwrap();
+
+    assert_eq!(
+        recover_split_manifest(&db, &file, "s1", false).await,
+        Some((1, 200))
+    );
+    assert!(!file.exists());
+    let row = db.get_session("s1").unwrap().unwrap();
+    assert_eq!(row.status, "finished");
+    assert_eq!(row.reason.as_deref(), Some("stream_ended"));
+    assert_eq!(row.file_size, 200);
+    let output_path = PathBuf::from(row.file_path.unwrap());
+    assert_eq!(std::fs::read(&output_path).unwrap().len(), 200);
+    assert!(timeline::Timeline::load(&source).unwrap().is_none());
+    let page = db
+        .task_event_page(&["session:s1".into()], None, 10)
+        .unwrap();
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events[0].stage, "fallback");
+    assert_eq!(page.events[0].state, "done");
+    assert_eq!(
+        page.events[0].message.as_deref(),
+        Some(NOTICE_FALLBACK_SUCCESS)
+    );
+    // 重复恢复不再合并、不重复登记、不重复计数提示。
+    assert_eq!(recover_split_manifest(&db, &file, "s1", false).await, None);
+    let page = db
+        .task_event_page(&["session:s1".into()], None, 10)
+        .unwrap();
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(db.get_session("s1").unwrap().unwrap().file_size, 200);
+}
+
+#[tokio::test]
+async fn pending_fallback_recovery_accepts_an_already_switched_timeline() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("live.flv");
+    write_cut_only_fallback_fixture(&source);
+    let timeline = timeline::Timeline::load(&source).unwrap().unwrap();
+    let splice_receipt = splicing::receipt_from_timeline(&source, "s1", &timeline)
+        .await
+        .unwrap();
+    let mut base = fallback_test_manifest(&source, vec![clip("s1", &source, 0, None)]);
+    base.version = 5;
+    base.splicing = Some(splice_receipt);
+    let file = manifest_path(&source);
+    let plan = prepare_raw_fallback_from_manifest(&base, &source, &timeline, 1000)
+        .await
+        .unwrap();
+    // 模拟断电在「pending 清单 + 原片时间轴已落盘、清单尚未标 applied」之间。
+    write_manifest(&file, &plan.manifest).unwrap();
+    plan.timeline.save_snapshot(&source).unwrap();
+    assert!(timeline::Timeline::load(&source).unwrap().is_none());
+    let db = Db::open(Path::new(":memory:")).unwrap();
+    seed_recovery_session(&db, &source);
+    db.set_split_manifest("s1", file.to_str()).unwrap();
+
+    assert_eq!(
+        recover_split_manifest(&db, &file, "s1", false).await,
+        Some((1, 200))
+    );
+    assert!(!file.exists());
+    let row = db.get_session("s1").unwrap().unwrap();
+    assert_eq!(row.status, "finished");
+    assert_eq!(row.reason.as_deref(), Some("stream_ended"));
+    assert_eq!(row.file_size, 200);
+    let page = db
+        .task_event_page(&["session:s1".into()], None, 10)
+        .unwrap();
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events[0].stage, "fallback");
+}
+
+#[tokio::test]
+async fn pending_fallback_recovery_rejects_tampered_originals_without_merging() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("live.flv");
+    write_cut_only_fallback_fixture(&source);
+    let timeline = timeline::Timeline::load(&source).unwrap().unwrap();
+    let splice_receipt = splicing::receipt_from_timeline(&source, "s1", &timeline)
+        .await
+        .unwrap();
+    let mut base = fallback_test_manifest(&source, vec![clip("s1", &source, 0, None)]);
+    base.version = 5;
+    base.splicing = Some(splice_receipt);
+    let file = manifest_path(&source);
+    let plan = prepare_raw_fallback_from_manifest(&base, &source, &timeline, 1000)
+        .await
+        .unwrap();
+    write_manifest(&file, &plan.manifest).unwrap();
+    let part1 = PathBuf::from(segment::part_name(&source, 1));
+    std::fs::write(&part1, b"tampered-after-pending").unwrap();
+    let db = Db::open(Path::new(":memory:")).unwrap();
+    seed_recovery_session(&db, &source);
+    db.set_split_manifest("s1", file.to_str()).unwrap();
+    let before_manifest = std::fs::read(&file).unwrap();
+
+    assert_eq!(
+        recover_split_manifest(&db, &file, "s1", false).await,
+        Some((0, 0))
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), before_manifest);
+    assert!(timeline::Timeline::load(&source)
+        .unwrap()
+        .unwrap()
+        .has_splicing());
+    assert!(!source.exists());
+    assert!(db.get_session("s1").unwrap().unwrap().file_size == 0);
+    let page = db
+        .task_event_page(&["session:s1".into()], None, 10)
+        .unwrap();
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events[0].stage, "incomplete");
+    assert!(page.events[0]
+        .message
+        .as_deref()
+        .unwrap()
+        .contains("原始分片缺失或不可读"));
+}
+
+#[tokio::test]
+async fn partial_cut_recovery_keeps_finished_clip_and_refuses_whole_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("live.flv");
+    let second = dir.path().join("live.clip01.flv");
+    write_cut_fallback_fixture(&source);
+    let first_bytes = b"finished-first-clip".to_vec();
+    std::fs::write(&source, &first_bytes).unwrap();
+    let timeline = timeline::Timeline::load(&source).unwrap().unwrap();
+    let splice_receipt = splicing::receipt_from_timeline(&source, "s1", &timeline)
+        .await
+        .unwrap();
+    let mut first = clip("s1", &source, 0, Some(1));
+    first.final_path = Some(source.display().to_string());
+    first.post_state = Some("done".into());
+    let second_clip = clip("s2", &second, 1, None);
+    let mut manifest = fallback_test_manifest(&source, vec![first, second_clip]);
+    manifest.version = 5;
+    manifest.splicing = Some(splice_receipt);
+    manifest.timeline = Some(ManifestTimeline {
+        duration_ms: 16_000,
+        clip_windows: vec![(0, 10_000), (10_000, 16_000)],
+        danmaku_calibrated: false,
+        tracks_ready: false,
+        duration_measured: false,
+    });
+    let file = manifest_path(&source);
+    write_manifest(&file, &manifest).unwrap();
+    let db = Db::open(Path::new(":memory:")).unwrap();
+    seed_recovery_session(&db, &source);
+    db.set_split_manifest("s1", file.to_str()).unwrap();
+    let before_manifest = std::fs::read(&file).unwrap();
+    let before_timeline = std::fs::read(timeline::timeline_path(&source)).unwrap();
+
+    assert_eq!(
+        recover_split_manifest(&db, &file, "s1", false).await,
+        Some((0, 0))
+    );
+    assert_eq!(std::fs::read(&source).unwrap(), first_bytes);
+    assert_eq!(std::fs::read(&file).unwrap(), before_manifest);
+    assert_eq!(
+        std::fs::read(timeline::timeline_path(&source)).unwrap(),
+        before_timeline
+    );
+    assert!(timeline::Timeline::load(&source)
+        .unwrap()
+        .unwrap()
+        .has_splicing());
+    assert!(!second.exists());
+    assert!(segment::collect_parts(&source)
+        .iter()
+        .all(|part| part.is_file()));
+    let page = db
+        .task_event_page(&["session:s1".into()], None, 10)
+        .unwrap();
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events[0].stage, "partial");
+    assert_eq!(page.events[0].state, "partial");
+    assert_eq!(
+        page.events[0].message.as_deref(),
+        Some(NOTICE_PARTIAL_PRESERVED)
+    );
+    // 重复重试只补缺：提示仍只有一条，已有成片不被覆盖或移除。
+    assert_eq!(
+        recover_split_manifest(&db, &file, "s1", false).await,
+        Some((0, 0))
+    );
+    assert_eq!(std::fs::read(&source).unwrap(), first_bytes);
+    let page = db
+        .task_event_page(&["session:s1".into()], None, 10)
+        .unwrap();
+    assert_eq!(page.events.len(), 1);
+}
+
+#[tokio::test]
+async fn fallback_notice_failure_keeps_manifest_and_resends_once_without_remerging() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("live.flv");
+    for index in 0..2u32 {
+        std::fs::write(
+            segment::part_name(&source, index),
+            vec![index as u8 + 4; 120],
+        )
+        .unwrap();
+    }
+    let mut manifest = fallback_test_manifest(&source, vec![clip("s1", &source, 0, None)]);
+    manifest.version = 3;
+    manifest.fallback = Some(ManifestFallback {
+        version: fallback_version(),
+        state: FALLBACK_STATE_APPLIED.into(),
+        previous_splicing: None,
+        raw_timeline_sha256: String::new(),
+        raw_has_sidecar: false,
+    });
+    let file = manifest_path(&source);
+    write_manifest(&file, &manifest).unwrap();
+    let db = Db::open(Path::new(":memory:")).unwrap();
+    seed_recovery_session(&db, &source);
+    db.set_split_manifest("s1", file.to_str()).unwrap();
+    db.exec_batch_for_test(
+        "CREATE TRIGGER reject_notice BEFORE INSERT ON task_event
+         BEGIN SELECT RAISE(ABORT, 'notice failed'); END;",
+    )
+    .unwrap();
+
+    assert_eq!(
+        recover_split_manifest(&db, &file, "s1", false).await,
+        Some((1, 240))
+    );
+    assert!(file.is_file(), "提示未写入时必须保留清单待补发");
+    let row = db.get_session("s1").unwrap().unwrap();
+    assert_eq!(row.file_size, 240);
+    let output = PathBuf::from(row.file_path.unwrap());
+    let rendered = std::fs::read(&output).unwrap();
+    assert_eq!(rendered.len(), 240);
+    db.exec_batch_for_test("DROP TRIGGER reject_notice")
+        .unwrap();
+
+    assert_eq!(
+        recover_split_manifest(&db, &file, "s1", false).await,
+        Some((1, 240))
+    );
+    assert!(!file.exists());
+    assert_eq!(std::fs::read(&output).unwrap(), rendered);
+    let page = db
+        .task_event_page(&["session:s1".into()], None, 10)
+        .unwrap();
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events[0].stage, "fallback");
+    assert_eq!(page.events[0].state, "done");
+    assert_eq!(recover_split_manifest(&db, &file, "s1", false).await, None);
+    let page = db
+        .task_event_page(&["session:s1".into()], None, 10)
+        .unwrap();
+    assert_eq!(page.events.len(), 1);
+}
+
+#[test]
+fn fallback_plan_reuses_safe_clip_identity_and_avoids_overwriting_suspicious_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("live.flv");
+    let second = dir.path().join("live.clip01.flv");
+    let old_first = clip("s1", &source, 0, Some(2));
+    let old_second = clip("s2", &second, 2, None);
+    let plans = vec![
+        ClipPlan {
+            start: 0,
+            end: Some(2),
+            reason: None,
+            started_at: 100,
+            ended_at: 200,
+            media: None,
+        },
+        ClipPlan {
+            start: 2,
+            end: None,
+            reason: Some("duration".into()),
+            started_at: 200,
+            ended_at: 300,
+            media: None,
+        },
+    ];
+    std::fs::write(&second, b"foreign-nonempty-file").unwrap();
+    let (clips, stale) = rebuild_fallback_clips(
+        &source,
+        "s1",
+        &[old_first.clone(), old_second.clone()],
+        &plans,
+    )
+    .unwrap();
+    assert_eq!(clips[0].id, "s1");
+    assert_eq!(clips[0].output, source.display().to_string());
+    assert_ne!(clips[1].id, "s2");
+    assert_ne!(clips[1].output, second.display().to_string());
+    assert!(Path::new(&clips[1].output)
+        .metadata()
+        .map_or(true, |meta| meta.len() == 0));
+    assert_eq!(std::fs::read(&second).unwrap(), b"foreign-nonempty-file");
+    assert!(stale.is_empty());
+
+    // 0 字节占位可按原标识与原路径复用，额外旧零字节片段列入待清理。
+    std::fs::write(&second, []).unwrap();
+    let stale_zero = dir.path().join("live.clip02.flv");
+    std::fs::write(&stale_zero, []).unwrap();
+    let old_third = clip("s3", &stale_zero, 2, None);
+    let (clips, stale) =
+        rebuild_fallback_clips(&source, "s1", &[old_first, old_second, old_third], &plans).unwrap();
+    assert_eq!(clips[1].id, "s2");
+    assert_eq!(clips[1].output, second.display().to_string());
+    assert_eq!(stale, vec![stale_zero]);
+}
+
+#[test]
+fn finalize_notices_have_stable_types_and_chinese_english_messages() {
+    assert_eq!(
+        finalize_notice_message(FinalizeNoticeKind::FallbackSuccess, true, None),
+        "录像已保存。续录去重未完成，断流附近可能出现重复画面和声音。"
+    );
+    assert_eq!(
+        finalize_notice_message(FinalizeNoticeKind::Partial, true, None),
+        "部分录像已保存，剩余片段尚未合并。原始分片已保留。"
+    );
+    assert_eq!(
+        finalize_notice_message(
+            FinalizeNoticeKind::MergeFailed,
+            true,
+            Some(REASON_DISK_FULL)
+        ),
+        "录像尚未合并，原始分片已保留。磁盘空间不足，请清理磁盘后重试。"
+    );
+    let missing = finalize_notice_message(
+        FinalizeNoticeKind::MergeFailed,
+        false,
+        Some(REASON_MERGE_FAILED),
+    );
+    assert!(missing.starts_with("录像尚未合并，原始分片缺失或不可读。"));
+    assert!(!missing.contains("原始分片已保留"));
+    assert_eq!(
+        crate::i18n::translate_to_english(NOTICE_FALLBACK_SUCCESS),
+        "Recording saved. Stream-recovery deduplication was incomplete; repeated video and audio may appear around reconnects."
+    );
+    assert_eq!(
+        crate::i18n::translate_to_english(NOTICE_PARTIAL_PRESERVED),
+        "Some clips were saved, but the remaining segments have not been merged. The original segments were kept."
+    );
+    assert_eq!(
+        crate::i18n::translate_to_english(&format!(
+            "{NOTICE_MERGE_FAILED_PRESERVED}{REASON_DISK_FULL}"
+        )),
+        "The recording has not been merged. The original segments were kept. Not enough disk space. Free up space and try again."
+    );
+    assert_eq!(FinalizeNoticeKind::FallbackSuccess.stage(), "fallback");
+    assert_eq!(FinalizeNoticeKind::Partial.stage(), "partial");
+    assert_eq!(FinalizeNoticeKind::MergeFailed.stage(), "incomplete");
+}
+
+/// 模拟交接提交后崩溃。重启时按采集结束时间恢复第一场，后台恢复与新场录制并行。
+#[tokio::test]
+async fn closed_capture_recovers_once_without_touching_the_next_writer() {
+    for with_manifest in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("one.flv");
+        let second = dir.path().join("two.flv");
+        let db_file = dir.path().join("history.db");
+        {
+            let db = Db::open(&db_file).unwrap();
+            seed_recovery_session(&db, &first);
+            std::fs::write(&first, [1; 210]).unwrap();
+            db.mark_capture_closed("r1", "s1", 135).unwrap();
+            if with_manifest {
+                let file = manifest_path(&first);
+                let mut finished = clip("s1", &first, 0, None);
+                finished.ended_at = 135;
+                write_manifest(&file, &receipt(&first, vec![finished])).unwrap();
+                db.set_split_manifest("s1", file.to_str()).unwrap();
+            }
+        }
+        let db = Db::open(&db_file).unwrap();
+        assert!(db.recording_sessions().unwrap().is_empty());
+        let deferred = reap_orphans(&db).unwrap();
+        assert!(deferred.is_empty());
+        assert_eq!(db.close_orphan_sessions(&deferred).unwrap(), 1);
+        let first_row = db.get_session("s1").unwrap().unwrap();
+        assert_eq!(first_row.ended_at, Some(135));
+        assert!(!db.room_has_unclosed_recording("r1", None).unwrap());
+        db.exec_batch_for_test(&format!(
+            "INSERT INTO record_session(id, room_id, started_at, status, file_path)
+             VALUES('s2', 'r1', 136, 'recording', '{}')",
+            second.display()
+        ))
+        .unwrap();
+        let part = segment::part_name(&second, 0);
+        std::fs::write(&part, [2; 321]).unwrap();
+        assert_eq!(recover_parts(&db, &deferred).await, (1, 210));
+        assert_eq!(recover_parts(&db, &deferred).await, (0, 0));
+        assert_eq!(db.get_session("s1").unwrap().unwrap().ended_at, Some(135));
+        assert_eq!(db.get_session("s2").unwrap().unwrap().status, "recording");
+        assert!(db.room_has_unclosed_recording("r1", None).unwrap());
+        assert_eq!(std::fs::read(&part).unwrap(), [2; 321]);
+        assert_eq!(std::fs::read(&first).unwrap(), [1; 210]);
+    }
+}
+
+#[test]
+fn restart_uses_only_matching_capture_receipts_after_process_verification() {
+    for (matches, unknown_pid) in [(true, false), (false, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.flv");
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        seed_recovery_session(&db, &path);
+        let receipt = capture_close_evidence_path(&path);
+        let evidence = CaptureCloseEvidence {
+            version: 1,
+            room_id: "r1".into(),
+            session_id: if matches { "s1" } else { "other" }.into(),
+            closed_at: 135,
+            file_path: path.display().to_string(),
+        };
+        std::fs::write(&receipt, serde_json::to_vec(&evidence).unwrap()).unwrap();
+        if unknown_pid {
+            std::fs::write(pid_file(&path), "unknown").unwrap();
+        }
+        let deferred = reap_orphans(&db).unwrap();
+        assert_eq!(deferred.contains("s1"), unknown_pid);
+        let restored = matches && !unknown_pid;
+        assert_eq!(db.capture_closed_at("s1").unwrap(), restored.then_some(135));
+        assert_eq!(receipt.exists(), !restored);
+    }
 }

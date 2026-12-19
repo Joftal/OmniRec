@@ -20,7 +20,13 @@ use crate::error::AppError;
 use crate::platform::RoomInfo;
 
 mod burn_output;
+pub(crate) mod chat_archives;
+mod clip_links;
 mod post_output;
+
+// 供命令层按 `crate::db::ArchiveRow` 登记弹幕归档；子模块路径同样可用。
+#[allow(unused_imports)]
+pub(crate) use chat_archives::ArchiveRow;
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS room (\n    id TEXT PRIMARY KEY,\n    platform TEXT NOT NULL,\n    room_key TEXT NOT NULL,\n    platform_uid TEXT,\n    -- 关注导入标记：抖音关注房可用 follow/feed 批量状态，手动房仍走单房\n    batch_follow INTEGER NOT NULL DEFAULT 0,\n    -- 平台内部房间号：抖音批量状态用 19 位 room_id，room_key 是 web_rid\n    internal_room_id TEXT,\n    canonical_url TEXT NOT NULL,\n    title TEXT NOT NULL DEFAULT '',\n    host_name TEXT NOT NULL DEFAULT '',\n    avatar_url TEXT,\n    cover_url TEXT,\n    area_name TEXT,\n    is_live INTEGER NOT NULL DEFAULT 0,\n    started_at INTEGER,\n    online INTEGER,\n    -- 最近一次真正写入 online 的时间；人数节流独立于 last_checked_at（成功房态时间）。\n    online_written_at INTEGER,\n    auto_record INTEGER NOT NULL DEFAULT 1,\n    monitor_paused INTEGER NOT NULL DEFAULT 0,\n    record_qn INTEGER NOT NULL DEFAULT 10000,\n    view_qn INTEGER NOT NULL DEFAULT 0,\n    record_line TEXT,\n    last_checked_at INTEGER,\n    created_at INTEGER NOT NULL,\n    updated_at INTEGER NOT NULL,\n    -- 软删除：移除房间只打时间戳，录像历史仍挂在它上面\n    removed_at INTEGER,\n    last_session_id TEXT,\n    last_session_started_at INTEGER,\n    last_session_duration_ms INTEGER NOT NULL DEFAULT 0,\n    last_session_status TEXT,\n    last_session_reason TEXT,\n    last_session_file_size INTEGER NOT NULL DEFAULT 0,\n    last_session_quality TEXT,\n    note TEXT NOT NULL DEFAULT '',\n    tags TEXT NOT NULL DEFAULT '',\n    title_include TEXT,\n    title_exclude TEXT,\n    split_max_duration_sec INTEGER,\n    split_max_size_mb INTEGER,\n    notify_live INTEGER,\n    notify_error INTEGER,\n    UNIQUE (platform, room_key)\n);\n\n-- 抖音关注池：离线关注没有 web_rid，先留在这里等开播；开播拿到 web_rid 后
 -- 转成正式 room，`promoted_room_id` 指回房间。
@@ -48,7 +54,7 @@ CREATE TABLE IF NOT EXISTS douyin_follow (
 CREATE INDEX IF NOT EXISTS idx_douyin_follow_pending
     ON douyin_follow (promoted_room_id, last_checked_at);
 
-CREATE TABLE IF NOT EXISTS record_session (\n    id TEXT PRIMARY KEY,\n    room_id TEXT NOT NULL REFERENCES room(id) ON DELETE CASCADE,\n    started_at INTEGER NOT NULL,\n    ended_at INTEGER,\n    status TEXT NOT NULL,\n    reason TEXT,\n    file_path TEXT,\n    file_size INTEGER NOT NULL DEFAULT 0,\n    duration_ms INTEGER NOT NULL DEFAULT 0,\n    quality TEXT,\n    line TEXT,\n    error TEXT,\n    danmaku_path TEXT,\n    danmaku_count INTEGER NOT NULL DEFAULT 0,\n    -- 分割录制：同一场直播的片段共享 group_id，clip_index 从 0 递增\n    group_id TEXT,\n    clip_index INTEGER NOT NULL DEFAULT 0,\n    split_reason TEXT,\n    split_manifest TEXT,\n    -- 后处理：源封装母带 + 派生文件。source_deleted 只表示源已进回收站。\n    source_path TEXT,\n    post_mode TEXT NOT NULL DEFAULT 'source',\n    post_state TEXT NOT NULL DEFAULT 'done',\n    source_deleted INTEGER NOT NULL DEFAULT 0,\n    post_error TEXT,\n    burn_options TEXT,\n    burn_task_id TEXT,\n    burn_path TEXT,\n    burn_state TEXT NOT NULL DEFAULT 'none',\n    burn_error TEXT,\n    quality_history TEXT,\n    burn_receipt TEXT,\n    auto_ass INTEGER NOT NULL DEFAULT 0\n);\n\nCREATE INDEX IF NOT EXISTS idx_record_session_room\n    ON record_session (room_id, started_at DESC);\n\nCREATE INDEX IF NOT EXISTS idx_record_session_status\n    ON record_session (status, started_at DESC);\n\n-- 任务中心按开始时间倒序扫全表；没有这个索引时每次轮询都会临时排序。\nCREATE INDEX IF NOT EXISTS idx_record_session_started\n    ON record_session (started_at DESC);\n";
+CREATE TABLE IF NOT EXISTS record_session (\n    id TEXT PRIMARY KEY,\n    room_id TEXT NOT NULL REFERENCES room(id) ON DELETE CASCADE,\n    started_at INTEGER NOT NULL,\n    ended_at INTEGER,\n    status TEXT NOT NULL,\n    reason TEXT,\n    file_path TEXT,\n    file_size INTEGER NOT NULL DEFAULT 0,\n    duration_ms INTEGER NOT NULL DEFAULT 0,\n    quality TEXT,\n    line TEXT,\n    error TEXT,\n    danmaku_path TEXT,\n    danmaku_count INTEGER NOT NULL DEFAULT 0,\n    -- 分割录制：同一场直播的片段共享 group_id，clip_index 从 0 递增\n    group_id TEXT,\n    clip_index INTEGER NOT NULL DEFAULT 0,\n    split_reason TEXT,\n    split_manifest TEXT,\n    -- 后处理：源封装母带 + 派生文件。source_deleted 只表示源已进回收站。\n    source_path TEXT,\n    post_mode TEXT NOT NULL DEFAULT 'source',\n    post_state TEXT NOT NULL DEFAULT 'done',\n    source_deleted INTEGER NOT NULL DEFAULT 0,\n    post_error TEXT,\n    burn_options TEXT,\n    burn_task_id TEXT,\n    burn_path TEXT,\n    burn_state TEXT NOT NULL DEFAULT 'none',\n    burn_error TEXT,\n    quality_history TEXT,\n    burn_receipt TEXT,\n    auto_ass INTEGER NOT NULL DEFAULT 0,\n    capture_closed_at INTEGER\n);\n\nCREATE INDEX IF NOT EXISTS idx_record_session_room\n    ON record_session (room_id, started_at DESC);\n\nCREATE INDEX IF NOT EXISTS idx_record_session_status\n    ON record_session (status, started_at DESC);\n\n-- 任务中心按开始时间倒序扫全表；没有这个索引时每次轮询都会临时排序。\nCREATE INDEX IF NOT EXISTS idx_record_session_started\n    ON record_session (started_at DESC);\n";
 
 const TASK_EVENT_FTS_SCHEMA: &str = "
 -- 跨 Run 检索的全文索引：trigram 支持 `LIKE '%foo%'` 的任意子串，
@@ -350,6 +356,8 @@ impl Db {
             secret,
             fts_ready: std::sync::atomic::AtomicBool::new(false),
         };
+        db.init_clip_links()?;
+        db.init_chat_archives()?;
         // 老库没有 media_file 表：启动时按 file_path/source_path 回填一次。
         match db.backfill_media_files() {
             Ok(count) if count > 0 => {
@@ -403,40 +411,54 @@ impl Db {
     ///
     /// 结束时间取这批分片最后一次写入的 mtime，而不是「这次启动的时刻」（I1）：
     /// 崩溃后隔一夜再打开应用，32 KB 的残留分片不该显示成录了十个小时。
-    /// 连文件都找不到时才退回 now。
+    /// 连文件都找不到时才退回 now。已登记 `capture_closed_at` 的记录沿用该时刻，
+    /// 不重新按文件时间猜测，转入现有失败/中止恢复流程。
     pub fn close_orphan_sessions(
         &self,
         deferred: &std::collections::HashSet<String>,
     ) -> Result<usize, AppError> {
         let now = now_ts();
-        let rows: Vec<(String, Option<String>, i64, String)> = {
+        let rows: Vec<(String, Option<String>, i64, String, Option<i64>)> = {
             let conn = self.lock();
             let mut stmt = conn
                 .prepare(
-                    "SELECT id, file_path, started_at, room_id FROM record_session
+                    "SELECT id, file_path, started_at, room_id, capture_closed_at
+                       FROM record_session
                       WHERE status = 'recording'",
                 )
                 .map_err(db_err)?;
             let rows = stmt
                 .query_map([], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
                 })
                 .map_err(db_err)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?
         };
         let mut changed = 0;
-        for (id, file_path, started_at, room_id) in rows {
+        for (id, file_path, started_at, room_id, capture_closed_at) in rows {
             if deferred.contains(&id) {
                 continue;
             }
-            let last_data = file_path.as_deref().and_then(crate::segment::last_data_at);
-            let ended_at = orphan_ended_at(started_at, last_data, now);
+            let ended_at = match capture_closed_at {
+                Some(closed_at) => closed_at,
+                None => {
+                    let last_data = file_path.as_deref().and_then(crate::segment::last_data_at);
+                    orphan_ended_at(started_at, last_data, now)
+                }
+            };
             let conn = self.lock();
             changed += conn
                 .execute(
                     "UPDATE record_session
                         SET status = 'aborted', reason = 'app_exit',
-                            ended_at = ?2, duration_ms = (?2 - started_at) * 1000
+                            ended_at = COALESCE(capture_closed_at, ?2),
+                            duration_ms = MAX(0, (COALESCE(capture_closed_at, ?2) - started_at) * 1000)
                       WHERE id = ?1 AND status = 'recording'",
                     params![id, ended_at],
                 )
@@ -1182,10 +1204,15 @@ impl Db {
         Ok(())
     }
 
-    pub fn set_quality(&self, id: &str, record_qn: u32, view_qn: u32) -> Result<(), AppError> {
+    pub fn set_quality(
+        &self,
+        id: &str,
+        record_qn: Option<u32>,
+        view_qn: Option<u32>,
+    ) -> Result<(), AppError> {
         self.lock()
             .execute(
-                "UPDATE room SET record_qn = ?2, view_qn = ?3, updated_at = ?4 WHERE id = ?1",
+                "UPDATE room SET record_qn = COALESCE(?2,record_qn), view_qn = COALESCE(?3,view_qn), updated_at = ?4 WHERE id = ?1",
                 params![id, record_qn, view_qn, now_ts()],
             )
             .map_err(db_err)?;
@@ -1402,6 +1429,61 @@ impl Db {
         conn.commit().map_err(db_err)
     }
 
+    /// 登记旧会话采集已安全结束的时刻（Unix 秒）。只写交接证明，不改状态、时长或成片。
+    ///
+    /// 按房间、会话与 recording 状态条件更新；重复提交同一时刻视为成功，
+    /// 已登记其他时刻、会话已收尾或归属不符时拒绝，避免过期回调改写记录。
+    pub fn mark_capture_closed(
+        &self,
+        room_id: &str,
+        id: &str,
+        ended_at: i64,
+    ) -> Result<(), AppError> {
+        let conn = self.lock();
+        let changed = conn
+            .execute(
+                "UPDATE record_session
+                    SET capture_closed_at = ?3
+                  WHERE id = ?2 AND room_id = ?1
+                    AND status = 'recording' AND capture_closed_at IS NULL",
+                params![room_id, id, ended_at],
+            )
+            .map_err(db_err)?;
+        if changed == 1 {
+            return Ok(());
+        }
+        let existing: Option<Option<i64>> = conn
+            .query_row(
+                "SELECT capture_closed_at FROM record_session
+                  WHERE id = ?2 AND room_id = ?1",
+                params![room_id, id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        match existing {
+            Some(Some(closed_at)) if closed_at == ended_at => Ok(()),
+            Some(Some(_)) => Err(AppError::User("录像采集结束时间已登记为其他时刻".into())),
+            Some(None) => Err(AppError::User(
+                "录像状态已变化，无法登记采集结束时间".into(),
+            )),
+            None => Err(AppError::User("录像不存在或不属于该房间".into())),
+        }
+    }
+
+    /// 读取会话的采集安全结束时刻；未登记或会话不存在均为 None。
+    pub fn capture_closed_at(&self, id: &str) -> Result<Option<i64>, AppError> {
+        self.lock()
+            .query_row(
+                "SELECT capture_closed_at FROM record_session WHERE id = ?1",
+                params![id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()
+            .map_err(db_err)
+            .map(Option::flatten)
+    }
+
     /// 收尾并提交后处理结果：路径可能从源封装变成派生文件，所以一并更新。
     /// `ended_at` 始终是实际结束墙钟；`duration_ms` 为 `Some` 时按调用方给出的有效
     /// 成品时长（含有效区间估算，0 也算明确值）写入，只有 `None` 才退回旧的无断点墙钟估算。
@@ -1474,6 +1556,23 @@ impl Db {
             .map_err(db_err)?;
         refresh_room_last_session(&conn, &room_id).map_err(db_err)?;
         conn.commit().map_err(db_err)
+    }
+
+    /// 整场收尾完成后才能补充保存说明，避免覆盖其他失败或后续的恢复结果。
+    pub(crate) fn confirm_interrupted_recording_saved(
+        &self,
+        id: &str,
+        original: &str,
+        saved: &str,
+    ) -> Result<(), AppError> {
+        self.lock()
+            .execute(
+                "UPDATE record_session SET error = ?3 WHERE id = ?1 AND error = ?2
+             AND status = 'failed' AND reason = 'error' AND file_size > 0",
+                params![id, original, saved],
+            )
+            .map_err(db_err)?;
+        Ok(())
     }
 
     /// 校准录像真实时长（例如回放首次 ffprobe 发现旧库 duration_ms=0 或墙钟偏小）。
@@ -2201,9 +2300,37 @@ impl Db {
               SELECT id, source_path FROM record_session UNION ALL
               SELECT id, danmaku_path FROM record_session UNION ALL
               SELECT id, burn_path FROM record_session UNION ALL
-              SELECT session_id, path FROM media_file
+              SELECT session_id, path FROM media_file UNION ALL
+              SELECT session_id, raw_path FROM chat_archive UNION ALL
+              SELECT session_id, map_path FROM chat_archive
             ) WHERE id <> ?1 AND substr(path,1,length(?2)) = ?2 COLLATE NOCASE)",
                 params![id, prefix],
+                |row| row.get(0),
+            )
+            .map_err(db_err)
+    }
+
+    /// 其他录像是否按精确路径引用该文件；归档旁挂与用户导出不能靠基名判断。
+    pub(crate) fn other_session_owns_path(&self, id: &str, path: &Path) -> Result<bool, AppError> {
+        let path = path.to_string_lossy();
+        let path = path.trim();
+        if path.is_empty() {
+            return Ok(false);
+        }
+        self.lock()
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM (
+              SELECT id AS owner, file_path AS path FROM record_session UNION ALL
+              SELECT id, source_path FROM record_session UNION ALL
+              SELECT id, danmaku_path FROM record_session UNION ALL
+              SELECT id, burn_path FROM record_session UNION ALL
+              SELECT id, split_manifest FROM record_session UNION ALL
+              SELECT session_id, path FROM media_file UNION ALL
+              SELECT session_id, path FROM recording_recovery_copy UNION ALL
+              SELECT session_id, raw_path FROM chat_archive UNION ALL
+              SELECT session_id, map_path FROM chat_archive
+            ) WHERE owner <> ?1 AND path = ?2 COLLATE NOCASE)",
+                params![id, path],
                 |row| row.get(0),
             )
             .map_err(db_err)
@@ -2214,18 +2341,28 @@ impl Db {
         room_id: &str,
         handoff: Option<&str>,
     ) -> Result<bool, AppError> {
-        self.lock().query_row("SELECT EXISTS(SELECT 1 FROM record_session WHERE room_id=?1 AND status='recording' AND id IS NOT ?2)", params![room_id,handoff], |row| row.get(0)).map_err(db_err)
+        self.lock()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM record_session
+                  WHERE room_id = ?1 AND status = 'recording'
+                    AND capture_closed_at IS NULL AND id IS NOT ?2)",
+                params![room_id, handoff],
+                |row| row.get(0),
+            )
+            .map_err(db_err)
     }
 
     /// 上次没收尾的会话：启动时据此把遗留分片合成 mp4。
     ///
     /// 必须在 close_orphan_sessions 之前调用，否则状态已被改成 aborted，就找不到了。
+    /// 已登记 capture_closed_at 的记录已确认停止采集，不再进入杀进程/整组暂缓名单。
     pub fn recording_sessions(&self) -> Result<Vec<(String, String)>, AppError> {
         let conn = self.lock();
         let mut stmt = conn
             .prepare(
                 "SELECT id, file_path FROM record_session
-                  WHERE status = 'recording' AND file_path IS NOT NULL AND file_path <> ''",
+                  WHERE status = 'recording' AND capture_closed_at IS NULL
+                    AND file_path IS NOT NULL AND file_path <> ''",
             )
             .map_err(db_err)?;
         let rows = stmt
@@ -2468,7 +2605,9 @@ impl Db {
                               WHERE session_id=record_session.id AND state <> 'deleted'),
                             CASE WHEN file_path <> '' THEN file_size ELSE 0 END))
                             + COALESCE((SELECT SUM(size) FROM recording_recovery_copy
-                                WHERE session_id=record_session.id), 0)) AS bytes,
+                                WHERE session_id=record_session.id), 0)
+                            + COALESCE((SELECT COALESCE(raw_size, 0) + COALESCE(map_size, 0)
+                                FROM chat_archive WHERE session_id=record_session.id), 0)) AS bytes,
                         MIN(CASE WHEN file_path <> '' THEN started_at END) AS first_started,
                         MAX(CASE WHEN status = 'recording'
                                    OR split_manifest IS NOT NULL
@@ -2663,6 +2802,31 @@ impl Db {
         })
     }
 
+    /// 按稳定的会话与事件类型去重写入一条阶段事件；重复调用或恢复补发不会重复计数。
+    pub fn task_event_once(&self, event: &omnirec_ipc::TaskEvent) -> Result<bool, AppError> {
+        self.with_task_event_index(|conn, _| {
+            let changed = conn.execute(
+                "INSERT INTO task_event (task_id, run_id, kind, stage, state, percent, message, at)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
+                  WHERE NOT EXISTS (
+                      SELECT 1 FROM task_event
+                       WHERE task_id = ?1 AND kind = ?3 AND stage = ?4
+                  )",
+                params![
+                    event.task_id,
+                    event.run_id,
+                    event.kind,
+                    event.stage,
+                    event.state,
+                    event.percent.clamp(0, 100),
+                    event.message,
+                    event.at,
+                ],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
     /// 把 session id 或 group id 解析成同一场录制的所有片段 id。
     /// 任务中心懒加载时间线时用它把 session:group 展开成每个片段的
     /// session:id，否则分割录制的详情只能看到首片段事件。
@@ -2775,7 +2939,7 @@ impl Db {
         );
         let filter = format!(
             "WHERE ({})
-              AND (?3 = 0 OR e.state IN ('failed', 'interrupted'))
+              AND (?3 = 0 OR e.state IN ('failed', 'interrupted', 'partial'))
               AND (?4 = '' OR r.platform = ?4 OR r.platform IS NULL)",
             clauses.join(" OR ")
         );
@@ -3007,10 +3171,11 @@ impl Db {
             // phase:* 是 Run 的阶段事件（缩略图、收尾等），按设计只挂在
             // run_id 上、不写 task_history；不能当成孤儿事件删掉，否则每次
             // 收尾都会把刚写入的时间线清空。真正孤儿的 phase 事件由下面的
-            // 时间窗口兜底。
+            // 时间窗口兜底。收尾提示按录制会话保留，已删会话的过期提示同样回收。
             "DELETE FROM task_event
                   WHERE task_id NOT IN (SELECT id FROM task_history)
-                    AND task_id NOT LIKE 'phase:%'",
+                    AND task_id NOT LIKE 'phase:%'
+                    AND task_id NOT LIKE 'finalize:notice:%'",
             [],
         )?;
         pruned.events += tx.execute(
@@ -3018,6 +3183,10 @@ impl Db {
             // 刻意保留的 500 条历史任务），必须保留其时间线；只清理真正孤立的旧事件。
             "DELETE FROM task_event
                   WHERE at < ?1
+                    AND NOT (task_id LIKE 'finalize:notice:%' AND EXISTS (
+                        SELECT 1 FROM record_session s
+                         WHERE s.id = substr(task_event.run_id, 9)
+                    ))
                     AND NOT EXISTS (
                         SELECT 1 FROM task_history h WHERE h.id = task_event.task_id
                     )",
@@ -3205,7 +3374,8 @@ impl Db {
         let mut q = conn.prepare("SELECT file_path FROM record_session UNION SELECT source_path FROM record_session
                 UNION SELECT danmaku_path FROM record_session UNION SELECT split_manifest FROM record_session
                 UNION SELECT burn_path FROM record_session
-                UNION SELECT path FROM media_file UNION SELECT path FROM recording_recovery_copy").map_err(db_err)?;
+                UNION SELECT path FROM media_file UNION SELECT path FROM recording_recovery_copy
+                UNION SELECT raw_path FROM chat_archive UNION SELECT map_path FROM chat_archive").map_err(db_err)?;
         let rows = q
             .query_map([], |row| row.get::<_, Option<String>>(0))
             .map_err(db_err)?;
@@ -3310,6 +3480,13 @@ impl Db {
         ] {
             tx.execute(
                 &format!("UPDATE record_session SET {column}=?1 WHERE {column}=?2"),
+                params![new, old],
+            )
+            .map_err(db_err)?;
+        }
+        for column in ["raw_path", "map_path"] {
+            tx.execute(
+                &format!("UPDATE chat_archive SET {column}=?1 WHERE {column}=?2"),
                 params![new, old],
             )
             .map_err(db_err)?;
@@ -4075,6 +4252,10 @@ fn migrate_in(conn: &Connection) -> Result<(), AppError> {
             "burn_error",
             "ALTER TABLE record_session ADD COLUMN burn_error TEXT",
         ),
+        (
+            "capture_closed_at",
+            "ALTER TABLE record_session ADD COLUMN capture_closed_at INTEGER",
+        ),
     ] {
         if !columns.iter().any(|column| column == name) {
             conn.execute(ddl, []).map_err(db_err)?;
@@ -4252,37 +4433,37 @@ fn migrate_in(conn: &Connection) -> Result<(), AppError> {
                 last_session_id = (
                     SELECT id FROM record_session
                     WHERE room_id = room.id
-                    ORDER BY started_at DESC, id DESC LIMIT 1
+                    ORDER BY started_at DESC, rowid DESC LIMIT 1
                 ),
                 last_session_started_at = (
                     SELECT started_at FROM record_session
                     WHERE room_id = room.id
-                    ORDER BY started_at DESC, id DESC LIMIT 1
+                    ORDER BY started_at DESC, rowid DESC LIMIT 1
                 ),
                 last_session_duration_ms = COALESCE((
                     SELECT duration_ms FROM record_session
                     WHERE room_id = room.id
-                    ORDER BY started_at DESC, id DESC LIMIT 1
+                    ORDER BY started_at DESC, rowid DESC LIMIT 1
                 ), 0),
                 last_session_status = (
                     SELECT status FROM record_session
                     WHERE room_id = room.id
-                    ORDER BY started_at DESC, id DESC LIMIT 1
+                    ORDER BY started_at DESC, rowid DESC LIMIT 1
                 ),
                 last_session_reason = (
                     SELECT reason FROM record_session
                     WHERE room_id = room.id
-                    ORDER BY started_at DESC, id DESC LIMIT 1
+                    ORDER BY started_at DESC, rowid DESC LIMIT 1
                 ),
                 last_session_file_size = COALESCE((
                     SELECT file_size FROM record_session
                     WHERE room_id = room.id
-                    ORDER BY started_at DESC, id DESC LIMIT 1
+                    ORDER BY started_at DESC, rowid DESC LIMIT 1
                 ), 0),
                 last_session_quality = (
                     SELECT quality FROM record_session
                     WHERE room_id = room.id
-                    ORDER BY started_at DESC, id DESC LIMIT 1
+                    ORDER BY started_at DESC, rowid DESC LIMIT 1
                 )",
             [],
         )
@@ -4352,43 +4533,44 @@ fn db_err(err: rusqlite::Error) -> AppError {
 }
 
 /// 房间表的最近一场录制摘要：session 写入/收尾/删除后调用，监控列表只读 room。
+/// `started_at` 同秒时按写入顺序（rowid）打破平局，旧场迟提交或 id 随机顺序不得覆盖新场。
 fn refresh_room_last_session(conn: &Connection, room_id: &str) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE room SET
             last_session_id = (
                 SELECT id FROM record_session
                 WHERE room_id = ?1
-                ORDER BY started_at DESC, id DESC LIMIT 1
+                ORDER BY started_at DESC, rowid DESC LIMIT 1
             ),
             last_session_started_at = (
                 SELECT started_at FROM record_session
                 WHERE room_id = ?1
-                ORDER BY started_at DESC, id DESC LIMIT 1
+                ORDER BY started_at DESC, rowid DESC LIMIT 1
             ),
             last_session_duration_ms = COALESCE((
                 SELECT duration_ms FROM record_session
                 WHERE room_id = ?1
-                ORDER BY started_at DESC, id DESC LIMIT 1
+                ORDER BY started_at DESC, rowid DESC LIMIT 1
             ), 0),
             last_session_status = (
                 SELECT status FROM record_session
                 WHERE room_id = ?1
-                ORDER BY started_at DESC, id DESC LIMIT 1
+                ORDER BY started_at DESC, rowid DESC LIMIT 1
             ),
             last_session_reason = (
                 SELECT reason FROM record_session
                 WHERE room_id = ?1
-                ORDER BY started_at DESC, id DESC LIMIT 1
+                ORDER BY started_at DESC, rowid DESC LIMIT 1
             ),
             last_session_file_size = COALESCE((
                 SELECT file_size FROM record_session
                 WHERE room_id = ?1
-                ORDER BY started_at DESC, id DESC LIMIT 1
+                ORDER BY started_at DESC, rowid DESC LIMIT 1
             ), 0),
             last_session_quality = (
                 SELECT quality FROM record_session
                 WHERE room_id = ?1
-                ORDER BY started_at DESC, id DESC LIMIT 1
+                ORDER BY started_at DESC, rowid DESC LIMIT 1
             )
           WHERE id = ?1",
         params![room_id],
@@ -5112,6 +5294,313 @@ mod tests {
     }
 
     #[test]
+    fn capture_closed_handoff_is_idempotent_and_releases_room_guard() {
+        let (db, _path) = temp_db("capture-closed-guard");
+        seed_media(&db);
+        assert_eq!(db.capture_closed_at("s-a3").unwrap(), None);
+        assert_eq!(db.capture_closed_at("missing").unwrap(), None);
+        assert!(db.room_has_unclosed_recording("rm-a", None).unwrap());
+        assert!(!db
+            .room_has_unclosed_recording("rm-a", Some("s-a3"))
+            .unwrap());
+        assert!(db
+            .room_has_unclosed_recording("rm-a", Some("other"))
+            .unwrap());
+
+        db.mark_capture_closed("rm-a", "s-a3", 4_500)
+            .expect("登记采集结束时刻失败");
+        assert_eq!(db.capture_closed_at("s-a3").unwrap(), Some(4_500));
+        let row = db.get_session("s-a3").unwrap().unwrap();
+        assert_eq!(row.status, "recording", "交接证明不改最终状态");
+        assert_eq!(row.started_at, 4_000);
+        assert_eq!(row.ended_at, None);
+        assert_eq!(row.duration_ms, 0);
+        assert_eq!(row.file_size, 999);
+        assert_eq!(row.file_path.as_deref(), Some("/tmp/a3.flv"));
+        assert!(
+            !db.room_has_unclosed_recording("rm-a", None).unwrap(),
+            "已安全交接的记录不再占用房间开录位"
+        );
+
+        // 多份记录：已交接的那份不阻断，其他未交接的仍按原规则阻断或走指定会话例外。
+        db.exec_batch_for_test(
+            "INSERT INTO record_session (id, room_id, started_at, status, file_path, file_size, duration_ms)
+             VALUES ('s-a4', 'rm-a', 4_100, 'recording', '/tmp/a4.flv', 0, 0);",
+        )
+        .unwrap();
+        assert!(db.room_has_unclosed_recording("rm-a", None).unwrap());
+        assert!(!db
+            .room_has_unclosed_recording("rm-a", Some("s-a4"))
+            .unwrap());
+        assert!(db
+            .room_has_unclosed_recording("rm-a", Some("s-a3"))
+            .unwrap());
+        db.mark_capture_closed("rm-a", "s-a4", 4_200).unwrap();
+        assert!(!db.room_has_unclosed_recording("rm-a", None).unwrap());
+
+        // 幂等：同房间、同会话、同结束时刻重复提交成功且不改值。
+        db.mark_capture_closed("rm-a", "s-a3", 4_500).unwrap();
+        assert_eq!(db.capture_closed_at("s-a3").unwrap(), Some(4_500));
+        // 不同时刻、错误房间、未知会话、已收尾但从未交接的记录都拒绝。
+        assert!(db.mark_capture_closed("rm-a", "s-a3", 4_600).is_err());
+        assert_eq!(db.capture_closed_at("s-a3").unwrap(), Some(4_500));
+        assert!(db.mark_capture_closed("rm-b", "s-a3", 4_500).is_err());
+        assert!(db.mark_capture_closed("rm-a", "missing", 4_500).is_err());
+        assert!(db.mark_capture_closed("rm-a", "s-a1", 4_500).is_err());
+        assert_eq!(db.capture_closed_at("s-a1").unwrap(), None);
+        // 最终状态登记后再重复同一交接提交仍幂等。
+        db.exec_batch_for_test("UPDATE record_session SET status = 'finished' WHERE id = 's-a3'")
+            .unwrap();
+        db.mark_capture_closed("rm-a", "s-a3", 4_500).unwrap();
+        assert_eq!(db.capture_closed_at("s-a3").unwrap(), Some(4_500));
+    }
+
+    #[test]
+    fn orphan_close_uses_capture_closed_time_and_keeps_safe_groups() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let (db, _path) = temp_db("orphan-captured");
+        let dir = tempfile::tempdir().unwrap();
+        let closed_path = dir.path().join("closed.mp4");
+        let closed_part = crate::segment::part_name(&closed_path, 0);
+        std::fs::write(&closed_part, [1u8; 16]).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&closed_part)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_500))
+            .unwrap();
+        let open_path = dir.path().join("open.mp4");
+        let open_part = crate::segment::part_name(&open_path, 0);
+        std::fs::write(&open_part, [2u8; 16]).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&open_part)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_200))
+            .unwrap();
+
+        db.exec_batch_for_test(&format!(
+            "INSERT INTO room (id, platform, room_key, canonical_url, host_name, title, created_at, updated_at)
+             VALUES ('rm-closed', 'bilibili', '11', 'https://live.bilibili.com/11', '主播一', '已交接', 0, 0),
+                    ('rm-open', 'douyu', '12', 'https://www.douyu.com/12', '主播二', '未交接', 0, 0);
+             INSERT INTO record_session
+                (id, room_id, started_at, status, file_path, file_size, duration_ms, capture_closed_at)
+             VALUES ('s-closed', 'rm-closed', 1700000000, 'recording', '{}', 16, 0, 1700000060),
+                    ('s-open', 'rm-open', 1700000000, 'recording', '{}', 16, 0, NULL);",
+            closed_part,
+            open_part,
+        ))
+        .unwrap();
+
+        assert_eq!(
+            db.recording_sessions().unwrap(),
+            vec![("s-open".to_string(), open_part.clone())],
+            "已登记采集结束时刻的记录不再进入杀进程/整组暂缓查询"
+        );
+        assert!(!db.room_has_unclosed_recording("rm-closed", None).unwrap());
+        assert!(db.room_has_unclosed_recording("rm-open", None).unwrap());
+
+        // 安全组暂缓的会话保持原状，其余按原逻辑用分片 mtime 收尾。
+        let deferred: std::collections::HashSet<String> =
+            ["s-closed".to_string()].into_iter().collect();
+        assert_eq!(db.close_orphan_sessions(&deferred).unwrap(), 1);
+        let closed = db.get_session("s-closed").unwrap().unwrap();
+        assert_eq!(closed.status, "recording");
+        assert_eq!(
+            db.capture_closed_at("s-closed").unwrap(),
+            Some(1_700_000_060)
+        );
+        let open = db.get_session("s-open").unwrap().unwrap();
+        assert_eq!(open.status, "aborted");
+        assert_eq!(open.reason.as_deref(), Some("app_exit"));
+        assert_eq!(open.ended_at, Some(1_700_000_200));
+        assert_eq!(open.duration_ms, 200_000);
+
+        // 解除暂缓后按已关闭时刻进入现有失败/中止恢复列表，不按分片 mtime 重算。
+        assert_eq!(db.close_orphan_sessions(&Default::default()).unwrap(), 1);
+        let closed = db.get_session("s-closed").unwrap().unwrap();
+        assert_eq!(closed.status, "aborted");
+        assert_eq!(closed.reason.as_deref(), Some("app_exit"));
+        assert_eq!(closed.ended_at, Some(1_700_000_060), "保留原采集结束时刻");
+        assert_eq!(closed.duration_ms, 60_000, "不得被更晚的分片 mtime 覆盖");
+        assert_eq!(
+            db.capture_closed_at("s-closed").unwrap(),
+            Some(1_700_000_060)
+        );
+        assert!(!db.room_has_unclosed_recording("rm-closed", None).unwrap());
+        let recoverable = db.unfinished_sessions(None).unwrap();
+        let ids: Vec<_> = recoverable.iter().map(|(id, _)| id.as_str()).collect();
+        assert!(ids.contains(&"s-closed") && ids.contains(&"s-open"));
+        assert!(db.recording_sessions().unwrap().is_empty());
+    }
+
+    #[test]
+    fn room_last_session_summary_same_second_uses_creation_order() {
+        let (db, _path) = temp_db("summary-same-second");
+        db.exec_batch_for_test(
+            "INSERT INTO room (id, platform, room_key, canonical_url, host_name, title, created_at, updated_at)
+             VALUES ('rm-same', 'bilibili', '21', 'https://live.bilibili.com/21', '主播', '同秒', 0, 0);
+             INSERT INTO record_session (id, room_id, started_at, status, file_path, file_size, duration_ms)
+             VALUES ('z-old', 'rm-same', 1000, 'recording', '/tmp/z-old.flv', 0, 0),
+                    ('a-new', 'rm-same', 1000, 'recording', '/tmp/a-new.flv', 0, 0);",
+        )
+        .unwrap();
+        {
+            let conn = db.lock();
+            refresh_room_last_session(&conn, "rm-same").unwrap();
+        }
+        let room = db.get_room("rm-same").unwrap().unwrap();
+        assert_eq!(
+            room.last_session_id.as_deref(),
+            Some("a-new"),
+            "started_at 同秒时以实际创建顺序而非随机 id 决定摘要"
+        );
+        assert_eq!(room.last_session_started_at, Some(1000));
+        assert_eq!(room.last_session_status.as_deref(), Some("recording"));
+
+        db.finish_session_with_post(
+            "z-old",
+            "finished",
+            "stream_ended",
+            1_050,
+            "/tmp/z-old.flv",
+            10,
+            None,
+            "source",
+            "done",
+            false,
+            None,
+            None,
+            0,
+            None,
+            Some(50_000),
+        )
+        .unwrap();
+        let room = db.get_room("rm-same").unwrap().unwrap();
+        assert_eq!(
+            room.last_session_id.as_deref(),
+            Some("a-new"),
+            "旧场迟提交不能替换新场摘要"
+        );
+        assert_eq!(room.last_session_status.as_deref(), Some("recording"));
+        assert_eq!(room.last_session_duration_ms, 0);
+        assert_eq!(room.last_session_file_size, 0);
+
+        db.finish_session_with_post(
+            "a-new",
+            "finished",
+            "stream_ended",
+            1_060,
+            "/tmp/a-new.flv",
+            20,
+            None,
+            "source",
+            "done",
+            false,
+            None,
+            None,
+            0,
+            None,
+            Some(60_000),
+        )
+        .unwrap();
+        let room = db.get_room("rm-same").unwrap().unwrap();
+        assert_eq!(room.last_session_id.as_deref(), Some("a-new"));
+        assert_eq!(room.last_session_status.as_deref(), Some("finished"));
+        assert_eq!(room.last_session_duration_ms, 60_000);
+        assert_eq!(room.last_session_file_size, 20);
+    }
+
+    #[test]
+    fn legacy_record_session_migration_adds_nullable_capture_closed_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy-capture.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE room (
+                    id TEXT PRIMARY KEY,
+                    platform TEXT NOT NULL,
+                    room_key TEXT NOT NULL,
+                    platform_uid TEXT,
+                    batch_follow INTEGER NOT NULL DEFAULT 0,
+                    internal_room_id TEXT,
+                    canonical_url TEXT NOT NULL,
+                    title TEXT NOT NULL DEFAULT '',
+                    host_name TEXT NOT NULL DEFAULT '',
+                    avatar_url TEXT,
+                    cover_url TEXT,
+                    area_name TEXT,
+                    is_live INTEGER NOT NULL DEFAULT 0,
+                    started_at INTEGER,
+                    online INTEGER,
+                    auto_record INTEGER NOT NULL DEFAULT 1,
+                    monitor_paused INTEGER NOT NULL DEFAULT 0,
+                    record_qn INTEGER NOT NULL DEFAULT 10000,
+                    view_qn INTEGER NOT NULL DEFAULT 0,
+                    record_line TEXT,
+                    last_checked_at INTEGER,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    UNIQUE (platform, room_key)
+                );
+                CREATE TABLE record_session (
+                    id TEXT PRIMARY KEY,
+                    room_id TEXT NOT NULL,
+                    started_at INTEGER NOT NULL,
+                    ended_at INTEGER,
+                    status TEXT NOT NULL,
+                    reason TEXT,
+                    file_path TEXT,
+                    file_size INTEGER NOT NULL DEFAULT 0,
+                    duration_ms INTEGER NOT NULL DEFAULT 0,
+                    quality TEXT,
+                    line TEXT,
+                    error TEXT
+                );
+                INSERT INTO room (id, platform, room_key, canonical_url, title, host_name, created_at, updated_at)
+                VALUES ('rm-legacy', 'bilibili', '31', 'https://live.bilibili.com/31', '老房间', '老主播', 900, 1000);
+                INSERT INTO record_session (id, room_id, started_at, ended_at, status, file_path, file_size, duration_ms)
+                VALUES ('z-old', 'rm-legacy', 1000, 1050, 'finished', '/tmp/z-old.flv', 10, 50000),
+                       ('a-new', 'rm-legacy', 1000, NULL, 'recording', '/tmp/a-new.flv', 0, 0);",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).expect("升级旧库失败");
+        let col_count: i64 = db
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('record_session') WHERE name = 'capture_closed_at'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(col_count, 1);
+        assert_eq!(
+            db.capture_closed_at("z-old").unwrap(),
+            None,
+            "旧记录默认 NULL"
+        );
+        assert_eq!(db.capture_closed_at("a-new").unwrap(), None);
+        let old = db.get_session("z-old").unwrap().unwrap();
+        assert_eq!(old.status, "finished");
+        assert_eq!(old.ended_at, Some(1050));
+        assert_eq!(old.file_size, 10);
+        assert!(db.room_has_unclosed_recording("rm-legacy", None).unwrap());
+        let room = db.get_room("rm-legacy").unwrap().unwrap();
+        assert_eq!(
+            room.last_session_id.as_deref(),
+            Some("a-new"),
+            "旧库回填摘要同秒按实际写入顺序"
+        );
+        assert_eq!(room.last_session_status.as_deref(), Some("recording"));
+        // 升级后的旧 recording 记录仍可按旧逻辑补登交接。
+        db.mark_capture_closed("rm-legacy", "a-new", 1100).unwrap();
+        assert_eq!(db.capture_closed_at("a-new").unwrap(), Some(1100));
+        assert!(!db.room_has_unclosed_recording("rm-legacy", None).unwrap());
+    }
+
+    #[test]
     fn unfinished_sessions_only_covers_failed_and_aborted() {
         let (db, _path) = temp_db("unfinished");
         seed_media(&db);
@@ -5428,6 +5917,26 @@ mod tests {
         clip.id = "s-b2".into();
         db.create_clip(&clip, "s-b1", 1, Some("duration")).unwrap();
         assert!(db.session_auto_ass("s-b2").unwrap());
+    }
+
+    #[test]
+    fn saved_notice_requires_nonempty_interrupted_session_and_unchanged_failure() {
+        let (db, _path) = temp_db("saved-interruption");
+        seed_media(&db);
+        for (status, reason, bytes, msg, expected) in [
+            ("failed", "error", 128, "denied", "saved"),
+            ("failed", "error", 0, "denied", "denied"),
+            ("failed", "error", 128, "other", "other"),
+            ("failed", "finalize_failed", 128, "denied", "denied"),
+            ("finished", "error", 128, "denied", "denied"),
+        ] {
+            db.lock().execute("UPDATE record_session SET status=?1, reason=?2, file_size=?3, error=?4 WHERE id='s-a1'", params![status,reason,bytes,msg]).unwrap();
+            db.confirm_interrupted_recording_saved("s-a1", "denied", "saved")
+                .unwrap();
+            let row = db.get_session("s-a1").unwrap().unwrap();
+            assert_eq!(row.error.as_deref(), Some(expected));
+            assert_eq!(row.status, status);
+        }
     }
 
     #[test]
@@ -6275,6 +6784,46 @@ mod tests {
     }
 
     #[test]
+    fn stable_finalize_notice_event_is_deduplicated_and_survives_pruning() {
+        let (db, _path) = temp_db("finalize-notice-dedup");
+        seed_media(&db);
+        let event = omnirec_ipc::TaskEvent {
+            id: 0,
+            task_id: "finalize:notice:s-a1:fallback".into(),
+            run_id: Some("session:s-a1".into()),
+            kind: "finalize".into(),
+            stage: "fallback".into(),
+            state: "done".into(),
+            percent: 100,
+            message: Some("notice".into()),
+            at: 100,
+        };
+        assert!(db.task_event_once(&event).unwrap());
+        assert!(!db.task_event_once(&event).unwrap());
+        let page = db
+            .task_event_page(&["session:s-a1".into()], None, 10)
+            .unwrap();
+        assert_eq!(page.events.len(), 1);
+        // 提示事件不挂 task_history，也不能按普通孤儿事件清理。
+        db.prune_task_data(1_000_000, 1, 10, 10).unwrap();
+        let page = db
+            .task_event_page(&["session:s-a1".into()], None, 10)
+            .unwrap();
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].stage, "fallback");
+        let mut orphan = event;
+        orphan.run_id = Some("session:removed".into());
+        orphan.task_id = "finalize:notice:removed:fallback".into();
+        db.task_event_once(&orphan).unwrap();
+        db.prune_task_data(1_000_000, 1, 10, 10).unwrap();
+        assert!(db
+            .task_event_page(&["session:removed".into()], None, 10)
+            .unwrap()
+            .events
+            .is_empty());
+    }
+
+    #[test]
     fn session_group_ids_expands_every_clip_in_the_group() {
         let (db, _path) = temp_db("session-group-ids");
         seed_media(&db);
@@ -7006,6 +7555,7 @@ mod tests {
         };
         assert!(!has_column("record_session", "danmaku_path"));
         assert!(!has_column("record_session", "burn_state"));
+        assert!(!has_column("record_session", "capture_closed_at"));
         assert!(!has_column("task_history", "queued_at"));
         assert!(!has_column("room", "last_session_id"));
         assert!(!has_column("room", "title_include"));

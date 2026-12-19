@@ -77,7 +77,11 @@ test("弹幕：WSS 只经统一 websocket::open，前置请求全部使用 Danma
 });
 
 test("观看/录制 FFmpeg：统一 MediaInput 参数并显式区分普通直连、受控代理与隧道", () => {
-  const [media, egress, view, recorder] = ["proxy/media.rs", "proxy/media/egress.rs", "view.rs", "recorder.rs"].map((p) => rust.get(`src-tauri/src/${p}`));
+  const [media, egress, view, recordingCore] = ["proxy/media.rs", "proxy/media/egress.rs", "view.rs", "recorder.rs"].map((p) => rust.get(`src-tauri/src/${p}`));
+  const acquisition = rust.get("src-tauri/src/recorder/acquisition.rs");
+  const handoff = rust.get("src-tauri/src/recorder/handoff.rs");
+  assert.ok(recordingCore && acquisition && handoff);
+  const recorder = [recordingCore, acquisition, handoff].join("\n");
   assert.ok(media && egress && view && recorder, "缺少媒体统一路径源码");
   assert.match(media, /fn\s+prepare\s*\(\s*route\s*:\s*&Route\s*,\s*candidate\s*:\s*&StreamCandidate/, "统一媒体入口签名变化需复核");
   const m = flat(media);
@@ -110,6 +114,19 @@ test("观看/录制 FFmpeg：统一 MediaInput 参数并显式区分普通直连
     assert.match(tool.split(/\.arg\("-i"\)|\.arg\(path\)/)[0], /"-protocol_whitelist",\s*"file"/, "重封装、探测和解码仅允许本地文件");
   }
   const localExceptions = new Set([splicePath, "src-tauri/src/local.rs", "src-tauri/src/post.rs", "src-tauri/src/postprocess.rs", "src-tauri/src/segment.rs", "src-tauri/src/thumbs.rs", "src-tauri/src/stream/demo.rs"]);
+  // 277 的检测、规格探测、临时输出和接缝校验都只读取已登记的本地文件。
+  for (const [subpath, count] of [
+    ["cross_clip/detect.rs", 1],
+    ["cross_clip/profile.rs", 1],
+    ["postprocess/render_clips.rs", 3],
+  ]) {
+    const path = "src-tauri/src/" + subpath;
+    const src = rust.get(path);
+    assert.ok(src);
+    assert.doesNotMatch(src, /https?:\/\/|StreamCandidate|MediaInput|"-http_proxy"/);
+    assert.equal((src.match(/"-protocol_whitelist",\s*"file"/g) ?? []).length, count, path);
+    localExceptions.add(path);
+  }
   const unified = new Set(["src-tauri/src/view.rs", "src-tauri/src/recorder.rs"]);
   const ffmpegSpawn = /background_async\s*\([^)]*ffmpeg|Command::new\s*\([^)]*ffmpeg|ffmpeg::binary\s*\(\s*\)/;
   const stray = [...rust].filter(([path, src]) => !localExceptions.has(path) && !unified.has(path) && ffmpegSpawn.test(src)).map(([path]) => path);

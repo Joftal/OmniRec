@@ -6,6 +6,8 @@
 pub const STAGE_LABELS: &[(&str, &str)] = &[
     ("record", "录制"),
     ("finalize", "收尾"),
+    ("fallback", "回退原片"),
+    ("incomplete", "未完成"),
     ("post", "后处理"),
     ("burn", "烧录"),
     ("commit", "入库"),
@@ -36,6 +38,8 @@ pub const STAGE_LABELS: &[(&str, &str)] = &[
 pub const STAGE_LABELS_EN: &[(&str, &str)] = &[
     ("record", "Record"),
     ("finalize", "Finalize"),
+    ("fallback", "Original fallback"),
+    ("incomplete", "Incomplete"),
     ("post", "Post"),
     ("burn", "Burn"),
     ("commit", "Commit"),
@@ -168,6 +172,12 @@ mod tests {
     #[test]
     fn labels_cover_both_languages() {
         assert_eq!(stage_label_for(None, "record"), "录制");
+        assert_eq!(stage_label_for(None, "fallback"), "回退原片");
+        assert_eq!(
+            stage_label_for(Some("en-US"), "fallback"),
+            "Original fallback"
+        );
+        assert_eq!(stage_label_for(Some("en-US"), "incomplete"), "Incomplete");
         assert_eq!(stage_label_for(Some("zh-CN"), "thumbnail"), "封面");
         assert_eq!(
             stage_label_for(Some("en-US"), "postprocessing"),

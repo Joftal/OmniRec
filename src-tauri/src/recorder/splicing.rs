@@ -364,6 +364,53 @@ pub(crate) fn verify_retained(
     Ok(())
 }
 
+/// 复验当前原始分片是否仍与裁剪回执记录一致，不依赖时间轴旁挂。
+/// 回退原片前必须通过严格校验；已有成片的补缺恢复可允许已成功片段的分片被清理，
+/// 但任何现存分片仍必须与回执指纹逐项一致，额外出现的分片也视为不一致。
+pub(crate) async fn verify_originals(
+    source: &Path,
+    receipt: &ManifestSplicing,
+    allow_missing: bool,
+) -> Result<(), String> {
+    let source = source.to_owned();
+    let receipt = receipt.clone();
+    tokio::task::spawn_blocking(move || verify_originals_sync(&source, &receipt, allow_missing))
+        .await
+        .map_err(|err| err.to_string())?
+}
+
+pub(crate) fn verify_originals_sync(
+    source: &Path,
+    receipt: &ManifestSplicing,
+    allow_missing: bool,
+) -> Result<(), String> {
+    if receipt.version != SPLICING_VERSION {
+        return Err("裁剪回执版本不受支持".into());
+    }
+    let stored_parts: HashSet<u32> = receipt.originals.iter().map(|item| item.part).collect();
+    if receipt.originals.len() != stored_parts.len() {
+        return Err("裁剪回执原件指纹重复".into());
+    }
+    let current = collect_originals_sync(source)?;
+    if !allow_missing {
+        if current != receipt.originals {
+            return Err("原始分片与裁剪回执不一致".into());
+        }
+        return Ok(());
+    }
+    let stored: std::collections::HashMap<u32, &PartFingerprint> = receipt
+        .originals
+        .iter()
+        .map(|item| (item.part, item))
+        .collect();
+    for fingerprint in &current {
+        if stored.get(&fingerprint.part).copied() != Some(fingerprint) {
+            return Err("原始分片与裁剪回执不一致".into());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,6 +481,66 @@ mod tests {
         assert!(validate_metas(&[(0, 10, 101)], &originals).is_err());
         assert!(validate_metas(&[(3, 10, 130), (0, 10, 100)], &originals).is_err());
         assert!(validate_metas(&[(0, 0, 100)], &originals).is_err());
+    }
+
+    #[tokio::test]
+    async fn original_fingerprint_check_is_strict_before_fallback_and_allows_cleaned_parts_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("live.flv");
+        let first = std::path::PathBuf::from(crate::segment::part_name(&source, 0));
+        let second = std::path::PathBuf::from(crate::segment::part_name(&source, 1));
+        std::fs::write(&first, b"old-part").unwrap();
+        std::fs::write(&second, b"new-part").unwrap();
+        let w = 1_700_000_000_000i64;
+        let timeline_json = serde_json::json!({
+            "version": 1,
+            "session_id": "s1",
+            "writer_start_ms": w,
+            "runs": [
+                {"media_start_ms": 0, "media_end_ms": 10_000, "wall_start_ms": w,
+                 "wall_end_ms": w + 10_000, "first_part": 0, "last_part": 0, "recovered": false},
+                {"media_start_ms": 10_000, "media_end_ms": 16_000, "wall_start_ms": w + 14_000,
+                 "wall_end_ms": w + 20_000, "first_part": 1, "last_part": 1, "recovered": false}
+            ],
+            "gaps": [],
+            "cuts": [serde_json::to_value(cut(0, 1, 4_000)).unwrap()],
+            "duplicate_parts": []
+        });
+        std::fs::write(
+            super::super::timeline::timeline_path(&source),
+            timeline_json.to_string(),
+        )
+        .unwrap();
+        let timeline = super::super::timeline::Timeline::load(&source)
+            .unwrap()
+            .unwrap();
+        let receipt = receipt_from_timeline(&source, "s1", &timeline)
+            .await
+            .unwrap();
+        verify_originals(&source, &receipt, false).await.unwrap();
+        verify_originals(&source, &receipt, true).await.unwrap();
+        let original_mtime = std::fs::metadata(&second).unwrap().modified().unwrap();
+        std::fs::write(&second, b"tampered").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&second)
+            .unwrap()
+            .set_modified(original_mtime)
+            .unwrap();
+        assert!(verify_originals(&source, &receipt, false).await.is_err());
+        assert!(verify_originals(&source, &receipt, true).await.is_err());
+        std::fs::write(&second, b"new-part").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&second)
+            .unwrap()
+            .set_modified(original_mtime)
+            .unwrap();
+        std::fs::remove_file(&second).unwrap();
+        assert!(verify_originals(&source, &receipt, false).await.is_err());
+        verify_originals(&source, &receipt, true).await.unwrap();
+        std::fs::write(crate::segment::part_name(&source, 2), b"extra").unwrap();
+        assert!(verify_originals(&source, &receipt, true).await.is_err());
     }
 
     #[tokio::test]

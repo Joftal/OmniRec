@@ -331,6 +331,27 @@ pub(crate) fn owned_files(
             tracing::warn!(file = %path.display(), "恢复副本已变更，保留现有文件");
         }
     }
+    // 弹幕归档只认本场登记表里的精确路径：不按同名扫描，不碰用户另存的导出副本；
+    // 其他录像仍以精确路径引用时保留文件，避免误删。
+    if let Some(archive) = db.chat_archive(&session.id)? {
+        if let Some(registered) = crate::chat_archive::locate(db, session)? {
+            registered.verify()?;
+        }
+        for raw in [archive.raw_path, archive.map_path].into_iter().flatten() {
+            let Some(path) = non_empty_path(Some(raw.as_str())) else {
+                continue;
+            };
+            if db.other_session_owns_path(&session.id, path)? {
+                tracing::warn!(
+                    session = %session.id,
+                    file = %path.display(),
+                    "弹幕归档仍被其他录像引用，保留文件"
+                );
+                continue;
+            }
+            files.push(path.to_path_buf());
+        }
+    }
     // 删源后 source_path 仍指向回收站里的母带，但它旁边的 split.json、
     // 分片和弹幕旁挂仍是本场录像的专属内部文件，必须继续清理；不能因为
     // source_deleted 就把 original 置空，留下永远占着 recording_stem_in_use
@@ -869,5 +890,100 @@ mod tests {
         let removed = remove_owned_files(&files).expect("空串路径不应阻断正常删除");
         assert!(removed > 0);
         assert!(!source.exists() && !track.exists() && !main.exists());
+    }
+
+    #[test]
+    fn owned_files_cleans_only_owned_chat_archives_and_keeps_exports() {
+        let db = Db::open(Path::new(":memory:")).expect("内存库");
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let main = dir.path().join("live.mp4");
+        let raw = dir.path().join("live.chat.raw.jsonl");
+        let map = dir.path().join("live.chat.map.json");
+        let export = dir.path().join("live.export-1.chat.raw.jsonl");
+        let sibling = dir.path().join("live.chat.map.json.tmp");
+        let legacy_main = dir.path().join("legacy.mp4");
+        let legacy_raw = dir.path().join("legacy.chat.raw.jsonl");
+        for path in [
+            &main,
+            &raw,
+            &map,
+            &export,
+            &sibling,
+            &legacy_main,
+            &legacy_raw,
+        ] {
+            std::fs::write(path, b"payload").expect("写测试文件失败");
+        }
+        db.exec_batch_for_test(
+                "INSERT INTO room (id, platform, room_key, canonical_url, host_name, title, created_at, updated_at)
+                 VALUES ('r', 'bilibili', '1', 'fixture', 'host', 'title', 0, 0);",
+            )
+            .unwrap();
+        let insert = |id: &str, file: &Path| {
+            db.exec_batch_for_test(&format!("INSERT INTO record_session (id,room_id,started_at,status,file_path,file_size) VALUES ('{id}','r',1,'finished','{}',1000)",file.display())).unwrap();
+        };
+        insert("s", &main);
+        insert("legacy", &legacy_main);
+        std::fs::remove_file(&map).unwrap();
+        crate::chat_archive::write_map(
+            &main,
+            &crate::chat_archive::Summary {
+                raw: 1,
+                replay: 1,
+                complete: true,
+                ..Default::default()
+            },
+            &serde_json::json!({}),
+        )
+        .unwrap();
+        crate::chat_archive::register(&db, "s", &main).unwrap();
+        let session = db.get_session("s").unwrap().unwrap();
+        let files = owned_files(&db, &session).unwrap();
+        assert!(files.contains(&raw) && files.contains(&map));
+        assert!(!files.contains(&export), "用户另存的导出副本不在清理范围");
+        assert!(!files.contains(&sibling), "不得按同名/同前缀扫描归档文件");
+
+        // 没有登记行的旧录像，即使目录里有同名归档文件也不自动纳入清理。
+        let legacy = db.get_session("legacy").unwrap().unwrap();
+        let legacy_files = owned_files(&db, &legacy).unwrap();
+        assert!(!legacy_files.contains(&legacy_raw));
+
+        // 其他录像按精确路径仍引用同一文件时，保留该文件但仍清理本场其余归档。
+        insert("other", &raw);
+        let guarded = owned_files(&db, &session).unwrap();
+        assert!(guarded.contains(&map));
+        assert!(!guarded.contains(&raw), "其他录像引用的归档文件必须保留");
+        remove_owned_files(&guarded).unwrap();
+        assert!(raw.exists(), "被其他录像引用的原始归档不能被删");
+        assert!(export.exists(), "导出副本必须保留");
+        assert!(!map.exists(), "只属于本场的时间依据应随录像清理");
+        assert!(!main.exists());
+    }
+
+    #[test]
+    fn retention_rows_include_chat_archive_sizes() {
+        let db = Db::open(Path::new(":memory:")).expect("内存库");
+        db.exec_batch_for_test(
+                "INSERT INTO room (id, platform, room_key, canonical_url, host_name, title, created_at, updated_at)
+                 VALUES ('r', 'bilibili', '1', 'fixture', 'host', 'title', 0, 0);
+                 INSERT INTO record_session (id, room_id, started_at, status, file_path, file_size)
+                 VALUES ('s', 'r', 100, 'finished', '/tmp/live.mp4', 1000);",
+            )
+            .unwrap();
+        db.save_chat_archive(
+            "s",
+            &crate::db::ArchiveRow {
+                raw_path: Some("/tmp/live.chat.raw.jsonl".into()),
+                map_path: Some("/tmp/live.chat.map.json".into()),
+                raw_size: 300,
+                map_size: 50,
+                summary: "v1".into(),
+            },
+        )
+        .unwrap();
+        let rows = db.retention_rows().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "s");
+        assert_eq!(rows[0].size, 1350, "归档大小应计入保留容量，视频大小不变");
     }
 }

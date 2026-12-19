@@ -40,6 +40,13 @@ import {
   type SplitNode,
 } from "./split";
 import { startWatchMountSync } from "./watchMount";
+import { WatchClockStore } from "./watchClock";
+import {
+  WatchDiagnostics,
+  classifySourceReload,
+  type SourceReloadSnapshot,
+  type WatchReloadCause,
+} from "./watchDiagnostics";
 import { Button, cx } from "../../components/ui/Controls";
 import { LayoutGlyph, type LayoutKind } from "../../components/ui/LayoutGlyph";
 import {
@@ -70,6 +77,7 @@ import { patchRoomView } from "../monitor/roomViewPatch";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "../../lib/invoke";
+import { logUi } from "../../lib/uiLog";
 import { isProxyError } from "../../lib/appNoticeFormat";
 import { usePlatformImage } from "../../lib/platformImage";
 
@@ -103,6 +111,7 @@ function RemoteAvatar({
 
 type DanmakuConnectionStatus =
   | "connected"
+  | "connected_unverified"
   | "connecting"
   | "disconnected"
   | "proxy_config"
@@ -179,6 +188,14 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
   useEffect(() => () => useDanmakuPrefs.getState().resetOverride(), []);
   const [rooms, setRooms] = useState<RoomView[]>([]);
   const [slots, setSlots] = useState<ViewSlotInfo[]>([]);
+  // 直播观看计时与播放器寿命解耦：按 roomId + 本次打开代次保存，换源/重载不归零。
+  const [clockStore] = useState(() => new WatchClockStore());
+  const [watchDiagnostics] = useState(
+    () =>
+      new WatchDiagnostics({
+        sink: (event) => logUi("info", "watch.player", JSON.stringify(event)),
+      }),
+  );
   // 音量与弹幕开关按 roomId 索引（而非可复用的后端 slot 0..3），避免关房后新开房串房继承旧状态。
   const [volumes, setVolumes] = useState<Record<string, number>>({});
   const [loudHint, setLoudHint] = useState(true);
@@ -414,6 +431,16 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
     if (leafCount(tree) !== count) setTree(buildTree(count));
   }, [count, tree]);
 
+  // 计时跟随 order 中的房间（含重连占位），而不是短暂的 slots/url：
+  // 用户关房、替换或移除才结束旧计时；交换位置、换源、重连占位都保留原房间代次。
+  useEffect(() => {
+    const openRoomIds = order.filter((id): id is string => Boolean(id));
+    clockStore.syncRooms(openRoomIds);
+    watchDiagnostics.retainReloadIntents(openRoomIds);
+  }, [clockStore, order, watchDiagnostics]);
+  // 离开观看页（卸载整页）结束所有房间计时，返回后即使恢复同一布局也从零开始。
+  useEffect(() => () => clockStore.closeAll(), [clockStore]);
+
   useEffect(() => {
     if (!isTauri() || !booted || !persistOk.current) return;
     const payload = serializeLayout(count, tree, order);
@@ -622,26 +649,39 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
   }
 
   async function changeQuality(slot: number, qn: number) {
+    const current = sessions.find((session) => session.slot === slot);
+    const roomId = current?.roomId;
+    const pending = Boolean(roomId && current.requestedQn !== qn);
+    if (pending && roomId) watchDiagnostics.noteReloadIntent(roomId, "quality-change");
     try {
       await viewSetQuality(slot, qn);
     } catch (err) {
+      if (pending && roomId) watchDiagnostics.clearReloadIntent(roomId);
       if (!isProxyError(err)) notify.error(err);
     }
   }
 
   async function changeLine(slot: number, line: string | null) {
+    const current = sessions.find((session) => session.slot === slot);
+    const roomId = current?.roomId;
+    const pending = Boolean(roomId && current.preferredLine !== line);
+    if (pending && roomId) watchDiagnostics.noteReloadIntent(roomId, "line-change");
     try {
       await viewSetLine(slot, line);
     } catch (err) {
+      if (pending && roomId) watchDiagnostics.clearReloadIntent(roomId);
       if (!isProxyError(err)) notify.error(err);
     }
   }
 
   async function retrySlot(slot: number): Promise<boolean> {
+    const roomId = sessions.find((session) => session.slot === slot)?.roomId;
+    if (roomId) watchDiagnostics.noteReloadIntent(roomId, "manual-retry");
     try {
       await viewRetry(slot);
       return true;
     } catch (err) {
+      if (roomId) watchDiagnostics.clearReloadIntent(roomId);
       if (!isProxyError(err)) notify.error(err);
       return false;
     }
@@ -1116,6 +1156,8 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
                     onClose={() => void closeSlot(session.slot)}
                     onRetry={() => retrySlot(session.slot)}
                     onDragStart={(event) => startDrag({ kind: "cell", index }, event)}
+                    clockStore={clockStore}
+                    diagnostics={watchDiagnostics}
                   />
                 );
               }}
@@ -1486,6 +1528,8 @@ type CellProps = {
   onClose: () => void;
   onRetry: () => Promise<boolean>;
   onDragStart: (event: ReactPointerEvent) => void;
+  clockStore: WatchClockStore;
+  diagnostics: WatchDiagnostics;
 };
 
 function SlotCell({
@@ -1502,8 +1546,40 @@ function SlotCell({
   onClose,
   onRetry,
   onDragStart,
+  clockStore,
+  diagnostics,
 }: CellProps) {
   const { t } = useTranslation();
+  const lastMediaSnapshotRef = useRef<SourceReloadSnapshot | null>(null);
+  const reloadCauseRef = useRef<{ url: string; cause: WatchReloadCause } | null>(null);
+  const sawReconnectPlaceholderRef = useRef(false);
+  const currentMediaSnapshot: SourceReloadSnapshot = {
+    url: session.url,
+    requestedQn: session.requestedQn,
+    line: session.line,
+    preferredLine: session.preferredLine,
+    status: session.status,
+    retryAt: session.retryAt,
+  };
+  let reloadCause: WatchReloadCause = "open";
+  if (session.url) {
+    if (reloadCauseRef.current?.url !== session.url) {
+      const pendingCause = diagnostics.consumeReloadIntent(session.roomId);
+      const cause = classifySourceReload(
+        lastMediaSnapshotRef.current,
+        currentMediaSnapshot,
+        pendingCause,
+        sawReconnectPlaceholderRef.current,
+      );
+      reloadCauseRef.current = { url: session.url, cause };
+      lastMediaSnapshotRef.current = currentMediaSnapshot;
+      sawReconnectPlaceholderRef.current = false;
+    }
+    reloadCause = reloadCauseRef.current.cause;
+  } else if (lastMediaSnapshotRef.current) {
+    // 后端换源/重连会短暂清空 url 并显示占位；这不等于用户关房，计时仍保留。
+    sawReconnectPlaceholderRef.current = true;
+  }
   const danmakuConnection = useDanmakuConnection(session.roomId, danmaku);
   const danmakuFaultKey =
     danmaku && danmakuConnection ? (DANMAKU_FAULT_KEYS[danmakuConnection] ?? null) : null;
@@ -1725,6 +1801,12 @@ function SlotCell({
             statsCorner="bottom-left"
             showStats={false}
             onStatsChange={setStats}
+            watchClock={{
+              store: clockStore,
+              roomId: session.roomId,
+              diagnostics,
+              reloadCause,
+            }}
             fit={fill ? "cover" : "contain"}
             onToggleFit={() => setFill((value) => !value)}
             onReload={triggerRetry}
@@ -1744,6 +1826,7 @@ function SlotCell({
             }}
             onFatal={(detail) => setFatal(detail)}
             danmakuEnabled={danmaku}
+            danmakuIdentityPending={danmaku && danmakuConnection === "connected_unverified"}
             onToggleDanmaku={onToggleDanmaku}
             overlay={
               <div className="pointer-events-none absolute inset-0">

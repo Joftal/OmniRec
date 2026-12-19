@@ -202,7 +202,30 @@ fn exact(msg: &str) -> Option<&'static str> {
         "上一场录制尚未确认退出，请恢复录像目录后重新启动" => {
             "The previous recording has not exited cleanly. Restore the recording folder and restart."
         }
+        "开录场次已变更" => "The live session changed before recording could start.",
+        "自动检测已关闭" => "Automatic monitoring is disabled.",
+        "等待确认本场标题" => "Waiting for the title of the current live session.",
+        "等待生成播放地址" => "Waiting for the stream address to become available.",
+        "B 站本场暂未生成播放地址" => "Bilibili has not provided a stream address yet.",
+        "斗鱼本场暂未生成播放地址" => "Douyu has not provided a stream address yet.",
+        "虎牙本场暂未生成播放地址" => "Huya has not provided a stream address yet.",
+        "抖音本场暂未生成播放地址" => "Douyin has not provided a stream address yet.",
         "上一场正在收尾" => "The previous session is still being finalized.",
+        "这一场正在收尾，请等当前任务结束再重试" => {
+            "This session is still being finalized. Wait for the current task to finish before retrying."
+        }
+        "这场录像还在收尾，请等当前收尾结束再重试" => {
+            "This recording is still being finalized. Wait for the current finalization to finish before retrying."
+        }
+        "应用正在恢复上次录制，请稍候再重试收尾" => {
+            "The app is recovering previous recordings. Try finalizing again shortly."
+        }
+        "待恢复：采集已安全停止，收尾尚未登记，请重试收尾" => {
+            "Pending recovery: capture stopped safely, but finalization was not registered. Retry finalization."
+        }
+        "待恢复：采集已安全停止，收尾尚未登记，请检查收尾清单" => {
+            "Pending recovery: capture stopped safely, but finalization was not registered. Check the finalize manifest."
+        }
         "不能把日志写进 .app 包内，请选择包外的目录" => {
             "Logs cannot be written inside the .app bundle. Choose a folder outside it."
         }
@@ -511,7 +534,42 @@ fn exact(msg: &str) -> Option<&'static str> {
         "已转封装为 MP4，源封装已保留" => "Transcoded to MP4; the source container was kept.",
         "后处理未完成" => "Post-processing did not finish.",
         "已把源封装移入回收站" => "Moved the source container to Trash.",
+        "连续续录次数已用尽，已保存录到的内容。" => "Recording retry limit reached. The recorded content was saved.",
+        "多次复核仍无法确认下播，已保存录到的内容。" => "Repeated checks could not confirm the stream ended. The recorded content was saved.",
+        "直播连接频繁中断，已保存录到的内容。" => "The stream disconnected frequently. The recorded content was saved.",
+        "直播平台暂时拒绝访问，录制已中断。" => "The streaming platform temporarily denied access. Recording was interrupted.",
+        "直播平台暂时拒绝访问，录制已中断。已保存录到的内容。" => "The streaming platform temporarily denied access. Recording was interrupted. The captured footage has been saved.",
         "录制没有产生任何数据" => "The recording did not produce any data.",
+        "录像已保存。续录去重未完成，断流附近可能出现重复画面和声音。" => {
+            "Recording saved. Stream-recovery deduplication was incomplete; repeated video and audio may appear around reconnects."
+        }
+        "部分录像已保存，剩余片段尚未合并。原始分片已保留。" => {
+            "Some clips were saved, but the remaining segments have not been merged. The original segments were kept."
+        }
+        "部分录像已保存，剩余片段尚未合并。原始分片缺失或不可读。" => {
+            "Some clips were saved, but the remaining segments have not been merged. The original segments are missing or unreadable."
+        }
+        "录像尚未合并，原始分片已保留。" => {
+            "The recording has not been merged. The original segments were kept."
+        }
+        "录像尚未合并，原始分片缺失或不可读。" => {
+            "The recording has not been merged. The original segments are missing or unreadable."
+        }
+        "磁盘空间不足，请清理磁盘后重试。" => {
+            "Not enough disk space. Free up space and try again."
+        }
+        "录制目录不可访问，请恢复存储设备后重试。" => {
+            "The recording folder is unavailable. Restore the storage device and try again."
+        }
+        "收尾清单或时间轴写入失败，请检查磁盘空间和目录权限后重试。" => {
+            "Failed to write the finalize manifest or timeline. Check disk space and folder permissions, then try again."
+        }
+        "分片合并失败，请检查原始分片和磁盘空间后重试。" => {
+            "Segment merging failed. Check the original segments and disk space, then try again."
+        }
+        "原始分片缺失、不可读或已改动，已保留现有文件。" => {
+            "The original segments are missing, unreadable, or changed. Existing files were kept."
+        }
         "分段弹幕缺少起点" => "The split danmaku is missing a start point.",
         "缺少已完成片段" => "Completed clips are missing.",
         _ => return None,
@@ -520,6 +578,32 @@ fn exact(msg: &str) -> Option<&'static str> {
 
 /// 动态模板：值已经格式化进字符串，只能按前后缀拆回来。
 fn dynamic(msg: &str) -> Option<String> {
+    if let Some(minutes) = between(
+        msg,
+        "直播连接频繁中断，已保存录到的内容。约 ",
+        " 分钟后可再次尝试自动录制。",
+    ) {
+        let unit = if minutes == "1" { "minute" } else { "minutes" };
+        return Some(format!("The stream disconnected frequently. The recorded content was saved. Automatic recording can retry in about {minutes} {unit}."));
+    }
+    for (zh_prefix, en_prefix) in [
+        (
+            "录像尚未合并，原始分片已保留。",
+            "The recording has not been merged. The original segments were kept.",
+        ),
+        (
+            "录像尚未合并，原始分片缺失或不可读。",
+            "The recording has not been merged. The original segments are missing or unreadable.",
+        ),
+    ] {
+        if let Some(rest) = msg.strip_prefix(zh_prefix) {
+            let rest = rest.trim();
+            if rest.is_empty() {
+                return Some(en_prefix.to_string());
+            }
+            return Some(format!("{en_prefix} {}", translate_to_english(rest)));
+        }
+    }
     if let Some((required, available)) = msg
         .strip_prefix("磁盘剩余空间不足：烧录约需 ")
         .and_then(|s| s.split_once("，当前可用 "))
@@ -894,6 +978,14 @@ mod tests {
         let previous = is_english();
         set_effective("en-US");
         assert_eq!(crate::tray::labels(), ("Show OmniRec", "Quit OmniRec"));
+        assert!(
+            translate("直播连接频繁中断，已保存录到的内容。约 1 分钟后可再次尝试自动录制。")
+                .ends_with("1 minute.")
+        );
+        assert!(
+            translate("直播连接频繁中断，已保存录到的内容。约 3 分钟后可再次尝试自动录制。")
+                .ends_with("3 minutes.")
+        );
         assert_eq!(translate("房间未开播"), "The room is not live.");
         assert_eq!(
             translate("这段正在烧录，请等当前任务结束或先取消"),

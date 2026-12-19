@@ -5,9 +5,29 @@
  */
 export type RecordingInfo = { roomId: string, sessionId: string, filePath: string, startedAt: number, quality: string, line: string,
 /**
+ * 本次已确认写入的实际视频编码（h264 / h265）；未知时为 None，不按设置反推。
+ */
+codec: string | null,
+/**
+ * 本次已确认写入的源流格式（flv / hls / ts）；未知时为 None。
+ */
+sourceFormat: string | null,
+/**
  * 本场目标档位与展示名（实际 quality 可能因匿名/Cookie 失效而降档）
  */
 targetQn: number, targetQuality: string,
+/**
+ * 当前连接使用的偏好，和已保存、下次重连生效的设置分开。
+ */
+savedLine: string | null,
+/**
+ * 最近成功连接采用的编码、源格式偏好。实际媒体可能因候选不足与偏好不同。
+ */
+savedCodec: string | null, savedSourceFormat: string | null,
+/**
+ * lower / higher / deferred / alternate，实际录制结果确认后才提交。
+ */
+qualityState: string | null,
 /**
  * 录制阶段：starting | recording | waiting_network | finalizing 等
  */

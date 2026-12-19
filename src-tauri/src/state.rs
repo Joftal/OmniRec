@@ -220,6 +220,7 @@ impl AppState {
                 // 媒体库可能已经打开并拉过列表：合并完成后让它重新取一次。
                 let _ = recovery_app.emit(crate::recorder::EVENT_MEDIA_CHANGED, ());
             }
+            crate::cross_clip::schedule(&recovery_db, None);
             let _ = recovery_done_tx.send(());
         });
 

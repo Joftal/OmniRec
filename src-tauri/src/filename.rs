@@ -16,7 +16,8 @@ pub const MAX_TEMPLATE_CHARS: usize = 180;
 pub const MAX_PATH_UTF16: usize = 260;
 /// 给最长边车/分片后缀与同名去重后缀留出的余量：
 /// `.clip01.danmaku.profile.json` 28 字符 + ` (999)` 6 字符 = 34；
-/// 时间轴旁挂 `.timeline.json`（14）和原件备份 `.timeline-raw.jsonl`（19）
+/// 时间轴旁挂 `.timeline.json`（14）和原件备份 `.timeline-raw.jsonl`（19）、
+/// 弹幕原始记录 `.chat.raw.jsonl`（15）与时间依据 `.chat.map.json`（14）
 /// 连同去重后缀也不超过这份预算。
 pub const RESERVED_SUFFIX_UTF16: usize = 34;
 pub const MAX_STEM_CHARS: usize = 120;
@@ -241,9 +242,14 @@ pub(crate) fn stem_in_use_except(path: &Path, except: Option<&Path>) -> std::io:
         "split-src",
         "split.json",
         "ffmpeg.pid",
-        // 时间轴旁挂与原始弹幕备份也是本场的保留文件，崩溃后不能复用同一基名。
+        // 时间轴旁挂、原始弹幕备份与 279 弹幕归档也是本场保留文件，
+        // 崩溃或收尾前残留时不能复用同一基名。
         "timeline.json",
         "timeline-raw.jsonl",
+        "chat.input",
+        "chat.stage",
+        "chat.raw.jsonl",
+        "chat.map.json",
     ] {
         let sibling = path.with_extension(ext);
         if Some(sibling.as_path()) != except && path_entry_exists(&sibling)? {
@@ -482,6 +488,33 @@ mod tests {
     }
 
     #[test]
+    fn chat_archive_sidecars_reserve_recording_stem() {
+        let dir = std::env::temp_dir().join(format!("omnirec-chat-name-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let base = dir.join("room.mp4");
+        // 原始弹幕归档残留占住基名。
+        std::fs::write(dir.join("room.chat.raw.jsonl"), b"raw").unwrap();
+        assert!(recording_stem_in_use(&base).unwrap());
+        assert!(!path_entry_exists(&base).unwrap());
+        assert_eq!(
+            reserve_unique_path(&base).expect("第二个基名"),
+            dir.join("room (2).mp4")
+        );
+        // 只有时间依据残留时同样不能让新录像复用基名。
+        std::fs::write(dir.join("room (2).chat.map.json"), b"{}").unwrap();
+        let second = dir.join("room (2).mp4");
+        assert!(recording_stem_in_use(&second).unwrap());
+        assert_eq!(
+            reserve_unique_path(&base).expect("第三个基名"),
+            dir.join("room (3).mp4")
+        );
+        // 用户自取的导出副本不按同名规则占基名，也不会被当成受管归档。
+        std::fs::write(dir.join("room.export-1.chat.raw.jsonl"), b"export").unwrap();
+        assert!(!recording_stem_in_use(&dir.join("room (4).mp4")).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     #[ignore = "P2-12 性能模拟，按需运行"]
     fn p2_12_stem_scan_with_ten_thousand_files() {
         let dir = std::env::temp_dir().join(format!("omnirec-stem-bench-{}", uuid::Uuid::new_v4()));
@@ -600,8 +633,12 @@ mod tests {
             for path in [
                 main_path.with_extension("timeline.json"),
                 main_path.with_extension("timeline-raw.jsonl"),
+                main_path.with_extension("chat.raw.jsonl"),
+                main_path.with_extension("chat.map.json"),
                 dedup_path.with_extension("timeline.json"),
                 dedup_path.with_extension("timeline-raw.jsonl"),
+                dedup_path.with_extension("chat.raw.jsonl"),
+                dedup_path.with_extension("chat.map.json"),
             ] {
                 let len = utf16_len(&path.to_string_lossy());
                 assert!(
@@ -614,7 +651,11 @@ mod tests {
             for suffix in [
                 ".timeline.json",
                 ".timeline-raw.jsonl",
+                ".chat.raw.jsonl",
+                ".chat.map.json",
                 " (999).timeline-raw.jsonl",
+                " (999).chat.raw.jsonl",
+                " (999).chat.map.json",
             ] {
                 assert!(
                     utf16_len(suffix) <= RESERVED_SUFFIX_UTF16,

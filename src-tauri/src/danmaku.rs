@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -100,6 +100,13 @@ struct RoomConn {
     /// 引用归零或退出时唤醒正在建连/等待的任务。
     closed_notify: tokio::sync::Notify,
     started: Instant,
+    /// 本接收实例的随机标识，与递增序号拼成每条收到消息的 `rid`。
+    receive_id: String,
+    next_seq: AtomicU64,
+    /// 建连时刻的 Unix 毫秒基准，加单调经过量得到收到消息的绝对 `rx`。
+    started_wall_ms: i64,
+    /// 是否已成功建立过连接；首次建连前的失败重试不算断线。
+    ever_connected: AtomicBool,
 }
 
 struct RoomStatus {
@@ -159,6 +166,7 @@ impl BatchMeter {
 impl RoomConn {
     fn new(room: RoomRecord) -> Self {
         let now = Instant::now();
+        let started_wall_ms = crate::clock::media_ms();
         Self {
             room,
             refs: AtomicUsize::new(0),
@@ -176,6 +184,10 @@ impl RoomConn {
             wake: tokio::sync::Notify::new(),
             closed_notify: tokio::sync::Notify::new(),
             started: now,
+            receive_id: uuid::Uuid::new_v4().to_string(),
+            next_seq: AtomicU64::new(0),
+            started_wall_ms,
+            ever_connected: AtomicBool::new(false),
         }
     }
 
@@ -210,6 +222,13 @@ impl RoomConn {
 
     /// 状态变化才 emit，避免批次/重试等待期间刷事件；载荷不带任何 URL、Cookie 或签名。
     fn set_status(&self, app: &AppHandle, state: &str, code: Option<&str>, message: Option<&str>) {
+        if self.update_status(state, code, message) {
+            let _ = app.emit(EVENT_DANMAKU_CONNECTION, self.snapshot());
+        }
+    }
+
+    /// 更新状态并通知各写入器；状态锁在通知前释放，避免与挂载/写入互锁。
+    fn update_status(&self, state: &str, code: Option<&str>, message: Option<&str>) -> bool {
         let changed = {
             let mut status = self.status.lock().expect("弹幕状态被污染");
             let next_message = message.map(clip_status_message);
@@ -225,8 +244,27 @@ impl RoomConn {
             changed
         };
         if changed {
-            let _ = app.emit(EVENT_DANMAKU_CONNECTION, self.snapshot());
+            if state == "connected" {
+                self.ever_connected.store(true, Ordering::Release);
+            }
+            self.notify_writers(state);
         }
+        changed
+    }
+
+    /// 先拷贝写入器列表再逐个通知，不持 writers 锁调写入器，避免与 fan_out/finish 互锁。
+    fn notify_writers(&self, state: &str) {
+        let writers = self.writers.lock().expect("弹幕写入器被污染").clone();
+        let established = self.ever_connected.load(Ordering::Acquire);
+        for writer in writers {
+            writer.observe_connection(state, established);
+        }
+    }
+
+    /// 新挂载的写入器继承当前连接状态；已建过连且此刻离线时从挂载时刻计中断。
+    fn track_writer(&self, writer: &RecordWriter) {
+        let state = self.status.lock().expect("弹幕状态被污染").state.clone();
+        writer.observe_connection(&state, self.ever_connected.load(Ordering::Acquire));
     }
 
     /// 记录一批弹幕；每 60 秒最多输出一行汇总。
@@ -250,10 +288,26 @@ impl RoomConn {
         *self.last_error.lock().expect("弹幕错误状态被污染") = Some(message.into());
     }
 
+    /// 每次实际接收分配唯一 rid 和同一 rx，同一事件分给所有写入器时保持一致。
     fn fan_out(&self, message: &DanmakuMessage) {
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let rid = format!("{}:{seq}", self.receive_id);
+        let rx = self.started_wall_ms + self.started.elapsed().as_millis() as i64;
         let writers = self.writers.lock().expect("弹幕写入器被污染");
-        for writer in writers.iter() {
-            writer.push(message);
+        // 最多一个正式写入器和一个升档试录。只在短暂交接期记录两边实际保存的交集。
+        let mut primary = false;
+        for (i, writer) in writers.iter().enumerate() {
+            let saved = writer.push(message, &rid, rx);
+            if i == 0 {
+                primary = saved;
+            } else if saved {
+                let mut inner = writer.inner.lock().expect("弹幕文件被污染");
+                if primary {
+                    inner.shared.push((rid.clone(), rx));
+                } else {
+                    inner.sole.push((rid.clone(), rx, message.clone()));
+                }
+            }
         }
     }
 
@@ -262,6 +316,44 @@ impl RoomConn {
         for writer in writers.iter() {
             writer.flush_pending();
         }
+    }
+
+    /// 交接边界：与 fan_out 共用写入器列表互斥，只按写入器身份停止继续投递；
+    /// 不在这里 flush/close，文件收尾由持有该写入器的旧任务完成。
+    fn detach_writer(&self, writer: &Arc<RecordWriter>) -> bool {
+        let mut writers = self.writers.lock().expect("弹幕写入器被污染");
+        let before = writers.len();
+        writers.retain(|item| !Arc::ptr_eq(item, writer));
+        writers.len() != before
+    }
+}
+
+/// 按连接身份释放一次引用；只影响 map 中仍是同一个连接的项，晚到的旧写入器
+/// 不能释放同号新连接。返回 (连接, 是否已移除)。
+fn release_conn_ref(
+    rooms: &Mutex<HashMap<String, Arc<RoomConn>>>,
+    room_id: &str,
+    conn: &Arc<RoomConn>,
+) -> Option<(Arc<RoomConn>, bool)> {
+    let mut map = rooms.lock().expect("弹幕房间表被污染");
+    if !map
+        .get(room_id)
+        .is_some_and(|current| Arc::ptr_eq(current, conn))
+    {
+        return None;
+    }
+    if conn.refs.load(Ordering::SeqCst) == 0 {
+        return None;
+    }
+    let previous = conn.refs.fetch_sub(1, Ordering::SeqCst);
+    if previous <= 1 {
+        conn.closed.store(true, Ordering::SeqCst);
+        conn.wake.notify_one();
+        conn.closed_notify.notify_one();
+        map.remove(room_id);
+        Some((conn.clone(), true))
+    } else {
+        Some((conn.clone(), false))
     }
 }
 
@@ -371,14 +463,49 @@ impl DanmakuHub {
                 self.release(&room.id);
                 return None;
             };
-            conn.writers
-                .lock()
-                .expect("弹幕写入器被污染")
-                .push(writer.clone());
+            {
+                let mut writers = conn.writers.lock().expect("弹幕写入器被污染");
+                writer.bind_connection(&conn);
+                conn.track_writer(&writer);
+                writers.push(writer.clone());
+            }
             conn.clone()
         };
         self.emit_status(&conn);
         Some(writer)
+    }
+
+    // 与 fan_out 共用互斥边界，确认归属后立刻停止向旧侧写入，引用计数仍由 detach 释放。
+    pub(crate) fn handoff(&self, room_id: &str, new: &Arc<RecordWriter>, start: Option<i64>) {
+        let rooms = self.rooms.lock().expect("弹幕房间表被污染");
+        let Some(room) = rooms.get(room_id) else {
+            return;
+        };
+        let mut writers = room.writers.lock().expect("弹幕写入器被污染");
+        if writers.len() == 2 && Arc::ptr_eq(new, &writers[1]) {
+            new.resolve_trial(&writers[0], start);
+            writers.remove(if start.is_some() { 0 } else { 1 });
+        }
+    }
+    /// 交接边界：只按写入器身份停止向旧场投递并释放其所属连接引用（恰好一次），
+    /// 不执行 flush/close。文件刷新、关闭、校验与归档由旧任务在后台完成。
+    pub(crate) fn detach_capture(&self, room_id: &str, writer: &Arc<RecordWriter>) -> bool {
+        let Some(conn) = writer.take_connection() else {
+            return false;
+        };
+        let removed = conn.detach_writer(writer);
+        self.release_connection(room_id, &conn);
+        removed
+    }
+
+    fn release_connection(&self, room_id: &str, conn: &Arc<RoomConn>) {
+        if let Some((conn, removed)) = release_conn_ref(&self.rooms, room_id, conn) {
+            if removed {
+                conn.set_status(&self.app, "stopped", None, None);
+            } else {
+                self.emit_status(&conn);
+            }
+        }
     }
 
     /// 录制结束：flush + 关闭文件，返回 (路径, 条数)。
@@ -387,17 +514,14 @@ impl DanmakuHub {
         room_id: &str,
         writer: &Arc<RecordWriter>,
     ) -> Option<(PathBuf, u64)> {
-        {
-            let rooms = self.rooms.lock().expect("弹幕房间表被污染");
-            if let Some(conn) = rooms.get(room_id) {
-                conn.writers
-                    .lock()
-                    .expect("弹幕写入器被污染")
-                    .retain(|item| !Arc::ptr_eq(item, writer));
-            }
+        let attachment = writer.take_connection();
+        if let Some(conn) = attachment.as_ref() {
+            conn.detach_writer(writer);
         }
         let result = writer.finish();
-        self.release(room_id);
+        if let Some(conn) = attachment.as_ref() {
+            self.release_connection(room_id, conn);
+        }
         // 整场没有留下任何一条事件时 finish 已删掉空文件，这里返回 None，
         // 调用方就不会把一条不存在的路径写进数据库。
         if result.1 == 0 {
@@ -496,11 +620,17 @@ impl DanmakuHub {
     }
 }
 
-/// 把内部连接状态折叠成前端需要的六种状态字符串。
+/// 弹幕连接与平台身份确认分开表示。未确认身份仍是正常的已连接状态。
 pub fn danmaku_connection_code(status: Option<&DanmakuStatus>) -> &'static str {
     match status {
         None => "disconnected",
         Some(status) => match status.state.as_str() {
+            "connected"
+                if status.platform == "huya"
+                    && status.code.as_deref() == Some("identity_unconfirmed") =>
+            {
+                "connected_unverified"
+            }
             "connected" => "connected",
             "stopped" => "disconnected",
             "blocked" => match status.code.as_deref() {
@@ -514,7 +644,7 @@ pub fn danmaku_connection_code(status: Option<&DanmakuStatus>) -> &'static str {
 }
 
 /// 查询单房弹幕连接状态。返回：
-/// `connected` / `connecting` / `disconnected` /
+/// `connected` / `connected_unverified` / `connecting` / `disconnected` /
 /// `proxy_config` / `proxy_restricted` / `proxy_unavailable`。
 #[tauri::command]
 pub fn danmaku_connection_status(
@@ -573,12 +703,13 @@ impl Default for RecordRules {
 pub struct RecordWriter {
     rules: RecordRules,
     inner: Mutex<WriterInner>,
+    /// 本写入器挂载的连接身份；交接时按身份取走并恰好释放一次引用。
+    attachment: Mutex<Option<std::sync::Weak<RoomConn>>>,
 }
 
 struct WriterInner {
     file: Option<std::io::BufWriter<std::fs::File>>,
     path: PathBuf,
-    started: Instant,
     /// 与本文件第一条时间轴对应的 Unix 毫秒；用于把整场 JSONL 按片段切分。
     started_wall_ms: i64,
     count: u64,
@@ -586,6 +717,41 @@ struct WriterInner {
     write_errors: u64,
     /// 上次落盘时刻：慢速聊天室可能几分钟都攒不满 50 条，不能只靠条数触发。
     flushed_at: Instant,
+    /// 本场录制期间弹幕连接断开的累计时长。
+    conn: ConnGap,
+    shared: Vec<(String, i64)>,
+    sole: Vec<(String, i64, DanmakuMessage)>,
+    excluded: std::collections::HashSet<String>,
+}
+
+/// 录制期间弹幕连接断开时长；首次建连前的等待/失败重试不算中断。
+#[derive(Default)]
+struct ConnGap {
+    down_since: Option<Instant>,
+    total: Duration,
+}
+
+impl ConnGap {
+    fn observe(&mut self, state: &str, established: bool, now: Instant) {
+        match state {
+            "connected" | "stopped" => self.settle(now),
+            _ if established && self.down_since.is_none() => self.down_since = Some(now),
+            _ => {}
+        }
+    }
+
+    fn settle(&mut self, now: Instant) {
+        if let Some(since) = self.down_since.take() {
+            self.total += now.saturating_duration_since(since);
+        }
+    }
+
+    fn elapsed_ms(&self, now: Instant) -> u64 {
+        let running = self
+            .down_since
+            .map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
+        (self.total + running).as_millis() as u64
+    }
 }
 
 impl RecordWriter {
@@ -593,37 +759,52 @@ impl RecordWriter {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let file = std::fs::File::create(path)?;
-        let started_wall_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_millis() as i64)
-            .unwrap_or(0);
+        let file = std::fs::File::create_new(path)?;
+        let started_wall_ms = crate::clock::media_ms();
         Ok(Arc::new(Self {
             rules,
             inner: Mutex::new(WriterInner {
                 file: Some(std::io::BufWriter::new(file)),
                 path: path.to_path_buf(),
-                started: Instant::now(),
                 started_wall_ms,
                 count: 0,
                 write_errors: 0,
                 flushed_at: Instant::now(),
+                conn: ConnGap::default(),
+                shared: Vec::new(),
+                sole: Vec::new(),
+                excluded: Default::default(),
             }),
+            attachment: Mutex::new(None),
         }))
     }
 
-    fn push(&self, message: &DanmakuMessage) {
+    fn bind_connection(&self, conn: &Arc<RoomConn>) {
+        *self.attachment.lock().expect("弹幕连接归属被污染") = Some(Arc::downgrade(conn));
+    }
+
+    fn take_connection(&self) -> Option<Arc<RoomConn>> {
+        self.attachment
+            .lock()
+            .expect("弹幕连接归属被污染")
+            .take()
+            .and_then(|weak| weak.upgrade())
+    }
+
+    fn push(&self, message: &DanmakuMessage, rid: &str, rx: i64) -> bool {
         if !self.rules.allows(&message.kind) {
-            return;
+            return false;
         }
         let mut inner = self.inner.lock().expect("弹幕文件被污染");
-        let offset = inner.started.elapsed().as_millis() as i64;
+        let offset = (rx - inner.started_wall_ms).max(0);
         // 先把文件取出再写：BufWriter 借用整个 inner 时无法同时改 count。
         let Some(mut file) = inner.file.take() else {
-            return;
+            return false;
         };
         let mut line = json!({
             "t": offset,
+            "rid": rid,
+            "rx": rx,
             "k": message.kind,
             "c": message.content,
             "col": message.color,
@@ -653,6 +834,7 @@ impl RecordWriter {
                 line["sc"] = value;
             }
         }
+        let before = inner.count;
         match writeln!(file, "{line}") {
             Ok(()) => {
                 inner.count += 1;
@@ -685,13 +867,65 @@ impl RecordWriter {
             }
         }
         inner.file = Some(file);
+        inner.count > before
     }
 
     /// 本文件 t=0 对应的 Unix 毫秒，供分割录制按时间切片。
+    pub(crate) fn excluded(&self) -> std::collections::HashSet<String> {
+        self.inner.lock().expect("弹幕文件被污染").excluded.clone()
+    }
+    fn resolve_trial(&self, old: &Self, start: Option<i64>) {
+        self.flush_pending();
+        old.flush_pending();
+        let mut trial = self.inner.lock().expect("弹幕文件被污染");
+        if let Some(start) = start {
+            let mut previous = old.inner.lock().expect("弹幕文件被污染");
+            for (rid, rx) in std::mem::take(&mut trial.shared) {
+                if rx >= start && trial.write_errors == 0 {
+                    previous.excluded.insert(rid);
+                } else {
+                    trial.excluded.insert(rid);
+                }
+            }
+            trial.sole.clear();
+        } else {
+            for (rid, rx, msg) in std::mem::take(&mut trial.sole) {
+                old.push(&msg, &rid, rx);
+            }
+        }
+    }
     pub fn started_epoch_ms(&self) -> i64 {
         self.inner
             .lock()
             .map(|inner| inner.started_wall_ms)
+            .unwrap_or(0)
+    }
+
+    /// 由连接状态变化调用：只有建立过连接后离开 connected 才累计中断。
+    fn observe_connection(&self, state: &str, established: bool) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        if inner.file.is_some() {
+            inner.conn.observe(state, established, Instant::now());
+        }
+    }
+
+    /// 本场写入失败次数；finish/detach 后仍可查询。
+    #[allow(dead_code)]
+    pub(crate) fn write_errors(&self) -> u64 {
+        self.inner
+            .lock()
+            .map(|inner| inner.write_errors)
+            .unwrap_or(0)
+    }
+
+    /// 本场弹幕连接累计中断毫秒；finish 后冻结。
+    #[allow(dead_code)]
+    pub(crate) fn interrupted_ms(&self) -> u64 {
+        self.inner
+            .lock()
+            .map(|inner| inner.conn.elapsed_ms(Instant::now()))
             .unwrap_or(0)
     }
 
@@ -714,6 +948,8 @@ impl RecordWriter {
 
     pub fn finish(&self) -> (PathBuf, u64) {
         let mut inner = self.inner.lock().expect("弹幕文件被污染");
+        // 收尾即冻结仍在进行的断线计时，detach 后 interrupted_ms 不再增长。
+        inner.conn.settle(Instant::now());
         if let Some(mut file) = inner.file.take() {
             if let Err(err) = file.flush() {
                 inner.write_errors += 1;
@@ -2758,6 +2994,15 @@ mod tests {
 
     #[test]
     fn connection_status_maps_internal_states_to_frontend_codes() {
+        let mut huya = status_fixture("connected", Some("identity_unconfirmed"));
+        assert_eq!(danmaku_connection_code(Some(&huya)), "connected");
+        huya.platform = "huya".into();
+        assert_eq!(danmaku_connection_code(Some(&huya)), "connected_unverified");
+        huya.state = "reconnecting".into();
+        assert_eq!(danmaku_connection_code(Some(&huya)), "connecting");
+        huya.state = "connected".into();
+        huya.code = None;
+        assert_eq!(danmaku_connection_code(Some(&huya)), "connected");
         assert_eq!(danmaku_connection_code(None), "disconnected");
         assert_eq!(
             danmaku_connection_code(Some(&status_fixture("connected", None))),
@@ -3003,7 +3248,7 @@ mod tests {
         let writer =
             RecordWriter::new(&path, RecordRules::new(true, false, false)).expect("writer");
         for kind in ["chat", "gift", "super_chat", "guard", "system"] {
-            writer.push(&record_message(kind));
+            writer.push(&record_message(kind), "test:1", 1_000);
         }
         let (finished, count) = writer.finish();
         assert_eq!(finished, path);
@@ -3025,8 +3270,8 @@ mod tests {
         let writer = RecordWriter::new(&path, RecordRules::new(true, true, true)).expect("writer");
         let mut chat = record_message("chat");
         chat.user = None;
-        writer.push(&chat);
-        writer.push(&record_message("gift"));
+        writer.push(&chat, "test:1", 1_000);
+        writer.push(&record_message("gift"), "test:2", 1_100);
         let (_, count) = writer.finish();
         assert_eq!(count, 2);
         let text = std::fs::read_to_string(&path).expect("jsonl");
@@ -3055,12 +3300,12 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("temp dir");
         let path = dir.join("late.jsonl");
         let writer = RecordWriter::new(&path, RecordRules::new(true, true, true)).expect("writer");
-        writer.push(&record_message("chat"));
+        writer.push(&record_message("chat"), "test:1", 1_000);
         let (_, count) = writer.finish();
         assert_eq!(count, 1);
         // 收尾合并分片期间弹幕连接可能还活着；writer 已 finish，晚到事件必须被丢弃，
         // 否则它们会以超过视频时长的 t 留在 JSONL 里。
-        writer.push(&record_message("gift"));
+        writer.push(&record_message("gift"), "test:2", 1_200);
         let text = std::fs::read_to_string(&path).expect("jsonl");
         assert_eq!(text.lines().count(), 1, "finish 之后不能再写入");
         assert!(text.contains(r#""k":"chat""#));
@@ -3076,8 +3321,8 @@ mod tests {
         let writer = RecordWriter::new(&path, RecordRules::default()).expect("writer");
         let message = record_message("gift");
         // 平台重复下发同一帧时必须原样保留两条，不做去重。
-        writer.push(&message);
-        writer.push(&message);
+        writer.push(&message, "test:1", 1_000);
+        writer.push(&message, "test:2", 1_001);
         let (_, count) = writer.finish();
         assert_eq!(count, 2);
         let text = std::fs::read_to_string(&path).expect("jsonl");
@@ -3092,10 +3337,212 @@ mod tests {
         let path = dir.join("empty.jsonl");
         let writer =
             RecordWriter::new(&path, RecordRules::new(false, false, false)).expect("writer");
-        writer.push(&record_message("gift"));
+        writer.push(&record_message("gift"), "test:1", 1_000);
         let (_, count) = writer.finish();
         assert_eq!(count, 0);
         assert!(!path.exists(), "0 条事件时不能留下空 JSONL");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    pub(super) fn test_room() -> RoomRecord {
+        RoomRecord {
+            id: "room-1".into(),
+            platform: "bilibili".into(),
+            room_key: "100".into(),
+            canonical_url: "https://live.bilibili.com/100".into(),
+            title: "测试".into(),
+            host_name: "主播".into(),
+            avatar_url: None,
+            cover_url: None,
+            area_name: None,
+            is_live: true,
+            started_at: None,
+            online: None,
+            auto_record: false,
+            monitor_paused: false,
+            record_qn: 0,
+            view_qn: 0,
+            record_line: None,
+            last_checked_at: None,
+            last_session_id: None,
+            last_session_started_at: None,
+            last_session_duration_ms: 0,
+            last_session_status: None,
+            last_session_reason: None,
+            last_session_file_size: 0,
+            last_session_quality: None,
+            note: String::new(),
+            tags: String::new(),
+            title_include: None,
+            title_exclude: None,
+            split_max_duration_sec: None,
+            split_max_size_mb: None,
+            notify_live: None,
+            notify_error: None,
+            created_at: 0,
+            updated_at: 0,
+            platform_uid: None,
+            batch_follow: false,
+            internal_room_id: None,
+            removed_at: None,
+        }
+    }
+
+    #[test]
+    fn fan_out_keeps_same_text_and_shares_rid_rx_without_leaking_to_ipc() {
+        let dir = std::env::temp_dir().join(format!("omnirec-danmaku-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let conn = RoomConn::new(test_room());
+        let first =
+            RecordWriter::new(&dir.join("a.jsonl"), RecordRules::default()).expect("writer");
+        let second =
+            RecordWriter::new(&dir.join("b.jsonl"), RecordRules::default()).expect("writer");
+        {
+            let mut writers = conn.writers.lock().expect("writers");
+            for writer in [&first, &second] {
+                conn.track_writer(writer);
+                writers.push(writer.clone());
+            }
+        }
+        let mut window = Instant::now();
+        let mut count = 0;
+        let mut batch = Vec::new();
+        for user in ["甲", "乙"] {
+            let mut chat = record_message("chat");
+            chat.content = "666".into();
+            chat.user = Some(user.into());
+            accept(&conn, &mut window, &mut count, &mut batch, chat);
+        }
+        assert_eq!(batch.len(), 2, "同时同文消息必须全部保留");
+        assert!(batch.iter().all(|message| message.user.is_none()));
+        let ipc = serde_json::to_string(&DanmakuBatch {
+            room_id: conn.room.id.clone(),
+            messages: batch,
+        })
+        .expect("ipc json");
+        assert!(
+            !ipc.contains("rid") && !ipc.contains("rx"),
+            "观看 IPC 不携带接收标识: {ipc}"
+        );
+        assert!(
+            !ipc.contains('甲') && !ipc.contains('乙'),
+            "观看 IPC 不携带普通聊天用户名: {ipc}"
+        );
+
+        second.resolve_trial(&first, Some(0));
+        assert_eq!(first.excluded().len(), 2);
+        assert!(second.excluded().is_empty());
+        let (_, count_a) = first.finish();
+        let (_, count_b) = second.finish();
+        assert_eq!((count_a, count_b), (2, 2));
+        let read_rows = |name: &str| -> Vec<Value> {
+            std::fs::read_to_string(dir.join(name))
+                .expect("jsonl")
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("row"))
+                .collect()
+        };
+        let rows_a = read_rows("a.jsonl");
+        let rows_b = read_rows("b.jsonl");
+        assert_eq!(rows_a.len(), 2);
+        assert_eq!(rows_b.len(), 2);
+        let mut seqs = Vec::new();
+        for (row, twin) in rows_a.iter().zip(&rows_b) {
+            assert_eq!(row["c"], "666");
+            assert!(row.get("u").is_none(), "普通聊天不写用户名: {row}");
+            assert_eq!(row["rid"], twin["rid"], "双写拿到同一接收标识");
+            assert_eq!(row["rx"], twin["rx"], "双写拿到同一接收时刻");
+            assert!(row["t"].as_i64().expect("t") >= 0);
+            let rid = row["rid"].as_str().expect("rid");
+            let (prefix, seq) = rid.rsplit_once(':').expect("instance:seq");
+            assert_eq!(prefix, conn.receive_id);
+            seqs.push(seq.parse::<u64>().expect("seq"));
+            let rx = row["rx"].as_i64().expect("rx");
+            assert!(
+                (conn.started_wall_ms..=now_ms() + 5).contains(&rx),
+                "rx={rx}"
+            );
+        }
+        assert!(
+            seqs[0] >= 1 && seqs[1] > seqs[0],
+            "同实例序号递增: {seqs:?}"
+        );
+        assert!(rows_a[0]["rx"].as_i64() <= rows_a[1]["rx"].as_i64());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conn_gap_counts_only_disconnects_after_established() {
+        let t0 = Instant::now();
+        let mut gap = ConnGap::default();
+        // 首次建连前的连接中与失败重试不算断线。
+        gap.observe("connecting", false, t0);
+        gap.observe("reconnecting", false, t0 + Duration::from_secs(5));
+        assert_eq!(gap.elapsed_ms(t0 + Duration::from_secs(5)), 0);
+        gap.observe("connected", true, t0 + Duration::from_secs(6));
+        gap.observe("reconnecting", true, t0 + Duration::from_secs(10));
+        assert_eq!(gap.elapsed_ms(t0 + Duration::from_secs(15)), 5_000);
+        gap.observe("connected", true, t0 + Duration::from_secs(20));
+        assert_eq!(gap.elapsed_ms(t0 + Duration::from_secs(30)), 10_000);
+        gap.observe("blocked", true, t0 + Duration::from_secs(31));
+        gap.observe("connected", true, t0 + Duration::from_secs(33));
+        assert_eq!(gap.elapsed_ms(t0 + Duration::from_secs(40)), 12_000);
+        gap.observe("reconnecting", true, t0 + Duration::from_secs(50));
+        gap.observe("stopped", true, t0 + Duration::from_secs(54));
+        assert_eq!(gap.elapsed_ms(t0 + Duration::from_secs(100)), 16_000);
+    }
+
+    #[test]
+    fn room_connection_tracks_interruption_for_each_writer_after_establish() {
+        let dir = std::env::temp_dir().join(format!("omnirec-danmaku-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let conn = RoomConn::new(test_room());
+        let first =
+            RecordWriter::new(&dir.join("a.jsonl"), RecordRules::default()).expect("writer");
+        let second =
+            RecordWriter::new(&dir.join("b.jsonl"), RecordRules::default()).expect("writer");
+        {
+            let mut writers = conn.writers.lock().expect("writers");
+            for writer in [&first, &second] {
+                conn.track_writer(writer);
+                writers.push(writer.clone());
+            }
+        }
+        // 首次建连前的失败重试不计断线。
+        assert!(conn.update_status("reconnecting", Some("danmaku_network"), None));
+        assert_eq!(first.interrupted_ms(), 0);
+        assert_eq!(second.interrupted_ms(), 0);
+        assert!(conn.update_status("connected", None, None));
+        assert!(!conn.update_status("connected", None, None));
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(conn.update_status("reconnecting", Some("danmaku_network"), None));
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(first.interrupted_ms() >= 15);
+        assert!(second.interrupted_ms() >= 15);
+        assert!(conn.update_status("connected", None, None));
+        let done_first = first.interrupted_ms();
+        let done_second = second.interrupted_ms();
+        assert!(done_first >= 15 && done_second >= 15);
+        std::thread::sleep(Duration::from_millis(15));
+        assert_eq!(first.interrupted_ms(), done_first, "恢复后停止计时");
+        assert_eq!(second.interrupted_ms(), done_second);
+
+        // 收尾会冻结仍在进行的断线，detach 后查询不再增长；写入失败次数仍可读。
+        assert!(conn.update_status("reconnecting", Some("danmaku_network"), None));
+        std::thread::sleep(Duration::from_millis(10));
+        let (_, count) = first.finish();
+        assert_eq!(count, 0);
+        let frozen = first.interrupted_ms();
+        assert!(frozen > done_first);
+        std::thread::sleep(Duration::from_millis(15));
+        assert_eq!(first.interrupted_ms(), frozen, "finish 后中断时长冻结");
+        assert!(conn.update_status("connected", None, None));
+        assert_eq!(first.interrupted_ms(), frozen, "finish 后忽略后续状态");
+        assert_eq!(first.write_errors(), 0);
+        first.inner.lock().expect("inner").write_errors = 3;
+        assert_eq!(first.write_errors(), 3, "finish 后仍可读写入失败次数");
+        let (_, count_second) = second.finish();
+        assert_eq!(count_second, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3308,7 +3755,7 @@ mod tests {
                 large: false,
             },
         ];
-        writer.push(&chat);
+        writer.push(&chat, "test:1", 1_000);
         let (_, count) = writer.finish();
         assert_eq!(count, 1);
         let text = std::fs::read_to_string(&path).expect("jsonl");
@@ -3379,7 +3826,7 @@ mod tests {
             face: "https://i0.hdslb.com/bfs/face/avatar.jpg".into(),
             ..SuperChatInfo::default()
         });
-        writer.push(&message);
+        writer.push(&message, "test:1", 1_000);
         let (_, count) = writer.finish();
         assert_eq!(count, 1);
         let text = std::fs::read_to_string(&path).expect("jsonl");
@@ -4726,9 +5173,9 @@ async fn huya_run_ws(
             .await
             .map_err(|_| DanmakuError::Transport("虎牙弹幕校验包发送超时".into()))?
             .map_err(|err| DanmakuError::Transport(format!("发送虎牙 Cookie 校验包失败：{err}")))?;
+            conn.set_status(app, "connected", Some("identity_unconfirmed"), None);
             tracing::info!(
                 room = %conn.room.room_key,
-                uid,
                 "虎牙弹幕已发送登录态校验包，等待服务端确认"
             );
         }
@@ -4768,14 +5215,16 @@ async fn huya_run_ws(
                     Some(Ok(WsMessage::Binary(data))) => {
                         if let Some(valid) = huya_verify_result(&data) {
                             // 虎牙 webh5 端的 WSVerifyCookie 目前会返回 iValidate=0；
-                            // 这不影响匿名弹幕/礼物接收，不能按“登录失败”处理（见 docs/176）。
+                            // 不能据此认定账号失效，也不能保证登录专属消息完整。
                             if valid == 1 {
+                                mark_connected(app, conn);
                                 tracing::info!(room = %conn.room.room_key, "虎牙弹幕登录态已确认");
                             } else {
+                                conn.set_status(app, "connected", Some("identity_unconfirmed"), None);
                                 tracing::debug!(
                                     room = %conn.room.room_key,
                                     valid,
-                                    "虎牙弹幕未确认登录态，按匿名连接继续；弹幕内容不受影响"
+                                    "虎牙弹幕身份未确认，继续接收平台下发的消息"
                                 );
                             }
                         }
@@ -5774,5 +6223,118 @@ async fn douyin_session(
             };
             accept(conn, &mut window, &mut count, batch, message);
         }
+    }
+}
+
+#[cfg(test)]
+mod capture_handoff_tests {
+    use super::tests::test_room;
+    use super::*;
+
+    fn message(content: &str) -> DanmakuMessage {
+        DanmakuMessage {
+            offset_ms: 0,
+            kind: "chat".into(),
+            user: Some("观众".into()),
+            content: content.into(),
+            color: 0x00_FF_FF,
+            position: "scroll".into(),
+            emotes: Vec::new(),
+            super_chat: None,
+        }
+    }
+
+    #[test]
+    fn detach_capture_stops_fanout_before_old_task_finishes_file() {
+        let dir =
+            std::env::temp_dir().join(format!("omnirec-danmaku-handoff-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let conn = Arc::new(RoomConn::new(test_room()));
+        let old = RecordWriter::new(&dir.join("old.jsonl"), RecordRules::default()).expect("old");
+        let new = RecordWriter::new(&dir.join("new.jsonl"), RecordRules::default()).expect("new");
+        {
+            let mut writers = conn.writers.lock().expect("writers");
+            old.bind_connection(&conn);
+            new.bind_connection(&conn);
+            conn.track_writer(&old);
+            conn.track_writer(&new);
+            writers.push(old.clone());
+        }
+        conn.fan_out(&message("same"));
+        assert!(conn.detach_writer(&old), "按写入器身份停止向旧场投递");
+        assert!(!conn.detach_writer(&old), "重复摘除是幂等的");
+        assert!(old.take_connection().is_some());
+        assert!(
+            old.take_connection().is_none(),
+            "连接引用只能按身份取走一次"
+        );
+        {
+            let mut writers = conn.writers.lock().expect("writers");
+            writers.push(new.clone());
+        }
+        conn.fan_out(&message("same"));
+        conn.fan_out(&message("after"));
+        let (old_path, old_count) = old.finish();
+        let (new_path, new_count) = new.finish();
+        assert_eq!(old_count, 1);
+        assert_eq!(new_count, 2, "新写入器保留同文消息且不继承旧场消息");
+        let old_text = std::fs::read_to_string(&old_path).expect("old jsonl");
+        let new_text = std::fs::read_to_string(&new_path).expect("new jsonl");
+        assert_eq!(old_text.lines().count(), 1);
+        assert!(!old_text.contains("after"));
+        assert_eq!(new_text.lines().count(), 2);
+        assert!(new_text.contains("after"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn late_old_detach_releases_only_its_own_connection_once() {
+        let old = Arc::new(RoomConn::new(test_room()));
+        old.refs.store(2, Ordering::SeqCst); // 旧写入器 + 一个观看者
+        let new = Arc::new(RoomConn::new(test_room()));
+        new.refs.store(2, Ordering::SeqCst); // 新写入器 + 新观看者
+        let rooms = Mutex::new(HashMap::new());
+        rooms
+            .lock()
+            .expect("rooms")
+            .insert("room-1".to_string(), old.clone());
+
+        // 第一次按旧连接身份释放：旧连接还有观看者引用，保留连接。
+        let first = release_conn_ref(&rooms, "room-1", &old).expect("旧连接仍在表内");
+        assert!(!first.1);
+        assert_eq!(old.refs.load(Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(
+            rooms.lock().unwrap().get("room-1").unwrap(),
+            &old
+        ));
+
+        // 同号新连接接管房间后，旧任务晚到的释放不能碰新连接。
+        rooms
+            .lock()
+            .expect("rooms")
+            .insert("room-1".to_string(), new.clone());
+        assert!(release_conn_ref(&rooms, "room-1", &old).is_none());
+        assert_eq!(new.refs.load(Ordering::SeqCst), 2);
+        assert!(Arc::ptr_eq(
+            rooms.lock().unwrap().get("room-1").unwrap(),
+            &new
+        ));
+
+        // 引用归零时只移除匹配的连接，重复释放不产生下溢或误伤。
+        let only = Arc::new(RoomConn::new(test_room()));
+        only.refs.store(1, Ordering::SeqCst);
+        let single = Mutex::new(HashMap::new());
+        single
+            .lock()
+            .expect("rooms")
+            .insert("room-1".to_string(), only.clone());
+        let removed = release_conn_ref(&single, "room-1", &only).expect("应释放");
+        assert!(removed.1);
+        assert_eq!(only.refs.load(Ordering::SeqCst), 0);
+        assert!(single.lock().unwrap().is_empty());
+        assert!(release_conn_ref(&single, "room-1", &only).is_none());
+        assert_eq!(only.refs.load(Ordering::SeqCst), 0);
+        assert!(release_conn_ref(&rooms, "room-1", &new).is_some());
+        assert_eq!(new.refs.load(Ordering::SeqCst), 1);
     }
 }

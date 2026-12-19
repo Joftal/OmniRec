@@ -50,6 +50,7 @@ import {
   roomSetQuality,
   roomsList,
   sessionSummary,
+  settingsGet,
   viewOpen,
   type DouyinFollow,
   type LineInfo,
@@ -59,7 +60,13 @@ import {
   type RoomView,
   type SessionSummary,
 } from "../../lib/ipc";
-import { codecLabel, recordingCodecSupported, videoCodecSupported } from "../../lib/codecSupport";
+import {
+  codecLabel,
+  recordingCodecLabel,
+  recordingCodecSupported,
+  sourceFormatLabel,
+  videoCodecSupported,
+} from "../../lib/codecSupport";
 import { lineText, qualityText, unavailableQualityHint } from "../../lib/platformText";
 import { mergeRoomViews, patchRoomView } from "./roomViewPatch";
 import { addBusyKey, removeBusyKey } from "../../lib/busySet";
@@ -84,6 +91,62 @@ const PLATFORM_ALIASES: Record<string, string> = {
   huya: "虎牙 huya",
   douyin: "抖音 douyin",
 };
+
+type LineOption = LineInfo & { lineId?: string | null };
+type ActiveRecording = NonNullable<RoomView["recording"]> & {
+  savedLine?: string | null;
+  qualityState?: string | null;
+};
+type RecordMenuSettings = {
+  defaultRecordQn: number;
+  recordCodec: string;
+  recordSourceFormat: string;
+};
+type StreamOptionsSnapshot = {
+  roomId: string;
+  /** 查询时房间保存的原始 qn（0 表示跟随全局） */
+  qn: number;
+  /** 本次菜单实际依据的有效录制目标/观看目标 */
+  effectiveQn: number;
+  recording: boolean;
+  /** 房间/场次标识：换场或切换录制会话后旧预览失效 */
+  sceneKey: string;
+  /** 查询时保存的编码与源格式偏好；观看查询为空串 */
+  codec: string;
+  sourceFormat: string;
+  request: number;
+  qualities: QualityInfo[];
+  lines: LineOption[];
+};
+/** 录制「跟随全局」当前固定解析为最高可用；只有房间 recordQn=0 才是跟随全局。 */
+const RECORD_FOLLOW_GLOBAL_QN = 40000;
+
+function roomSceneKey(view: RoomView | null | undefined): string {
+  if (!view) return "";
+  return `${view.room.isLive}:${view.room.startedAt ?? "offline"}:${view.recording?.sessionId ?? "none"}`;
+}
+
+function recordSettingsSignature(settings: RecordMenuSettings | null): string {
+  if (!settings) return "";
+  return `${settings.defaultRecordQn}|${settings.recordCodec}|${settings.recordSourceFormat}`;
+}
+
+function effectiveRecordQn(room: RoomRecord, settings: RecordMenuSettings | null): number {
+  return room.recordQn === 0 ? (settings?.defaultRecordQn ?? RECORD_FOLLOW_GLOBAL_QN) : room.recordQn;
+}
+
+function preferenceCodecLabel(codec: string, autoLabel: string): string {
+  return codec === "auto" ? autoLabel : recordingCodecLabel(codec) || autoLabel;
+}
+
+function preferenceFormatLabel(format: string, autoLabel: string): string {
+  return format === "auto" ? autoLabel : sourceFormatLabel(format) || autoLabel;
+}
+
+function lineOptionValue(line: LineOption): string {
+  const id = typeof line.lineId === "string" ? line.lineId.trim() : "";
+  return id || line.name;
+}
 // 行内动作组比 Arc 默认 sm 再紧一档：英文 Watch/Record 也能放进 148px 操作列。
 const ROW_ACTION_GROUP_STYLE = {
   "--fbg-h": "28px",
@@ -691,12 +754,51 @@ export default function MonitorPage({
     return () => window.cancelAnimationFrame(frame);
   }, [selectedId]);
 
-  const [lines, setLines] = useState<LineInfo[] | null>(null);
-  const [qualities, setQualities] = useState<QualityInfo[] | null>(null);
-  const [optionsKey, setOptionsKey] = useState<{ roomId: string; qn: number } | null>(null);
+  const [recordOptions, setRecordOptions] = useState<StreamOptionsSnapshot | null>(null);
+  const [viewOptions, setViewOptions] = useState<StreamOptionsSnapshot | null>(null);
   const [lineBusy, setLineBusy] = useState(false);
-  const optionsRequest = useRef(0);
+  const recordOptionsRequest = useRef(0);
+  const viewOptionsRequest = useRef(0);
+  const [recordSettings, setRecordSettings] = useState<RecordMenuSettings | null>(null);
+  const recordSettingsRef = useRef<RecordMenuSettings | null>(null);
+  const recordOptionsRef = useRef<StreamOptionsSnapshot | null>(null);
+  const viewOptionsRef = useRef<StreamOptionsSnapshot | null>(null);
+  recordOptionsRef.current = recordOptions;
+  viewOptionsRef.current = viewOptions;
+  const previousRoomSignature = useRef("");
+  const previousSettingsSignature = useRef("");
+  const settingsRequest = useRef(0);
   const [removeDone, setRemoveDone] = useState(false);
+
+  const fetchRecordSettings = useCallback(async (): Promise<RecordMenuSettings | null> => {
+    if (!isTauri()) return recordSettingsRef.current;
+    const serial = ++settingsRequest.current;
+    try {
+      const settings = await settingsGet();
+      if (settingsRequest.current !== serial) return recordSettingsRef.current;
+      const next: RecordMenuSettings = {
+        defaultRecordQn: settings.defaultRecordQn,
+        recordCodec: settings.recordCodec,
+        recordSourceFormat: settings.recordSourceFormat,
+      };
+      const nextSignature = recordSettingsSignature(next);
+      const previousSignature = previousSettingsSignature.current;
+      previousSettingsSignature.current = nextSignature;
+      if (previousSignature && previousSignature !== nextSignature) {
+        // 编码/源格式/默认档位已变化：旧预览立即作废，本次调用者会用新值重新请求。
+        setRecordOptions(null);
+      }
+      recordSettingsRef.current = next;
+      setRecordSettings(next);
+      return next;
+    } catch {
+      return recordSettingsRef.current;
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchRecordSettings();
+  }, [fetchRecordSettings]);
 
   // 详情抽屉不再展示录制列表，只为「已录」汇总取一次 totalBytes。
   const loadDrawerSummary = useCallback(async (roomId: string) => {
@@ -822,11 +924,15 @@ export default function MonitorPage({
   }, [load, requestReload, refreshPendingPool]);
 
   useLayoutEffect(() => {
-    setLines(null);
-    setQualities(null);
-    setOptionsKey(null);
+    setRecordOptions(null);
+    setViewOptions(null);
     setLineBusy(false);
-    return () => { optionsRequest.current += 1; };
+    recordOptionsRequest.current += 1;
+    viewOptionsRequest.current += 1;
+    return () => {
+      recordOptionsRequest.current += 1;
+      viewOptionsRequest.current += 1;
+    };
   }, [selectedId]);
 
   useEffect(() => {
@@ -953,6 +1059,24 @@ export default function MonitorPage({
 
   const selected = useMemo(() => views.find((view) => view.room.id === selectedId) ?? null, [views, selectedId]);
   const drawerOpen = Boolean(selectedId && selected);
+
+  // 修改房间设置、换场或录制会话变化后作废旧预览；下次展开菜单时按新值重算。
+  const selectedRoomSignature = selected
+    ? `${roomSceneKey(selected)}|${selected.room.recordQn}|${selected.room.viewQn}|${selected.room.recordLine ?? ""}`
+    : "";
+  useEffect(() => {
+    const previous = previousRoomSignature.current;
+    previousRoomSignature.current = selectedRoomSignature;
+    if (!previous || previous === selectedRoomSignature) return;
+    setRecordOptions(null);
+    setViewOptions(null);
+    setLineBusy(false);
+    recordOptionsRequest.current += 1;
+    viewOptionsRequest.current += 1;
+  }, [selectedRoomSignature]);
+
+  // 全局设置变化由 fetchRecordSettings 在重新读取时对比并作废旧预览；不入 effect，
+  // 避免同一轮刷新自己取消刚发起的请求。
   // 详情抽屉是模态对话框：焦点限制在抽屉内，关闭后把焦点还给打开它的行内按钮。
   useEffect(() => {
     if (!drawerOpen) return;
@@ -1072,60 +1196,221 @@ export default function MonitorPage({
     return ok;
   };
 
-  const loadOptions = async (roomId: string, qn: number, force = false) => {
+  const qualityLabelForQn = (
+    qn: number,
+    mode: "record" | "view",
+    fallback?: string | null,
+  ): string => {
+    if (qn === 0) return t(mode === "record" ? "monitor.qn.0" : "watch.qn.auto");
+    const keys = mode === "record" ? [`monitor.qn.${qn}`] : [`watch.qn.${qn}`, `monitor.qn.${qn}`];
+    for (const key of keys) {
+      if (i18n.exists(key)) return t(key);
+    }
+    const fallbackText = qualityText(fallback);
+    if (fallbackText) return fallbackText;
+    return t("monitor.customQuality");
+  };
+
+  const duplicateLineLabels = (items: LineOption[]) => {
+    const counts = new Map<string, number>();
+    for (const line of items) {
+      const base = lineText(line.name) || line.name;
+      counts.set(base, (counts.get(base) ?? 0) + 1);
+    }
+    const seen = new Map<string, number>();
+    const labels = new Map<string, string>();
+    for (const line of items) {
+      const value = lineOptionValue(line);
+      if (!value || labels.has(value)) continue;
+      const base = lineText(line.name) || line.name;
+      let label = base;
+      if ((counts.get(base) ?? 0) > 1) {
+        const index = (seen.get(base) ?? 0) + 1;
+        seen.set(base, index);
+        label = t("monitor.lineDuplicateLabel", { name: base, n: index });
+      }
+      labels.set(value, label);
+    }
+    return labels;
+  };
+
+  const resolveLineValue = (value: string | null | undefined, items: LineOption[] | null) => {
+    const raw = value?.trim() ?? "";
+    if (!raw) return "";
+    if (!items) return raw;
+    const byValue = items.find((line) => lineOptionValue(line) === raw);
+    if (byValue) return lineOptionValue(byValue);
+    const byName = items.filter((line) => line.name === raw);
+    if (byName.length === 1) return lineOptionValue(byName[0]);
+    return raw;
+  };
+
+  const lineLabelForSelection = (value: string | null | undefined, items: LineOption[] | null) => {
+    if (!value) return t("monitor.lineAuto");
+    const list = items ?? [];
+    const resolved = resolveLineValue(value, list);
+    const labels = duplicateLineLabels(list);
+    const known = labels.get(resolved);
+    return known ?? t("monitor.lineUnavailable");
+  };
+
+  const streamOptionKey = (
+    roomId: string,
+    qn: number,
+    recording: boolean,
+    prefs: RecordMenuSettings | null,
+  ) => {
+    const view = viewsRef.current.find((item) => item.room.id === roomId);
+    const effectiveQn = recording
+      ? view
+        ? effectiveRecordQn(view.room, prefs)
+        : qn === 0
+          ? (prefs?.defaultRecordQn ?? RECORD_FOLLOW_GLOBAL_QN)
+          : qn
+      : qn;
+    return {
+      roomId,
+      qn,
+      effectiveQn,
+      recording,
+      sceneKey: roomSceneKey(view),
+      codec: recording ? (prefs?.recordCodec ?? "") : "",
+      sourceFormat: recording ? (prefs?.recordSourceFormat ?? "") : "",
+    };
+  };
+
+  const loadOptions = async (
+    roomId: string,
+    qn: number,
+    recording: boolean,
+    force = false,
+  ) => {
     if (selectedIdRef.current !== roomId) return;
-    if (!force && optionsKey?.roomId === roomId && optionsKey.qn === qn && qualities) return;
-    const request = ++optionsRequest.current;
-    const isCurrent = () => request === optionsRequest.current && selectedIdRef.current === roomId;
-    setLineBusy(true);
+    const requestRef = recording ? recordOptionsRequest : viewOptionsRequest;
+    const request = ++requestRef.current;
+    const isCurrent = () =>
+      request === requestRef.current && selectedIdRef.current === roomId;
+    if (recording) setLineBusy(true);
     try {
-      const next = await roomStreamOptions(roomId, qn);
+      // 录制菜单每次都读取最新保存的编码/源格式；设置页保存后回到监控会重新取。
+      const prefs = recording ? await fetchRecordSettings() : null;
       if (!isCurrent()) return;
-      setQualities(next.qualities);
-      setLines(next.lines);
-      setOptionsKey({ roomId, qn });
+      const key = streamOptionKey(roomId, qn, recording, prefs);
+      if (!force) {
+        const current = recording ? recordOptionsRef.current : viewOptionsRef.current;
+        if (
+          current &&
+          current.roomId === key.roomId &&
+          current.qn === key.qn &&
+          current.effectiveQn === key.effectiveQn &&
+          current.recording === key.recording &&
+          current.sceneKey === key.sceneKey &&
+          current.codec === key.codec &&
+          current.sourceFormat === key.sourceFormat
+        ) {
+          return;
+        }
+      }
+      // 录制「跟随全局」传 null，让后端按当前全局目标解析；观看 qn=0 是平台自动档，保持显式 0。
+      const next = await roomStreamOptions(
+        roomId,
+        recording && qn === 0 ? undefined : qn,
+        recording,
+      );
+      if (!isCurrent()) return;
+      // 请求期间切房、换场、改设置或改目标：迟到的旧回包不得落回新预览。
+      const latest = streamOptionKey(
+        roomId,
+        qn,
+        recording,
+        recording ? recordSettingsRef.current : null,
+      );
+      if (
+        latest.effectiveQn !== key.effectiveQn ||
+        latest.sceneKey !== key.sceneKey ||
+        latest.codec !== key.codec ||
+        latest.sourceFormat !== key.sourceFormat
+      ) {
+        return;
+      }
+      const snapshot: StreamOptionsSnapshot = {
+        ...key,
+        request,
+        qualities: next.qualities,
+        lines: next.lines as LineOption[],
+      };
+      if (recording) setRecordOptions(snapshot);
+      else setViewOptions(snapshot);
     } catch (err) {
       if (!isCurrent()) return;
-      setQualities(null);
-      setLines([]);
-      setOptionsKey(null);
+      const key = streamOptionKey(
+        roomId,
+        qn,
+        recording,
+        recording ? recordSettingsRef.current : null,
+      );
+      const empty: StreamOptionsSnapshot = {
+        ...key,
+        request,
+        qualities: [],
+        lines: [],
+      };
+      if (recording) setRecordOptions(empty);
+      else setViewOptions(empty);
       notify.error(err);
     } finally {
-      if (isCurrent()) setLineBusy(false);
+      if (recording && isCurrent()) setLineBusy(false);
     }
   };
 
   const qualityOptionsFor = (roomId: string, qn: number, mode: "record" | "view") => {
-    const auto = { value: "0", label: t("monitor.qn.0") };
-    if (!qualities || optionsKey?.roomId !== roomId) {
-      // 能力清单未到时只给「自动」和当前档位，不猜平台专有 qn。
+    const recording = mode === "record";
+    const auto = {
+      value: "0",
+      label: recording ? t("monitor.qn.0") : t("watch.qn.auto"),
+    };
+    const snapshot = recording ? recordOptions : viewOptions;
+    const key = streamOptionKey(roomId, qn, recording, recording ? recordSettings : null);
+    if (
+      !snapshot ||
+      snapshot.roomId !== roomId ||
+      snapshot.qn !== qn ||
+      snapshot.effectiveQn !== key.effectiveQn ||
+      snapshot.sceneKey !== key.sceneKey ||
+      snapshot.codec !== key.codec ||
+      snapshot.sourceFormat !== key.sourceFormat ||
+      snapshot.recording !== recording
+    ) {
+      // 能力清单未到时只给「自动/跟随全局」和当前档位，不猜平台专有 qn。
       if (qn === 0) return [auto];
-      return [auto, { value: String(qn), label: t("monitor.qn." + qn, { defaultValue: String(qn) }) }];
+      return [auto, { value: String(qn), label: qualityLabelForQn(qn, mode), disabled: false }];
     }
-    const options = qualities.map((quality) => {
-      const supported =
-        mode === "view" ? videoCodecSupported(quality.codec) : recordingCodecSupported(quality.codec);
-      return {
-        value: String(quality.qn),
-        label: qualityText(quality.label),
-        hint: !quality.available
-          ? unavailableQualityHint(
-              quality.label,
-              quality.hint,
-              t("watch.qualityUnavailable"),
-            )
-          : !supported
-            ? mode === "view"
-              ? t("watch.qualityCodecUnsupported", { codec: codecLabel(quality.codec) })
-              : t("monitor.recordingCodecUnsupported", { codec: codecLabel(quality.codec) })
-            : (qualityText(quality.hint) || undefined),
-        disabled: !quality.available || !supported,
-      };
-    });
+    const options = snapshot.qualities
+      .filter((quality) => quality.qn !== 0)
+      .map((quality) => {
+        const supported =
+          mode === "view" ? videoCodecSupported(quality.codec) : recordingCodecSupported(quality.codec);
+        return {
+          value: String(quality.qn),
+          label: qualityText(quality.label),
+          hint: !quality.available
+            ? unavailableQualityHint(
+                quality.label,
+                quality.hint,
+                t("watch.qualityUnavailable"),
+              )
+            : !supported
+              ? mode === "view"
+                ? t("watch.qualityCodecUnsupported", { codec: codecLabel(quality.codec) })
+                : t("monitor.recordingCodecUnsupported", { codec: codecLabel(quality.codec) })
+              : (qualityText(quality.hint) || undefined),
+          disabled: !quality.available || !supported,
+        };
+      });
     if (qn !== 0 && !options.some((option) => option.value === String(qn))) {
       options.unshift({
         value: String(qn),
-        label: t("monitor.qn." + qn, { defaultValue: String(qn) }),
+        label: qualityLabelForQn(qn, mode),
         hint: undefined,
         disabled: false,
       });
@@ -1133,16 +1418,62 @@ export default function MonitorPage({
     return [auto, ...options];
   };
 
-  const lineOptionsFor = (savedLine: string | null): SelectOption[] => {
-    const opts: SelectOption[] = [{ value: "", label: t("monitor.lineAuto") }].concat(
-      (lines ?? []).map((line) => ({
-        value: line.name,
-        label: lineText(line.name),
-        hint: qualityText(line.quality),
-      })),
-    );
-    if (savedLine && !opts.some((option) => option.value === savedLine)) {
-      opts.push({ value: savedLine, label: lineText(savedLine) });
+  const lineEstimateHint = (line: LineOption): string => {
+    const pendingValue = t("monitor.pendingValue");
+    if (line.unavailableReason) {
+      return t("monitor.lineUnavailableReason." + line.unavailableReason, {
+        defaultValue: t("monitor.lineUnrecordable"),
+      });
+    }
+    const rawQuality = (line.quality ?? "").trim();
+    const unverified = !rawQuality || rawQuality === "—" || rawQuality === "待确认";
+    const codec = (line.codec ?? "").trim();
+    const format = (line.sourceFormat ?? "").trim();
+    if (!unverified || codec || format) {
+      const summary = [
+        unverified ? pendingValue : qualityText(rawQuality),
+        codec ? recordingCodecLabel(codec) : pendingValue,
+        format ? sourceFormatLabel(format) : pendingValue,
+      ].join(" · ");
+      return t("monitor.lineEstimate", { value: summary });
+    }
+    return t("monitor.lineQualityPending");
+  };
+
+  const lineOptionsFor = (savedLine: string | null, items: LineOption[] | null): SelectOption[] => {
+    const list = items ?? [];
+    const savedCodec = recordSettings
+      ? preferenceCodecLabel(recordSettings.recordCodec, t("settings.codecAuto"))
+      : "";
+    const savedFormat = recordSettings
+      ? preferenceFormatLabel(recordSettings.recordSourceFormat, t("settings.formatAuto"))
+      : "";
+    const opts: SelectOption[] = [
+      {
+        value: "",
+        label: t("monitor.lineAuto"),
+        hint:
+          savedCodec && savedFormat
+            ? t("monitor.lineAutoHint", { codec: savedCodec, format: savedFormat })
+            : undefined,
+      },
+    ];
+    const labels = duplicateLineLabels(list);
+    const seen = new Set<string>();
+    for (const line of list) {
+      const value = lineOptionValue(line);
+      if (!value || seen.has(value)) continue;
+      seen.add(value);
+      opts.push({
+        value,
+        label: labels.get(value) ?? (lineText(line.name) || line.name),
+        hint: lineEstimateHint(line),
+      });
+    }
+    const resolvedSaved = resolveLineValue(savedLine, list);
+    if (savedLine && !opts.some((option) => option.value === resolvedSaved)) {
+      // 不直接把内部线路 ID 当文案展示；仍保留为可识别的旧选项，用户可改回自动。
+      opts.push({ value: savedLine, label: t("monitor.lineUnavailable") });
     }
     return opts;
   };
@@ -1192,6 +1523,14 @@ export default function MonitorPage({
       () => (isRecording ? recordStop(view.room.id) : recordStart(view.room.id)),
       "record",
     );
+  };
+
+  const toggleMonitor = (view: RoomView, paused: boolean) => {
+    const wasRecording = Boolean(view.recording);
+    void run(view.room.id, async () => {
+      await roomSetMonitor(view.room.id, paused);
+      if (paused && wasRecording) notify.info(t("monitor.monitorPausedRecording"));
+    });
   };
 
   // 抽屉打开时的快捷键：W 观看、R 开录/停录、F 刷新；输入框里不抢键。
@@ -1331,7 +1670,10 @@ export default function MonitorPage({
             </div>
           ) : null}
         </div>
-        <span className={cx("truncate text-body", room.isLive && !room.monitorPaused ? "text-ink-soft" : "text-faint")}>
+        <span
+          className={cx("truncate text-body", room.isLive && !room.monitorPaused ? "text-ink-soft" : "text-faint")}
+          title={room.monitorPaused && isRecording ? t("monitor.pausedRecordingHint") : undefined}
+        >
           {room.monitorPaused
             ? t("monitor.statusPaused")
             : room.isLive
@@ -1397,10 +1739,13 @@ export default function MonitorPage({
             pendingSettingsScroll.current = room.id;
             setSelectedId(room.id);
           }}
-          title={`${t("monitor.actualQuality")}: ${shownQuality ?? "—"}\n${t("monitor.targetQuality")}: ${t("monitor.qn." + room.recordQn, { defaultValue: String(room.recordQn) })}`}
+          title={`${t("monitor.actualQuality")}: ${shownQuality ?? "—"}\n${t("monitor.targetQuality")}: ${
+            (view.recording && (qualityText(view.recording.targetQuality) || qualityLabelForQn(view.recording.targetQn, "record"))) ||
+            qualityLabelForQn(room.recordQn, "record")
+          }`}
           className="focus-ring truncate rounded-ctl text-left text-body text-muted transition-colors hover:text-ink"
         >
-          {shownQuality ?? t("monitor.qn." + room.recordQn, { defaultValue: String(room.recordQn) })}
+          {shownQuality ?? qualityLabelForQn(room.recordQn, "record")}
         </button>
         <span className="tnum text-right text-body leading-4 text-ink-soft">
           {startedAt ? (
@@ -1517,7 +1862,7 @@ export default function MonitorPage({
                 key: "pause",
                 label: room.monitorPaused ? t("monitor.resumeMonitor") : t("monitor.pauseMonitor"),
                 separatorBefore: true,
-                onSelect: () => void run(room.id, () => roomSetMonitor(room.id, !room.monitorPaused)),
+                onSelect: () => toggleMonitor(view, !room.monitorPaused),
               },
               {
                 key: "auto-record",
@@ -1566,11 +1911,145 @@ export default function MonitorPage({
           .filter(Boolean)
           .join(" · ")
       : "—";
+    const activeRecording = recording as ActiveRecording | null;
+    const recordControlsKey = streamOptionKey(room.id, room.recordQn, true, recordSettings);
+    const recordControls =
+      recordOptions &&
+      recordOptions.recording &&
+      recordOptions.roomId === room.id &&
+      recordOptions.qn === room.recordQn &&
+      recordOptions.effectiveQn === recordControlsKey.effectiveQn &&
+      recordOptions.sceneKey === recordControlsKey.sceneKey &&
+      recordOptions.codec === recordControlsKey.codec &&
+      recordOptions.sourceFormat === recordControlsKey.sourceFormat
+        ? recordOptions
+        : null;
+    const availableLines = recordControls?.lines ?? null;
     const targetQuality = qualityText(recording?.targetQuality);
     const actualQuality = qualityText(recording?.quality);
-    const qualityMismatch = Boolean(
-      recording?.targetQuality && recording.targetQuality !== recording.quality,
+    const activeTargetQuality =
+      targetQuality || (recording ? qualityLabelForQn(recording.targetQn, "record") : "");
+    const actualQualityLabel = actualQuality || "—";
+    const actualLineLabel = lineText(recording?.line) || t("monitor.lineAuto");
+    const actualCodecLabel = recording
+      ? recordingCodecLabel(recording.codec) || t("monitor.pendingValue")
+      : "—";
+    const actualFormatLabel = recording
+      ? sourceFormatLabel(recording.sourceFormat) || t("monitor.pendingValue")
+      : "—";
+    const savedCodecLabel = recordSettings
+      ? preferenceCodecLabel(recordSettings.recordCodec, t("settings.codecAuto"))
+      : "";
+    const savedFormatLabel = recordSettings
+      ? preferenceFormatLabel(recordSettings.recordSourceFormat, t("settings.formatAuto"))
+      : "";
+    const savedPreferenceLabel =
+      savedCodecLabel && savedFormatLabel
+        ? [savedCodecLabel, savedFormatLabel].join(" · ")
+        : "—";
+    const qualityState = activeRecording?.qualityState ?? null;
+    const activeLineResolved = resolveLineValue(activeRecording?.savedLine, availableLines);
+    const activeLineKnown = Boolean(
+      activeRecording?.savedLine &&
+        availableLines?.some((line) => lineOptionValue(line) === activeLineResolved),
     );
+    const activePreferredLine = activeRecording?.savedLine
+      ? activeLineKnown
+        ? lineLabelForSelection(activeRecording.savedLine, availableLines)
+        : t("monitor.selectedLine")
+      : t("monitor.lineAuto");
+    let qualityStateNotice = "";
+    if (recording) {
+      if (qualityState === "lower") {
+        qualityStateNotice = t("monitor.qualityState.lower", {
+          target: activeTargetQuality || "—",
+          actual: actualQualityLabel,
+        });
+      } else if (qualityState === "higher") {
+        qualityStateNotice = t("monitor.qualityState.higher", {
+          target: activeTargetQuality || "—",
+          actual: actualQualityLabel,
+        });
+      } else if (qualityState === "deferred") {
+        qualityStateNotice = t("monitor.qualityState.deferred", {
+          target: activeTargetQuality || "—",
+          actual: actualQualityLabel,
+        });
+      } else if (qualityState === "alternate") {
+        qualityStateNotice = t("monitor.qualityState.alternate", {
+          quality: actualQualityLabel,
+          line: actualLineLabel,
+          preferred: activeRecording?.savedLine && activeLineKnown
+            ? activePreferredLine
+            : t("monitor.selectedLine"),
+        });
+      } else if (
+        !qualityState &&
+        recording.targetQn !== RECORD_FOLLOW_GLOBAL_QN &&
+        activeTargetQuality &&
+        actualQuality &&
+        activeTargetQuality !== actualQuality
+      ) {
+        qualityStateNotice = t("monitor.qualityTargetActual", {
+          target: activeTargetQuality,
+          actual: actualQualityLabel,
+        });
+      }
+    }
+    const effectiveRoomTargetQn = effectiveRecordQn(room, recordSettings);
+    const targetPending = Boolean(
+      recording && effectiveRoomTargetQn !== recording.targetQn,
+    );
+    const roomLineResolved = resolveLineValue(room.recordLine, availableLines);
+    const hasSavedLineInfo = activeRecording?.savedLine !== undefined;
+    const linePending = Boolean(
+      recording && hasSavedLineInfo && roomLineResolved !== activeLineResolved,
+    );
+    const codecPending = Boolean(
+      recording &&
+        recordSettings &&
+        ((recording.savedCodec != null && recordSettings.recordCodec !== recording.savedCodec) ||
+          (recording.savedSourceFormat != null &&
+            recordSettings.recordSourceFormat !== recording.savedSourceFormat)),
+    );
+    const pending = targetPending || linePending || codecPending;
+    const pendingTargetLabel =
+      room.recordQn === 0
+        ? effectiveRoomTargetQn === RECORD_FOLLOW_GLOBAL_QN
+          ? t("monitor.followGlobalHighest")
+          : qualityLabelForQn(effectiveRoomTargetQn, "record")
+        : qualityLabelForQn(
+            room.recordQn,
+            "record",
+            recordControls?.qualities.find((quality) => quality.qn === room.recordQn)?.label,
+          );
+    const pendingLineLabel = lineLabelForSelection(room.recordLine, availableLines);
+    const pendingPreferenceLabel =
+      savedCodecLabel && savedFormatLabel
+        ? t("monitor.pendingCodecFormat", {
+            codec: savedCodecLabel,
+            format: savedFormatLabel,
+          })
+        : null;
+    const pendingSummary = [
+      targetPending ? pendingTargetLabel : null,
+      linePending ? pendingLineLabel : null,
+      codecPending ? pendingPreferenceLabel : null,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    const previewLine =
+      recordControls && room.recordLine
+        ? (availableLines?.find((line) => lineOptionValue(line) === roomLineResolved) ?? null)
+        : null;
+    const previewLineLabel = previewLine
+      ? lineEstimateHint(previewLine)
+      : recordControls && !room.recordLine && savedCodecLabel && savedFormatLabel
+        ? t("monitor.lineAutoHint", {
+            codec: savedCodecLabel,
+            format: savedFormatLabel,
+          })
+        : t("monitor.lineQualityPending");
     const roomTags = parseTags(room.tags);
     return createPortal(
       <div className="fixed inset-0 z-50 flex justify-end">
@@ -1805,14 +2284,20 @@ export default function MonitorPage({
                         </div>
                       ) : null}
                       <div className="mt-0.5 truncate text-caption text-faint">
-                        {recording.targetQn < 40000 && qualityMismatch
-                          ? t("monitor.qualityTargetActual", {
-                              target: targetQuality || "—",
-                              actual: actualQuality || "—",
-                            })
-                          : actualQuality || "—"}{" "}
-                        · {lineText(recording.line) || t("monitor.lineAuto")}
+                        {actualQualityLabel} · {actualLineLabel} · {actualCodecLabel} · {actualFormatLabel}
                       </div>
+                      {qualityStateNotice ? (
+                        <div
+                          className={cx(
+                            "mt-0.5 text-caption leading-4",
+                            qualityState === "higher" || qualityState === "deferred"
+                              ? "text-warn"
+                              : "text-ink-soft",
+                          )}
+                        >
+                          {qualityStateNotice}
+                        </div>
+                      ) : null}
                     </div>
                     <Button
                       size="sm"
@@ -1825,6 +2310,14 @@ export default function MonitorPage({
                       {t("monitor.stopRecord")}
                     </Button>
                   </div>
+                  {pending ? (
+                    <div className="border-t border-rec/15 bg-warn/5 px-3 py-2 text-caption leading-4">
+                      <div className="text-warn">{t("monitor.savedNextReconnect")}</div>
+                      <div className="mt-0.5 text-ink-soft">
+                        {t("monitor.pendingSummary", { summary: pendingSummary })}
+                      </div>
+                    </div>
+                  ) : null}
                   <div className="flex items-center gap-2 border-t border-rec/15 px-3 py-2">
                     <span className="shrink-0 text-caption text-faint">{t("monitor.recordingFile")}</span>
                     <span
@@ -1881,13 +2374,17 @@ export default function MonitorPage({
                 <div className="min-w-0 flex-1">
                   <div className="text-body text-ink-soft">{t("monitor.addMonitor")}</div>
                   <p className="mt-0.5 text-caption leading-4 text-faint">
-                    {room.monitorPaused ? t("monitor.statusPaused") : t("monitor.addMonitorHint")}
+                    {room.monitorPaused
+                      ? isRecording
+                        ? t("monitor.pausedRecordingHint")
+                        : t("monitor.statusPaused")
+                      : t("monitor.addMonitorHint")}
                   </p>
                 </div>
                 <Switch
                   checked={!room.monitorPaused}
                   disabled={busy}
-                  onChange={(next) => void run(room.id, () => roomSetMonitor(room.id, !next))}
+                  onChange={(next) => toggleMonitor(view, !next)}
                   label={t("monitor.addMonitor")}
                 />
               </div>
@@ -1914,8 +2411,34 @@ export default function MonitorPage({
               {[
                 { label: t("monitor.colArea"), value: room.areaName ?? "—" },
                 { label: t("monitor.statOnline"), value: room.online ? compactNumber(room.online, locale) : "—" },
-                { label: t("monitor.colQuality"), value: t("monitor.qn." + room.recordQn, { defaultValue: String(room.recordQn) }) },
-                { label: t("monitor.actualQuality"), value: qualityText(room.lastSessionQuality) || "—" },
+                {
+                  label: t("monitor.colQuality"),
+                  value: qualityLabelForQn(
+                    room.recordQn,
+                    "record",
+                    recordControls?.qualities.find((quality) => quality.qn === room.recordQn)?.label,
+                  ),
+                },
+                {
+                  label: t("monitor.actualQuality"),
+                  value: qualityText(recording?.quality || room.lastSessionQuality) || "—",
+                },
+                {
+                  label: t("monitor.actualCodec"),
+                  value: recording ? actualCodecLabel : "—",
+                },
+                {
+                  label: t("monitor.actualSourceFormat"),
+                  value: recording ? actualFormatLabel : "—",
+                },
+                {
+                  label: t("monitor.nextRecordPreference"),
+                  value: savedPreferenceLabel,
+                },
+                {
+                  label: t("monitor.lineEstimateLabel"),
+                  value: previewLineLabel,
+                },
                 { label: t("monitor.detailRecorded"), value: recordedLabel },
               ].map((item, index) => (
                 <div
@@ -2009,49 +2532,72 @@ export default function MonitorPage({
             </h3>
             <div className="mt-2 overflow-hidden rounded-card border border-line">
               <div className="flex items-center gap-3 px-3 py-2">
-                <span className="w-[72px] shrink-0 text-caption text-faint">{t("monitor.quality")}</span>
+                <span className="flex min-w-[72px] shrink-0 items-center gap-1 text-caption text-faint">
+                  {t("monitor.quality")}
+                  <InfoTip content={t("monitor.qualityPolicy")} field={t("monitor.quality")} />
+                </span>
                 <SelectMenu
                   value={String(room.recordQn)}
                   size="md"
                   disabled={busy}
-                  onChange={(next) => void run(room.id, () => roomSetQuality(room.id, Number(next), room.viewQn))}
+                  onChange={(next) =>
+                    void run(room.id, async () => {
+                      await roomSetQuality(room.id, { recordQn: Number(next) });
+                      if (recording) notify.success(t("monitor.savedNextReconnect"));
+                    })
+                  }
                   onOpenChange={(open) => {
-                    if (open) void loadOptions(room.id, room.recordQn, true);
+                    if (open) void loadOptions(room.id, room.recordQn, true, true);
                   }}
                   options={qualityOptionsFor(room.id, room.recordQn, "record")}
                   className="min-w-0 flex-1 justify-between"
                 />
               </div>
+              {room.platform === "huya" && room.recordQn === 400 && (
+                <p className="px-3 pb-2 text-caption text-faint">{t("monitor.legacyHuyaBlue")}</p>
+              )}
               <div className="flex items-center gap-3 border-t border-line px-3 py-2">
-                <span className="w-[72px] shrink-0 text-caption text-faint">{t("monitor.viewQuality")}</span>
+                <span className="flex min-w-[72px] shrink-0 items-center gap-1 text-caption text-faint">
+                  {t("monitor.viewQuality")}
+                </span>
                 <SelectMenu
                   value={String(room.viewQn)}
                   size="md"
                   disabled={busy}
-                  onChange={(next) => void run(room.id, () => roomSetQuality(room.id, room.recordQn, Number(next)))}
+                  onChange={(next) =>
+                    void run(room.id, () => roomSetQuality(room.id, { viewQn: Number(next) }))
+                  }
                   onOpenChange={(open) => {
-                    if (open) void loadOptions(room.id, room.recordQn, true);
+                    if (open) void loadOptions(room.id, room.viewQn, false, true);
                   }}
                   options={qualityOptionsFor(room.id, room.viewQn, "view")}
                   className="min-w-0 flex-1 justify-between"
                 />
               </div>
               <div className="flex items-center gap-3 border-t border-line px-3 py-2">
-                <span className="w-[72px] shrink-0 text-caption text-faint">{t("monitor.line")}</span>
+                <span className="flex min-w-[72px] shrink-0 items-center gap-1 text-caption text-faint">
+                  {t("monitor.line")}
+                  <InfoTip content={t("monitor.linePolicy")} field={t("monitor.line")} />
+                </span>
                 <SelectMenu
-                  value={room.recordLine ?? ""}
+                  value={resolveLineValue(room.recordLine, availableLines)}
                   size="md"
                   disabled={busy}
-                  onChange={(next) => void run(room.id, () => roomSetLine(room.id, next || null))}
+                  onChange={(next) =>
+                    void run(room.id, async () => {
+                      await roomSetLine(room.id, next || null);
+                      if (recording) notify.success(t("monitor.savedNextReconnect"));
+                    })
+                  }
                   onOpenChange={(open) => {
-                    if (open) void loadOptions(room.id, room.recordQn, true);
+                    if (open) void loadOptions(room.id, room.recordQn, true, true);
                   }}
-                  options={lineOptionsFor(room.recordLine)}
+                  options={lineOptionsFor(room.recordLine, availableLines)}
                   className="min-w-0 flex-1 justify-between"
                 />
                 <button
                   type="button"
-                  onClick={() => void loadOptions(room.id, room.recordQn, true)}
+                  onClick={() => void loadOptions(room.id, room.recordQn, true, true)}
                   disabled={lineBusy || busy}
                   aria-label={t("monitor.lineLoad")}
                   title={lineBusy ? t("common.loading") : t("monitor.lineLoad")}
@@ -2067,8 +2613,12 @@ export default function MonitorPage({
                   )}
                 </button>
               </div>
+              <div className="space-y-1 border-t border-line bg-canvas/70 px-3 py-2 text-caption leading-4 text-faint">
+                <p>{t("monitor.qualityPolicy")}</p>
+                <p>{t("monitor.linePolicy")}</p>
+              </div>
             </div>
-            {lines?.length === 0 ? (
+            {availableLines && availableLines.length === 0 ? (
               <span className="mt-2 block text-caption text-faint">{t("monitor.lineEmpty")}</span>
             ) : null}
 

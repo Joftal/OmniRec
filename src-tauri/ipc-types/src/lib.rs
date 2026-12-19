@@ -151,10 +151,27 @@ pub struct RecordingInfo {
     pub started_at: i64,
     pub quality: String,
     pub line: String,
+    /// 本次已确认写入的实际视频编码（h264 / h265）；未知时为 None，不按设置反推。
+    #[serde(default)]
+    pub codec: Option<String>,
+    /// 本次已确认写入的源流格式（flv / hls / ts）；未知时为 None。
+    #[serde(default)]
+    pub source_format: Option<String>,
     /// 本场目标档位与展示名（实际 quality 可能因匿名/Cookie 失效而降档）
     #[ts(type = "number")]
     pub target_qn: u32,
     pub target_quality: String,
+    /// 当前连接使用的偏好，和已保存、下次重连生效的设置分开。
+    #[serde(default)]
+    pub saved_line: Option<String>,
+    /// 最近成功连接采用的编码、源格式偏好。实际媒体可能因候选不足与偏好不同。
+    #[serde(default)]
+    pub saved_codec: Option<String>,
+    #[serde(default)]
+    pub saved_source_format: Option<String>,
+    /// lower / higher / deferred / alternate，实际录制结果确认后才提交。
+    #[serde(default)]
+    pub quality_state: Option<String>,
     /// 录制阶段：starting | recording | waiting_network | finalizing 等
     #[serde(default)]
     pub phase: String,
@@ -510,6 +527,9 @@ pub struct RecordSession {
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../../src/lib/bindings/")]
 pub struct PostResult {
+    /// 跨文件去重结果，独立于弹幕、字幕警告。
+    #[serde(default)]
+    pub overlap_message: Option<String>,
     /// mp4 | screenshot | ass | merge
     pub kind: String,
     pub path: String,
@@ -612,10 +632,22 @@ pub struct ViewSlotInfo {
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../../src/lib/bindings/")]
 pub struct LineInfo {
+    /// 稳定的选择标识。显示名称不唯一，旧版客户端可以忽略此字段。
+    #[serde(default)]
+    pub line_id: Option<String>,
     pub name: String,
     pub priority: u32,
     /// 该线路首选的画质名（用于在选择器里给用户一点判断依据）
     pub quality: String,
+    /// 按当前录制设置预计新开录会优先选择的视频编码（h264 / h265）；无证据时 None。
+    #[serde(default)]
+    pub codec: Option<String>,
+    /// 按当前录制设置预计新开录会优先选择的源流格式（flv / hls / ts）；无证据时 None。
+    #[serde(default)]
+    pub source_format: Option<String>,
+    /// 明确不可录时的原因短码；None 表示可用或能力仍待确认。
+    #[serde(default)]
+    pub unavailable_reason: Option<String>,
     pub candidates: usize,
 }
 

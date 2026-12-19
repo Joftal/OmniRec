@@ -10,11 +10,12 @@ use std::fmt::Write as _;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, BufReader};
 
+use super::chat_clock::{ChatClock, Position};
 use super::overlap::Cut;
 
 const TIMELINE_VERSION: u32 = 1;
@@ -34,6 +35,8 @@ pub(super) struct ProgressSnapshot {
     pub(super) elapsed_ms: i64,
     /// `elapsed_ms` 上一次真正前进时的 Unix 墙钟毫秒；供时间轴计算，停滞时冻结。
     pub(super) last_ms: i64,
+    /// 纯重复试连未必有新媒体，按最后一次推进的双时钟核实整段在窗口内。
+    pub(super) last_mono: Option<Instant>,
     /// 首次有效正进度时的 Unix 墙钟毫秒；仅用于等待截止判定。
     pub(super) first_ms: i64,
     /// 首次有效正进度时同步采样的单调时钟；与 `first_ms` 同时写入，不靠墙钟差推算。
@@ -128,6 +131,7 @@ impl Progress {
             inner: Arc::new(Mutex::new(ProgressState {
                 snapshot: ProgressSnapshot {
                     elapsed_ms: last.map_or(0, |sample| sample.elapsed_ms),
+                    last_mono: last.map(|sample| sample.mono),
                     last_ms: last.map_or(0, |sample| sample.wall_ms),
                     first_ms: first.map_or(0, |sample| sample.wall_ms),
                     first_mono: first.map(|sample| sample.mono),
@@ -159,6 +163,7 @@ impl Progress {
                 snapshot: ProgressSnapshot {
                     elapsed_ms,
                     last_ms,
+                    last_mono: first_mono,
                     first_ms,
                     first_mono,
                 },
@@ -288,6 +293,7 @@ fn commit_progress_block(state: &mut ProgressState, block: &mut ProgressBlock, n
     }
     snapshot.elapsed_ms = media_ms;
     snapshot.last_ms = now_ms;
+    snapshot.last_mono = Some(mono);
     if let Some(samples) = boundary_samples.as_mut() {
         if samples.len() < MAX_BOUNDARY_SAMPLES {
             samples.push(ProgressSample {
@@ -332,10 +338,7 @@ fn parse_clock_micros(raw: &str) -> Option<i64> {
 }
 
 fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
-        .unwrap_or(0)
+    crate::clock::media_ms()
 }
 
 // ---------------------------------------------------------------------------
@@ -466,6 +469,9 @@ pub(super) struct Timeline {
     raw_gaps: Vec<Gap>,
     #[serde(default)]
     calibration: CalibrationSlot,
+    /// 每进程原始进度时钟（未扣重、含停顿）；旧时间轴没有该字段。
+    #[serde(default)]
+    clock: ChatClock,
     /// 当前最后一段是否仍在接收有效写入；落盘时不序列化。
     #[serde(skip)]
     open: bool,
@@ -484,6 +490,7 @@ impl Default for Timeline {
             raw_runs: Vec::new(),
             raw_gaps: Vec::new(),
             calibration: CalibrationSlot::default(),
+            clock: ChatClock::default(),
             open: false,
         }
     }
@@ -569,6 +576,7 @@ impl Timeline {
         if local_ms <= 0 || wall_ms <= 0 {
             return;
         }
+        self.clock.observe(first_part, wall_ms, local_ms);
         if self.writer_start_ms <= 0 && writer_start_ms > 0 {
             self.writer_start_ms = writer_start_ms;
         }
@@ -628,6 +636,8 @@ impl Timeline {
         if local_ms <= 0 || wall_ms <= 0 {
             return;
         }
+        // 时钟始终记录本进程未扣重的原始进度，扣重只在映射到全场有效时间时进行。
+        self.clock.observe(first_part, wall_ms, local_ms);
         let overlap_ms = cut.overlap_ms.max(0);
         let effective_ms = local_ms.saturating_sub(overlap_ms);
         if effective_ms <= 0 {
@@ -708,6 +718,8 @@ impl Timeline {
         }
         let snapshot = progress.snapshot();
         if snapshot.elapsed_ms > 0 && snapshot.last_ms > 0 {
+            self.clock
+                .observe(first_part, snapshot.last_ms, snapshot.elapsed_ms);
             let mut raw_open = list_open(&self.raw_runs, &self.raw_gaps);
             let mut started = false;
             let raw_changed = advance_runs(
@@ -892,42 +904,55 @@ impl Timeline {
         Ok(())
     }
 
-    /// 裁剪失败时恢复未裁剪原片的时间轴并同步落盘；无法还原时返回 Ok(false)。
-    pub fn restore_raw_and_save(&mut self, path: &Path) -> io::Result<bool> {
-        let raw = if !self.raw_runs.is_empty() {
-            Some((self.raw_runs.clone(), self.raw_gaps.clone()))
+    /// 计算不裁剪的原片时间轴副本，不触碰磁盘；无法还原时返回 None。
+    /// 收尾回退先据此规划新清单，清单落盘后再把副本原子替换到旁挂文件。
+    pub fn raw_restored(&self) -> Option<Self> {
+        let (runs, gaps) = if !self.raw_runs.is_empty() {
+            (self.raw_runs.clone(), self.raw_gaps.clone())
         } else if !self.duplicate_parts.is_empty() {
             // 纯重复原片没有留下原始进度时不能假装还原成功。
-            None
+            return None;
         } else if !self.cuts.is_empty() {
-            self.rebuild_raw_from_cuts()
+            self.rebuild_raw_from_cuts()?
         } else {
-            None
+            return None;
         };
-        let Some((runs, gaps)) = raw else {
+        let mut raw = self.clone();
+        raw.runs = runs;
+        raw.gaps = gaps;
+        raw.cuts.clear();
+        raw.duplicate_parts.clear();
+        raw.raw_runs.clear();
+        raw.raw_gaps.clear();
+        raw.calibration.set(None);
+        raw.open = raw.gaps.last().is_none_or(|gap| gap.to_wall_ms.is_some());
+        if validate_runs(&raw.runs, &raw.gaps).is_err() {
+            return None;
+        }
+        Some(raw)
+    }
+
+    /// 把当前时间轴快照按旁挂规则原子落盘：有缺口/裁剪写旁挂，否则移除旧旁挂。
+    /// 只应在已确认的完整快照上调用，供回退切换和恢复复用。
+    pub fn save_snapshot(&self, path: &Path) -> io::Result<()> {
+        if self.needs_sidecar() {
+            return self.persist(path);
+        }
+        let file = timeline_path(path);
+        match std::fs::remove_file(&file) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn restore_raw_and_save(&mut self, path: &Path) -> io::Result<bool> {
+        let Some(raw) = self.raw_restored() else {
             return Ok(false);
         };
-        self.runs = runs;
-        self.gaps = gaps;
-        self.cuts.clear();
-        self.duplicate_parts.clear();
-        self.raw_runs.clear();
-        self.raw_gaps.clear();
-        self.calibration.set(None);
-        self.open = self.gaps.last().is_none_or(|gap| gap.to_wall_ms.is_some());
-        if validate_runs(&self.runs, &self.gaps).is_err() {
-            return Ok(false);
-        }
-        if self.has_gap() {
-            self.persist(path)?;
-        } else {
-            let file = timeline_path(path);
-            match std::fs::remove_file(&file) {
-                Ok(()) => {}
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err),
-            }
-        }
+        raw.save_snapshot(path)?;
+        *self = raw;
         Ok(true)
     }
 
@@ -1042,6 +1067,86 @@ impl Timeline {
             return Some(wall.clamp(run.wall_start_ms, run.wall_end_ms));
         }
         None
+    }
+
+    /// 轮询时补充记录未扣重原始进度（含无增长的停顿）；不主动落盘，
+    /// 也不改变无缺口时间轴不建旁挂的既有规则。
+    pub(super) fn sample_chat_clock(&mut self, first_part: u32, wall_ms: i64, elapsed_ms: i64) {
+        if wall_ms > 0 && elapsed_ms > 0 {
+            self.clock.observe(first_part, wall_ms, elapsed_ms);
+        }
+    }
+
+    /// 墙钟 Unix 毫秒 → 全场有效媒体位置（279 原始记录映射）：
+    /// 仅时钟确认的正常区间返回 `At(全场有效媒体 ms)`；缺口、重放扣重区、
+    /// 起播前与有效末尾之后返回 `Gap`，可疑系统时间跳变返回 `Unclear`。
+    /// 时钟无记录时按所在区间线性回退，超出该段有效媒体范围一律 `Gap`，不向末尾夹取。
+    pub(super) fn chat_position(&self, wall: i64) -> Position {
+        let index = self.runs.partition_point(|run| run.wall_end_ms < wall);
+        if let Some(run) = self.runs.get(index).filter(|run| wall >= run.wall_start_ms) {
+            let overlap = self.cut_overlap_ms(run.first_part);
+            let observed = self.clock.position(run.first_part, wall);
+            return map_run_position(run, overlap, wall, observed);
+        }
+        // 区间之外没有有效媒体；仅透传相邻进程时钟明确标记的可疑跳变区间。
+        let neighbors = [
+            index.checked_sub(1).and_then(|prev| self.runs.get(prev)),
+            self.runs.get(index),
+        ];
+        if neighbors.into_iter().flatten().any(|run| {
+            matches!(
+                self.clock.position(run.first_part, wall),
+                Some(Position::Unclear)
+            )
+        }) {
+            Position::Unclear
+        } else {
+            Position::Gap
+        }
+    }
+
+    pub(super) fn progress_jumps(&self) -> Vec<(i64, i64)> {
+        let mut jumps = vec![];
+        for run in &self.runs {
+            let offset = run.media_start_ms - self.cut_overlap_ms(run.first_part);
+            for &(start, end) in self.clock.jumps(run.first_part) {
+                jumps.push((
+                    (offset + start).max(run.media_start_ms),
+                    (offset + end).min(run.media_end_ms),
+                ));
+            }
+        }
+        jumps
+    }
+
+    pub(super) fn reconcile_chat_gaps(&mut self, gaps: &[(i64, i64)]) {
+        for run in &self.runs {
+            let offset = run.media_start_ms - self.cut_overlap_ms(run.first_part);
+            let start = gaps.partition_point(|&(a, _)| a < run.media_start_ms);
+            let end = gaps.partition_point(|&(_, b)| b <= run.media_end_ms);
+            if start < end {
+                self.clock
+                    .reconcile_gaps(run.first_part, offset, &gaps[start..end]);
+            }
+        }
+    }
+
+    /// 至少一个进程内部存在未补齐的卡顿。
+    pub(super) fn chat_interrupted(&self) -> bool {
+        self.clock.interrupted()
+    }
+
+    /// 聊天时钟的 JSON 快照，供无真实重连但存在短卡时另行持久化。
+    #[cfg(test)]
+    pub(super) fn chat_clock_json(&self) -> serde_json::Value {
+        serde_json::to_value(&self.clock).unwrap_or(serde_json::Value::Null)
+    }
+
+    fn cut_overlap_ms(&self, first_part: u32) -> i64 {
+        self.cuts
+            .iter()
+            .find(|cut| cut.new_part == first_part)
+            .map_or(0, |cut| cut.overlap_ms.max(0))
     }
 
     /// 把原始 JSONL（`t` 相对 `writer_start_ms`）幂等校正到有效媒体时间并返回新条数。
@@ -1216,6 +1321,37 @@ impl Timeline {
             let _ = std::fs::remove_file(raw_backup_path(track));
         }
         let _ = std::fs::remove_file(timeline_path(path));
+    }
+}
+
+/// 单个有效区间内把时钟观测换算为全场有效媒体位置；`overlap` 为该进程重建时
+/// 已裁掉的重复前缀长度（原始片回退后无裁剪，传 0）。
+fn map_run_position(run: &Run, overlap: i64, wall: i64, observed: Option<Position>) -> Position {
+    let span = run.media_end_ms.saturating_sub(run.media_start_ms).max(0);
+    match observed {
+        Some(Position::At(raw)) => {
+            let local = raw.saturating_sub(overlap);
+            if raw >= overlap && local <= span {
+                Position::At(run.media_start_ms.saturating_add(local))
+            } else {
+                // 落在已扣重的重放区或超出本段有效媒体末尾：不夹到末尾。
+                Position::Gap
+            }
+        }
+        Some(Position::Gap) => Position::Gap,
+        Some(Position::Unclear) => Position::Unclear,
+        // 旧时间轴或时钟覆盖之外：沿用区间自身的线性关系，同样不向末尾夹取。
+        None if wall == run.wall_end_ms && wall > run.wall_start_ms => {
+            Position::At(run.media_end_ms)
+        }
+        None => {
+            let offset = wall.saturating_sub(run.wall_start_ms);
+            if offset <= span {
+                Position::At(run.media_start_ms.saturating_add(offset))
+            } else {
+                Position::Gap
+            }
+        }
     }
 }
 
@@ -1551,6 +1687,180 @@ fn sha256_hex(bytes: &[u8]) -> String {
 // 测试
 // ---------------------------------------------------------------------------
 
+impl Timeline {
+    // 重连的第一批视频有可能重复上一段尾部。只有新进程的原始进度可核对时才移动消息。
+    pub(super) fn prefix_info(&self, wall: i64) -> Option<(u32, Position)> {
+        for cut in &self.cuts {
+            let raw = self
+                .raw_runs
+                .iter()
+                .find(|r| r.first_part == cut.new_part)?;
+            let run = self.runs.iter().find(|r| r.first_part == cut.new_part)?;
+            if wall < raw.wall_start_ms || wall >= raw.wall_start_ms + cut.overlap_ms {
+                continue;
+            }
+            let at = self.clock.position(cut.new_part, wall);
+            let pos = match at {
+                Some(Position::At(delta))
+                    if delta >= 0
+                        && delta < cut.overlap_ms
+                        && run.media_start_ms >= cut.overlap_ms
+                        && (raw.wall_start_ms + delta - wall).abs() <= 250 =>
+                {
+                    Position::At(run.media_start_ms - cut.overlap_ms + delta)
+                }
+                _ => Position::Unclear,
+            };
+            return Some((cut.new_part, pos));
+        }
+        None
+    }
+    /// 正常手停时最后一次进度输出略早于封口。只用实测的同一连续段补足尾部。
+    pub(super) fn measured_chat_position(&self, wall: i64, end: i64) -> Position {
+        if let Some(pos) = self.chat_prefix(wall) {
+            return pos;
+        }
+        if let [run] = self.runs.as_slice() {
+            if !self.has_mapping()
+                && !self.chat_interrupted()
+                && end >= run.media_end_ms
+                && end - run.media_end_ms <= 3000
+                && wall >= run.wall_end_ms
+            {
+                let media = wall - run.wall_start_ms;
+                if (0..end).contains(&media) {
+                    return Position::At(media);
+                }
+                return Position::Unclear;
+            }
+        }
+        // 断点恰在空档左端时，不能把消息发给恢复后的下一段。
+        if self
+            .gaps
+            .iter()
+            .any(|g| g.from_wall_ms == wall && g.to_wall_ms.is_none_or(|resume| resume > wall))
+        {
+            return Position::Gap;
+        }
+        self.chat_position(wall)
+    }
+    pub(super) fn chat_prefix(&self, wall: i64) -> Option<Position> {
+        self.prefix_info(wall).map(|(_, pos)| pos)
+    }
+    // 整次重连都是旧内容时不参与有效增长。仅在收尾时，按实际接收区间恢复
+    // 能独立播放且带有新消息的原片。没有进度依据的区间不能推测归属。
+    pub(super) fn duplicate_at(&self, wall: i64) -> Option<u32> {
+        let i = self.raw_runs.partition_point(|r| r.wall_end_ms <= wall);
+        let r = self.raw_runs.get(i)?;
+        (r.wall_start_ms <= wall && self.duplicate_parts.binary_search(&r.first_part).is_ok())
+            .then_some(r.first_part)
+    }
+
+    pub(super) fn retain_chat_replays(
+        &mut self,
+        mut keep: std::collections::HashSet<u32>,
+    ) -> Result<(), &'static str> {
+        if keep.is_empty() {
+            return Ok(());
+        }
+        let mut next = self.clone();
+        let added: Vec<_> = self
+            .raw_runs
+            .iter()
+            .filter(|r| {
+                keep.contains(&r.first_part) && self.duplicate_parts.contains(&r.first_part)
+            })
+            .cloned()
+            .collect();
+        // 裁旧尾会连同中间的分片一起省略，必须撤销跨过受保护分片的那处裁剪。
+        for cut in &self.cuts {
+            if added
+                .iter()
+                .any(|r| cut.old_part < r.first_part && r.first_part < cut.new_part)
+            {
+                keep.insert(cut.new_part);
+            }
+        }
+        next.keep_chat_cuts(Some(&keep));
+        if !added.is_empty() {
+            let open_gap = next.gaps.last().is_some_and(|g| g.to_wall_ms.is_none());
+            next.duplicate_parts.retain(|p| !keep.contains(p));
+            next.runs.extend(added);
+            next.runs.sort_by_key(|r| r.first_part);
+            next.gaps.clear();
+            let mut media = 0i64;
+            let mut prev = None;
+            for r in &mut next.runs {
+                let len = r
+                    .media_end_ms
+                    .checked_sub(r.media_start_ms)
+                    .ok_or("重复片段长度无效")?;
+                r.media_start_ms = media;
+                media = media.checked_add(len).ok_or("时间超出范围")?;
+                r.media_end_ms = media;
+                if let Some(end) = prev {
+                    if r.recovered || r.wall_start_ms > end {
+                        r.recovered = true;
+                        next.gaps.push(Gap {
+                            from_wall_ms: end,
+                            to_wall_ms: Some(r.wall_start_ms),
+                            resume_part: Some(r.first_part),
+                            resume_media_ms: Some(r.media_start_ms),
+                        });
+                    }
+                }
+                prev = Some(r.wall_end_ms);
+            }
+            if open_gap {
+                close_open_gap(&next.runs, &mut next.gaps);
+            }
+            next.open = !open_gap;
+            if !next.has_splicing() {
+                next.raw_runs.clear();
+                next.raw_gaps.clear();
+            }
+        }
+        validate_runs(&next.runs, &next.gaps)?;
+        if next.needs_sidecar() {
+            next.validate()?;
+        }
+        *self = next;
+        Ok(())
+    }
+    // 仅撤回受影响的交界，后面各段整体顺延；不影响录制期的重试与有效增长判定。
+    pub(super) fn keep_chat_cuts(&mut self, protected: Option<&std::collections::HashSet<u32>>) {
+        let restore = |p: &u32| protected.is_none_or(|set| set.contains(p));
+        let mut shift = 0;
+        for run in &mut self.runs {
+            run.media_start_ms += shift;
+            if let Some(c) = self
+                .cuts
+                .iter()
+                .find(|c| c.new_part == run.first_part && restore(&c.new_part))
+            {
+                if let Some(raw) = self.raw_runs.iter().find(|r| r.first_part == c.new_part) {
+                    run.wall_start_ms = raw.wall_start_ms
+                }
+                shift += c.overlap_ms;
+            }
+            run.media_end_ms += shift;
+            if let Some(g) = self
+                .gaps
+                .iter_mut()
+                .find(|g| g.resume_part == Some(run.first_part))
+            {
+                g.to_wall_ms = Some(run.wall_start_ms);
+                g.resume_media_ms = Some(run.media_start_ms);
+            }
+        }
+        self.cuts.retain(|c| !restore(&c.new_part));
+        if self.cuts.is_empty() && self.duplicate_parts.is_empty() {
+            self.raw_runs.clear();
+            self.raw_gaps.clear()
+        }
+        self.calibration.set(None);
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2472,5 +2782,226 @@ mod tests {
         assert_eq!(reloaded.duration_ms(), 115_000);
         assert!(reloaded.cuts().is_empty());
         assert!(reloaded.duplicate_parts().is_empty());
+    }
+
+    fn at_ms(position: Position) -> Option<i64> {
+        match position {
+            Position::At(ms) => Some(ms),
+            _ => None,
+        }
+    }
+
+    /// 以 500ms 步长持续观测正常进度：原始媒体从 0 到 `until_ms`，墙钟为 `start_wall_ms + 媒体`。
+    fn feed_linear(
+        timeline: &mut Timeline,
+        path: &Path,
+        first_part: u32,
+        start_wall_ms: i64,
+        until_ms: i64,
+    ) {
+        let mut media = 0;
+        while media < until_ms {
+            media = (media + 500).min(until_ms);
+            timeline.update(
+                path,
+                W0,
+                first_part,
+                &progress_at(media, start_wall_ms + media),
+            );
+        }
+    }
+
+    #[test]
+    fn chat_position_maps_cross_process_recovery_and_rejects_gap_and_tail() {
+        let f = Fixture::new();
+        let mut timeline = Timeline::default();
+        timeline.set_session("s-chat");
+        feed_linear(&mut timeline, &f.media, 0, W0, 10_000);
+        timeline.gap(&f.media);
+        feed_linear(&mut timeline, &f.media, 1, W0 + 30_000, 10_000);
+        timeline.finish(&f.media).unwrap();
+        let loaded = Timeline::load(&f.media).unwrap().expect("load");
+        assert_eq!(loaded.duration_ms(), 20_000);
+        assert!(!loaded.chat_interrupted());
+
+        assert_eq!(at_ms(loaded.chat_position(W0 + 2_250)), Some(2_250));
+        assert_eq!(at_ms(loaded.chat_position(W0 + 10_000)), Some(10_000));
+        // 等待缺口不是 At，也不夹到前段末尾。
+        assert!(matches!(loaded.chat_position(W0 + 10_001), Position::Gap));
+        assert!(matches!(loaded.chat_position(W0 + 20_000), Position::Gap));
+        assert!(matches!(loaded.chat_position(W0 + 29_999), Position::Gap));
+        // 恢复后的进程按累计有效媒体接续：恢复第 2.25 秒落在全场 12.25 秒。
+        assert_eq!(at_ms(loaded.chat_position(W0 + 30_000)), Some(10_000));
+        assert_eq!(at_ms(loaded.chat_position(W0 + 32_250)), Some(12_250));
+        assert_eq!(at_ms(loaded.chat_position(W0 + 40_000)), Some(20_000));
+        // 末尾之后保持缺口，不夹到 20s。
+        assert!(matches!(loaded.chat_position(W0 + 40_001), Position::Gap));
+        assert!(matches!(loaded.chat_position(W0 + 60_000), Position::Gap));
+        assert_eq!(at_ms(loaded.chat_position(W0 - 1)), None);
+
+        // clock 随 JSON 注入/重启读取后映射不变，且不参与校验哈希。
+        let json = loaded.chat_clock_json();
+        assert!(!json.is_null());
+        let mut value = serde_json::to_value(&loaded).unwrap();
+        value["clock"] = json;
+        let rebuilt: Timeline = serde_json::from_value(value).unwrap();
+        assert_eq!(at_ms(rebuilt.chat_position(W0 + 32_250)), Some(12_250));
+        let mut resampled = loaded.clone();
+        resampled.sample_chat_clock(9, W0 + 80_000, 1_000);
+        assert_eq!(resampled.mapping_sha256(), loaded.mapping_sha256());
+    }
+
+    #[test]
+    fn chat_position_deducts_overlap_and_restores_raw_clock() {
+        let f = Fixture::new();
+        let mut timeline = Timeline::default();
+        feed_linear(&mut timeline, &f.media, 0, W0, 10_000);
+        let cut = splice_cut(0, 1, 4_000);
+        // 新进程原始进度 0→10s（前 4s 与旧尾重复），墙钟按 500ms 步长观测。
+        for raw in (500..=10_000).step_by(500) {
+            timeline.update_spliced(&f.media, W0, 1, &progress_at(raw, W0 + 10_000 + raw), &cut);
+        }
+        assert_eq!(timeline.duration_ms(), 16_000);
+        // 重放重叠区没有新增有效媒体，按缺口处理而非 At。
+        assert!(matches!(timeline.chat_position(W0 + 12_000), Position::Gap));
+        assert_eq!(at_ms(timeline.chat_position(W0 + 14_000)), Some(10_000));
+        assert_eq!(at_ms(timeline.chat_position(W0 + 14_250)), Some(10_250));
+        assert_eq!(at_ms(timeline.chat_position(W0 + 17_000)), Some(13_000));
+        assert_eq!(at_ms(timeline.chat_position(W0 + 20_000)), Some(16_000));
+        assert!(matches!(timeline.chat_position(W0 + 20_001), Position::Gap));
+
+        timeline.finish(&f.media).unwrap();
+        let loaded = Timeline::load(&f.media).unwrap().expect("load");
+        assert_eq!(at_ms(loaded.chat_position(W0 + 17_000)), Some(13_000));
+
+        // 原始片回退：同一份未扣重时钟随原始区间直接映射，不再扣重。
+        let raw = loaded.raw_restored().expect("raw restore");
+        assert!(raw.cuts().is_empty());
+        assert_eq!(at_ms(raw.chat_position(W0 + 12_000)), Some(12_000));
+        assert_eq!(at_ms(raw.chat_position(W0 + 17_000)), Some(17_000));
+        assert_eq!(at_ms(raw.chat_position(W0 + 20_000)), Some(20_000));
+    }
+
+    #[test]
+    fn legacy_timeline_without_clock_falls_back_without_clamping_tail() {
+        let f = Fixture::new();
+        let mut timeline = Timeline::default();
+        timeline.update(&f.media, W0, 0, &progress_at(1_000, W0 + 1_000));
+        timeline.update(&f.media, W0, 0, &progress_at(60_000, W0 + 60_000));
+        // 旧版时间轴里的未补齐短卡：媒体只到 70s，墙钟已到 80s。
+        timeline.update(&f.media, W0, 0, &progress_at(70_000, W0 + 80_000));
+        timeline.gap(&f.media);
+        timeline.finish(&f.media).unwrap();
+
+        // 模拟旧版旁挂：没有 clock 字段。
+        let mut disk: serde_json::Value =
+            serde_json::from_slice(&fs::read(f.timeline()).unwrap()).unwrap();
+        disk.as_object_mut().unwrap().remove("clock");
+        fs::write(f.timeline(), serde_json::to_vec_pretty(&disk).unwrap()).unwrap();
+
+        let legacy = Timeline::load(&f.media).unwrap().expect("old timeline");
+        assert_eq!(legacy.duration_ms(), 70_000);
+        assert_eq!(
+            legacy.media_at(W0 + 75_000),
+            Some(70_000),
+            "旧 media_at 行为保持不变"
+        );
+        assert_eq!(at_ms(legacy.chat_position(W0 + 10_000)), Some(10_000));
+        assert!(matches!(legacy.chat_position(W0 + 75_000), Position::Gap));
+        assert_eq!(at_ms(legacy.chat_position(W0 + 80_000)), Some(70_000));
+        assert!(matches!(legacy.chat_position(W0 + 80_001), Position::Gap));
+        assert!(matches!(legacy.chat_position(W0 + 95_000), Position::Gap));
+    }
+
+    #[test]
+    fn run_position_mapping_propagates_gap_unclear_and_never_clamps() {
+        let run = Run {
+            media_start_ms: 120_000,
+            media_end_ms: 180_000,
+            wall_start_ms: 210_000,
+            wall_end_ms: 270_000,
+            first_part: 1,
+            last_part: 1,
+            recovered: true,
+        };
+        // 扣重：重叠前缀 4s 内没有有效媒体，越过末尾同样不夹取。
+        assert!(matches!(
+            map_run_position(&run, 4_000, 215_000, Some(Position::At(3_999))),
+            Position::Gap
+        ));
+        assert_eq!(
+            at_ms(map_run_position(
+                &run,
+                4_000,
+                215_000,
+                Some(Position::At(4_000))
+            )),
+            Some(120_000)
+        );
+        assert_eq!(
+            at_ms(map_run_position(
+                &run,
+                4_000,
+                225_000,
+                Some(Position::At(9_000))
+            )),
+            Some(125_000)
+        );
+        assert_eq!(
+            at_ms(map_run_position(
+                &run,
+                4_000,
+                270_000,
+                Some(Position::At(64_000))
+            )),
+            Some(180_000)
+        );
+        assert!(matches!(
+            map_run_position(&run, 4_000, 270_000, Some(Position::At(64_001))),
+            Position::Gap
+        ));
+        assert!(matches!(
+            map_run_position(&run, 0, 220_000, Some(Position::Gap)),
+            Position::Gap
+        ));
+        assert!(matches!(
+            map_run_position(&run, 0, 220_000, Some(Position::Unclear)),
+            Position::Unclear
+        ));
+        // 无时钟记录时按区间线性回退，边界仍有效。
+        assert_eq!(
+            at_ms(map_run_position(&run, 0, 210_000, None)),
+            Some(120_000)
+        );
+        assert_eq!(
+            at_ms(map_run_position(&run, 0, 269_999, None)),
+            Some(179_999)
+        );
+        assert_eq!(
+            at_ms(map_run_position(&run, 0, 270_000, None)),
+            Some(180_000)
+        );
+        // 墙钟跨度大于有效媒体（停顿）时，超出媒体的部分为 Gap。
+        let stretched = Run {
+            media_start_ms: 0,
+            media_end_ms: 70_000,
+            wall_start_ms: 100_000,
+            wall_end_ms: 180_000,
+            first_part: 0,
+            last_part: 0,
+            recovered: false,
+        };
+        assert_eq!(
+            at_ms(map_run_position(&stretched, 0, 130_000, None)),
+            Some(30_000)
+        );
+        assert!(matches!(
+            map_run_position(&stretched, 0, 175_000, None),
+            Position::Gap
+        ));
+        assert_eq!(
+            at_ms(map_run_position(&stretched, 0, 180_000, None)),
+            Some(70_000)
+        );
     }
 }

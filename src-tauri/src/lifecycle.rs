@@ -62,7 +62,13 @@ pub fn active_tasks(state: &AppState) -> Vec<ActiveTask> {
     }
     // 开录还没挂进 active 的那几百毫秒也算任务：此时退出会把刚拉起的 ffmpeg
     // 留在后台写文件（H6）。
-    for room_id in state.recorder.starting_rooms() {
+    let mut starts = state.recorder.starting_rooms();
+    for id in state.recorder.scene_work_rooms() {
+        if !starts.contains(&id) && !state.recorder.is_recording(&id) {
+            starts.push(id);
+        }
+    }
+    for room_id in starts {
         let title = state
             .db
             .get_room(&room_id)
@@ -79,8 +85,40 @@ pub fn active_tasks(state: &AppState) -> Vec<ActiveTask> {
         });
     }
     tasks.extend(state.jobs.list());
-    // 收尾等待 media_group_lock（尚未登记 jobs）或 post_job 刚释放但 finalizing 尚未退出时，
-    // 仍必须拦住退出，不能出现空列表窗口导致静默强退。
+    // 已安全交接的后台收尾与等待补交的现场按 session 保护退出：即使任务中心 jobs
+    // 尚未登记（等待媒体锁/登记重试）也不能出现空列表窗口导致静默强退。
+    let finalize_job_sessions: std::collections::HashSet<String> = state
+        .jobs
+        .running_records()
+        .into_iter()
+        .filter(|task| task.kind.as_str() == "finalize")
+        .filter_map(|task| task.session_id)
+        .collect();
+    for session in state.recorder.finalize_sessions() {
+        if finalize_job_sessions.contains(&session.session_id) {
+            continue;
+        }
+        let title = state
+            .db
+            .get_room(&session.room_id)
+            .ok()
+            .flatten()
+            .map(|room| room.title)
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| session.room_id.clone());
+        let detail = if session.pending {
+            crate::i18n::text("收尾登记待重试", "Finalizing recording (retry pending)")
+        } else {
+            crate::i18n::text("录制收尾中", "Finalizing recording")
+        };
+        tasks.push(ActiveTask {
+            id: format!("record:finalizing:{}", session.session_id),
+            kind: "finalize".into(),
+            title,
+            detail: Some(detail.into()),
+        });
+    }
+    // 短交接持有房间收尾标记且尚未登记后台任务时也必须拦住退出。
     if !tasks.iter().any(|task| task.kind == "finalize") {
         for room_id in state.recorder.finalizing_rooms() {
             let title = state

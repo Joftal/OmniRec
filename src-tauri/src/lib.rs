@@ -1,8 +1,10 @@
 mod account;
 mod broker;
+mod chat_archive;
 mod clock;
 mod commands;
 mod credential;
+mod cross_clip;
 mod danmaku;
 mod db;
 mod disk;
@@ -37,6 +39,7 @@ mod proxy;
 mod recorder;
 mod replay_index;
 mod retention;
+mod scene;
 mod secret;
 mod segment;
 mod session_cache;
@@ -229,7 +232,10 @@ pub fn run() {
                         == Some("true");
                     let busy = prevent_sleep_busy(
                         state.recorder.active_count() > 0,
-                        state.recorder.starting_count() > 0,
+                        state.recorder.starting_count() > 0
+                            || !state.recorder.scene_work_rooms().is_empty()
+                            || !state.recorder.finalizing_rooms().is_empty()
+                            || !state.recorder.finalize_sessions().is_empty(),
                         !state.view.snapshot().is_empty(),
                         state.local.is_active(),
                         crate::post::active_count() > 0,
@@ -394,6 +400,9 @@ pub fn run() {
             commands::finalize_retry,
             commands::session_export_danmaku,
             commands::media_danmaku,
+            chat_archive::media_chat_summary,
+            chat_archive::media_export_raw_chat,
+            cross_clip::media_chat_protected,
             commands::room_merge_sessions,
             commands::sessions_merge,
             commands::settings_get,
@@ -440,6 +449,9 @@ pub fn run() {
             commands::rooms_import,
             commands::media_list,
             commands::media_group_clips,
+            commands::media_clip_summary,
+            commands::media_overlap,
+            commands::merge_preview,
             commands::media_delete,
             commands::media_delete_group,
             commands::media_reveal,

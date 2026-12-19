@@ -309,8 +309,20 @@ export async function roomSetMonitor(id: string, paused: boolean): Promise<void>
   return invoke("room_set_monitor", { id, paused });
 }
 
-export async function roomSetQuality(id: string, recordQn: number, viewQn: number): Promise<void> {
-  return invoke("room_set_quality", { id, recordQn, viewQn });
+export type RoomQualityPatch = {
+  recordQn?: number;
+  viewQn?: number;
+};
+
+/**
+ * 只提交本次改动的画质字段，避免旧草稿覆盖同时保存的另一个画质设置。
+ * 后端两个参数均为可选，未传的字段保持原值。
+ */
+export async function roomSetQuality(id: string, patch: RoomQualityPatch): Promise<void> {
+  const args: { id: string; recordQn?: number; viewQn?: number } = { id };
+  if (patch.recordQn !== undefined) args.recordQn = patch.recordQn;
+  if (patch.viewQn !== undefined) args.viewQn = patch.viewQn;
+  return invoke("room_set_quality", args);
 }
 
 /** 列出当前可用线路（需要触网解析，展开选择器时才调）。 */
@@ -318,12 +330,23 @@ export async function roomLines(id: string, qn?: number): Promise<LineInfo[]> {
   return invoke<LineInfo[]>("room_lines", { id, qn: qn ?? null });
 }
 
-/** 当前房间的画质与线路能力：平台真实档位 + 线路，菜单直接渲染。 */
-export async function roomStreamOptions(id: string, qn?: number): Promise<StreamOptions> {
-  return invoke<StreamOptions>("room_stream_options", { id, qn: qn ?? null });
+/**
+ * 当前房间的画质与线路能力：平台真实档位 + 线路，菜单直接渲染。
+ * recording=true 时按录制设置解析；录制跟随全局（房间 recordQn=0）应省略 qn，让后端使用当前全局目标。
+ */
+export async function roomStreamOptions(
+  id: string,
+  qn?: number,
+  recording = false,
+): Promise<StreamOptions> {
+  return invoke<StreamOptions>("room_stream_options", {
+    id,
+    qn: qn ?? null,
+    ...(recording ? { recording: true } : {}),
+  });
 }
 
-/** 指定录制线路；null 回到自动。 */
+/** 指定录制线路；传 null 回到自动。值是 LineInfo.lineId（缺失时回落到 name）。 */
 export async function roomSetLine(id: string, line: string | null): Promise<void> {
   return invoke("room_set_line", { id, line });
 }
@@ -394,13 +417,38 @@ export async function postCancel(sessionId: string): Promise<number> {
   return invoke<number>("post_cancel", { sessionId });
 }
 
-export async function roomMergeSessions(roomId: string): Promise<PostResult> {
-  return invoke<PostResult>("room_merge_sessions", { roomId });
+export async function roomMergeSessions(roomId: string, token?: string): Promise<PostResult> {
+  return invoke<PostResult>("room_merge_sessions", { roomId, token });
 }
 
 /// 合并选中的多段录像（后端按开录时间排序，跨房间也可以）。
-export async function sessionsMerge(sessionIds: string[]): Promise<PostResult> {
-  return invoke<PostResult>("sessions_merge", { sessionIds });
+export async function mediaOverlap(previousId: string, nextId: string, previousVariant: string, nextVariant: string): Promise<number> {
+  return invoke<number>("media_overlap", { previousId, nextId, previousVariant, nextVariant });
+}
+
+export async function mediaClipSummary(groupId: string) {
+  return invoke<{ overlapMs: number; count: number; checked: number; confirmed: number; complete: boolean }>("media_clip_summary", { groupId });
+}
+
+export async function mergePreview(sessionIds: string[]) {
+  return invoke<{
+    token: string;
+    transcode: boolean;
+    width: number;
+    height: number;
+    removedMs: number;
+    retained: number;
+    durationMs: number;
+    inputBytes: number;
+    /** 成片需独立保存的原始弹幕体积估算（字节）。 */
+    archiveBytes: number;
+    /** 仅有旧版回放弹幕、没有原始记录的输入段数。 */
+    legacyClips: number;
+  }>("merge_preview", { sessionIds });
+}
+
+export async function sessionsMerge(sessionIds: string[], token?: string): Promise<PostResult> {
+  return invoke<PostResult>("sessions_merge", { sessionIds, token });
 }
 
 // 后端在任何房间状态变化（开播/下播/开录/停录/出错）时广播，前端只刷新列表。
@@ -671,6 +719,42 @@ export async function mediaDanmaku(
   toMs?: number,
 ): Promise<DanmakuMessage[]> {
   return invoke<DanmakuMessage[]>("media_danmaku", { sessionId, fromMs, toMs });
+}
+
+/**
+ * 弹幕归档统计（只读）。
+ * raw 为可导出的原始记录条数，raw=0 不提供原始导出；
+ * replay 为可回放总数且已包含 legacy（旧版仅有回放弹幕的有效条数），
+ * oldClips 为仅有旧回放的段数；gap / uncertain 是未安排回放的原因计数。
+ */
+export type ChatSummary = {
+  raw: number;
+  replay: number;
+  gap: number;
+  uncertain: number;
+  legacy: number;
+  oldClips: number;
+  invalid: number;
+  errors: number;
+  interruptedMs: number;
+  bytes: number;
+  complete: boolean;
+  mapped: boolean;
+};
+
+/** whole=true 时后端按完整分组统计整场，不接受当前页的分页 ids。 */
+export async function mediaChatSummary(sessionId: string, whole: boolean): Promise<ChatSummary> {
+  return invoke<ChatSummary>("media_chat_summary", { sessionId, whole });
+}
+
+/** 经系统另存对话框导出原始弹幕：用户取消返回 null，成功返回保存路径。 */
+export async function mediaExportRawChat(sessionId: string, whole: boolean): Promise<string | null> {
+  return invoke<string | null>("media_export_raw_chat", { sessionId, whole });
+}
+
+/** 主文件相邻两段未能跳过重合时，询问后端该交界是否因弹幕保护而被保留。 */
+export async function mediaChatProtected(oldId: string, newId: string): Promise<boolean> {
+  return invoke<boolean>("media_chat_protected", { oldId, newId });
 }
 
 export type PlaybackVariant = "main" | "source" | "burn";

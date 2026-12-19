@@ -91,6 +91,8 @@ const EMPTY_CENTER: TaskCenter = {
 const STAGE_KEYS: Record<string, string> = {
   record: "tasks.stageRecord",
   finalize: "tasks.stageFinalize",
+  fallback: "tasks.stageFallback",
+  incomplete: "tasks.stageIncomplete",
   post: "tasks.stagePost",
   burn: "tasks.stageBurn",
   commit: "tasks.stageCommit",
@@ -1020,11 +1022,13 @@ function DetailDrawer({
                   const tone =
                     event.state === "failed"
                       ? "bg-rec"
-                      : event.state === "done"
-                        ? "bg-live"
-                        : event.state === "queued"
-                          ? "bg-line-strong"
-                          : "bg-accent";
+                      : event.state === "partial"
+                        ? "bg-warn"
+                        : event.state === "done"
+                          ? "bg-live"
+                          : event.state === "queued"
+                            ? "bg-line-strong"
+                            : "bg-accent";
                   return (
                     <div
                       key={event.id}

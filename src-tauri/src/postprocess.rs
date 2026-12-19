@@ -112,7 +112,7 @@ pub(crate) fn read_profile_sidecar(jsonl: &Path) -> DanmakuProfile {
         .sanitized()
 }
 
-fn copy_profile_sidecar(source: &Path, out: &Path) -> std::io::Result<()> {
+pub(crate) fn copy_profile_sidecar(source: &Path, out: &Path) -> std::io::Result<()> {
     let from = danmaku_profile_path(source);
     let to = danmaku_profile_path(out);
     // 分段收尾时 source 可能是 `foo.split-src`，out 是 `foo.jsonl`：
@@ -281,6 +281,7 @@ pub struct Progress<'a> {
     pub app: &'a AppHandle,
     pub task: &'a str,
     pub total_ms: i64,
+    pub offset_ms: i64,
 }
 
 async fn report_progress(
@@ -288,6 +289,7 @@ async fn report_progress(
     app: tauri::AppHandle,
     task: String,
     total_ms: i64,
+    offset_ms: i64,
 ) {
     use tokio::io::{AsyncBufReadExt, BufReader};
     let mut lines = BufReader::new(stdout).lines();
@@ -295,11 +297,11 @@ async fn report_progress(
     while let Ok(Some(line)) = lines.next_line().await {
         let Some(micros) = line
             .strip_prefix("out_time_us=")
-            .and_then(|v| v.parse().ok())
+            .and_then(|v| v.parse::<i64>().ok())
         else {
             continue;
         };
-        let percent = percent_for(micros, total_ms);
+        let percent = percent_for(micros + offset_ms * 1000, total_ms);
         if percent > last {
             last = percent;
             let _ = app.emit(
@@ -373,8 +375,9 @@ async fn run_merge_ffmpeg_until(
             let app = progress.app.clone();
             let task = progress.task.to_string();
             let total_ms = progress.total_ms;
+            let offset_ms = progress.offset_ms;
             Some(tokio::spawn(async move {
-                report_progress(stdout, app, task, total_ms).await;
+                report_progress(stdout, app, task, total_ms, offset_ms).await;
             }))
         }
         _ => None,
@@ -824,6 +827,7 @@ async fn merge_into_until_cancellable(
         "多段合并完成"
     );
     Ok(PostResult {
+        overlap_message: None,
         kind: "merge".into(),
         path: out.to_string_lossy().to_string(),
         size,
@@ -837,6 +841,7 @@ async fn merge_into_until_cancellable(
 /// 合并录像时按顺序拼接各段弹幕；t 按前一段的时长整体后移。
 ///
 /// 某段没有弹幕文件时仍然推进时间轴，保证后续弹幕不会错位。
+#[cfg(test)]
 pub struct DanmakuSource {
     pub jsonl: Option<PathBuf>,
     pub duration_ms: i64,
@@ -847,6 +852,7 @@ pub(crate) struct MergedChat {
     pub warnings: Vec<String>,
 }
 
+#[cfg(test)]
 pub(crate) fn merge_danmaku(
     sources: &[DanmakuSource],
     out_video: &Path,
@@ -1847,6 +1853,7 @@ fn write_danmaku_ass(
         "弹幕字幕导出完成"
     );
     Ok(PostResult {
+        overlap_message: None,
         kind: "ass".into(),
         path: out.to_string_lossy().to_string(),
         size: size_of(&out),
@@ -3461,3 +3468,5 @@ mod tests {
         );
     }
 }
+
+pub(crate) mod render_clips;

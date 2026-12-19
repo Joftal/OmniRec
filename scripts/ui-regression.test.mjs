@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { listenForDrag } from "../src/features/watch/pointerDrag.ts";
 import { readFileSync } from "node:fs";
+import { registerHooks } from "node:module";
+import { listenForDrag } from "../src/features/watch/pointerDrag.ts";
 import { createInstance } from "i18next";
 import { unsignedSetting } from "../src/features/settings/numberInput.ts";
 import { layerHandlesKey } from "../src/lib/keyboard.ts";
@@ -592,11 +593,28 @@ test("app notices localize credential expiry per platform and route quality even
     );
     assert.ok(fallback.body.includes(lang === "en-US" ? "Original" : "原画"), fallback.body);
     assert.equal(fallback.toastType, "info");
+    const above = formatAppNotice(
+      { kind: "quality_above", hostName: "主播A", detail: "蓝光" },
+      tr,
+      (q) => (lang === "en-US" && q === "蓝光" ? "Blu-ray" : q),
+    );
+    assert.ok(above.body.includes(lang === "en-US" ? "Blu-ray" : "蓝光"), above.body);
+    assert.equal(above.toastType, "info");
+    assert.ok(!above.title.includes("notice."), above.title);
+    assert.ok(!above.body.includes("notice."), above.body);
   }
 
   assert.equal(
     isAppNoticeAllowed("quality_fallback", { notifyEnabled: false, notifyError: true, notifyAuth: true }),
     false,
+  );
+  assert.equal(
+    isAppNoticeAllowed("quality_above", { notifyEnabled: false, notifyError: true, notifyAuth: true }),
+    false,
+  );
+  assert.equal(
+    isAppNoticeAllowed("quality_above", { notifyEnabled: true, notifyError: false, notifyAuth: false }),
+    true,
   );
   assert.equal(
     isAppNoticeAllowed("quality_upgraded", { notifyEnabled: true, notifyError: false, notifyAuth: false }),
@@ -2038,4 +2056,139 @@ test("watch page shows inline proxy wait/repair and danmaku connection faults wi
   assert.match(watch, /session\.errorCode\.startsWith\("proxy_"\)/);
   const guardCount = watch.match(/!isProxyError\(err\)/g)?.length ?? 0;
   assert.ok(guardCount >= 8, "proxy network errors must not trigger extra toasts");
+});
+
+test("recording quality IPC sends only the changed field and recording menu options carry recording=true", async () => {
+  const invokeStub =
+    "data:text/javascript;base64," +
+    Buffer.from("export const invoke = (command, args) => globalThis.__monitorIpcStub.invoke(command, args);").toString("base64");
+  const eventStub =
+    "data:text/javascript;base64," +
+    Buffer.from("export const listen = () => Promise.resolve(() => {});").toString("base64");
+  const describeStub =
+    "data:text/javascript;base64," +
+    Buffer.from("export function describeError(error) { return String(error); }").toString("base64");
+  const undoStub =
+    "data:text/javascript;base64," +
+    Buffer.from("export const normalizeSettingsUpdateResult = (value) => value;").toString("base64");
+  const diffStub =
+    "data:text/javascript;base64," +
+    Buffer.from("export const settingsChanges = () => ({});").toString("base64");
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (context.parentURL?.includes("/src/lib/ipc.ts")) {
+        if (specifier === "./invoke") return { url: invokeStub, shortCircuit: true };
+        if (specifier === "@tauri-apps/api/event") return { url: eventStub, shortCircuit: true };
+        if (specifier === "./describeError") return { url: describeStub, shortCircuit: true };
+        if (specifier === "../features/settings/settingsUndo.ts") return { url: undoStub, shortCircuit: true };
+        if (specifier === "../features/settings/settingsDiff") return { url: diffStub, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+  const calls = [];
+  const previous = globalThis.__monitorIpcStub;
+  globalThis.__monitorIpcStub = {
+    invoke(command, args) {
+      calls.push({ command, args });
+      return Promise.resolve(undefined);
+    },
+  };
+  try {
+    const ipc = await import("../src/lib/ipc.ts?monitor-quality-ipc-test=1");
+    await ipc.roomSetQuality("room-1", { recordQn: 10000 });
+    await ipc.roomSetQuality("room-1", { viewQn: 250 });
+    assert.deepEqual(calls[0], {
+      command: "room_set_quality",
+      args: { id: "room-1", recordQn: 10000 },
+    });
+    assert.equal("viewQn" in calls[0].args, false);
+    assert.deepEqual(calls[1], {
+      command: "room_set_quality",
+      args: { id: "room-1", viewQn: 250 },
+    });
+    assert.equal("recordQn" in calls[1].args, false);
+
+    // 录制跟随全局：qn 省略（null），并明确 recording=true。
+    await ipc.roomStreamOptions("room-1", undefined, true);
+    assert.deepEqual(calls[2], {
+      command: "room_stream_options",
+      args: { id: "room-1", qn: null, recording: true },
+    });
+    // 观看默认保持旧调用形状：不附带 recording，qn=0 仍是显式自动档。
+    await ipc.roomStreamOptions("room-1", 0);
+    assert.deepEqual(calls[3], {
+      command: "room_stream_options",
+      args: { id: "room-1", qn: 0 },
+    });
+    await ipc.roomStreamOptions("room-1", 250);
+    assert.deepEqual(calls[4], {
+      command: "room_stream_options",
+      args: { id: "room-1", qn: 250 },
+    });
+  } finally {
+    if (previous === undefined) delete globalThis.__monitorIpcStub;
+    else globalThis.__monitorIpcStub = previous;
+  }
+});
+
+test("docs 275 §8 monitor separates pending target from live actual and handles lines and paused monitoring", () => {
+  const monitor = readFileSync(new URL("../src/features/monitor/MonitorPage.tsx", import.meta.url), "utf8");
+  const settings = readFileSync(new URL("../src/features/settings/SettingsView.tsx", import.meta.url), "utf8");
+  const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
+
+  // 录制/观看能力清单分开缓存，避免切换菜单时用旧 qn/画质覆盖对方结果。
+  assert.match(monitor, /const \[recordOptions, setRecordOptions\]/);
+  assert.match(monitor, /const \[viewOptions, setViewOptions\]/);
+  assert.match(monitor, /recordOptionsRequest/);
+  assert.match(monitor, /viewOptionsRequest/);
+  assert.match(monitor, /loadOptions\(room\.id, room\.recordQn, true, true\)/);
+  assert.match(monitor, /loadOptions\(room\.id, room\.viewQn, false, true\)/);
+  assert.match(monitor, /recording && qn === 0 \? undefined : qn/);
+
+  // 只提交实际修改的画质字段；菜单文案不再回退到内部 qn 数字。
+  assert.match(monitor, /roomSetQuality\(room\.id,\s*\{\s*recordQn: Number\(next\)\s*\}\)/);
+  assert.match(monitor, /roomSetQuality\(room\.id,\s*\{\s*viewQn: Number\(next\)\s*\}\)/);
+  assert.doesNotMatch(monitor, /roomSetQuality\(room\.id,\s*Number\(next\),/);
+  assert.doesNotMatch(monitor, /roomSetQuality\(room\.id,\s*room\.recordQn,/);
+  assert.doesNotMatch(monitor, /defaultValue: String\(room\.recordQn\)/);
+  assert.match(monitor, /qualityLabelForQn/);
+  assert.match(monitor, /monitor\.customQuality/);
+
+  // 线路使用平台标识保存；未知旧值/同名线路安全显示，不泄露原始 ID。
+  assert.match(monitor, /lineId/);
+  assert.match(monitor, /recordLine/);
+  assert.match(monitor, /monitor\.lineUnavailable/);
+  assert.match(monitor, /monitor\.lineDuplicateLabel/);
+  assert.match(monitor, /monitor\.lineQualityPending/);
+
+  // 实时实际与待生效设置区分：pending 由 active targetQn/savedLine 与房间设置比较得出。
+  assert.match(monitor, /qualityState/);
+  assert.match(monitor, /monitor\.qualityState\.lower/);
+  assert.match(monitor, /monitor\.qualityState\.higher/);
+  assert.match(monitor, /monitor\.qualityState\.deferred/);
+  assert.match(monitor, /monitor\.qualityState\.alternate/);
+  assert.match(monitor, /pendingSummary/);
+  assert.match(monitor, /savedNextReconnect/);
+  assert.match(monitor, /effectiveRoomTargetQn/);
+  assert.match(monitor, /room\.recordQn === 0 \? \(settings\?\.defaultRecordQn \?\? RECORD_FOLLOW_GLOBAL_QN\) : room\.recordQn/);
+  for (const field of ["effectiveQn", "sceneKey", "codec", "sourceFormat"]) {
+    assert.ok(monitor.includes(`latest.${field} !== key.${field}`));
+  }
+  assert.match(monitor, /recordSettings\.recordCodec !== recording\.savedCodec/);
+  assert.match(monitor, /recordSettings\.recordSourceFormat !== recording\.savedSourceFormat/);
+  assert.match(monitor, /settingsRequest\.current !== serial/);
+  assert.doesNotMatch(monitor, /recording\.targetQn < 40000/);
+
+  // 暂停监控保留当前录像的说明和提示。
+  assert.match(monitor, /monitor\.pausedRecordingHint/);
+  assert.match(monitor, /monitor\.monitorPausedRecording/);
+  assert.match(monitor, /toggleMonitor\(view, !room\.monitorPaused\)/);
+
+  // §8 说明文案与设置页可见说明。
+  assert.match(monitor, /monitor\.qualityPolicy/);
+  assert.match(monitor, /monitor\.linePolicy/);
+  assert.match(settings, /settings\.recordQualityPolicy/);
+  assert.match(read("../src/lib/appNoticeFormat.ts"), /quality_above/);
+  assert.match(read("../src/lib/appNoticeFormat.ts"), /qualityAbove/);
 });

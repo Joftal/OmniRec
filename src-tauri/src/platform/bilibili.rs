@@ -180,9 +180,15 @@ struct PlayUrlInfo {
 #[derive(Debug, Deserialize, Clone)]
 struct PlayUrl {
     #[serde(default)]
-    stream: Vec<StreamDef>,
+    stream: Option<Vec<StreamDef>>,
     #[serde(default)]
     g_qn_desc: Vec<QnDesc>,
+}
+
+impl PlayUrl {
+    fn streams(&self) -> &[StreamDef] {
+        self.stream.as_deref().unwrap_or(&[])
+    }
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -212,9 +218,48 @@ struct CodecDef {
     #[serde(default)]
     base_url: String,
     #[serde(default)]
-    url_info: Vec<UrlInfo>,
+    url_info: Option<Vec<UrlInfo>>,
     #[serde(default)]
     media_info: Option<MediaInfo>,
+}
+
+impl CodecDef {
+    fn url_infos(&self) -> &[UrlInfo] {
+        self.url_info.as_deref().unwrap_or(&[])
+    }
+}
+
+/// 只有在播响应里的原始地址列表被平台显式给出且为空时，才归入暂未就绪。
+/// 字段缺失（反序列化默认成空）、结构异常、有地址但拼不出候选都仍走原解析失败。
+fn playurl_has_explicit_empty_addresses(playurl: &PlayUrl) -> bool {
+    match &playurl.stream {
+        None => false,
+        Some(streams) if streams.is_empty() => true,
+        Some(streams) => {
+            let mut saw_codec = false;
+            for stream in streams {
+                for format in &stream.format {
+                    for codec in &format.codec {
+                        saw_codec = true;
+                        if !matches!(&codec.url_info, Some(urls) if urls.is_empty()) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            saw_codec
+        }
+    }
+}
+
+fn empty_stream_plan_error(live_status: i64, playurl: &PlayUrl) -> PlatformError {
+    if live_status != 1 {
+        PlatformError::NotLive
+    } else if playurl_has_explicit_empty_addresses(playurl) {
+        PlatformError::StreamNotReady("B 站本场暂未生成播放地址".into())
+    } else {
+        PlatformError::Parse("没有可用线路".into())
+    }
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -330,9 +375,10 @@ impl PlatformAdapter for BilibiliAdapter {
     }
 
     async fn stream_plan(&self, room: &RoomRef, qn: u32) -> Result<StreamPlan, PlatformError> {
-        let requested_qn = request_qn(qn);
+        let requested_qn = request_qn_for(qn, crate::platform::recording_selection());
         let data = fetch_playinfo(Purpose::Stream, &room.room_key, requested_qn).await?;
-        if data.live_status != 1 {
+        let live_status = data.live_status;
+        if live_status != 1 {
             return Err(PlatformError::NotLive);
         }
         let base = data
@@ -350,6 +396,9 @@ impl PlatformAdapter for BilibiliAdapter {
                     None => (base.clone(), false),
                 },
                 Ok(_) => (base.clone(), false),
+                Err(err) if crate::platform::recording_selection() && err.prevents_alternate() => {
+                    return Err(err)
+                }
                 Err(err) => {
                     tracing::debug!(
                         room = %room.room_key,
@@ -370,7 +419,7 @@ impl PlatformAdapter for BilibiliAdapter {
             .map(|item| (item.qn, item.desc.clone()))
             .collect();
         let accepted: BTreeSet<i64> = quality_playurl
-            .stream
+            .streams()
             .iter()
             .flat_map(|stream| stream.format.iter())
             .flat_map(|format| format.codec.iter())
@@ -378,7 +427,7 @@ impl PlatformAdapter for BilibiliAdapter {
             .collect();
         // 高档探测响应的 current_qn 才是账号真实上限；未登录会回 250。
         let granted_qn = quality_playurl
-            .stream
+            .streams()
             .iter()
             .flat_map(|stream| stream.format.iter())
             .flat_map(|format| format.codec.iter())
@@ -388,7 +437,7 @@ impl PlatformAdapter for BilibiliAdapter {
 
         // accept_qn 是按编码列出的，用并集反推每档画质实际支持哪些视频编码。
         let mut qn_codecs: BTreeMap<i64, BTreeSet<&'static str>> = BTreeMap::new();
-        for stream in &quality_playurl.stream {
+        for stream in quality_playurl.streams() {
             for format in &stream.format {
                 for codec in &format.codec {
                     let codec_kind = map_codec(&codec.codec_name).as_str();
@@ -401,7 +450,7 @@ impl PlatformAdapter for BilibiliAdapter {
 
         // key = CDN 主机；保持首次出现顺序作为线路优先级。
         let mut grouped: Vec<(String, Vec<StreamCandidate>)> = Vec::new();
-        for stream in &base.stream {
+        for stream in base.streams() {
             for format in &stream.format {
                 for codec in &format.codec {
                     let format_kind = map_format(&format.format_name);
@@ -411,7 +460,7 @@ impl PlatformAdapter for BilibiliAdapter {
                         .cloned()
                         .unwrap_or_else(|| format!("qn{}", codec.current_qn));
 
-                    for (host_index, info) in codec.url_info.iter().enumerate() {
+                    for (host_index, info) in codec.url_infos().iter().enumerate() {
                         let Some(url) = build_url(&info.host, &codec.base_url, &info.extra) else {
                             continue;
                         };
@@ -431,6 +480,13 @@ impl PlatformAdapter for BilibiliAdapter {
                                 .collect::<Vec<_>>()
                                 .join(","),
                         );
+                        attrs.insert("label".to_string(), qn_name.clone());
+                        if let Some(info) = codec.media_info.as_ref() {
+                            let kbps = info.realtime_avg_bw * 8 / 1000;
+                            if kbps > 0 {
+                                attrs.insert("bitrateKbps".to_string(), kbps.to_string());
+                            }
+                        }
 
                         let mut headers = BTreeMap::new();
                         headers.insert("Referer".to_string(), REFERER.to_string());
@@ -505,7 +561,7 @@ impl PlatformAdapter for BilibiliAdapter {
             .collect();
 
         if groups.is_empty() {
-            return Err(PlatformError::Parse("没有可用线路".into()));
+            return Err(empty_stream_plan_error(live_status, &base));
         }
         // 组间：FLV 线路优先（录制最稳），其次按平台给的顺序。
         groups.sort_by(|a, b| {
@@ -1004,8 +1060,15 @@ fn host_label(host: &str) -> String {
 
 /// 应用层用 40000 表示「最高可用」；B 站接口最高接受 30000（杜比）。
 /// 实测 qn=30000 会按账号/房间权限回退到 15000 或 25000，是安全的最高探测值。
+#[cfg(test)]
 fn request_qn(qn: u32) -> u32 {
-    if qn == 40_000 {
+    request_qn_for(qn, false)
+}
+
+/// 观看保持原有 0=平台自动请求；录制时 0=跟随全局（按最高可用处理）。
+/// 自定义/未知 qn（>40000 且不是 40000）不得被当成最高可用。
+fn request_qn_for(qn: u32, recording: bool) -> u32 {
+    if qn == 40_000 || (recording && qn == 0) {
         QN_MAX
     } else {
         qn
@@ -1119,6 +1182,39 @@ mod tests {
     }
 
     #[test]
+    fn recording_follow_global_requests_high_but_watching_keeps_auto() {
+        assert_eq!(request_qn_for(0, true), QN_MAX);
+        assert_eq!(request_qn_for(0, false), 0);
+        assert_eq!(request_qn_for(40_000, true), QN_MAX);
+        assert_eq!(request_qn_for(25_000, true), 25_000);
+        assert_eq!(request_qn_for(106_000, true), 106_000);
+        assert_eq!(request_qn(40_000), QN_MAX);
+    }
+
+    #[test]
+    fn av1_only_tier_keeps_av1_codec_and_reason() {
+        let qn_desc = BTreeMap::from([(15_000, "2K".to_string())]);
+        let accepted = BTreeSet::from([15_000]);
+        let codecs = BTreeMap::from([(15_000, BTreeSet::from(["av1"]))]);
+        let qualities = build_qualities(&qn_desc, &accepted, &codecs, 15_000, true);
+        let tier = qualities
+            .iter()
+            .find(|quality| quality.qn == 15_000)
+            .expect("2K 档应保留");
+        assert_eq!(tier.codec.as_deref(), Some("av1"));
+        assert_eq!(tier.hint.as_deref(), Some("AV1"));
+        assert!(tier.available);
+    }
+
+    #[test]
+    fn failed_high_probe_fallback_keeps_known_quality_menu_and_grant() {
+        let accepted = BTreeSet::from([10_000, 400, 250]);
+        assert!(!quality_available(400, &accepted, 250, true));
+        assert!(quality_available(400, &accepted, 10_000, false));
+        assert!(quality_available(10_000, &accepted, 10_000, false));
+    }
+
+    #[test]
     fn caps_quality_availability_to_high_probe_grant() {
         let accepted = BTreeSet::from([25_000, 15_000, 10_000, 400, 250, 150]);
         assert!(quality_available(25_000, &accepted, 25_000, true));
@@ -1131,6 +1227,81 @@ mod tests {
         // 高档探测失败时退回旧规则，不能把未知的高档直接标灰。
         assert!(quality_available(15_000, &accepted, 10_000, false));
         assert!(!quality_available(15_000, &accepted, 250, false));
+    }
+
+    fn playinfo(raw: &str) -> (i64, PlayUrl) {
+        let data: PlayInfoData = serde_json::from_str(raw).expect("playinfo fixture");
+        let live_status = data.live_status;
+        let playurl = data
+            .playurl_info
+            .expect("fixture 应带 playurl_info")
+            .playurl;
+        (live_status, playurl)
+    }
+
+    #[test]
+    fn explicit_empty_raw_stream_is_stream_not_ready_only_when_live() {
+        let (live, base) =
+            playinfo(r#"{"live_status":1,"playurl_info":{"playurl":{"stream":[]}}}"#);
+        assert!(matches!(
+            empty_stream_plan_error(live, &base),
+            PlatformError::StreamNotReady(_)
+        ));
+
+        let (live, base) = playinfo(
+            r#"{"live_status":1,"playurl_info":{"playurl":{"stream":[{"format":[{"codec":[{"base_url":"https://cdn.example/live","url_info":[]}]}]}]}}}"#,
+        );
+        assert!(matches!(
+            empty_stream_plan_error(live, &base),
+            PlatformError::StreamNotReady(_)
+        ));
+
+        // 非在播响应即使地址列表为空，也仍是未开播。
+        let (live, base) =
+            playinfo(r#"{"live_status":0,"playurl_info":{"playurl":{"stream":[]}}}"#);
+        assert!(matches!(
+            empty_stream_plan_error(live, &base),
+            PlatformError::NotLive
+        ));
+    }
+
+    #[test]
+    fn missing_or_malformed_or_nonempty_stream_fields_are_not_stream_not_ready() {
+        let (live, base) = playinfo(r#"{"live_status":1,"playurl_info":{"playurl":{}}}"#);
+        assert!(!playurl_has_explicit_empty_addresses(&base));
+        assert!(matches!(
+            empty_stream_plan_error(live, &base),
+            PlatformError::Parse(_)
+        ));
+
+        let (live, base) = playinfo(
+            r#"{"live_status":1,"playurl_info":{"playurl":{"stream":[{"format":[{"codec":[{"base_url":"https://cdn.example/live"}]}]}]}}}"#,
+        );
+        assert!(!playurl_has_explicit_empty_addresses(&base));
+        assert!(matches!(
+            empty_stream_plan_error(live, &base),
+            PlatformError::Parse(_)
+        ));
+
+        // 一条 codec 显式空、另一条缺 url_info：存在缺字段歧义，不能归为未就绪。
+        let (live, base) = playinfo(
+            r#"{"live_status":1,"playurl_info":{"playurl":{"stream":[{"format":[{"codec":[{"url_info":[]},{"base_url":"https://cdn.example/live"}]}]}]}}}"#,
+        );
+        assert!(!playurl_has_explicit_empty_addresses(&base));
+        assert!(matches!(
+            empty_stream_plan_error(live, &base),
+            PlatformError::Parse(_)
+        ));
+
+        // 原始地址列表非空但主机不可用：属于原有解析失败，不能当成地址未生成。
+        let (live, base) = playinfo(
+            r#"{"live_status":1,"playurl_info":{"playurl":{"stream":[{"format":[{"codec":[{"base_url":"","url_info":[{"host":"","extra":"?a=1"}]}]}]}]}}}"#,
+        );
+        assert!(!playurl_has_explicit_empty_addresses(&base));
+        assert!(matches!(
+            empty_stream_plan_error(live, &base),
+            PlatformError::Parse(_)
+        ));
     }
 
     #[test]

@@ -23,6 +23,10 @@ pub enum AppError {
     #[error("{0}")]
     User(String),
 
+    /// 短交接、进程退出证明或可信标题尚缺。沿用 user IPC，内部保留待开录请求。
+    #[error("{0}")]
+    StartDeferred(String),
+
     #[error("database error: {0}")]
     Db(String),
 
@@ -44,7 +48,7 @@ impl AppError {
             AppError::FfmpegMissing => "ffmpeg_missing",
             AppError::Path(_) => "path_invalid",
             AppError::Internal(_) => "internal",
-            AppError::User(_) => "user",
+            AppError::User(_) | AppError::StartDeferred(_) => "user",
             AppError::Db(_) => "db",
             AppError::Platform { code, .. } => code,
             AppError::Published { .. } => "user",
@@ -107,7 +111,7 @@ impl AppError {
                     format!("数据库读写失败：{translated}")
                 }
             }
-            AppError::User(message) => tr(message),
+            AppError::User(message) | AppError::StartDeferred(message) => tr(message),
             AppError::Platform { code, message } => proxy_platform_message(code, english)
                 .map(str::to_string)
                 .unwrap_or_else(|| tr(message)),

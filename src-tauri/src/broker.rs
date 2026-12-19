@@ -59,6 +59,20 @@ impl Deref for RoutedPlan {
 }
 
 impl RoutedPlan {
+    #[cfg(all(unix, test))]
+    pub(crate) fn test_direct(platform: &str) -> Self {
+        Self {
+            plan: Arc::new(StreamPlan {
+                groups: vec![],
+                qualities: vec![],
+            }),
+            route: crate::proxy::manager()
+                .route(platform, crate::proxy::Purpose::Media, None)
+                .unwrap(),
+            credential_generation: crate::credential::generation(platform),
+        }
+    }
+
     /// 出口、范围版本或凭据代次是否仍可用于启动尚未开始的媒体任务。
     pub fn current(&self) -> bool {
         self.credential_generation == crate::credential::generation(&self.route.platform)
@@ -126,20 +140,31 @@ impl RouteStamp {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct StreamKey {
+    recording: bool,
     platform: String,
     room_key: String,
     qn: u32,
     credential_generation: u64,
+    /// 录制场次代次：换场后旧录制计划与在途结果都不再命中/写回新场缓存；观看固定 0。
+    recording_scene: u64,
 }
 
 impl StreamKey {
     fn new(room: &RoomRef, qn: u32) -> Self {
         Self {
+            recording: crate::platform::recording_selection(),
             platform: room.platform.to_string(),
             room_key: room.room_key.clone(),
             qn,
             credential_generation: crate::credential::generation(&room.platform),
+            recording_scene: 0,
         }
+    }
+
+    fn for_scene(room: &RoomRef, qn: u32, scene: u64) -> Self {
+        let mut key = Self::new(room, qn);
+        key.recording_scene = if key.recording { scene } else { 0 };
+        key
     }
 }
 
@@ -151,9 +176,9 @@ struct PlanKey {
 }
 
 impl PlanKey {
-    fn new(room: &RoomRef, qn: u32, route: &Route) -> Self {
+    fn for_scene(room: &RoomRef, qn: u32, route: &Route, scene: u64) -> Self {
         Self {
-            base: StreamKey::new(room, qn),
+            base: StreamKey::for_scene(room, qn, scene),
             route: RouteStamp::from_route(route),
         }
     }
@@ -169,7 +194,18 @@ fn drop_address_cache(inner: &mut Inner, room: &RoomRef) {
     inner.groups.retain(|key, _| {
         !(key.base.platform == room.platform && key.base.room_key == room.room_key)
     });
-    inner.infos.remove(&room_gate(room));
+    let gate = room_gate(room);
+    inner.infos.remove(&gate);
+    inner.fresh_info_results.remove(&gate);
+}
+
+/// 只丢弃该房录制用途的地址缓存，保留观看连接与观看计划缓存。
+fn drop_recording_cache(inner: &mut Inner, room: &RoomRef) {
+    inner.groups.retain(|key, _| {
+        !(key.base.recording
+            && key.base.platform == room.platform
+            && key.base.room_key == room.room_key)
+    });
 }
 
 struct Cached<T> {
@@ -196,10 +232,20 @@ struct Failure {
     credential_generation: Option<u64>,
 }
 
+struct FreshInfoResult {
+    seq: u64,
+    info: Arc<RoomInfo>,
+    route: RouteStamp,
+    credential_generation: u64,
+}
+
 #[derive(Default)]
 struct Inner {
     groups: HashMap<PlanKey, Cached<RoutedPlan>>,
     infos: HashMap<String, Cached<RoomInfo>>,
+    /// 同房间在途/同一瞬间的单查合并：只服务在本轮请求开始后才完成的等待者。
+    fresh_info_results: HashMap<String, FreshInfoResult>,
+    info_seq: u64,
     group_inflight: HashMap<PlanKey, std::sync::Weak<AsyncMutex<()>>>,
     info_inflight: HashMap<String, std::sync::Weak<AsyncMutex<()>>>,
     gates: HashMap<String, Instant>,
@@ -208,6 +254,8 @@ struct Inner {
     recording_until: HashMap<String, Instant>,
     /// 同房观看共享源站冷却，独立于录制，换槽或手动重连不能提前绕过。
     viewing_until: HashMap<String, Instant>,
+    /// 录制场次代次：换场时递增，旧录制地址缓存与旧计划结果失效。
+    recording_scenes: HashMap<String, u64>,
     /// 凭据变更代次：clear_groups 全局递增，clear_platform_groups 仅递增对应平台，用来丢弃在途请求的旧结果
     epoch: u64,
     platform_epochs: HashMap<String, u64>,
@@ -256,7 +304,7 @@ impl StreamBroker {
             .entry(id.to_owned())
             .or_insert(deadline);
         *entry = (*entry).max(deadline);
-        tracing::warn!(status, seconds, "虎牙媒体源拒绝，暂停该房间录制重试");
+        tracing::warn!(status, seconds, "媒体源拒绝，暂停该房间录制重试");
     }
 
     pub(crate) fn note_view_rejection(&self, id: &str, status: u16, seconds: u64) {
@@ -301,25 +349,22 @@ impl StreamBroker {
             .plan)
     }
 
-    /// 画质升级探测：丢地址重新解析，但失败不累计监控退避、成功也不清退避。
-    /// 升级是锦上添花，探测失败不能把正常的监控节奏打乱。
-    pub async fn probe(&self, room: &RoomRef, qn: u32) -> Result<Arc<StreamPlan>, PlatformError> {
-        {
-            let mut inner = self.inner.lock().expect("broker 状态被污染");
-            drop_address_cache(&mut inner, room);
-        }
-        Ok(self
-            .plan_inner(
-                room,
-                qn,
-                ResolveOptions {
-                    fresh: true,
-                    bypass_cooldown: true,
-                    probe: true,
-                },
-            )
-            .await?
-            .plan)
+    /// 画质恢复只查完整目标。遵守已有冷却，不因探测成功清除冷却。
+    pub(crate) async fn restore_plan(
+        &self,
+        room: &RoomRef,
+        qn: u32,
+    ) -> Result<RoutedPlan, PlatformError> {
+        self.plan_inner(
+            room,
+            qn,
+            ResolveOptions {
+                fresh: true,
+                bypass_cooldown: false,
+                probe: true,
+            },
+        )
+        .await
     }
 
     /// 录制与观看共用的取流入口：结果同时绑定实际出口、筛选后的候选与凭据代次。
@@ -348,6 +393,65 @@ impl StreamBroker {
         .await
     }
 
+    /// 新场录制专用：把“重新取地址”和“允许跳过网络冷却”分开。
+    /// 首次/补试新场都必须尊重已有网络退避、平台限流与媒体拒绝冷却。
+    pub async fn media_plan_scene(
+        &self,
+        room: &RoomRef,
+        qn: u32,
+        refetch: bool,
+        bypass_network_cooldown: bool,
+    ) -> Result<RoutedPlan, PlatformError> {
+        if refetch {
+            let mut inner = self.inner.lock().expect("broker 状态被污染");
+            drop_recording_cache(&mut inner, room);
+        }
+        self.plan_inner(
+            room,
+            qn,
+            ResolveOptions {
+                fresh: refetch,
+                bypass_cooldown: bypass_network_cooldown,
+                probe: false,
+            },
+        )
+        .await
+    }
+
+    /// 正式确认换场：推进该房录制场次并作废旧场录制地址/单查合并结果；
+    /// 观看计划、网络/平台退避与其它房间完全保留。
+    pub(crate) fn begin_recording_scene(&self, room: &RoomRef) -> u64 {
+        let gate_key = room_gate(room);
+        let mut inner = self.inner.lock().expect("broker 状态被污染");
+        let next = inner.recording_scenes.entry(gate_key.clone()).or_insert(0);
+        *next = next.wrapping_add(1).max(1);
+        let scene = *next;
+        inner.groups.retain(|key, _| {
+            !(key.base.recording
+                && key.base.platform == room.platform
+                && key.base.room_key == room.room_key)
+        });
+        inner.infos.remove(&gate_key);
+        inner.fresh_info_results.remove(&gate_key);
+        tracing::debug!(
+            platform = room.platform,
+            room_key = room.room_key,
+            scene,
+            "已作废旧场录制计划，保留观看缓存与访问冷却"
+        );
+        scene
+    }
+
+    fn recording_scene(&self, gate_key: &str) -> u64 {
+        self.inner
+            .lock()
+            .expect("broker 状态被污染")
+            .recording_scenes
+            .get(gate_key)
+            .copied()
+            .unwrap_or(0)
+    }
+
     async fn plan_inner(
         &self,
         room: &RoomRef,
@@ -355,6 +459,7 @@ impl StreamBroker {
         opts: ResolveOptions,
     ) -> Result<RoutedPlan, PlatformError> {
         let gate_key = room_gate(room);
+        let is_recording = crate::platform::recording_selection();
         let mut forced_route: Option<Route> = None;
         let mut line_switches = 0usize;
         let mut media_refetched = false;
@@ -376,13 +481,19 @@ impl StreamBroker {
                 }
             }
 
-            let key = PlanKey::new(room, qn, &route);
+            let scene = if is_recording {
+                self.recording_scene(&gate_key)
+            } else {
+                0
+            };
+            let key = PlanKey::for_scene(room, qn, &route, scene);
             let gate = self.group_gate(&key);
             let guard = gate.lock().await;
 
-            // 等锁期间配置/凭据/出口可能已变化；旧键下的等待者必须重新选路。
+            // 等锁期间配置/凭据/出口/场次可能已变化；旧键下的等待者必须重新选路。
             if !manager.current(&route)
                 || key.base.credential_generation != crate::credential::generation(&room.platform)
+                || (is_recording && self.recording_scene(&gate_key) != key.base.recording_scene)
             {
                 drop(guard);
                 continue;
@@ -404,6 +515,10 @@ impl StreamBroker {
                 return Err(err);
             }
             self.wait_turn(&gate_key).await;
+            if is_recording && self.recording_scene(&gate_key) != key.base.recording_scene {
+                drop(guard);
+                continue;
+            }
 
             let epoch = self
                 .inner
@@ -432,6 +547,23 @@ impl StreamBroker {
                 == epoch;
             let cred_current =
                 key.base.credential_generation == crate::credential::generation(&room.platform);
+            let scene_current =
+                !key.base.recording || self.recording_scene(&gate_key) == key.base.recording_scene;
+            if !scene_current {
+                if let Err(err) = result {
+                    if err.prevents_alternate() {
+                        let mut inner = self.inner.lock().expect("broker 状态被污染");
+                        if inner.epoch_for(&room.platform) == epoch && cred_current {
+                            self.note_failure_on(&mut inner, &gate_key, &err, Some(&route));
+                        }
+                        drop(inner);
+                        drop(guard);
+                        return Err(err);
+                    }
+                }
+                drop(guard);
+                return Err(PlatformError::Network("取流场次已变更".into()));
+            }
 
             match result {
                 Ok(plan) => {
@@ -485,10 +617,12 @@ impl StreamBroker {
                                     let insert_route = RouteStamp::from_route(&routed.route);
                                     let insert_key = PlanKey {
                                         base: StreamKey {
+                                            recording: key.base.recording,
                                             platform: room.platform.to_string(),
                                             room_key: room.room_key.clone(),
                                             qn,
                                             credential_generation: routed.credential_generation,
+                                            recording_scene: key.base.recording_scene,
                                         },
                                         route: insert_route.clone(),
                                     };
@@ -503,6 +637,7 @@ impl StreamBroker {
                                             return false;
                                         }
                                         !(cached_key.base.room_key == room.room_key
+                                            && cached_key.base.recording == key.base.recording
                                             && cached_key.base.qn == qn)
                                     });
                                     inner.groups.insert(
@@ -577,7 +712,7 @@ impl StreamBroker {
                             continue;
                         }
                     }
-                    if !opts.probe {
+                    if !opts.probe || err.prevents_alternate() {
                         let mut inner = self.inner.lock().expect("broker 状态被污染");
                         if inner.epoch_for(&room.platform) == epoch && cred_current {
                             self.note_failure_on(&mut inner, &gate_key, &err, Some(&actual_route));
@@ -627,6 +762,11 @@ impl StreamBroker {
                 }
             }
 
+            let waiter_since = if fresh {
+                self.inner.lock().expect("broker 状态被污染").info_seq
+            } else {
+                0
+            };
             let gate = self.info_gate(&gate_key);
             let guard = gate.lock().await;
 
@@ -634,6 +774,25 @@ impl StreamBroker {
             if !manager.current(&route) {
                 drop(guard);
                 continue;
+            }
+            if fresh {
+                // 合并在途的同房单查：只共享本次等待开始后才完成的同一份响应，
+                // 已经结束/更早的结果不会被后续补查直接复用。
+                let shared = {
+                    let inner = self.inner.lock().expect("broker 状态被污染");
+                    inner.fresh_info_results.get(&gate_key).and_then(|result| {
+                        (result.seq > waiter_since
+                            && result.credential_generation
+                                == crate::credential::generation(&room.platform)
+                            && result.route == RouteStamp::from_route(&route)
+                            && manager.current(&route))
+                        .then(|| result.info.clone())
+                    })
+                };
+                if let Some(info) = shared {
+                    drop(guard);
+                    return Ok(info);
+                }
             }
             if !fresh {
                 if let Some(info) = self.cached_info_for(&gate_key, &route, &manager) {
@@ -726,13 +885,25 @@ impl StreamBroker {
                         continue;
                     }
                     inner.failures.remove(&gate_key);
+                    let route_stamp = RouteStamp::from_route(&actual_route);
                     inner.infos.insert(
                         gate_key.clone(),
                         Cached {
                             at: Instant::now(),
                             value: info.clone(),
-                            route: Some(RouteStamp::from_route(&actual_route)),
+                            route: Some(route_stamp.clone()),
                             credential_generation: Some(cred_gen),
+                        },
+                    );
+                    inner.info_seq = inner.info_seq.wrapping_add(1);
+                    let seq = inner.info_seq;
+                    inner.fresh_info_results.insert(
+                        gate_key.clone(),
+                        FreshInfoResult {
+                            seq,
+                            info: info.clone(),
+                            route: route_stamp,
+                            credential_generation: cred_gen,
                         },
                     );
                     drop(inner);
@@ -833,6 +1004,7 @@ impl StreamBroker {
         let mut inner = self.inner.lock().expect("broker 状态被污染");
         inner.groups.clear();
         inner.infos.clear();
+        inner.fresh_info_results.clear();
         inner.epoch = inner.epoch.wrapping_add(1);
         tracing::debug!("账号凭据变更，已清空取流与房间信息缓存");
     }
@@ -852,6 +1024,9 @@ impl StreamBroker {
                 || weak.strong_count() > 0
         });
         inner.infos.remove(&gate_key);
+        inner.fresh_info_results.remove(&gate_key);
+        let scene = inner.recording_scenes.entry(gate_key.clone()).or_insert(0);
+        *scene = scene.wrapping_add(1).max(1);
         inner
             .info_inflight
             .retain(|key, weak| key != &gate_key || weak.strong_count() > 0);
@@ -866,6 +1041,9 @@ impl StreamBroker {
         let prefix = format!("{platform}:");
         inner.groups.retain(|key, _| key.base.platform != platform);
         inner.infos.retain(|key, _| !key.starts_with(&prefix));
+        inner
+            .fresh_info_results
+            .retain(|key, _| !key.starts_with(&prefix));
         let entry = inner
             .platform_epochs
             .entry(platform.to_string())
@@ -880,8 +1058,19 @@ impl StreamBroker {
         qn: u32,
         manager: &crate::proxy::ProxyManager,
     ) -> Option<RoutedPlan> {
-        let base = StreamKey::new(room, qn);
+        let recording = crate::platform::recording_selection();
         let mut inner = self.inner.lock().expect("broker 状态被污染");
+        let scene = if recording {
+            inner
+                .recording_scenes
+                .get(&room_gate(room))
+                .copied()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let mut base = StreamKey::new(room, qn);
+        base.recording_scene = if recording { scene } else { 0 };
         let mut stale = Vec::new();
         let mut hit = None;
         for (key, cached) in inner.groups.iter() {
@@ -1007,7 +1196,7 @@ impl StreamBroker {
         if !should_backoff(err) {
             return;
         }
-        let kind = if err.is_rate_limited() {
+        let kind = if err.prevents_alternate() {
             FailureKind::RateLimit
         } else {
             FailureKind::Network
@@ -1330,7 +1519,7 @@ fn cooldown_error(failure: &Failure, now: Instant) -> Option<PlatformError> {
 /// 与 PlatformError::is_throttle 共用一套判定，避免 broker 与监控对同一个
 /// 错误码一个退避、一个不退避。
 fn should_backoff(err: &PlatformError) -> bool {
-    err.is_throttle()
+    err.is_throttle() || (crate::platform::recording_selection() && err.prevents_alternate())
 }
 
 fn backoff(attempts: u32) -> Duration {
@@ -1437,6 +1626,10 @@ fn failure_priority(code: &str) -> u8 {
 /// - `anchor_quality` 记录最近一次预读成功的画质，后续优先挑同画质剩余候选；
 /// - `last_error` 保留候选级错误并在耗尽时返回，拒绝优先于不兼容，媒体不兼容优先于临时传输失败。
 pub struct MediaCandidateRun {
+    pub(crate) target: Option<u32>,
+    pub(crate) supplemental: Vec<u32>,
+    // 录制轮内的线路尝试记录，最多五项，观看不参与。
+    pub(crate) recording_lines: Vec<(u32, String)>,
     deadline: tokio::time::Instant,
     max_attempts: usize,
     tried: HashSet<String>,
@@ -1458,6 +1651,9 @@ impl MediaCandidateRun {
 
     pub(crate) fn with_limits(max_attempts: usize, budget: Duration) -> Self {
         Self {
+            target: None,
+            supplemental: Vec::new(),
+            recording_lines: Vec::new(),
             deadline: tokio::time::Instant::now() + budget,
             max_attempts,
             tried: HashSet::new(),
@@ -1465,6 +1661,22 @@ impl MediaCandidateRun {
             anchor_quality: None,
             last_error: None,
         }
+    }
+
+    pub(crate) fn deadline(&self) -> tokio::time::Instant {
+        self.deadline
+    }
+    pub(crate) fn available(&self, groups: &[StreamGroup]) -> Vec<StreamGroup> {
+        self.remaining_groups(groups, None)
+    }
+    pub(crate) fn has_budget(&self) -> bool {
+        self.attempts < self.max_attempts && tokio::time::Instant::now() < self.deadline
+    }
+    pub(crate) fn can_supplement(&self) -> bool {
+        self.has_budget() && self.supplemental.len() < 2
+    }
+    pub(crate) fn reselect(&mut self) {
+        self.anchor_quality = None;
     }
 
     #[cfg(test)]
@@ -1633,6 +1845,10 @@ impl MediaCandidateRun {
                     self.record_candidate_error(code, err.to_string());
                 }
                 _ => return Err(err),
+            }
+            // 录制逐地址交还选择器，换档前须先检查尚未请求的低档。
+            if self.target.is_some() {
+                break;
             }
         }
         match self.retained_error() {
@@ -1857,6 +2073,93 @@ mod tests {
         let inner = broker.inner.lock().expect("broker 状态被污染");
         assert!(!inner.infos.contains_key(&room_gate(&room)));
         assert!(!inner.failures.is_empty());
+    }
+
+    #[test]
+    fn new_scene_evicts_recording_plan_only_and_keeps_cooldown_controls() {
+        let broker = StreamBroker::new();
+        let target = room("bilibili", "300");
+        let other = room("bilibili", "301");
+        let route = Route::new("bilibili", Purpose::Stream, None, true, 1, None);
+        let stamp = RouteStamp::from_route(&route);
+        let plan = Arc::new(RoutedPlan {
+            plan: Arc::new(StreamPlan {
+                groups: Vec::new(),
+                qualities: Vec::new(),
+            }),
+            route: route.clone(),
+            credential_generation: crate::credential::generation("bilibili"),
+        });
+        {
+            let mut inner = broker.inner.lock().expect("broker 状态被污染");
+            for (recording, room_ref) in [((true), &target), (false, &target), (true, &other)] {
+                let key = PlanKey {
+                    base: StreamKey {
+                        recording,
+                        platform: room_ref.platform.clone(),
+                        room_key: room_ref.room_key.clone(),
+                        qn: 10_000,
+                        credential_generation: crate::credential::generation("bilibili"),
+                        recording_scene: 0,
+                    },
+                    route: stamp.clone(),
+                };
+                inner.groups.insert(
+                    key,
+                    Cached {
+                        at: Instant::now(),
+                        value: plan.clone(),
+                        route: Some(stamp.clone()),
+                        credential_generation: None,
+                    },
+                );
+            }
+            broker.note_failure(
+                &mut inner,
+                &room_gate(&target),
+                &PlatformError::Network("x".into()),
+            );
+        }
+        let scene = broker.begin_recording_scene(&target);
+        assert_eq!(scene, 1);
+        {
+            let inner = broker.inner.lock().expect("broker 状态被污染");
+            assert!(inner
+                .groups
+                .keys()
+                .any(|key| { key.base.room_key == target.room_key && !key.base.recording }));
+            assert!(!inner
+                .groups
+                .keys()
+                .any(|key| { key.base.room_key == target.room_key && key.base.recording }));
+            assert!(inner
+                .groups
+                .keys()
+                .any(|key| { key.base.room_key == other.room_key && key.base.recording }));
+            assert_eq!(inner.recording_scenes.get(&room_gate(&target)), Some(&1));
+            assert!(inner.failures.contains_key(&room_gate(&target)));
+        }
+        // 新场计划键带递增代次，不会命中旧场缓存；网络冷却不因换场自动跳过，
+        // 只有显式允许跳过时才不走冷却（且不会把失败清掉）。
+        assert_eq!(broker.recording_scene(&room_gate(&target)), 1);
+        assert_eq!(
+            StreamKey::for_scene(&target, 10_000, scene).recording_scene,
+            0,
+            "测试外未开启录制 task-local 时观看键不携带录制代次"
+        );
+        assert!(broker
+            .check_backoff(&room_gate(&target), &route, false)
+            .is_some());
+        assert!(broker
+            .check_backoff(&room_gate(&target), &route, true)
+            .is_none());
+        {
+            let inner = broker.inner.lock().expect("broker 状态被污染");
+            assert!(
+                inner.failures.contains_key(&room_gate(&target)),
+                "单次跳过网络冷却不能清掉已记录的退避"
+            );
+        }
     }
 
     #[test]

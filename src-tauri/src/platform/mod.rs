@@ -12,6 +12,19 @@ pub mod douyu_follow;
 pub mod http;
 pub mod huya;
 pub mod huya_follow;
+mod record_quality;
+pub(crate) use record_quality::{allowed_quality, compare_quality, line_id};
+
+// 与观看共用平台实现，录制的精确回选及回退规则只在该异步请求里生效。
+tokio::task_local! { static RECORDING: (); }
+
+pub(crate) fn recording_selection() -> bool {
+    RECORDING.try_with(|_| ()).is_ok()
+}
+
+pub(crate) async fn for_recording<T>(work: impl std::future::Future<Output = T>) -> T {
+    RECORDING.scope((), work).await
+}
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
@@ -151,6 +164,10 @@ pub enum PlatformError {
     RoomNotFound(String),
     #[error("房间未开播")]
     NotLive,
+    /// 房间确认在播，但本次响应里播放地址列表确实尚未生成且没有平台拒绝。
+    /// 只有新场首次取流可据此安排一次短补试，普通断流/开录不额外重试。
+    #[error("直播地址尚未生成：{0}")]
+    StreamNotReady(String),
     #[error("平台返回错误 {code}：{message}")]
     Upstream { code: i64, message: String },
     #[error("网络请求失败：{0}")]
@@ -173,6 +190,7 @@ impl PlatformError {
             PlatformError::Unsupported(_) => "platform_unsupported",
             PlatformError::RoomNotFound(_) => "room_not_found",
             PlatformError::NotLive => "room_not_live",
+            PlatformError::StreamNotReady(_) => "stream_not_ready",
             PlatformError::Upstream { .. } => "platform_upstream",
             PlatformError::Network(_) => "network",
             PlatformError::Parse(_) => "parse",
@@ -185,6 +203,20 @@ impl PlatformError {
                 _ => "proxy_unknown",
             },
         }
+    }
+
+    /// 已经到达源站且明确受限时，不得借补档、辅助探测或换 CDN 继续请求。
+    pub(crate) fn prevents_alternate(&self) -> bool {
+        self.is_rate_limited()
+            || self.is_auth_expired()
+            || self.is_risk_blocked()
+            || matches!(
+                self,
+                Self::Upstream {
+                    code: 401 | 403,
+                    ..
+                }
+            )
     }
 
     /// 是否是代理路由层给出的阻断/拒绝（区别于普通网络错误）。

@@ -582,13 +582,26 @@ impl Prepared {
 /// 接缝校验从接缝前 0.5 秒开始解码 1.5 秒。
 const SEAM_PREROLL_US: i64 = 500_000;
 
-fn seam_decode_command(
+pub(crate) async fn whole_part_playable(input: &Path) -> bool {
+    if !input
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() > 0)
+    {
+        return false;
+    }
+    let cmd = local_decode_command(&ffmpeg::binary(), input, None);
+    run_tool(cmd, Duration::from_secs(12), "ffmpeg", "重放分片解码校验")
+        .await
+        .is_ok_and(|out| out.stderr.is_empty())
+}
+
+/// 有接缝时仅检查附近窗口。独立重放片必须从头解码完整音画，不按固定帧率重排。
+fn local_decode_command(
     ffmpeg: &str,
     input: &Path,
-    seam_offset_us: i64,
-    first_offset_us: i64,
+    seam: Option<(i64, i64)>,
 ) -> tokio::process::Command {
-    let point_us = seam_offset_us.saturating_sub(first_offset_us).max(0);
+    let point_us = seam.map_or(0, |(offset, first)| offset.saturating_sub(first).max(0));
     let start_us = point_us.saturating_sub(SEAM_PREROLL_US).max(0);
     let mut command = crate::process::background_async(ffmpeg);
     command.args([
@@ -601,6 +614,9 @@ fn seam_decode_command(
         "-protocol_whitelist",
         "file",
     ]);
+    if seam.is_none() {
+        command.args(["-err_detect", "explode"]);
+    }
     // -ss 0 会跳过首关键帧；近零起点放在输入后顺序解码，远处才输入前快速定位。
     let mut seek =
         (start_us > 0).then(|| format!("{}.{:06}", start_us / 1_000_000, start_us % 1_000_000));
@@ -613,10 +629,11 @@ fn seam_decode_command(
     if let Some(seek) = seek {
         command.arg("-ss").arg(seek);
     }
+    if seam.is_some() {
+        command.args(["-t", "1.5"]);
+    }
     command
         .args([
-            "-t",
-            "1.5",
             "-map",
             "0:v:0",
             "-map",
@@ -641,7 +658,7 @@ async fn validate_seam_decode(
     first_offset_us: i64,
 ) -> Result<(), String> {
     let binary = ffmpeg::binary();
-    let decode = seam_decode_command(&binary, staging, seam_offset_us, first_offset_us);
+    let decode = local_decode_command(&binary, staging, Some((seam_offset_us, first_offset_us)));
     run_tool(decode, Duration::from_secs(20), "ffmpeg", "接缝解码校验")
         .await
         .map(|_| ())
@@ -2253,11 +2270,10 @@ mod tests {
     }
 
     fn decode_args(seam_offset_us: i64, first_offset_us: i64) -> Vec<String> {
-        let command = seam_decode_command(
+        let command = local_decode_command(
             "ffmpeg",
             Path::new("staging.flv"),
-            seam_offset_us,
-            first_offset_us,
+            Some((seam_offset_us, first_offset_us)),
         );
         command
             .as_std()

@@ -196,12 +196,38 @@ struct PlayResponse {
     error: i64,
     #[serde(default)]
     msg: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_play_data")]
     data: Option<PlayData>,
+}
+
+// 斗鱼在失败时也会返回 data: ""。保留外层错误码和提示供限流、下播判断，
+// 不能把空串当成有播放地址的正常响应，也不能忽略其他畸形数据。
+fn deserialize_play_data<'de, D>(deserializer: D) -> Result<Option<PlayData>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(s) if s.is_empty() => Ok(None),
+        value @ serde_json::Value::Object(_) => {
+            // 区分响应明确给出的空地址和反序列化默认值。缺字段或部分地址不属于未就绪。
+            let empty = value.get("videoLoop").and_then(|v| v.as_i64()) == Some(0)
+                && ["rtmp_url", "rtmp_live"]
+                    .iter()
+                    .all(|k| value.get(k).and_then(|v| v.as_str()) == Some(""));
+            let mut data: PlayData =
+                serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+            data.explicitly_empty = empty;
+            Ok(Some(data))
+        }
+        _ => Err(serde::de::Error::custom("invalid Douyu play data")),
+    }
 }
 
 #[derive(Debug, Deserialize, Clone)]
 struct PlayData {
+    #[serde(skip)]
+    explicitly_empty: bool,
     #[serde(default)]
     rtmp_url: String,
     #[serde(default)]
@@ -314,6 +340,7 @@ impl PlatformAdapter for DouyuAdapter {
         let room_key = self.real_room_key(&room.room_key, Purpose::Stream).await?;
         let referer = Self::referer(&room_key);
         let rate = rate_for_qn(qn);
+        let recording = crate::platform::recording_selection();
         let did = effective_did(&self.did);
 
         let enc = fetch_encryption(Purpose::Stream, &did, &referer).await?;
@@ -357,18 +384,26 @@ impl PlatformAdapter for DouyuAdapter {
             code: first.error,
             message: non_empty(&first.msg, "斗鱼取流返回空数据"),
         })?;
+        // 只有上层刚确认真直播的新场才消费这类结果。非零错误与限制提示不加试。
+        if data.explicitly_empty && matches!(first.msg.trim(), "" | "ok" | "OK" | "success") {
+            return Err(PlatformError::StreamNotReady(
+                "斗鱼本场暂未生成播放地址".into(),
+            ));
+        }
         if data.video_loop != 0 || data.rtmp_url.is_empty() || data.rtmp_live.is_empty() {
             return Err(PlatformError::NotLive);
         }
 
         // 线路：响应里的 cdnsWithName 就是可用 CDN 列表，首条通常就是刚才拿到的。
-        let mut lines: Vec<(String, String)> = data
-            .cdns_with_name
-            .iter()
-            .filter(|entry| !entry.cdn.is_empty())
-            .map(|entry| (entry.cdn.clone(), label(&entry.name, &entry.cdn)))
-            .collect();
-        if !lines.iter().any(|(cdn, _)| cdn == &data.rtmp_cdn) {
+        // 按平台 CDN 标识去重；同名不同 CDN 仍保留为独立线路组。
+        let mut lines: Vec<(String, String)> = Vec::new();
+        for entry in &data.cdns_with_name {
+            if entry.cdn.is_empty() || lines.iter().any(|(cdn, _)| cdn == &entry.cdn) {
+                continue;
+            }
+            lines.push((entry.cdn.clone(), label(&entry.name, &entry.cdn)));
+        }
+        if !lines.iter().any(|(cdn, _)| cdn == &data.rtmp_cdn) && !data.rtmp_cdn.is_empty() {
             lines.insert(0, (data.rtmp_cdn.clone(), label("", &data.rtmp_cdn)));
         }
 
@@ -403,6 +438,20 @@ impl PlatformAdapter for DouyuAdapter {
                     rate,
                 )
                 .await;
+                if recording {
+                    match &fetched {
+                        Err(err) if err.prevents_alternate() => {
+                            return Err(fetched.err().expect("已确认平台拒绝"))
+                        }
+                        Ok(reply) if reply.error != 0 => {
+                            let err = map_play_error(reply.error, &reply.msg);
+                            if err.prevents_alternate() {
+                                return Err(err);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 match alternate_play(fetched) {
                     Some(play) => play,
                     None => continue,
@@ -436,18 +485,41 @@ impl PlatformAdapter for DouyuAdapter {
                 .unwrap_or(0);
 
             let headers = candidate_headers(&referer, &did);
+            let target_rate = select_multirate_for_qn(&data.multirates, qn, recording)
+                .map(|item| item.rate)
+                .unwrap_or(rate);
+            let actual_cdn = if payload.rtmp_cdn.trim().is_empty() {
+                cdn.clone()
+            } else {
+                payload.rtmp_cdn.clone()
+            };
+            if groups.iter().any(|group| {
+                group
+                    .candidates
+                    .first()
+                    .and_then(|candidate| candidate.attrs.get("cdn"))
+                    .is_some_and(|existing| existing == &actual_cdn)
+            }) {
+                continue;
+            }
 
             let mut attrs = BTreeMap::new();
             attrs.insert("rate".to_string(), payload.rate.to_string());
             attrs.insert("requestedRate".to_string(), rate.to_string());
+            attrs.insert("targetRate".to_string(), target_rate.to_string());
             attrs.insert("qn".to_string(), qn_for_rate(payload.rate).to_string());
-            attrs.insert("cdn".to_string(), cdn.clone());
+            attrs.insert("cdn".to_string(), actual_cdn.clone());
             attrs.insert("bit".to_string(), bit.to_string());
+            attrs.insert("label".to_string(), rate_name.clone());
+            attrs.insert(
+                "bitrateKbps".to_string(),
+                effective_rate_bit(payload.rate, bit).to_string(),
+            );
 
             let candidate = StreamCandidate {
-                id: format!("{}-{}-{}", payload.rate, cdn, "flv"),
+                id: format!("{}-{}-{}", payload.rate, actual_cdn, "flv"),
                 name: format!("{rate_name} · FLV"),
-                weight: bit.max(payload.rate as i64 * 1000) as f64,
+                weight: rate_rank_key(payload.rate, bit).0 as f64,
                 format: StreamFormat::Flv,
                 codec: Some(Codec::H264),
                 width: None,
@@ -649,6 +721,11 @@ fn effective_rate_bit(rate: i64, bit: i64) -> i64 {
     }
 }
 
+/// 平台真实排档依据：优先有效码率，码率不明时用已知 rate 表；未知 rate 不靠编号冒充高档。
+fn rate_rank_key(rate: i64, bit: i64) -> (i64, u8) {
+    (effective_rate_bit(rate, bit), known_rate_priority(rate))
+}
+
 fn multirate_bit(multirates: &[MultiRate], rate: i64) -> i64 {
     multirates
         .iter()
@@ -734,18 +811,81 @@ fn quality_infos_from_multirates(
         }
     }
     let mut ranked: Vec<(i64, QualityInfo)> = quality_map.into_values().collect();
-    // 展示顺序：原画 (rate=0) 恒置顶，其余按真实码率 bit 降序；
-    // 码率并列时已知蓝光等档位优先于未知 rate 的 1000+rate 伪编号。
+    // 展示顺序：原画 (rate=0) 恒置顶，其余按有效码率与平台真实顺序排；
+    // 码率不明时使用已知档位表，未知 rate 的 1000+rate 不得冒充高档。
     ranked.sort_by(|(a_bit, a), (b_bit, b)| {
         let a_rate = rate_for_qn(a.qn);
         let b_rate = rate_for_qn(b.qn);
+        let a_rank = rate_rank_key(a_rate, *a_bit);
+        let b_rank = rate_rank_key(b_rate, *b_bit);
         (b_rate == 0)
             .cmp(&(a_rate == 0))
-            .then_with(|| b_bit.cmp(a_bit))
-            .then_with(|| known_rate_priority(b_rate).cmp(&known_rate_priority(a_rate)))
+            .then_with(|| b_rank.cmp(&a_rank))
             .then_with(|| b.qn.cmp(&a.qn))
     });
     ranked.into_iter().map(|(_, quality)| quality).collect()
+}
+
+/// 按平台真实顺序选一个档位：最高可用按有效码率/已知顺序，明确目标先精确命中，
+/// 录制策略缺失时先低档后最低高档（D1）。平台排档与候选属性共用同一顺序。
+fn select_multirate_for_qn(
+    multirates: &[MultiRate],
+    qn: u32,
+    recording: bool,
+) -> Option<&MultiRate> {
+    let candidates: Vec<&MultiRate> = multirates
+        .iter()
+        .filter(|item| qn_for_rate(item.rate) != 0)
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    if qn == 0 || qn == 40_000 {
+        return candidates
+            .iter()
+            .copied()
+            .max_by_key(|item| rate_rank_key(item.rate, item.bit));
+    }
+    if let Some(exact) = candidates
+        .iter()
+        .copied()
+        .find(|item| qn_for_rate(item.rate) == qn)
+    {
+        return Some(exact);
+    }
+    if !recording {
+        return candidates
+            .iter()
+            .copied()
+            .min_by_key(|item| qn_for_rate(item.rate).abs_diff(qn));
+    }
+    let target_rate = rate_for_qn(qn);
+    let target_bit = if (1000..10_000).contains(&qn) {
+        qn - 1000
+    } else {
+        match target_rate {
+            0 => 0,
+            8 => 8000,
+            4 => 4000,
+            3 => 3000,
+            2 => 2000,
+            1 => 1000,
+            _ => 0,
+        }
+    };
+    let target_key = rate_rank_key(target_rate, i64::from(target_bit));
+    let lower = candidates
+        .iter()
+        .copied()
+        .filter(|item| rate_rank_key(item.rate, item.bit) < target_key)
+        .max_by_key(|item| rate_rank_key(item.rate, item.bit));
+    lower.or_else(|| {
+        candidates
+            .iter()
+            .copied()
+            .filter(|item| rate_rank_key(item.rate, item.bit) > target_key)
+            .min_by_key(|item| rate_rank_key(item.rate, item.bit))
+    })
 }
 
 /// 画质是否真的可选：平台实际返回的档位才是上限。
@@ -897,6 +1037,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn address_readiness_requires_both_explicitly_empty_fields_and_non_replay() {
+        for (data, expected) in [
+            (r#"{"rtmp_url":"","rtmp_live":"","videoLoop":0}"#, true),
+            (r#"{"rtmp_url":"","rtmp_live":""}"#, false),
+            (r#"{"rtmp_url":"","videoLoop":0}"#, false),
+            (
+                r#"{"rtmp_url":"https://example.org","rtmp_live":"","videoLoop":0}"#,
+                false,
+            ),
+            (r#"{"rtmp_url":"","rtmp_live":"","videoLoop":1}"#, false),
+        ] {
+            let parsed: PlayResponse =
+                serde_json::from_str(&format!(r#"{{"error":0,"data":{data}}}"#)).unwrap();
+            assert_eq!(parsed.data.unwrap().explicitly_empty, expected);
+        }
+    }
+
+    #[test]
+    fn empty_play_payload_preserves_platform_errors() {
+        for (code, msg) in [(429, "请求频繁"), (403, "访问受限"), (1, "已下播")] {
+            let response: PlayResponse =
+                serde_json::from_value(serde_json::json!({"error":code,"msg":msg,"data":""}))
+                    .unwrap();
+            assert!(response.data.is_none());
+            let err = map_play_error(response.error, &response.msg);
+            if code == 1 {
+                assert!(matches!(err, PlatformError::NotLive));
+            } else {
+                assert!(err.prevents_alternate());
+                assert!(
+                    matches!(err, PlatformError::Upstream {code: c, message} if c == code && message == msg)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn play_payload_accepts_only_objects_or_empty_data() {
+        for raw in [r#"{}"#, r#"{"data":null}"#, r#"{"data":""}"#] {
+            assert!(serde_json::from_str::<PlayResponse>(raw)
+                .unwrap()
+                .data
+                .is_none());
+        }
+        let response: PlayResponse = serde_json::from_str(r#"{"data":{"rate":4}}"#).unwrap();
+        assert_eq!(response.data.unwrap().rate, 4);
+        for raw in [
+            r#"{"data":"unexpected"}"#,
+            r#"{"data":[]}"#,
+            r#"{"data":false}"#,
+        ] {
+            assert!(serde_json::from_str::<PlayResponse>(raw).is_err());
+        }
+    }
+
+    #[test]
     fn resolves_room_ids_and_urls() {
         let adapter = DouyuAdapter::new();
         assert_eq!(adapter.resolve("9999").unwrap().room_key, "9999");
@@ -1012,6 +1208,63 @@ mod tests {
         assert!(!available.contains(&4));
         assert!(!available.contains(&8));
         assert!(!available.contains(&0));
+    }
+
+    #[test]
+    fn highest_available_picks_8m_over_new_1_5m_by_platform_rank() {
+        let multirates = vec![
+            MultiRate {
+                name: "原画".into(),
+                rate: 0,
+                bit: 0,
+            },
+            MultiRate {
+                name: "蓝光8M".into(),
+                rate: 8,
+                bit: 8000,
+            },
+            MultiRate {
+                name: "新增1.5M".into(),
+                rate: 5,
+                bit: 1500,
+            },
+        ];
+        let with_origin = select_multirate_for_qn(&multirates, 40_000, true).expect("最高可用");
+        assert_eq!(with_origin.rate, 0, "原画可用时最高可用仍选原画");
+        let picked = select_multirate_for_qn(&multirates[1..], 40_000, true).expect("最高可用");
+        assert_eq!(picked.rate, 8, "1.5M 与 8M 同时可用时最高可用必须选 8M");
+        let qualities = quality_infos_from_multirates(&multirates, false, 0);
+        let rates: Vec<i64> = qualities
+            .iter()
+            .map(|quality| rate_for_qn(quality.qn))
+            .collect();
+        assert_eq!(rates, vec![0, 8, 5], "1.5M 新增档不能排到 8M 前");
+        // 最高可用不应让自定义编号 1005 盖过 401。
+        let highest_without_origin =
+            select_multirate_for_qn(&multirates[1..], 0, true).expect("最高可用");
+        assert_eq!(highest_without_origin.rate, 8);
+    }
+
+    #[test]
+    fn requested_origin_only_granted_4m_is_reported_as_bluray_4m() {
+        let multirates = vec![
+            MultiRate {
+                name: "原画".into(),
+                rate: 0,
+                bit: 0,
+            },
+            MultiRate {
+                name: "蓝光4M".into(),
+                rate: 4,
+                bit: 4000,
+            },
+        ];
+        // 申请原画(rate0)实际只给 rate4 时，菜单封顶和候选属性都必须按实授 4M 处理。
+        assert!(anonymous_cap_with_multirates(false, 0, 4, &multirates));
+        let qn = qn_for_rate(4);
+        assert_eq!(qn, 400);
+        assert!(quality_available(qn, qn_for_rate(4)));
+        assert!(!quality_available(10_000, qn_for_rate(4)));
     }
 
     #[test]

@@ -94,6 +94,7 @@ type Props = {
   scope?: "session" | "global";
   /** 嵌在设置页里时不要伪装成 modal dialog。 */
   embedded?: boolean;
+  identityPending?: boolean;
   /** 全屏容器：传给内部 SelectMenu Portal，避免被浏览器 Top Layer 盖住。 */
   portalContainer?: HTMLElement | null;
   /** 非嵌入的浮层面板：Escape 关闭时通知外层收起，不能在剧院/全屏里死锁。 */
@@ -103,6 +104,7 @@ type Props = {
 export default function DanmakuSettingsPanel({
   scope = "session",
   embedded = false,
+  identityPending = false,
   portalContainer = null,
   onClose,
 }: Props) {
@@ -242,6 +244,11 @@ export default function DanmakuSettingsPanel({
     >
       {saveError}
       <div className="dm-settings__body">
+        {scope === "session" && identityPending ? (
+          <div className="dm-settings__scope">
+            <span>{t("watch.danmakuStatus.huyaPending")}</span>
+          </div>
+        ) : null}
         {scope === "session" && prefs.hasOverride ? (
           <div className="dm-settings__scope">
             <span>{t("watch.danmakuSessionOverride")}</span>

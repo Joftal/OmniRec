@@ -173,9 +173,9 @@ impl Policy {
             return None;
         }
         match (self.platform.as_str(), self.candidate_host.as_str()) {
-            ("douyu", "huos1a.douyucdn2.cn") | ("huya", "tx.flv.huya.com") => {
-                Some(SpecialRedirect::Bytefcdn)
-            }
+            ("douyu", "huos1a.douyucdn2.cn" | "huosa.douyucdn2.cn")
+            | ("huya", "tx.flv.huya.com") => Some(SpecialRedirect::Bytefcdn),
+            ("douyu", "hwa.douyucdn2.cn") => Some(SpecialRedirect::LiveHwc),
             ("huya", "al.flv.huya.com") => Some(SpecialRedirect::Tbcache),
             _ => None,
         }
@@ -203,9 +203,13 @@ impl Policy {
                 bytefcdn_public_host(&domain)?;
                 (url.path() == self.candidate_path).then_some(expected)
             }
-            SpecialRedirect::Tbcache => {
-                tbcache_redirect_host(&domain)?;
-                let expected_path = format!("/al.flv.huya.com{}", self.candidate_path);
+            SpecialRedirect::Tbcache | SpecialRedirect::LiveHwc => {
+                if expected == SpecialRedirect::LiveHwc {
+                    livehwc_redirect_host(&domain)?;
+                } else {
+                    tbcache_redirect_host(&domain)?;
+                }
+                let expected_path = format!("/{}{}", self.candidate_host, self.candidate_path);
                 (url.path() == expected_path).then_some(expected)
             }
         }
@@ -261,6 +265,7 @@ impl Policy {
         }
         match self.raw_flv_redirect_source() {
             Some(SpecialRedirect::Bytefcdn) => bytefcdn_public_host(&domain).is_some(),
+            Some(SpecialRedirect::LiveHwc) => livehwc_redirect_host(&domain).is_some(),
             Some(SpecialRedirect::Tbcache) => tbcache_redirect_host(&domain).is_some(),
             None => false,
         }
@@ -290,7 +295,18 @@ impl Policy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SpecialRedirect {
     Bytefcdn,
+    LiveHwc,
     Tbcache,
+}
+
+// 斗鱼 hwa 根 FLV 的首跳。只允许实测的单级 32 位十六进制标签。
+fn livehwc_redirect_host(domain: &str) -> Option<()> {
+    let label = domain.strip_suffix(".livehwc4.com")?;
+    (label.len() == 32
+        && label
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    .then_some(())
 }
 
 /// `<四个 0-255 公网样式整数由短横线分隔>.bytefcdnrd.com`，仅单级标签、规范十进制。
@@ -894,6 +910,39 @@ mod tests {
     }
 
     #[test]
+    fn douyu_hwa_allows_only_matching_first_flv_redirect() {
+        let from = url("https://hwa.douyucdn2.cn/live/a.flv");
+        let policy = Policy::new("douyu", &from, false).unwrap();
+        let host = format!("{}.livehwc4.com", "0abc".repeat(8));
+        let path = "/hwa.douyucdn2.cn/live/a.flv";
+        let to = url(&format!("https://{host}{path}"));
+        assert_eq!(policy.validate_redirect(&from, &to, 302, true), Ok(true));
+        assert!(policy.allows_redirect_tunnel(&url(&format!("https://{host}/"))));
+        assert!(policy.validate_url(&to).is_err());
+        assert!(policy.validate_redirect(&from, &to, 302, false).is_err());
+        assert!(policy.validate_redirect(&from, &to, 301, true).is_err());
+        assert!(policy.validate_redirect(&to, &to, 302, true).is_err());
+        assert!(Policy::new("huya", &from, false)
+            .unwrap()
+            .validate_redirect(&from, &to, 302, true)
+            .is_err());
+        for wrong in [
+            format!("https://{host}/live/a.flv"),
+            format!("https://{host}/hwa.douyucdn2.cn/live/b.flv"),
+            format!("https://{host}:8443{path}"),
+            format!("http://{host}{path}"),
+            format!("https://x.{host}{path}"),
+            format!("https://{host}.example.org{path}"),
+            format!("https://x{}{}", &host[1..], path),
+            format!("https://{}{}", &host[1..], path),
+        ] {
+            assert!(policy
+                .validate_redirect(&from, &url(&wrong), 302, true)
+                .is_err());
+        }
+    }
+
+    #[test]
     fn raw_flv_redirect_allows_only_exact_public_first_hop_targets() {
         // 斗鱼 huos1a -> bytefcdnrd：同路径、公网样式四段、HTTPS 443 合法。
         let douyu = Policy::new(
@@ -911,6 +960,19 @@ mod tests {
             douyu.validate_redirect(&from, &byte_target, 302, true),
             Ok(true)
         );
+        let alt = url("https://huosa.douyucdn2.cn/live/a.flv");
+        let policy = Policy::new("douyu", &alt, false).unwrap();
+        assert_eq!(
+            policy.validate_redirect(&alt, &byte_target, 302, true),
+            Ok(true)
+        );
+        assert!(policy
+            .validate_redirect(&from, &byte_target, 302, true)
+            .is_err());
+        assert!(policy
+            .validate_redirect(&alt, &byte_target, 302, false)
+            .is_err());
+        assert!(policy.validate_url(&byte_target).is_err());
         assert!(douyu
             .validate_redirect(&from, &byte_target, 301, true)
             .is_err());

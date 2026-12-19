@@ -42,7 +42,8 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, SeekFrom};
@@ -110,18 +111,76 @@ pub(crate) enum Decision {
     Unknown,
 }
 
+/// 实际 Unknown 的脱敏原因短码（271 §3.3）：只含稳定分类，不含路径或工具输出。
+pub(crate) mod reasons {
+    pub(crate) const TOOL_FAILED: &str = "tool_failed";
+    pub(crate) const MISSING_TRACK: &str = "missing_track";
+    pub(crate) const NO_COMPARABLE_RANGE: &str = "no_comparable_range";
+    pub(crate) const CODEC_MISMATCH: &str = "codec_mismatch";
+    pub(crate) const OFFSET_OR_AMBIGUOUS: &str = "offset_or_ambiguous";
+    pub(crate) const TOTAL_TIMEOUT: &str = "total_timeout";
+}
+
+/// 一次边界检查的详细结果：保留原 `Decision`，附带 Unknown 原因与耗时。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InspectReport {
+    pub(crate) decision: Decision,
+    pub(crate) unknown_reason: Option<&'static str>,
+    /// 等待 ffprobe 并发槽的累计耗时（毫秒）。
+    pub(crate) queue_ms: i64,
+    /// 本次边界检查总耗时（毫秒，含排队与全部探测）。
+    pub(crate) total_ms: i64,
+}
+
+impl InspectReport {
+    fn unknown(reason: &'static str, queue_ms: i64, total_ms: i64) -> Self {
+        Self {
+            decision: Decision::Unknown,
+            unknown_reason: Some(reason),
+            queue_ms,
+            total_ms,
+        }
+    }
+}
+
+fn elapsed_ms(started: Instant) -> i64 {
+    started.elapsed().as_millis().min(i64::MAX as u128) as i64
+}
+
 /// 检查成品占位路径 `path` 对应的分片：`old_parts` 为按时间升序的保留旧片号，
 /// `new_part` 为本次重建的新片号，`closed` 表示新进程已结束（文件不再增长）。
+#[cfg(test)]
 pub(crate) async fn inspect(
     path: &Path,
     old_parts: &[u32],
     new_part: u32,
     closed: bool,
 ) -> Decision {
+    inspect_detailed(path, old_parts, new_part, closed)
+        .await
+        .decision
+}
+
+/// 与 [`inspect`] 同一判定逻辑，额外返回实际 Unknown 的脱敏原因与排队/总耗时。
+pub(crate) async fn inspect_detailed(
+    path: &Path,
+    old_parts: &[u32],
+    new_part: u32,
+    closed: bool,
+) -> InspectReport {
+    let started = Instant::now();
+    let metrics = ProbeMetrics::default();
     let Some(probe) = crate::ffmpeg::probe_binary_async().await else {
-        return Decision::Unknown;
+        return InspectReport::unknown(reasons::TOOL_FAILED, 0, elapsed_ms(started));
     };
-    inspect_with_probe(path, old_parts, new_part, closed, &probe).await
+    let (decision, unknown_reason) =
+        inspect_with_probe(path, old_parts, new_part, closed, &probe, &metrics).await;
+    InspectReport {
+        decision,
+        unknown_reason,
+        queue_ms: metrics.queue_ms(),
+        total_ms: elapsed_ms(started),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -546,21 +605,91 @@ fn validate_duplicate(old: &OldWindow, new: &NewTracks, pv: usize, pa: usize) ->
     a0.abs_diff(*v0) <= MAX_AUDIO_SHIFT_US as u64
 }
 
+#[cfg(test)]
 fn classify(old: &OldWindow, new: &NewTracks, closed: bool) -> Analysis {
+    classify_with_reason(old, new, closed).0
+}
+
+fn old_contains_track(old: &[WindowPacket], new: &[Packet], old_full: bool) -> bool {
+    if new.is_empty() {
+        return false;
+    }
+    let positions = occurrences(old, new);
+    if positions.is_empty() {
+        return false;
+    }
+    // 旧窗口头部被截断时，只能从窗口首包对齐的位置可能还有窗口外同内容，
+    // 闭合规则会永久拒绝该位置，不能据此改成无限等待。
+    old_full || positions.iter().any(|&pos| pos > 0)
+}
+
+/// 新片仍在写入且未被 15 秒窗口截断时，ffprobe 可能把文件末尾尚未写完的最后一个包
+/// 也输出并计入哈希。去掉任一轨或两轨最后 1 个包后，若两轨都可能完整落在旧窗口内，
+/// 当前前缀就不能作为确定结论（Unknown/Fresh 或仅凭半包判 Partial），需要等更多字节
+/// 或进程关闭后再按完整规则复核。去尾后为空的轨道不计为完整包含证据。
+fn tail_packet_may_be_incomplete_contained(old: &OldWindow, new: &NewTracks) -> bool {
+    if new.truncated || new.video.is_empty() || new.audio.is_empty() {
+        return false;
+    }
+    let nv = &new.video;
+    let na = &new.audio;
+    let video_full = nv.as_slice();
+    let audio_full = na.as_slice();
+    let video_trimmed = (nv.len() > 1).then(|| &nv[..nv.len() - 1]);
+    let audio_trimmed = (na.len() > 1).then(|| &na[..na.len() - 1]);
+    let mut candidates: [Option<(&[Packet], &[Packet])>; 3] = [None; 3];
+    if let Some(video) = video_trimmed {
+        candidates[0] = Some((video, audio_full));
+    }
+    if let Some(audio) = audio_trimmed {
+        candidates[1] = Some((video_full, audio));
+    }
+    if let (Some(video), Some(audio)) = (video_trimmed, audio_trimmed) {
+        candidates[2] = Some((video, audio));
+    }
+    candidates.into_iter().flatten().any(|(video, audio)| {
+        old_contains_track(&old.video, video, old.full)
+            && old_contains_track(&old.audio, audio, old.full)
+    })
+}
+
+fn classify_with_reason(
+    old: &OldWindow,
+    new: &NewTracks,
+    closed: bool,
+) -> (Analysis, Option<&'static str>) {
     if old.video.is_empty() || old.audio.is_empty() {
-        return Analysis::Unknown;
+        return (Analysis::Unknown, Some(reasons::MISSING_TRACK));
     }
     if new.video.is_empty() || new.audio.is_empty() {
         return if closed {
-            Analysis::Unknown
+            (Analysis::Unknown, Some(reasons::MISSING_TRACK))
         } else {
-            Analysis::Pending
+            (Analysis::Pending, None)
         };
     }
     // 新段必须从可独立解码的关键帧开始，否则不能把重放前缀留在新段。
     if !new.video[0].key {
-        return Analysis::Unknown;
+        return (Analysis::Unknown, Some(reasons::OFFSET_OR_AMBIGUOUS));
     }
+    let result = classify_nonempty_tracks(old, new, closed);
+    if !closed
+        && matches!(
+            &result.0,
+            Analysis::Unknown | Analysis::Fresh | Analysis::Partial(_)
+        )
+        && tail_packet_may_be_incomplete_contained(old, new)
+    {
+        return (Analysis::Pending, None);
+    }
+    result
+}
+
+fn classify_nonempty_tracks(
+    old: &OldWindow,
+    new: &NewTracks,
+    closed: bool,
+) -> (Analysis, Option<&'static str>) {
     let ov = &old.video;
     let oa = &old.audio;
     let nv = &new.video;
@@ -584,43 +713,43 @@ fn classify(old: &OldWindow, new: &NewTracks, closed: bool) -> Analysis {
     if closed {
         if partial_v && partial_a && (new_content_v || new_content_a) {
             return match validate_partial(old, new, lv, la, &sv, &sa) {
-                Ok(plan) => Analysis::Partial(plan),
-                Err(_) => Analysis::Unknown,
+                Ok(plan) => (Analysis::Partial(plan), None),
+                Err(_) => (Analysis::Unknown, Some(reasons::OFFSET_OR_AMBIGUOUS)),
             };
         }
         if new_content_v || new_content_a {
             // 只有一条轨重放到旧尾，另一条轨不匹配：音画冲突，不能裁剪。
-            return Analysis::Unknown;
+            return (Analysis::Unknown, Some(reasons::OFFSET_OR_AMBIGUOUS));
         }
         if new.truncated {
             // 窗口外还有新包：只有两轨都完全无匹配证据时才能确认是全新内容。
             return if !evidence_v && !evidence_a {
-                Analysis::Fresh
+                (Analysis::Fresh, None)
             } else {
-                Analysis::Unknown
+                (Analysis::Unknown, Some(reasons::NO_COMPARABLE_RANGE))
             };
         }
         let cv = (occ_v.len() == 1).then(|| occ_v[0]);
         let ca = (occ_a.len() == 1).then(|| occ_a[0]);
         if let (Some(pv), Some(pa)) = (cv, ca) {
             return if validate_duplicate(old, new, pv, pa) {
-                Analysis::Duplicate
+                (Analysis::Duplicate, None)
             } else {
-                Analysis::Unknown
+                (Analysis::Unknown, Some(reasons::OFFSET_OR_AMBIGUOUS))
             };
         }
         if evidence_v || evidence_a {
-            return Analysis::Unknown;
+            return (Analysis::Unknown, Some(reasons::OFFSET_OR_AMBIGUOUS));
         }
-        return Analysis::Fresh;
+        return (Analysis::Fresh, None);
     }
 
     // 新进程仍在写：已成立的重放 + 新内容可以立即判 Partial（切点不会随新包增加而改变）。
     if partial_v && partial_a && (new_content_v || new_content_a) {
         return match validate_partial(old, new, lv, la, &sv, &sa) {
-            Ok(plan) => Analysis::Partial(plan),
-            Err(PartialError::Retry) if !new.truncated => Analysis::Pending,
-            Err(_) => Analysis::Unknown,
+            Ok(plan) => (Analysis::Partial(plan), None),
+            Err(PartialError::Retry) if !new.truncated => (Analysis::Pending, None),
+            Err(_) => (Analysis::Unknown, Some(reasons::OFFSET_OR_AMBIGUOUS)),
         };
     }
     if new_content_v || new_content_a {
@@ -631,25 +760,25 @@ fn classify(old: &OldWindow, new: &NewTracks, closed: bool) -> Analysis {
             !occ_v.is_empty()
         };
         return if other_in_progress && !new.truncated {
-            Analysis::Pending
+            (Analysis::Pending, None)
         } else {
-            Analysis::Unknown
+            (Analysis::Unknown, Some(reasons::OFFSET_OR_AMBIGUOUS))
         };
     }
     if evidence_v && evidence_a {
         // 两轨当前都完整落在旧内容/旧尾里，尚无新内容：继续等。
         return if new.truncated {
-            Analysis::Unknown
+            (Analysis::Unknown, Some(reasons::NO_COMPARABLE_RANGE))
         } else {
-            Analysis::Pending
+            (Analysis::Pending, None)
         };
     }
     if evidence_v || evidence_a {
         // 只有一轨还能与旧内容对齐，另一轨已无法继续匹配：冲突。
-        return Analysis::Unknown;
+        return (Analysis::Unknown, Some(reasons::OFFSET_OR_AMBIGUOUS));
     }
     // 两轨当前前缀都不能在任何位置继续匹配旧内容，后续追加也不会改变前缀：确认为新内容。
-    Analysis::Fresh
+    (Analysis::Fresh, None)
 }
 
 // ---------------------------------------------------------------------------
@@ -664,12 +793,55 @@ enum ProbeError {
     Cancelled,
     Output,
     Status,
+    MissingTrack,
+    NoRange,
+    CodecMismatch,
+    OffsetOrAmbiguous,
 }
 
 impl ProbeError {
     /// 新片仍在写入时，输出解析/非零退出可能是半成品导致的暂时现象。
     fn transient_while_growing(self) -> bool {
         matches!(self, ProbeError::Output | ProbeError::Status)
+    }
+}
+
+fn probe_reason(err: ProbeError, deadline: tokio::time::Instant) -> &'static str {
+    match err {
+        ProbeError::Timeout if tokio::time::Instant::now() >= deadline => reasons::TOTAL_TIMEOUT,
+        ProbeError::MissingTrack => reasons::MISSING_TRACK,
+        ProbeError::NoRange => reasons::NO_COMPARABLE_RANGE,
+        ProbeError::CodecMismatch => reasons::CODEC_MISMATCH,
+        ProbeError::OffsetOrAmbiguous => reasons::OFFSET_OR_AMBIGUOUS,
+        ProbeError::Timeout
+        | ProbeError::Spawn
+        | ProbeError::Limit
+        | ProbeError::Cancelled
+        | ProbeError::Output
+        | ProbeError::Status => reasons::TOOL_FAILED,
+    }
+}
+
+fn meta_reason(err: ProbeError, deadline: tokio::time::Instant) -> &'static str {
+    match err {
+        ProbeError::Output => reasons::MISSING_TRACK,
+        other => probe_reason(other, deadline),
+    }
+}
+
+#[derive(Default)]
+struct ProbeMetrics {
+    queue_us: AtomicU64,
+}
+
+impl ProbeMetrics {
+    fn add_queue(&self, wait: Duration) {
+        let us = wait.as_micros().min(u64::MAX as u128) as u64;
+        self.queue_us.fetch_add(us, Ordering::Relaxed);
+    }
+
+    fn queue_ms(&self) -> i64 {
+        (self.queue_us.load(Ordering::Relaxed) / 1_000).min(i64::MAX as u64) as i64
     }
 }
 
@@ -681,6 +853,7 @@ struct ProbeInvocation<'a> {
     deadline: tokio::time::Instant,
     max_bytes: usize,
     max_lines: usize,
+    metrics: &'a ProbeMetrics,
 }
 
 async fn run_probe_lines(
@@ -690,8 +863,10 @@ async fn run_probe_lines(
     if crate::process::probes_stopped() || crate::process::shutting_down() {
         return Err(ProbeError::Cancelled);
     }
-    let _permit = tokio::time::timeout_at(inv.deadline, PROBE_SLOTS.acquire())
-        .await
+    let queue_started = Instant::now();
+    let acquired = tokio::time::timeout_at(inv.deadline, PROBE_SLOTS.acquire()).await;
+    inv.metrics.add_queue(queue_started.elapsed());
+    let _permit = acquired
         .map_err(|_| ProbeError::Timeout)?
         .map_err(|_| ProbeError::Cancelled)?;
 
@@ -794,6 +969,7 @@ async fn run_collect(
     deadline: tokio::time::Instant,
     max_bytes: usize,
     max_lines: usize,
+    metrics: &ProbeMetrics,
 ) -> Result<Vec<u8>, ProbeError> {
     let mut out = Vec::new();
     run_probe_lines(
@@ -804,6 +980,7 @@ async fn run_collect(
             deadline,
             max_bytes,
             max_lines,
+            metrics,
         },
         |line| {
             out.extend_from_slice(line.as_bytes());
@@ -929,6 +1106,7 @@ async fn probe_meta(
     probe: &str,
     file: &Path,
     deadline: tokio::time::Instant,
+    metrics: &ProbeMetrics,
 ) -> Result<Meta, ProbeError> {
     let args = vec![
         os("-v"),
@@ -948,6 +1126,7 @@ async fn probe_meta(
         command_deadline(deadline, META_TIMEOUT),
         512 * 1024,
         4096,
+        metrics,
     )
     .await?;
     parse_meta_json(&bytes).ok_or(ProbeError::Output)
@@ -1127,6 +1306,7 @@ async fn probe_packets(
     stdin_range: Option<(PathBuf, u64, u64)>,
     meta: &Meta,
     deadline: tokio::time::Instant,
+    metrics: &ProbeMetrics,
 ) -> Result<RawTracks, ProbeError> {
     let mut tracks = RawTracks::default();
     let result = run_probe_lines(
@@ -1137,6 +1317,7 @@ async fn probe_packets(
             deadline: command_deadline(deadline, PACKET_TIMEOUT),
             max_bytes: MAX_PROBE_BYTES,
             max_lines: MAX_PROBE_LINES,
+            metrics,
         },
         |line| {
             // 兼容可能出现的 packet 前缀，例如 `packet=stream_index=..`。
@@ -1183,13 +1364,14 @@ async fn probe_old_part_slice(
     meta: &Meta,
     remaining_us: i64,
     deadline: tokio::time::Instant,
+    metrics: &ProbeMetrics,
 ) -> Result<(RawTracks, u64), ProbeError> {
     let len = tokio::fs::metadata(file)
         .await
-        .map_err(|_| ProbeError::Output)?
+        .map_err(|_| ProbeError::NoRange)?
         .len();
     if len < TS_PACKET_BYTES {
-        return Err(ProbeError::Output);
+        return Err(ProbeError::NoRange);
     }
     let usable = len - (len % TS_PACKET_BYTES);
     let mut budget = INITIAL_TAIL_BYTES.min(usable);
@@ -1201,6 +1383,7 @@ async fn probe_old_part_slice(
             Some((file.to_path_buf(), start, usable)),
             meta,
             deadline,
+            metrics,
         )
         .await?;
         let has_both = !raw.video.is_empty() && !raw.audio.is_empty();
@@ -1216,8 +1399,10 @@ async fn probe_old_part_slice(
             // 已经从前向后读完整片：不是预算问题，按真实片长接受。
             return if has_both {
                 Ok((raw, 0))
+            } else if raw.video.is_empty() && raw.audio.is_empty() {
+                Err(ProbeError::NoRange)
             } else {
-                Err(ProbeError::Output)
+                Err(ProbeError::MissingTrack)
             };
         }
         if budget >= MAX_TAIL_BYTES || budget >= usable {
@@ -1356,6 +1541,7 @@ async fn probe_counts(
     probe: &str,
     file: &Path,
     deadline: tokio::time::Instant,
+    metrics: &ProbeMetrics,
 ) -> Result<(u64, u64), ProbeError> {
     let args = vec![
         os("-v"),
@@ -1376,6 +1562,7 @@ async fn probe_counts(
         command_deadline(deadline, COUNT_TIMEOUT),
         512 * 1024,
         4096,
+        metrics,
     )
     .await?;
     parse_counts_json(&bytes).ok_or(ProbeError::Output)
@@ -1396,6 +1583,7 @@ async fn build_old_window(
     old_parts: &[u32],
     meta: &Meta,
     deadline: tokio::time::Instant,
+    metrics: &ProbeMetrics,
 ) -> Result<OldWindow, ProbeError> {
     let mut collected_rev = Vec::new();
     let mut remaining_us = WINDOW_US;
@@ -1409,19 +1597,26 @@ async fn build_old_window(
         idx -= 1;
         let part_num = old_parts[idx];
         let file = part_path(path, part_num);
-        let part_meta = probe_meta(probe, &file, deadline).await?;
+        let part_meta = match probe_meta(probe, &file, deadline, metrics).await {
+            Ok(meta) => meta,
+            Err(ProbeError::Output) => return Err(ProbeError::MissingTrack),
+            Err(err) => return Err(err),
+        };
         if part_meta.params != meta.params {
-            return Err(ProbeError::Output);
+            return Err(ProbeError::CodecMismatch);
         }
         let (raw, slice_start) =
-            probe_old_part_slice(probe, &file, &part_meta, remaining_us, deadline).await?;
+            probe_old_part_slice(probe, &file, &part_meta, remaining_us, deadline, metrics).await?;
         let (video, audio, trimmed, coverage_us) = trim_old_tail(raw, slice_start, remaining_us);
-        if video.is_empty()
-            || audio.is_empty()
-            || !validate_monotonic(&video, true)
-            || !validate_monotonic(&audio, false)
-        {
-            return Err(ProbeError::Output);
+        if video.is_empty() || audio.is_empty() {
+            return if video.is_empty() && audio.is_empty() {
+                Err(ProbeError::NoRange)
+            } else {
+                Err(ProbeError::MissingTrack)
+            };
+        }
+        if !validate_monotonic(&video, true) || !validate_monotonic(&audio, false) {
+            return Err(ProbeError::OffsetOrAmbiguous);
         }
         collected_rev.push((part_num, video, audio));
         if trimmed {
@@ -1441,7 +1636,7 @@ async fn build_old_window(
         full = false;
     }
     if collected_rev.is_empty() {
-        return Err(ProbeError::Output);
+        return Err(ProbeError::NoRange);
     }
     collected_rev.reverse();
     let parts: Vec<u32> = collected_rev.iter().map(|(part, ..)| *part).collect();
@@ -1459,7 +1654,11 @@ async fn build_old_window(
         );
     }
     if video.is_empty() || audio.is_empty() {
-        return Err(ProbeError::Output);
+        return if video.is_empty() && audio.is_empty() {
+            Err(ProbeError::NoRange)
+        } else {
+            Err(ProbeError::MissingTrack)
+        };
     }
     Ok(OldWindow {
         parts,
@@ -1481,18 +1680,27 @@ fn has_later_part(path: &Path, new_part: u32) -> Option<bool> {
     )
 }
 
+fn decided(decision: Decision) -> (Decision, Option<&'static str>) {
+    (decision, None)
+}
+
+fn unknown(reason: &'static str) -> (Decision, Option<&'static str>) {
+    (Decision::Unknown, Some(reason))
+}
+
 async fn inspect_with_probe(
     path: &Path,
     old_parts: &[u32],
     new_part: u32,
     closed: bool,
     probe: &str,
-) -> Decision {
+    metrics: &ProbeMetrics,
+) -> (Decision, Option<&'static str>) {
     if old_parts.is_empty()
         || old_parts.contains(&new_part)
         || !old_parts.windows(2).all(|pair| pair[0] < pair[1])
     {
-        return Decision::Unknown;
+        return unknown(reasons::NO_COMPARABLE_RANGE);
     }
     let deadline = tokio::time::Instant::now() + TOTAL_TIMEOUT;
     let new_file = part_path(path, new_part);
@@ -1501,88 +1709,94 @@ async fn inspect_with_probe(
         Ok(meta) if meta.len() > 0 => {}
         Ok(_) => {
             return if closed {
-                Decision::Unknown
+                unknown(reasons::NO_COMPARABLE_RANGE)
             } else {
-                Decision::Pending
+                decided(Decision::Pending)
             }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return if closed {
-                Decision::Unknown
+                unknown(reasons::NO_COMPARABLE_RANGE)
             } else {
-                Decision::Pending
+                decided(Decision::Pending)
             };
         }
-        Err(_) => return Decision::Unknown,
+        Err(_) => return unknown(reasons::NO_COMPARABLE_RANGE),
     }
 
-    let new_meta = match probe_meta(probe, &new_file, deadline).await {
+    let new_meta = match probe_meta(probe, &new_file, deadline, metrics).await {
         Ok(meta) => meta,
-        Err(err) if !closed && err.transient_while_growing() => return Decision::Pending,
-        Err(_) => return Decision::Unknown,
+        Err(err) if !closed && err.transient_while_growing() => return decided(Decision::Pending),
+        Err(err) => return unknown(meta_reason(err, deadline)),
     };
-    let raw_new = match probe_packets(probe, Some(&new_file), None, &new_meta, deadline).await {
+    let raw_new = match probe_packets(probe, Some(&new_file), None, &new_meta, deadline, metrics)
+        .await
+    {
         Ok(raw) => raw,
-        Err(err) if !closed && err.transient_while_growing() => return Decision::Pending,
-        Err(_) => return Decision::Unknown,
+        Err(err) if !closed && err.transient_while_growing() => return decided(Decision::Pending),
+        Err(err) => return unknown(probe_reason(err, deadline)),
     };
     let new_tracks = trim_new_head(raw_new);
     if new_tracks.video.is_empty() || new_tracks.audio.is_empty() {
         return if closed {
-            Decision::Unknown
+            unknown(reasons::MISSING_TRACK)
         } else {
-            Decision::Pending
+            decided(Decision::Pending)
         };
     }
     if !validate_monotonic(&new_tracks.video, true) || !validate_monotonic(&new_tracks.audio, false)
     {
-        return Decision::Unknown;
+        return unknown(reasons::OFFSET_OR_AMBIGUOUS);
     }
 
-    let old = match build_old_window(probe, path, old_parts, &new_meta, deadline).await {
+    let old = match build_old_window(probe, path, old_parts, &new_meta, deadline, metrics).await {
         Ok(old) => old,
-        Err(_) => return Decision::Unknown,
+        Err(err) => return unknown(probe_reason(err, deadline)),
     };
 
-    let analysis = classify(&old, &new_tracks, closed);
+    let (analysis, unknown_reason) = classify_with_reason(&old, &new_tracks, closed);
     match analysis {
         Analysis::Partial(plan) => {
             let old_file = part_path(path, plan.old_part);
-            let (total_video, total_audio) = match probe_counts(probe, &old_file, deadline).await {
-                Ok(counts) => counts,
-                Err(_) => return Decision::Unknown,
-            };
+            let (total_video, total_audio) =
+                match probe_counts(probe, &old_file, deadline, metrics).await {
+                    Ok(counts) => counts,
+                    Err(err) => return unknown(probe_reason(err, deadline)),
+                };
             if plan.dropped_video > total_video || plan.dropped_audio > total_audio {
-                return Decision::Unknown;
+                return unknown(reasons::OFFSET_OR_AMBIGUOUS);
             }
             let keep_video = total_video - plan.dropped_video;
             let keep_audio = total_audio - plan.dropped_audio;
             // 合并端把 keep 任一为 0 的旧片整片跳过：只有两轨都保留 0 个包（切点在片首）
             // 才等价；只有一轨为 0 时单一切点模型无法安全表达，交给调用方保留原样。
             if (keep_video == 0) != (keep_audio == 0) {
-                return Decision::Unknown;
+                return unknown(reasons::OFFSET_OR_AMBIGUOUS);
             }
-            Decision::Partial(Cut {
-                old_part: plan.old_part,
-                keep_video,
-                keep_audio,
-                new_part,
-                audio_shift_us: plan.audio_shift_us,
-                overlap_ms: plan.overlap_ms,
-                video_offset_us: plan.video_offset_us,
-            })
+            (
+                Decision::Partial(Cut {
+                    old_part: plan.old_part,
+                    keep_video,
+                    keep_audio,
+                    new_part,
+                    audio_shift_us: plan.audio_shift_us,
+                    overlap_ms: plan.overlap_ms,
+                    video_offset_us: plan.video_offset_us,
+                }),
+                None,
+            )
         }
         Analysis::Duplicate => {
             // 新进程若已轮转到后继普通分片，调用方会按范围跳过整个区间；
             // 只确认了当前分片重复，不能据此吞掉未检查的后继分片。
             match has_later_part(path, new_part) {
-                Some(false) => Decision::Duplicate,
-                _ => Decision::Unknown,
+                Some(false) => decided(Decision::Duplicate),
+                _ => unknown(reasons::NO_COMPARABLE_RANGE),
             }
         }
-        Analysis::Fresh => Decision::Fresh,
-        Analysis::Pending => Decision::Pending,
-        Analysis::Unknown => Decision::Unknown,
+        Analysis::Fresh => decided(Decision::Fresh),
+        Analysis::Pending => decided(Decision::Pending),
+        Analysis::Unknown => unknown(unknown_reason.unwrap_or(reasons::OFFSET_OR_AMBIGUOUS)),
     }
 }
 
@@ -2284,15 +2498,16 @@ mod tests {
 
     #[test]
     fn repeated_or_static_content_is_rejected_as_ambiguous() {
-        // 周期序列：旧 = 1,2,1,2,1,2，新 = 1,2,1,2,1,2,9；最长后缀匹配有多个 border。
+        // 周期序列：旧 = 1,2,1,2,1,2，新 = 1,2,1,2,1,2,9,10；最长后缀匹配有多个 border。
         let mut ov = video(&[1, 2, 1, 2, 1, 2], T0, VSTEP);
         mark_keys(&mut ov, &[0, 2, 4]);
         let oa = audio(&range(101, 6), T0, ASTEP);
         let old = old_window(&[(0, ov, oa)], true);
-        let mut nv = video(&[1, 2, 1, 2, 1, 2, 9], T0, VSTEP);
+        let mut nv = video(&[1, 2, 1, 2, 1, 2, 9, 10], T0, VSTEP);
         nv[0].key = true;
-        let na = audio(&[101, 102, 103, 104, 105, 106, 107], T0, ASTEP);
+        let na = audio(&[101, 102, 103, 104, 105, 106, 107, 108], T0, ASTEP);
         let new = new_tracks(nv, na, false);
+        // 保留完整的新增包：去掉最后一个不稳定尾包后仍有真实新内容，不能只靠半包判定。
         assert_eq!(classify(&old, &new, true), Analysis::Unknown);
         assert_eq!(classify(&old, &new, false), Analysis::Unknown);
 
@@ -2588,5 +2803,448 @@ mod tests {
             pkt(2, Some(MAX_DTS_GAP_US + 1), None, false),
         ];
         assert!(!validate_monotonic(&gap, true));
+    }
+
+    /// 271 §2.2 的 B 站/斗鱼接缝包数回归夹具：旧片末尾是第一份重放内容，新片开头
+    /// 直接相邻重放同一段（压缩包相同），随后接真正的新内容。
+    struct ReplayFixture {
+        old: OldWindow,
+        partial_new: NewTracks,
+        duplicate_new: NewTracks,
+    }
+
+    fn replay_fixture(
+        old_part: u32,
+        (old_prefix_video, old_prefix_audio): (usize, usize),
+        (replay_video, replay_audio): (usize, usize),
+        (old_video_start_us, new_video_start_us): (i64, i64),
+        (old_audio_start_us, new_audio_start_us): (i64, i64),
+    ) -> ReplayFixture {
+        const V_STEP_US: i64 = 16_667;
+        const A_STEP_US: i64 = 21_333;
+        const NEW_PACKETS: usize = 6;
+        let mut old_v = Vec::with_capacity(old_prefix_video + replay_video);
+        for i in 0..old_prefix_video {
+            let dts = old_video_start_us - (old_prefix_video - i) as i64 * V_STEP_US;
+            old_v.push(pkt((i + 1) as u64, Some(dts), Some(V_STEP_US), i == 0));
+        }
+        for i in 0..replay_video {
+            let dts = old_video_start_us + i as i64 * V_STEP_US;
+            old_v.push(pkt(1_000 + i as u64, Some(dts), Some(V_STEP_US), i == 0));
+        }
+        let mut old_a = Vec::with_capacity(old_prefix_audio + replay_audio);
+        for i in 0..old_prefix_audio {
+            let dts = old_audio_start_us - (old_prefix_audio - i) as i64 * A_STEP_US;
+            old_a.push(pkt(50_000 + i as u64, Some(dts), Some(A_STEP_US), false));
+        }
+        for i in 0..replay_audio {
+            let dts = old_audio_start_us + i as i64 * A_STEP_US;
+            old_a.push(pkt(20_000 + i as u64, Some(dts), Some(A_STEP_US), false));
+        }
+
+        let mut new_v = Vec::with_capacity(replay_video + NEW_PACKETS);
+        for i in 0..replay_video {
+            let dts = new_video_start_us + i as i64 * V_STEP_US;
+            new_v.push(pkt(1_000 + i as u64, Some(dts), Some(V_STEP_US), i == 0));
+        }
+        for i in 0..NEW_PACKETS {
+            let dts = new_video_start_us + (replay_video + i) as i64 * V_STEP_US;
+            new_v.push(pkt(90_000 + i as u64, Some(dts), Some(V_STEP_US), false));
+        }
+        let mut new_a = Vec::with_capacity(replay_audio + NEW_PACKETS);
+        for i in 0..replay_audio {
+            let dts = new_audio_start_us + i as i64 * A_STEP_US;
+            new_a.push(pkt(20_000 + i as u64, Some(dts), Some(A_STEP_US), false));
+        }
+        for i in 0..NEW_PACKETS {
+            let dts = new_audio_start_us + (replay_audio + i) as i64 * A_STEP_US;
+            new_a.push(pkt(95_000 + i as u64, Some(dts), Some(A_STEP_US), false));
+        }
+        let duplicate_new = new_tracks(
+            new_v[..replay_video].to_vec(),
+            new_a[..replay_audio].to_vec(),
+            false,
+        );
+        let partial_new = new_tracks(new_v, new_a, false);
+        ReplayFixture {
+            old: old_window(&[(old_part, old_v, old_a)], true),
+            partial_new,
+            duplicate_new,
+        }
+    }
+
+    #[test]
+    fn bilibili_269_adjacent_replay_uses_packet_counts_and_dual_track_offsets() {
+        // 271 §2.2：重复视频包 200、音频包 157；两次视频起点 DTS 237000/240450ms，
+        // 音频起点差 3449~3450ms，不能直接用 3450ms 起点间隔裁剪。
+        let fixture = replay_fixture(
+            7,
+            (24, 24),
+            (200, 157),
+            (237_000_000, 240_450_000),
+            (237_000_000, 240_449_000),
+        );
+        let grew = classify(&fixture.old, &fixture.partial_new, false);
+        let closed = classify(&fixture.old, &fixture.partial_new, true);
+        assert_eq!(grew, closed, "已确认重叠后有新增时，闭合与增长判定一致");
+        let Analysis::Partial(plan) = closed else {
+            panic!("B 站相邻重放 + 新内容应判 Partial");
+        };
+        assert_eq!(plan.old_part, 7);
+        assert_eq!(
+            (plan.dropped_video, plan.dropped_audio),
+            (200, 157),
+            "必须按各轨实际重复包数裁剪，不能只看视频或只看起点间隔"
+        );
+        assert_eq!(plan.video_offset_us, -3_450_000);
+        assert_eq!(
+            plan.audio_shift_us, 1_000,
+            "视频/音频分别锚定后，音频 3449ms 与视频 3450ms 的 1ms 差应保留为音画修正"
+        );
+        assert_eq!(plan.overlap_ms, 3_333);
+        assert_ne!(
+            plan.overlap_ms, 3_450,
+            "重叠时长由匹配包边界和新视频 DTS 算出，不是两次起点的 3450ms 间隔"
+        );
+
+        // 相邻重放整段就是旧内容时，未退出只能等待；退出确认后按整段重复跳过。
+        assert_eq!(
+            classify(&fixture.old, &fixture.duplicate_new, false),
+            Analysis::Pending
+        );
+        assert_eq!(
+            classify(&fixture.old, &fixture.duplicate_new, true),
+            Analysis::Duplicate
+        );
+    }
+
+    #[test]
+    fn douyu_269_adjacent_replay_uses_packet_counts_and_dual_track_offsets() {
+        // 271 §2.2：重复视频包 345、音频包 270；视频两次起点 DTS 233334/239143ms，
+        // 音频 233342/239151ms，两轨包时间差均 5809ms。
+        let fixture = replay_fixture(
+            11,
+            (30, 30),
+            (345, 270),
+            (233_334_000, 239_143_000),
+            (233_342_000, 239_151_000),
+        );
+        let Analysis::Partial(plan) = classify(&fixture.old, &fixture.partial_new, true) else {
+            panic!("斗鱼相邻重放 + 新内容应判 Partial");
+        };
+        assert_eq!(plan.old_part, 11);
+        assert_eq!(
+            (plan.dropped_video, plan.dropped_audio),
+            (345, 270),
+            "斗鱼两轨重复包边界不同，必须分别裁剪"
+        );
+        assert_eq!(plan.video_offset_us, -5_809_000);
+        assert_eq!(plan.audio_shift_us, 0);
+        assert_eq!(plan.overlap_ms, 5_750);
+        assert_ne!(
+            plan.overlap_ms, 5_809,
+            "不能直接按 5809ms 起点差裁剪；重叠长度来自匹配包时长"
+        );
+        assert_eq!(
+            classify(&fixture.old, &fixture.duplicate_new, false),
+            Analysis::Pending
+        );
+        assert_eq!(
+            classify(&fixture.old, &fixture.duplicate_new, true),
+            Analysis::Duplicate
+        );
+    }
+
+    #[test]
+    fn no_overlap_and_single_track_replay_never_trim() {
+        let fixture = replay_fixture(
+            7,
+            (24, 24),
+            (200, 157),
+            (237_000_000, 240_450_000),
+            (237_000_000, 240_449_000),
+        );
+        // 与 B 站样本相同的 DTS 起点关系，但压缩包内容完全不同：无重叠负例应判 Fresh。
+        let fresh_v = video(&range(80_000, 12), 240_450_000, 16_667);
+        let fresh_a = audio(&range(85_000, 12), 240_449_000, 21_333);
+        let unrelated = new_tracks(fresh_v, fresh_a, false);
+        assert_eq!(classify(&fixture.old, &unrelated, false), Analysis::Fresh);
+        assert_eq!(classify(&fixture.old, &unrelated, true), Analysis::Fresh);
+
+        // 只有音频轨恰好重放旧尾且出现新内容，视频轨全新：证据不足，保守 Unknown 不裁剪。
+        let mut video_fresh = video(&range(80_000, 12), 240_450_000, 16_667);
+        video_fresh[0].key = true;
+        let mut audio_replay = fixture.duplicate_new.audio.clone();
+        audio_replay.extend(audio(&range(95_000, 4), 243_000_000, 21_333));
+        let single_track = new_tracks(video_fresh, audio_replay, false);
+        assert_eq!(
+            classify(&fixture.old, &single_track, false),
+            Analysis::Unknown
+        );
+        assert_eq!(
+            classify(&fixture.old, &single_track, true),
+            Analysis::Unknown
+        );
+    }
+
+    #[test]
+    fn unknown_reasons_and_timing_metrics_are_specific_and_sanitized() {
+        let future = tokio::time::Instant::now() + Duration::from_secs(7);
+        let past = tokio::time::Instant::now() - Duration::from_millis(1);
+        for err in [
+            ProbeError::Spawn,
+            ProbeError::Limit,
+            ProbeError::Cancelled,
+            ProbeError::Output,
+            ProbeError::Status,
+        ] {
+            assert_eq!(probe_reason(err, future), reasons::TOOL_FAILED);
+        }
+        assert_eq!(
+            probe_reason(ProbeError::Timeout, future),
+            reasons::TOOL_FAILED
+        );
+        assert_eq!(
+            probe_reason(ProbeError::Timeout, past),
+            reasons::TOTAL_TIMEOUT
+        );
+        assert_eq!(
+            probe_reason(ProbeError::MissingTrack, future),
+            reasons::MISSING_TRACK
+        );
+        assert_eq!(
+            probe_reason(ProbeError::NoRange, future),
+            reasons::NO_COMPARABLE_RANGE
+        );
+        assert_eq!(
+            probe_reason(ProbeError::CodecMismatch, future),
+            reasons::CODEC_MISMATCH
+        );
+        assert_eq!(
+            probe_reason(ProbeError::OffsetOrAmbiguous, future),
+            reasons::OFFSET_OR_AMBIGUOUS
+        );
+        assert_eq!(
+            meta_reason(ProbeError::Output, future),
+            reasons::MISSING_TRACK
+        );
+
+        let metrics = ProbeMetrics::default();
+        metrics.add_queue(Duration::from_millis(12));
+        metrics.add_queue(Duration::from_micros(1_500));
+        assert_eq!(metrics.queue_ms(), 13);
+        let report = InspectReport::unknown(reasons::TOOL_FAILED, 5, 42);
+        assert_eq!(report.decision, Decision::Unknown);
+        assert_eq!(report.unknown_reason, Some("tool_failed"));
+        assert_eq!((report.queue_ms, report.total_ms), (5, 42));
+    }
+
+    #[tokio::test]
+    async fn inspect_reports_specific_unknown_reasons_without_changing_decisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("live.flv");
+        let metrics = ProbeMetrics::default();
+
+        // 无旧片/新片缺失属于缺少可比较范围；增长中仍为 Pending，不报 Unknown。
+        let (decision, reason) =
+            inspect_with_probe(&source, &[], 1, true, "unused", &metrics).await;
+        assert_eq!(
+            (decision, reason),
+            (Decision::Unknown, Some(reasons::NO_COMPARABLE_RANGE))
+        );
+        let (decision, reason) =
+            inspect_with_probe(&source, &[0], 1, false, "unused", &metrics).await;
+        assert_eq!((decision, reason), (Decision::Pending, None));
+        let (decision, reason) =
+            inspect_with_probe(&source, &[0], 1, true, "unused", &metrics).await;
+        assert_eq!(
+            (decision, reason),
+            (Decision::Unknown, Some(reasons::NO_COMPARABLE_RANGE))
+        );
+
+        // 真实工具启动失败归为 tool_failed，而不是笼统 Unknown。
+        std::fs::write(part_path(&source, 1), vec![0u8; TS_PACKET_BYTES as usize]).unwrap();
+        let (decision, reason) = inspect_with_probe(
+            &source,
+            &[0],
+            1,
+            true,
+            "/nonexistent/omnirec-ffprobe",
+            &metrics,
+        )
+        .await;
+        assert_eq!(decision, Decision::Unknown);
+        assert_eq!(reason, Some(reasons::TOOL_FAILED));
+
+        // 纯算法判定原因：缺轨、偏移/匹配冲突，不改原有 Analysis 结论。
+        let empty_old = old_window(&[(0, Vec::new(), Vec::new())], true);
+        let empty_new = new_tracks(Vec::new(), Vec::new(), false);
+        assert_eq!(
+            classify_with_reason(&empty_old, &empty_new, true),
+            (Analysis::Unknown, Some(reasons::MISSING_TRACK))
+        );
+
+        let (old, mut new, _) = basic_partial_fixture();
+        new.audio.clear();
+        assert_eq!(
+            classify_with_reason(&old, &new, true),
+            (Analysis::Unknown, Some(reasons::MISSING_TRACK))
+        );
+        assert_eq!(
+            classify_with_reason(&old, &new, false),
+            (Analysis::Pending, None)
+        );
+
+        let (old, mut bad_timing, _) = basic_partial_fixture();
+        for (i, packet) in bad_timing.video.iter_mut().enumerate() {
+            if i == 4 {
+                packet.dts_us = packet.dts_us.map(|dts| dts + 50_000);
+            }
+        }
+        assert_eq!(
+            classify_with_reason(&old, &bad_timing, true),
+            (Analysis::Unknown, Some(reasons::OFFSET_OR_AMBIGUOUS))
+        );
+    }
+
+    #[test]
+    fn growing_incomplete_ts_tail_waits_and_closed_keeps_original_rules() {
+        // 复现抖音 HLS 续录：旧尾完整重复视频 240 包、音频 188 包；新片写到一半时
+        // 视频 229 包（前 228 匹配、最后 1 包是半包），音频 176 包全部匹配。
+        let fixture = replay_fixture(
+            7,
+            (24, 24),
+            (240, 188),
+            (237_000_000, 240_450_000),
+            (237_000_000, 240_449_000),
+        );
+        let tail_video = &fixture.duplicate_new.video;
+        let tail_audio = &fixture.duplicate_new.audio;
+
+        let video_half = new_tracks(
+            tail_video[..228]
+                .iter()
+                .copied()
+                .chain([pkt(
+                    99_999,
+                    Some(240_450_000 + 228 * 16_667),
+                    Some(16_667),
+                    false,
+                )])
+                .collect(),
+            tail_audio[..176].to_vec(),
+            false,
+        );
+        let audio_half = new_tracks(
+            tail_video[..228].to_vec(),
+            tail_audio[..187]
+                .iter()
+                .copied()
+                .chain([pkt(
+                    99_998,
+                    Some(240_449_000 + 187 * 21_333),
+                    Some(21_333),
+                    false,
+                )])
+                .collect(),
+            false,
+        );
+        let both_half = new_tracks(video_half.video.clone(), audio_half.audio.clone(), false);
+
+        // 任一轨或两轨半包：去掉尾包后两轨都仍可能完整包含在旧窗口，写入中必须等待。
+        for stage in [&video_half, &audio_half, &both_half] {
+            assert_eq!(
+                classify_with_reason(&fixture.old, stage, false),
+                (Analysis::Pending, None),
+                "生长中的不稳定尾包不能提前确定为 Unknown/Fresh/Partial"
+            );
+        }
+        // 窗口已截断时不再把最后一个包当作文件尾半包。
+        let truncated = NewTracks {
+            video: video_half.video.clone(),
+            audio: video_half.audio.clone(),
+            truncated: true,
+        };
+        assert_eq!(
+            classify(&fixture.old, &truncated, false),
+            Analysis::Unknown,
+            "检测窗口截断后沿用原判定"
+        );
+        // 旧窗口头部被截断但匹配位置不在窗口首包时，仍属于生长中的尾包不确定。
+        let mut old_window_head_trimmed = fixture.old.clone();
+        old_window_head_trimmed.full = false;
+        assert_eq!(
+            classify_with_reason(&old_window_head_trimmed, &video_half, false),
+            (Analysis::Pending, None)
+        );
+
+        // 关闭后完整按原规则：只有单轨有旧内容证据仍是 Unknown，两轨都没证据是 Fresh。
+        assert_eq!(
+            classify_with_reason(&fixture.old, &video_half, true),
+            (Analysis::Unknown, Some(reasons::OFFSET_OR_AMBIGUOUS))
+        );
+        assert_eq!(classify(&fixture.old, &audio_half, true), Analysis::Unknown);
+        assert_eq!(classify(&fixture.old, &both_half, true), Analysis::Fresh);
+
+        // 两轨完整并出现真实新增后，现有算法直接正确判 Partial，不受修复影响。
+        let grew = classify(&fixture.old, &fixture.partial_new, false);
+        let closed = classify(&fixture.old, &fixture.partial_new, true);
+        assert_eq!(grew, closed);
+        let Analysis::Partial(plan) = closed else {
+            panic!("完整重复 + 新增应判 Partial");
+        };
+        assert_eq!(plan.old_part, 7);
+        assert_eq!((plan.dropped_video, plan.dropped_audio), (240, 188));
+    }
+
+    #[test]
+    fn growing_partial_from_unstable_new_tail_waits_instead_of_trimming() {
+        // 新片前缀正好是旧尾后缀，最后一个包若被 ffprobe 当新增会误判 Partial。
+        let mut old_v = video(&range(1, 10), T0, VSTEP);
+        mark_keys(&mut old_v, &[0, 4]);
+        let old_a = audio(&range(101, 10), T0, ASTEP);
+        let old = old_window(&[(0, old_v, old_a)], true);
+
+        let mut nv = video(&range(5, 6), T0, VSTEP);
+        nv.push(pkt(99, Some(T0 + 6 * VSTEP), Some(VSTEP), false));
+        let na = audio(&range(105, 6), T0, ASTEP);
+        let new = new_tracks(nv, na, false);
+
+        assert_eq!(
+            classify(&old, &new, false),
+            Analysis::Pending,
+            "尾包未确认前不能把半包当成唯一新增直接裁剪"
+        );
+        let Analysis::Partial(plan) = classify(&old, &new, true) else {
+            panic!("关闭后仍按原规则处理完整数据");
+        };
+        assert_eq!(
+            (plan.dropped_video, plan.dropped_audio),
+            (6, 6),
+            "关闭后不按缺少尾包的结果裁剪"
+        );
+    }
+
+    #[test]
+    fn growing_single_track_conflict_and_no_overlap_do_not_wait() {
+        let (old, _, _) = basic_partial_fixture();
+        // 视频仍在旧窗口里，音频是完整无关的新内容：单轨冲突不能无限 Pending。
+        let video_in_old = video(&range(6, 4), T0, VSTEP);
+        let fresh_audio = audio(&range(500, 4), T0, ASTEP);
+        let single_conflict = new_tracks(video_in_old, fresh_audio, false);
+        assert_eq!(classify(&old, &single_conflict, false), Analysis::Unknown);
+
+        let fresh_video = video(&range(500, 4), T0, VSTEP);
+        let audio_in_old = audio(&range(105, 4), T0, ASTEP);
+        let other_conflict = new_tracks(fresh_video, audio_in_old, false);
+        assert_eq!(classify(&old, &other_conflict, false), Analysis::Unknown);
+
+        // 两轨都是无重叠新内容：去掉尾包后也不在旧窗口内，仍应立即判 Fresh。
+        let fresh = new_tracks(
+            video(&range(500, 3), T0, VSTEP),
+            audio(&range(700, 3), T0, ASTEP),
+            false,
+        );
+        assert_eq!(classify(&old, &fresh, false), Analysis::Fresh);
     }
 }

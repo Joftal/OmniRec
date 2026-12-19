@@ -33,6 +33,13 @@ import {
   requestDocumentFullscreen,
 } from "../../lib/fullscreenCompat";
 import { formatDroppedFrames, type PlayerStats } from "./playerStats";
+import {
+  ClipContinuityTracker,
+  type ClipFinishedInfo,
+  type ClipWatchUpdate,
+} from "../media/clipContinuity";
+import type { MediaClockBinding, WatchClockStore, WatchPlaybackState } from "./watchClock";
+import type { WatchDiagnostics, WatchReloadCause } from "./watchDiagnostics";
 import "./player-controls.css";
 
 export type { PlayerStats } from "./playerStats";
@@ -46,6 +53,7 @@ type Props = {
   /** 叠在画面上的弹幕层（由外部注入，播放器本身不关心实现）。 */
   overlay?: ReactNode | ((readPositionMs: () => number | undefined) => ReactNode);
   danmakuEnabled?: boolean;
+  danmakuIdentityPending?: boolean;
   onToggleDanmaku?: () => void;
   /** 整段时长（毫秒）。给了才显示进度条：直播没有总时长，不给拖动。 */
   durationMs?: number;
@@ -93,8 +101,25 @@ type Props = {
   fit?: "contain" | "cover";
   /** 切换画面填充/适应；不传就不显示对应按钮。 */
   onToggleFit?: () => void;
+  /**
+   * 直播观看计时绑定（仅观看页传入）。时钟属于房间本次打开代次，播放器换源/重载
+   * 只切换媒体实例代次，不重置累计值；本地录像回放不传，继续用播放位置与总时长。
+   */
+  watchClock?: {
+    store: WatchClockStore;
+    roomId: string;
+    diagnostics?: WatchDiagnostics;
+    reloadCause?: WatchReloadCause;
+  };
   /** 剧院模式：空格/方向键/F/M/D 快捷键，视频双击全屏。多实例页面别开。 */
   hotkeys?: boolean;
+  /** 本地回放会话标识；外层切换片段/版本/重新打开时更新，用于拒绝迟到事件。 */
+  playbackId?: string;
+  watchedPrefixMs?: number;
+  /** 本地回放：连续观看范围更新或失效（range 为 null）。 */
+  onWatchRange?: (update: ClipWatchUpdate) => void;
+  /** 本地回放：最后窗口自然播完；只有 completed 为 true 才表示整段连续看完。 */
+  onClipFinished?: (info: ClipFinishedInfo) => void;
 };
 
 const EMPTY_STATS: PlayerStats = {
@@ -233,6 +258,7 @@ export default function Player({
   onFatal,
   overlay,
   danmakuEnabled = true,
+  danmakuIdentityPending = false,
   onToggleDanmaku,
   durationMs,
   startMs = 0,
@@ -253,7 +279,12 @@ export default function Player({
   onMenuOpen,
   fit = "contain",
   onToggleFit,
+  watchClock,
   hotkeys = false,
+  playbackId = "",
+  watchedPrefixMs = 0,
+  onWatchRange,
+  onClipFinished,
 }: Props) {
   const { t } = useTranslation();
   const reducedMotion = useReducedMotion() ?? false;
@@ -294,6 +325,35 @@ export default function Player({
   const [box, setBox] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
   // 点播（回放）才有进度条；拖动时先用 scrubMs 显示预览位置，松手再决定要不要换窗口。
   const vod = durationMs !== undefined && durationMs > 0;
+  // 本地回放连续观看追踪与事件回调。仅 vod 路径触发，直播逻辑完全不走这里。
+  const continuityRef = useRef<ClipContinuityTracker | null>(null);
+  if (!continuityRef.current) continuityRef.current = new ClipContinuityTracker();
+  const continuityCallbacksRef = useRef({ onWatchRange, onClipFinished });
+  continuityCallbacksRef.current = { onWatchRange, onClipFinished };
+  const playbackIdRef = useRef(playbackId);
+  playbackIdRef.current = playbackId;
+  const localMetaRef = useRef({ vod, durationMs: durationMs ?? 0, startMs });
+  localMetaRef.current = { vod, durationMs: durationMs ?? 0, startMs };
+  // 媒体初始化/程序化定位也会触发 seeking/seeked，不能当成用户跳转打断连续观看。
+  const initialSeekGuardRef = useRef(false);
+  const programmaticSeekTargetRef = useRef<number | null>(null);
+  const emitWatchUpdate = (update: ClipWatchUpdate) => {
+    if (!localMetaRef.current.vod) return;
+    continuityCallbacksRef.current.onWatchRange?.(update);
+  };
+  const watchClockStore = watchClock?.store;
+  const watchRoomId = watchClock?.roomId;
+  const hasWatchClock = Boolean(watchClockStore && watchRoomId);
+  const initialWatchElapsedSec = hasWatchClock
+    ? Math.round((watchClockStore?.get(watchRoomId ?? "")?.elapsedMs() ?? 0) / 1000)
+    : 0;
+  const watchClockRef = useRef(watchClock);
+  watchClockRef.current = watchClock;
+  const clockBindingRef = useRef<MediaClockBinding | null>(null);
+  const liveShownSecRef = useRef(initialWatchElapsedSec);
+  const lastVideoSampleRef = useRef<{ mediaSec: number; rate: number }>({ mediaSec: 0, rate: 1 });
+  const pendingReloadCauseRef = useRef<WatchReloadCause | null>(null);
+  const lastBindRef = useRef<{ url: string; reloadKey: number } | null>(null);
   // HLS 的媒体时长可能因关键帧闭合比名义窗口多 1–2 秒；但渐进切片初期
   // duration 可能只有几秒，部分封装也可能略短于 180s。取名义窗口与实际
   // duration 的较大值：既允许 GOP 溢出消除尾部冻结/重播，又避免初期倒退
@@ -312,7 +372,8 @@ export default function Player({
   const scrubbingRef = useRef(false);
   // 控制条：音量滑杆展开、观看时长（对齐 B 站直播控制条的信息位）。
   const [volOpen, setVolOpen] = useState(false);
-  const [elapsed, setElapsed] = useState(0);
+  const [fallbackElapsed, setFallbackElapsed] = useState(0);
+  const [liveElapsedMs, setLiveElapsedMs] = useState(initialWatchElapsedSec * 1000);
   const [prefsOpen, setPrefsOpen] = useState(false);
   // B 站式自动隐藏：移动时出现，静止约 2.8s 后收起；面板/菜单打开时保持显示。
   const [chromeVisible, setChromeVisible] = useState(false);
@@ -428,6 +489,189 @@ export default function Player({
       });
   };
 
+  const readVideoRate = (video: HTMLVideoElement) =>
+    Number.isFinite(video.playbackRate) && video.playbackRate > 0 ? video.playbackRate : 1;
+
+  const rememberVideoSample = (video?: HTMLVideoElement | null) => {
+    const target = video ?? videoRef.current;
+    if (!target) return lastVideoSampleRef.current;
+    const sample = {
+      mediaSec: Number.isFinite(target.currentTime) ? Math.max(0, target.currentTime) : 0,
+      rate: readVideoRate(target),
+    };
+    lastVideoSampleRef.current = sample;
+    return sample;
+  };
+
+  const syncLiveElapsedDisplay = (force = false) => {
+    const binding = clockBindingRef.current;
+    if (!binding) return;
+    const seconds = Math.max(
+      liveShownSecRef.current,
+      Math.round(binding.room.elapsedMs() / 1000),
+    );
+    if (force || seconds !== liveShownSecRef.current) {
+      liveShownSecRef.current = seconds;
+      setLiveElapsedMs(seconds * 1000);
+    }
+  };
+
+  const reportClockState = (state: WatchPlaybackState, video?: HTMLVideoElement | null) => {
+    const watch = watchClockRef.current;
+    const binding = clockBindingRef.current;
+    if (!watch?.diagnostics || !binding) return;
+    const target = video ?? videoRef.current;
+    watch.diagnostics.recordState({
+      roomId: watch.roomId,
+      openGeneration: binding.openGeneration,
+      mediaGeneration: binding.mediaGeneration,
+      state,
+      mediaPosMs: target && Number.isFinite(target.currentTime) ? target.currentTime * 1000 : 0,
+      elapsedMs: binding.room.elapsedMs(),
+    });
+  };
+
+  const reportClockRecovery = (
+    cause: WatchReloadCause,
+    video?: HTMLVideoElement | null,
+  ) => {
+    const watch = watchClockRef.current;
+    const binding = clockBindingRef.current;
+    if (!watch?.diagnostics || !binding) return;
+    const target = video ?? videoRef.current;
+    watch.diagnostics.recordRecovery({
+      roomId: watch.roomId,
+      openGeneration: binding.openGeneration,
+      mediaGeneration: binding.mediaGeneration,
+      cause,
+      state: binding.room.getState(),
+      mediaPosMs: target && Number.isFinite(target.currentTime) ? target.currentTime * 1000 : 0,
+      elapsedMs: binding.room.elapsedMs(),
+    });
+  };
+
+  const clockNow = () => watchClockRef.current?.store.now() ?? 0;
+
+  const clockPlay = (video: HTMLVideoElement) => {
+    const binding = clockBindingRef.current;
+    if (!binding) return;
+    const sample = rememberVideoSample(video);
+    binding.play(clockNow(), sample.mediaSec, sample.rate);
+    syncLiveElapsedDisplay();
+    reportClockState("playing", video);
+  };
+
+  const clockFreeze = (
+    state: WatchPlaybackState,
+    video?: HTMLVideoElement | null,
+  ) => {
+    const binding = clockBindingRef.current;
+    if (!binding) return;
+    const sample = rememberVideoSample(video);
+    const now = clockNow();
+    if (state === "paused") binding.pause(now, sample.mediaSec, sample.rate);
+    else if (state === "buffering") binding.waiting(now, sample.mediaSec, sample.rate);
+    else if (state === "error") binding.error(now, sample.mediaSec, sample.rate);
+    else binding.ended(now, sample.mediaSec, sample.rate);
+    syncLiveElapsedDisplay();
+    reportClockState(state, video);
+  };
+
+  const clockSample = (video: HTMLVideoElement) => {
+    const binding = clockBindingRef.current;
+    if (!binding) return;
+    const sample = rememberVideoSample(video);
+    if (!video.paused && !video.ended && !video.seeking) {
+      binding.sample(clockNow(), sample.mediaSec, sample.rate);
+    }
+    syncLiveElapsedDisplay();
+  };
+
+  // 每次媒体实例（url / reloadKey）绑定都生成新代次；旧实例迟到回调由时钟代次丢弃。
+  useEffect(() => {
+    const store = watchClockStore;
+    const roomId = watchRoomId;
+    if (!store || !roomId || vod) return;
+    const previous = clockBindingRef.current;
+    if (previous) {
+      const previousSample = lastVideoSampleRef.current;
+      previous.detach(store.now(), previousSample.mediaSec, previousSample.rate);
+      if (clockBindingRef.current === previous) clockBindingRef.current = null;
+    }
+    const watch = watchClockRef.current;
+    const clock = store.ensureOpen(roomId);
+    const binding = clock.bindMedia();
+    lastVideoSampleRef.current = { mediaSec: 0, rate: 1 };
+    clockBindingRef.current = binding;
+    const previousBind = lastBindRef.current;
+    const pendingCause = pendingReloadCauseRef.current;
+    pendingReloadCauseRef.current = null;
+    let cause: WatchReloadCause;
+    if (!previousBind) cause = watch?.reloadCause ?? "open";
+    else if (previousBind.url !== url) cause = pendingCause ?? "source-change";
+    else if (previousBind.reloadKey !== reloadKey) cause = pendingCause ?? "same-url-reload";
+    else cause = pendingCause ?? watch?.reloadCause ?? "open";
+    lastBindRef.current = { url, reloadKey };
+    syncLiveElapsedDisplay(true);
+    watch?.diagnostics?.recordBind({
+      roomId,
+      openGeneration: binding.openGeneration,
+      mediaGeneration: binding.mediaGeneration,
+      cause,
+      state: "idle",
+      mediaPosMs: lastVideoSampleRef.current.mediaSec * 1000,
+      elapsedMs: clock.elapsedMs(),
+    });
+    return () => {
+      const sample = lastVideoSampleRef.current;
+      const elapsedBeforeDetach = binding.detach(store.now(), sample.mediaSec, sample.rate);
+      if (clockBindingRef.current === binding) clockBindingRef.current = null;
+      watch?.diagnostics?.recordClose({
+        roomId,
+        openGeneration: binding.openGeneration,
+        mediaGeneration: binding.mediaGeneration,
+        state: clock.getState(),
+        mediaPosMs: sample.mediaSec * 1000,
+        elapsedMs: elapsedBeforeDetach,
+      });
+    };
+    // 只在媒体实例 key 变化时重建绑定；store/roomId 在页面生命周期内稳定。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [watchClockStore, watchRoomId, url, reloadKey, vod]);
+
+  // 每 250ms 采样一次真实媒体进度并核对显示；后台节流/休眠返回时由可见性事件补采。
+  useEffect(() => {
+    const store = watchClockStore;
+    const roomId = watchRoomId;
+    if (!store || !roomId || vod) return;
+    const sample = () => {
+      const video = videoRef.current;
+      if (video) {
+        const binding = clockBindingRef.current;
+        if (binding) {
+          const info = rememberVideoSample(video);
+          if (!video.paused && !video.ended && !video.seeking) {
+            binding.sample(store.now(), info.mediaSec, info.rate);
+          }
+          syncLiveElapsedDisplay();
+        }
+      }
+    };
+    const timer = window.setInterval(sample, 250);
+    const onVisibility = () => {
+      if (typeof document === "undefined" || document.visibilityState !== "hidden") sample();
+    };
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("focus", sample);
+    sample();
+    return () => {
+      window.clearInterval(timer);
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("focus", sample);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [watchClockStore, watchRoomId, vod]);
+
   // 换流（切画质/换房间/换窗口）时重置自救预算和进度显示。
   useEffect(() => {
     reloadsRef.current = 0;
@@ -447,6 +691,19 @@ export default function Player({
     const initialStartSec = computeInitialStartPosition(vod, startAtRef.current, resumeAtSecRef.current);
     resumeAtSecRef.current = null;
     seekFloorRef.current = vod ? initialStartSec : 0;
+    initialSeekGuardRef.current = vod;
+    programmaticSeekTargetRef.current = null;
+    if (vod) {
+      emitWatchUpdate(
+        continuityRef.current!.beginPlayback({
+          playbackId: playbackIdRef.current,
+          durationMs: localMetaRef.current.durationMs,
+          startTimelineMs: localMetaRef.current.startMs + initialStartSec * 1000,
+          preserveCoverage: false,
+          watchedPrefixMs,
+        }),
+      );
+    }
     setMediaDuration(0);
     setPlaying(false);
     playingChangeRef.current?.(false);
@@ -505,6 +762,7 @@ export default function Player({
         if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
           if (recovered < 3) {
             recovered += 1;
+            reportClockRecovery("hls-media-recovery", video);
             hls.recoverMediaError();
             return;
           }
@@ -519,7 +777,10 @@ export default function Player({
             if (delay !== null) {
               window.clearTimeout(retryTimer);
               retryTimer = window.setTimeout(() => {
-                if (!destroyed && !fatalFired) hls.loadSource(url);
+                if (!destroyed && !fatalFired) {
+                  reportClockRecovery("manifest-retry", video);
+                  hls.loadSource(url);
+                }
               }, delay);
               return;
             }
@@ -528,6 +789,7 @@ export default function Player({
           }
           if (recovered < 3) {
             recovered += 1;
+            reportClockRecovery("hls-network-recovery", video);
             hls.startLoad();
             return;
           }
@@ -569,6 +831,8 @@ export default function Player({
               resumeAtSecRef.current = video.currentTime;
             }
             window.clearInterval(wd);
+            pendingReloadCauseRef.current = "watchdog-reload";
+            reportClockRecovery("watchdog-reload", video);
             setReloadKey((value) => value + 1);
           } else {
             reportFatal("stalled");
@@ -687,6 +951,8 @@ export default function Player({
             resumeAtSecRef.current = video.currentTime;
           }
           window.clearInterval(wd);
+          pendingReloadCauseRef.current = "watchdog-reload";
+          reportClockRecovery("watchdog-reload", video);
           setReloadKey((value) => value + 1);
         } else {
           reportFatal("stalled");
@@ -731,7 +997,19 @@ export default function Player({
     const video = videoRef.current;
     if (!sameUrl || !video || !vod || startAtSec === undefined || startAtSec < 0) return;
     const target = startAtSec;
-    if (Math.abs(video.currentTime - target) < 0.5) return;
+    initialSeekGuardRef.current = false;
+    emitWatchUpdate(
+      continuityRef.current!.beginPlayback({
+        playbackId: playbackIdRef.current,
+        durationMs: localMetaRef.current.durationMs,
+        startTimelineMs: localMetaRef.current.startMs + target * 1000,
+        preserveCoverage: true,
+      }),
+    );
+    if (Math.abs(video.currentTime - target) < 0.5) {
+      if (!startPausedRef.current && video.paused) startPlayback(video);
+      return;
+    }
     let cancelled = false;
     let applied = false;
     let timer = 0;
@@ -750,13 +1028,16 @@ export default function Player({
       }
       if (!containsSeekTarget(video.seekable, target)) return;
       try {
+        programmaticSeekTargetRef.current = target;
         video.currentTime = target;
         seekFloorRef.current = target;
         applied = true;
       } catch {
+        programmaticSeekTargetRef.current = null;
         return;
       }
       cleanup();
+      if (!startPausedRef.current && video.paused) startPlayback(video);
     };
     apply();
     if (!cancelled) {
@@ -970,14 +1251,21 @@ export default function Player({
     typeof HTMLVideoElement.prototype.requestPictureInPicture === "function";
 
   useEffect(() => {
-    setElapsed(0);
-    const timer = window.setInterval(() => setElapsed((value) => value + 1), 1000);
+    if (hasWatchClock || vod) return;
+    setFallbackElapsed(0);
+    const timer = window.setInterval(() => setFallbackElapsed((value) => value + 1), 1000);
     return () => window.clearInterval(timer);
-  }, [url, reloadKey]);
+  }, [hasWatchClock, vod, url, reloadKey]);
 
   const reload = () => {
-    if (onReload) onReload();
-    else setReloadKey((value) => value + 1);
+    if (onReload) {
+      reportClockRecovery("manual-retry");
+      onReload();
+    } else {
+      pendingReloadCauseRef.current = "manual-reload";
+      reportClockRecovery("manual-reload");
+      setReloadKey((value) => value + 1);
+    }
   };
 
   const togglePip = async () => {
@@ -1083,7 +1371,20 @@ export default function Player({
         playsInline
         className={fit === "cover" ? "h-full w-full object-cover" : "h-full w-full object-contain"}
         onPlay={() => setPlaying(true)}
-        onPlaying={() => onPlayingChange?.(true)}
+        onPlaying={(event) => {
+          if (event.currentTarget !== videoRef.current) return;
+          setPlaying(true);
+          onPlayingChange?.(true);
+          clockPlay(event.currentTarget);
+          if (localMetaRef.current.vod) {
+            initialSeekGuardRef.current = false;
+            programmaticSeekTargetRef.current = null;
+            const position =
+              readPositionMs(event.currentTarget) ??
+              localMetaRef.current.startMs + event.currentTarget.currentTime * 1000;
+            emitWatchUpdate(continuityRef.current!.play(position));
+          }
+        }}
         onLoadedMetadata={(event) => {
           const duration = event.currentTarget.duration;
           if (Number.isFinite(duration) && duration > 0) setMediaDuration(duration);
@@ -1092,7 +1393,28 @@ export default function Player({
           const duration = event.currentTarget.duration;
           if (Number.isFinite(duration) && duration > 0) setMediaDuration(duration);
         }}
+        onSeeking={(event) => {
+          if (event.currentTarget !== videoRef.current) return;
+          if (localMetaRef.current.vod) {
+            const programmaticTarget = programmaticSeekTargetRef.current;
+            const isProgrammatic =
+              programmaticTarget !== null &&
+              Math.abs(event.currentTarget.currentTime - programmaticTarget) < 0.75;
+            if (!isProgrammatic) {
+              programmaticSeekTargetRef.current = null;
+              if (!initialSeekGuardRef.current) {
+                emitWatchUpdate(continuityRef.current!.seekStart());
+              }
+            }
+          }
+          const binding = clockBindingRef.current;
+          if (!binding) return;
+          binding.seekStart(clockNow());
+          syncLiveElapsedDisplay();
+          reportClockState("seeking");
+        }}
         onSeeked={(event) => {
+          if (event.currentTarget !== videoRef.current) return;
           // 关键帧回退时 currentTime 可能比目标略早；先修正进度基准，
           // 否则暂停拖动后进度条会继续按旧 seekFloor 卡住/回弹。
           const current = event.currentTarget.currentTime;
@@ -1107,38 +1429,123 @@ export default function Player({
             localSeekTargetRef.current = null;
             skipRevisionSeekRef.current = true;
           }
+          const binding = clockBindingRef.current;
+          if (binding) {
+            const info = rememberVideoSample(event.currentTarget);
+            const stillPlaying =
+              !event.currentTarget.paused &&
+              !event.currentTarget.ended &&
+              event.currentTarget.readyState >= 2;
+            binding.seeked(clockNow(), info.mediaSec, info.rate, stillPlaying);
+            syncLiveElapsedDisplay();
+            reportClockState(stillPlaying ? "playing" : "paused", event.currentTarget);
+          }
           const position = readPositionMs(event.currentTarget);
           if (position === undefined) return;
           setPositionMs(position);
           if (!scrubbingRef.current) setScrubMs(null);
           onPositionChange?.(position);
+          if (localMetaRef.current.vod) {
+            const programmaticTarget = programmaticSeekTargetRef.current;
+            const isProgrammatic =
+              programmaticTarget !== null &&
+              Math.abs(event.currentTarget.currentTime - programmaticTarget) < 0.75;
+            if (isProgrammatic) {
+              programmaticSeekTargetRef.current = null;
+            } else if (!initialSeekGuardRef.current) {
+              const stillPlaying =
+                !event.currentTarget.paused &&
+                !event.currentTarget.ended &&
+                event.currentTarget.readyState >= 2;
+              emitWatchUpdate(
+                continuityRef.current!.seeked(
+                  localMetaRef.current.startMs + event.currentTarget.currentTime * 1000,
+                  stillPlaying,
+                ),
+              );
+            }
+          }
           onSeeked?.();
         }}
-        onPause={() => {
+        onPause={(event) => {
+          if (event.currentTarget !== videoRef.current) return;
           setPlaying(false);
+          clockFreeze("paused", event.currentTarget);
+          onPlayingChange?.(false);
+          if (localMetaRef.current.vod) emitWatchUpdate(continuityRef.current!.pause());
+        }}
+        onWaiting={(event) => {
+          if (event.currentTarget !== videoRef.current) return;
+          clockFreeze("buffering", event.currentTarget);
           onPlayingChange?.(false);
         }}
-        onWaiting={() => onPlayingChange?.(false)}
-
-        onError={() => onPlayingChange?.(false)}
+        onRateChange={(event) => {
+          if (event.currentTarget !== videoRef.current) return;
+          const binding = clockBindingRef.current;
+          if (!binding) return;
+          const info = rememberVideoSample(event.currentTarget);
+          binding.rateChange(clockNow(), info.mediaSec, info.rate);
+          syncLiveElapsedDisplay();
+        }}
+        onError={(event) => {
+          if (event.currentTarget !== videoRef.current) return;
+          clockFreeze("error", event.currentTarget);
+          onPlayingChange?.(false);
+          if (localMetaRef.current.vod) emitWatchUpdate(continuityRef.current!.interrupt());
+        }}
         onTimeUpdate={(event) => {
+          if (event.currentTarget !== videoRef.current) return;
           const next = readPositionMs(event.currentTarget);
           if (next === undefined) return;
           setPositionMs(next);
           onPositionChange?.(next);
+          clockSample(event.currentTarget);
+          if (
+            localMetaRef.current.vod &&
+            !initialSeekGuardRef.current &&
+            !event.currentTarget.paused &&
+            !event.currentTarget.seeking &&
+            !event.currentTarget.ended
+          ) {
+            emitWatchUpdate(
+              continuityRef.current!.progress(
+                localMetaRef.current.startMs + event.currentTarget.currentTime * 1000,
+              ),
+            );
+          }
         }}
         onEnded={(event) => {
+          if (event.currentTarget !== videoRef.current) return;
+          clockFreeze("ended", event.currentTarget);
+          let continueAt: number | null = null;
+          let actualEndMs = windowEndMs;
           if (vod && onSeek && durationMs !== undefined) {
             // 用名义窗口终点与实际媒体时长的较大值续窗：GOP 多出 1–2 秒时
             // 跳过已播尾帧，略短于 180s 时仍越过后端 contains() 边界进入下一窗口。
-            const actual = Number.isFinite(event.currentTarget.duration)
+            actualEndMs = Number.isFinite(event.currentTarget.duration)
               ? startMs + event.currentTarget.duration * 1000
               : windowEndMs;
-            const next = Math.min(durationMs, Math.max(windowEndMs, actual));
-            if (next < durationMs) {
-              onSeek(next, { startPaused: false });
-              return;
-            }
+            const next = Math.min(durationMs, Math.max(windowEndMs, actualEndMs));
+            if (next < durationMs) continueAt = next;
+          }
+          if (!vod) {
+            onPlayingChange?.(false);
+            return;
+          }
+          // 只有最后窗口自然结束才报告整段播完；内部续窗只登记下一窗口的连续衔接。
+          if (event.currentTarget.error) {
+            emitWatchUpdate(continuityRef.current!.interrupt());
+          } else {
+            const result = continuityRef.current!.endWindow(
+              continueAt !== null ? actualEndMs : localMetaRef.current.durationMs,
+              continueAt,
+            );
+            emitWatchUpdate(result.update);
+            if (result.finished) continuityCallbacksRef.current.onClipFinished?.(result.finished);
+          }
+          if (continueAt !== null && onSeek) {
+            onSeek(continueAt, { startPaused: false });
+            return;
           }
           onPlayingChange?.(false);
         }}
@@ -1220,6 +1627,7 @@ export default function Player({
             transition={reducedMotion ? { duration: 0 } : { type: "spring", stiffness: 520, damping: 44 }}
           >
             <DanmakuSettingsPanel
+              identityPending={danmakuIdentityPending}
               portalContainer={portalContainer}
               onClose={() => setPrefsOpen(false)}
             />
@@ -1349,7 +1757,7 @@ export default function Player({
           <span className="player-controls__time" data-vod={vod ? "" : undefined}>
             {vod
               ? clock(scrubMs ?? positionMs) + " / " + clock(durationMs ?? 0)
-              : clock(elapsed * 1000)}
+              : clock(hasWatchClock ? liveElapsedMs : fallbackElapsed * 1000)}
           </span>
 
           <div className="player-controls__right">

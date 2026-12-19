@@ -17,6 +17,13 @@ pub fn now_ms() -> i64 {
 }
 
 /// 系统本地时区的当前时刻。
+/// 媒体进度与弹幕接收使用同一单调时基。日期校正不能造成相对时间倒退。
+pub(crate) fn media_ms() -> i64 {
+    static START: std::sync::OnceLock<(std::time::Instant, i64)> = std::sync::OnceLock::new();
+    let (start, epoch) = START.get_or_init(|| (std::time::Instant::now(), now_ms()));
+    epoch.saturating_add(start.elapsed().as_millis() as i64)
+}
+
 pub fn local_now() -> ZonedDateTime {
     ZonedDateTime::now()
 }

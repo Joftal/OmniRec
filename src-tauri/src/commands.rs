@@ -1403,21 +1403,21 @@ pub async fn room_set_auto_record(
     if enabled {
         state.recorder.resume_auto(&id);
     }
-    if enabled
-        && room.is_live
-        && !room.monitor_paused
-        && !state.recorder.is_recording(&id)
-        && crate::monitor::auto_record_allowed(&room, &room.title)
-    {
-        // 走 start_checked：用户从关闭到再次打开可能只隔一瞬，拿锁后必须
-        // 重新读库确认自动录制仍然是开的，否则这次开录会盖掉刚做的关闭。
-        if let Err(err) = state
-            .recorder
-            .start_checked(&app, &state.broker, &room)
-            .await
-        {
-            tracing::warn!(target: "omnirec_lib::commands", room_id = %id, error = %err, "开启自动录制后开录失败");
-            state.recorder.set_error(&id, err.localized_message());
+    if enabled && room.is_live && !room.monitor_paused && !state.recorder.is_recording(&id) {
+        if state.recorder.scene_start_tracked(&id) {
+            // 新场阶段恢复自动录制也回到统一调度（可信标题/一次补查规则）。
+            state.recorder.reactivate_scene_start(&app, &id);
+        } else if crate::monitor::auto_record_allowed(&room, &room.title) {
+            // 走 start_checked：用户从关闭到再次打开可能只隔一瞬，拿锁后必须
+            // 重新读库确认自动录制仍然是开的，否则这次开录会盖掉刚做的关闭。
+            if let Err(err) = state
+                .recorder
+                .start_checked(&app, &state.broker, &room)
+                .await
+            {
+                tracing::warn!(target: "omnirec_lib::commands", room_id = %id, error = %err, "开启自动录制后开录失败");
+                state.recorder.set_error(&id, err.localized_message());
+            }
         }
     } else if !enabled {
         // 解析线路可能已经跑了几秒：先打取消标记，让在途的自动开录在拉 ffmpeg 前退出。
@@ -1442,6 +1442,10 @@ pub async fn room_set_monitor(
 ) -> Result<(), AppError> {
     tracing::info!(target: "omnirec_lib::commands", room_id = %id, paused, "设置房间监控");
     state.db.set_monitor_paused(&id, paused)?;
+    if paused {
+        // 暂停监控只撤销待启动/补试，不打断正在录制的健康会话。
+        state.recorder.cancel_scene_start(&id);
+    }
     state.recorder.broadcast_room(&app, &id);
     Ok(())
 }
@@ -1451,8 +1455,8 @@ pub async fn room_set_quality(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
-    record_qn: u32,
-    view_qn: u32,
+    record_qn: Option<u32>,
+    view_qn: Option<u32>,
 ) -> Result<(), AppError> {
     tracing::info!(target: "omnirec_lib::commands", room_id = %id, record_qn, view_qn, "设置房间画质");
     state.db.set_quality(&id, record_qn, view_qn)?;
@@ -1539,13 +1543,15 @@ pub async fn room_lines(
     // 房间画质为 0 表示跟随全局；线路列表也要用真正会用于录制的档位，
     // 否则用户看到的是 qn=0 对应的平台默认档，和实际开录画质对不上。
     let settings = crate::settings::load(&state.db);
-    let requested_qn = match qn {
-        Some(qn) => qn,
-        None => crate::settings::effective_record_qn(settings.default_record_qn, room.record_qn),
-    };
-    let plan = state.broker.plan(&room_ref(&room), requested_qn).await?;
+    let requested_qn = crate::settings::effective_record_qn(
+        settings.default_record_qn,
+        qn.unwrap_or(room.record_qn),
+    );
+    let prefs = crate::recorder::StreamPrefs::from_settings(&settings, requested_qn);
+    let plan =
+        crate::platform::for_recording(state.broker.plan(&room_ref(&room), requested_qn)).await?;
     tracing::debug!(target: "omnirec_lib::commands", room_id = %id, groups = plan.groups.len(), "查询房间线路");
-    Ok(line_infos(&plan.groups))
+    Ok(line_infos(&room.platform, &plan, Some(prefs)))
 }
 
 /// 当前房间的画质与线路能力：线路与画质来自同一次解析，前端不再维护平台映射表。
@@ -1553,6 +1559,7 @@ pub async fn room_lines(
 pub async fn room_stream_options(
     state: State<'_, AppState>,
     id: String,
+    recording: Option<bool>,
     qn: Option<u32>,
 ) -> Result<StreamOptions, AppError> {
     let room = state
@@ -1560,11 +1567,29 @@ pub async fn room_stream_options(
         .get_room(&id)?
         .ok_or_else(|| AppError::Internal("房间不存在".into()))?;
     let settings = crate::settings::load(&state.db);
-    let requested_qn = match qn {
-        Some(qn) => qn,
-        None => crate::settings::effective_record_qn(settings.default_record_qn, room.record_qn),
+    let recording = recording.unwrap_or(false);
+    let (requested_qn, record_prefs) = if recording {
+        let requested_qn = crate::settings::effective_record_qn(
+            settings.default_record_qn,
+            qn.unwrap_or(room.record_qn),
+        );
+        (
+            requested_qn,
+            Some(crate::recorder::StreamPrefs::from_settings(
+                &settings,
+                requested_qn,
+            )),
+        )
+    } else {
+        (qn.unwrap_or(room.view_qn), None)
     };
-    let plan = state.broker.plan(&room_ref(&room), requested_qn).await?;
+    let reference = room_ref(&room);
+    let plan = state.broker.plan(&reference, requested_qn);
+    let plan = if recording {
+        crate::platform::for_recording(plan).await?
+    } else {
+        plan.await?
+    };
     tracing::debug!(
         target: "omnirec_lib::commands",
         room_id = %id,
@@ -1574,23 +1599,47 @@ pub async fn room_stream_options(
     );
     Ok(StreamOptions {
         qualities: plan.qualities.clone(),
-        lines: line_infos(&plan.groups),
+        lines: line_infos(&room.platform, &plan, record_prefs),
     })
 }
 
-fn line_infos(groups: &[crate::platform::StreamGroup]) -> Vec<LineInfo> {
-    groups
+fn line_infos(
+    platform: &str,
+    plan: &crate::platform::StreamPlan,
+    recording: Option<crate::recorder::StreamPrefs>,
+) -> Vec<LineInfo> {
+    plan.groups
         .iter()
-        .map(|group| LineInfo {
-            name: group.name.clone(),
-            priority: group.priority,
-            quality: group
-                .candidates
-                .iter()
-                .find(|candidate| candidate.url.is_some())
-                .map(|candidate| candidate.name.clone())
-                .unwrap_or_else(|| "—".into()),
-            candidates: group.candidates.iter().filter(|c| c.url.is_some()).count(),
+        .map(|group| {
+            let selected = match recording {
+                Some(prefs) => {
+                    crate::recorder::menu_candidate(platform, group, &plan.qualities, prefs)
+                }
+                None => group.candidates.iter().find(|c| c.url.is_some()),
+            };
+            let unavailable_reason = recording.and_then(|prefs| {
+                crate::recorder::menu_unavailable_reason(platform, group, &plan.qualities, prefs)
+            });
+            LineInfo {
+                name: group.name.clone(),
+                line_id: recording
+                    .and_then(|_| selected.or_else(|| group.candidates.first()))
+                    .map(|c| crate::platform::line_id(platform, group, c)),
+                priority: group.priority,
+                quality: selected
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| "—".into()),
+                codec: recording.and_then(|_| selected).and_then(|c| {
+                    c.codec
+                        .filter(|codec| *codec != crate::platform::Codec::Unknown)
+                        .map(|codec| codec.as_str().to_string())
+                }),
+                source_format: recording
+                    .and_then(|_| selected)
+                    .map(|c| c.format.as_str().to_string()),
+                unavailable_reason: unavailable_reason.map(str::to_string),
+                candidates: group.candidates.iter().filter(|c| c.url.is_some()).count(),
+            }
         })
         .collect()
 }
@@ -1651,12 +1700,24 @@ pub async fn record_start(
     {
         return Err(AppError::User("房间已移除".into()));
     }
+    if !crate::monitor::evidence::matches_room(&room, &info)
+        || crate::monitor::evidence::observe_capture(
+            &room,
+            &info,
+            state.recorder.capturing_media(&id),
+        ) == crate::monitor::evidence::Verdict::Stale
+    {
+        return Err(AppError::User("开录场次已变更".into()));
+    }
     state.db.update_room_info(&room.id, &info)?;
     let fresh = state
         .db
         .get_room(&id)?
         .filter(|room| room.removed_at.is_none())
         .ok_or_else(|| AppError::User("房间已移除".into()))?;
+    state
+        .recorder
+        .seed_manual_start_scene(&state.broker, &fresh, &info);
     state.recorder.clear_detect_error(&fresh.id);
     tracing::info!(target: "omnirec_lib::commands", room_id = %id, "手动开始录制");
     // 手动开录视为用户重新授权本场自动录制（只解除本次停录抑制，不改库里的 auto_record）。
@@ -1768,7 +1829,7 @@ pub async fn view_open(
     }
     if let Some(qn) = qn {
         if room.view_qn != qn {
-            state.db.set_quality(&room.id, room.record_qn, qn)?;
+            state.db.set_quality(&room.id, None, Some(qn))?;
         }
     }
     let room = state
@@ -1973,6 +2034,7 @@ pub async fn session_remux(
         "手动转封装完成并切换主文件"
     );
     Ok(PostResult {
+        overlap_message: None,
         kind: "remux".into(),
         path: outcome.path.display().to_string(),
         size: outcome.size,
@@ -2142,6 +2204,7 @@ fn prepare_burn(state: &AppState, id: &str) -> Result<(BurnGuard, Option<PostRes
     let guard = try_begin_burn(id)
         .ok_or_else(|| AppError::User("这段正在烧录，请等当前任务结束或先取消".into()))?;
     let recovered = state.db.recover_burn_output(id)?.map(|path| PostResult {
+        overlap_message: None,
         kind: "burn".into(),
         size: std::fs::metadata(&path)
             .map(|meta| meta.len() as i64)
@@ -2241,6 +2304,7 @@ async fn run_burn_session(
     );
     let _ = app.emit(EVENT_ROOMS_CHANGED, ());
     Ok(PostResult {
+        overlap_message: None,
         kind: "burn".into(),
         path: burned.display().to_string(),
         size: outcome.size,
@@ -2328,6 +2392,70 @@ pub async fn session_burn_retry(
     run_burn_session(&app, state.inner(), &session, &source, selected).await
 }
 
+/// 只有仍可能写入的 recording 行需要拦截；已经独立提交 capture_closed_at 的
+/// 「采集已安全停止、收尾登记失败」行允许进入手动重试。
+fn ensure_finalize_capture_closed(
+    db: &crate::db::Db,
+    session: &RecordSession,
+) -> Result<(), AppError> {
+    if session.status == "recording" && db.capture_closed_at(&session.id)?.is_none() {
+        return Err(AppError::User("这段还在录制，先停下再重试收尾".into()));
+    }
+    Ok(())
+}
+
+/// 手动重试不能与仍在处理的收尾任务、同房收尾标记或启动恢复并发。
+/// 调用前已经拿到清单 lease，因此这里只需检查同一场次/整个启动恢复是否仍在占用。
+fn ensure_finalize_retry_not_concurrent(
+    db: &crate::db::Db,
+    jobs: &crate::jobs::Jobs,
+    recorder: &crate::recorder::Recorder,
+    session: &RecordSession,
+    owner: &str,
+) -> Result<(), AppError> {
+    if owner != session.id {
+        if let Some(owner_session) = db.get_session(owner)? {
+            ensure_finalize_capture_closed(db, &owner_session)?;
+        }
+    }
+    if recorder.is_finalizing(&session.room_id) {
+        return Err(AppError::User(
+            "这场录像还在收尾，请等当前收尾结束再重试".into(),
+        ));
+    }
+    let mut group_ids: HashSet<String> = db.session_group_ids(&session.id)?.into_iter().collect();
+    group_ids.insert(session.id.clone());
+    group_ids.insert(owner.to_string());
+    if owner != session.id {
+        if let Ok(owner_group) = db.session_group_ids(owner) {
+            group_ids.extend(owner_group);
+        }
+    }
+    for task in jobs.running_records() {
+        if !matches!(task.kind.as_str(), "finalize" | "post" | "remux" | "burn")
+            || !matches!(task.state.as_str(), "running" | "queued")
+        {
+            continue;
+        }
+        match task.session_id.as_deref() {
+            // 启动恢复的静默任务没有 session_id，覆盖整个恢复窗口。
+            None if task.kind == "finalize" => {
+                return Err(AppError::User(
+                    "应用正在恢复上次录制，请稍候再重试收尾".into(),
+                ))
+            }
+            None => {}
+            Some(id) if group_ids.contains(id) => {
+                return Err(AppError::User(
+                    "这一场正在收尾，请等当前任务结束再重试".into(),
+                ))
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// 手动重试一次失败的录制收尾；只处理该场次留下的分割清单。
 #[tauri::command]
 pub async fn finalize_retry(
@@ -2340,11 +2468,9 @@ pub async fn finalize_retry(
         .db
         .get_session(&session_id)?
         .ok_or_else(|| AppError::User("这段录像不存在，可能已被清理".into()))?;
-    // 先把「没有可恢复清单」这类确定失败挡在任务创建之前，避免留下一条
-    // 永远不会成功的 finalize 失败任务，进而变成常驻的「重试收尾」异常。
-    if session.status == "recording" {
-        return Err(AppError::User("这段还在录制，先停下再重试收尾".into()));
-    }
+    // 先把「仍在采集」「没有可恢复清单」这类确定失败挡在任务创建之前，
+    // 避免留下一条永远不会成功的 finalize 失败任务，变成常驻的「重试收尾」异常。
+    ensure_finalize_capture_closed(&state.db, &session)?;
     let (owner, manifest) = state
         .db
         .split_manifest_owner(&session_id)?
@@ -2355,6 +2481,17 @@ pub async fn finalize_retry(
         ));
     }
     let lease = crate::recorder::acquire_finalize_retry(&manifest)?;
+    // 拿到清单锁后再核对并发收尾/启动恢复，避免检查与建任务之间出现空窗。
+    if let Err(err) = ensure_finalize_retry_not_concurrent(
+        &state.db,
+        &state.jobs,
+        &state.recorder,
+        &session,
+        &owner,
+    ) {
+        drop(lease);
+        return Err(err);
+    }
     let room_id = Some(session.room_id.clone());
     let title = room_id
         .as_deref()
@@ -2464,6 +2601,7 @@ pub async fn post_retry(
     }
     let _ = app.emit(EVENT_ROOMS_CHANGED, ());
     Ok(PostResult {
+        overlap_message: None,
         kind: "post".into(),
         path: outcome.path.display().to_string(),
         size: outcome.size,
@@ -2612,11 +2750,85 @@ fn verify_locked_room_merge_snapshot(
     Ok(fresh)
 }
 
+#[tauri::command]
+pub async fn media_overlap(
+    state: State<'_, AppState>,
+    previous_id: String,
+    next_id: String,
+    previous_variant: String,
+    next_variant: String,
+) -> Result<i64, AppError> {
+    let _command = state.admit_media_command().await?;
+    crate::cross_clip::skip(
+        &state.db,
+        &previous_id,
+        &next_id,
+        &previous_variant,
+        &next_variant,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn media_clip_summary(
+    state: State<'_, AppState>,
+    group_id: String,
+) -> Result<crate::cross_clip::Summary, AppError> {
+    let _command = state.admit_media_command().await?;
+    crate::cross_clip::summary(&state.db, &group_id).await
+}
+
+type LockedClips = (
+    Vec<RecordSession>,
+    Vec<tokio::sync::OwnedRwLockReadGuard<()>>,
+);
+fn selected_clips(state: &AppState, session_ids: Vec<String>) -> Result<LockedClips, AppError> {
+    let session_ids = deduplicate_session_ids(session_ids);
+    if session_ids.len() < 2 {
+        return Err(AppError::User("至少选两段不同的录像才能合并".into()));
+    }
+    let mut sessions = Vec::new();
+    let mut _media = Vec::with_capacity(session_ids.len());
+    for id in &session_ids {
+        _media.push(state.db.use_media(id)?);
+        let session = session_file(state, id)?;
+        if session.status == "recording" {
+            return Err(AppError::User("有录像还在录制，先停下再合并".into()));
+        }
+        if session.reason.as_deref() == Some("merge") {
+            return Err(AppError::User(
+                "合并产物不能再参与合并，请选择原始录像".into(),
+            ));
+        }
+        sessions.push(session);
+    }
+    ensure_merge_finalized(&state.db, &sessions)?;
+    Ok((sessions, _media))
+}
+#[tauri::command]
+pub async fn merge_preview(
+    state: State<'_, AppState>,
+    session_ids: Vec<String>,
+) -> Result<crate::cross_clip::Preview, AppError> {
+    let _command = state.admit_media_command().await?;
+    let (rows, _media) = selected_clips(&state, session_ids)?;
+    let plan = merge_plan(rows);
+    if !plan.missing.is_empty() {
+        return Err(missing_files_error(&plan.missing));
+    }
+    Ok(
+        crate::cross_clip::prepare(&state.db, &plan.rows, &plan.files)
+            .await?
+            .preview,
+    )
+}
+
 /// 把某个房间已完成的分段按时间顺序合并成一个 mp4。
 #[tauri::command]
 pub async fn room_merge_sessions(
     state: State<'_, AppState>,
     room_id: String,
+    token: Option<String>,
 ) -> Result<PostResult, AppError> {
     let _command = state.admit_media_command().await?;
     let mut candidate_ids: Vec<String> = list_room_merge_candidates(&state.db, &room_id)?
@@ -2632,12 +2844,14 @@ pub async fn room_merge_sessions(
     // 或既有片段状态变化，直接拒绝并提示刷新，避免静默少合并或漏锁（R-03）。
     let sessions = verify_locked_room_merge_snapshot(&state.db, &room_id, &candidate_ids)?;
     ensure_merge_finalized(&state.db, &sessions)?;
-    run_merge(
+    run_merge_confirmed(
         &state.db,
         &state.jobs,
         Path::new(&state.info.data_dir),
         sessions,
         None,
+        None,
+        token,
     )
     .await
 }
@@ -2648,34 +2862,18 @@ pub async fn sessions_merge(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     session_ids: Vec<String>,
+    token: Option<String>,
 ) -> Result<PostResult, AppError> {
     let _command = state.admit_media_command().await?;
-    let session_ids = deduplicate_session_ids(session_ids);
-    if session_ids.len() < 2 {
-        return Err(AppError::User("至少选两段不同的录像才能合并".into()));
-    }
-    let mut sessions = Vec::new();
-    let mut _media = Vec::with_capacity(session_ids.len());
-    for id in &session_ids {
-        _media.push(state.db.use_media(id)?);
-        let session = session_file(&state, id)?;
-        if session.status == "recording" {
-            return Err(AppError::User("有录像还在录制，先停下再合并".into()));
-        }
-        if session.reason.as_deref() == Some("merge") {
-            return Err(AppError::User(
-                "合并产物不能再参与合并，请选择原始录像".into(),
-            ));
-        }
-        sessions.push(session);
-    }
-    ensure_merge_finalized(&state.db, &sessions)?;
-    run_merge(
+    let (sessions, _media) = selected_clips(&state, session_ids)?;
+    run_merge_confirmed(
         &state.db,
         &state.jobs,
         Path::new(&state.info.data_dir),
         sessions,
         Some(&app),
+        None,
+        token,
     )
     .await
 }
@@ -2700,6 +2898,8 @@ mod merge_publication;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct PendingMerge {
+    #[serde(default)]
+    edit: Option<crate::cross_clip::Receipt>,
     sidecars: Vec<merge_publication::Sidecar>,
     result: PostResult,
     session: MergeRegistration,
@@ -2766,6 +2966,9 @@ async fn finish_merge_registration(
                 path.display()
             ))
         })?;
+    }
+    if pending.sidecars.iter().any(|s| s.ext == "chat.map.json") {
+        crate::chat_archive::register(db, &session.id, path)?;
     }
     if let Err(err) = std::fs::remove_file(receipt) {
         tracing::warn!(
@@ -3004,6 +3207,7 @@ pub(crate) fn merge_lock_key(ids: &[&str]) -> Result<String, AppError> {
     )
 }
 
+#[cfg(test)]
 async fn run_merge(
     db: &crate::db::Db,
     jobs: &std::sync::Arc<crate::jobs::Jobs>,
@@ -3034,6 +3238,7 @@ fn discard_merge_work(receipt: &Path, parent: &Path, work_id: &str) {
     }
 }
 
+#[cfg(test)]
 async fn run_merge_with_cancel(
     db: &crate::db::Db,
     jobs: &std::sync::Arc<crate::jobs::Jobs>,
@@ -3041,6 +3246,18 @@ async fn run_merge_with_cancel(
     sessions: Vec<RecordSession>,
     app: Option<&AppHandle>,
     external_cancel: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<PostResult, AppError> {
+    run_merge_confirmed(db, jobs, data_dir, sessions, app, external_cancel, None).await
+}
+
+pub(crate) async fn run_merge_confirmed(
+    db: &crate::db::Db,
+    jobs: &std::sync::Arc<crate::jobs::Jobs>,
+    data_dir: &Path,
+    sessions: Vec<RecordSession>,
+    app: Option<&AppHandle>,
+    external_cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    token: Option<String>,
 ) -> Result<PostResult, AppError> {
     if crate::process::shutting_down() {
         return Err(AppError::User("应用正在退出".into()));
@@ -3086,14 +3303,29 @@ async fn run_merge_with_cancel(
         Option<String>,
     ) -> crate::jobs::JobGuard = crate::jobs::Jobs::begin;
     let job = jobs.begin_for("merge", title, None, Some(merge_cancel_id.clone()), room_id);
-    let result = execute_merge_with_cancel(db, &receipt, plan, app, Some(cancel_rx.clone())).await;
+    let result = execute_merge_with_cancel(
+        db,
+        &receipt,
+        plan,
+        app,
+        Some(cancel_rx.clone()),
+        token.as_deref(),
+    )
+    .await;
     let cancelled = merge_cancel_requested(Some(&cancel_rx))
         || result.as_ref().is_err_and(is_merge_cancel_error);
     if cancelled {
         job.finish("cancelled", Some("合并已取消"));
     } else {
         match &result {
-            Ok(merged) => job.finish("done", merged.warning.as_deref()),
+            Ok(merged) => {
+                let messages = [merged.overlap_message.as_deref(), merged.warning.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                job.finish("done", (!messages.is_empty()).then_some(messages.as_str()))
+            }
             Err(e) => job.finish("failed", Some(&e.localized_message())),
         }
     }
@@ -3115,7 +3347,7 @@ async fn execute_merge(
     plan: MergePlan,
     app: Option<&AppHandle>,
 ) -> Result<PostResult, AppError> {
-    execute_merge_with_cancel(db, receipt, plan, app, None).await
+    execute_merge_with_cancel(db, receipt, plan, app, None, None).await
 }
 
 async fn execute_merge_with_cancel(
@@ -3124,6 +3356,7 @@ async fn execute_merge_with_cancel(
     plan: MergePlan,
     app: Option<&AppHandle>,
     cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    token: Option<&str>,
 ) -> Result<PostResult, AppError> {
     if merge_cancel_requested(cancel.as_ref()) {
         return Err(AppError::User("合并已取消".into()));
@@ -3178,57 +3411,115 @@ async fn execute_merge_with_cancel(
     if !plan.missing.is_empty() {
         return Err(missing_files_error(&plan.missing));
     }
-    let staged = merge_publication::prepare(&dir)?;
     if merge_cancel_requested(cancel.as_ref()) {
         discard_merge_work(receipt, parent, &work_id);
         return Err(AppError::User("合并已取消".into()));
     }
-    let durations = probe_merge_durations(&plan.files).await?;
-    if merge_cancel_requested(cancel.as_ref()) {
+    let mut edit = crate::cross_clip::prepare(db, &plan.rows, &plan.files).await?;
+    if let Err(err) = edit.confirm(token) {
         discard_merge_work(receipt, parent, &work_id);
-        return Err(AppError::User("合并已取消".into()));
+        return Err(err);
     }
-    let expected_ms = actual_total_ms(&durations);
-    let expected = expected_ms.map(|total_ms| postprocess::MergeDurationExpectation {
-        total_ms: total_ms.max(0) as u64,
-        min_clip_ms: durations
-            .iter()
-            .filter_map(|value| value.filter(|ms| *ms > 0).map(|ms| ms as u64))
-            .min(),
-    });
-    let total_ms = expected_ms.unwrap_or(plan.total_ms);
-    let sources = retime_danmaku_sources(plan.danmaku, &durations);
+    let total_ms = edit.preview.duration_ms;
     let progress = app.map(|app| postprocess::Progress {
         app,
         task: "merge",
         total_ms,
+        offset_ms: 0,
     });
-    let mut merged = match postprocess::merge_into_with_cancel(
-        staged.clone(),
-        &plan.files,
-        expected,
-        progress.as_ref(),
-        cancel.clone(),
-    )
-    .await
-    {
-        Ok(merged) => merged,
-        Err(err) => {
-            if merge_cancel_requested(cancel.as_ref()) || is_merge_cancel_error(&err) {
-                discard_merge_work(receipt, parent, &work_id);
-                return Err(AppError::User("合并已取消".into()));
+    let saved = {
+        let dir = dir.clone();
+        let token = edit.preview.token.clone();
+        let removed = edit.removed.clone();
+        tokio::task::spawn_blocking(move || merge_publication::resume_video(&dir, &token, &removed))
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))??
+    };
+    let staged = dir.join("out.mp4");
+    let (mut merged, prior_hash) = if let Some(saved) = saved {
+        edit.ranges = saved.ranges;
+        edit.removed = saved.removed;
+        (saved.result, Some(saved.sha))
+    } else {
+        merge_publication::prepare(&dir)?;
+        let result = match edit
+            .render(
+                &plan.rows,
+                &plan.files,
+                &staged,
+                progress.as_ref(),
+                cancel.clone(),
+            )
+            .await
+        {
+            Ok(merged) => merged,
+            Err(err) => {
+                if merge_cancel_requested(cancel.as_ref()) || is_merge_cancel_error(&err) {
+                    discard_merge_work(receipt, parent, &work_id);
+                    return Err(AppError::User("合并已取消".into()));
+                }
+                return Err(err);
             }
-            return Err(err);
-        }
+        };
+        (result, None)
     };
     if merge_cancel_requested(cancel.as_ref()) {
         discard_merge_work(receipt, parent, &work_id);
         return Err(AppError::User("合并已取消".into()));
     }
+    edit.ensure_current(&plan.rows, &plan.files).await?;
+    let archives = plan
+        .rows
+        .iter()
+        .map(|r| crate::chat_archive::locate(db, r))
+        .collect::<Result<Vec<_>, _>>()?;
+    let output_ms = merged
+        .duration_ms
+        .map(|n| n as i64)
+        .unwrap_or(edit.preview.duration_ms);
     let auto_ass = crate::settings::load(db).record_danmaku_auto_ass;
     let room_id = plan.room_id.clone().unwrap_or_default();
     let pending = tokio::task::spawn_blocking(move || {
-        let chat = merge_danmaku_files(&sources, &staged, auto_ass);
+        let sha = match prior_hash {
+            Some(sha) => sha,
+            None => {
+                let sha = crate::fsutil::file_sha256(&staged)?;
+                let mut result = merged.clone();
+                result.path = "out.mp4".into();
+                merge_publication::save_video(
+                    &dir,
+                    &merge_publication::VideoCheckpoint {
+                        token: edit.preview.token.clone(),
+                        removed: edit.removed.clone(),
+                        ranges: edit.ranges.clone(),
+                        sha: sha.clone(),
+                        result,
+                    },
+                )?;
+                sha
+            }
+        };
+        let mut chat = crate::chat_archive::merge::merge(
+            &archives,
+            &plan.rows,
+            &edit.durations,
+            &edit.removed,
+            &staged,
+            output_ms,
+        )?;
+        if auto_ass {
+            merge_ass(&mut chat, &staged);
+        }
+        if staged.with_extension("chat.raw.jsonl").is_file() {
+            let message = crate::i18n::text(
+                "成片已独立保存原始弹幕",
+                "Original chat saved with the merged recording",
+            );
+            merged.message = Some(match merged.message.take() {
+                Some(m) => format!("{m} · {message}"),
+                None => message.to_string(),
+            });
+        }
         if !chat.warnings.is_empty() {
             let warning = chat.warnings.join("\n");
             tracing::warn!(%warning, "合并视频已完成，部分弹幕文件处理失败");
@@ -3238,10 +3529,11 @@ async fn execute_merge_with_cancel(
         session.danmaku_path = chat.path.as_ref().map(|_| "out.jsonl".to_owned());
         merged.path = "out.mp4".into();
         let pending = PendingMerge {
+            edit: Some(edit.receipt(&plan.rows)),
             sidecars: merge_publication::sidecars(&staged)?,
             result: merged,
             session,
-            sha256: Some(crate::fsutil::file_sha256(&staged)?),
+            sha256: Some(sha),
         };
         merge_publication::checkpoint(&dir, &pending)?;
         Ok::<_, AppError>(pending)
@@ -3314,33 +3606,24 @@ fn count_lines(path: &std::path::Path) -> i64 {
 }
 
 /// Preserve the validated video even if a recorded chat track is unavailable.
-fn merge_danmaku_files(
-    sources: &[postprocess::DanmakuSource],
-    video: &Path,
-    export_ass: bool,
-) -> postprocess::MergedChat {
-    let mut chat =
-        postprocess::merge_danmaku(sources, video).unwrap_or_else(|e| postprocess::MergedChat {
-            path: None,
-            warnings: vec![e.to_string()],
-        });
-    if export_ass {
-        if let Some(track) = &chat.path {
-            let canvas = crate::post::probe_display_size_sync(video)
-                .map(|(width, height)| postprocess::AssCanvas::new(width, height))
-                .unwrap_or_default();
-            if let Err(e) = postprocess::write_danmaku_ass_if_missing_for_canvas(track, canvas) {
-                chat.warnings.push(e.to_string());
-            }
+fn merge_ass(chat: &mut postprocess::MergedChat, video: &Path) {
+    if let Some(track) = &chat.path {
+        let canvas = crate::post::probe_display_size_sync(video)
+            .map(|(width, height)| postprocess::AssCanvas::new(width, height))
+            .unwrap_or_default();
+        if let Err(e) = postprocess::write_danmaku_ass_if_missing_for_canvas(track, canvas) {
+            chat.warnings.push(e.to_string());
         }
     }
-    chat
 }
 
 struct MergePlan {
+    rows: Vec<RecordSession>,
     output_dir: Option<PathBuf>,
     files: Vec<PathBuf>,
+    #[cfg(test)]
     danmaku: Vec<postprocess::DanmakuSource>,
+    #[cfg(test)]
     total_ms: i64,
     room_id: Option<String>,
     /// 数据库有记录、但磁盘上找不到的片段；调用方必须报错，不能静默少合一段。
@@ -3378,10 +3661,12 @@ fn merge_plan(mut sessions: Vec<RecordSession>) -> MergePlan {
         .filter(|p| p.is_absolute())
         .and_then(Path::parent)
         .map(Path::to_owned);
+    #[cfg(test)]
     let total_ms: i64 = sessions
         .iter()
         .map(|session| session.duration_ms.max(0))
         .sum();
+    #[cfg(test)]
     let danmaku = sessions
         .iter()
         .map(|session| postprocess::DanmakuSource {
@@ -3393,10 +3678,12 @@ fn merge_plan(mut sessions: Vec<RecordSession>) -> MergePlan {
     let mut files = Vec::new();
     let mut sources = Vec::with_capacity(sessions.len());
     let mut all_sources_ready = true;
+    let rows = sessions.clone();
     for session in sessions {
         let source_candidate = session
             .source_path
             .as_deref()
+            .filter(|_| !session.source_deleted)
             .map(str::trim)
             .filter(|path| !path.is_empty())
             .map(PathBuf::from)
@@ -3434,9 +3721,12 @@ fn merge_plan(mut sessions: Vec<RecordSession>) -> MergePlan {
         files = sources;
     }
     MergePlan {
+        rows,
         output_dir,
         files,
+        #[cfg(test)]
         danmaku,
+        #[cfg(test)]
         total_ms,
         room_id,
         missing,
@@ -3459,29 +3749,8 @@ fn missing_files_error(missing: &[String]) -> AppError {
     ))
 }
 
-/// 逐个 ffprobe 合并源；数组顺序与 `merge_plan.files` 一致。
-async fn probe_merge_durations(files: &[PathBuf]) -> Result<Vec<Option<i64>>, AppError> {
-    let mut durations = Vec::with_capacity(files.len());
-    for file in files {
-        let duration = crate::post::media_duration_ms(file)
-            .await
-            .map(|ms| ms as i64)
-            .filter(|ms| *ms > 0);
-        if duration.is_none() {
-            // A stream with no declared duration can still be valid (including without ffprobe).
-            crate::post::validate_media(file).await.map_err(|err| {
-                AppError::User(format!(
-                    "录像无法读取，已停止合并：{}（{err}）",
-                    file.display()
-                ))
-            })?;
-        }
-        durations.push(duration);
-    }
-    Ok(durations)
-}
-
 /// 只有所有源都探测成功才使用容器时长，避免一段失败后偏移半新半旧。
+#[cfg(test)]
 fn actual_total_ms(durations: &[Option<i64>]) -> Option<i64> {
     if durations.is_empty() || durations.iter().any(Option::is_none) {
         return None;
@@ -3489,6 +3758,7 @@ fn actual_total_ms(durations: &[Option<i64>]) -> Option<i64> {
     Some(durations.iter().map(|value| value.unwrap_or(0)).sum())
 }
 
+#[cfg(test)]
 fn retime_danmaku_sources(
     mut sources: Vec<postprocess::DanmakuSource>,
     durations: &[Option<i64>],
@@ -3548,8 +3818,10 @@ mod tests {
         std::fs::create_dir_all(&work).unwrap();
         let receipt = dir.path().join("pending.json");
         let pending = PendingMerge {
+            edit: None,
             sidecars: Vec::new(),
             result: PostResult {
+                overlap_message: None,
                 kind: "merge".into(),
                 path: "out.mp4".into(),
                 size: 10,
@@ -4003,7 +4275,9 @@ mod tests {
         std::fs::write(staged.with_extension("jsonl"), b"{\"t\":1}\n").unwrap();
         let receipt = root.join("pending.json");
         let mut pending = PendingMerge {
+            edit: None,
             result: PostResult {
+                overlap_message: None,
                 kind: "merge".into(),
                 path: "out.mp4".into(),
                 size: staged.metadata().unwrap().len() as i64,
@@ -5619,6 +5893,7 @@ mod tests {
         )
         .unwrap();
         let merged = PostResult {
+            overlap_message: None,
             kind: "merge".into(),
             path: video.display().to_string(),
             size: 12,
@@ -5868,6 +6143,166 @@ mod tests {
             r"C:\Temp\live, 3.mp4"
         );
     }
+
+    #[test]
+    fn finalize_retry_allows_only_safely_closed_recording_rows() {
+        let db = fixture_db();
+        db.exec_batch_for_test(
+            "INSERT INTO record_session(id,room_id,started_at,status,capture_closed_at)
+             VALUES ('open','room',10,'recording',NULL),('closed','room',20,'recording',1700);",
+        )
+        .unwrap();
+        let open = db.get_session("open").unwrap().unwrap();
+        let err = ensure_finalize_capture_closed(&db, &open).unwrap_err();
+        assert!(err.to_string().contains("还在录制"));
+        let closed = db.get_session("closed").unwrap().unwrap();
+        ensure_finalize_capture_closed(&db, &closed).unwrap();
+        assert_eq!(db.capture_closed_at("closed").unwrap(), Some(1700));
+        assert_eq!(db.capture_closed_at("open").unwrap(), None);
+
+        // 旧版本没有 capture_closed_at 的终态行保持原有可重试行为。
+        let finished = session("done", 30, PathBuf::from("/tmp/done.mp4"));
+        db.create_session(&finished).unwrap();
+        ensure_finalize_capture_closed(&db, &finished).unwrap();
+    }
+
+    #[test]
+    fn finalize_retry_rejects_concurrent_finalize_and_startup_recovery() {
+        let db = fixture_db();
+        let target = session("s1", 100, PathBuf::from("/tmp/s1.mp4"));
+        db.create_session(&target).unwrap();
+        let jobs = crate::jobs::Jobs::new();
+        jobs.attach_db(std::sync::Arc::new(
+            crate::db::Db::open(Path::new(":memory:")).unwrap(),
+        ));
+        let recorder = crate::recorder::Recorder::new(
+            std::sync::Arc::new(crate::db::Db::open(Path::new(":memory:")).unwrap()),
+            PathBuf::from("/tmp"),
+            None,
+        );
+
+        // 启动恢复的静默 finalize 任务阻塞所有手动重试。
+        let recovery = jobs.begin_silent("finalize", "恢复上次录制", None);
+        let err =
+            ensure_finalize_retry_not_concurrent(&db, &jobs, &recorder, &target, "s1").unwrap_err();
+        assert!(err.to_string().contains("恢复"));
+        drop(recovery);
+
+        // 同一场仍在收尾的 finalize 任务阻塞重试。
+        let running = jobs.begin_for(
+            "finalize",
+            "收尾",
+            None,
+            Some("s1".into()),
+            Some("room".into()),
+        );
+        let err =
+            ensure_finalize_retry_not_concurrent(&db, &jobs, &recorder, &target, "s1").unwrap_err();
+        assert!(err.to_string().contains("收尾"));
+        drop(running);
+
+        // 其他场次的收尾不阻塞本场。
+        let other = jobs.begin_for(
+            "finalize",
+            "收尾",
+            None,
+            Some("other".into()),
+            Some("room".into()),
+        );
+        ensure_finalize_retry_not_concurrent(&db, &jobs, &recorder, &target, "s1").unwrap();
+        drop(other);
+    }
+
+    #[test]
+    fn line_infos_recording_preview_uses_saved_prefs_and_watch_query_stays_independent() {
+        use crate::platform::{Codec, StreamCandidate, StreamFormat, StreamGroup, StreamPlan};
+        let candidate = |name: &str, codec: Codec, format: StreamFormat| StreamCandidate {
+            id: format!("{name}-{codec:?}-{format:?}"),
+            name: name.into(),
+            weight: 1.0,
+            format,
+            codec: Some(codec),
+            width: None,
+            height: None,
+            fps: None,
+            bitrate_kbps: Some(2_000),
+            url: Some(format!("http://127.0.0.1:9/{name}")),
+            headers: Default::default(),
+            attrs: [("qn".to_string(), "250".to_string())]
+                .into_iter()
+                .collect(),
+        };
+        let qualities = vec![
+            omnirec_ipc::QualityInfo {
+                qn: 10_000,
+                label: "原画".into(),
+                hint: None,
+                available: true,
+                codec: Some("h264".into()),
+            },
+            omnirec_ipc::QualityInfo {
+                qn: 250,
+                label: "超清".into(),
+                hint: None,
+                available: true,
+                codec: Some("h264".into()),
+            },
+        ];
+        let plan = StreamPlan {
+            qualities: qualities.clone(),
+            groups: vec![
+                StreamGroup {
+                    name: "线路A".into(),
+                    priority: 0,
+                    candidates: vec![
+                        candidate("h264-flv", Codec::H264, StreamFormat::Flv),
+                        candidate("h265-hls", Codec::H265, StreamFormat::Hls),
+                        candidate("h264-hls", Codec::H264, StreamFormat::Hls),
+                    ],
+                },
+                StreamGroup {
+                    name: "仅AV1".into(),
+                    priority: 1,
+                    candidates: vec![candidate("av1", Codec::Av1, StreamFormat::Hls)],
+                },
+            ],
+        };
+        let prefs = crate::recorder::StreamPrefs {
+            qn: 250,
+            codec: Some(Codec::H265),
+            format: Some(StreamFormat::Hls),
+        };
+        let recording = line_infos("bilibili", &plan, Some(prefs));
+        assert_eq!(recording[0].quality, "h265-hls");
+        assert_eq!(recording[0].codec.as_deref(), Some("h265"));
+        assert_eq!(recording[0].source_format.as_deref(), Some("hls"));
+        assert_eq!(recording[0].unavailable_reason, None);
+        assert_eq!(recording[1].quality, "—");
+        assert_eq!(recording[1].codec, None);
+        assert_eq!(recording[1].source_format, None);
+        assert_eq!(recording[1].unavailable_reason.as_deref(), Some("av1_only"));
+
+        // 观看查询沿用原行为，不返回录制预计字段。
+        let watch = line_infos("bilibili", &plan, None);
+        assert_eq!(watch[0].quality, "h264-flv");
+        assert_eq!(watch[0].codec, None);
+        assert_eq!(watch[0].source_format, None);
+        assert_eq!(watch[0].unavailable_reason, None);
+
+        // 设置字符串映射到与正式录制一致的偏好。
+        let db = fixture_db();
+        let mut settings = crate::settings::load(&db);
+        settings.record_codec = "h265".into();
+        settings.record_source_format = "ts".into();
+        assert_eq!(
+            crate::recorder::StreamPrefs::from_settings(&settings, 250),
+            crate::recorder::StreamPrefs {
+                qn: 250,
+                codec: Some(Codec::H265),
+                format: Some(StreamFormat::HttpTs),
+            }
+        );
+    }
 }
 
 // ---- 代理 ----
@@ -6047,6 +6482,9 @@ pub async fn settings_update(
         }
     };
     let saved = &receipt.settings;
+    if saved.monitor_interval_sec == 0 {
+        state.recorder.cancel_all_scene_starts();
+    }
     crate::i18n::set_preference(&saved.language);
     // save 已在 spawn_blocking 里完成 ffmpeg -version 校验，这里直接同步结果，
     // 不在 Tokio 工作线程上再同步起一次子进程（F-59）。
@@ -6603,10 +7041,13 @@ pub async fn media_danmaku(
         .filter(|path| Path::new(path).is_absolute() && Path::new(path).is_file())
         .ok_or_else(|| AppError::User("这段录像没有弹幕文件".into()))?;
     let track = PathBuf::from(&path);
-    let messages =
+    let mut messages =
         tokio::task::spawn_blocking(move || crate::replay_index::read(&track, from_ms, to_ms))
             .await
             .map_err(|err| AppError::Internal(err.to_string()))??;
+    messages.retain(|msg| {
+        msg.offset_ms >= 0 && (session.duration_ms <= 0 || msg.offset_ms < session.duration_ms)
+    });
     tracing::debug!(target: "omnirec_lib::commands", session_id = %session_id, count = messages.len(), from_ms, to_ms, "读取录像弹幕窗口");
     Ok(messages)
 }

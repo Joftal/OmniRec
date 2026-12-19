@@ -359,6 +359,9 @@ fn split_confirm_outcomes(outcomes: Vec<(LiveStatus, bool)>) -> ConfirmLiveOutco
 fn apply_confirmation(status: &mut LiveStatus, info: &RoomInfo) {
     status.is_live = info.is_live;
     if info.is_live {
+        if !info.room_name.trim().is_empty() {
+            status.title = info.room_name.clone();
+        }
         status.started_at = info.started_at.or(status.started_at);
         if info.online.is_some() {
             status.online = info.online;
