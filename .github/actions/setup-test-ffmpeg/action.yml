@@ -1,0 +1,28 @@
+name: Set up FFmpeg for Rust tests
+description: Provide FFmpeg and ffprobe before spawning recording processes
+runs:
+  using: composite
+  steps:
+    - if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        if ! command -v ffmpeg || ! command -v ffprobe; then
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg
+        fi
+        ffmpeg -version
+        ffprobe -version
+    - if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $zip = Join-Path $env:RUNNER_TEMP 'ffmpeg.zip'
+        $build = 'ffmpeg-9.1-essentials_build'
+        curl.exe --fail --location --retry 3 --silent --show-error "https://github.com/GyanD/codexffmpeg/releases/download/9.1/$build.zip" -o $zip
+        if ($LASTEXITCODE -ne 0) { throw "FFmpeg download failed" }
+        if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne 'b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd') {
+          throw "FFmpeg archive checksum mismatch"
+        }
+        Expand-Archive -LiteralPath $zip -DestinationPath $env:RUNNER_TEMP
+        $env:Path = "$env:RUNNER_TEMP\$build\bin;$env:Path"
+        "$env:RUNNER_TEMP\$build\bin" >> $env:GITHUB_PATH
+        ffmpeg -version
+        ffprobe -version

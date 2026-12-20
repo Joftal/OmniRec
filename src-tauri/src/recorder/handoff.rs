@@ -753,7 +753,7 @@ impl Recorder {
             {
                 break 'run Handoff::Deferred;
             }
-            let (mut retired, previous) = {
+            let (mut retired, _previous) = {
                 let mut inner = self.inner.lock().expect("录制状态被污染");
                 let Some(active) = inner.get_mut(room_id) else {
                     break 'run Handoff::Deferred;
@@ -818,12 +818,14 @@ impl Recorder {
             drop(_launch);
             drop(_serial);
             let _ = retired.wait().await;
-            drop(previous);
+            #[cfg(unix)]
+            drop(_previous);
             Handoff::Switched
         };
         if let Some(child) = trial_child {
             reap_trial_child(child).await;
         }
+        #[cfg(unix)]
         drop(trial_output);
         if let Some((path, marker)) = marker_rollback {
             if self

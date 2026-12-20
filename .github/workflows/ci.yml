@@ -80,6 +80,9 @@ jobs:
           pnpm build
           pnpm test
 
+      - name: Set up FFmpeg for recording tests
+        uses: ./.github/actions/setup-test-ffmpeg
+
       - name: Check Rust crates
         shell: bash
         run: |
@@ -97,16 +100,6 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $zip = Join-Path $env:RUNNER_TEMP 'ffmpeg.zip'
-          $build = 'ffmpeg-9.1-essentials_build'
-          curl.exe --fail --location --retry 3 --silent --show-error "https://github.com/GyanD/codexffmpeg/releases/download/9.1/$build.zip" -o $zip
-          if ($LASTEXITCODE -ne 0) { throw "FFmpeg download failed" }
-          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne 'b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd') {
-            throw "FFmpeg archive checksum mismatch"
-          }
-          Expand-Archive -LiteralPath $zip -DestinationPath $env:RUNNER_TEMP
-          $env:Path = "$env:RUNNER_TEMP\$build\bin;$env:Path"
-          ffmpeg -version
           $result = cargo test --manifest-path src-tauri/Cargo.toml --locked --lib -- --ignored --exact `
             recorder::recovery_tests::ffmpeg_private_segments_keep_audio_and_video_through_the_recording_command `
             recorder::recovery_tests::windows_recording_stop_flushes_the_live_segment_before_strict_decoding

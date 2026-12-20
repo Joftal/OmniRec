@@ -195,10 +195,42 @@ async fn proxy_tls_with(
     }
 }
 
+// native-tls 的 Schannel 后端不透传底层 io::Error，系统错误文案也随语言变化。
+// 只取标准库追加在末尾的系统错误码。证书与信任失败即使同时提到断开也不能兜底。
+fn windows_os_error_code(text: &str) -> Option<u32> {
+    let (_, code) = text.strip_suffix(')')?.rsplit_once("(os error ")?;
+    code.parse::<i32>().ok().map(|value| value as u32)
+}
+
 /// 外层 TLS 失败：证书/名称问题归配置错误，连接被关闭/重置归端点临时不可达，
 /// 其余握手失败（如把明文端口当 HTTPS 代理）归协议配置错误；均不跳过校验。
 fn outer_tls_failure(err: &native_tls::Error) -> StageError {
-    let text = err.to_string().to_ascii_lowercase();
+    classify_outer_tls_failure(&err.to_string())
+}
+
+fn classify_outer_tls_failure(display: &str) -> StageError {
+    let text = display.trim_end().to_ascii_lowercase();
+    let windows_code = windows_os_error_code(&text);
+    // Schannel 的证书错误、吊销检查错误及 CERT_E_* / TRUST_E_*。
+    if matches!(
+        windows_code,
+        Some(
+            0x8009_0311
+                | 0x8009_0322
+                | 0x8009_0325
+                | 0x8009_0327
+                | 0x8009_0328
+                | 0x8009_0349
+                | 0x8009_0352
+                | 0x8009_0353
+                | 0x8009_2010
+                | 0x8009_2012
+                | 0x8009_2013
+                | 0x800B_0100..=0x800B_0114
+        )
+    ) {
+        return StageError::new("proxy_tls", "proxy_cert", Fault::Config("proxy_cert"));
+    }
     let has = |keys: &[&str]| keys.iter().any(|key| text.contains(key));
     if has(&[
         "cert",
@@ -211,7 +243,11 @@ fn outer_tls_failure(err: &native_tls::Error) -> StageError {
     ]) {
         return StageError::new("proxy_tls", "proxy_cert", Fault::Config("proxy_cert"));
     }
-    if has(&[
+    // 仅已知的 Winsock 网络中断、拒绝、超时和不可达错误归为临时故障。
+    if matches!(
+        windows_code,
+        Some(10050..=10054 | 10057 | 10058 | 10060 | 10061 | 10064 | 10065 | 10101)
+    ) || has(&[
         "closed",
         "reset",
         "eof",
@@ -415,11 +451,12 @@ pub(super) mod test_support {
     use std::process::Command;
     use std::sync::OnceLock;
 
-    /// 运行时在临时目录用 openssl 合成的自签测试证书；私钥不进入源码或仓库。
+    /// 运行时在隔离临时目录用 openssl 合成的专用测试根 CA 与 localhost 叶子证书；
+    /// 私钥与根证书不进入源码或仓库，也不写入系统信任设置。
     pub struct TestTls {
+        root_pem: Vec<u8>,
         cert_pem: Vec<u8>,
         key_pem: Vec<u8>,
-        _dir: tempfile::TempDir,
     }
 
     /// 单测共用本机回环端口与简短的 3 秒超时预算：串行执行，避免并行用例复用端口互相干扰。
@@ -443,57 +480,109 @@ pub(super) mod test_support {
         .as_ref()
     }
 
-    fn generate() -> Result<TestTls, String> {
-        let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
-        let cert = dir.path().join("cert.pem");
-        let key = dir.path().join("key.pem");
-        let cert_arg = cert.to_str().ok_or("临时证书路径不是 UTF-8")?;
-        let key_arg = key.to_str().ok_or("临时私钥路径不是 UTF-8")?;
+    fn openssl(dir: &std::path::Path, args: &[&str]) -> Result<(), String> {
         let output = Command::new("openssl")
-            .args([
-                "req",
-                "-x509",
-                "-newkey",
-                "rsa:2048",
-                "-nodes",
-                "-keyout",
-                key_arg,
-                "-out",
-                cert_arg,
-                "-days",
-                "365",
-                "-subj",
-                "/CN=localhost",
-                "-addext",
-                "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:::1",
-                "-addext",
-                "basicConstraints=critical,CA:TRUE",
-                "-addext",
-                "keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign",
-                "-addext",
-                "extendedKeyUsage=serverAuth",
-            ])
+            .current_dir(dir)
+            .args(args)
             .output()
             .map_err(|err| format!("无法启动 openssl：{err}"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "openssl 生成测试证书失败：{}",
-                String::from_utf8_lossy(&output.stderr)
-            ));
+        if output.status.success() {
+            return Ok(());
         }
-        let cert_pem = std::fs::read(&cert).map_err(|err| err.to_string())?;
-        let key_pem = std::fs::read(&key).map_err(|err| err.to_string())?;
+        Err(format!(
+            "openssl {} 失败：{}",
+            args.first().copied().unwrap_or(""),
+            String::from_utf8_lossy(&output.stderr)
+        ))
+    }
+
+    fn make_csr(path: &std::path::Path, stem: &str, cn: &str) -> Result<(), String> {
+        let key = format!("{stem}.key");
+        let csr = format!("{stem}.csr");
+        let subject = format!("/CN={cn}");
+        openssl(
+            path,
+            &[
+                "req", "-new", "-newkey", "rsa:2048", "-nodes", "-sha256", "-keyout", &key, "-out",
+                &csr, "-subj", &subject,
+            ],
+        )
+    }
+
+    fn sign_csr(
+        path: &std::path::Path,
+        csr: &str,
+        cert: &str,
+        days: &str,
+        ext: &str,
+        issuer: &[&str],
+    ) -> Result<(), String> {
+        let mut args = vec![
+            "x509", "-req", "-in", csr, "-sha256", "-days", days, "-extfile", ext, "-out", cert,
+        ];
+        args.extend_from_slice(issuer);
+        openssl(path, &args)
+    }
+
+    fn generate() -> Result<TestTls, String> {
+        let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+        let path = dir.path();
+        std::fs::write(
+            path.join("ca.ext"),
+            "basicConstraints=critical,CA:TRUE\n\
+             keyUsage=critical,keyCertSign,cRLSign\n\
+             subjectKeyIdentifier=hash\n",
+        )
+        .map_err(|err| err.to_string())?;
+        std::fs::write(
+            path.join("leaf.ext"),
+            "basicConstraints=critical,CA:FALSE\n\
+             keyUsage=critical,digitalSignature,keyEncipherment\n\
+             extendedKeyUsage=serverAuth\n\
+             subjectAltName=DNS:localhost,IP:127.0.0.1,IP:::1\n",
+        )
+        .map_err(|err| err.to_string())?;
+
+        // 专用测试根 CA：自签、CA:TRUE，仅作为本进程测试信任锚，不写入系统信任。
+        make_csr(path, "ca", "OmniRec Test Root CA")?;
+        sign_csr(
+            path,
+            "ca.csr",
+            "ca.pem",
+            "30",
+            "ca.ext",
+            &["-signkey", "ca.key"],
+        )?;
+
+        // 独立的 localhost 叶子证书：CA:FALSE、serverAuth、SHA256，私钥转为 PKCS#8。
+        make_csr(path, "leaf", "localhost")?;
+        openssl(
+            path,
+            &[
+                "pkcs8", "-topk8", "-nocrypt", "-in", "leaf.key", "-out", "leaf.pk8",
+            ],
+        )?;
+        sign_csr(
+            path,
+            "leaf.csr",
+            "leaf.pem",
+            "7",
+            "leaf.ext",
+            &["-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial"],
+        )?;
+
+        let read = |name: &str| std::fs::read(path.join(name)).map_err(|err| err.to_string());
         Ok(TestTls {
-            cert_pem,
-            key_pem,
-            _dir: dir,
+            root_pem: read("ca.pem")?,
+            cert_pem: read("leaf.pem")?,
+            key_pem: read("leaf.pk8")?,
         })
     }
 
     impl TestTls {
         pub fn identity(&self) -> native_tls::Identity {
             native_tls::Identity::from_pkcs8(&self.cert_pem, &self.key_pem)
-                .expect("合成测试证书应可解析")
+                .expect("合成测试叶子证书与 PKCS#8 私钥应可解析")
         }
 
         pub fn acceptor(&self) -> native_tls::TlsAcceptor {
@@ -502,12 +591,12 @@ pub(super) mod test_support {
                 .expect("测试 TLS 服务端应可构造")
         }
 
-        /// 仅测试用信任锚：仍开启完整证书链与主机名校验，不跳过任何校验。
+        /// 仅测试用信任锚：只额外加入测试根证书，仍开启完整证书链与主机名校验，不跳过任何校验。
         pub fn trusted_connector(&self) -> native_tls::TlsConnector {
-            let cert = native_tls::Certificate::from_pem(&self.cert_pem)
-                .expect("合成测试证书应可载入信任锚");
+            let root = native_tls::Certificate::from_pem(&self.root_pem)
+                .expect("合成测试根证书应可载入信任锚");
             native_tls::TlsConnector::builder()
-                .add_root_certificate(cert)
+                .add_root_certificate(root)
                 .build()
                 .expect("测试 TLS 客户端应可构造")
         }
@@ -799,7 +888,7 @@ mod tests {
     #[tokio::test]
     async fn outer_tls_failures_are_classified_without_skipping_verification() {
         let _guard = super::test_support::serial().await;
-        // 运行时合成的自签证书不受系统信任：客户端必须拒绝并归为代理证书错误。
+        // 临时测试根签发的证书不受系统信任：客户端必须拒绝并归为代理证书错误。
         if let Some(tls) = test_tls() {
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
             let port = listener.local_addr().expect("addr").port();
@@ -859,6 +948,27 @@ mod tests {
         );
         assert_eq!(err, Fault::TemporaryEndpoint);
         let _ = closer.await;
+    }
+
+    #[test]
+    fn localized_windows_tls_errors_use_exact_os_error_suffix() {
+        let temporary = Fault::TemporaryEndpoint;
+        let cert = Fault::Config("proxy_cert");
+        let protocol = Fault::Config("proxy_protocol");
+        for (display, code, fault) in [
+            ("远程主机强迫关闭了一个现有的连接。 (os error 10054)", "tcp", temporary),
+            ("An existing connection was forcibly closed by the remote host. (os error 10054)", "tcp", temporary),
+            ("由于软件导致连接中止。 (os error 10053)", "tcp", temporary),
+            ("证书链由不受信任的颁发机构颁发。 (os error -2146893019)", "proxy_cert", cert),
+            ("The certificate chain was issued by an authority that is not trusted. (os error -2146893019)", "proxy_cert", cert),
+            ("目标主体名称不正确。 (os error -2146893022)", "proxy_cert", cert),
+            ("收到的消息意外或格式不正确。 (os error -2146893048)", "tls", protocol),
+            ("The message received was unexpected or badly formatted. (os error -2146893048)", "tls", protocol),
+            ("证书错误 (os error 10054) 不是末尾后缀", "tls", protocol),
+        ] {
+            let err = classify_outer_tls_failure(display);
+            assert_eq!((err.stage, err.code, err.fault), ("proxy_tls", code, fault), "{display}");
+        }
     }
 
     #[tokio::test]

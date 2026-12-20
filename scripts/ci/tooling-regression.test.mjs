@@ -13,6 +13,14 @@ test("CI、发布流程和本地依赖检查共用测试入口", () => {
   }
 });
 
+test("CI 和发布流程在 Rust 录制测试之前准备 FFmpeg", () => {
+  for (const workflow of ["ci.yml", "build-release.yml"]) {
+    const source = readFileSync(new URL("../../.github/workflows/" + workflow, import.meta.url), "utf8");
+    const setup = source.indexOf("uses: ./.github/actions/setup-test-ffmpeg");
+    assert.ok(setup >= 0 && setup < source.indexOf("cargo test --locked --lib"), workflow);
+  }
+});
+
 test("识别依赖子路径、动态导入、样式、invoke 别名和仅调试注册的命令", t => {
   const root = mkdtempSync(join(tmpdir(), "omnirec-refs-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));

@@ -633,7 +633,7 @@ pub(crate) async fn merge_into_with_cancel(
     .await
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 async fn merge_into_until(
     binary: &str,
     out: PathBuf,

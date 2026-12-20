@@ -142,6 +142,9 @@ jobs:
           pnpm check:design:strict
           pnpm test
 
+      - name: Set up FFmpeg for recording tests
+        uses: ./.github/actions/setup-test-ffmpeg
+
       - name: Test Rust core
         shell: bash
         run: |
