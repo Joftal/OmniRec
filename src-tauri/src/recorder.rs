@@ -35,9 +35,9 @@ use crate::segment;
 mod acquisition;
 mod boundary;
 mod handoff;
+mod live_alignment;
 mod restoration;
 mod selection;
-mod trial_output;
 use acquisition::acquire_media_once_with_clock;
 pub(crate) use acquisition::menu_candidate;
 pub(crate) use acquisition::menu_unavailable_reason;
@@ -541,9 +541,145 @@ struct SegmentTrial {
     platform: String,
     preferred_line: Option<String>,
     egress_key: u64,
+    /// 295 主动画质交接的未提交候选；自然续录试启动为 false。
+    quality_trial: bool,
+    // try_wait 回收子进程后 Child::id() 为空，撤回时仍需核对初始 PID。
+    writer_pid: Option<u32>,
+}
+
+/// 从试录字段组装 Active 时的增长/稳定观察基线。
+struct SegmentActiveOptions {
+    media_baseline_bytes: u64,
+    promotion_baseline_ms: i64,
 }
 
 impl SegmentTrial {
+    fn timeline_for(&self, last_part: u32) -> timeline::Timeline {
+        let mut timeline = timeline::Timeline::default();
+        timeline.set_session(&self.session_id);
+        timeline.update(&self.path, self.writer_start_ms, 0, &self.progress);
+        timeline.note_part(last_part);
+        timeline
+    }
+
+    /// 自然续录换段与主动画质接管共用的 Active 初始化，避免复制字段后漏掉新字段。
+    fn into_active(
+        self,
+        room_id: &str,
+        timeline: timeline::Timeline,
+        options: SegmentActiveOptions,
+    ) -> Active {
+        let SegmentTrial {
+            quality_ranks,
+            path,
+            session_id,
+            danmaku,
+            chat_create_failed,
+            danmaku_path: _,
+            child,
+            progress,
+            stderr_tail,
+            media,
+            started_mono,
+            started_at,
+            candidate,
+            line,
+            actual_qn,
+            quality_history,
+            host_name,
+            live_started_at,
+            live_started_source,
+            target_qn,
+            plan_qn,
+            target_quality,
+            prefs,
+            split,
+            post,
+            auto_ass,
+            notify_live,
+            notify_error,
+            title,
+            title_changes,
+            writer_start_ms,
+            platform,
+            preferred_line,
+            egress_key,
+            quality_trial: _,
+            writer_pid: _,
+        } = self;
+        let media_duration_ms = Some(timeline.duration_ms());
+        let recording = RecordingInfo {
+            saved_codec: None,
+            saved_source_format: None,
+            saved_line: preferred_line.clone(),
+            restore_stage: None,
+            restore_reason: None,
+            restore_attempts: 0,
+            task_elapsed_base_ms: 0,
+            task_id: None,
+            quality_state: None,
+            room_id: room_id.to_string(),
+            session_id: session_id.clone(),
+            file_path: path.display().to_string(),
+            started_at,
+            quality: candidate.name.clone(),
+            line: line.clone(),
+            codec: candidate_codec_string(candidate.codec),
+            source_format: Some(candidate.format.as_str().to_string()),
+            target_qn,
+            target_quality,
+            phase: "recording".into(),
+            waiting_reason: None,
+            waiting_since_ms: None,
+            deadline_ms: None,
+            media_duration_ms,
+        };
+        let mut active = ActiveAssemble {
+            quality_ranks,
+            cdn: candidate.attrs.get("cdn").cloned(),
+            recording,
+            child,
+            stop_reason: None,
+            started: started_mono,
+            host_name,
+            danmaku,
+            chat_create_failed,
+            live_started_at,
+            live_started_source,
+            qn: actual_qn,
+            target_qn,
+            plan_qn,
+            quality_history,
+            line: preferred_line,
+            prefs,
+            codec: candidate.codec,
+            format: candidate.format,
+            split,
+            title,
+            title_changes,
+            stderr_tail,
+            post,
+            auto_ass,
+            notify_live,
+            notify_error,
+            platform,
+            timeline,
+            progress,
+            first_part: 0,
+            media_input: Some(media),
+            writer_start_ms,
+            media_baseline_bytes: options.media_baseline_bytes,
+            process_media: true,
+            confirmed_media: true,
+            gap_open: false,
+            wait: None,
+            egress_key,
+        }
+        .into_active();
+        active.promotion_baseline_ms = options.promotion_baseline_ms;
+        active
+    }
+
     /// 试启动真正拉起后登记一次普通续录尝试；等待试连与升级不计入。
     /// 此时旧任务仍是唯一 Active，计数先记在旧任务上，交接时再显式继承。
     fn note_launch(active: &mut Active, count_restart: bool) {
@@ -1158,6 +1294,9 @@ fn note_stability_growth(active: &mut Active, progress_ms: i64, bytes: u64, now_
         Some(tracker) => tracker.effective_new_ms(progress_ms),
         None => progress_ms.max(0),
     };
+    let effective_ms = effective_ms
+        .saturating_sub(active.promotion_baseline_ms)
+        .max(0);
     let last_bytes = active.stable_bytes.max(active.media_baseline_bytes);
     if effective_ms <= active.stable_progress_ms || bytes <= last_bytes {
         return false;
@@ -1482,7 +1621,8 @@ impl RetryLimit {
 
 struct Active {
     restore: restoration::Restoration,
-    trial_output: Option<trial_output::TrialOutput>,
+    /// 主动接管前已缓存的进度，不能计入接管后的稳定观察。
+    promotion_baseline_ms: i64,
     quality_ranks: Vec<omnirec_ipc::QualityInfo>,
     pending_settings: Option<(StreamPrefs, Option<String>, Vec<omnirec_ipc::QualityInfo>)>,
     /// 斗鱼线路按取流返回的 CDN 标识跟踪，显示名不参与降权。
@@ -1664,7 +1804,7 @@ impl ActiveAssemble {
         timeline.set_session(&self.recording.session_id);
         let mut active = Active {
             restore: Default::default(),
-            trial_output: None,
+            promotion_baseline_ms: 0,
             quality_ranks: self.quality_ranks,
             pending_settings: None,
             recording: self.recording,
@@ -2432,6 +2572,7 @@ async fn verify_capture_pid_marker(
 }
 
 pub struct Recorder {
+    promotion_history: Mutex<restoration::PromotionHistory>,
     restore_slot: tokio::sync::Semaphore,
     db: Arc<Db>,
     /// 媒体库根目录：设置页可以改，开录时现取，避免改完要重启。
@@ -2484,6 +2625,10 @@ pub struct Recorder {
     background_finalizes: Mutex<HashMap<String, BackgroundFinalizeInfo>>,
     /// 交接登记暂时失败（数据库繁忙或旧进程未确认退出）的现场，按 session 保留证据待复核。
     pending_capture_closes: Mutex<HashMap<String, PendingCaptureClose>>,
+    /// 295 主动试录待接管交接消息：按房间由原 watcher 在循环头串行处理。
+    quality_handoffs: Mutex<HashMap<String, handoff::PendingQualityHandoff>>,
+    /// 候选就绪/撤回时唤醒各房 watcher 重新检查循环头。
+    quality_handoff_tx: tokio::sync::watch::Sender<u64>,
     /// 应用正在退出：此后拒绝任何新开录，避免退出窗口里再起一条会话（C1）。
     shutting_down: AtomicBool,
     /// 广播退出信号：唤醒卡在平台复查/续录等待里的 watcher。
@@ -2540,6 +2685,8 @@ impl Recorder {
             finalizing: Mutex::new(HashSet::new()),
             background_finalizes: Mutex::new(HashMap::new()),
             pending_capture_closes: Mutex::new(HashMap::new()),
+            quality_handoffs: Mutex::new(HashMap::new()),
+            quality_handoff_tx: tokio::sync::watch::channel(0u64).0,
             shutting_down: AtomicBool::new(false),
             shutdown_tx,
             watchers: Mutex::new(HashSet::new()),
@@ -2552,6 +2699,7 @@ impl Recorder {
             offline_seen: Mutex::new(HashSet::new()),
             hard_failures: Mutex::new(HashMap::new()),
             start_failures: Mutex::new(HashMap::new()),
+            promotion_history: Mutex::default(),
             restore_slot: tokio::sync::Semaphore::new(1),
             upgrade_locks: Mutex::new(HashMap::new()),
             danmaku,
@@ -3064,6 +3212,7 @@ impl Recorder {
             .lock()
             .expect("滚动重建记录被污染")
             .note_offline_confirmed(room_id, self.mono_now_ms());
+        restoration::scene_ended(self, room_id);
         self.note_offline_seen(room_id);
         self.resume_auto(room_id);
         true
@@ -3473,6 +3622,7 @@ impl Recorder {
                 self.mono_now_ms(),
             );
         if cleared {
+            restoration::scene_ended(self, room_id);
             tracing::info!(platform, "确认进入新场次，清除上一场滚动重建记录");
         }
         cleared
@@ -3498,6 +3648,17 @@ impl Recorder {
     fn capture_line_exit_attempt(&self, room_id: &str) -> Option<LineExitAttempt> {
         let inner = self.inner.lock().expect("录制状态被污染");
         inner.get(room_id).and_then(line_exit_attempt)
+    }
+
+    /// 同一场的升档观察独立于线路暂让。复用房态复核和续录接入的同场证据，
+    /// 不为次数统计再查一次直播间，也不把平台的正常 EOF 当成已下播。
+    fn settle_short_promotion(&self, room_id: &str) {
+        let mut rows = self.inner.lock().expect("录制状态被污染");
+        if let Some(active) = rows.get_mut(room_id) {
+            if active.stop_reason.is_none() && !active.retry.is_stable() {
+                restoration::promotion_failed(self, active);
+            }
+        }
     }
 
     /// 普通断流只暂让实际尝试的画质、线路、编码和源格式组合。
@@ -4636,6 +4797,11 @@ impl Recorder {
                             saved_codec: None,
                             saved_source_format: None,
                             saved_line: preferred.clone(),
+                            restore_stage: None,
+                            restore_reason: None,
+                            restore_attempts: 0,
+                            task_elapsed_base_ms: 0,
+                            task_id: None,
                             quality_state: None,
                             room_id: room.id.clone(),
                             session_id: session_id.clone(),
@@ -4801,6 +4967,11 @@ impl Recorder {
                         saved_codec: None,
                         saved_source_format: None,
                         saved_line: preferred.clone(),
+                        restore_stage: None,
+                        restore_reason: None,
+                        restore_attempts: 0,
+                        task_elapsed_base_ms: 0,
+                        task_id: None,
                         quality_state: None,
                         room_id: room.id.clone(),
                         session_id: session_id.clone(),
@@ -4960,6 +5131,11 @@ impl Recorder {
                 saved_codec: None,
                 saved_source_format: None,
                 saved_line: preferred.clone(),
+                restore_stage: None,
+                restore_reason: None,
+                restore_attempts: 0,
+                task_elapsed_base_ms: 0,
+                task_id: None,
                 quality_state: None,
                 room_id: room.id.clone(),
                 session_id: session_id.clone(),
@@ -6055,8 +6231,8 @@ impl Recorder {
             if obs.wrote && scan.bytes > active.last_bytes {
                 active.last_bytes = scan.bytes;
             }
-            if obs.wrote {
-                note_stability_growth(active, obs.progress_ms, scan.bytes, now_ms);
+            if obs.wrote && note_stability_growth(active, obs.progress_ms, scan.bytes, now_ms) {
+                restoration::promotion_stable(self, active);
             }
             if active.confirmed_media && !active.gap_open {
                 active.timeline.gap(path);
@@ -6135,6 +6311,30 @@ impl Recorder {
         acquired: AcquiredMedia,
         count_restart: bool,
     ) -> Result<SegmentTrial, AppError> {
+        self.begin_segment_trial_mode(room_id, acquired, count_restart, None)
+            .await
+    }
+
+    /// 295 主动画质接管：启动前独占预留空 source_path，不登记正式 record_session、
+    /// 不消耗普通重建次数；同一套自然换段管道启动候选并附加独立 PID/弹幕写入器。
+    async fn begin_quality_trial(
+        self: &Arc<Self>,
+        room_id: &str,
+        acquired: AcquiredMedia,
+        expected_old_session: &str,
+    ) -> Result<SegmentTrial, AppError> {
+        self.begin_segment_trial_mode(room_id, acquired, false, Some(expected_old_session))
+            .await
+    }
+
+    async fn begin_segment_trial_mode(
+        self: &Arc<Self>,
+        room_id: &str,
+        acquired: AcquiredMedia,
+        count_restart: bool,
+        quality_expected_old: Option<&str>,
+    ) -> Result<SegmentTrial, AppError> {
+        let quality_trial = quality_expected_old.is_some();
         let snapshot = {
             let inner = self.inner.lock().expect("录制状态被污染");
             let Some(active) = inner.get(room_id) else {
@@ -6172,6 +6372,11 @@ impl Recorder {
             title_changes,
             platform,
         ) = snapshot;
+        if let Some(expected) = quality_expected_old {
+            if old_session != expected {
+                return Err(AppError::User("主动试录前会话已变更".into()));
+            }
+        }
         let room = self
             .db
             .get_room(room_id)?
@@ -6221,6 +6426,7 @@ impl Recorder {
         }
         let path = crate::filename::reserve_unique_path(&path)
             .map_err(|err| AppError::from_io(err, &path))?;
+        let session_id = uuid::Uuid::new_v4().to_string();
         let gate = self.room_start_gate(room_id);
         let _serial = gate.serial.lock().await;
         let _launch = self.child_launches.read().await;
@@ -6230,7 +6436,21 @@ impl Recorder {
             let _ = std::fs::remove_file(&path);
             return Err(AppError::User("开录场次已变更".into()));
         }
-        if self
+        if quality_trial {
+            if !self.quality_launch_state_ok(room_id, &old_session)
+                || self.db.quality_writer_pending()
+            {
+                let _ = std::fs::remove_file(&path);
+                return Err(AppError::User("主动试录前会话已失效".into()));
+            }
+            if let Err(err) = self
+                .db
+                .reserve_quality_trial(&old_session, &session_id, &path)
+            {
+                let _ = std::fs::remove_file(&path);
+                return Err(err);
+            }
+        } else if self
             .reserve_respawn(room_id, &old_session, count_restart)
             .is_err()
         {
@@ -6248,6 +6468,16 @@ impl Recorder {
         )
         .map_err(|err| {
             let _ = std::fs::remove_file(&path);
+            if quality_trial {
+                if let Err(cleanup_err) = self.db.finish_quality_trial(&session_id) {
+                    tracing::warn!(
+                        room_id,
+                        session_id,
+                        %cleanup_err,
+                        "试录启动失败后清理预留登记失败"
+                    );
+                }
+            }
             if err.kind() == std::io::ErrorKind::NotFound {
                 AppError::FfmpegMissing
             } else {
@@ -6266,6 +6496,16 @@ impl Recorder {
                 &mut cleanup_child,
             )
             .await;
+            if quality_trial {
+                if let Err(cleanup_err) = self.db.finish_quality_trial(&session_id) {
+                    tracing::warn!(
+                        room_id,
+                        session_id,
+                        %cleanup_err,
+                        "试录 PID 登记失败后清理预留登记失败"
+                    );
+                }
+            }
             return Err(AppError::from_io(err, pid_file(&path)));
         }
         let (danmaku, danmaku_path_text, danmaku_path, chat_create_failed) =
@@ -6274,80 +6514,85 @@ impl Recorder {
             .as_ref()
             .map(|writer| writer.started_epoch_ms())
             .unwrap_or_else(|| started_at.saturating_mul(1000));
-        let session_id = uuid::Uuid::new_v4().to_string();
         let quality_history = vec![QualitySegment {
             at: started_at,
             qn: actual_qn,
             quality: candidate.name.clone(),
             line: line.clone(),
         }];
-        let created = self.db.create_recording_session(
-            &RecordSession {
-                id: session_id.clone(),
-                room_id: room.id.clone(),
-                started_at,
-                ended_at: None,
-                status: "recording".into(),
-                reason: None,
-                file_path: Some(path.display().to_string()),
-                file_size: 0,
-                duration_ms: 0,
-                quality: Some(candidate.name.clone()),
-                quality_history: quality_history.clone(),
-                line: Some(line.clone()),
-                error: None,
-                danmaku_path: danmaku_path_text,
-                danmaku_count: 0,
-                source_path: Some(path.display().to_string()),
-                post_mode: post.mode.clone(),
-                post_state: crate::post::STATE_RECORDING.to_string(),
-                source_deleted: false,
-                post_error: None,
-                burn_path: None,
-                burn_state: "none".into(),
-                burn_error: None,
-                group_id: None,
-                clip_index: 0,
-            },
-            auto_ass,
-        );
-        if let Err(err) = created {
-            self.cleanup_trial(
-                room_id,
-                None,
-                &path,
-                &danmaku_path,
-                danmaku.as_ref(),
-                &mut child,
-            )
-            .await;
-            return Err(AppError::Internal(err.to_string()));
-        }
-        let existing_old = self.db.get_session(&old_session).ok().flatten();
-        let group_id = existing_old
-            .as_ref()
-            .and_then(|row| row.group_id.clone())
-            .unwrap_or_else(|| old_session.clone());
-        if existing_old
-            .as_ref()
-            .and_then(|row| row.group_id.as_ref())
-            .is_none()
-        {
-            let _ = self.db.set_session_group(&old_session, &group_id, 0, None);
-        }
-        let next_index = self.db.next_group_clip_index(&group_id).unwrap_or(1).max(1);
-        let _ =
-            self.db
-                .set_session_group(&session_id, &group_id, next_index, Some("quality_upgrade"));
-        if count_restart {
-            let mut inner = self.inner.lock().expect("录制状态被污染");
-            if let Some(active) = inner.get_mut(room_id) {
-                if active.recording.session_id == old_session && active.stop_reason.is_none() {
-                    SegmentTrial::note_launch(active, count_restart);
+        if !quality_trial {
+            let created = self.db.create_recording_session(
+                &RecordSession {
+                    id: session_id.clone(),
+                    room_id: room.id.clone(),
+                    started_at,
+                    ended_at: None,
+                    status: "recording".into(),
+                    reason: None,
+                    file_path: Some(path.display().to_string()),
+                    file_size: 0,
+                    duration_ms: 0,
+                    quality: Some(candidate.name.clone()),
+                    quality_history: quality_history.clone(),
+                    line: Some(line.clone()),
+                    error: None,
+                    danmaku_path: danmaku_path_text,
+                    danmaku_count: 0,
+                    source_path: Some(path.display().to_string()),
+                    post_mode: post.mode.clone(),
+                    post_state: crate::post::STATE_RECORDING.to_string(),
+                    source_deleted: false,
+                    post_error: None,
+                    burn_path: None,
+                    burn_state: "none".into(),
+                    burn_error: None,
+                    group_id: None,
+                    clip_index: 0,
+                },
+                auto_ass,
+            );
+            if let Err(err) = created {
+                self.cleanup_trial(
+                    room_id,
+                    None,
+                    &path,
+                    &danmaku_path,
+                    danmaku.as_ref(),
+                    &mut child,
+                )
+                .await;
+                return Err(AppError::Internal(err.to_string()));
+            }
+            let existing_old = self.db.get_session(&old_session).ok().flatten();
+            let group_id = existing_old
+                .as_ref()
+                .and_then(|row| row.group_id.clone())
+                .unwrap_or_else(|| old_session.clone());
+            if existing_old
+                .as_ref()
+                .and_then(|row| row.group_id.as_ref())
+                .is_none()
+            {
+                let _ = self.db.set_session_group(&old_session, &group_id, 0, None);
+            }
+            let next_index = self.db.next_group_clip_index(&group_id).unwrap_or(1).max(1);
+            let _ = self.db.set_session_group(
+                &session_id,
+                &group_id,
+                next_index,
+                Some("quality_upgrade"),
+            );
+            if count_restart {
+                let mut inner = self.inner.lock().expect("录制状态被污染");
+                if let Some(active) = inner.get_mut(room_id) {
+                    if active.recording.session_id == old_session && active.stop_reason.is_none() {
+                        SegmentTrial::note_launch(active, count_restart);
+                    }
                 }
             }
         }
         Ok(SegmentTrial {
+            writer_pid: child.id(),
             quality_ranks: acquired.routed.qualities.clone(),
             path,
             session_id,
@@ -6382,6 +6627,7 @@ impl Recorder {
             platform,
             preferred_line,
             egress_key,
+            quality_trial,
         })
     }
 
@@ -6454,111 +6700,20 @@ impl Recorder {
                 confirmed: true,
             };
         }
-        let SegmentTrial {
-            quality_ranks,
-            path,
-            session_id,
-            danmaku,
-            chat_create_failed,
-            danmaku_path: _,
-            child,
-            progress,
-            stderr_tail,
-            media,
-            started_mono,
-            started_at,
-            candidate,
-            line,
-            actual_qn,
-            quality_history,
-            host_name,
-            live_started_at,
-            live_started_source,
-            target_qn,
-            plan_qn,
-            target_quality,
-            prefs,
-            split,
-            post,
-            auto_ass,
-            notify_live,
-            notify_error,
-            title,
-            title_changes,
-            writer_start_ms,
-            platform,
-            preferred_line,
-            egress_key,
-            ..
-        } = trial;
-        let mut timeline = timeline::Timeline::default();
-        timeline.set_session(&session_id);
-        timeline.update(&path, writer_start_ms, 0, &progress);
-        timeline.note_part(last_part);
-        let media_duration_ms = Some(timeline.duration_ms());
-        let recording = RecordingInfo {
-            saved_codec: None,
-            saved_source_format: None,
-            saved_line: preferred_line.clone(),
-            quality_state: None,
-            room_id: room_id.to_string(),
-            session_id: session_id.clone(),
-            file_path: path.display().to_string(),
-            started_at,
-            quality: candidate.name.clone(),
-            line: line.clone(),
-            codec: candidate_codec_string(candidate.codec),
-            source_format: Some(candidate.format.as_str().to_string()),
-            target_qn,
-            target_quality,
-            phase: "recording".into(),
-            waiting_reason: None,
-            waiting_since_ms: None,
-            deadline_ms: None,
-            media_duration_ms,
-        };
-        let mut entry = ActiveAssemble {
-            quality_ranks,
-            cdn: candidate.attrs.get("cdn").cloned(),
-            recording: recording.clone(),
-            child,
-            stop_reason: None,
-            started: started_mono,
-            host_name,
-            danmaku,
-            chat_create_failed,
-            live_started_at,
-            live_started_source,
-            qn: actual_qn,
-            target_qn,
-            plan_qn,
-            quality_history,
-            line: preferred_line,
-            prefs,
-            codec: candidate.codec,
-            format: candidate.format,
-            split,
-            title,
-            title_changes,
-            stderr_tail,
-            post,
-            auto_ass,
-            notify_live,
-            notify_error,
-            platform,
+        let session_id = trial.session_id.clone();
+        let actual_qn = trial.actual_qn;
+        let target_qn = trial.target_qn;
+        let notify_live = trial.notify_live;
+        let candidate_name = trial.candidate.name.clone();
+        let timeline = trial.timeline_for(last_part);
+        let mut entry = trial.into_active(
+            room_id,
             timeline,
-            progress,
-            first_part: 0,
-            media_input: Some(media.clone()),
-            writer_start_ms,
-            media_baseline_bytes: 0,
-            process_media: true,
-            confirmed_media: true,
-            gap_open: false,
-            wait: None,
-            egress_key,
-        }
-        .into_active();
+            SegmentActiveOptions {
+                media_baseline_bytes: 0,
+                promotion_baseline_ms: 0,
+            },
+        );
         let old = {
             let mut inner = self.inner.lock().expect("录制状态被污染");
             let Some(previous) = inner.get(room_id) else {
@@ -6577,6 +6732,15 @@ impl Recorder {
             }
             SegmentTrial::inherit_retry_counts(&mut entry, previous);
             entry.title_review = previous.title_review.clone();
+            entry.recording.task_id = previous
+                .recording
+                .task_id
+                .clone()
+                .or_else(|| Some(previous.recording.session_id.clone()));
+            entry.recording.task_elapsed_base_ms = previous
+                .recording
+                .task_elapsed_base_ms
+                .saturating_add(previous.timeline.duration_ms().max(0));
             if let Some(reason) = previous.stop_reason.as_ref() {
                 // 交接窗口内到达的停录也必须交给新写入器，不能丢掉刚刚命中的标题。
                 entry.stop_reason = Some(reason.clone());
@@ -6586,57 +6750,16 @@ impl Recorder {
             restoration::on_media(&mut entry, Instant::now());
             inner.insert(room_id.to_string(), entry)
         };
-        if notify_live {
-            if let Some(previous) = old
-                .as_ref()
-                .filter(|a| a.qn != actual_qn || a.target_qn != target_qn)
-            {
-                let kind = if matches!(target_qn, 0 | 40000) {
-                    crate::platform::compare_quality(
-                        &previous.platform,
-                        &previous.quality_ranks,
-                        actual_qn,
-                        previous.qn,
-                    )
-                    .map(|x| {
-                        if x.is_lt() {
-                            "quality_fallback"
-                        } else {
-                            "quality_upgraded"
-                        }
-                    })
-                } else if actual_qn == target_qn && previous.target_qn == target_qn {
-                    Some("quality_upgraded")
-                } else if actual_qn != target_qn {
-                    crate::platform::compare_quality(
-                        &previous.platform,
-                        &previous.quality_ranks,
-                        actual_qn,
-                        target_qn,
-                    )
-                    .map(|x| {
-                        if x.is_gt() {
-                            "quality_above"
-                        } else {
-                            "quality_fallback"
-                        }
-                    })
-                } else {
-                    None
-                };
-                if let Some(kind) = kind {
-                    emit_notice(
-                        app,
-                        kind,
-                        room_id,
-                        &previous.host_name,
-                        Some(format!(
-                            "{} → {}",
-                            previous.recording.quality, recording.quality
-                        )),
-                    );
-                }
-            }
+        if let Some(previous) = old.as_ref() {
+            emit_quality_switch_notice(
+                app,
+                room_id,
+                previous,
+                notify_live,
+                actual_qn,
+                target_qn,
+                &candidate_name,
+            );
         }
         app.state::<crate::state::AppState>().jobs.emit_session(
             &session_id,
@@ -6644,7 +6767,7 @@ impl Recorder {
             "recording",
             "running",
             0,
-            Some(&candidate.name),
+            Some(&candidate_name),
         );
         if let Some(mut previous) = old {
             // 只有新段真的接管才登记相邻关系。缺少证据最多影响回放去重，不影响录像。
@@ -6661,6 +6784,7 @@ impl Recorder {
                 std::process::ExitStatus::default(),
                 Some("quality_upgrade".into()),
                 true,
+                None,
             );
         }
         tracing::info!(
@@ -7011,6 +7135,7 @@ impl Recorder {
                 confirmed: true,
             },
             SceneCheck::Same => {
+                self.settle_short_promotion(room_id);
                 self.note_wait_offline(room_id, false, WAIT_RETRY_DELAY, false);
                 if kind == WaitKind::Repair && !rev_changed {
                     // 仅离线复核被唤醒且已回到在播：修复等待不自动取流。
@@ -7398,6 +7523,7 @@ impl Recorder {
             match scene {
                 SceneCheck::Same => {
                     tracing::info!(room_id, "平台仍显示在播，按断流续录");
+                    self.settle_short_promotion(room_id);
                     self.note_line_exit(room_id);
                     let outcome = self
                         .respawn_inner(app, broker, room_id, RespawnSpec::restart(true, true))
@@ -7665,6 +7791,26 @@ impl Recorder {
                 // 整个轮次（含睡眠与试启动清理）持有 watcher_work 读锁，
                 // 退出排空时不会与仍在启动/清理的新段试启动竞态。
                 let _work = rec.watcher_work.read().await;
+                // 主动画质接管由原循环串行处理：旧 watcher 必须先交换会话再进入下一轮监控，
+                // 避免迟到旧事件把新段停掉或覆盖新会话状态。
+                match rec
+                    .handle_pending_quality_handoff(&app, &room_id, &current_session)
+                    .await
+                {
+                    handoff::PendingQualityHandled::None => {}
+                    handoff::PendingQualityHandled::Stayed => continue,
+                    handoff::PendingQualityHandled::Switched(next) => {
+                        rec.replace_watcher_session(&room_id, &current_session, &next);
+                        current_session = next;
+                        last_media_duration_ms = None;
+                        reroute_left = true;
+                        continue;
+                    }
+                }
+                let mut handoff_rx = rec.quality_handoff_tx.subscribe();
+                if rec.has_pending_quality_handoff(&room_id) {
+                    continue;
+                }
                 let sleep = rec
                     .inner
                     .lock()
@@ -7686,12 +7832,20 @@ impl Recorder {
                         }
                     })
                     .unwrap_or(Duration::from_millis(1000));
-                let interrupted = rec.sleep_or_shutdown(sleep).await;
+                let interrupted = tokio::select! {
+                    interrupted = rec.sleep_or_shutdown(sleep) => interrupted,
+                    changed = handoff_rx.changed() => {
+                        changed.is_err() && rec.is_shutting_down()
+                    }
+                };
                 if interrupted || rec.is_shutting_down() {
                     if let Some(done) = trial.take() {
                         rec.discard_segment_trial(&room_id, done).await;
                     }
                     break;
+                }
+                if rec.has_pending_quality_handoff(&room_id) {
+                    continue;
                 }
                 if !rec.watcher_should_continue(&room_id, &current_session) {
                     break;
@@ -7871,8 +8025,8 @@ impl Recorder {
         }
         // 四平台共用同一稳定判定：只认有效新增、进度真实推进且跨时段累计满 60 秒；
         // 不依赖物理增长基线 last_bytes，避免查重未决期间推进的进度被后续轮询吞掉。
-        if obs.wrote {
-            note_stability_growth(active, obs.progress_ms, bytes, now_ms);
+        if obs.wrote && note_stability_growth(active, obs.progress_ms, bytes, now_ms) {
+            restoration::promotion_stable(self, active);
         }
         let stalled = !grew && active.last_growth.elapsed() >= STALL_TIMEOUT;
         drop(inner);
@@ -8208,6 +8362,13 @@ impl Recorder {
         {
             return RespawnOutcome::Cancelled;
         }
+        // 秒退和卡死不一定经过 EOF 复核。复用已核实的同场取流，
+        // 避免把短连接带到下一进程后再用其稳定增长清掉本次失败。
+        if spec.budget != RespawnBudget::Upgrade
+            && crate::monitor::evidence::live_judgment_usable(room_id)
+        {
+            self.settle_short_promotion(room_id);
+        }
         let requested_qn = acquired.prefs.qn;
         let candidate = acquired.candidate.clone();
         let group_name = acquired.group_name.clone();
@@ -8425,6 +8586,7 @@ impl Recorder {
         active.media_baseline_bytes = baseline_bytes;
         active.process_media = false;
         active.stable_progress_ms = 0;
+        active.promotion_baseline_ms = 0;
         active.stable_bytes = baseline_bytes;
         let boundary_path = PathBuf::from(&active.recording.file_path);
         let boundary_room = active.recording.room_id.clone();
@@ -8991,6 +9153,7 @@ impl Recorder {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_old_segment_finalize(
         self: &Arc<Self>,
         app: &AppHandle,
@@ -8999,6 +9162,7 @@ impl Recorder {
         status: std::process::ExitStatus,
         stop_reason: Option<String>,
         confirmed_end: bool,
+        quality_trial_new: Option<String>,
     ) {
         let session_id = active.recording.session_id.clone();
         let room = room_id.to_string();
@@ -9011,13 +9175,37 @@ impl Recorder {
                 recorder: &rec,
                 session_id: session_id.clone(),
             };
+            let mut quality_trial_new = quality_trial_new;
             let call_stop = stop_reason.clone();
             match rec
                 .handoff_capture(&room, active, status, call_stop, confirmed_end, false, None)
                 .await
             {
                 Ok(handoff) => {
+                    // 旧写入进程已确认退出后才释放试录名额并清临时行；旧段后续转封装/
+                    // 字幕不占用名额。登记失败时保留临时行由启动恢复继续核对。
+                    if let Some(new_session) = quality_trial_new.take() {
+                        if let Err(err) = rec.db.finish_quality_trial(&new_session) {
+                            tracing::warn!(
+                                room_id = %room,
+                                session_id = %new_session,
+                                %err,
+                                "旧写入器退出后清理试录临时行失败"
+                            );
+                            quality_trial_new = Some(new_session);
+                        }
+                    }
                     rec.run_background_finalize(&app, post_job, handoff).await;
+                    if let Some(new_session) = quality_trial_new.take() {
+                        if let Err(err) = rec.db.finish_quality_trial(&new_session) {
+                            tracing::warn!(
+                                room_id = %room,
+                                session_id = %new_session,
+                                %err,
+                                "旧段收尾完成后清理试录临时行仍失败"
+                            );
+                        }
+                    }
                 }
                 Err(HandoffFailure::ExitUnconfirmed { active, message }) => {
                     post_job.finish("failed", Some(&message));
@@ -9392,7 +9580,6 @@ impl Recorder {
                 message,
             });
         }
-        active.trial_output = None;
         let session_id = active.recording.session_id.clone();
         let closed_at = existing_closed_at.unwrap_or_else(crate::db::now_ts);
         let source_path = PathBuf::from(&active.recording.file_path);
@@ -9598,7 +9785,21 @@ impl Recorder {
         }
         // 误录仍要封口、校正弹幕和登记历史。跳过额外转码、自定义命令和封面，
         // 避免与即将进行的移入废纸篓互相占用，也不在这里触发按保留策略删除。
-        let recycle = reason == title_review::EXCLUDED && active.title_review.is_some();
+        let own_excluded = reason == title_review::EXCLUDED && active.title_review.is_some();
+        let pending_post_cancel = if own_excluded {
+            None
+        } else {
+            active
+                .title_review
+                .as_ref()
+                .map(|review| review.cancel_token())
+        };
+        let post_cancelled = || {
+            pending_post_cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::SeqCst))
+        };
+        let recycle = own_excluded || post_cancelled();
         let post_cfg = if recycle {
             crate::post::PostConfig::default()
         } else {
@@ -10494,12 +10695,13 @@ impl Recorder {
                 continue;
             }
             let task_id = format!("auto:{}:{index}", active.recording.session_id);
-            let outcome = crate::post::run(
+            let outcome = crate::post::run_with_pending_cancel(
                 &task_id,
                 &active.recording.session_id,
                 &clip.source_path,
                 &post_cfg,
                 Some(app),
+                pending_post_cancel.clone(),
             )
             .await;
             let clip_state = outcome.state.clone();
@@ -10904,7 +11106,7 @@ impl Recorder {
                             clip.delete_source.as_deref(),
                         )
                         .await;
-                        if !recycle && final_status == "finished" {
+                        if !recycle && !post_cancelled() && final_status == "finished" {
                             self.queue_thumb(app, &clip_id);
                         }
                     }
@@ -10955,7 +11157,13 @@ impl Recorder {
         // 时，只在本场正常收尾、视频与弹幕步骤都成功、且确有弹幕时后台补一份同名 ASS。
         // 断点录像使用校正后的弹幕路径与计数；待校准时暂缓 ASS 并保留清单重试。
         // no-clobber：已有 .ass（尤其是用户手动编辑的字幕）不会被覆盖。
-        if active.auto_ass && final_status == "finished" && videos_ok && tracks_ok {
+        if active.auto_ass
+            && !recycle
+            && !post_cancelled()
+            && final_status == "finished"
+            && videos_ok
+            && tracks_ok
+        {
             let targets = Self::auto_ass_targets(
                 active.auto_ass,
                 final_status,
@@ -11141,7 +11349,7 @@ impl Recorder {
         }
 
         // 缩略图只依赖可用成品；时长估算或弹幕待校准不阻塞封面，由清单重试补齐其余步骤。
-        if !recycle && final_status == "finished" && videos_ok {
+        if !recycle && !post_cancelled() && final_status == "finished" && videos_ok {
             post_job.progress(98, "thumbnail", Some("生成封面缩略图"));
             self.queue_thumb(app, &active.recording.session_id);
         }
@@ -11189,7 +11397,7 @@ impl Recorder {
 
         // 每次收尾跑一次保留策略：录制是媒体库唯一的增长来源。
         drop(media);
-        if recycle {
+        if recycle || post_cancelled() {
             return;
         }
         if history_ok {
@@ -15252,6 +15460,63 @@ fn emit_notice(
     let _ = app.emit(EVENT_APP_NOTICE, notice);
 }
 
+/// 同场换段/主动接管共用的通知开关判定：只在通知开启且画质或目标实际变化时发一次。
+fn emit_quality_switch_notice(
+    app: &AppHandle,
+    room_id: &str,
+    previous: &Active,
+    notify_live: bool,
+    actual_qn: u32,
+    target_qn: u32,
+    new_quality: &str,
+) {
+    if !notify_live || (previous.qn == actual_qn && previous.target_qn == target_qn) {
+        return;
+    }
+    let kind = if matches!(target_qn, 0 | 40000) {
+        crate::platform::compare_quality(
+            &previous.platform,
+            &previous.quality_ranks,
+            actual_qn,
+            previous.qn,
+        )
+        .map(|x| {
+            if x.is_lt() {
+                "quality_fallback"
+            } else {
+                "quality_upgraded"
+            }
+        })
+    } else if actual_qn == target_qn && previous.target_qn == target_qn {
+        Some("quality_upgraded")
+    } else if actual_qn != target_qn {
+        crate::platform::compare_quality(
+            &previous.platform,
+            &previous.quality_ranks,
+            actual_qn,
+            target_qn,
+        )
+        .map(|x| {
+            if x.is_gt() {
+                "quality_above"
+            } else {
+                "quality_fallback"
+            }
+        })
+    } else {
+        None
+    };
+    if let Some(kind) = kind {
+        emit_notice(
+            app,
+            kind,
+            room_id,
+            &previous.host_name,
+            Some(format!("{} → {}", previous.recording.quality, new_quality)),
+        );
+    }
+}
+
 /// 只有分辨率、没有平台 qn 时，把高度折算到统一档位。
 ///
 /// 不能直接用 `height * 10`：1080p 会变成 10800，比「原画 10000」还高，
@@ -16297,13 +16562,18 @@ mod tests {
         let now = Instant::now();
         Active {
             restore: Default::default(),
-            trial_output: None,
+            promotion_baseline_ms: 0,
             quality_ranks: vec![],
             pending_settings: None,
             recording: RecordingInfo {
                 saved_codec: None,
                 saved_source_format: None,
                 saved_line: None,
+                restore_stage: None,
+                restore_reason: None,
+                restore_attempts: 0,
+                task_elapsed_base_ms: 0,
+                task_id: None,
                 quality_state: None,
                 room_id: room_id.to_string(),
                 session_id: session_id.to_string(),

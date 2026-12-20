@@ -2056,7 +2056,8 @@ test("monitor and task center show frozen media duration, waiting countdown and 
   const live = monitor.slice(liveStart, liveEnd);
   assert.match(live, /\{[\s\S]*roomId,[\s\S]*sessionId,[\s\S]*mediaDurationMs,/);
   assert.match(live, /liveDurationHub\.subscribe\(roomId, sessionId, onRecordingProgress/);
-  assert.match(live, /clockMs\(Math\.max\(0, mediaDurationMs \?\? 0, liveMs\)\)/);
+  assert.match(live, /const sessionMs = Math\.max\(0, mediaDurationMs \?\? 0, liveMs\);/);
+  assert.match(live, /clockMs\(taskDisplayDurationMs\(taskElapsedBaseMs, sessionMs\)\)/);
   assert.doesNotMatch(live, /Date\.now|performance\.now|setInterval|setTimeout|startedAt/);
   assert.doesNotMatch(monitor, /now \/ 1000 - startedAt/);
   const liveDurations = monitor.match(/<LiveDuration\b[^>]*\/>/g) ?? [];
@@ -2065,6 +2066,8 @@ test("monitor and task center show frozen media duration, waiting countdown and 
     assert.match(usage, /roomId=\{room\.id\}/);
     assert.match(usage, /sessionId=\{/);
     assert.match(usage, /mediaDurationMs=\{/);
+    assert.match(usage, /taskElapsedBaseMs=\{/);
+    assert.match(usage, /key=\{/);
   }
   assert.match(monitor, /sessionId=\{view\.recording\.sessionId\} mediaDurationMs=\{view\.recording\.mediaDurationMs\}/);
   assert.match(monitor, /sessionId=\{recording\.sessionId\} mediaDurationMs=\{recording\.mediaDurationMs\}/);
@@ -2076,7 +2079,7 @@ test("monitor and task center show frozen media duration, waiting countdown and 
 
   const tasks = read("../src/features/tasks/TasksPage.tsx");
   assert.match(tasks, /roomsList\(\)/);
-  assert.match(tasks, /recording\.mediaDurationMs != null \? recording\.mediaDurationMs : run\.durationMs/);
+  assert.match(tasks, /useTaskDurationMs\(recording, run\.durationMs\)/);
   assert.match(tasks, /useSecondsLeft\(deadlineMs\)/);
   assert.match(tasks, /tasks\.waitingRemaining/);
   assert.match(tasks, /await recordStop\(roomId\)/);

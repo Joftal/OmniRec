@@ -117,6 +117,7 @@ test("观看/录制 FFmpeg：统一 MediaInput 参数并显式区分普通直连
   // 277 的检测、规格探测、临时输出和接缝校验都只读取已登记的本地文件。
   for (const [subpath, count] of [
     ["cross_clip/detect.rs", 1],
+    ["recorder/live_alignment.rs", 1],
     ["cross_clip/profile.rs", 1],
     ["postprocess/render_clips.rs", 3],
   ]) {

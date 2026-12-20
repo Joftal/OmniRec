@@ -61,20 +61,6 @@ impl Deref for RoutedPlan {
 }
 
 impl RoutedPlan {
-    #[cfg(all(unix, test))]
-    pub(crate) fn test_direct(platform: &str) -> Self {
-        Self {
-            plan: Arc::new(StreamPlan {
-                groups: vec![],
-                qualities: vec![],
-            }),
-            route: crate::proxy::manager()
-                .route(platform, crate::proxy::Purpose::Media, None)
-                .unwrap(),
-            credential_generation: crate::credential::generation(platform),
-        }
-    }
-
     /// 出口、范围版本或凭据代次是否仍可用于启动尚未开始的媒体任务。
     pub fn current(&self) -> bool {
         self.credential_generation == crate::credential::generation(&self.route.platform)

@@ -163,7 +163,10 @@ impl AppState {
         crate::settings::apply_ffmpeg_path(&settings.ffmpeg_path);
         // 先杀掉上次崩溃遗留、还在往分片里写的 ffmpeg（A6）：
         // 否则后面的「分片合成 mp4」会和它同时动同一批文件，产物直接坏掉。
-        let deferred = crate::recorder::reap_orphans(&db)?;
+        let mut deferred = crate::recorder::reap_orphans(&db)?;
+        // 试录候选不在正式会话表里，需在正式收尾前按预留身份停进程并解决双写弹幕副本。
+        let trial_deferred = db.recover_quality_trials_after_reap(&deferred)?;
+        deferred.extend(trial_deferred);
         // 收尾要放在合并之前：合并会删掉分片，之后就取不到最后写入时间了（I1）。
         let count = db.close_orphan_sessions(&deferred)?;
         if count > 0 {

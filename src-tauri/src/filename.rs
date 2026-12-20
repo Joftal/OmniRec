@@ -757,3 +757,26 @@ mod tests {
         }
     }
 }
+
+/// 通过已打开的句柄核对卷和文件编号，避免用长度或时间猜测同名文件的归属。
+#[cfg(windows)]
+pub(crate) fn windows_file_identity(path: &std::path::Path) -> std::io::Result<(u64, u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use std::{fs::File, io};
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let index = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
+    Ok((info.dwVolumeSerialNumber as u64, index, meta.len()))
+}

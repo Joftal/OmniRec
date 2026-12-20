@@ -300,6 +300,7 @@ impl Recorder {
     }
 
     fn on_confirmed_scene_state(&self, room: &RoomRecord, conf: &evidence::SceneConfirmation) {
+        restoration::scene_ended(self, &room.id);
         self.confirm_rolling_scene(&room.id, &room.platform, conf.started_at, conf.source);
         // 只解除已确认属于旧场的停录抑制、结束静默和采集失败计数；平台退避保留。
         self.resume_auto(&room.id);

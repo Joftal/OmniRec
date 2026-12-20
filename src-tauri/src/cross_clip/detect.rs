@@ -12,7 +12,7 @@ use std::time::Duration;
 use crate::process;
 
 /// 两端各最多分析的时长（毫秒）。
-const WINDOW_MS: i64 = 15_000;
+pub(crate) const WINDOW_MS: i64 = 15_000;
 /// 可接受的最小重合时长（毫秒）；1.8s 级重合需通过。
 const MIN_OVERLAP_MS: i64 = 1_200;
 /// 重合之外两端都必须保留的最小可用内容（毫秒），用于拒绝整份重复与短片误判。
@@ -70,7 +70,7 @@ const VIDEO_PIXELS: usize = VIDEO_W * VIDEO_H;
 const VIDEO_MAX_FRAMES: usize = 150;
 const VIDEO_MIN_FRAMES: usize = 8;
 /// 保持比例缩放并居中补黑边，统一为 32x18 灰度、10fps。
-const VIDEO_FILTER: &str = "fps=10,scale=32:18:force_original_aspect_ratio=decrease,pad=32:18:(ow-iw)/2:(oh-ih)/2:black,format=gray";
+pub(crate) const VIDEO_FILTER: &str = "fps=10,scale=32:18:force_original_aspect_ratio=decrease,pad=32:18:(ow-iw)/2:(oh-ih)/2:black,format=gray";
 
 const VIDEO_MEAN_MIN: f32 = 0.80;
 const VIDEO_GOOD_CORR: f32 = 0.68;
@@ -87,6 +87,19 @@ const VIDEO_TIME_TOL_FRAMES: f32 = 1.6;
 // 直播背景常保持不动，比较候选位置相对误差。不能仅因背景都相似就排除真重合。
 const VIDEO_COMPETITOR_MAX: f32 = 0.9998;
 const VIDEO_UNIQUE_GAP: f32 = 0.001;
+
+/// 双轨短窗口比对的分类结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowVerdict {
+    /// 找到唯一、音画一致的重合。`offset_ms` 为新文件开头在旧窗口时间轴上的位置。
+    Match { overlap_ms: i64, offset_ms: i64 },
+    /// 样本还太短，或新窗口尚未出现重合之外的可用内容。
+    Short,
+    /// 当前还找不到任何可靠重合（可能是旧尾尚未录到新段开头）。
+    NoOverlap,
+    /// 硬冲突：静音/黑屏/静止/循环/多解/音画不一致等。
+    Rejected(&'static str),
+}
 
 /// 检测旧片结尾与新片开头的可靠重合时长（毫秒）；不可靠时返回 `None`。
 ///
@@ -116,6 +129,21 @@ pub(super) async fn detect(
     })
     .await
     .map_err(std::io::Error::other)
+}
+
+/// 在线衔接使用的双轨短窗口比对。与 277 共用音频特征、锚点、连续对齐与画面复核，
+/// 额外把“样本不足/尚无重合”和硬冲突分开，供调用方决定等待还是放弃。
+pub(crate) fn compare_windows(
+    old_audio: &[u8],
+    old_video: &[u8],
+    new_audio: &[u8],
+    new_video: &[u8],
+    old_ms: i64,
+    new_ms: i64,
+) -> WindowVerdict {
+    analyze_core(
+        old_audio, old_video, new_audio, new_video, old_ms, new_ms, true,
+    )
 }
 
 /// 两端时长都必须放得下“最小重合 + 重合外最小内容”，短片直接不判。
@@ -208,8 +236,54 @@ fn analyze(
     old_ms: i64,
     new_ms: i64,
 ) -> Option<i64> {
+    match analyze_core(
+        old_audio, old_video, new_audio, new_video, old_ms, new_ms, false,
+    ) {
+        WindowVerdict::Match { overlap_ms, .. } => Some(overlap_ms),
+        _ => None,
+    }
+}
+
+const MIN_AUDIO_SAMPLES: usize = AUDIO_WINDOW + (2 * AUDIO_RADIUS + 8) * AUDIO_HOP;
+
+fn audio_bytes_available(bytes: &[u8]) -> bool {
+    bytes.len() / 2 >= MIN_AUDIO_SAMPLES
+}
+
+fn video_bytes_available(bytes: &[u8]) -> bool {
+    bytes.len() / VIDEO_PIXELS >= VIDEO_MIN_FRAMES
+}
+
+/// 整窗声音是否有足够的时频变化（排除静音与恒定单音）。
+fn audio_window_active(feat: &AudioFeat) -> bool {
+    if feat.frames <= 2 * AUDIO_RADIUS {
+        return false;
+    }
+    let span = &feat.strength[AUDIO_RADIUS..feat.frames - AUDIO_RADIUS];
+    let active = span.iter().filter(|value| **value >= 0.015).count();
+    active * 5 >= span.len().max(1)
+}
+
+/// 整窗画面是否非黑且持续运动（排除黑屏、纯色与静止画面）。
+fn video_window_active(frames: &VideoFrames) -> bool {
+    let stats = segment_stats(frames, 0, frames.frames);
+    stats.mean_std >= VIDEO_MEAN_STD
+        && stats.nonblack >= VIDEO_NONBLACK_FRAC
+        && stats.motion >= VIDEO_MOTION_MIN
+        && stats.active >= VIDEO_ACTIVE_FRAC
+}
+
+fn analyze_core(
+    old_audio: &[u8],
+    old_video: &[u8],
+    new_audio: &[u8],
+    new_video: &[u8],
+    old_ms: i64,
+    new_ms: i64,
+    classify: bool,
+) -> WindowVerdict {
     if !precheck(old_ms, new_ms) {
-        return None;
+        return WindowVerdict::Short;
     }
     let old_win_ms = old_ms.min(WINDOW_MS);
     let new_win_ms = new_ms.min(WINDOW_MS);
@@ -218,13 +292,62 @@ fn analyze(
         .min(old_ms - MIN_REMAINDER_MS)
         .min(new_ms - MIN_REMAINDER_MS);
     if max_overlap_ms < MIN_OVERLAP_MS {
-        return None;
+        return WindowVerdict::Short;
     }
 
-    let oa = extract_audio(old_audio)?;
-    let na = extract_audio(new_audio)?;
-    let ov = extract_video(old_video)?;
-    let nv = extract_video(new_video)?;
+    let oa = match extract_audio(old_audio) {
+        Some(feat) => feat,
+        None if audio_bytes_available(old_audio) => {
+            return if classify {
+                WindowVerdict::Rejected("old-audio")
+            } else {
+                WindowVerdict::NoOverlap
+            }
+        }
+        None => return WindowVerdict::Short,
+    };
+    let na = match extract_audio(new_audio) {
+        Some(feat) => feat,
+        None if audio_bytes_available(new_audio) => {
+            return if classify {
+                WindowVerdict::Rejected("new-audio")
+            } else {
+                WindowVerdict::NoOverlap
+            }
+        }
+        None => return WindowVerdict::Short,
+    };
+    let ov = match extract_video(old_video) {
+        Some(frames) => frames,
+        None if video_bytes_available(old_video) => {
+            return if classify {
+                WindowVerdict::Rejected("old-video")
+            } else {
+                WindowVerdict::NoOverlap
+            }
+        }
+        None => return WindowVerdict::Short,
+    };
+    let nv = match extract_video(new_video) {
+        Some(frames) => frames,
+        None if video_bytes_available(new_video) => {
+            return if classify {
+                WindowVerdict::Rejected("new-video")
+            } else {
+                WindowVerdict::NoOverlap
+            }
+        }
+        None => return WindowVerdict::Short,
+    };
+
+    if classify {
+        if !audio_window_active(&oa) || !audio_window_active(&na) {
+            return WindowVerdict::Rejected("audio-silence");
+        }
+        if !video_window_active(&ov) || !video_window_active(&nv) {
+            return WindowVerdict::Rejected("video-static");
+        }
+    }
 
     // 新片 0 时刻在旧窗口内的位置（音频帧，10ms/帧）的允许范围。
     let mut lag_lo = ((old_win_ms - max_overlap_ms).max(0) / 10) as usize;
@@ -232,23 +355,51 @@ fn analyze(
     lag_hi = lag_hi.min(oa.frames.saturating_sub(2 * AUDIO_RADIUS + 3));
     lag_lo = lag_lo.max(oa.frames.saturating_sub(na.frames));
     if lag_lo > lag_hi {
-        return None;
+        return WindowVerdict::Short;
     }
 
     let exact = waveform_lag(old_audio, new_audio, lag_lo, lag_hi);
     let off_ms = match exact {
         Some(value) => value,
-        None => find_best_lag(&oa, &na, lag_lo, lag_hi)? as i64 * 10,
+        None => match find_best_lag_detail(&oa, &na, lag_lo, lag_hi) {
+            Ok(lag) => lag as i64 * 10,
+            Err(LagFailure::Ambiguous) if classify => {
+                return WindowVerdict::Rejected("audio-ambiguous")
+            }
+            Err(_) => return WindowVerdict::NoOverlap,
+        },
     };
     let overlap_ms = old_win_ms - off_ms;
     // 边界复核：不超窗、不整份重复、新片重合外确有内容。
-    if overlap_ms < MIN_OVERLAP_MS || overlap_ms > max_overlap_ms || new_win_ms <= overlap_ms {
-        return None;
+    if overlap_ms < MIN_OVERLAP_MS {
+        return WindowVerdict::Short;
     }
-    if !verify_video(&ov, &nv, off_ms, overlap_ms) {
-        return None;
+    if overlap_ms > max_overlap_ms || new_win_ms <= overlap_ms {
+        return if classify {
+            WindowVerdict::Short
+        } else {
+            WindowVerdict::NoOverlap
+        };
     }
-    Some(overlap_ms)
+    match verify_video_detail(&ov, &nv, off_ms, overlap_ms, classify) {
+        Ok(()) => WindowVerdict::Match {
+            overlap_ms,
+            offset_ms: off_ms,
+        },
+        Err(VideoFailure::Short | VideoFailure::NoRemainder) => {
+            if classify {
+                WindowVerdict::Short
+            } else {
+                WindowVerdict::NoOverlap
+            }
+        }
+        Err(VideoFailure::Static) if classify => WindowVerdict::Rejected("video-static"),
+        Err(VideoFailure::Conflict | VideoFailure::TimeConflict) if classify => {
+            WindowVerdict::Rejected("av-conflict")
+        }
+        Err(VideoFailure::Ambiguous) if classify => WindowVerdict::Rejected("video-ambiguous"),
+        Err(_) => WindowVerdict::NoOverlap,
+    }
 }
 
 // 两次 AAC 编码的帧起点可能相差数毫秒。先用 1 kHz 波形找多个唯一位置，
@@ -631,10 +782,21 @@ fn push_candidate(list: &mut Vec<LagCandidate>, candidate: LagCandidate) {
     }
 }
 
-fn find_best_lag(old: &AudioFeat, new: &AudioFeat, lag_lo: usize, lag_hi: usize) -> Option<usize> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LagFailure {
+    NoEvidence,
+    Ambiguous,
+}
+
+fn find_best_lag_detail(
+    old: &AudioFeat,
+    new: &AudioFeat,
+    lag_lo: usize,
+    lag_hi: usize,
+) -> Result<usize, LagFailure> {
     let anchors = find_anchors(old, new, lag_lo, lag_hi);
     if anchors.len() < MIN_ANCHORS {
-        return None;
+        return Err(LagFailure::NoEvidence);
     }
 
     // 1) 锚点按 lag 投票，取若干峰值并局部细化。
@@ -700,15 +862,22 @@ fn find_best_lag(old: &AudioFeat, new: &AudioFeat, lag_lo: usize, lag_hi: usize)
 
     // 3) 最佳位置必须同时满足：锚点数量与跨度足够、连续对齐通过。
     let mut best: Option<LagCandidate> = None;
+    let mut valid_count = 0usize;
     for c in &candidates {
         if c.anchors < MIN_ANCHORS || c.span < MIN_ANCHOR_SPAN_FRAMES || !passes_audio(&c.stats) {
             continue;
         }
+        valid_count += 1;
         if best.is_none_or(|b| c.stats.mean > b.stats.mean) {
             best = Some(*c);
         }
     }
-    let best = best?;
+    let Some(best) = best else {
+        return Err(LagFailure::NoEvidence);
+    };
+    if valid_count > 1 {
+        return Err(LagFailure::Ambiguous);
+    }
 
     // 4) 唯一性：其他位置不能也存在有效对齐，也不能有明显接近的次优对齐。
     for c in &candidates {
@@ -720,10 +889,10 @@ fn find_best_lag(old: &AudioFeat, new: &AudioFeat, lag_lo: usize, lag_hi: usize)
         let close_second = c.stats.mean >= AUDIO_CANDIDATE_MIN
             && best.stats.mean - c.stats.mean < AUDIO_CANDIDATE_GAP;
         if other_valid || close_second {
-            return None;
+            return Err(LagFailure::Ambiguous);
         }
     }
-    Some(best.lag)
+    Ok(best.lag)
 }
 
 // ---------------- 画面 ----------------
@@ -889,12 +1058,27 @@ struct VerifiedShift {
     stats: VideoStats,
 }
 
-/// 画面复核：时间一致、内容相似、有连续动态、序列唯一、重合外仍有新画面。
-fn verify_video(old: &VideoFrames, new: &VideoFrames, off_ms: i64, overlap_ms: i64) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VideoFailure {
+    Short,
+    NoRemainder,
+    Static,
+    Conflict,
+    TimeConflict,
+    Ambiguous,
+}
+
+fn verify_video_detail(
+    old: &VideoFrames,
+    new: &VideoFrames,
+    off_ms: i64,
+    overlap_ms: i64,
+    classify: bool,
+) -> Result<(), VideoFailure> {
     let overlap_frames = ((overlap_ms + 50) / 100).max(1) as usize;
     // 新片在重合之外必须还有已解码的新画面（整份重复或超出 15s 窗口则否决）。
     if off_ms < 0 || new.frames <= overlap_frames {
-        return false;
+        return Err(VideoFailure::NoRemainder);
     }
     let center = off_ms as f32 / 100.0;
     let base = (off_ms / 100) as usize;
@@ -914,14 +1098,26 @@ fn verify_video(old: &VideoFrames, new: &VideoFrames, off_ms: i64, overlap_ms: i
         }
     }
     let Some(best) = best else {
-        return false;
+        return Err(VideoFailure::Short);
     };
     if !video_passes(&best.stats) {
-        return false;
+        let segment_bad = best.stats.old_seg.mean_std < VIDEO_MEAN_STD
+            || best.stats.new_seg.mean_std < VIDEO_MEAN_STD
+            || best.stats.old_seg.nonblack < VIDEO_NONBLACK_FRAC
+            || best.stats.new_seg.nonblack < VIDEO_NONBLACK_FRAC
+            || best.stats.old_seg.motion < VIDEO_MOTION_MIN
+            || best.stats.new_seg.motion < VIDEO_MOTION_MIN
+            || best.stats.old_seg.active < VIDEO_ACTIVE_FRAC
+            || best.stats.new_seg.active < VIDEO_ACTIVE_FRAC;
+        return if classify && segment_bad {
+            Err(VideoFailure::Static)
+        } else {
+            Err(VideoFailure::Conflict)
+        };
     }
     // 音画时间一致：画面最佳位移必须与音频给出的交界时刻吻合。
     if (best.shift as f32 - center).abs() > VIDEO_TIME_TOL_FRAMES {
-        return false;
+        return Err(VideoFailure::TimeConflict);
     }
 
     // 唯一性：其他任一位置（间隔 > 2 帧）都不能出现整段相近匹配。
@@ -938,10 +1134,10 @@ fn verify_video(old: &VideoFrames, new: &VideoFrames, off_ms: i64, overlap_ms: i
         if competing >= VIDEO_COMPETITOR_MAX
             || best.stats.mean - competing < VIDEO_UNIQUE_GAP.max((1.0 - best.stats.mean) * 0.7)
         {
-            return false;
+            return Err(VideoFailure::Ambiguous);
         }
     }
-    true
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1145,5 +1341,95 @@ mod tests {
         assert!(!precheck(1_699, 5_000));
         assert!(!precheck(5_000, 1_699));
         assert!(precheck(1_700, 1_700));
+    }
+    #[test]
+    fn compare_windows_classifies_match_and_hard_rejections() {
+        let case = synth_case(1_800, 2_400, 1_800);
+        match compare_windows(
+            &case.old_audio,
+            &case.old_video,
+            &case.new_audio,
+            &case.new_video,
+            case.old_ms,
+            case.new_ms,
+        ) {
+            WindowVerdict::Match {
+                overlap_ms,
+                offset_ms,
+            } => {
+                assert!((overlap_ms - 1_800).abs() <= 100, "overlap={overlap_ms}");
+                assert!((offset_ms - 2_400).abs() <= 100, "offset={offset_ms}");
+            }
+            other => panic!("应识别出重合: {other:?}"),
+        }
+
+        let short = compare_windows(&[], &[], &[], &[], 500, 500);
+        assert_eq!(short, WindowVerdict::Short);
+
+        let mut silent = synth_case(1_800, 2_400, 1_800);
+        silent.new_audio = pcm_bytes(&vec![0i16; 3_600 * AUDIO_SR / 1000]);
+        assert_eq!(
+            compare_windows(
+                &silent.old_audio,
+                &silent.old_video,
+                &silent.new_audio,
+                &silent.new_video,
+                silent.old_ms,
+                silent.new_ms,
+            ),
+            WindowVerdict::Rejected("audio-silence")
+        );
+
+        let mut still = synth_case(1_800, 2_400, 1_800);
+        let one = synth_frames(42, 1);
+        still.old_video = one
+            .iter()
+            .copied()
+            .cycle()
+            .take(42 * VIDEO_PIXELS)
+            .collect();
+        still.new_video = one
+            .iter()
+            .copied()
+            .cycle()
+            .take(36 * VIDEO_PIXELS)
+            .collect();
+        assert_eq!(
+            compare_windows(
+                &still.old_audio,
+                &still.old_video,
+                &still.new_audio,
+                &still.new_video,
+                still.old_ms,
+                still.new_ms,
+            ),
+            WindowVerdict::Rejected("video-static")
+        );
+
+        let mut looping = synth_case(1_800, 2_400, 1_800);
+        let cycle = synth_frames(42, 4);
+        looping.old_video = cycle
+            .iter()
+            .copied()
+            .cycle()
+            .take(42 * VIDEO_PIXELS)
+            .collect();
+        looping.new_video = cycle
+            .iter()
+            .copied()
+            .cycle()
+            .take(36 * VIDEO_PIXELS)
+            .collect();
+        match compare_windows(
+            &looping.old_audio,
+            &looping.old_video,
+            &looping.new_audio,
+            &looping.new_video,
+            looping.old_ms,
+            looping.new_ms,
+        ) {
+            WindowVerdict::Rejected("video-ambiguous") => {}
+            other => panic!("循环画面必须被硬拒绝: {other:?}"),
+        }
     }
 }

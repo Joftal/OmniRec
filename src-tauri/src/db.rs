@@ -24,6 +24,7 @@ mod clip_links;
 #[cfg(test)]
 mod last_recording_tests;
 mod post_output;
+mod quality_trial;
 
 // 供命令层按 `crate::db::ArchiveRow` 登记弹幕归档；子模块路径同样可用。
 #[allow(unused_imports)]
@@ -380,6 +381,7 @@ impl Db {
         };
         db.init_clip_links()?;
         db.init_chat_archives()?;
+        db.init_quality_trials()?;
         // 老库没有 media_file 表：启动时按 file_path/source_path 回填一次。
         match db.backfill_media_files() {
             Ok(count) if count > 0 => {
@@ -439,6 +441,9 @@ impl Db {
         &self,
         deferred: &std::collections::HashSet<String>,
     ) -> Result<usize, AppError> {
+        let mut deferred = deferred.clone();
+        let trial_deferred = self.recover_quality_trials_after_reap(&deferred)?;
+        deferred.extend(trial_deferred);
         let now = now_ts();
         let rows: Vec<OrphanSessionRow> = {
             let conn = self.lock();

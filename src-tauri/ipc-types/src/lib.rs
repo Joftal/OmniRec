@@ -189,6 +189,23 @@ pub struct RecordingInfo {
     #[serde(default)]
     #[ts(type = "number | null")]
     pub media_duration_ms: Option<i64>,
+    /// 主动恢复阶段：checking | retrying | deferred | paused | restored | checked_once。
+    #[serde(default)]
+    pub restore_stage: Option<String>,
+    /// 最近一次未能恢复的原因：lag | temporary | unsafe | limit | unstable | credential。
+    #[serde(default)]
+    pub restore_reason: Option<String>,
+    /// 当前连接已尝试的试录次数（含首次，最多 3 次）。
+    #[serde(default)]
+    pub restore_attempts: u32,
+    /// 当前会话前累计的有效时长，已扣除新段的交接重复量（毫秒）。
+    /// 仅用于任务/监控进行中的显示，不改文件时长。
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub task_elapsed_base_ms: i64,
+    /// 本任务首段会话标识；同任务换文件后保持不变。
+    #[serde(default)]
+    pub task_id: Option<String>,
 }
 
 /// 单个房间的录制历史汇总；详情抽屉的合计/可合并数不依赖分页结果。

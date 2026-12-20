@@ -43,4 +43,25 @@ deadlineMs: number | null,
 /**
  * 已写入的媒体时长（毫秒）
  */
-mediaDurationMs: number | null, };
+mediaDurationMs: number | null,
+/**
+ * 主动恢复阶段：checking | retrying | deferred | paused | restored | checked_once。
+ */
+restoreStage: string | null,
+/**
+ * 最近一次未能恢复的原因：lag | temporary | unsafe | limit | unstable | credential。
+ */
+restoreReason: string | null,
+/**
+ * 当前连接已尝试的试录次数（含首次，最多 3 次）。
+ */
+restoreAttempts: number,
+/**
+ * 当前会话前累计的有效时长，已扣除新段的交接重复量（毫秒）。
+ * 仅用于任务/监控进行中的显示，不改文件时长。
+ */
+taskElapsedBaseMs: number,
+/**
+ * 本任务首段会话标识；同任务换文件后保持不变。
+ */
+taskId: string | null, };

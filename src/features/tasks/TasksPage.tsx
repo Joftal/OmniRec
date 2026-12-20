@@ -36,11 +36,18 @@ import {
   type TaskView,
 } from "../../lib/ipc";
 import { useNotify } from "../../lib/notify";
-import { qualityText } from "../../lib/platformText";
+import { lineText, qualityText } from "../../lib/platformText";
 import type { RecordingInfo } from "../../lib/bindings/RecordingInfo";
 import { formatCountdown, useSecondsLeft } from "../../lib/countdown";
 import { isProxyError } from "../../lib/appNoticeFormat";
 import { usePlatformImage } from "../../lib/platformImage";
+import {
+  formatRestore,
+  parseRestoreInfo,
+} from "../monitor/restoreState";
+import { usableQualityName } from "../monitor/streamChoiceText";
+import { recordingTaskId } from "../monitor/liveDuration";
+import { useTaskDurationMs } from "../monitor/useTaskDuration";
 import {
   formatTaskMessage,
   localizeTaskMessage,
@@ -235,6 +242,26 @@ function recordingPhaseLabel(t: TFunction, recording: RecordingInfo): string {
   return t("tasks.recordingPhase." + (recording.phase || "recording"), {
     defaultValue: t("tasks.stateRecording"),
   });
+}
+
+function recordingQualityName(t: TFunction, recording: RecordingInfo, target: boolean): string {
+  const raw = target ? recording.targetQuality : recording.quality;
+  const label = usableQualityName(raw);
+  return (label ? qualityText(label) || label : "") || t("monitor.pendingValue");
+}
+
+function taskRestoreCopy(t: TFunction, recording: RecordingInfo | null | undefined) {
+  const info = parseRestoreInfo(recording);
+  if (!info || !recording) return null;
+  return formatRestore(
+    info,
+    {
+      target: recordingQualityName(t, recording, true),
+      actual: recordingQualityName(t, recording, false),
+      line: lineText(recording.line) || t("monitor.lineAuto"),
+    },
+    (key, params) => (params ? t(key, params) : t(key)),
+  );
 }
 
 function Remaining({ deadlineMs }: { deadlineMs: number | null | undefined }) {
@@ -577,8 +604,8 @@ function RunCard({
   const wait = queued ? Math.max(0, now - (queued.queuedAt ?? queued.startedAt)) : 0;
   const waitKind = recordingWaitKind(recording);
   const language = i18n.resolvedLanguage ?? i18n.language;
-  const durationMs =
-    recording && recording.mediaDurationMs != null ? recording.mediaDurationMs : run.durationMs;
+  const durationMs = useTaskDurationMs(recording, run.durationMs);
+  const restore = taskRestoreCopy(t, recording);
   const waitText =
     recording && (waitKind || (recording.phase && recording.phase !== "recording"))
       ? [
@@ -600,8 +627,12 @@ function RunCard({
     t("tasks.actionWaiting");
   const clip = run.tasks.map((item) => clipText(t, item)).find(Boolean) ?? null;
   const cancelTask = canCancel(run);
+  const taskId = recording ? recordingTaskId(recording) : null;
   return (
-    <article className="rounded-panel border border-line bg-surface p-3.5 shadow-card">
+    <article
+      data-task-id={taskId ?? undefined}
+      className="rounded-panel border border-line bg-surface p-3.5 shadow-card"
+    >
       <div className="flex items-start gap-3">
         <Avatar room={run.room} />
         <div className="min-w-0 flex-1">
@@ -656,6 +687,22 @@ function RunCard({
           <span className="shrink-0 text-meta tabular-nums text-faint">{percent}%</span>
         ) : null}
       </div>
+      {restore ? (
+        <div
+          role="status"
+          className={cx(
+            "mt-1 break-words text-meta leading-4",
+            restore.tone === "warn"
+              ? "text-warn"
+              : restore.tone === "success"
+                ? "text-live"
+                : "text-muted",
+          )}
+        >
+          {restore.detail}
+          {restore.meta.length > 0 ? ` · ${restore.meta.join(" · ")}` : ""}
+        </div>
+      ) : null}
       {percent != null ? (
         <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-raised">
           <div className="h-full rounded-full bg-accent transition-[width] duration-500" style={{ width: percent + "%" }} />
@@ -867,8 +914,8 @@ function DetailDrawer({
   const { t } = useTranslation();
   const cancelTask = canCancel(run);
   const waitKind = recordingWaitKind(recording);
-  const durationMs =
-    recording && recording.mediaDurationMs != null ? recording.mediaDurationMs : run.durationMs;
+  const durationMs = useTaskDurationMs(recording, run.durationMs);
+  const restore = taskRestoreCopy(t, recording);
   const waitReason = recording
     ? t(waitKind === "repair" ? "tasks.waitingReasonRepair" : "tasks.waitingReasonNetwork")
     : null;
@@ -960,6 +1007,7 @@ function DetailDrawer({
       />
       <aside
         ref={panelRef}
+        data-task-id={recording ? recordingTaskId(recording) : undefined}
         role="dialog"
         aria-modal="true"
         aria-label={t("tasks.detailOpen")}
@@ -1019,6 +1067,25 @@ function DetailDrawer({
                 <span className="ml-auto">
                   <Remaining deadlineMs={recording.deadlineMs} />
                 </span>
+              ) : null}
+            </div>
+          ) : null}
+
+          {restore ? (
+            <div
+              role="status"
+              className={cx(
+                "mt-2 rounded-panel border px-3 py-2 text-caption leading-4",
+                restore.tone === "success"
+                  ? "border-live/25 bg-live/10 text-live"
+                  : restore.tone === "warn"
+                    ? "border-warn/30 bg-warn/10 text-warn"
+                    : "border-line bg-raised/40 text-ink-soft",
+              )}
+            >
+              <div className="break-words">{restore.detail}</div>
+              {restore.meta.length > 0 ? (
+                <div className="mt-0.5 text-meta text-muted">{restore.meta.join(" · ")}</div>
               ) : null}
             </div>
           ) : null}

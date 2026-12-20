@@ -350,6 +350,30 @@ fn stop_unix_pid(
     wait_until_gone(kill_wait)
 }
 
+/// 核实并停止指定录制路径的遗留 ffmpeg，沿用孤儿收割的 PID 归属保护。
+///
+/// 标记缺失时仅在目录可读的情况下扫描并停止确实写着该路径的 ffmpeg；
+/// 标记损坏、不可读或归属无法确认时返回 `false`，由调用方保留现场并延后恢复。
+pub(crate) fn stop_marked_writer(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    let marker = path.with_extension("ffmpeg.pid");
+    match std::fs::read_to_string(&marker) {
+        Ok(raw) => raw
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|pid| *pid > 0)
+            .is_some_and(|pid| stop_if_owned(pid, path)),
+        Err(err) => {
+            err.kind() == std::io::ErrorKind::NotFound
+                && path.parent().is_some_and(Path::is_dir)
+                && stop_unmarked(path)
+        }
+    }
+}
+
 /// A missing sidecar alone cannot distinguish a clean stop from a surviving writer.
 pub fn stop_unmarked(path: &Path) -> bool {
     recorder_pids().is_some_and(|pids| pids.into_iter().all(|pid| stop_if_owned(pid, path)))

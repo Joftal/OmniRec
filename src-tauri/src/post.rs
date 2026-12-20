@@ -229,14 +229,73 @@ impl Ctx {
     }
 }
 
-async fn acquire(sem: &'static Semaphore, flag: &AtomicBool) -> Option<SemaphorePermit<'static>> {
+async fn acquire(
+    sem: &'static Semaphore,
+    flag: &AtomicBool,
+    pending_cancel: Option<&AtomicBool>,
+) -> Option<SemaphorePermit<'static>> {
     loop {
-        if flag.load(Ordering::SeqCst) {
+        if flag.load(Ordering::SeqCst) || pending_cancel_requested(pending_cancel) {
             return None;
         }
         tokio::select! {
             permit = sem.acquire() => return permit.ok(),
             _ = tokio::time::sleep(Duration::from_millis(120)) => {}
+        }
+    }
+}
+
+fn pending_cancel_requested(pending: Option<&AtomicBool>) -> bool {
+    pending.is_some_and(|flag| flag.load(Ordering::SeqCst))
+}
+
+#[cfg(test)]
+mod test_hooks {
+    use super::*;
+    use tokio::sync::Notify;
+
+    pub(super) struct Gate {
+        entered: Notify,
+        release: Notify,
+    }
+
+    impl Gate {
+        pub(super) async fn wait_entered(&self) {
+            self.entered.notified().await;
+        }
+
+        pub(super) fn release(&self) {
+            self.release.notify_one();
+        }
+    }
+
+    type Gates = Mutex<HashMap<(String, u8), Arc<Gate>>>;
+    static GATES: OnceLock<Gates> = OnceLock::new();
+
+    fn gates() -> &'static Gates {
+        GATES.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(super) fn install(id: &str, point: u8) -> Arc<Gate> {
+        let gate = Arc::new(Gate {
+            entered: Notify::new(),
+            release: Notify::new(),
+        });
+        gates()
+            .lock()
+            .expect("后处理测试闸门被污染")
+            .insert((id.to_string(), point), Arc::clone(&gate));
+        gate
+    }
+
+    pub(super) async fn wait(id: &str, point: u8) {
+        let gate = gates()
+            .lock()
+            .expect("后处理测试闸门被污染")
+            .remove(&(id.to_string(), point));
+        if let Some(gate) = gate {
+            gate.entered.notify_one();
+            gate.release.notified().await;
         }
     }
 }
@@ -253,7 +312,7 @@ pub async fn run(
     cfg: &PostConfig,
     app: Option<&AppHandle>,
 ) -> PostOutcome {
-    run_inner(id, session_id, src, cfg, app, None).await
+    run_inner(id, session_id, src, cfg, app, None, None).await
 }
 
 pub(crate) async fn run_manual(
@@ -264,7 +323,20 @@ pub(crate) async fn run_manual(
     app: &AppHandle,
     action: ManualPost,
 ) -> PostOutcome {
-    run_inner(id, session_id, src, cfg, Some(app), Some(action)).await
+    run_inner(id, session_id, src, cfg, Some(app), Some(action), None).await
+}
+
+/// 自动收尾专用入口：`pending_cancel` 共享自原录制任务的误录标记。
+/// 只在入队前和排队取得名额后、真正开工前撤销任务，已经开始的工作不受影响。
+pub(crate) async fn run_with_pending_cancel(
+    id: &str,
+    session_id: &str,
+    src: &Path,
+    cfg: &PostConfig,
+    app: Option<&AppHandle>,
+    pending_cancel: Option<Arc<AtomicBool>>,
+) -> PostOutcome {
+    run_inner(id, session_id, src, cfg, app, None, pending_cancel).await
 }
 
 async fn run_inner(
@@ -274,7 +346,11 @@ async fn run_inner(
     cfg: &PostConfig,
     app: Option<&AppHandle>,
     manual: Option<ManualPost>,
+    pending_cancel: Option<Arc<AtomicBool>>,
 ) -> PostOutcome {
+    if pending_cancel_requested(pending_cancel.as_deref()) {
+        return PostOutcome::source_only(src, STATE_CANCELLED, Some("后处理已取消".into()));
+    }
     let app_state = app.and_then(|handle| handle.try_state::<crate::state::AppState>());
     let jobs = app_state.as_ref().map(|state| state.jobs.clone());
     let title = src
@@ -387,16 +463,20 @@ async fn run_inner(
     // 自动任务先拿专用槽，再拿全局槽：手动任务最多只能占一个全局槽，
     // 另一个始终留给录制收尾，避免用户连点转封装把收尾饿死。
     let _exclusive = if auto {
-        acquire(auto_slots(), &cancelled).await
+        acquire(auto_slots(), &cancelled, pending_cancel.as_deref()).await
     } else {
-        acquire(manual_slots(), &cancelled).await
+        acquire(manual_slots(), &cancelled, pending_cancel.as_deref()).await
     };
-    let _global = acquire(global_slots(), &cancelled).await;
+    let _global = acquire(global_slots(), &cancelled, pending_cancel.as_deref()).await;
+    #[cfg(test)]
+    test_hooks::wait(id, 0).await;
 
-    let outcome = if ctx.cancelled() {
+    let outcome = if ctx.cancelled() || pending_cancel_requested(pending_cancel.as_deref()) {
         PostOutcome::source_only(src, STATE_CANCELLED, Some("后处理已取消".into()))
     } else {
         ctx.emit(2, "preparing", "running", None);
+        #[cfg(test)]
+        test_hooks::wait(id, 1).await;
         execute_with_recovery(src, cfg, &ctx).await
     };
 
@@ -4788,5 +4868,127 @@ mod tests {
         let session = db.get_session("s").unwrap().unwrap();
         assert_eq!(session.post_mode, "convert");
         assert_eq!(session.post_state, STATE_FAILED);
+    }
+
+    fn custom_noop_config() -> PostConfig {
+        PostConfig {
+            mode: settings::POST_MODE_CUSTOM.into(),
+            custom_command: "   ".into(),
+            ..PostConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_title_marker_cancels_queued_auto_post_before_it_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("queued-old.flv");
+        std::fs::write(&source, b"original old segment").unwrap();
+        let marker = Arc::new(AtomicBool::new(false));
+        let held = auto_slots().acquire().await.unwrap();
+        let id = "auto:title-queued-guard:0";
+        let worker_source = source.clone();
+        let worker_marker = Arc::clone(&marker);
+        let task = tokio::spawn(async move {
+            run_with_pending_cancel(
+                id,
+                "title-queued-guard",
+                &worker_source,
+                &custom_noop_config(),
+                None,
+                Some(worker_marker),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !session_active("title-queued-guard") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("后处理应已进入排队");
+        marker.store(true, Ordering::SeqCst);
+        let outcome = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("排队取消不应等待名额")
+            .unwrap();
+        drop(held);
+        assert_eq!(outcome.state, STATE_CANCELLED);
+        assert_eq!(outcome.path, source);
+        assert_eq!(std::fs::read(&source).unwrap(), b"original old segment");
+        assert!(!tasks().lock().unwrap().contains_key(id));
+        assert!(!session_active("title-queued-guard"));
+    }
+
+    #[tokio::test]
+    async fn pending_title_marker_is_rechecked_after_slot_before_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("before-start.flv");
+        std::fs::write(&source, b"sealed source").unwrap();
+        let marker = Arc::new(AtomicBool::new(false));
+        let id = "auto:title-before-start-guard:0";
+        let gate = test_hooks::install(id, 0);
+        let worker_source = source.clone();
+        let worker_marker = Arc::clone(&marker);
+        let task = tokio::spawn(async move {
+            run_with_pending_cancel(
+                id,
+                "title-before-start-guard",
+                &worker_source,
+                &custom_noop_config(),
+                None,
+                Some(worker_marker),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), gate.wait_entered())
+            .await
+            .expect("后处理应取得名额到达开工前闸门");
+        marker.store(true, Ordering::SeqCst);
+        gate.release();
+        let outcome = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("取得名额后应复核标记")
+            .unwrap();
+        assert_eq!(outcome.state, STATE_CANCELLED);
+        assert_eq!(outcome.path, source);
+        assert_eq!(std::fs::read(&source).unwrap(), b"sealed source");
+        assert!(!session_active("title-before-start-guard"));
+    }
+
+    #[tokio::test]
+    async fn pending_title_marker_does_not_cancel_already_executing_auto_post() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("running-old.flv");
+        std::fs::write(&source, b"sealed source").unwrap();
+        let marker = Arc::new(AtomicBool::new(false));
+        let id = "auto:title-running-guard:0";
+        let gate = test_hooks::install(id, 1);
+        let worker_source = source.clone();
+        let worker_marker = Arc::clone(&marker);
+        let task = tokio::spawn(async move {
+            run_with_pending_cancel(
+                id,
+                "title-running-guard",
+                &worker_source,
+                &custom_noop_config(),
+                None,
+                Some(worker_marker),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), gate.wait_entered())
+            .await
+            .expect("后处理应进入执行阶段闸门");
+        marker.store(true, Ordering::SeqCst);
+        gate.release();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("已在执行的后处理不能被排队标记打断")
+            .unwrap();
+        assert_ne!(outcome.state, STATE_CANCELLED);
+        assert_ne!(outcome.error.as_deref(), Some("后处理已取消"));
+        assert_eq!(outcome.path, source);
+        assert_eq!(std::fs::read(&source).unwrap(), b"sealed source");
+        assert!(!session_active("title-running-guard"));
     }
 }

@@ -17,6 +17,9 @@ pub(super) struct Review {
     last_round: Option<Instant>,
     last_observation: u64,
     checks: u8,
+    /// 本次任务首次标题已确认命中排除词。交接 clone 与旧段后台收尾共享，
+    /// 用于取消尚未启动的自动后处理，不中断已开始的工作。
+    excluded: Arc<AtomicBool>,
 }
 
 pub(super) struct ResultState {
@@ -64,7 +67,12 @@ impl Review {
             last_round: None,
             last_observation: 0,
             checks: 0,
+            excluded: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    pub(super) fn cancel_token(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.excluded)
     }
 
     fn evaluate(
@@ -103,6 +111,7 @@ impl Review {
             if !enabled || room.monitor_paused || monitor::auto_record_allowed(room, &title) {
                 return Decision::Keep;
             }
+            self.excluded.store(true, Ordering::SeqCst);
             return Decision::Reject;
         }
         if !enabled || room.monitor_paused || !scheduled {
@@ -204,28 +213,32 @@ impl Recorder {
         session: &str,
         root: &str,
     ) -> Result<Vec<String>, String> {
-        let ids = self
-            .db
-            .session_group_ids(root)
-            .map_err(|e| e.localized_message())?;
-        if !ids.iter().any(|s| s == session) || !ids.iter().any(|s| s == root) {
-            return Err("无法确认本次录制分组，已保留录像".into());
-        }
         let deadline = Instant::now() + Duration::from_secs(300);
         loop {
             if self.is_shutting_down() || Instant::now() >= deadline {
                 return Err("未能确认全部分段已完成收尾，保留录像和历史".into());
             }
-            let busy = {
+            // 等待期间旧段可能继续分割出新的片段；每次都按完整分组核对占用。
+            let ids = self
+                .db
+                .session_group_ids(root)
+                .map_err(|e| e.localized_message())?;
+            if !ids.iter().any(|s| s == session) || !ids.iter().any(|s| s == root) {
+                return Err("无法确认本次录制分组，已保留录像".into());
+            }
+            let finalizing = {
                 let all = self.background_finalizes.lock().unwrap();
                 ids.iter().any(|s| s != session && all.contains_key(s))
             };
-            if !busy {
-                break;
+            let pending_close = {
+                let pending = self.pending_capture_closes.lock().unwrap();
+                ids.iter().any(|s| s != session && pending.contains_key(s))
+            };
+            if !finalizing && !pending_close {
+                return title_cleanup::trash_mistaken_recording(&self.db, id, root).await;
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
-        title_cleanup::trash_mistaken_recording(&self.db, id, root).await
     }
 
     pub(super) async fn finish_title_cleanup(
@@ -505,6 +518,28 @@ mod tests {
         assert_eq!(
             review.evaluate(&r, &info("录播"), later, true, true),
             Decision::Keep
+        );
+    }
+
+    #[test]
+    fn t19_exclusion_marker_is_shared_with_old_segment_clones() {
+        let rec = test_recorder("title-t19");
+        let r = room(&rec, "douyin");
+        let review = Review::begin(&r, "old-root", true, "").unwrap();
+        let old_segment = review.clone();
+        let mut current = review;
+        let old_token = old_segment.cancel_token();
+        assert!(!old_token.load(Ordering::SeqCst));
+        assert!(!current.cancel_token().load(Ordering::SeqCst));
+        let t = current.began + Duration::from_secs(1);
+        assert_eq!(
+            current.evaluate(&r, &info("昨日重播"), t, true, true),
+            Decision::Reject
+        );
+        assert!(current.cancel_token().load(Ordering::SeqCst));
+        assert!(
+            old_token.load(Ordering::SeqCst),
+            "旧段 clone 与当前段必须共享同一误录标记"
         );
     }
 

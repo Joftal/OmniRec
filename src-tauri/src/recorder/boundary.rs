@@ -260,19 +260,6 @@ impl Tracker {
         self.last_inspect_ms
     }
 
-    /// 试录交接已经对同一批分片完成双轨比对，沿用该切点，避免在增长的新文件上重复判定。
-    pub(super) fn accept_handoff(&mut self, cut: Cut) {
-        if self.old_parts.contains(&cut.old_part)
-            && cut.new_part == self.start_part
-            && cut.overlap_ms > 0
-        {
-            self.phase = Phase::Valid {
-                cut: Some(cut),
-                fallback: false,
-            };
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn inject_for_test(&mut self, decision: Decision, closed: bool) {
         *self.result.lock().expect("测试结果槽被污染") = Some(InspectOutcome {

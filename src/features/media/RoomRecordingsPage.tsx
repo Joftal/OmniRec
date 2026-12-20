@@ -1,4 +1,5 @@
 import { mergeNotice } from "./mergeNotice";
+import { resolveRetainNotice, type OverlapRetainNotice } from "./overlapNotice";
 import { layerHandlesKey } from "../../lib/keyboard";
 import { activateFocusTrap } from "../../lib/focusTrap";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -295,10 +296,8 @@ type MergeConfirmState = {
   failed: boolean;
 };
 
-/** 手动切到下一段且未跳过重合时的说明；只有后端确认弹幕保护才归因为新弹幕。 */
-type RetainNotice =
-  | { kind: "protected"; prev: number; next: number }
-  | { kind: "unskipped" };
+/** 手动切到下一段且未跳过重合时的说明；原因只由后端结构化复核结果决定。 */
+type RetainNotice = OverlapRetainNotice;
 
 /** 整场时长/去重估计保留到百分之一秒，与单段时长的整秒显示区分开。 */
 function formatDurationFine(ms: number): string {
@@ -1386,14 +1385,33 @@ export default function RoomRecordingsPage({
         overlapZero
       ) {
         const groupId = previous.item.groupId || previous.item.id;
-        const summaryState = clipSummaries[groupId];
-        if (summaryState && summaryState.state === "ready" && summaryState.summary.confirmed > 0) {
+        const cachedSummary =
+          clipSummaries[groupId]?.state === "ready" ? clipSummaries[groupId].summary : null;
+        let summary = cachedSummary;
+        if (!summary) {
+          try {
+            summary = await mediaClipSummary(groupId);
+          } catch {
+            summary = null;
+          }
+          if (seq !== playSeqRef.current || !mountedRef.current) return;
+        }
+        const confirmedOverlap = Boolean(
+          summary && summary.complete && summary.confirmed > 0 && summary.overlapMs > 0,
+        );
+        if (confirmedOverlap) {
           const protectedBoundary = await mediaChatProtected(previousId, item.id).catch(() => false);
           if (seq !== playSeqRef.current || !mountedRef.current) return;
           if (finishedWatchRef.current === finished) {
-            retainNotice = protectedBoundary
-              ? { kind: "protected", prev: previous.item.clipIndex + 1, next: item.clipIndex + 1 }
-              : { kind: "unskipped" };
+            retainNotice = resolveRetainNotice({
+              manualNext: true,
+              variant,
+              skippedMs: skipMs,
+              confirmedOverlap,
+              chatProtected: protectedBoundary,
+              prevClip: previous.item.clipIndex + 1,
+              nextClip: item.clipIndex + 1,
+            });
           }
         }
       }
@@ -2526,7 +2544,12 @@ export default function RoomRecordingsPage({
                           })}
                         </span>
                       ) : playing.retainNotice ? (
-                        <span className="min-w-0 break-words">{t("media.overlapNotSkipped")}</span>
+                        <span className="min-w-0 break-words">
+                          {t("media.overlapUnsafe", {
+                            prev: playing.retainNotice.prev,
+                            next: playing.retainNotice.next,
+                          })}
+                        </span>
                       ) : null}
                     </div>
                   ) : null}

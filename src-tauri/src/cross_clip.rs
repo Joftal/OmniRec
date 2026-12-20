@@ -1,5 +1,5 @@
 //! 277 只分析已保存的相邻成片。检测不持有录制状态锁，也不改写原片时间轴。
-mod detect;
+pub(crate) mod detect;
 mod plan;
 mod profile;
 #[cfg(test)]

@@ -96,52 +96,9 @@ impl Db {
 
     /// 成功交接时登记旧、新根会话；试录失败或仅写临时分组时不会走到这里。
     pub(crate) fn mark_handover(&self, old: &str, new: &str) -> Result<(), AppError> {
-        if old.is_empty() || new.is_empty() || old == new {
-            return Err(AppError::User("交接会话无效".into()));
-        }
         let mut guard = self.lock();
         let tx = guard.transaction().map_err(db_err)?;
-        let old_scope = session_scope(&tx, old)?
-            .ok_or_else(|| AppError::User("旧会话不存在，无法登记交接".into()))?;
-        let new_scope = session_scope(&tx, new)?
-            .ok_or_else(|| AppError::User("新会话不存在，无法登记交接".into()))?;
-        if old_scope != new_scope {
-            return Err(AppError::User("交接会话不同房或不同场，拒绝登记".into()));
-        }
-        let group = old_scope.1;
-        let existing: Option<(String, String)> = tx
-            .query_row(
-                "SELECT new_root, group_id FROM clip_link WHERE old_root = ?1",
-                params![old],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(db_err)?;
-        if let Some((recorded_new, recorded_group)) = existing {
-            return if recorded_new == new && recorded_group == group {
-                Ok(())
-            } else {
-                Err(AppError::User("旧会话已登记其他交接关系".into()))
-            };
-        }
-        let taken: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM clip_link WHERE new_root = ?1)",
-                params![new],
-                |row| row.get(0),
-            )
-            .map_err(db_err)?;
-        if taken {
-            return Err(AppError::User("新会话已登记过交接关系".into()));
-        }
-        let now = now_ts();
-        tx.execute(
-            "INSERT INTO clip_link (old_root, new_root, group_id, old_tail, created_at, updated_at)
-             VALUES (?1, ?2, ?3, NULL, ?4, ?4)",
-            params![old, new, group, now],
-        )
-        .map_err(db_err)?;
-        set_pending(&tx, &group, true, now)?;
+        mark_handover_in(&tx, old, new)?;
         tx.commit().map_err(db_err)
     }
 
@@ -336,6 +293,55 @@ impl Db {
         set_pending(&tx, &group, !done, now)?;
         tx.commit().map_err(db_err)
     }
+}
+
+/// 在调用方事务内登记正式交接关系，不自行提交或嵌套事务。
+pub(super) fn mark_handover_in(conn: &Connection, old: &str, new: &str) -> Result<(), AppError> {
+    if old.is_empty() || new.is_empty() || old == new {
+        return Err(AppError::User("交接会话无效".into()));
+    }
+    let old_scope = session_scope(conn, old)?
+        .ok_or_else(|| AppError::User("旧会话不存在，无法登记交接".into()))?;
+    let new_scope = session_scope(conn, new)?
+        .ok_or_else(|| AppError::User("新会话不存在，无法登记交接".into()))?;
+    if old_scope != new_scope {
+        return Err(AppError::User("交接会话不同房或不同场，拒绝登记".into()));
+    }
+    let group = old_scope.1;
+    let existing: Option<(String, String)> = conn
+        .query_row(
+            "SELECT new_root, group_id FROM clip_link WHERE old_root = ?1",
+            params![old],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(db_err)?;
+    if let Some((recorded_new, recorded_group)) = existing {
+        return if recorded_new == new && recorded_group == group {
+            Ok(())
+        } else {
+            Err(AppError::User("旧会话已登记其他交接关系".into()))
+        };
+    }
+    let taken: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM clip_link WHERE new_root = ?1)",
+            params![new],
+            |row| row.get(0),
+        )
+        .map_err(db_err)?;
+    if taken {
+        return Err(AppError::User("新会话已登记过交接关系".into()));
+    }
+    let now = now_ts();
+    conn.execute(
+        "INSERT INTO clip_link (old_root, new_root, group_id, old_tail, created_at, updated_at)
+         VALUES (?1, ?2, ?3, NULL, ?4, ?4)",
+        params![old, new, group, now],
+    )
+    .map_err(db_err)?;
+    set_pending(conn, &group, true, now)?;
+    Ok(())
 }
 
 fn session_scope(conn: &Connection, id: &str) -> Result<Option<(String, String)>, AppError> {

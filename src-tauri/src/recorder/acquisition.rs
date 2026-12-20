@@ -91,9 +91,28 @@ pub(super) async fn acquire_restore(
     reference: &crate::platform::RoomRef,
     line: Option<&str>,
     prefs: StreamPrefs,
+    recorder: &super::Recorder,
 ) -> AcquireOutcome {
+    // 主动检查沿用同房最近的坏线记录和上次实际录制格式。取流期间不持有录制锁。
+    let selection = recorder
+        .inner
+        .lock()
+        .expect("录制状态被污染")
+        .get(room_id)
+        .map(|active| LineSelection::snapshot(active, recorder.mono_now_ms()));
     acquire(
-        broker, room_id, reference, line, prefs, true, true, None, None, true, false, None,
+        broker,
+        room_id,
+        reference,
+        line,
+        prefs,
+        true,
+        false,
+        None,
+        selection.as_ref(),
+        true,
+        false,
+        Some(recorder),
     )
     .await
 }

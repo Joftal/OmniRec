@@ -78,7 +78,8 @@ import {
   usableQualityName,
   type LineLoadState,
 } from "./streamChoiceText";
-import { liveDurationHub } from "./liveDuration";
+import { liveDurationHub, taskDisplayDurationMs } from "./liveDuration";
+import { formatRestore, parseRestoreInfo } from "./restoreState";
 import { RoomViewSync } from "./roomViewPatch";
 import {
   confirmedRoomTitle,
@@ -202,10 +203,12 @@ function LiveDuration({
   roomId,
   sessionId,
   mediaDurationMs,
+  taskElapsedBaseMs,
 }: {
   roomId: string;
   sessionId: string;
   mediaDurationMs: number | null | undefined;
+  taskElapsedBaseMs?: number | null;
 }) {
   const sessionKey = `${roomId}\u0000${sessionId}`;
   const [live, setLive] = useState<{ key: string; mediaDurationMs: number } | null>(null);
@@ -221,7 +224,9 @@ function LiveDuration({
     };
   }, [sessionKey, roomId, sessionId]);
   const liveMs = live?.key === sessionKey ? live.mediaDurationMs : 0;
-  return <>{clockMs(Math.max(0, mediaDurationMs ?? 0, liveMs))}</>;
+  const sessionMs = Math.max(0, mediaDurationMs ?? 0, liveMs);
+  // 任务显示时长 = max(0, 本会话前累计基数 + 本会话有效时长)；文件时长不随之改变。
+  return <>{clockMs(taskDisplayDurationMs(taskElapsedBaseMs, sessionMs))}</>;
 }
 
 /** 等待网络/等待修复共用同一截止时间；倒计时只做本地展示，是否到期由后台决定。 */
@@ -1747,6 +1752,18 @@ export default function MonitorPage({
         ? qualityText(view.recording.targetQuality)
         : qualityLabelForQn(room.platform, room.id, view.recording.targetQn, "record")
       : qualityLabelForQn(room.platform, room.id, room.recordQn, "record");
+    const rowRestore = formatRestore(
+      parseRestoreInfo(view.recording),
+      {
+        target: rowTargetQuality,
+        actual: shownQuality ?? rowTargetQuality,
+        line: lineText(view.recording?.line) || t("monitor.lineAuto"),
+      },
+      (key, params) => (params ? t(key, params) : t(key)),
+    );
+    const rowRestoreTitle = rowRestore
+      ? [rowRestore.detail, ...rowRestore.meta].join(" ")
+      : null;
     const durationMs = last?.durationMs ?? 0;
     const lastStatus = room.lastSessionStatus;
     const lastFailed =
@@ -1881,24 +1898,41 @@ export default function MonitorPage({
         <span className="min-w-0">
           <InlineTags room={room} />
         </span>
-        <button
-          type="button"
-          onClick={() => {
-            pendingSettingsScroll.current = room.id;
-            setSelectedId(room.id);
-          }}
-          title={`${t("monitor.actualQuality")}: ${shownQuality ?? "—"}\n${t("monitor.targetQuality")}: ${rowTargetQuality}`}
-          className="focus-ring truncate rounded-ctl text-left text-body text-muted transition-colors hover:text-ink"
-        >
-          {shownQuality ?? rowTargetQuality}
-        </button>
+        <span className="flex min-w-0 flex-col justify-center">
+          <button
+            type="button"
+            onClick={() => {
+              pendingSettingsScroll.current = room.id;
+              setSelectedId(room.id);
+            }}
+            title={`${t("monitor.actualQuality")}: ${shownQuality ?? "—"}\n${t("monitor.targetQuality")}: ${rowTargetQuality}${rowRestoreTitle ? `\n${rowRestoreTitle}` : ""}`}
+            className="focus-ring truncate rounded-ctl text-left text-body text-muted transition-colors hover:text-ink"
+          >
+            {shownQuality ?? rowTargetQuality}
+          </button>
+          {rowRestore ? (
+            <span
+              className={cx(
+                "truncate text-meta leading-4",
+                rowRestore.tone === "warn"
+                  ? "text-warn"
+                  : rowRestore.tone === "success"
+                    ? "text-live"
+                    : "text-muted",
+              )}
+              title={rowRestoreTitle ?? undefined}
+            >
+              {rowRestore.short}
+            </span>
+          ) : null}
+        </span>
         <span className="tnum text-right text-body leading-4 text-ink-soft">
           {startedAt ? (
             <>
               <span className="block text-caption text-muted">{datetime(startedAt)}</span>
               <span className={cx("block", waitKind ? "text-warn" : isRecording ? "text-rec" : "")}>
                 {view.recording ? (
-                  <LiveDuration roomId={room.id} sessionId={view.recording.sessionId} mediaDurationMs={view.recording.mediaDurationMs} />
+                  <LiveDuration key={view.recording.taskId ?? view.recording.sessionId} roomId={room.id} sessionId={view.recording.sessionId} mediaDurationMs={view.recording.mediaDurationMs} taskElapsedBaseMs={view.recording.taskElapsedBaseMs} />
                 ) : (
                   recordedClock(durationMs)
                 )}
@@ -2111,6 +2145,15 @@ export default function MonitorPage({
     const activePreferredLine = activeRecording?.savedLine
       ? lineLabelForSelection(activeRecording.savedLine, availableLines, recordLinesLoadState)
       : t("monitor.lineAuto");
+    const restoreNotice = formatRestore(
+      parseRestoreInfo(recording),
+      {
+        target: activeTargetQuality || actualQualityLabel || "—",
+        actual: actualQualityLabel || activeTargetQuality || "—",
+        line: actualLineBase,
+      },
+      (key, params) => (params ? t(key, params) : t(key)),
+    );
     let qualityStateNotice = "";
     if (recording) {
       if (qualityState === "lower") {
@@ -2472,7 +2515,7 @@ export default function MonitorPage({
                     <div className="min-w-0 flex-1">
                       <div className="flex min-w-0 items-center gap-2">
                         <span className="tnum text-strong font-medium text-ink">
-                          <LiveDuration roomId={room.id} sessionId={recording.sessionId} mediaDurationMs={recording.mediaDurationMs} />
+                          <LiveDuration key={recording.taskId ?? recording.sessionId} roomId={room.id} sessionId={recording.sessionId} mediaDurationMs={recording.mediaDurationMs} taskElapsedBaseMs={recording.taskElapsedBaseMs} />
                         </span>
                         <span className={cx("truncate text-caption", panelWaitKind ? "text-warn" : "text-muted")}>
                           {recordingPhaseText(recording)}
@@ -2502,6 +2545,26 @@ export default function MonitorPage({
                           )}
                         >
                           {qualityStateNotice}
+                        </div>
+                      ) : null}
+                      {restoreNotice ? (
+                        <div
+                          role="status"
+                          className={cx(
+                            "mt-1.5 rounded-ctl border px-2 py-1.5 text-caption leading-4",
+                            restoreNotice.tone === "success"
+                              ? "border-live/25 bg-live/10 text-live"
+                              : restoreNotice.tone === "warn"
+                                ? "border-warn/30 bg-warn/10 text-warn"
+                                : "border-line bg-raised/50 text-ink-soft",
+                          )}
+                        >
+                          <div className="break-words">{restoreNotice.detail}</div>
+                          {restoreNotice.meta.length > 0 ? (
+                            <div className="mt-0.5 text-meta text-muted">
+                              {restoreNotice.meta.join(" · ")}
+                            </div>
+                          ) : null}
                         </div>
                       ) : null}
                     </div>
