@@ -579,7 +579,7 @@ impl Recorder {
                 }
             };
             trial_child = Some(child);
-            trial_output = Some(trial);
+            let trial = trial_output.insert(trial);
 
             // 旧流继续写入正式分片；这里只观察试录，不触碰 Active 或 watcher。
             let mut previous_tracks: Option<TrackProgress> = None;
@@ -743,7 +743,7 @@ impl Recorder {
                 break 'run Handoff::Deferred;
             }
             marker_rollback = Some((snap.path.clone(), marker));
-            if trial_output.as_mut().unwrap().publish().is_err()
+            if trial.publish().is_err()
                 || !same_file_stamp(&snap.path, &verified)
                 || !fingerprint.matches(self, room_id, &snap.platform, &acquired)
                 || Instant::now() >= deadline
@@ -809,7 +809,7 @@ impl Recorder {
                 if let Some(boundary) = active.boundary.as_mut() {
                     boundary.accept_handoff(cut);
                 }
-                trial_output.as_mut().unwrap().commit();
+                trial.commit();
                 let previous = std::mem::replace(&mut active.trial_output, trial_output.take());
                 (old, previous)
             };
@@ -817,9 +817,8 @@ impl Recorder {
             drop(_commit);
             drop(_launch);
             drop(_serial);
+            // _previous 持有上一套试录目录，等旧进程退出后再随本作用域释放。
             let _ = retired.wait().await;
-            #[cfg(unix)]
-            drop(_previous);
             Handoff::Switched
         };
         if let Some(child) = trial_child {
