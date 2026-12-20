@@ -245,7 +245,7 @@ pub fn build(
         history_sessions.push(representative);
     }
 
-    // 4. 挂任务：同一 session 的转封装/重试归到对应 Run；合并与单独导出没有 session，
+    // 4. 挂任务：转封装、重试和已登记的合并任务归到对应 Run。未登记的合并与独立导出
     //    各自成一条独立 Run。finalize 不是独立任务，只用于把阶段推进到「收尾」。
     for task in running_tasks.iter().chain(&history_tasks) {
         let is_finalize = is_finalize(task);
@@ -1215,6 +1215,18 @@ fn finish_run(mut draft: RunDraft, now: i64) -> RunView {
         is_live: room.is_live,
     });
 
+    // 成片的媒体起点由时长推算，不是用户实际开始合并的时刻。
+    let merged_output =
+        group_members.len() == 1 && group_members[0].reason.as_deref() == Some("merge");
+    let merge_task = draft
+        .tasks
+        .iter()
+        .find(|t| t.kind == "merge" && t.state == "done");
+    let started_at = if merged_output {
+        merge_task.map(|t| t.started_at).unwrap_or(draft.started_at)
+    } else {
+        draft.started_at
+    };
     let stages = if draft.standalone_stage.is_some() {
         vec![StageView {
             key: draft.standalone_stage.clone().unwrap(),
@@ -1227,7 +1239,21 @@ fn finish_run(mut draft: RunDraft, now: i64) -> RunView {
                 .filter(|percent| *percent > 0),
         }]
     } else {
-        build_stages(&draft, state, session_active, starting_active)
+        let mut stages = build_stages(&draft, state, session_active, starting_active);
+        if merged_output {
+            // 旧成片即使没有关联任务也有确切来源。保留后续转封装和烧录阶段。
+            stages.retain(|s| !matches!(s.key.as_str(), "record" | "finalize"));
+            stages.insert(
+                0,
+                StageView {
+                    key: "merging".into(),
+                    state: "done".into(),
+                    detail: merge_task.and_then(|t| t.message.clone()),
+                    percent: Some(100),
+                },
+            );
+        }
+        stages
     };
 
     // 任务列表顺序与链路一致：录制 → 收尾 → 后处理。
@@ -1290,7 +1316,7 @@ fn finish_run(mut draft: RunDraft, now: i64) -> RunView {
         room,
         state: state.into(),
         stage,
-        started_at: draft.started_at,
+        started_at,
         ended_at,
         failed_recently,
         duration_ms,
@@ -3463,6 +3489,121 @@ mod tests {
         assert_eq!(pending.stages[1].state, "failed");
         assert!(!pending.finalize_retry_ready);
         assert!(center.running.iter().all(|run| run.id != "session:old"));
+    }
+
+    #[test]
+    fn successful_merge_task_joins_merged_session_run_after_restart_and_pagination() {
+        let root = tempfile::tempdir().unwrap();
+        let db_path = root.path().join("task-center.db");
+        {
+            let db = Db::open(&db_path).unwrap();
+            db.exec_batch_for_test(
+                "INSERT INTO room(id,platform,room_key,canonical_url,host_name,title,created_at,updated_at)
+                 VALUES ('r','bilibili','1','https://live.bilibili.com/1','host','room',0,0);
+                 INSERT INTO record_session(id,room_id,group_id,clip_index,started_at,ended_at,status,reason,file_path,file_size,duration_ms,post_mode,post_state)
+                 VALUES ('orig-a','r','orig-a',0,1,10,'finished','stopped','/tmp/a.mp4',100,1000,'source','done'),
+                        ('orig-b','r','orig-a',1,2,20,'finished','stopped','/tmp/b.mp4',200,2000,'source','done'),
+                        ('merged','r',NULL,0,35,40,'finished','merge','/tmp/merged.mp4',1234,5000,'source','done');
+                 INSERT INTO task_history(id,kind,title,state,percent,stage,message,session_id,room_id,started_at,queued_at,finished_at)
+                 VALUES ('job:merge','merge','合并','done',100,'done','合并 2 段','merged','r',30,30,40),
+                        ('job:old-merge','merge','旧合并','done',100,'done',NULL,'merge:old-key','r',5,5,6);
+                 INSERT INTO task_event(task_id,run_id,kind,stage,state,percent,message,at)
+                 VALUES ('job:merge','session:merged','merge','queued','queued',0,NULL,30),
+                        ('job:merge','session:merged','merge','done','done',100,'合并 2 段',40),
+                        ('job:old-merge','session:merge:old-key','merge','done','done',100,NULL,6);",
+            )
+            .unwrap();
+        }
+
+        // 重新打开同一个 SQLite 文件模拟重启：归属已持久化，不靠内存 jobs。
+        let db = std::sync::Arc::new(Db::open(&db_path).unwrap());
+        let jobs = Jobs::new();
+        jobs.attach_db(db.clone());
+        let recorder = Recorder::new(db.clone(), root.path().to_owned(), None);
+        let center = build(
+            &db,
+            &recorder,
+            &jobs,
+            &Default::default(),
+            Some("ffmpeg"),
+            10,
+        )
+        .unwrap();
+
+        let merged = center
+            .history
+            .iter()
+            .find(|run| run.id == "session:merged")
+            .expect("合并成片应有自己的 Run");
+        assert_eq!(merged.started_at, 30);
+        assert_eq!(merged.stages[0].key, "merging");
+        assert_eq!(merged.duration_ms, 5000);
+        assert_eq!(merged.bytes, 1234);
+        assert_eq!(merged.tasks.len(), 1);
+        let task = &merged.tasks[0];
+        assert_eq!(task.id, "job:merge");
+        assert_eq!(task.state, "done");
+        assert_eq!(task.message.as_deref(), Some("合并 2 段"));
+        assert_eq!(task.session_id.as_deref(), Some("merged"));
+        assert_eq!(
+            center
+                .history
+                .iter()
+                .filter(|run| run.tasks.iter().any(|task| task.id == "job:merge"))
+                .map(|run| run.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["session:merged"],
+            "成功合并任务只能出现在成片 Run 里，不能再有独立任务卡"
+        );
+        assert!(center.history.iter().all(|run| run.id != "task:job:merge"));
+        let original = center
+            .history
+            .iter()
+            .find(|run| run.id == "session:orig-a")
+            .expect("原录制组单列");
+        assert!(original.tasks.is_empty());
+        assert_eq!(original.duration_ms, 3000);
+        assert_eq!(original.bytes, 300);
+        assert!(center.history.iter().all(|run| run.id != "session:orig-b"));
+        let legacy = center
+            .history
+            .iter()
+            .find(|run| run.id == "task:job:old-merge")
+            .expect("旧无可靠关联的成功合并任务保留为独立历史，不删除");
+        assert_eq!(legacy.tasks.len(), 1);
+
+        let events = db
+            .task_event_page(&["session:merged".into()], None, 10)
+            .unwrap()
+            .events;
+        assert_eq!(events.len(), 2);
+        assert!(events
+            .iter()
+            .all(|event| event.run_id.as_deref() == Some("session:merged")));
+        assert_eq!(
+            db.task_event_page(&["session:merge:old-key".into()], None, 10)
+                .unwrap()
+                .events
+                .len(),
+            1
+        );
+
+        // 分页只剩一个历史名额时，合并成片仍与任务一起出现且不重复。
+        let page = build(
+            &db,
+            &recorder,
+            &jobs,
+            &Default::default(),
+            Some("ffmpeg"),
+            1,
+        )
+        .unwrap();
+        assert_eq!(page.history.len(), 1);
+        assert_eq!(page.history[0].id, "session:merged");
+        assert!(page.history[0]
+            .tasks
+            .iter()
+            .any(|task| task.id == "job:merge"));
     }
 
     fn history_run(id: &str, ended_at: i64) -> RunView {

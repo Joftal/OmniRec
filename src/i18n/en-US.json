@@ -308,6 +308,8 @@
     "kindPost": "Post-processing",
     "kindRemux": "Remux",
     "kindMerge": "Merge",
+    "mergeOutput": "Merged output",
+    "mergeTask": "Merge task",
     "kindDanmaku": "Danmaku export",
     "kindBurn": "Danmaku burn-in",
     "stateRunning": "Running",

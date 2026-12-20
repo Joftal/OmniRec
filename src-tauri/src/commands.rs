@@ -3090,7 +3090,7 @@ async fn finish_merge_registration(
     receipt: &Path,
     parent: &Path,
     mut pending: PendingMerge,
-) -> Result<PostResult, AppError> {
+) -> Result<(PostResult, String), AppError> {
     let owned_receipt = receipt.to_owned();
     let parent = parent.to_owned();
     let mut pending = tokio::task::spawn_blocking(move || {
@@ -3142,7 +3142,7 @@ async fn finish_merge_registration(
             "成品已登记，清理登记单失败"
         );
     }
-    Ok(pending.result)
+    Ok((pending.result, session.id))
 }
 
 const STALE_MERGE_RECEIPT_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
@@ -3477,19 +3477,17 @@ pub(crate) async fn run_merge_confirmed(
         token.as_deref(),
     )
     .await;
-    let cancelled = merge_cancel_requested(Some(&cancel_rx))
-        || result.as_ref().is_err_and(is_merge_cancel_error);
+    // 登记成功后到达的取消请求不能把已保存的成片标成取消。
+    let cancelled = result
+        .as_ref()
+        .is_err_and(|err| merge_cancel_requested(Some(&cancel_rx)) || is_merge_cancel_error(err));
     if cancelled {
         job.finish("cancelled", Some("合并已取消"));
     } else {
         match &result {
-            Ok(merged) => {
-                let messages = [merged.overlap_message.as_deref(), merged.warning.as_deref()]
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                job.finish("done", (!messages.is_empty()).then_some(messages.as_str()))
+            Ok((merged, merged_session_id)) => {
+                let messages = merge_task_message(merged);
+                job.finish_merge_success(merged_session_id, messages.as_deref())
             }
             Err(e) => job.finish("failed", Some(&e.localized_message())),
         }
@@ -3502,7 +3500,53 @@ pub(crate) async fn run_merge_confirmed(
     if cancelled {
         return Err(AppError::User("合并已取消".into()));
     }
-    result
+    result.map(|(merged, _)| merged)
+}
+
+fn append_merge_message(message: &mut Option<String>, note: &str) {
+    let note = note.trim();
+    if note.is_empty() {
+        return;
+    }
+    *message = Some(match message.take() {
+        Some(existing) if !existing.trim().is_empty() => format!("{existing} · {note}"),
+        _ => note.to_owned(),
+    });
+}
+
+fn merge_task_message(merged: &PostResult) -> Option<String> {
+    let messages = [
+        merged.overlap_message.as_deref(),
+        merged.message.as_deref(),
+        merged.warning.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .filter(|message| !message.is_empty())
+    .collect::<Vec<_>>()
+    .join(" ");
+    (!messages.is_empty()).then_some(messages)
+}
+
+fn apply_merged_chat(merged: &mut PostResult, chat: &postprocess::MergedChat, raw_saved: bool) {
+    if raw_saved {
+        append_merge_message(
+            &mut merged.message,
+            crate::i18n::text(
+                "成片已独立保存原始弹幕",
+                "Original chat saved with the merged recording",
+            ),
+        );
+    }
+    for note in &chat.notes {
+        append_merge_message(&mut merged.message, note);
+    }
+    if !chat.warnings.is_empty() {
+        let warning = chat.warnings.join("\n");
+        tracing::warn!(%warning, "合并视频已完成，部分弹幕文件处理失败");
+        merged.warning = Some(warning);
+    }
 }
 
 #[allow(dead_code)]
@@ -3512,7 +3556,9 @@ async fn execute_merge(
     plan: MergePlan,
     app: Option<&AppHandle>,
 ) -> Result<PostResult, AppError> {
-    execute_merge_with_cancel(db, receipt, plan, app, None, None).await
+    execute_merge_with_cancel(db, receipt, plan, app, None, None)
+        .await
+        .map(|(merged, _)| merged)
 }
 
 async fn execute_merge_with_cancel(
@@ -3522,7 +3568,7 @@ async fn execute_merge_with_cancel(
     app: Option<&AppHandle>,
     cancel: Option<tokio::sync::watch::Receiver<bool>>,
     token: Option<&str>,
-) -> Result<PostResult, AppError> {
+) -> Result<(PostResult, String), AppError> {
     if merge_cancel_requested(cancel.as_ref()) {
         return Err(AppError::User("合并已取消".into()));
     }
@@ -3675,21 +3721,8 @@ async fn execute_merge_with_cancel(
         if auto_ass {
             merge_ass(&mut chat, &staged);
         }
-        if staged.with_extension("chat.raw.jsonl").is_file() {
-            let message = crate::i18n::text(
-                "成片已独立保存原始弹幕",
-                "Original chat saved with the merged recording",
-            );
-            merged.message = Some(match merged.message.take() {
-                Some(m) => format!("{m} · {message}"),
-                None => message.to_string(),
-            });
-        }
-        if !chat.warnings.is_empty() {
-            let warning = chat.warnings.join("\n");
-            tracing::warn!(%warning, "合并视频已完成，部分弹幕文件处理失败");
-            merged.warning = Some(warning);
-        }
+        let raw_saved = staged.with_extension("chat.raw.jsonl").is_file();
+        apply_merged_chat(&mut merged, &chat, raw_saved);
         let mut session = merge_registration(work_id, &room_id, &merged, chat.path.as_deref());
         session.danmaku_path = chat.path.as_ref().map(|_| "out.jsonl".to_owned());
         merged.path = "out.mp4".into();
@@ -4512,9 +4545,14 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("缺少内容校验值"));
         assert_eq!(std::fs::read(&receipt).unwrap(), journal);
-        let out = finish_merge_registration(&db, &receipt, &moved, read_pending())
-            .await
-            .unwrap();
+        let (out, merged_session_id) =
+            finish_merge_registration(&db, &receipt, &moved, read_pending())
+                .await
+                .unwrap();
+        assert_eq!(
+            merged_session_id,
+            db.list_sessions(Some("room"), 10, 0).unwrap()[0].id
+        );
         assert_eq!(
             std::fs::read(&out.path).unwrap(),
             b"already validated video"
@@ -6568,6 +6606,92 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_chat_notes_join_message_while_warnings_stay_separate() {
+        let mut merged = PostResult {
+            overlap_message: Some("已跳过重复内容约 1.00 秒".into()),
+            kind: "merge".into(),
+            path: "out.mp4".into(),
+            size: 1,
+            duration_ms: Some(1_000),
+            shortfall_ms: None,
+            warning: None,
+            message: Some("共 2 段".into()),
+        };
+        let raw_note = "成片已独立保存原始弹幕";
+        let raw_note_en = "Original chat saved with the merged recording";
+        let chat = postprocess::MergedChat {
+            path: None,
+            notes: vec![
+                "6 条弹幕因时间待确认，仅保留在原始记录中，可导出。".into(),
+                "2 条弹幕因无对应画面，仅保留在原始记录中，可导出。".into(),
+            ],
+            warnings: Vec::new(),
+        };
+        apply_merged_chat(&mut merged, &chat, true);
+        assert!(merged.warning.is_none());
+        let message = merged.message.as_deref().unwrap();
+        assert!(message.contains("共 2 段"), "{message}");
+        assert!(
+            message.contains(raw_note) || message.contains(raw_note_en),
+            "{message}"
+        );
+        assert!(message.contains("6 条弹幕因时间待确认"), "{message}");
+        assert!(message.contains("2 条弹幕因无对应画面"), "{message}");
+        let task = merge_task_message(&merged).unwrap();
+        assert!(task.contains("已跳过重复内容约 1.00 秒"), "{task}");
+        assert!(task.contains("6 条弹幕因时间待确认"), "{task}");
+        assert!(task.contains("2 条弹幕因无对应画面"), "{task}");
+
+        let mut warned = PostResult {
+            overlap_message: None,
+            kind: "merge".into(),
+            path: "out.mp4".into(),
+            size: 1,
+            duration_ms: Some(1_000),
+            shortfall_ms: None,
+            warning: None,
+            message: Some("共 2 段".into()),
+        };
+        let chat = postprocess::MergedChat {
+            path: None,
+            notes: vec!["1 条弹幕因时间待确认，仅保留在原始记录中，可导出。".into()],
+            warnings: vec!["/tmp/out.ass (cannot write)".into()],
+        };
+        apply_merged_chat(&mut warned, &chat, false);
+        assert_eq!(
+            warned.warning.as_deref(),
+            Some("/tmp/out.ass (cannot write)")
+        );
+        let message = warned.message.as_deref().unwrap();
+        assert!(message.contains("共 2 段"), "{message}");
+        assert!(message.contains("1 条弹幕因时间待确认"), "{message}");
+        assert!(!message.contains("cannot write"), "{message}");
+        let task = merge_task_message(&warned).unwrap();
+        assert!(task.contains("1 条弹幕因时间待确认"), "{task}");
+        assert!(task.contains("cannot write"), "{task}");
+
+        let mut empty = PostResult {
+            overlap_message: None,
+            kind: "merge".into(),
+            path: "out.mp4".into(),
+            size: 1,
+            duration_ms: Some(1_000),
+            shortfall_ms: None,
+            warning: None,
+            message: Some("共 2 段".into()),
+        };
+        let chat = postprocess::MergedChat {
+            path: None,
+            notes: Vec::new(),
+            warnings: Vec::new(),
+        };
+        apply_merged_chat(&mut empty, &chat, false);
+        assert_eq!(empty.message.as_deref(), Some("共 2 段"));
+        assert!(empty.warning.is_none());
+        assert_eq!(merge_task_message(&empty).as_deref(), Some("共 2 段"));
     }
 
     #[test]

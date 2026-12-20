@@ -46,6 +46,7 @@ import {
   localizeTaskMessage,
   type TaskMessageTranslate,
 } from "./taskEventText";
+import { mergedSelection, mergeRunKind } from "./mergePresentation";
 
 const HISTORY_PAGE = 100;
 const HISTORY_MAX = 1_000;
@@ -297,6 +298,21 @@ function TaskMessage({
         </span>
       ))}
     </span>
+  );
+}
+
+function MergeKindBadge({ run }: { run: RunView }) {
+  const { t } = useTranslation();
+  const kind = mergeRunKind(run);
+  if (!kind) return null;
+  return (
+    <Chip
+      size="sm"
+      tone={kind === "output" ? "accent" : "neutral"}
+      className="whitespace-nowrap"
+    >
+      {kind === "output" ? t("tasks.mergeOutput") : t("tasks.mergeTask")}
+    </Chip>
   );
 }
 
@@ -600,9 +616,12 @@ function RunCard({
               </>
             ) : null}
           </div>
-          <h3 className="mt-0.5 truncate text-strong font-semibold text-ink">
-            {run.room?.hostName || run.room?.title || t("tasks.detailNoRoom")}
-          </h3>
+          <div className="mt-0.5 flex min-w-0 items-center gap-2">
+            <h3 className="min-w-0 flex-1 truncate text-strong font-semibold text-ink">
+              {run.room?.hostName || run.room?.title || t("tasks.detailNoRoom")}
+            </h3>
+            <MergeKindBadge run={run} />
+          </div>
           <p className="mt-0.5 truncate text-caption text-muted">{run.room?.title ?? "—"}</p>
         </div>
         <div className="shrink-0 text-right">
@@ -696,8 +715,11 @@ function QueuedRow({
       >
         <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn" />
         <span className="min-w-0 flex-1">
-          <span className="block truncate text-body text-ink">
-            {run.room?.hostName || run.room?.title || t("tasks.detailNoRoom")}
+          <span className="flex min-w-0 items-center gap-2">
+            <span className="min-w-0 flex-1 truncate text-body text-ink">
+              {run.room?.hostName || run.room?.title || t("tasks.detailNoRoom")}
+            </span>
+            <MergeKindBadge run={run} />
           </span>
           <span className="mt-0.5 block truncate text-meta text-faint">
             {kind}{clip ? ` · ${clip}` : ""}{more} · {waiting}
@@ -972,10 +994,11 @@ function DetailDrawer({
         </div>
 
         <div ref={timelineScrollRef} className="min-h-0 flex-1 overflow-auto px-5 py-4">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Chip tone={stateTone(run.state)} dot>
               {stateLabel(t, run.state)}
             </Chip>
+            <MergeKindBadge run={run} />
             {run.stage !== run.state ? (
               <span className="text-caption text-muted">{stageLabel(t, run.stage)}</span>
             ) : null}
@@ -1554,6 +1577,7 @@ export default function TasksPage({
       if (!mountedRef.current || seq <= appliedLoadSeq.current) return { ok: false, stale: true };
       appliedLoadSeq.current = seq;
       setCenter(next);
+      setSelectedId((current) => mergedSelection(current, next.history));
       if (roomViews) {
         const map: Record<string, RecordingInfo> = {};
         for (const view of roomViews) {
@@ -2219,6 +2243,7 @@ export default function TasksPage({
                                 <span className="min-w-0 flex-1 truncate text-caption text-ink">
                                   {run.room?.hostName || run.room?.title || t("tasks.detailNoRoom")}
                                 </span>
+                                <MergeKindBadge run={run} />
                               </div>
                               <div className="mt-0.5 truncate text-meta text-faint">
                                 {run.room?.title ?? "—"}

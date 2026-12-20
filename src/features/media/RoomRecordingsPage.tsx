@@ -1,3 +1,4 @@
+import { mergeNotice } from "./mergeNotice";
 import { layerHandlesKey } from "../../lib/keyboard";
 import { activateFocusTrap } from "../../lib/focusTrap";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -1900,14 +1901,11 @@ export default function RoomRecordingsPage({
         })
       : t("media.mergeDone", { size });
     // 去重说明、独立原始弹幕副本等成功提示都由后端随结果返回，前端不自行编写。
-    const notes = [result.overlapMessage, result.message]
-      .map((line) => line?.trim())
-      .filter((line): line is string => Boolean(line));
-    const done = notes.length > 0 ? base + " " + notes.join(" ") : base;
-    if (result.warning) {
-      notify.warning(done + " · " + t("media.mergeChatWarning"), result.warning);
+    const { text, warning } = mergeNotice(base, result);
+    if (warning) {
+      notify.warning(text + " · " + t("media.mergeChatWarning"), warning);
     } else {
-      notify.success(done);
+      notify.success(text);
     }
     expandedGroupIdsRef.current.delete(groupId);
     forgetSummary(groupId);

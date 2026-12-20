@@ -22,6 +22,8 @@ use crate::platform::RoomInfo;
 mod burn_output;
 pub(crate) mod chat_archives;
 mod clip_links;
+#[cfg(test)]
+mod last_recording_tests;
 mod post_output;
 
 // 供命令层按 `crate::db::ArchiveRow` 登记弹幕归档；子模块路径同样可用。
@@ -1638,11 +1640,7 @@ impl Db {
             params![id, duration_ms],
         )
         .map_err(db_err)?;
-        tx.execute(
-            "UPDATE room SET last_session_duration_ms = ?2 WHERE last_session_id = ?1",
-            params![id, duration_ms],
-        )
-        .map_err(db_err)?;
+        refresh_room_last_session_for_session(&tx, id).map_err(db_err)?;
         tx.commit().map_err(db_err)
     }
 
@@ -2590,15 +2588,17 @@ impl Db {
         clip_index: i64,
         split_reason: Option<&str>,
     ) -> Result<(), AppError> {
-        self.lock()
-            .execute(
-                "UPDATE record_session
-                    SET group_id = ?2, clip_index = ?3, split_reason = ?4
-                  WHERE id = ?1",
-                params![id, group_id, clip_index, split_reason],
-            )
-            .map_err(db_err)?;
-        Ok(())
+        let mut guard = self.lock();
+        let tx = guard.transaction().map_err(db_err)?;
+        tx.execute(
+            "UPDATE record_session
+                SET group_id = ?2, clip_index = ?3, split_reason = ?4
+              WHERE id = ?1",
+            params![id, group_id, clip_index, split_reason],
+        )
+        .map_err(db_err)?;
+        refresh_room_last_session_for_session(&tx, id).map_err(db_err)?;
+        tx.commit().map_err(db_err)
     }
 
     /// 计算某个录制分组的下一个递增片段号（避免 v2 画质升档叠加分段时撞号）。
@@ -2671,20 +2671,22 @@ impl Db {
         line: &str,
         history: &[QualitySegment],
     ) -> Result<(), AppError> {
-        self.lock()
-            .execute(
-                "UPDATE record_session
-                    SET quality = ?2, line = ?3, quality_history = ?4
-                  WHERE id = ?1",
-                params![
-                    id,
-                    quality,
-                    line,
-                    serde_json::to_string(history).unwrap_or_else(|_| "[]".into())
-                ],
-            )
-            .map_err(db_err)?;
-        Ok(())
+        let mut guard = self.lock();
+        let tx = guard.transaction().map_err(db_err)?;
+        tx.execute(
+            "UPDATE record_session
+                SET quality = ?2, line = ?3, quality_history = ?4
+              WHERE id = ?1",
+            params![
+                id,
+                quality,
+                line,
+                serde_json::to_string(history).unwrap_or_else(|_| "[]".into())
+            ],
+        )
+        .map_err(db_err)?;
+        refresh_room_last_session_for_session(&tx, id).map_err(db_err)?;
+        tx.commit().map_err(db_err)
     }
 
     /// 手动转封装成功后把主文件切到派生文件，同时保留源封装母带。
@@ -2724,11 +2726,7 @@ impl Db {
         .map_err(db_err)?;
         sync_media_files_on(&conn, id, Some(file_path), source_path, source_deleted)
             .map_err(db_err)?;
-        conn.execute(
-            "UPDATE room SET last_session_file_size = ?2 WHERE last_session_id = ?1",
-            params![id, file_size],
-        )
-        .map_err(db_err)?;
+        refresh_room_last_session_for_session(&conn, id).map_err(db_err)?;
         conn.commit().map_err(db_err)
     }
 
@@ -3249,6 +3247,52 @@ impl Db {
             )
             .map_err(db_err)?;
         Ok(())
+    }
+
+    /// 合并成功：同一事务把任务历史归属和该任务已有事件迁到合并产物 session，
+    /// 最终事件直接写在合并结果的时间线上；其它任务（失败/取消/旧无关联）不碰。
+    pub fn task_finish_merge(
+        &self,
+        id: &str,
+        merged_session_id: &str,
+        message: Option<&str>,
+        finished_at: i64,
+        final_event: Option<&omnirec_ipc::TaskEvent>,
+    ) -> Result<(), AppError> {
+        let run_id = format!("session:{merged_session_id}");
+        self.with_task_event_index(|conn, _| {
+            let tx = conn.transaction()?;
+            let updated = tx.execute(
+                "UPDATE task_history SET session_id = ?2, state = 'done', percent = 100,
+                    stage = 'done', message = ?3, finished_at = ?4
+                  WHERE id = ?1 AND kind = 'merge'",
+                params![id, merged_session_id, message, finished_at],
+            )?;
+            if updated != 1 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            tx.execute(
+                "UPDATE task_event SET run_id = ?2 WHERE task_id = ?1",
+                params![id, run_id],
+            )?;
+            if let Some(event) = final_event {
+                tx.execute(
+                    "INSERT INTO task_event (task_id, run_id, kind, stage, state, percent, message, at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        id,
+                        run_id.as_str(),
+                        event.kind,
+                        event.stage,
+                        event.state,
+                        event.percent.clamp(0, 100),
+                        event.message,
+                        event.at,
+                    ],
+                )?;
+            }
+            tx.commit()
+        })
     }
 
     /// 清理任务中心的历史数据：先按时间淘汰，再压到条数上限。
@@ -4304,6 +4348,14 @@ fn migrate(conn: &Connection) -> Result<(), AppError> {
 
 /// 迁移主体，由 `migrate` 包在同一个事务里保证中途失败原子回滚。
 fn migrate_in(conn: &Connection) -> Result<(), AppError> {
+    // 一次性迁移标记独立于用户设置，不随设置导入或重置。
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS db_migration (
+            key TEXT PRIMARY KEY,
+            applied_at INTEGER NOT NULL
+        );",
+    )
+    .map_err(db_err)?;
     let mut stmt = conn
         .prepare("PRAGMA table_info(record_session)")
         .map_err(db_err)?;
@@ -4321,6 +4373,10 @@ fn migrate_in(conn: &Connection) -> Result<(), AppError> {
         tracing::info!(column = "record_session.danmaku_path", "数据库迁移：新增列");
     }
     for (name, ddl) in [
+        (
+            "file_path",
+            "ALTER TABLE record_session ADD COLUMN file_path TEXT",
+        ),
         (
             "group_id",
             "ALTER TABLE record_session ADD COLUMN group_id TEXT",
@@ -4562,50 +4618,33 @@ fn migrate_in(conn: &Connection) -> Result<(), AppError> {
             tracing::info!(column = name, "数据库迁移：新增列");
         }
     }
-    // 老库补列后必须回填一次，否则升级后监控列表的「最近录制」会全是空，
-    // 直到该房间再次产生 session。批量 UPDATE 走 idx_record_session_room。
-    if backfill_last_session {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_record_session_room_group
+         ON record_session (room_id, COALESCE(group_id, id));",
+    )
+    .map_err(db_err)?;
+    // 老库首次升级时按真实录制组回填摘要；独立标记保证之后启动不再全表重算。
+    let migration_done = if backfill_last_session {
+        false
+    } else {
+        conn.query_row(
+            "SELECT 1 FROM db_migration WHERE key = ?1",
+            [ROOM_LAST_SESSION_MIGRATION_KEY],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(db_err)?
+        .is_some()
+    };
+    if !migration_done {
+        let rebuilt = rebuild_all_room_last_sessions(conn).map_err(db_err)?;
         conn.execute(
-            "UPDATE room SET
-                last_session_id = (
-                    SELECT id FROM record_session
-                    WHERE room_id = room.id
-                    ORDER BY started_at DESC, rowid DESC LIMIT 1
-                ),
-                last_session_started_at = (
-                    SELECT started_at FROM record_session
-                    WHERE room_id = room.id
-                    ORDER BY started_at DESC, rowid DESC LIMIT 1
-                ),
-                last_session_duration_ms = COALESCE((
-                    SELECT duration_ms FROM record_session
-                    WHERE room_id = room.id
-                    ORDER BY started_at DESC, rowid DESC LIMIT 1
-                ), 0),
-                last_session_status = (
-                    SELECT status FROM record_session
-                    WHERE room_id = room.id
-                    ORDER BY started_at DESC, rowid DESC LIMIT 1
-                ),
-                last_session_reason = (
-                    SELECT reason FROM record_session
-                    WHERE room_id = room.id
-                    ORDER BY started_at DESC, rowid DESC LIMIT 1
-                ),
-                last_session_file_size = COALESCE((
-                    SELECT file_size FROM record_session
-                    WHERE room_id = room.id
-                    ORDER BY started_at DESC, rowid DESC LIMIT 1
-                ), 0),
-                last_session_quality = (
-                    SELECT quality FROM record_session
-                    WHERE room_id = room.id
-                    ORDER BY started_at DESC, rowid DESC LIMIT 1
-                )",
-            [],
+            "INSERT INTO db_migration (key, applied_at) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET applied_at = excluded.applied_at",
+            params![ROOM_LAST_SESSION_MIGRATION_KEY, now_ts()],
         )
         .map_err(db_err)?;
-        tracing::info!("数据库迁移：回填 room 最近录制摘要");
+        tracing::info!(rooms = rebuilt, "数据库迁移：回填 room 最近录制摘要");
     }
     Ok(())
 }
@@ -4669,50 +4708,75 @@ fn db_err(err: rusqlite::Error) -> AppError {
     AppError::Db(err.to_string())
 }
 
-/// 房间表的最近一场录制摘要：session 写入/收尾/删除后调用，监控列表只读 room。
-/// `started_at` 同秒时按写入顺序（rowid）打破平局，旧场迟提交或 id 随机顺序不得覆盖新场。
+const ROOM_LAST_SESSION_MIGRATION_KEY: &str = "room_last_session_group_v1";
+
+/// 最近一场按首片时间排序，避免旧场延迟登记的尾片或用户生成的合并副本抢占摘要。
+/// 以最新有文件的片段定位；仅有异常记录时仍保留其 id，以便显示异常。
 fn refresh_room_last_session(conn: &Connection, room_id: &str) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE room SET
-            last_session_id = (
-                SELECT id FROM record_session
-                WHERE room_id = ?1
-                ORDER BY started_at DESC, rowid DESC LIMIT 1
-            ),
-            last_session_started_at = (
-                SELECT started_at FROM record_session
-                WHERE room_id = ?1
-                ORDER BY started_at DESC, rowid DESC LIMIT 1
-            ),
-            last_session_duration_ms = COALESCE((
-                SELECT duration_ms FROM record_session
-                WHERE room_id = ?1
-                ORDER BY started_at DESC, rowid DESC LIMIT 1
-            ), 0),
-            last_session_status = (
-                SELECT status FROM record_session
-                WHERE room_id = ?1
-                ORDER BY started_at DESC, rowid DESC LIMIT 1
-            ),
-            last_session_reason = (
-                SELECT reason FROM record_session
-                WHERE room_id = ?1
-                ORDER BY started_at DESC, rowid DESC LIMIT 1
-            ),
-            last_session_file_size = COALESCE((
-                SELECT file_size FROM record_session
-                WHERE room_id = ?1
-                ORDER BY started_at DESC, rowid DESC LIMIT 1
-            ), 0),
-            last_session_quality = (
-                SELECT quality FROM record_session
-                WHERE room_id = ?1
-                ORDER BY started_at DESC, rowid DESC LIMIT 1
-            )
-          WHERE id = ?1",
-        params![room_id],
-    )?;
+    conn.prepare_cached(
+        "WITH chosen AS (
+            SELECT COALESCE(group_id, id) AS group_key
+              FROM record_session
+             WHERE room_id = ?1 AND reason IS NOT 'merge'
+             GROUP BY COALESCE(group_id, id)
+             ORDER BY MIN(started_at) DESC, MIN(rowid) DESC LIMIT 1
+        ), members AS (
+            SELECT rowid AS rid, id, started_at, status, reason, file_path, file_size, duration_ms, quality
+              FROM record_session
+             WHERE room_id = ?1 AND reason IS NOT 'merge'
+               AND COALESCE(group_id, id) = (SELECT group_key FROM chosen)
+        ), summary AS (
+            SELECT MIN(started_at) AS start, SUM(MAX(0, duration_ms)) AS duration,
+                   SUM(MAX(0, file_size)) AS bytes FROM members
+        ), representative AS (
+            SELECT status, reason FROM members
+             ORDER BY CASE status WHEN 'recording' THEN 0 WHEN 'finished' THEN 2 ELSE 1 END,
+                      started_at DESC, rid DESC LIMIT 1
+        )
+        UPDATE room SET (
+            last_session_id, last_session_started_at, last_session_duration_ms,
+            last_session_status, last_session_reason, last_session_file_size, last_session_quality
+        ) = (
+            SELECT (SELECT id FROM members
+                     ORDER BY NULLIF(TRIM(file_path), '') IS NULL, started_at DESC, rid DESC LIMIT 1),
+                   start, COALESCE(duration, 0), status, reason, COALESCE(bytes, 0),
+                   (SELECT quality FROM members WHERE NULLIF(TRIM(quality), '') IS NOT NULL
+                     ORDER BY started_at DESC, rid DESC LIMIT 1)
+            FROM summary LEFT JOIN representative ON 1
+        ) WHERE id = ?1",
+    )?.execute([room_id])?;
     Ok(())
+}
+
+/// 按会话 id 找到所属房间并刷新摘要；会话不存在时保持无操作。
+fn refresh_room_last_session_for_session(
+    conn: &Connection,
+    session_id: &str,
+) -> rusqlite::Result<()> {
+    let room_id: Option<String> = conn
+        .query_row(
+            "SELECT room_id FROM record_session WHERE id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(room_id) = room_id {
+        refresh_room_last_session(conn, &room_id)?;
+    }
+    Ok(())
+}
+
+fn rebuild_all_room_last_sessions(conn: &Connection) -> rusqlite::Result<usize> {
+    let room_ids: Vec<String> = {
+        let mut stmt = conn.prepare("SELECT id FROM room")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    let rebuilt = room_ids.len();
+    for room_id in room_ids {
+        refresh_room_last_session(conn, &room_id)?;
+    }
+    Ok(rebuilt)
 }
 
 pub fn now_ts() -> i64 {
@@ -6921,6 +6985,56 @@ mod tests {
         assert_eq!(history[0].queued_at, Some(100));
         assert_eq!(history[0].started_running_at, Some(160));
         assert_eq!(history[0].finished_at, Some(200));
+    }
+
+    #[test]
+    fn merge_event_failure_rolls_back_history_and_prior_events() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        db.exec_batch_for_test(
+            "INSERT INTO task_history(id,kind,title,state,started_at,session_id)
+             VALUES ('m','merge','merge','running',1,'merge:key');
+             INSERT INTO task_event(task_id,run_id,kind,stage,state,at)
+             VALUES ('m','task:m','merge','queued','queued',1);
+             CREATE TRIGGER refuse_merge_event BEFORE INSERT ON task_event
+             BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+        )
+        .unwrap();
+        let done = omnirec_ipc::TaskEvent {
+            id: 0,
+            task_id: "m".into(),
+            run_id: Some("session:out".into()),
+            kind: "merge".into(),
+            stage: "done".into(),
+            state: "done".into(),
+            percent: 100,
+            message: None,
+            at: 2,
+        };
+        assert!(db
+            .task_finish_merge("m", "out", None, 2, Some(&done))
+            .is_err());
+        let unchanged: bool = db
+            .lock()
+            .query_row(
+                "SELECT state = 'running' AND session_id = 'merge:key' AND finished_at IS NULL
+             FROM task_history WHERE id = 'm'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(unchanged);
+        assert_eq!(
+            db.task_event_page(&["task:m".into()], None, 10)
+                .unwrap()
+                .events
+                .len(),
+            1
+        );
+        assert!(db
+            .task_event_page(&["session:out".into()], None, 10)
+            .unwrap()
+            .events
+            .is_empty());
     }
 
     #[test]

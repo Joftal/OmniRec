@@ -189,6 +189,11 @@ function clockMs(ms: number): string {
   return clock(ms / 1000);
 }
 
+// 已完成录像与任务中心、录像页按秒四舍五入，实时进度仍只显示录到的完整秒数。
+function recordedClock(ms: number): string {
+  return clock(Math.round(ms / 1000));
+}
+
 /**
  * 录制有效时长只读后端快照里的已写入媒体时长：断流/等待期间后端冻结，前端不再按墙钟推算。
  * watcher 的轻量事件只更新同一房间+会话的时长组件，切段/重开后旧会话事件不会串入。
@@ -1895,7 +1900,7 @@ export default function MonitorPage({
                 {view.recording ? (
                   <LiveDuration roomId={room.id} sessionId={view.recording.sessionId} mediaDurationMs={view.recording.mediaDurationMs} />
                 ) : (
-                  clockMs(durationMs)
+                  recordedClock(durationMs)
                 )}
               </span>
               {view.recording?.deadlineMs != null ? (
@@ -2042,7 +2047,7 @@ export default function MonitorPage({
     const titleState = titleStateText(view.titleState);
     const recordingFile = recording?.filePath.split(/[\\/]/).pop() ?? "";
     const lastLabel = last
-      ? `${datetime(last.startedAt)} · ${last.durationMs ? clockMs(last.durationMs) : "—"}`
+      ? `${datetime(last.startedAt)} · ${last.durationMs ? recordedClock(last.durationMs) : "—"}`
       : "—";
     const lastResultLabel = room.lastSessionStatus
       ? [
@@ -2685,14 +2690,14 @@ export default function MonitorPage({
               <div className="flex items-center gap-3 px-3 py-2">
                 <span className="w-[72px] shrink-0 text-caption text-faint">{t("monitor.totalDuration")}</span>
                 <span className="min-w-0 flex-1 truncate text-right text-body text-ink-soft">
-                  {drawerSummary ? clockMs(drawerSummary.totalDurationMs) : "—"}
+                  {drawerSummary ? recordedClock(drawerSummary.totalDurationMs) : "—"}
                 </span>
               </div>
               <div className="flex items-center gap-3 border-t border-line px-3 py-2">
                 <span className="w-[72px] shrink-0 text-caption text-faint">{t("monitor.averageDuration")}</span>
                 <span className="min-w-0 flex-1 truncate text-right text-body text-ink-soft">
                   {drawerSummary && drawerSummary.total > 0
-                    ? clockMs(Math.round(drawerSummary.totalDurationMs / drawerSummary.total))
+                    ? recordedClock(Math.round(drawerSummary.totalDurationMs / drawerSummary.total))
                     : "—"}
                 </span>
               </div>
@@ -2708,7 +2713,7 @@ export default function MonitorPage({
                 <span className="w-[72px] shrink-0 text-caption text-faint">{t("monitor.recent7d")}</span>
                 <span className="min-w-0 flex-1 truncate text-right text-body text-ink-soft">
                   {drawerSummary
-                    ? `${t("monitor.sessionCount", { n: drawerSummary.recentCount })} · ${clockMs(drawerSummary.recentDurationMs)} · ${size(drawerSummary.recentBytes)}`
+                    ? `${t("monitor.sessionCount", { n: drawerSummary.recentCount })} · ${recordedClock(drawerSummary.recentDurationMs)} · ${size(drawerSummary.recentBytes)}`
                     : "—"}
                 </span>
               </div>

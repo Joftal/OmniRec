@@ -352,9 +352,12 @@ async fn independent_chat_in_new_legacy_and_mixed_merges() {
             assert_eq!(edit.preview.legacy_clips, 2 - new_count);
             assert_eq!(edit.preview.removed_ms > 0, transcode && new_count == 2);
             assert_eq!(skip(&db, "p0", "p1", "main", "main").await.unwrap(), 0);
+            let db = std::sync::Arc::new(db);
+            let jobs = crate::jobs::Jobs::new();
+            jobs.attach_db(db.clone());
             let result = crate::commands::run_merge_confirmed(
                 &db,
-                &crate::jobs::Jobs::new(),
+                &jobs,
                 &dir,
                 rows,
                 None,
@@ -363,6 +366,56 @@ async fn independent_chat_in_new_legacy_and_mixed_merges() {
             )
             .await
             .unwrap();
+            assert!(
+                result.warning.is_none(),
+                "完整归档里的待确认/无画面记录或旧版回放限制只是普通说明，不应报弹幕失败：{:?}",
+                result.warning
+            );
+            let message = result.message.as_deref().unwrap_or_default();
+            if new_count > 0 {
+                assert!(
+                    message.contains("36"),
+                    "应准确提示 36 条无对应画面弹幕：{message}"
+                );
+                assert!(
+                    message.contains("无对应画面") || message.contains("no matching video"),
+                    "{message}"
+                );
+                assert!(
+                    message.contains("成片已独立保存原始弹幕")
+                        || message.contains("Original chat saved with the merged recording"),
+                    "{message}"
+                );
+            }
+            if new_count < 2 {
+                assert!(
+                    message.contains("旧录像") || message.contains("legacy clip"),
+                    "旧版只有回放弹幕应作为普通说明提示：{message}"
+                );
+            }
+            let history = db.task_history(10).unwrap();
+            assert_eq!(history.len(), 1);
+            let task = &history[0];
+            let id = task.session_id.as_deref().unwrap();
+            let merged = db.get_session(id).unwrap().unwrap();
+            assert_eq!(merged.reason.as_deref(), Some("merge"));
+            assert_eq!(merged.file_path.as_deref(), Some(result.path.as_str()));
+            assert!(task
+                .message
+                .as_deref()
+                .unwrap_or_default()
+                .contains(message));
+            let events = db
+                .task_event_page(&[format!("session:{id}")], None, 20)
+                .unwrap()
+                .events;
+            assert!(events.len() >= 2);
+            assert!(events.iter().all(|e| e.task_id == task.id));
+            assert_eq!(events.last().unwrap().state, "done");
+            let room = db.get_room("test").unwrap().unwrap();
+            assert_eq!(room.last_session_id.as_deref(), Some("p1"));
+            assert_eq!(room.last_session_duration_ms, 20_000);
+            drop(jobs);
             let output = Path::new(&result.path);
             let plays = fs::read_to_string(output.with_extension("jsonl")).unwrap();
             let ts: Vec<_> = plays

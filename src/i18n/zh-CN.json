@@ -308,6 +308,8 @@
     "kindPost": "后处理",
     "kindRemux": "转封装",
     "kindMerge": "合并",
+    "mergeOutput": "合并成片",
+    "mergeTask": "合并任务",
     "kindDanmaku": "弹幕导出",
     "kindBurn": "弹幕烧录",
     "stateRunning": "运行中",

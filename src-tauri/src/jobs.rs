@@ -53,6 +53,15 @@ impl Job {
     }
 
     fn run_id(&self) -> String {
+        // 合并登记前的 session_id 是取消键。不同尝试即使复用该键，事件仍按任务独立。
+        if self.kind == "merge"
+            && self
+                .session_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("merge:"))
+        {
+            return format!("task:{}", self.id);
+        }
         self.session_id
             .as_deref()
             .map(|id| format!("session:{id}"))
@@ -287,22 +296,34 @@ impl Jobs {
     }
 
     fn finish(&self, id: &str, state: &str, message: Option<&str>) {
-        let finished = self.inner.lock().ok().and_then(|mut guard| {
+        self.finish_with_merge_session(id, state, message, None);
+    }
+
+    /// 合并成功专用：任务历史与时间线迁到合并产物 session，注销运行中任务。
+    fn finish_merge_success(&self, id: &str, merged_session_id: &str, message: Option<&str>) {
+        self.finish_with_merge_session(id, "done", message, Some(merged_session_id));
+    }
+
+    fn finish_with_merge_session(
+        &self,
+        id: &str,
+        state: &str,
+        message: Option<&str>,
+        merged_session_id: Option<&str>,
+    ) {
+        let mut finished = self.inner.lock().ok().and_then(|mut guard| {
             let job = guard.iter().find(|job| job.id == id).cloned();
             guard.retain(|job| job.id != id);
             tracing::debug!(id, remaining = guard.len(), "注销后台任务");
             job
         });
         let now = now_ts();
-        let should_persist = finished.as_ref().is_none_or(|job| job.persisted);
-        if should_persist {
-            if let Some(db) = self.db() {
-                if let Err(err) = db.task_finish(id, state, message, now) {
-                    tracing::warn!(task = id, error = %err, "写入任务结束状态失败");
-                }
-            }
+        if let (Some(job), Some(session_id)) = (finished.as_mut(), merged_session_id) {
+            job.session_id = Some(session_id.to_string());
         }
-        if let (Some(db), Some(mut job)) = (self.db(), finished) {
+        let Some(db) = self.db() else { return };
+        let mut final_event = None;
+        if let Some(job) = finished.as_mut() {
             if !job.persisted {
                 return;
             }
@@ -325,9 +346,21 @@ impl Jobs {
             let already_emitted =
                 !new_detail && job.state == state && job.last_event_key.0 == stage;
             if !already_emitted {
-                if let Err(err) =
-                    db.task_event(&event_of(&job, &Some(stage.to_string()), state, now))
-                {
+                final_event = Some(event_of(job, &Some(stage.to_string()), state, now));
+            }
+        }
+        if let Some(merged_session_id) = merged_session_id {
+            if let Err(err) =
+                db.task_finish_merge(id, merged_session_id, message, now, final_event.as_ref())
+            {
+                tracing::warn!(task = id, error = %err, "写入合并任务结束状态失败");
+            }
+        } else {
+            if let Err(err) = db.task_finish(id, state, message, now) {
+                tracing::warn!(task = id, error = %err, "写入任务结束状态失败");
+            }
+            if let Some(event) = final_event {
+                if let Err(err) = db.task_event(&event) {
                     tracing::warn!(task = id, error = %err, "写入任务结束事件失败");
                 }
             }
@@ -420,6 +453,13 @@ impl JobGuard {
 
     pub fn finish(mut self, state: &str, message: Option<&str>) {
         self.jobs.finish(&self.id, state, message);
+        self.finished = true;
+    }
+
+    /// 合并成功：把任务与已有事件归到合并成片 session，再写最终完成事件并注销。
+    pub fn finish_merge_success(mut self, merged_session_id: &str, message: Option<&str>) {
+        self.jobs
+            .finish_merge_success(&self.id, merged_session_id, message);
         self.finished = true;
     }
 }
@@ -598,5 +638,150 @@ mod tests {
         let history = db.task_history(10).unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].state, "interrupted");
+    }
+
+    #[test]
+    fn merge_success_finish_moves_task_and_events_but_keeps_failure_and_legacy_rows() {
+        let db = Arc::new(Db::open(std::path::Path::new(":memory:")).unwrap());
+        let jobs = Jobs::new();
+        jobs.attach_db(db.clone());
+
+        let failed = jobs.begin_for(
+            "merge",
+            "bad.mp4",
+            None,
+            Some("merge:failed".into()),
+            Some("room".into()),
+        );
+        failed.progress(20, "merging", Some("处理中"));
+        failed.finish("failed", Some("ffmpeg failed"));
+
+        let cancelled = jobs.begin_for(
+            "merge",
+            "stop.mp4",
+            None,
+            Some("merge:cancelled".into()),
+            Some("room".into()),
+        );
+        cancelled.finish("cancelled", Some("合并已取消"));
+
+        let legacy = TaskRecord {
+            id: "legacy-merge".into(),
+            kind: "merge".into(),
+            title: "旧合并".into(),
+            detail: None,
+            state: "done".into(),
+            percent: 100,
+            stage: Some("done".into()),
+            message: None,
+            session_id: Some("merge:legacy".into()),
+            room_id: Some("room".into()),
+            started_at: 10,
+            queued_at: Some(10),
+            started_running_at: Some(10),
+            finished_at: Some(20),
+        };
+        db.task_start(&legacy).unwrap();
+        db.task_finish("legacy-merge", "done", None, 20).unwrap();
+        db.task_event(&TaskEvent {
+            id: 0,
+            task_id: "legacy-merge".into(),
+            run_id: Some("session:merge:legacy".into()),
+            kind: "merge".into(),
+            stage: "done".into(),
+            state: "done".into(),
+            percent: 100,
+            message: None,
+            at: 20,
+        })
+        .unwrap();
+
+        let job = jobs.begin_for(
+            "merge",
+            "good.mp4",
+            None,
+            Some("merge:good".into()),
+            Some("room".into()),
+        );
+        let id = jobs
+            .running_records()
+            .into_iter()
+            .find(|task| task.session_id.as_deref() == Some("merge:good"))
+            .unwrap()
+            .id;
+        job.progress(40, "merging", Some("处理中"));
+        job.finish_merge_success("merged-ok", Some("合并完成"));
+
+        assert!(jobs.list().is_empty());
+        let history = db.task_history(10).unwrap();
+        let done = history.iter().find(|task| task.id == id).unwrap();
+        assert_eq!(done.session_id.as_deref(), Some("merged-ok"));
+        assert_eq!(done.state, "done");
+        assert_eq!(done.percent, 100);
+        assert_eq!(done.stage.as_deref(), Some("done"));
+        assert_eq!(done.message.as_deref(), Some("合并完成"));
+
+        let events = db
+            .task_event_page(&["session:merged-ok".into()], None, 10)
+            .unwrap()
+            .events;
+        assert_eq!(events.len(), 3, "queued + 进度 + done 全部迁到成片 Run");
+        assert!(events.iter().all(
+            |event| event.task_id == id && event.run_id.as_deref() == Some("session:merged-ok")
+        ));
+        assert_eq!(events.last().unwrap().state, "done");
+        assert_eq!(events.last().unwrap().percent, 100);
+        assert!(db
+            .task_event_page(&[format!("task:{id}")], None, 10)
+            .unwrap()
+            .events
+            .is_empty());
+
+        let failed_row = history
+            .iter()
+            .find(|task| task.id != id && task.session_id.as_deref() == Some("merge:failed"))
+            .unwrap();
+        assert_eq!(failed_row.state, "failed");
+        let failed_events = db
+            .task_event_page(&[format!("task:{}", failed_row.id)], None, 10)
+            .unwrap()
+            .events;
+        assert!(!failed_events.is_empty());
+        assert!(failed_events
+            .iter()
+            .all(|event| event.task_id == failed_row.id));
+        assert!(failed_events.iter().any(|event| event.state == "failed"));
+
+        let cancelled_row = history
+            .iter()
+            .find(|task| task.id != id && task.session_id.as_deref() == Some("merge:cancelled"))
+            .unwrap();
+        assert_eq!(cancelled_row.state, "cancelled");
+        let cancelled_run = format!("task:{}", cancelled_row.id);
+        let cancelled_events = db
+            .task_event_page(std::slice::from_ref(&cancelled_run), None, 10)
+            .unwrap()
+            .events;
+        assert_eq!(cancelled_events.len(), 2);
+        assert!(cancelled_events
+            .iter()
+            .all(|event| event.task_id == cancelled_row.id
+                && event.run_id.as_ref() == Some(&cancelled_run)));
+        assert!(cancelled_events
+            .iter()
+            .any(|event| event.state == "cancelled"));
+
+        let legacy_row = history
+            .iter()
+            .find(|task| task.id == "legacy-merge")
+            .unwrap();
+        assert_eq!(legacy_row.session_id.as_deref(), Some("merge:legacy"));
+        assert_eq!(
+            db.task_event_page(&["session:merge:legacy".into()], None, 10)
+                .unwrap()
+                .events
+                .len(),
+            1
+        );
     }
 }

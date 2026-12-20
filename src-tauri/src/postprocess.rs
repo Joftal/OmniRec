@@ -849,6 +849,7 @@ pub struct DanmakuSource {
 
 pub(crate) struct MergedChat {
     pub path: Option<PathBuf>,
+    pub notes: Vec<String>,
     pub warnings: Vec<String>,
 }
 
@@ -950,6 +951,7 @@ pub(crate) fn merge_danmaku(
     if count == 0 {
         return Ok(MergedChat {
             path: None,
+            notes: Vec::new(),
             warnings,
         });
     }
@@ -969,6 +971,7 @@ pub(crate) fn merge_danmaku(
     }
     Ok(MergedChat {
         path: Some(out),
+        notes: Vec::new(),
         warnings,
     })
 }
