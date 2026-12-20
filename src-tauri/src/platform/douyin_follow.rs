@@ -250,6 +250,7 @@ fn parse_follow_item(item: &Value) -> Option<DouyinFollow> {
         area_name: None,
         online: None,
         started_at: None,
+        started_at_source: None,
         in_pool: false,
         monitor: true,
         auto_record: false,
@@ -286,7 +287,14 @@ fn parse_follow_item(item: &Value) -> Option<DouyinFollow> {
             follow.cover_url = status.cover_url;
             follow.area_name = status.area_name;
             follow.online = status.online;
-            follow.started_at = status.started_at;
+            if status.is_live {
+                let (started_at, source) = super::douyin::room_started_at(
+                    raw.get("start_time").and_then(Value::as_i64),
+                    raw.get("create_time").and_then(Value::as_i64),
+                );
+                follow.started_at = started_at;
+                follow.started_at_source = source.map(str::to_owned);
+            }
             if !status.uname.trim().is_empty() && follow.uname == "抖音主播" {
                 follow.uname = status.uname;
             }
@@ -543,6 +551,7 @@ pub(crate) fn live_follow_to_douyin_follow(live: DouyinLiveFollow) -> DouyinFoll
         area_name: live.area_name,
         online: live.online,
         started_at: live.started_at,
+        started_at_source: live.started_at_source.map(str::to_owned),
         in_pool: false,
         monitor: true,
         auto_record: false,
@@ -958,6 +967,7 @@ mod tests {
         assert_eq!(follow.title, "正在直播");
         assert_eq!(follow.online, Some(123));
         assert_eq!(follow.started_at, Some(1_700_000_000));
+        assert_eq!(follow.started_at_source.as_deref(), Some("start_time"));
         assert_eq!(
             follow.cover_url.as_deref(),
             Some("https://example.com/c.jpg")
@@ -1072,6 +1082,7 @@ mod tests {
             area_name: None,
             online: None,
             started_at: None,
+            started_at_source: None,
             in_pool: true,
             monitor,
             auto_record,
@@ -1280,5 +1291,51 @@ mod tests {
         let info = live_follow_to_room_info(&legacy, None, None, None);
         assert_eq!(info.started_at, Some(1_700_000_000));
         assert_eq!(crate::platform::douyin::start_source_of(&info.extra), None);
+    }
+
+    #[test]
+    fn t02_live_follow_and_feed_titles_never_claim_single_room_explicit_empty() {
+        let live = live_follow("u-title", "938611933111", "r-title");
+        let info = live_follow_to_room_info(&live, None, None, None);
+        assert_eq!(
+            crate::scene::usable_title(&info).as_deref(),
+            Some("正在直播")
+        );
+        assert!(!crate::scene::explicit_empty_title(&info));
+        assert!(crate::scene::title_from_response(&info));
+
+        for title in ["", "   ", "\t"] {
+            let mut blank = live.clone();
+            blank.title = title.into();
+            let info = live_follow_to_room_info(&blank, None, None, None);
+            assert!(crate::scene::usable_title(&info).is_none());
+            assert!(
+                !crate::scene::explicit_empty_title(&info),
+                "列表/在播流空标题只能是未知，不能当成单房明确空"
+            );
+            assert!(!crate::scene::title_from_response(&info));
+        }
+
+        let mut placeholder = live.clone();
+        placeholder.title = "-".into();
+        let info = live_follow_to_room_info(&placeholder, None, None, None);
+        assert!(crate::scene::usable_title(&info).is_none());
+        assert!(!crate::scene::explicit_empty_title(&info));
+
+        let mut missing = live_item("938611933112", "u-missing", "r-missing");
+        missing["room"].as_object_mut().unwrap().remove("title");
+        let mut blank = live_item("938611933113", "u-blank", "r-blank");
+        blank["room"]["title"] = serde_json::json!("   ");
+        let mut nulled = live_item("938611933114", "u-null", "r-null");
+        nulled["room"]["title"] = serde_json::Value::Null;
+        let lives =
+            parse_live_follows(&live_root(vec![missing, blank, nulled])).expect("解析在播关注");
+        assert_eq!(lives.len(), 3);
+        for live in lives {
+            assert_eq!(live.title, "");
+            let info = live_follow_to_room_info(&live, None, None, None);
+            assert!(crate::scene::usable_title(&info).is_none());
+            assert!(!crate::scene::explicit_empty_title(&info));
+        }
     }
 }

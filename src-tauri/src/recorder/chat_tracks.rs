@@ -1,5 +1,5 @@
 //! 收尾只从冻结的接收文件派生。分割、重试、裁剪回退均不能再拿回放轨作输入。
-use super::{chat_clock::Position, timeline::Timeline, SplitManifest};
+use super::{chat_clock::Position, internal_scan::Hit, timeline::Timeline, SplitManifest};
 use crate::{
     chat_archive::{self, Summary},
     error::AppError,
@@ -8,7 +8,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{BufRead, BufReader, BufWriter, Write},
     path::{Path, PathBuf},
@@ -437,4 +437,435 @@ pub(super) async fn protect(src: &Path, timeline: &mut Timeline) -> Result<(), A
         }
     }
     timeline.retain_chat_replays(keep).map_err(|_| invalid())
+}
+
+struct ProtectedEvent {
+    rx: i64,
+    reliable_ms: Option<i64>,
+}
+
+#[derive(Clone, Copy)]
+struct HitWindow {
+    media_start: i64,
+    media_end: i64,
+    wall_start: i64,
+    wall_end: i64,
+    run_wall_start: i64,
+    run_wall_end: i64,
+}
+
+fn protection_events(
+    src: &Path,
+    stage: &Stage,
+    timeline: &Timeline,
+) -> Result<Vec<ProtectedEvent>, AppError> {
+    if stage.errors != 0 {
+        return Err(invalid());
+    }
+    if stage.hash.is_none() {
+        return if stage.expected == 0 {
+            Ok(Vec::new())
+        } else {
+            Err(invalid())
+        };
+    }
+    let mut seen = 0u64;
+    let end = timeline.duration_ms();
+    let mut events = Vec::new();
+    for line in BufReader::new(File::open(frozen(src))?).lines() {
+        let line = line?;
+        if line.is_empty() {
+            continue;
+        }
+        let v: Value = serde_json::from_str(&line).map_err(|_| invalid())?;
+        let (Some(id), Some(rx), Some(_)) = (v["rid"].as_str(), v["rx"].as_i64(), v["t"].as_i64())
+        else {
+            return Err(invalid());
+        };
+        seen += 1;
+        if stage.excluded.contains(id) {
+            continue;
+        }
+        let reliable_ms = match timeline.trusted_chat_position(rx) {
+            Position::At(ms) if (0..end).contains(&ms) => Some(ms),
+            _ => None,
+        };
+        events.push(ProtectedEvent { rx, reliable_ms });
+    }
+    if seen != stage.expected {
+        return Err(invalid());
+    }
+    Ok(events)
+}
+
+async fn part_duration_ms(
+    src: &Path,
+    part: u32,
+    cache: &mut HashMap<u32, Option<i64>>,
+) -> Option<i64> {
+    if let Some(value) = cache.get(&part) {
+        return *value;
+    }
+    let path = PathBuf::from(crate::segment::part_name(src, part));
+    let value = crate::post::media_duration_ms(&path)
+        .await
+        .and_then(|ms| i64::try_from(ms).ok())
+        .filter(|ms| *ms > 0);
+    cache.insert(part, value);
+    value
+}
+
+async fn hit_window(
+    src: &Path,
+    hit: &Hit,
+    first_part: u32,
+    anchor_first: u32,
+    anchor: (i64, i64, i64, i64, i64),
+    cache: &mut HashMap<u32, Option<i64>>,
+) -> Option<HitWindow> {
+    let (media_start, media_end, wall_start, wall_end, overlap) = anchor;
+    let overlap = overlap.max(0);
+    let mut prior_ms = 0i64;
+    for part in anchor_first..first_part {
+        let duration = part_duration_ms(src, part, cache).await?;
+        prior_ms = prior_ms.checked_add(duration)?;
+    }
+    let media_origin = media_start.checked_sub(overlap)?.checked_add(prior_ms)?;
+    let hit_start = media_origin.checked_add(hit.start_ms)?;
+    let hit_end = media_origin.checked_add(hit.end_ms)?;
+    let lower = media_start.checked_sub(overlap)?;
+    if hit_start < lower || hit_end > media_end || hit_start > hit_end {
+        return None;
+    }
+    let wall_start_ms = wall_start.checked_add(hit_start.checked_sub(media_start)?)?;
+    let wall_end_ms = wall_start.checked_add(hit_end.checked_sub(media_start)?)?;
+    let run_wall_start = wall_start.saturating_sub(overlap);
+    Some(HitWindow {
+        media_start: hit_start,
+        media_end: hit_end,
+        wall_start: wall_start_ms,
+        wall_end: wall_end_ms,
+        run_wall_start,
+        run_wall_end: wall_end,
+    })
+}
+
+fn events_allow_hit(events: &[ProtectedEvent], window: &HitWindow) -> bool {
+    let start = events.partition_point(|event| event.rx < window.wall_start);
+    let end = events.partition_point(|event| event.rx <= window.wall_end);
+    if start > end
+        || events[start..end]
+            .iter()
+            .any(|event| event.reliable_ms.is_none())
+    {
+        return false;
+    }
+    // 前后最近可靠位置之间仍无法定位的消息不能排除属于本处，保守撤销。
+    let lower = events[..start]
+        .iter()
+        .rev()
+        .find(|event| event.reliable_ms.is_some_and(|ms| ms <= window.media_start))
+        .map_or(window.run_wall_start, |event| event.rx);
+    let upper = events[end..]
+        .iter()
+        .find(|event| event.reliable_ms.is_some_and(|ms| ms >= window.media_end))
+        .map_or(window.run_wall_end, |event| event.rx);
+    let lo = events.partition_point(|event| event.rx < lower);
+    let hi = events.partition_point(|event| event.rx <= upper);
+    lo <= hi
+        && events[lo..hi]
+            .iter()
+            .all(|event| event.reliable_ms.is_some())
+}
+
+async fn hit_allows(
+    src: &Path,
+    timeline: &Timeline,
+    hit: &Hit,
+    events: &[ProtectedEvent],
+    cache: &mut HashMap<u32, Option<i64>>,
+) -> bool {
+    let Some(first_part) = hit
+        .spans
+        .iter()
+        .filter(|span| span.first)
+        .map(|span| span.part)
+        .min()
+    else {
+        return false;
+    };
+    let Some((anchor_first, media_start, media_end, wall_start, wall_end, overlap)) =
+        timeline.run_anchor_for_part(first_part)
+    else {
+        return false;
+    };
+    let overlap = overlap.max(0);
+    let broad_start = wall_start.saturating_sub(overlap);
+    let broad_end = wall_end;
+    let (run_start, run_end) = (broad_start.min(broad_end), broad_start.max(broad_end));
+    let broad_first = events.partition_point(|event| event.rx < run_start);
+    let broad_last = events.partition_point(|event| event.rx <= run_end);
+    if broad_first == broad_last {
+        return true;
+    }
+    let Some(window) = hit_window(
+        src,
+        hit,
+        first_part,
+        anchor_first,
+        (media_start, media_end, wall_start, wall_end, overlap),
+        cache,
+    )
+    .await
+    else {
+        return false;
+    };
+    let window = HitWindow {
+        run_wall_start: run_start,
+        run_wall_end: run_end,
+        ..window
+    };
+    events_allow_hit(events, &window)
+}
+
+/// 核对片内重复处的新弹幕：只返回可以安全保留原位置的修复决定。
+/// 调用者仅在有归档时调用，并负责把错误与数量单独计入任务结果。
+pub(super) async fn protect_internal(
+    src: &Path,
+    timeline: &Timeline,
+    hits: Vec<Hit>,
+) -> Result<Vec<Hit>, AppError> {
+    if hits.is_empty() {
+        return Ok(hits);
+    }
+    let source = src.to_owned();
+    let frozen_timeline = timeline.clone();
+    let mut events = tokio::task::spawn_blocking(move || {
+        let stage = read(&source, frozen_timeline.session_id())?;
+        protection_events(&source, &stage, &frozen_timeline)
+    })
+    .await
+    .map_err(|_| invalid())??;
+    if events.is_empty() {
+        return Ok(hits);
+    }
+    events.sort_by_key(|event| event.rx);
+    let mut cache = HashMap::new();
+    let mut kept = Vec::with_capacity(hits.len());
+    for hit in hits {
+        if hit_allows(src, timeline, &hit, &events, &mut cache).await {
+            kept.push(hit);
+        }
+    }
+    Ok(kept)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recorder::internal_scan::Span;
+    use crate::recorder::timeline::Progress;
+
+    fn span(part: u32, first: bool) -> Span {
+        let range = if first { [0, 2] } else { [2, 4] };
+        Span {
+            part,
+            video: range,
+            audio: range,
+            first,
+        }
+    }
+
+    fn hit_on(part: u32, start_ms: i64, end_ms: i64) -> Hit {
+        Hit {
+            spans: vec![span(part, true), span(part, false)],
+            start_ms,
+            end_ms,
+            audio_rate: 48_000,
+            audio_samples: 1024,
+        }
+    }
+
+    fn write_events(src: &Path, rows: &[(i64, &str)]) {
+        let mut file = BufWriter::new(File::create(src.with_extension("jsonl")).unwrap());
+        for (index, (rx, rid)) in rows.iter().enumerate() {
+            let row = json!({"t": index as i64, "rx": rx, "rid": rid, "c": "666"});
+            serde_json::to_writer(&mut file, &row).unwrap();
+            file.write_all(b"\n").unwrap();
+        }
+    }
+
+    fn linear_timeline(src: &Path, w: i64) -> Timeline {
+        let mut timeline = Timeline::default();
+        timeline.set_session("s1");
+        timeline.update(src, w, 0, &Progress::fixed_at(10_000, None, w, w + 10_000));
+        timeline
+    }
+
+    fn strip_clock(timeline: &Timeline) -> Timeline {
+        let mut value = serde_json::to_value(timeline).unwrap();
+        value.as_object_mut().unwrap().remove("clock");
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn event_bracket_rejects_unlocated_messages_only_between_reliable_anchors() {
+        let window = HitWindow {
+            media_start: 2_000,
+            media_end: 3_000,
+            wall_start: 2_000,
+            wall_end: 3_000,
+            run_wall_start: 0,
+            run_wall_end: 10_000,
+        };
+        let event = |rx, reliable_ms| ProtectedEvent { rx, reliable_ms };
+        // 可疑区内有可靠位置：保持原位置，允许修复。
+        assert!(events_allow_hit(
+            &[event(1_000, Some(1_000)), event(2_500, Some(2_500))],
+            &window
+        ));
+        // 可疑区内无法定位：只撤销这一处。
+        assert!(!events_allow_hit(
+            &[
+                event(1_000, Some(1_000)),
+                event(2_500, None),
+                event(4_000, Some(4_000))
+            ],
+            &window
+        ));
+        // 两个可靠锚点之间、可疑区外的无法定位消息也不能排除。
+        assert!(!events_allow_hit(
+            &[
+                event(1_000, Some(1_000)),
+                event(3_500, None),
+                event(4_000, Some(4_000)),
+            ],
+            &window
+        ));
+        // 已落在可靠锚点之外的消息不受该处影响。
+        assert!(events_allow_hit(
+            &[
+                event(500, None),
+                event(1_000, Some(1_000)),
+                event(4_000, Some(4_000)),
+                event(6_000, None),
+            ],
+            &window
+        ));
+    }
+
+    #[tokio::test]
+    async fn hit_window_uses_prior_actual_part_durations_and_refuses_missing() {
+        let src = Path::new("/nonexistent/live.flv");
+        let w = 1_000_000;
+        let hit = hit_on(1, 1_000, 3_000);
+        let anchor = (0, 30_000, w, w + 30_000, 0);
+        // 片 0 之前没有别的片，命中从片 1 起点后 1 秒开始，必须加上片 0 实际时长。
+        let mut cache = HashMap::new();
+        cache.insert(0, Some(5_000));
+        let window = hit_window(src, &hit, 1, 0, anchor, &mut cache)
+            .await
+            .unwrap();
+        assert_eq!(window.media_start, 6_000);
+        assert_eq!(window.media_end, 8_000);
+        assert_eq!(window.wall_start, w + 6_000);
+        assert_eq!(window.wall_end, w + 8_000);
+        // 取不到实际片长时不能仅凭相对片时假定起点，保守放弃定位。
+        let mut missing = HashMap::new();
+        missing.insert(0, None);
+        assert!(hit_window(src, &hit, 1, 0, anchor, &mut missing)
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn reject_incomplete_chat_evidence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("live.flv");
+        let tl = linear_timeline(&src, 1_000_000);
+        write_events(&src, &[(1_001_000, "batch:0")]);
+        freeze(&src, "s1", &tl, 2, 0, 0, Default::default()).unwrap();
+        assert!(protect_internal(&src, &tl, vec![hit_on(0, 1_000, 3_000)])
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn protect_internal_requires_archive_and_keeps_all_without_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("live.flv");
+        let w = 1_000_000;
+        let timeline = linear_timeline(&src, w);
+        let hit = hit_on(0, 2_000, 4_000);
+        // 没有封存归档时明确报错，由调用者计入保护数量。
+        assert!(protect_internal(&src, &timeline, vec![hit.clone()])
+            .await
+            .is_err());
+        // 有归档但零条消息：不存在受影响的新弹幕。
+        freeze(&src, "s1", &timeline, 0, 0, 0, Default::default()).unwrap();
+        let kept = protect_internal(&src, &timeline, vec![hit.clone()])
+            .await
+            .unwrap();
+        assert_eq!(kept, vec![hit]);
+    }
+
+    #[tokio::test]
+    async fn protect_internal_keeps_reliably_located_messages_and_revokes_unclear_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("live.flv");
+        let w = 1_000_000;
+        let timeline = linear_timeline(&src, w);
+        let hit = hit_on(0, 2_000, 4_000);
+        // 命中区内收到的新消息在原始进度时钟下有唯一位置，时间关系不变，保留修复。
+        write_events(&src, &[(w + 3_000, "batch:0")]);
+        freeze(&src, "s1", &timeline, 1, 0, 0, Default::default()).unwrap();
+        let kept = protect_internal(&src, &timeline, vec![hit.clone()])
+            .await
+            .unwrap();
+        assert_eq!(kept, vec![hit.clone()]);
+        // 同一消息在无可信时钟时无法确认落点，只撤销这一处。
+        let legacy = strip_clock(&timeline);
+        let kept = protect_internal(&src, &legacy, vec![hit.clone()])
+            .await
+            .unwrap();
+        assert!(kept.is_empty());
+
+        // 命中区外、仍位于同一有界区间且可定位的消息不影响该处。
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside = outside_dir.path().join("live.flv");
+        let outside_tl = linear_timeline(&outside, w);
+        write_events(&outside, &[(w + 8_000, "batch:0")]);
+        freeze(&outside, "s1", &outside_tl, 1, 0, 0, Default::default()).unwrap();
+        let kept = protect_internal(&outside, &outside_tl, vec![hit.clone()])
+            .await
+            .unwrap();
+        assert_eq!(kept, vec![hit]);
+    }
+
+    #[tokio::test]
+    async fn protect_internal_revokes_only_hit_with_unsafe_new_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("live.flv");
+        let w = 1_000_000;
+        let mut timeline = Timeline::default();
+        timeline.set_session("s1");
+        timeline.update(&src, w, 0, &Progress::fixed_at(10_000, None, w, w + 10_000));
+        timeline.gap(&src);
+        timeline.update(
+            &src,
+            w,
+            1,
+            &Progress::fixed_at(10_000, None, w + 20_000, w + 30_000),
+        );
+        let legacy = strip_clock(&timeline);
+        let safe_hit = hit_on(0, 1_000, 2_000);
+        let unsafe_hit = hit_on(1, 1_000, 2_000);
+        // 消息落在第 2 个进程区间；旧时间轴无时钟，无法安全放置，只保护第二处。
+        write_events(&src, &[(w + 25_000, "batch:0")]);
+        freeze(&src, "s1", &legacy, 1, 0, 0, Default::default()).unwrap();
+        let kept = protect_internal(&src, &legacy, vec![safe_hit.clone(), unsafe_hit])
+            .await
+            .unwrap();
+        assert_eq!(kept, vec![safe_hit]);
+    }
 }

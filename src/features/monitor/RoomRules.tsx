@@ -5,7 +5,13 @@ import { SelectMenu } from "../../components/ui/SelectMenu";
 import InfoTip from "../../components/ui/InfoTip";
 import type { RoomRecord } from "../../lib/bindings/RoomRecord";
 import { useNotify } from "../../lib/notify";
-import { parseTags, toRulesInput, diffRoomRules, MAX_ROOM_TAGS } from "./roomRuleInput";
+import {
+  parseTags,
+  toRulesInput,
+  diffRoomRules,
+  isExcludeOnlyTitleRules,
+  MAX_ROOM_TAGS,
+} from "./roomRuleInput";
 import { observeRoomRules, patchRoomRules } from "./roomRulesSync";
 
 const inputClass = cx(fieldClass("md"), "w-full px-2");
@@ -86,6 +92,7 @@ export default function RoomRules({ room, busy }: { room: RoomRecord; busy: bool
     { value: "on", label: t("monitor.enabled") },
     { value: "off", label: t("monitor.disabled") },
   ];
+  const excludeOnly = isExcludeOnlyTitleRules({ titleInclude, titleExclude });
 
   return (
     <details
@@ -163,6 +170,29 @@ export default function RoomRules({ room, busy }: { room: RoomRecord; busy: bool
           </label>
         </div>
 
+        {excludeOnly ? (
+          <div
+            role="note"
+            className="flex items-start gap-2 rounded-ctl border border-warn/30 bg-warn/10 px-2.5 py-2 text-caption leading-4 text-warn"
+          >
+            <svg
+              width="13"
+              height="13"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              className="mt-0.5 shrink-0"
+              aria-hidden
+            >
+              <path d="M8 1.9 14.2 13H1.8L8 1.9Z" strokeLinejoin="round" />
+              <path d="M8 6.1v3.2M8 11.2v.1" strokeLinecap="round" />
+            </svg>
+            <span className="min-w-0 flex-1">{t("monitor.titleExcludeOnlyWarning")}</span>
+          </div>
+        ) : null}
+        <p className="text-caption leading-4 text-faint">{t("monitor.titleRulesHint")}</p>
+
         <div className="grid grid-cols-2 gap-2">
           <label className="block">
             <span className="mb-1 flex items-center gap-1 text-caption text-faint">
@@ -223,6 +253,7 @@ export default function RoomRules({ room, busy }: { room: RoomRecord; busy: bool
           </div>
         </div>
 
+        <p className="text-caption leading-4 text-faint">{t("monitor.splitTitleHint")}</p>
         <p className="text-caption leading-4 text-faint">{t("monitor.rulesHint")}</p>
 
         <div className="flex justify-end pt-0.5">

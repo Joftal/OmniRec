@@ -18,6 +18,7 @@ use url::Url;
 
 use crate::proxy::Purpose;
 
+use super::douyu::decode_html_entities;
 use super::http;
 use super::{
     Codec, PlatformAdapter, PlatformError, PlatformId, RoomInfo, RoomRef, StreamCandidate,
@@ -220,6 +221,140 @@ impl PlatformAdapter for HuyaAdapter {
     }
 }
 
+/// 虎牙单房标题来源：网页 `J_roomTitle` 的 `title` 属性优先，页面缺该元素时才回退本场
+/// JSON 的 `introduction`，再缺才用 `roomName`。这些实测字段才参与本场过滤与分割。
+struct ParsedHuyaTitle {
+    text: String,
+    source: &'static str,
+    from_response: bool,
+    explicit_empty: bool,
+}
+
+fn parse_huya_title(body: &str) -> ParsedHuyaTitle {
+    if let Some(attr) = page_room_title_attr(body) {
+        let Some(raw) = attr else {
+            return unknown_huya_title("J_roomTitle");
+        };
+        let text = decode_html_entities(raw);
+        return huya_title_from_source(raw, text, "J_roomTitle");
+    }
+    if let Some(raw) = field(body, "introduction") {
+        let decoded = unescape(raw);
+        let text = decode_html_entities(&decoded);
+        return huya_title_from_source(&decoded, text, "introduction");
+    }
+    if let Some(raw) = field(body, "roomName") {
+        let decoded = unescape(raw);
+        let text = decode_html_entities(&decoded);
+        return huya_title_from_source(&decoded, text, "roomName");
+    }
+    unknown_huya_title("missing")
+}
+
+fn unknown_huya_title(source: &'static str) -> ParsedHuyaTitle {
+    ParsedHuyaTitle {
+        text: String::new(),
+        source,
+        from_response: false,
+        explicit_empty: false,
+    }
+}
+
+fn huya_title_from_source(raw: &str, text: String, source: &'static str) -> ParsedHuyaTitle {
+    // 明确空只认原始字段本身为纯空白；HTML 实体解码后才变空白的值不是平台明确空标题。
+    ParsedHuyaTitle {
+        from_response: !raw.trim().is_empty() && !text.trim().is_empty(),
+        explicit_empty: raw.trim().is_empty(),
+        text,
+        source,
+    }
+}
+
+/// 返回页面 `J_roomTitle` 元素的 `title` 属性：外层 `Some` 表示元素存在，
+/// 内层 `None` 表示元素存在但缺少 `title` 属性，属于字段缺失而非明确空标题。
+fn page_room_title_attr(body: &str) -> Option<Option<&str>> {
+    let mut rest = body;
+    while let Some(start) = rest.find('<') {
+        rest = &rest[start + 1..];
+        let bytes = rest.as_bytes();
+        if bytes.len() < 2 || !(bytes[0] == b'h' || bytes[0] == b'H') || bytes[1] != b'2' {
+            continue;
+        }
+        let after = &rest[2..];
+        match after.chars().next() {
+            Some(ch) if ch.is_whitespace() || ch == '>' || ch == '/' => {}
+            _ => continue,
+        }
+        let end = html_tag_end(after)?;
+        let attrs = &after[..end];
+        if html_attr(attrs, "id") == Some("J_roomTitle") {
+            return Some(html_attr(attrs, "title"));
+        }
+        rest = &after[end + 1..];
+    }
+    None
+}
+
+fn html_tag_end(tag: &str) -> Option<usize> {
+    let mut quote = None;
+    for (index, ch) in tag.char_indices() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == '>' => return Some(index),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn html_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
+    let mut rest = attrs;
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() || rest.starts_with('/') || rest.starts_with('>') {
+            return None;
+        }
+        let name_end = rest
+            .find(|ch: char| ch.is_whitespace() || ch == '=' || ch == '/' || ch == '>')
+            .unwrap_or(rest.len());
+        if name_end == 0 {
+            rest = &rest[rest.chars().next()?.len_utf8()..];
+            continue;
+        }
+        let attr_name = &rest[..name_end];
+        rest = rest[name_end..].trim_start();
+        let value = if let Some(after_eq) = rest.strip_prefix('=') {
+            rest = after_eq.trim_start();
+            match rest.chars().next() {
+                Some(quote) if quote == '"' || quote == '\'' => {
+                    let quote_len = quote.len_utf8();
+                    rest = &rest[quote_len..];
+                    let end = rest.find(quote)?;
+                    let value = &rest[..end];
+                    rest = &rest[end + quote_len..];
+                    value
+                }
+                Some(_) => {
+                    let end = rest
+                        .find(|ch: char| ch.is_whitespace() || ch == '>' || ch == '/')
+                        .unwrap_or(rest.len());
+                    let value = &rest[..end];
+                    rest = &rest[end..];
+                    value
+                }
+                None => "",
+            }
+        } else {
+            ""
+        };
+        if attr_name.eq_ignore_ascii_case(name) {
+            return Some(value);
+        }
+    }
+}
+
 /// 从房间页正文解析 RoomInfo；未开播（含封禁、重播）时不能带上一场的旧开播时间与在线人数。
 fn parse_room_info_body(body: &str, room_key: &str) -> RoomInfo {
     let banned = body.contains("该主播涉嫌违规");
@@ -227,14 +362,8 @@ fn parse_room_info_body(body: &str, room_key: &str) -> RoomInfo {
         .map(unescape)
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| format!("主播 {room_key}"));
-    let introduction = field(body, "introduction")
-        .map(unescape)
-        .filter(|text| !text.is_empty());
-    let room_name = field(body, "roomName")
-        .map(unescape)
-        .filter(|text| !text.is_empty())
-        .or_else(|| introduction.clone())
-        .unwrap_or_default();
+    let parsed_title = parse_huya_title(body);
+    let room_name = parsed_title.text;
 
     let is_on = parse_is_on(body);
     let replay = parse_is_replay(body);
@@ -250,6 +379,14 @@ fn parse_room_info_body(body: &str, room_key: &str) -> RoomInfo {
     } else {
         Some(0)
     };
+    let mut extra = serde_json::json!({
+        "roomKey": room_key,
+        "banned": banned,
+        "replay": replay,
+        "titleSource": parsed_title.source,
+    });
+    crate::scene::mark_title_from_response(&mut extra, !banned && parsed_title.from_response);
+    crate::scene::mark_title_explicit_empty(&mut extra, !banned && parsed_title.explicit_empty);
 
     RoomInfo {
         host_name: nick,
@@ -267,11 +404,7 @@ fn parse_room_info_body(body: &str, room_key: &str) -> RoomInfo {
         // 用页面里的数字房号做稳定 ID：别名（如 lpl）和数字房号
         // 是同一个直播间，添加/导入时必须归一到同一行。
         stable_id: stable_room_id(body),
-        extra: serde_json::json!({
-            "roomKey": room_key,
-            "banned": banned,
-            "replay": replay,
-        }),
+        extra,
     }
 }
 
@@ -1567,6 +1700,171 @@ mod tests {
     }
 
     #[test]
+    fn t02_huya_page_room_title_wins_and_decodes_html_entities() {
+        let body = r#"<h2 class="title" id="J_roomTitle" title="A&amp;B&nbsp;&quot;决赛&quot; &#20320;&#x597d;">
+            旧文本
+        </h2>
+        {"nick":"主播","introduction":"JSON 介绍","roomName":"旧预告","isOn":true,"startTime":1793092036,"totalCount":12345}"#;
+        let live = parse_room_info_body(body, "660000");
+        assert_eq!(live.room_name, "A&B \"决赛\" 你好");
+        assert_eq!(live.extra["titleSource"], "J_roomTitle");
+        assert!(crate::scene::title_from_response(&live));
+        assert_eq!(
+            crate::scene::usable_title(&live).as_deref(),
+            Some("A&B \"决赛\" 你好")
+        );
+        assert!(!crate::scene::explicit_empty_title(&live));
+
+        let single_quoted = r#"<h2 title='It&#39;s &lt;live&gt;' id='J_roomTitle'></h2>{"nick":"主播","isOn":true}"#;
+        let info = parse_room_info_body(single_quoted, "660000");
+        assert_eq!(info.room_name, "It's <live>");
+        assert_eq!(info.extra["titleSource"], "J_roomTitle");
+
+        let entity_blank =
+            r#"<h2 id="J_roomTitle" title="&nbsp;"></h2>{"nick":"主播","isOn":true}"#;
+        let blank = parse_room_info_body(entity_blank, "660000");
+        assert!(crate::scene::usable_title(&blank).is_none());
+        assert!(
+            !crate::scene::explicit_empty_title(&blank),
+            "实体解码后才变空白不算原始空值"
+        );
+    }
+
+    #[test]
+    fn t02_huya_title_falls_back_from_introduction_to_room_name() {
+        // 页面没有 J_roomTitle：优先 introduction，忽略冲突的旧预告 roomName。
+        let intro = parse_room_info_body(
+            r#"{"nick":"主播","introduction":"本场介绍标题","roomName":"旧预告","isOn":true,"startTime":1793092036,"totalCount":12345}"#,
+            "660000",
+        );
+        assert_eq!(intro.room_name, "本场介绍标题");
+        assert_eq!(intro.extra["titleSource"], "introduction");
+        assert!(crate::scene::title_from_response(&intro));
+        assert_eq!(
+            crate::scene::usable_title(&intro).as_deref(),
+            Some("本场介绍标题")
+        );
+        assert!(!crate::scene::explicit_empty_title(&intro));
+
+        // 实测多个在播房完全没有 roomName，只有本场 introduction。
+        let missing_room_name = parse_room_info_body(
+            r#"{"nick":"主播","introduction":"A\u0026amp;B","isOn":true,"startTime":1793092036,"totalCount":12345}"#,
+            "660000",
+        );
+        assert_eq!(missing_room_name.room_name, "A&B");
+        assert_eq!(missing_room_name.extra["titleSource"], "introduction");
+        assert_eq!(
+            crate::scene::usable_title(&missing_room_name).as_deref(),
+            Some("A&B")
+        );
+
+        // 页面元素和 introduction 都不存在时才退到 roomName。
+        let room_name = parse_room_info_body(
+            r#"{"nick":"主播","roomName":"本场 roomName","isOn":true,"startTime":1793092036,"totalCount":12345}"#,
+            "660000",
+        );
+        assert_eq!(room_name.room_name, "本场 roomName");
+        assert_eq!(room_name.extra["titleSource"], "roomName");
+        assert_eq!(
+            crate::scene::usable_title(&room_name).as_deref(),
+            Some("本场 roomName")
+        );
+    }
+
+    #[test]
+    fn t02_huya_title_separates_raw_empty_missing_and_placeholder() {
+        for blank in ["", "   ", "\t\n"] {
+            let page = format!(
+                r#"<h2 id="J_roomTitle" title="{blank}"></h2>{{"nick":"主播","introduction":"本场介绍","roomName":"旧预告","isOn":true,"startTime":1793092036,"totalCount":12345}}"#
+            );
+            let info = parse_room_info_body(&page, "660000");
+            assert_eq!(info.extra["titleSource"], "J_roomTitle");
+            assert!(
+                crate::scene::explicit_empty_title(&info),
+                "页面 title 属性存在且纯空白才是明确空: {blank:?}"
+            );
+            assert!(crate::scene::usable_title(&info).is_none());
+
+            let intro = format!(
+                r#"{{"nick":"主播","introduction":"{blank}","roomName":"旧预告","isOn":true,"startTime":1793092036,"totalCount":12345}}"#
+            );
+            let info = parse_room_info_body(&intro, "660000");
+            assert_eq!(info.extra["titleSource"], "introduction");
+            assert!(
+                crate::scene::explicit_empty_title(&info),
+                "introduction 字段存在且纯空白时是明确空，不退回旧 roomName: {blank:?}"
+            );
+            assert!(crate::scene::usable_title(&info).is_none());
+        }
+
+        // 只有 roomName 原始空白才是明确空；缺失/null/非字符串都不是。
+        for blank in ["", "   "] {
+            let room = format!(
+                r#"{{"nick":"主播","roomName":"{blank}","isOn":true,"startTime":1793092036,"totalCount":12345}}"#
+            );
+            let info = parse_room_info_body(&room, "660000");
+            assert_eq!(info.extra["titleSource"], "roomName");
+            assert!(crate::scene::explicit_empty_title(&info));
+            assert!(crate::scene::usable_title(&info).is_none());
+        }
+
+        // J_roomTitle 元素存在但缺少 title 属性属于字段缺失，不等同空串，也不回退冲突字段。
+        let missing_attr = parse_room_info_body(
+            r#"<h2 id="J_roomTitle"></h2>{"nick":"主播","introduction":"本场介绍","roomName":"旧预告","isOn":true}"#,
+            "660000",
+        );
+        assert_eq!(missing_attr.extra["titleSource"], "J_roomTitle");
+        assert!(!crate::scene::explicit_empty_title(&missing_attr));
+        assert!(crate::scene::usable_title(&missing_attr).is_none());
+
+        for raw in [
+            r#"{"nick":"主播","isOn":true,"startTime":1793092036,"totalCount":12345}"#,
+            r#"{"nick":"主播","roomName":null,"introduction":null,"isOn":true}"#,
+            r#"{"nick":"主播","roomName":123,"introduction":123,"isOn":true}"#,
+            r#"{"nick":"主播","introduction":null,"roomName":null,"isOn":true}"#,
+        ] {
+            let info = parse_room_info_body(raw, "660000");
+            assert_eq!(info.extra["titleSource"], "missing");
+            assert!(
+                !crate::scene::explicit_empty_title(&info),
+                "缺失/null/非字符串都不能当明确空: {raw}"
+            );
+            assert!(crate::scene::usable_title(&info).is_none(), "{raw}");
+        }
+
+        for raw in [
+            r#"<h2 id="J_roomTitle" title="--"></h2>{"nick":"主播","isOn":true}"#,
+            r#"{"nick":"主播","introduction":"N/A","roomName":"旧预告","isOn":true}"#,
+            r#"{"nick":"主播","roomName":"undefined","isOn":true}"#,
+            r#"{"nick":"主播","roomName":"-","isOn":true}"#,
+        ] {
+            let info = parse_room_info_body(raw, "660000");
+            assert!(
+                !crate::scene::explicit_empty_title(&info),
+                "占位词不是明确空: {raw}"
+            );
+            assert!(crate::scene::usable_title(&info).is_none(), "{raw}");
+        }
+
+        let empty_intro_blocks_preview = parse_room_info_body(
+            r#"{"nick":"主播","introduction":"","roomName":"-","isOn":true}"#,
+            "660000",
+        );
+        assert_eq!(
+            empty_intro_blocks_preview.extra["titleSource"],
+            "introduction"
+        );
+        assert!(crate::scene::explicit_empty_title(
+            &empty_intro_blocks_preview
+        ));
+        assert!(crate::scene::usable_title(&empty_intro_blocks_preview).is_none());
+
+        let offline =
+            parse_room_info_body(r#"{"nick":"主播","roomName":"","isOn":false}"#, "660000");
+        assert!(!crate::scene::explicit_empty_title(&offline));
+    }
+
+    #[test]
     fn offline_and_replay_rooms_drop_stale_start_time_and_online() {
         let offline = r#"{"nick":"主播","roomName":"标题","isOn":false,"startTime":1793092036,"totalCount":12345,"profileRoom":660000}"#;
         let info = parse_room_info_body(offline, "660000");
@@ -1574,17 +1872,22 @@ mod tests {
         assert_eq!(info.started_at, None, "离线房间不能带上一场的旧开播时间");
         assert_eq!(info.online, Some(0), "离线房间在线人数应归零");
 
-        let replay = r#"{"nick":"主播","roomName":"重播","isOn":true,"is_replay":"1","startTime":1793092036,"totalCount":12345,"profileRoom":660000}"#;
+        let replay = r#"<h2 id="J_roomTitle" title="本场回放"></h2>{"nick":"主播","roomName":"重播","isOn":true,"is_replay":"1","startTime":1793092036,"totalCount":12345,"profileRoom":660000}"#;
         let info = parse_room_info_body(replay, "660000");
         assert!(!info.is_live);
         assert_eq!(info.started_at, None, "重播房间不能带上一场的旧开播时间");
         assert_eq!(info.online, Some(0), "重播房间在线人数应归零");
+        assert!(crate::scene::usable_title(&info).is_none());
+        assert!(!crate::scene::explicit_empty_title(&info));
 
-        let banned = r#"该主播涉嫌违规 {"nick":"主播","roomName":"标题","isOn":true,"startTime":1793092036,"totalCount":12345}"#;
+        let banned = r#"该主播涉嫌违规 <h2 id="J_roomTitle" title="本场标题"></h2>{"nick":"主播","roomName":"标题","isOn":true,"startTime":1793092036,"totalCount":12345}"#;
         let info = parse_room_info_body(banned, "660000");
         assert!(!info.is_live);
+        assert_eq!(info.room_name, "该主播涉嫌违规，正在整改中");
         assert_eq!(info.started_at, None);
         assert_eq!(info.online, Some(0));
+        assert!(crate::scene::usable_title(&info).is_none());
+        assert!(!crate::scene::explicit_empty_title(&info));
 
         let live = r#"{"nick":"主播","roomName":"标题","isOn":true,"startTime":1793092036,"totalCount":12345,"profileRoom":660000}"#;
         let info = parse_room_info_body(live, "660000");

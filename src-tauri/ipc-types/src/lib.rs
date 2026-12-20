@@ -196,6 +196,9 @@ pub struct RecordingInfo {
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../../src/lib/bindings/")]
 pub struct SessionSummary {
+    /// 已登记的录像文件数，含合并成片。场次与时长只统计已结束的原录制任务。
+    #[ts(type = "number")]
+    pub file_count: i64,
     #[ts(type = "number")]
     pub total: i64,
     #[ts(type = "number")]
@@ -254,6 +257,10 @@ pub struct RoomView {
     pub room: RoomRecord,
     pub recording: Option<RecordingInfo>,
     pub error: Option<String>,
+    /// 标题过滤及误录处理状态，与网络或磁盘错误分开。
+    pub title_state: Option<String>,
+    /// 数据库可能保留上次标题，不能把它显示成本场标题。
+    pub title_missing: bool,
 }
 
 /// 添加房间的结果：`created=false` 表示本地已有同一直播间，本次没有新增。
@@ -261,6 +268,8 @@ pub struct RoomView {
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../../src/lib/bindings/")]
 pub struct AddRoomResult {
+    pub title_state: Option<String>,
+    pub title_missing: bool,
     pub room: RoomRecord,
     pub recording: Option<RecordingInfo>,
     pub error: Option<String>,
@@ -341,6 +350,9 @@ pub struct DouyinFollow {
     pub online: Option<u64>,
     #[ts(type = "number | null")]
     pub started_at: Option<i64>,
+    /// 仅随本次平台响应传递，历史关注池中的时间来源未知。
+    #[serde(default)]
+    pub started_at_source: Option<String>,
     /// 已在关注池里（含已转成正式房间的项）。
     #[serde(default)]
     pub in_pool: bool,
@@ -422,6 +434,9 @@ pub struct ImportRoomInput {
     #[serde(default)]
     #[ts(type = "number | null")]
     pub started_at: Option<i64>,
+    /// 开播时间来源（抖音区分 start_time / create_time）；旧调用方可缺失，未知不当作 start_time。
+    #[serde(default)]
+    pub started_at_source: Option<String>,
     #[ts(type = "number | null")]
     pub online: Option<u64>,
     /// 斗鱼轮播标志；导入时写进房间 extra，避免刷新后误判。

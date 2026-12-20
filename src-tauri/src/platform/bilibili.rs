@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
 use omnirec_ipc::{FollowingPage, FollowingUser, LiveStatus, QualityInfo};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::json;
 use url::Url;
 
@@ -106,6 +106,66 @@ fn parse_room_info(
         .map_err(|err| PlatformError::Parse(format!("房间信息格式异常：{err}")))
 }
 
+fn room_info_from_data(
+    data: RoomInfoData,
+    host_name: String,
+    avatar_url: Option<String>,
+) -> RoomInfo {
+    let title_field_present = data.title.is_some();
+    let room_name = data.title.unwrap_or_default();
+    let title_text = !room_name.trim().is_empty();
+    let mut extra = json!({
+        "roomId": data.room_id,
+        "shortId": data.short_id,
+        "uid": data.uid,
+        "liveStatus": data.live_status,
+        "description": data.description,
+    });
+    // 单房 title 字段缺失/null 与非字符串值按未知处理，只有字符串纯空白才算明确查空。
+    crate::scene::mark_title_from_response(&mut extra, title_field_present && title_text);
+    crate::scene::mark_title_explicit_empty(&mut extra, title_field_present && !title_text);
+    RoomInfo {
+        host_name,
+        room_name,
+        avatar_url,
+        cover_url: data.user_cover.or(data.keyframe),
+        area_name: data.area_name.or(data.parent_area_name),
+        is_live: data.live_status == 1,
+        started_at: if data.live_status == 1 {
+            data.live_time.as_ref().and_then(LiveTime::unix)
+        } else {
+            None
+        },
+        online: Some(data.online.max(0) as u64),
+        stable_id: Some(data.room_id.to_string()),
+        extra,
+    }
+}
+
+/// 只把字符串字段当作标题值；缺失、null 或非字符串值按未知处理。
+fn deserialize_optional_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::String(text) => Some(text),
+        _ => None,
+    })
+}
+
+/// 列表标题缺失、null 或非字符串时保留为空串，由调用方按未知标题处理。
+fn deserialize_string_or_empty<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::String(text) => text,
+        _ => String::new(),
+    })
+}
+
 #[derive(Debug, Deserialize)]
 struct RoomInfoData {
     room_id: i64,
@@ -113,8 +173,8 @@ struct RoomInfoData {
     short_id: i64,
     #[serde(default)]
     uid: i64,
-    #[serde(default)]
-    title: String,
+    #[serde(default, deserialize_with = "deserialize_optional_string")]
+    title: Option<String>,
     #[serde(default)]
     live_status: i64,
     #[serde(default)]
@@ -350,28 +410,11 @@ impl PlatformAdapter for BilibiliAdapter {
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| format!("主播 {}", data.uid));
 
-        Ok(RoomInfo {
+        Ok(room_info_from_data(
+            data,
             host_name,
-            room_name: data.title,
-            avatar_url: anchor.and_then(|info| info.face),
-            cover_url: data.user_cover.or(data.keyframe),
-            area_name: data.area_name.or(data.parent_area_name),
-            is_live: data.live_status == 1,
-            started_at: if data.live_status == 1 {
-                data.live_time.as_ref().and_then(LiveTime::unix)
-            } else {
-                None
-            },
-            online: Some(data.online.max(0) as u64),
-            stable_id: Some(data.room_id.to_string()),
-            extra: json!({
-                "roomId": data.room_id,
-                "shortId": data.short_id,
-                "uid": data.uid,
-                "liveStatus": data.live_status,
-                "description": data.description,
-            }),
-        })
+            anchor.and_then(|info| info.face),
+        ))
     }
 
     async fn stream_plan(&self, room: &RoomRef, qn: u32) -> Result<StreamPlan, PlatformError> {
@@ -746,7 +789,7 @@ struct StatusItem {
     short_id: i64,
     #[serde(default)]
     uname: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_empty")]
     title: String,
     #[serde(default)]
     face: String,
@@ -1170,6 +1213,92 @@ mod tests {
         let info = parse_room_info(envelope, "6").expect("正常房间应解析成功");
         assert_eq!(info.room_id, 7734200);
         assert_eq!(info.uid, 1794315001);
+    }
+
+    fn parsed_single_room(data: serde_json::Value) -> crate::platform::RoomInfo {
+        let envelope: RoomInfoEnvelope =
+            serde_json::from_value(serde_json::json!({"code": 0, "data": data})).unwrap();
+        let parsed = parse_room_info(envelope, "6").expect("单房应解析成功");
+        room_info_from_data(parsed, "主播".into(), None)
+    }
+
+    #[test]
+    fn t02_single_room_title_source_distinguishes_explicit_empty_from_unknown() {
+        let text = parsed_single_room(serde_json::json!({
+            "room_id": 6, "live_status": 1, "title": "今晚决赛"
+        }));
+        assert_eq!(
+            crate::scene::usable_title(&text).as_deref(),
+            Some("今晚决赛")
+        );
+        assert!(!crate::scene::explicit_empty_title(&text));
+        assert!(crate::scene::title_from_response(&text));
+
+        for blank in ["", "   ", "\t\n"] {
+            let info = parsed_single_room(serde_json::json!({
+                "room_id": 6, "live_status": 1, "title": blank
+            }));
+            assert!(
+                crate::scene::explicit_empty_title(&info),
+                "存在且为纯空白的单房 title 才是明确空: {blank:?}"
+            );
+            assert!(crate::scene::usable_title(&info).is_none());
+        }
+
+        let offline = parsed_single_room(serde_json::json!({
+            "room_id": 6, "live_status": 0, "title": ""
+        }));
+        assert!(!crate::scene::explicit_empty_title(&offline));
+        assert!(crate::scene::usable_title(&offline).is_none());
+
+        for data in [
+            serde_json::json!({"room_id": 6, "live_status": 1}),
+            serde_json::json!({"room_id": 6, "live_status": 1, "title": null}),
+            serde_json::json!({"room_id": 6, "live_status": 1, "title": 123}),
+            serde_json::json!({"room_id": 6, "live_status": 1, "title": "-"}),
+        ] {
+            let info = parsed_single_room(data);
+            assert!(
+                !crate::scene::explicit_empty_title(&info),
+                "缺失、null、非字符串和占位都不是明确空: {info:?}"
+            );
+            assert!(crate::scene::usable_title(&info).is_none());
+        }
+    }
+
+    #[test]
+    fn t02_batch_title_missing_null_or_placeholder_stays_unknown() {
+        for (raw, expected, usable) in [
+            (serde_json::json!({}), "", false),
+            (serde_json::json!({"title": null}), "", false),
+            (serde_json::json!({"title": 123}), "", false),
+            (serde_json::json!({"title": "   "}), "   ", false),
+            (serde_json::json!({"title": "-"}), "-", false),
+            (serde_json::json!({"title": "今晚决赛"}), "今晚决赛", true),
+        ] {
+            let item: StatusItem = serde_json::from_value(raw).expect("列表缺标签不应解析失败");
+            let status = status_from_item("6".into(), item);
+            assert_eq!(status.title, expected);
+            let mut extra = serde_json::json!({});
+            crate::scene::mark_title_from_response(&mut extra, !status.title.trim().is_empty());
+            let info = crate::platform::RoomInfo {
+                host_name: status.uname.clone(),
+                room_name: status.title.clone(),
+                avatar_url: None,
+                cover_url: None,
+                area_name: None,
+                is_live: true,
+                started_at: None,
+                online: None,
+                stable_id: None,
+                extra,
+            };
+            assert_eq!(crate::scene::usable_title(&info).is_some(), usable);
+            assert!(
+                !crate::scene::explicit_empty_title(&info),
+                "列表空白不能当成单房明确空标题"
+            );
+        }
     }
 
     #[test]

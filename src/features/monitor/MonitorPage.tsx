@@ -31,6 +31,7 @@ import {
   isTauri,
   mediaReveal,
   monitorStatus,
+  onRecordingProgress,
   onRoomChanged,
   onRoomsChanged,
   openUrl,
@@ -68,7 +69,23 @@ import {
   videoCodecSupported,
 } from "../../lib/codecSupport";
 import { lineText, qualityText, unavailableQualityHint } from "../../lib/platformText";
-import { mergeRoomViews, patchRoomView } from "./roomViewPatch";
+import {
+  lineChoiceValue as lineOptionValue,
+  lineStateKey,
+  resolveLineChoiceValue,
+  resolveLineState,
+  resolveQualityLabel,
+  usableQualityName,
+  type LineLoadState,
+} from "./streamChoiceText";
+import { liveDurationHub } from "./liveDuration";
+import { RoomViewSync } from "./roomViewPatch";
+import {
+  confirmedRoomTitle,
+  displayRoomTitle,
+  isLiveTitleMissing,
+  parseRoomTitleState,
+} from "./roomTitleState";
 import { addBusyKey, removeBusyKey } from "../../lib/busySet";
 import { usePlatformImage } from "../../lib/platformImage";
 import { formatCountdown, useSecondsLeft } from "../../lib/countdown";
@@ -143,10 +160,6 @@ function preferenceFormatLabel(format: string, autoLabel: string): string {
   return format === "auto" ? autoLabel : sourceFormatLabel(format) || autoLabel;
 }
 
-function lineOptionValue(line: LineOption): string {
-  const id = typeof line.lineId === "string" ? line.lineId.trim() : "";
-  return id || line.name;
-}
 // 行内动作组比 Arc 默认 sm 再紧一档：英文 Watch/Record 也能放进 148px 操作列。
 const ROW_ACTION_GROUP_STYLE = {
   "--fbg-h": "28px",
@@ -178,9 +191,32 @@ function clockMs(ms: number): string {
 
 /**
  * 录制有效时长只读后端快照里的已写入媒体时长：断流/等待期间后端冻结，前端不再按墙钟推算。
+ * watcher 的轻量事件只更新同一房间+会话的时长组件，切段/重开后旧会话事件不会串入。
  */
-function LiveDuration({ mediaDurationMs }: { mediaDurationMs: number | null | undefined }) {
-  return <>{clockMs(Math.max(0, mediaDurationMs ?? 0))}</>;
+function LiveDuration({
+  roomId,
+  sessionId,
+  mediaDurationMs,
+}: {
+  roomId: string;
+  sessionId: string;
+  mediaDurationMs: number | null | undefined;
+}) {
+  const sessionKey = `${roomId}\u0000${sessionId}`;
+  const [live, setLive] = useState<{ key: string; mediaDurationMs: number } | null>(null);
+  useEffect(() => {
+    if (!isTauri()) return;
+    let active = true;
+    const unsubscribe = liveDurationHub.subscribe(roomId, sessionId, onRecordingProgress, (next) => {
+      if (active) setLive({ key: sessionKey, mediaDurationMs: next });
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [sessionKey, roomId, sessionId]);
+  const liveMs = live?.key === sessionKey ? live.mediaDurationMs : 0;
+  return <>{clockMs(Math.max(0, mediaDurationMs ?? 0, liveMs))}</>;
 }
 
 /** 等待网络/等待修复共用同一截止时间；倒计时只做本地展示，是否到期由后台决定。 */
@@ -510,7 +546,7 @@ function AvatarFallback({ room, size: px }: { room: RoomView["room"]; size: numb
       className="flex shrink-0 items-center justify-center rounded-full text-caption font-semibold text-white"
       style={{ width: px, height: px, backgroundColor: PLATFORM_DOT[room.platform] ?? "#8a8f98" }}
     >
-      {(room.hostName || room.title || "?").slice(0, 1).toUpperCase()}
+      {(room.hostName || room.roomKey || "?").slice(0, 1).toUpperCase()}
     </span>
   );
 }
@@ -657,7 +693,7 @@ export default function MonitorPage({
 
   const [views, setViews] = useState<RoomView[]>([]);
   // 事件回调里要读当前列表，不能依赖闭包里的旧 views。
-  const viewsRef = useRef<RoomView[]>([]);
+  const [roomSync] = useState(() => new RoomViewSync());
   // 行级渲染缓存：键是房间 id，签名不变就复用上一次的 React 元素。
   const rowCache = useRef(new Map<string, { sig: string; node: ReactNode }>());
   const [drawerSummary, setDrawerSummary] = useState<SessionSummary | null>(null);
@@ -756,6 +792,7 @@ export default function MonitorPage({
 
   const [recordOptions, setRecordOptions] = useState<StreamOptionsSnapshot | null>(null);
   const [viewOptions, setViewOptions] = useState<StreamOptionsSnapshot | null>(null);
+  const [recordOptionsLoad, setRecordOptionsLoad] = useState<LineLoadState>("idle");
   const [lineBusy, setLineBusy] = useState(false);
   const recordOptionsRequest = useRef(0);
   const viewOptionsRequest = useRef(0);
@@ -787,6 +824,7 @@ export default function MonitorPage({
       if (previousSignature && previousSignature !== nextSignature) {
         // 编码/源格式/默认档位已变化：旧预览立即作废，本次调用者会用新值重新请求。
         setRecordOptions(null);
+        setRecordOptionsLoad("idle");
       }
       recordSettingsRef.current = next;
       setRecordSettings(next);
@@ -800,17 +838,19 @@ export default function MonitorPage({
     void fetchRecordSettings();
   }, [fetchRecordSettings]);
 
-  // 详情抽屉不再展示录制列表，只为「已录」汇总取一次 totalBytes。
+  // 同房间可能在停录和后台收尾时连续刷新，忽略先发后到的旧统计。
+  const summaryRequest = useRef(0);
   const loadDrawerSummary = useCallback(async (roomId: string) => {
+    const request = ++summaryRequest.current;
     if (!isTauri()) {
       setDrawerSummary(null);
       return;
     }
     try {
       const summary = await sessionSummary(roomId);
-      if (selectedIdRef.current === roomId) setDrawerSummary(summary);
+      if (request === summaryRequest.current && selectedIdRef.current === roomId) setDrawerSummary(summary);
     } catch (err) {
-      if (selectedIdRef.current === roomId && !isProxyError(err)) notify.error(err);
+      if (request === summaryRequest.current && selectedIdRef.current === roomId && !isProxyError(err)) notify.error(err);
     }
   }, [notify]);
 
@@ -842,8 +882,8 @@ export default function MonitorPage({
       do {
         loadQueued.current = false;
         try {
-          const next = mergeRoomViews(viewsRef.current, await roomsList());
-          viewsRef.current = next;
+          await roomSync.refresh(roomsList);
+          const next = roomSync.current;
           setViews(next);
           // 房间被移除后别再留着它的行缓存。
           for (const id of rowCache.current.keys()) {
@@ -865,7 +905,7 @@ export default function MonitorPage({
       loadInFlight.current = false;
       setLoaded(true);
     }
-  }, [notify, refreshPendingPool]);
+  }, [notify, refreshPendingPool, roomSync]);
 
   const retryLoad = () => {
     setLoadFailed(false);
@@ -887,7 +927,6 @@ export default function MonitorPage({
       setLoaded(true);
       return;
     }
-    void load();
     let unlistenAll: (() => void) | undefined;
     let unlistenOne: (() => void) | undefined;
     let alive = true;
@@ -900,14 +939,14 @@ export default function MonitorPage({
         else fn();
       })
       .catch(() => undefined);
-    onRoomChanged((view) => {
-      const next = patchRoomView(viewsRef.current, view);
+    const ready = onRoomChanged((view) => {
+      if (!alive) return;
+      const next = roomSync.patch(view);
       if (!next) {
         // 列表里还没有这个房间（例如刚导入）：退回一次全量刷新。
         requestReload();
         return;
       }
-      viewsRef.current = next;
       setViews(next);
     })
       .then((fn) => {
@@ -915,17 +954,20 @@ export default function MonitorPage({
         else fn();
       })
       .catch(() => undefined);
+    // 首个快照也可能读到尚未确认的标题，先等单房间订阅生效。
+    void ready.then(() => { if (alive) void load(); });
     return () => {
       alive = false;
       if (reloadTimer.current) window.clearTimeout(reloadTimer.current);
       if (unlistenAll) unlistenAll();
       if (unlistenOne) unlistenOne();
     };
-  }, [load, requestReload, refreshPendingPool]);
+  }, [load, requestReload, refreshPendingPool, roomSync]);
 
   useLayoutEffect(() => {
     setRecordOptions(null);
     setViewOptions(null);
+    setRecordOptionsLoad("idle");
     setLineBusy(false);
     recordOptionsRequest.current += 1;
     viewOptionsRequest.current += 1;
@@ -938,9 +980,7 @@ export default function MonitorPage({
   useEffect(() => {
     setRemoveDone(false);
     setDrawerSummary(null);
-    if (!selectedId || !hasSelectedRoom || !isTauri()) return;
-    void loadDrawerSummary(selectedId);
-  }, [selectedId, hasSelectedRoom, loadDrawerSummary]);
+  }, [selectedId]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setQuery(queryInput.trim()), 120);
@@ -1000,7 +1040,7 @@ export default function MonitorPage({
       if (onlyRecording && !view.recording) return false;
       if (!needle) return true;
       return [
-        view.room.title,
+        confirmedRoomTitle(view),
         view.room.hostName,
         view.room.roomKey,
         view.room.note,
@@ -1015,7 +1055,8 @@ export default function MonitorPage({
         .includes(needle);
     });
     // 默认按主播名称（中文按拼音、数字按数值）；点表头再叠加状态排序。
-    const label = (view: RoomView) => view.room.hostName || view.room.title || view.room.roomKey;
+    const label = (view: RoomView) =>
+      view.room.hostName || confirmedRoomTitle(view) || view.room.roomKey;
     const byName = (a: RoomView, b: RoomView) => collator.compare(label(a), label(b));
     if (!sort) return list.sort(byName);
     const rank = (view: RoomView) =>
@@ -1059,6 +1100,13 @@ export default function MonitorPage({
 
   const selected = useMemo(() => views.find((view) => view.room.id === selectedId) ?? null, [views, selectedId]);
   const drawerOpen = Boolean(selectedId && selected);
+  const lastSessionId = selected?.room.lastSessionId;
+  const lastSessionStatus = selected?.room.lastSessionStatus;
+  const lastSessionDurationMs = selected?.room.lastSessionDurationMs;
+  useEffect(() => {
+    if (!selectedId || !hasSelectedRoom || !isTauri()) return;
+    void loadDrawerSummary(selectedId);
+  }, [selectedId, hasSelectedRoom, lastSessionId, lastSessionStatus, lastSessionDurationMs, loadDrawerSummary]);
 
   // 修改房间设置、换场或录制会话变化后作废旧预览；下次展开菜单时按新值重算。
   const selectedRoomSignature = selected
@@ -1070,6 +1118,7 @@ export default function MonitorPage({
     if (!previous || previous === selectedRoomSignature) return;
     setRecordOptions(null);
     setViewOptions(null);
+    setRecordOptionsLoad("idle");
     setLineBusy(false);
     recordOptionsRequest.current += 1;
     viewOptionsRequest.current += 1;
@@ -1095,8 +1144,9 @@ export default function MonitorPage({
     };
   }, [drawerOpen]);
   const recordedLabel =
-    drawerSummary && drawerSummary.total > 0
-      ? `${size(drawerSummary.totalBytes)} · ${t("monitor.sessionCount", { n: drawerSummary.total })}`
+    drawerSummary && (drawerSummary.total > 0 || drawerSummary.fileCount > 0)
+      ? [size(drawerSummary.totalBytes), t("monitor.sessionCount", { n: drawerSummary.total }),
+          t("monitor.videoFileCount", { n: drawerSummary.fileCount })].join(" · ")
       : "—";
 
   const run = useCallback(
@@ -1197,17 +1247,34 @@ export default function MonitorPage({
   };
 
   const qualityLabelForQn = (
+    platform: string,
+    roomId: string,
     qn: number,
     mode: "record" | "view",
-    fallback?: string | null,
+    sources?: {
+      loaded?: { qn: number; label?: string | null } | null;
+      target?: { qn: number; label?: string | null } | null;
+    },
   ): string => {
-    if (qn === 0) return t(mode === "record" ? "monitor.qn.0" : "watch.qn.auto");
-    const keys = mode === "record" ? [`monitor.qn.${qn}`] : [`watch.qn.${qn}`, `monitor.qn.${qn}`];
-    for (const key of keys) {
+    const resolved = resolveQualityLabel({
+      roomId,
+      platform,
+      qn,
+      mode,
+      loaded: sources?.loaded
+        ? { roomId, platform, qn: sources.loaded.qn, label: sources.loaded.label }
+        : null,
+      target: sources?.target
+        ? { roomId, platform, qn: sources.target.qn, label: sources.target.label }
+        : null,
+    });
+    if (resolved.kind === "label") {
+      return qualityText(resolved.label) || t("monitor.customQuality");
+    }
+    if (resolved.kind === "auto" || resolved.kind === "highest") return t(resolved.key);
+    for (const key of resolved.keys) {
       if (i18n.exists(key)) return t(key);
     }
-    const fallbackText = qualityText(fallback);
-    if (fallbackText) return fallbackText;
     return t("monitor.customQuality");
   };
 
@@ -1234,24 +1301,23 @@ export default function MonitorPage({
     return labels;
   };
 
-  const resolveLineValue = (value: string | null | undefined, items: LineOption[] | null) => {
-    const raw = value?.trim() ?? "";
-    if (!raw) return "";
-    if (!items) return raw;
-    const byValue = items.find((line) => lineOptionValue(line) === raw);
-    if (byValue) return lineOptionValue(byValue);
-    const byName = items.filter((line) => line.name === raw);
-    if (byName.length === 1) return lineOptionValue(byName[0]);
-    return raw;
-  };
+  const resolveLineValue = (value: string | null | undefined, items: LineOption[] | null) =>
+    resolveLineChoiceValue(value, items);
 
-  const lineLabelForSelection = (value: string | null | undefined, items: LineOption[] | null) => {
-    if (!value) return t("monitor.lineAuto");
+  const lineLabelForSelection = (
+    value: string | null | undefined,
+    items: LineOption[] | null,
+    loadState: LineLoadState = "idle",
+  ) => {
+    const saved = value?.trim() ?? "";
+    if (!saved) return t("monitor.lineAuto");
     const list = items ?? [];
-    const resolved = resolveLineValue(value, list);
+    const resolved = resolveLineValue(saved, list);
     const labels = duplicateLineLabels(list);
     const known = labels.get(resolved);
-    return known ?? t("monitor.lineUnavailable");
+    if (known) return known;
+    const state = resolveLineState({ savedLine: saved, loadState, lines: items });
+    return t("monitor.lineSavedState", { state: t(lineStateKey(state.selection)) });
   };
 
   const streamOptionKey = (
@@ -1260,7 +1326,7 @@ export default function MonitorPage({
     recording: boolean,
     prefs: RecordMenuSettings | null,
   ) => {
-    const view = viewsRef.current.find((item) => item.room.id === roomId);
+    const view = roomSync.current.find((item) => item.room.id === roomId);
     const effectiveQn = recording
       ? view
         ? effectiveRecordQn(view.room, prefs)
@@ -1290,7 +1356,10 @@ export default function MonitorPage({
     const request = ++requestRef.current;
     const isCurrent = () =>
       request === requestRef.current && selectedIdRef.current === roomId;
-    if (recording) setLineBusy(true);
+    if (recording) {
+      setLineBusy(true);
+      setRecordOptionsLoad("loading");
+    }
     try {
       // 录制菜单每次都读取最新保存的编码/源格式；设置页保存后回到监控会重新取。
       const prefs = recording ? await fetchRecordSettings() : null;
@@ -1308,6 +1377,7 @@ export default function MonitorPage({
           current.codec === key.codec &&
           current.sourceFormat === key.sourceFormat
         ) {
+          if (recording) setRecordOptionsLoad("success");
           return;
         }
       }
@@ -1331,6 +1401,7 @@ export default function MonitorPage({
         latest.codec !== key.codec ||
         latest.sourceFormat !== key.sourceFormat
       ) {
+        if (recording) setRecordOptionsLoad("idle");
         return;
       }
       const snapshot: StreamOptionsSnapshot = {
@@ -1339,8 +1410,12 @@ export default function MonitorPage({
         qualities: next.qualities,
         lines: next.lines as LineOption[],
       };
-      if (recording) setRecordOptions(snapshot);
-      else setViewOptions(snapshot);
+      if (recording) {
+        setRecordOptions(snapshot);
+        setRecordOptionsLoad("success");
+      } else {
+        setViewOptions(snapshot);
+      }
     } catch (err) {
       if (!isCurrent()) return;
       const key = streamOptionKey(
@@ -1355,8 +1430,12 @@ export default function MonitorPage({
         qualities: [],
         lines: [],
       };
-      if (recording) setRecordOptions(empty);
-      else setViewOptions(empty);
+      if (recording) {
+        setRecordOptions(null);
+        setRecordOptionsLoad("error");
+      } else {
+        setViewOptions(empty);
+      }
       notify.error(err);
     } finally {
       if (recording && isCurrent()) setLineBusy(false);
@@ -1365,6 +1444,12 @@ export default function MonitorPage({
 
   const qualityOptionsFor = (roomId: string, qn: number, mode: "record" | "view") => {
     const recording = mode === "record";
+    const view = roomSync.current.find((item) => item.room.id === roomId);
+    const platform = view?.room.platform ?? "";
+    const target =
+      recording && view?.recording
+        ? { qn: view.recording.targetQn, label: view.recording.targetQuality }
+        : null;
     const auto = {
       value: "0",
       label: recording ? t("monitor.qn.0") : t("watch.qn.auto"),
@@ -1381,9 +1466,16 @@ export default function MonitorPage({
       snapshot.sourceFormat !== key.sourceFormat ||
       snapshot.recording !== recording
     ) {
-      // 能力清单未到时只给「自动/跟随全局」和当前档位，不猜平台专有 qn。
+      // 能力清单未到时只给「自动/跟随全局」和当前档位，名称按同平台/当前录制目标对照，不猜专有 qn。
       if (qn === 0) return [auto];
-      return [auto, { value: String(qn), label: qualityLabelForQn(qn, mode), disabled: false }];
+      return [
+        auto,
+        {
+          value: String(qn),
+          label: qualityLabelForQn(platform, roomId, qn, mode, { target }),
+          disabled: false,
+        },
+      ];
     }
     const options = snapshot.qualities
       .filter((quality) => quality.qn !== 0)
@@ -1392,7 +1484,8 @@ export default function MonitorPage({
           mode === "view" ? videoCodecSupported(quality.codec) : recordingCodecSupported(quality.codec);
         return {
           value: String(quality.qn),
-          label: qualityText(quality.label),
+          label:
+            qualityLabelForQn(platform, roomId, quality.qn, mode, { loaded: quality, target }),
           hint: !quality.available
             ? unavailableQualityHint(
                 quality.label,
@@ -1410,7 +1503,7 @@ export default function MonitorPage({
     if (qn !== 0 && !options.some((option) => option.value === String(qn))) {
       options.unshift({
         value: String(qn),
-        label: qualityLabelForQn(qn, mode),
+        label: qualityLabelForQn(platform, roomId, qn, mode, { target }),
         hint: undefined,
         disabled: false,
       });
@@ -1440,7 +1533,11 @@ export default function MonitorPage({
     return t("monitor.lineQualityPending");
   };
 
-  const lineOptionsFor = (savedLine: string | null, items: LineOption[] | null): SelectOption[] => {
+  const lineOptionsFor = (
+    savedLine: string | null,
+    items: LineOption[] | null,
+    loadState: LineLoadState = "idle",
+  ): SelectOption[] => {
     const list = items ?? [];
     const savedCodec = recordSettings
       ? preferenceCodecLabel(recordSettings.recordCodec, t("settings.codecAuto"))
@@ -1470,10 +1567,16 @@ export default function MonitorPage({
         hint: lineEstimateHint(line),
       });
     }
-    const resolvedSaved = resolveLineValue(savedLine, list);
-    if (savedLine && !opts.some((option) => option.value === resolvedSaved)) {
-      // 不直接把内部线路 ID 当文案展示；仍保留为可识别的旧选项，用户可改回自动。
-      opts.push({ value: savedLine, label: t("monitor.lineUnavailable") });
+    const savedRaw = savedLine?.trim() ?? "";
+    const resolvedSaved = resolveLineValue(savedRaw, list);
+    if (savedRaw && !opts.some((option) => option.value === resolvedSaved)) {
+      // 不直接把内部线路 ID 当文案展示；不再用 monitor.lineUnavailable 概括临时状态，
+      // 而是区分未加载/加载中/请求失败/未确认，用户可改回自动。
+      const state = resolveLineState({ savedLine: savedRaw, loadState, lines: items });
+      opts.push({
+        value: savedRaw,
+        label: t("monitor.lineSavedState", { state: t(lineStateKey(state.selection)) }),
+      });
     }
     return opts;
   };
@@ -1515,6 +1618,15 @@ export default function MonitorPage({
         : view.room.isLive
           ? t("monitor.statusLive")
           : t("monitor.statusOffline");
+  const titleStateText = (value: string | null | undefined) => {
+    const info = parseRoomTitleState(value);
+    if (!info) return null;
+    return {
+      ...info,
+      short: info.checked == null ? t(info.shortKey) : t(info.shortKey, { checked: info.checked }),
+      detail: info.checked == null ? t(info.detailKey) : t(info.detailKey, { checked: info.checked }),
+    };
+  };
 
   const toggleRecording = (view: RoomView) => {
     const isRecording = Boolean(view.recording);
@@ -1605,8 +1717,11 @@ export default function MonitorPage({
 
   const renderRow = (view: RoomView) => {
     const room = view.room;
+    const titleMissing = isLiveTitleMissing(view);
+    const pageTitle = displayRoomTitle(view, t("monitor.titleMissing"), room.roomKey);
     const isRecording = Boolean(view.recording);
     const waitKind = recordingWaitKind(view.recording);
+    const titleState = titleStateText(view.titleState);
     const recordingPhase =
       view.recording && view.recording.phase !== "recording" && !waitKind
         ? recordingPhaseText(view.recording)
@@ -1622,6 +1737,11 @@ export default function MonitorPage({
     // 录制中优先用活动会话的实际画质：升级/降档只更新 session，
     // room.last_session_quality 要等本场结束才回写，直接用它会一直显示开录时的档位。
     const shownQuality = qualityText(view.recording?.quality || room.lastSessionQuality) || null;
+    const rowTargetQuality = view.recording
+      ? usableQualityName(view.recording.targetQuality)
+        ? qualityText(view.recording.targetQuality)
+        : qualityLabelForQn(room.platform, room.id, view.recording.targetQn, "record")
+      : qualityLabelForQn(room.platform, room.id, room.recordQn, "record");
     const durationMs = last?.durationMs ?? 0;
     const lastStatus = room.lastSessionStatus;
     const lastFailed =
@@ -1680,50 +1800,73 @@ export default function MonitorPage({
               ? t("monitor.statusLive")
               : t("monitor.statusOffline")}
         </span>
-        <span
-          className={cx("min-w-0 truncate text-body", isRecording ? "font-medium text-rec" : "text-faint")}
-          title={
-            isRecording
-              ? [
-                  statusText(view),
-                  waitKind ? t(waitKind === "repair" ? "monitor.waitingReasonRepair" : "monitor.waitingReasonNetwork") : null,
-                ]
-                  .filter(Boolean)
-                  .join(" · ")
-              : lastFailed
-                ? failureTitle
-                : undefined
-          }
-        >
-          {isRecording ? (
-            waitKind ? (
-              <StatusBadge tone={waitKind === "repair" ? "warn" : "rec"} size="sm">
-                {recordingPhaseText(view.recording!)}
-              </StatusBadge>
-            ) : recordingPhase ? (
-              recordingPhase
+        <span className="flex min-w-0 flex-col justify-center gap-0.5">
+          <span
+            className={cx("min-w-0 truncate text-body", isRecording ? "font-medium text-rec" : "text-faint")}
+            title={
+              isRecording
+                ? [
+                    statusText(view),
+                    waitKind ? t(waitKind === "repair" ? "monitor.waitingReasonRepair" : "monitor.waitingReasonNetwork") : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")
+                : lastFailed
+                  ? failureTitle
+                  : undefined
+            }
+          >
+            {isRecording ? (
+              waitKind ? (
+                <StatusBadge tone={waitKind === "repair" ? "warn" : "rec"} size="sm">
+                  {recordingPhaseText(view.recording!)}
+                </StatusBadge>
+              ) : recordingPhase ? (
+                recordingPhase
+              ) : (
+                t("monitor.statusRecording")
+              )
+            ) : lastFailed ? (
+              <span title={failureTitle}>
+                <StatusBadge tone={isDiskFailure ? "warn" : "rec"} size="sm">
+                  {failureLabel}
+                </StatusBadge>
+              </span>
             ) : (
-              t("monitor.statusRecording")
-            )
-          ) : lastFailed ? (
-            <span title={failureTitle}>
-              <StatusBadge tone={isDiskFailure ? "warn" : "rec"} size="sm">
-                {failureLabel}
-              </StatusBadge>
+              t("monitor.statusIdle")
+            )}
+          </span>
+          {titleState ? (
+            <span
+              className={cx(
+                "min-w-0 truncate text-caption leading-4",
+                titleState.tone === "warn" ? "text-warn" : "text-muted",
+              )}
+              title={titleState.detail}
+            >
+              {titleState.short}
             </span>
-          ) : (
-            t("monitor.statusIdle")
-          )}
+          ) : null}
         </span>
         <span className="truncate text-body text-ink-soft">{t("platformName." + room.platform)}</span>
         <span className="flex min-w-0 items-center gap-2">
           <Avatar room={room} size={26} />
           <span className="min-w-0">
-            <span className="block truncate text-strong font-medium leading-5 text-ink" title={room.hostName || room.title}>
-              {room.hostName || room.title || room.roomKey}
+            <span
+              className="block truncate text-strong font-medium leading-5 text-ink"
+              title={room.hostName || pageTitle}
+            >
+              {room.hostName || pageTitle}
             </span>
-            <span className="mt-0.5 block truncate text-caption leading-4 text-muted" title={room.title}>
-              {room.title || room.roomKey}
+            <span
+              className="mt-0.5 block truncate text-caption leading-4 text-muted"
+              title={titleMissing ? t("monitor.titleMissing") : room.title}
+            >
+              {titleMissing ? (
+                <span className="text-faint">{t("monitor.titleMissing")}</span>
+              ) : (
+                room.title || room.roomKey
+              )}
             </span>
           </span>
         </span>
@@ -1739,13 +1882,10 @@ export default function MonitorPage({
             pendingSettingsScroll.current = room.id;
             setSelectedId(room.id);
           }}
-          title={`${t("monitor.actualQuality")}: ${shownQuality ?? "—"}\n${t("monitor.targetQuality")}: ${
-            (view.recording && (qualityText(view.recording.targetQuality) || qualityLabelForQn(view.recording.targetQn, "record"))) ||
-            qualityLabelForQn(room.recordQn, "record")
-          }`}
+          title={`${t("monitor.actualQuality")}: ${shownQuality ?? "—"}\n${t("monitor.targetQuality")}: ${rowTargetQuality}`}
           className="focus-ring truncate rounded-ctl text-left text-body text-muted transition-colors hover:text-ink"
         >
-          {shownQuality ?? qualityLabelForQn(room.recordQn, "record")}
+          {shownQuality ?? rowTargetQuality}
         </button>
         <span className="tnum text-right text-body leading-4 text-ink-soft">
           {startedAt ? (
@@ -1753,7 +1893,7 @@ export default function MonitorPage({
               <span className="block text-caption text-muted">{datetime(startedAt)}</span>
               <span className={cx("block", waitKind ? "text-warn" : isRecording ? "text-rec" : "")}>
                 {view.recording ? (
-                  <LiveDuration mediaDurationMs={view.recording.mediaDurationMs} />
+                  <LiveDuration roomId={room.id} sessionId={view.recording.sessionId} mediaDurationMs={view.recording.mediaDurationMs} />
                 ) : (
                   clockMs(durationMs)
                 )}
@@ -1872,7 +2012,9 @@ export default function MonitorPage({
                   void run(room.id, async () => {
                     await roomSetAutoRecord(room.id, !room.autoRecord);
                     notify.success(
-                      room.autoRecord ? t("monitor.autoRecordDisabled") : t("monitor.autoRecordEnabled"),
+                      room.autoRecord
+                        ? t(isRecording ? "monitor.autoRecordDisabledRecording" : "monitor.autoRecordDisabled")
+                        : t("monitor.autoRecordEnabled"),
                     );
                   }),
               },
@@ -1890,12 +2032,14 @@ export default function MonitorPage({
   };
   const renderPanel = (view: RoomView) => {
     const room = view.room;
+    const titleMissing = isLiveTitleMissing(view);
     const roomBusy = busyMap[room.id] ?? null;
     const busy = roomBusy !== null;
     const last = lastByRoom.get(room.id);
     const recording = view.recording;
     const isRecording = Boolean(recording);
     const panelWaitKind = recordingWaitKind(recording);
+    const titleState = titleStateText(view.titleState);
     const recordingFile = recording?.filePath.split(/[\\/]/).pop() ?? "";
     const lastLabel = last
       ? `${datetime(last.startedAt)} · ${last.durationMs ? clockMs(last.durationMs) : "—"}`
@@ -1913,7 +2057,7 @@ export default function MonitorPage({
       : "—";
     const activeRecording = recording as ActiveRecording | null;
     const recordControlsKey = streamOptionKey(room.id, room.recordQn, true, recordSettings);
-    const recordControls =
+    const matchedRecordControls =
       recordOptions &&
       recordOptions.recording &&
       recordOptions.roomId === room.id &&
@@ -1924,13 +2068,24 @@ export default function MonitorPage({
       recordOptions.sourceFormat === recordControlsKey.sourceFormat
         ? recordOptions
         : null;
+    const recordControls = recordOptionsLoad === "error" ? null : matchedRecordControls;
+    const recordLinesLoadState: LineLoadState =
+      recordOptionsLoad === "success" && !matchedRecordControls ? "idle" : recordOptionsLoad;
     const availableLines = recordControls?.lines ?? null;
-    const targetQuality = qualityText(recording?.targetQuality);
     const actualQuality = qualityText(recording?.quality);
-    const activeTargetQuality =
-      targetQuality || (recording ? qualityLabelForQn(recording.targetQn, "record") : "");
+    const activeTargetQuality = recording
+      ? qualityLabelForQn(room.platform, room.id, recording.targetQn, "record", {
+          loaded: recordControls?.qualities.find((quality) => quality.qn === recording.targetQn),
+          target: { qn: recording.targetQn, label: recording.targetQuality },
+        })
+      : "";
     const actualQualityLabel = actualQuality || "—";
-    const actualLineLabel = lineText(recording?.line) || t("monitor.lineAuto");
+    const qualityState = activeRecording?.qualityState ?? null;
+    const actualLineBase = lineText(recording?.line) || t("monitor.lineAuto");
+    const actualLineLabel =
+      recording && qualityState === "alternate"
+        ? t("monitor.lineAlternateActual", { line: actualLineBase })
+        : actualLineBase;
     const actualCodecLabel = recording
       ? recordingCodecLabel(recording.codec) || t("monitor.pendingValue")
       : "—";
@@ -1947,16 +2102,9 @@ export default function MonitorPage({
       savedCodecLabel && savedFormatLabel
         ? [savedCodecLabel, savedFormatLabel].join(" · ")
         : "—";
-    const qualityState = activeRecording?.qualityState ?? null;
     const activeLineResolved = resolveLineValue(activeRecording?.savedLine, availableLines);
-    const activeLineKnown = Boolean(
-      activeRecording?.savedLine &&
-        availableLines?.some((line) => lineOptionValue(line) === activeLineResolved),
-    );
     const activePreferredLine = activeRecording?.savedLine
-      ? activeLineKnown
-        ? lineLabelForSelection(activeRecording.savedLine, availableLines)
-        : t("monitor.selectedLine")
+      ? lineLabelForSelection(activeRecording.savedLine, availableLines, recordLinesLoadState)
       : t("monitor.lineAuto");
     let qualityStateNotice = "";
     if (recording) {
@@ -1978,10 +2126,8 @@ export default function MonitorPage({
       } else if (qualityState === "alternate") {
         qualityStateNotice = t("monitor.qualityState.alternate", {
           quality: actualQualityLabel,
-          line: actualLineLabel,
-          preferred: activeRecording?.savedLine && activeLineKnown
-            ? activePreferredLine
-            : t("monitor.selectedLine"),
+          line: actualLineBase,
+          preferred: activePreferredLine,
         });
       } else if (
         !qualityState &&
@@ -2000,6 +2146,11 @@ export default function MonitorPage({
     const targetPending = Boolean(
       recording && effectiveRoomTargetQn !== recording.targetQn,
     );
+    const pendingLineState = resolveLineState({
+      savedLine: room.recordLine,
+      loadState: recordLinesLoadState,
+      lines: availableLines,
+    });
     const roomLineResolved = resolveLineValue(room.recordLine, availableLines);
     const hasSavedLineInfo = activeRecording?.savedLine !== undefined;
     const linePending = Boolean(
@@ -2013,17 +2164,22 @@ export default function MonitorPage({
             recordSettings.recordSourceFormat !== recording.savedSourceFormat)),
     );
     const pending = targetPending || linePending || codecPending;
+    const pendingTargetQn = room.recordQn === 0 ? effectiveRoomTargetQn : room.recordQn;
     const pendingTargetLabel =
-      room.recordQn === 0
-        ? effectiveRoomTargetQn === RECORD_FOLLOW_GLOBAL_QN
-          ? t("monitor.followGlobalHighest")
-          : qualityLabelForQn(effectiveRoomTargetQn, "record")
-        : qualityLabelForQn(
-            room.recordQn,
-            "record",
-            recordControls?.qualities.find((quality) => quality.qn === room.recordQn)?.label,
-          );
-    const pendingLineLabel = lineLabelForSelection(room.recordLine, availableLines);
+      room.recordQn === 0 && effectiveRoomTargetQn === RECORD_FOLLOW_GLOBAL_QN
+        ? t("monitor.followGlobalHighest")
+        : qualityLabelForQn(room.platform, room.id, pendingTargetQn, "record", {
+            loaded: recordControls?.qualities.find((quality) => quality.qn === pendingTargetQn),
+            target:
+              recording && recording.targetQn === pendingTargetQn
+                ? { qn: recording.targetQn, label: recording.targetQuality }
+                : null,
+          });
+    const pendingLineLabel = lineLabelForSelection(
+      room.recordLine,
+      availableLines,
+      recordLinesLoadState,
+    );
     const pendingPreferenceLabel =
       savedCodecLabel && savedFormatLabel
         ? t("monitor.pendingCodecFormat", {
@@ -2042,14 +2198,33 @@ export default function MonitorPage({
       recordControls && room.recordLine
         ? (availableLines?.find((line) => lineOptionValue(line) === roomLineResolved) ?? null)
         : null;
-    const previewLineLabel = previewLine
+    const autoLineLoadKind =
+      recordLinesLoadState === "loading"
+        ? "loading"
+        : recordLinesLoadState === "error"
+          ? "load-failed"
+          : recordLinesLoadState === "success"
+            ? "auto"
+            : "not-loaded";
+    // 当前正在使用的替代线路和下次生效的设置分别展示，互不覆盖。
+    const displayLineState =
+      pendingLineState.selection === "auto" ? autoLineLoadKind : pendingLineState.selection;
+    const loadHint = {
+      "not-loaded": t("monitor.lineStatusNotLoaded"),
+      loading: t("monitor.lineStatusLoading"),
+      "load-failed": t("monitor.lineStatusLoadFailed"),
+      unconfirmed: t("monitor.lineStatusUnconfirmed"),
+      confirmed: "",
+      auto: "",
+    }[displayLineState];
+    const lineStatusText = loadHint || (qualityState === "alternate"
+      ? t("monitor.lineStatusAlternate", { line: actualLineBase })
+      : "");
+    const previewLineLabel = loadHint || (previewLine
       ? lineEstimateHint(previewLine)
-      : recordControls && !room.recordLine && savedCodecLabel && savedFormatLabel
-        ? t("monitor.lineAutoHint", {
-            codec: savedCodecLabel,
-            format: savedFormatLabel,
-          })
-        : t("monitor.lineQualityPending");
+      : !room.recordLine && savedCodecLabel && savedFormatLabel
+        ? t("monitor.lineAutoHint", { codec: savedCodecLabel, format: savedFormatLabel })
+        : t("monitor.lineQualityPending"));
     const roomTags = parseTags(room.tags);
     return createPortal(
       <div className="fixed inset-0 z-50 flex justify-end">
@@ -2147,7 +2322,33 @@ export default function MonitorPage({
                 <span className="tnum text-muted">· {t("monitor.detailStarted")} {hhmm(room.startedAt)}</span>
               ) : null}
             </div>
-            <h3 className="mt-1.5 text-heading font-semibold leading-[22px] text-ink">{room.title || room.roomKey}</h3>
+            <h3 className="mt-1.5 text-heading font-semibold leading-[22px] text-ink">
+              {titleMissing ? (
+                <span className="text-faint">{t("monitor.titleMissing")}</span>
+              ) : (
+                room.title || room.roomKey
+              )}
+            </h3>
+            {titleState ? (
+              <div
+                role="note"
+                className={cx(
+                  "mt-1.5 flex items-start gap-1.5 rounded-ctl border px-2.5 py-2 text-caption leading-4",
+                  titleState.tone === "warn"
+                    ? "border-warn/30 bg-warn/10 text-warn"
+                    : "border-line bg-raised/50 text-ink-soft",
+                )}
+              >
+                <span
+                  className={cx(
+                    "mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full",
+                    titleState.tone === "warn" ? "bg-warn" : titleState.verifying ? "bg-rec" : "bg-faint",
+                  )}
+                  aria-hidden
+                />
+                <span className="min-w-0 flex-1 break-words">{titleState.detail}</span>
+              </div>
+            ) : null}
             <div className="mt-2 flex items-center gap-2">
               <Avatar room={room} size={20} />
               <span className="min-w-0 flex-1 truncate text-body text-muted">{room.hostName || "—"}</span>
@@ -2266,7 +2467,7 @@ export default function MonitorPage({
                     <div className="min-w-0 flex-1">
                       <div className="flex min-w-0 items-center gap-2">
                         <span className="tnum text-strong font-medium text-ink">
-                          <LiveDuration mediaDurationMs={recording.mediaDurationMs} />
+                          <LiveDuration roomId={room.id} sessionId={recording.sessionId} mediaDurationMs={recording.mediaDurationMs} />
                         </span>
                         <span className={cx("truncate text-caption", panelWaitKind ? "text-warn" : "text-muted")}>
                           {recordingPhaseText(recording)}
@@ -2354,7 +2555,7 @@ export default function MonitorPage({
               <div className="flex items-center gap-3 px-3 py-2.5">
                 <div className="min-w-0 flex-1">
                   <div className="text-body text-ink-soft">{t("monitor.autoRecord")}</div>
-                  <p className="mt-0.5 text-caption leading-4 text-faint">{t("monitor.addAutoRecordHint")}</p>
+                  <p className="mt-0.5 text-caption leading-4 text-faint">{t("monitor.tipAuto")}</p>
                 </div>
                 <Switch
                   checked={room.autoRecord}
@@ -2363,7 +2564,9 @@ export default function MonitorPage({
                     void run(room.id, async () => {
                       await roomSetAutoRecord(room.id, next);
                       notify.success(
-                        next ? t("monitor.autoRecordEnabled") : t("monitor.autoRecordDisabled"),
+                        next
+                          ? t("monitor.autoRecordEnabled")
+                          : t(isRecording ? "monitor.autoRecordDisabledRecording" : "monitor.autoRecordDisabled"),
                       );
                     })
                   }
@@ -2399,7 +2602,9 @@ export default function MonitorPage({
               </div>
               <MonitorDiagnostics
                 roomId={room.id}
-                roomLabel={`${room.hostName || room.roomKey} · ${room.title || room.roomKey}`}
+                roomLabel={`${room.hostName || room.roomKey} · ${
+                  titleMissing ? t("monitor.titleMissing") : room.title || room.roomKey
+                }`}
                 lastCheckedAt={room.lastCheckedAt}
                 error={view.error}
                 onCopy={(text) => void copyText(text)}
@@ -2413,11 +2618,12 @@ export default function MonitorPage({
                 { label: t("monitor.statOnline"), value: room.online ? compactNumber(room.online, locale) : "—" },
                 {
                   label: t("monitor.colQuality"),
-                  value: qualityLabelForQn(
-                    room.recordQn,
-                    "record",
-                    recordControls?.qualities.find((quality) => quality.qn === room.recordQn)?.label,
-                  ),
+                  value: qualityLabelForQn(room.platform, room.id, room.recordQn, "record", {
+                    loaded: recordControls?.qualities.find((quality) => quality.qn === room.recordQn),
+                    target: recording
+                      ? { qn: recording.targetQn, label: recording.targetQuality }
+                      : null,
+                  }),
                 },
                 {
                   label: t("monitor.actualQuality"),
@@ -2592,7 +2798,7 @@ export default function MonitorPage({
                   onOpenChange={(open) => {
                     if (open) void loadOptions(room.id, room.recordQn, true, true);
                   }}
-                  options={lineOptionsFor(room.recordLine, availableLines)}
+                  options={lineOptionsFor(room.recordLine, availableLines, recordLinesLoadState)}
                   className="min-w-0 flex-1 justify-between"
                 />
                 <button
@@ -2614,6 +2820,17 @@ export default function MonitorPage({
                 </button>
               </div>
               <div className="space-y-1 border-t border-line bg-canvas/70 px-3 py-2 text-caption leading-4 text-faint">
+                {lineStatusText ? (
+                  <p
+                    className={cx(
+                      displayLineState === "load-failed" || displayLineState === "unconfirmed"
+                        ? "text-warn"
+                        : "text-muted",
+                    )}
+                  >
+                    {lineStatusText}
+                  </p>
+                ) : null}
                 <p>{t("monitor.qualityPolicy")}</p>
                 <p>{t("monitor.linePolicy")}</p>
               </div>

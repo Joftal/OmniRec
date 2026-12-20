@@ -9,6 +9,8 @@ use crate::platform::RoomInfo;
 
 /// 标题是否来自本次平台响应（false 表示由库中旧标题回填展示）。
 const TITLE_SOURCE_FIELD: &str = "_omnirecTitleFromResponse";
+/// 单房在播响应的原始标题字段存在且字符串明确为空白。
+const TITLE_EXPLICIT_EMPTY_FIELD: &str = "_omnirecTitleExplicitEmpty";
 /// 开播时间是否来自本次平台响应（false 表示沿用库中/历史值）。
 const START_SOURCE_FIELD: &str = "_omnirecStartFromResponse";
 
@@ -40,12 +42,26 @@ pub(crate) fn mark_title_from_response(extra: &mut Value, from_response: bool) {
     set_extra_flag(extra, TITLE_SOURCE_FIELD, from_response);
 }
 
+/// 只由单房适配器在原始标题字段确实存在且为字符串、去空白后为空时标记。
+/// 批量/关注列表、历史回填、字段缺失、null、占位或来源不明的结果必须保持 false。
+pub(crate) fn mark_title_explicit_empty(extra: &mut Value, explicit_empty: bool) {
+    set_extra_flag(extra, TITLE_EXPLICIT_EMPTY_FIELD, explicit_empty);
+}
+
 pub(crate) fn mark_started_at_from_response(extra: &mut Value, from_response: bool) {
     set_extra_flag(extra, START_SOURCE_FIELD, from_response);
 }
 
 pub(crate) fn title_from_response(info: &RoomInfo) -> bool {
     extra_flag(&info.extra, TITLE_SOURCE_FIELD).unwrap_or(true)
+}
+
+/// 本次单房在播响应是否明确给出了空标题（字段存在且字符串为空白）。
+///
+/// 字段缺失、null/非字符串、占位标题、历史/展示回填以及列表结果都没有
+/// 明确空标题证据，返回 false；这些情况由上层按未知标题处理。
+pub(crate) fn explicit_empty_title(info: &RoomInfo) -> bool {
+    info.is_live && extra_flag(&info.extra, TITLE_EXPLICIT_EMPTY_FIELD).unwrap_or(false)
 }
 
 pub(crate) fn started_at_from_response(info: &RoomInfo) -> bool {
@@ -154,5 +170,89 @@ pub(crate) fn verdict(
         (Some(old), Some(new)) if new > old => SceneVerdict::NewScene,
         (Some(old), Some(new)) if new < old => SceneVerdict::Stale,
         _ => SceneVerdict::Same,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn room_info(title: &str, live: bool, extra: Value) -> RoomInfo {
+        RoomInfo {
+            host_name: "主播".into(),
+            room_name: title.into(),
+            avatar_url: None,
+            cover_url: None,
+            area_name: None,
+            is_live: live,
+            started_at: None,
+            online: None,
+            stable_id: Some("1".into()),
+            extra,
+        }
+    }
+
+    #[test]
+    fn usable_title_keeps_old_interface_and_rejects_placeholders_and_history() {
+        let mut fresh = room_info(" 今晚决赛 ", true, json!({}));
+        assert_eq!(usable_title(&fresh).as_deref(), Some("今晚决赛"));
+        // 真实响应与旧库同名仍是本场标题。
+        mark_title_from_response(&mut fresh.extra, true);
+        assert_eq!(usable_title(&fresh).as_deref(), Some("今晚决赛"));
+
+        for placeholder in ["-", "--", "—", "null", "undefined", "N/A", "n/a", "   "] {
+            let info = room_info(placeholder, true, json!({}));
+            assert!(usable_title(&info).is_none(), "{placeholder}");
+            assert!(
+                !explicit_empty_title(&info),
+                "{placeholder} 是未知而非明确空"
+            );
+        }
+
+        let mut history = room_info("昨日重播", true, json!({}));
+        mark_title_from_response(&mut history.extra, false);
+        assert!(usable_title(&history).is_none());
+        assert!(!explicit_empty_title(&history));
+
+        let offline = room_info("今晚决赛", false, json!({}));
+        assert!(usable_title(&offline).is_none());
+    }
+
+    #[test]
+    fn explicit_empty_title_requires_live_single_room_marker_only() {
+        let mut blank = room_info("", true, json!({}));
+        assert!(
+            !explicit_empty_title(&blank),
+            "未标记来源的空串（列表/缺字段默认值）只能是未知"
+        );
+        mark_title_from_response(&mut blank.extra, false);
+        mark_title_explicit_empty(&mut blank.extra, true);
+        assert!(
+            explicit_empty_title(&blank),
+            "单房在播原始字符串明确为空时允许来源标记为展示回填"
+        );
+        assert!(usable_title(&blank).is_none());
+
+        let whitespace = room_info(" \t\n ", true, {
+            let mut extra = json!({});
+            mark_title_explicit_empty(&mut extra, true);
+            extra
+        });
+        assert!(explicit_empty_title(&whitespace));
+
+        let offline = room_info("", false, {
+            let mut extra = json!({});
+            mark_title_explicit_empty(&mut extra, true);
+            extra
+        });
+        assert!(!explicit_empty_title(&offline), "离线不是有效在播观测");
+
+        let list = room_info("", true, {
+            let mut extra = json!({});
+            mark_title_from_response(&mut extra, false);
+            extra
+        });
+        assert!(!explicit_empty_title(&list), "列表空值不能反推明确空标题");
     }
 }

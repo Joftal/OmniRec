@@ -570,6 +570,78 @@ mod chat_tests {
             );
         }
     }
+    #[tokio::test]
+    async fn late_confirmed_overlap_keeps_locatable_new_chat_and_restores_unclear_overlap() {
+        for mapped in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let w = 1_000_000;
+            let (mut receipt, src) = short_gap_manifest(dir, w);
+            receipt.clips.truncate(1);
+            let mut tl = timeline::Timeline::default();
+            tl.set_session("s1");
+            tl.update(
+                &src,
+                w,
+                0,
+                &timeline::Progress::fixed_at(100_000, None, w, w + 100_000),
+            );
+            tl.gap(&src);
+            // 实时未确定时先按原片累计新进程：墙钟 103s 开始，原始进度 10s，前 1.3s 是重放。
+            tl.update(
+                &src,
+                w,
+                1,
+                &timeline::Progress::fixed_at(10_000, None, w + 103_000, w + 113_000),
+            );
+            let cut = overlap::Cut {
+                old_part: 0,
+                new_part: 1,
+                keep_video: 10,
+                keep_audio: 10,
+                audio_shift_us: 0,
+                video_offset_us: 0,
+                overlap_ms: 1_300,
+            };
+            tl.apply_late_cut(&cut).unwrap();
+            if !mapped {
+                let mut value = serde_json::to_value(&tl).unwrap();
+                value.as_object_mut().unwrap().remove("clock");
+                tl = serde_json::from_value(value).unwrap();
+            }
+            // 98000 旧段消息；103500 落在重叠区的新消息；110000 恢复后的新内容消息。
+            events(&src, w, [98000, 103500, 110000]);
+            chat_tracks::freeze(&src, "s1", &tl, 3, 0, 0, Default::default()).unwrap();
+            chat_tracks::protect(&src, &mut tl).await.unwrap();
+            if mapped {
+                assert_eq!(tl.cuts(), std::slice::from_ref(&cut));
+                assert_eq!(tl.duration_ms(), 108_700);
+                chat_tracks::build(&receipt, Some(&tl), &[Some(tl.duration_ms())]).unwrap();
+                assert_eq!(summary(&src).raw, 3);
+                assert_eq!(summary(&src).replay, 3);
+                assert_eq!(
+                    track_times(&src.with_extension("jsonl")),
+                    vec![98000, 99200, 105700],
+                    "可定位的重叠区新弹幕保留并映射到旧段对应位置，不误删"
+                );
+            } else {
+                assert!(
+                    tl.cuts().is_empty(),
+                    "无法定位重叠区新弹幕时必须保留该处，撤销裁剪"
+                );
+                assert_eq!(tl.duration_ms(), 110_000);
+                chat_tracks::build(&receipt, Some(&tl), &[Some(tl.duration_ms())]).unwrap();
+                assert_eq!(
+                    track_times(&src.with_extension("jsonl")),
+                    vec![98000, 100500, 107000],
+                    "原片时间轴下消息仍按原始接收墙钟保留"
+                );
+                assert_eq!(summary(&src).raw, 3);
+                assert_eq!(summary(&src).replay, 3);
+            }
+        }
+    }
+
     #[test]
     fn invalid_tail_is_preserved_and_never_counted_as_a_chat() {
         let tmp = tempfile::tempdir().unwrap();

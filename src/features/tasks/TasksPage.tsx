@@ -41,6 +41,11 @@ import type { RecordingInfo } from "../../lib/bindings/RecordingInfo";
 import { formatCountdown, useSecondsLeft } from "../../lib/countdown";
 import { isProxyError } from "../../lib/appNoticeFormat";
 import { usePlatformImage } from "../../lib/platformImage";
+import {
+  formatTaskMessage,
+  localizeTaskMessage,
+  type TaskMessageTranslate,
+} from "./taskEventText";
 
 const HISTORY_PAGE = 100;
 const HISTORY_MAX = 1_000;
@@ -105,6 +110,8 @@ const STAGE_KEYS: Record<string, string> = {
   starting: "tasks.stageStarting",
   recording: "tasks.stageRecording",
   finalizing: "tasks.stageFinalizing",
+  checking_media: "tasks.stageCheckingMedia",
+  internal_repair: "tasks.stageInternalRepair",
   preparing: "tasks.stagePreparing",
   converting: "tasks.stageConverting",
   validating: "tasks.stageValidating",
@@ -252,6 +259,45 @@ function recordingForRun(
 function stageLabel(t: (key: string) => string, stage: string | null | undefined): string {
   if (!stage) return "—";
   return t(STAGE_KEYS[stage] ?? "tasks.stageUnknown");
+}
+
+function taskMessageTranslator(t: TFunction): TaskMessageTranslate {
+  return (key, params) => (params ? t(key, params) : t(key));
+}
+
+function localizedTaskText(
+  t: TFunction,
+  language: string | undefined,
+  message: string | null | undefined,
+): string | null {
+  return localizeTaskMessage(message, taskMessageTranslator(t), language);
+}
+
+/// 任务事件消息统一走纯文本渲染：291 修复结果按语言重排并拆出位置行，旧消息原样显示。
+function TaskMessage({
+  message,
+  className,
+}: {
+  message: string | null | undefined;
+  className?: string;
+}) {
+  const { t, i18n } = useTranslation();
+  const display = formatTaskMessage(
+    message,
+    taskMessageTranslator(t),
+    i18n.resolvedLanguage ?? i18n.language,
+  );
+  if (!display) return null;
+  if (display.lines.length === 1) return <span className={className}>{display.lines[0]}</span>;
+  return (
+    <span className={className}>
+      {display.lines.map((line, index) => (
+        <span key={index} className={cx("block", index > 0 && "mt-0.5")}>
+          {line}
+        </span>
+      ))}
+    </span>
+  );
 }
 
 function stateLabel(t: (key: string) => string, state: string): string {
@@ -508,12 +554,13 @@ function RunCard({
   onStopRecording: () => void;
   onOpen: () => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const task = activeTask(run);
   const queued = queuedTask(run);
   const percent = progressOf(run);
   const wait = queued ? Math.max(0, now - (queued.queuedAt ?? queued.startedAt)) : 0;
   const waitKind = recordingWaitKind(recording);
+  const language = i18n.resolvedLanguage ?? i18n.language;
   const durationMs =
     recording && recording.mediaDurationMs != null ? recording.mediaDurationMs : run.durationMs;
   const waitText =
@@ -529,8 +576,8 @@ function RunCard({
       : null;
   const detail =
     waitText ||
-    task?.message ||
-    task?.detail ||
+    localizedTaskText(t, language, task?.message) ||
+    localizedTaskText(t, language, task?.detail) ||
     (run.stage === "starting" ? t("tasks.actionStarting") : null) ||
     (run.stage === "finalizing" ? t("tasks.actionFinalizing") : null) ||
     (queued ? t("tasks.waitingSlot", { time: formatElapsed(wait) }) : null) ||
@@ -690,7 +737,7 @@ function IncidentRow({
   onOpenRun: (run: RunView) => void;
   onOpenRoom: (roomId: string) => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const task = incident.taskId ? run?.tasks.find((item) => item.id === incident.taskId) : undefined;
   const title =
     incident.code === "login_expired"
@@ -718,6 +765,11 @@ function IncidentRow({
         : incident.code === "disk_low"
           ? t("tasks.incidentDiskLowDetail")
           : incident.detail;
+  const localizedDetail = localizedTaskText(
+    t,
+    i18n.resolvedLanguage ?? i18n.language,
+    detail,
+  );
   const action =
     incident.action === "retry_finalize" && task?.sessionId
       ? { label: t("tasks.retryFinalize"), run: () => onRetry(task) }
@@ -744,7 +796,7 @@ function IncidentRow({
       />
       <div className="min-w-0 flex-1">
         <div className="truncate text-body font-medium text-ink">{title}</div>
-        {detail ? <div className="mt-0.5 truncate text-meta text-muted">{detail}</div> : null}
+        {localizedDetail ? <div className="mt-0.5 truncate text-meta text-muted">{localizedDetail}</div> : null}
       </div>
       {action ? (
         <Button size="sm" variant="ghost" disabled={busy} onClick={action.run}>
@@ -820,6 +872,7 @@ function DetailDrawer({
     !eventsError &&
     resultEvents.length > 0;
   const visibleTimeline = usingResultEvents ? resultEvents : events;
+  const repair = events.find((event) => event.stage === "internal_repair");
   const loadOlder = async () => {
     const element = timelineScrollRef.current;
     const first = events[0];
@@ -929,6 +982,12 @@ function DetailDrawer({
             <span className="ml-auto text-meta tabular-nums text-faint">{formatTime(run.startedAt)}</span>
           </div>
 
+          {repair?.message ? (
+            <div className="mt-2 rounded-panel border border-line bg-surface px-3 py-2 text-caption text-ink">
+              <TaskMessage message={repair.message} className="break-words" />
+            </div>
+          ) : null}
+
           {recording && showRecordingPhase ? (
             <div className="mt-2 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 rounded-panel border border-warn/30 bg-warn/10 px-3 py-2 text-caption text-warn">
               <span className="font-medium">{recordingPhaseLabel(t, recording)}</span>
@@ -983,7 +1042,12 @@ function DetailDrawer({
                         <span className="text-meta text-faint">{t(STATE_KEYS[stage.state] ?? "tasks.stateUnknown")}</span>
                         {stage.percent != null ? <span className="ml-auto text-meta tabular-nums text-faint">{stage.percent}%</span> : null}
                       </div>
-                      {stage.detail ? <div className="mt-0.5 break-all text-meta leading-4 text-muted">{stage.detail}</div> : null}
+                      {stage.detail ? (
+                        <TaskMessage
+                          message={stage.detail}
+                          className="mt-0.5 block whitespace-pre-line break-words text-meta leading-4 text-muted"
+                        />
+                      ) : null}
                     </div>
                   </div>
                 );
@@ -1054,7 +1118,10 @@ function DetailDrawer({
                           </span>
                         </div>
                         {event.message ? (
-                          <div className="mt-0.5 break-all text-meta leading-4 text-muted">{event.message}</div>
+                          <TaskMessage
+                            message={event.message}
+                            className="mt-0.5 block whitespace-pre-line break-words text-meta leading-4 text-muted"
+                          />
                         ) : null}
                       </div>
                     </div>
@@ -1081,9 +1148,15 @@ function DetailDrawer({
                       </span>
                       <span className="shrink-0 text-meta text-faint">{stateLabel(t, task.state)}</span>
                     </div>
-                    <div className="mt-1 flex items-center gap-2 text-meta text-faint">
-                      {clipText(t, task) ? <span className="tabular-nums">{clipText(t, task)}</span> : null}
-                      <span className="min-w-0 flex-1 truncate">{task.message || task.detail || stageLabel(t, task.stage)}</span>
+                    <div className="mt-1 flex items-start gap-2 text-meta text-faint">
+                      {clipText(t, task) ? <span className="shrink-0 tabular-nums">{clipText(t, task)}</span> : null}
+                      <span className="min-w-0 flex-1 whitespace-pre-line break-words text-muted">
+                        {task.message || task.detail ? (
+                          <TaskMessage message={task.message || task.detail} />
+                        ) : (
+                          stageLabel(t, task.stage)
+                        )}
+                      </span>
                       {task.percent > 0 ? <span className="shrink-0 tabular-nums">{task.percent}%</span> : null}
                     </div>
                   </div>
@@ -1338,46 +1411,67 @@ function EventSearchDialog({
               {t("tasks.eventSearchEmpty")}
             </div>
           ) : null}
-          {result?.hits.map((hit) => (
-            <div
-              key={hit.id}
-              className="flex items-start gap-3 border-b border-line px-3 py-2.5 last:border-b-0"
-            >
-              <div className="w-[86px] shrink-0 pt-0.5 font-mono text-meta tabular-nums text-faint">
-                {formatTime(hit.at)}
+          {result?.hits.map((hit) => {
+            const message = hit.message
+              ? formatTaskMessage(
+                  hit.message,
+                  taskMessageTranslator(t),
+                  i18n.resolvedLanguage ?? i18n.language,
+                )
+              : null;
+            return (
+              <div
+                key={hit.id}
+                className="flex items-start gap-3 border-b border-line px-3 py-2.5 last:border-b-0"
+              >
+                <div className="w-[86px] shrink-0 pt-0.5 font-mono text-meta tabular-nums text-faint">
+                  {formatTime(hit.at)}
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="flex min-w-0 items-center gap-2 text-caption">
+                    <span className="shrink-0 text-faint">{platformName(t, hit.platform)}</span>
+                    <span className="min-w-0 truncate font-medium text-ink" title={hitLabel(hit)}>
+                      {hitLabel(hit)}
+                    </span>
+                    <span className="shrink-0 text-meta text-faint">
+                      {stageLabel(t, hit.stage)} · {stateLabel(t, hit.state)}
+                      {hit.percent > 0 && hit.percent < 100 ? ` ${hit.percent}%` : ""}
+                    </span>
+                  </div>
+                  <div
+                    className="mt-0.5 whitespace-pre-line break-words text-caption leading-5 text-ink-soft"
+                    title={message?.text ?? undefined}
+                  >
+                    {message
+                      ? message.lines.map((line, index) => (
+                          <span
+                            key={index}
+                            className={cx("block", index > 0 && "mt-0.5 text-muted")}
+                          >
+                            {line}
+                          </span>
+                        ))
+                      : "—"}
+                  </div>
+                  <div className="mt-0.5 truncate font-mono text-meta text-faint">
+                    {hit.runId ?? hit.taskId}
+                  </div>
+                </div>
+                {hit.roomId && onOpenFiles ? (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => {
+                      onOpenChange(false);
+                      onOpenFiles(hit.roomId!);
+                    }}
+                  >
+                    {t("tasks.eventSearchFiles")}
+                  </Button>
+                ) : null}
               </div>
-              <div className="min-w-0 flex-1">
-                <div className="flex min-w-0 items-center gap-2 text-caption">
-                  <span className="shrink-0 text-faint">{platformName(t, hit.platform)}</span>
-                  <span className="min-w-0 truncate font-medium text-ink" title={hitLabel(hit)}>
-                    {hitLabel(hit)}
-                  </span>
-                  <span className="shrink-0 text-meta text-faint">
-                    {stageLabel(t, hit.stage)} · {stateLabel(t, hit.state)}
-                    {hit.percent > 0 && hit.percent < 100 ? ` ${hit.percent}%` : ""}
-                  </span>
-                </div>
-                <div className="mt-0.5 truncate text-caption text-ink-soft" title={hit.message ?? undefined}>
-                  {hit.message || "—"}
-                </div>
-                <div className="mt-0.5 truncate font-mono text-meta text-faint">
-                  {hit.runId ?? hit.taskId}
-                </div>
-              </div>
-              {hit.roomId && onOpenFiles ? (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => {
-                    onOpenChange(false);
-                    onOpenFiles(hit.roomId!);
-                  }}
-                >
-                  {t("tasks.eventSearchFiles")}
-                </Button>
-              ) : null}
-            </div>
-          ))}
+            );
+          })}
         </div>
       </DialogContent>
     </Dialog>

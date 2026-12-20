@@ -25,7 +25,6 @@ pub(super) struct SceneStartContext {
     pub room_epoch: u64,
     pub request_id: u64,
     pub scene_generation: u64,
-    pub title: Option<String>,
     pub scene_started_at: Option<i64>,
     pub scene_started_source: Option<&'static str>,
 }
@@ -39,7 +38,6 @@ pub(super) struct SceneStartRecord {
     pub old_session: Option<String>,
     pub latest_info: Option<Arc<RoomInfo>>,
     pub title: Option<String>,
-    pub title_checked: bool,
     pub retry_used: bool,
     pub retry_at: Option<Instant>,
     pub pending: bool,
@@ -117,6 +115,15 @@ impl SceneStarts {
         }
     }
 
+    /// 暂停后即便马上重开，也不复用旧请求。保留本场已用的标题补查和补试次数。
+    pub(super) fn invalidate_request(&self, room_id: &str) {
+        let mut inner = self.lock();
+        let request_id = self.next_id(&mut inner);
+        if let Some(record) = inner.records.get_mut(room_id) {
+            record.request_id = request_id;
+        }
+    }
+
     pub(super) fn remove_room(&self, room_id: &str) {
         self.lock().records.remove(room_id);
     }
@@ -158,15 +165,106 @@ pub(crate) enum SceneConfirmOutcome {
     Confirmed(evidence::SceneConfirmation),
 }
 
-pub(super) fn scene_keywords_active(room: &RoomRecord) -> bool {
-    let has_words = |value: Option<&str>| {
-        value.is_some_and(|text| {
-            text.split([',', '，'])
-                .map(str::trim)
-                .any(|word| !word.is_empty())
-        })
-    };
-    has_words(room.title_include.as_deref()) || has_words(room.title_exclude.as_deref())
+/// 统一自动开录标题门禁结果。
+pub(crate) enum AutoTitleResolution {
+    /// 可使用可信本场标题；None 表示无关键词或仅排除且已查空，按安全默认名开录。
+    Ready(Option<String>),
+    /// 关键词生效但本场标题仍未知，已补查或等待后续监控。
+    Waiting,
+    /// 房间/场次已变化、离线或已转交新场调度，本入口不再继续开录。
+    Aborted,
+}
+
+/// 标题补查凭据守卫：无论请求返回、提前退出还是任务被取消，都解除本场在途标记；
+/// 只有显式完成（有效标题/仍未知/普通失败）才登记为已结束。
+struct TitleRefetchGuard {
+    room_id: String,
+    permit: evidence::TitleRefetchPermit,
+    finished: bool,
+}
+
+impl TitleRefetchGuard {
+    fn new(room_id: &str, permit: evidence::TitleRefetchPermit) -> Self {
+        Self {
+            room_id: room_id.to_string(),
+            permit,
+            finished: false,
+        }
+    }
+
+    fn complete(mut self) {
+        evidence::complete_title_refetch(&self.room_id, self.permit);
+        self.finished = true;
+    }
+
+    fn abandon(mut self) {
+        evidence::block_title_refetch(&self.room_id, self.permit);
+        self.finished = true;
+    }
+}
+
+impl Drop for TitleRefetchGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            evidence::block_title_refetch(&self.room_id, self.permit);
+        }
+    }
+}
+
+enum TitleFetch {
+    Info(Arc<RoomInfo>, TitleRefetchGuard),
+    NotLive(TitleRefetchGuard),
+    Blocked(TitleRefetchGuard),
+    Failed(TitleRefetchGuard),
+    AlreadyChecked,
+}
+
+enum TitleRefreshOutcome {
+    Title { title: String, info: Arc<RoomInfo> },
+    Missing { info: Arc<RoomInfo> },
+    Offline,
+    NewScene,
+    Deferred,
+    Blocked,
+    Failed,
+    WriteFailed,
+    Stale,
+    AlreadyChecked,
+}
+
+fn title_words_present(value: Option<&str>) -> bool {
+    !crate::monitor::normalized_keywords(value).is_empty()
+}
+
+pub(crate) fn scene_keywords_active(room: &RoomRecord) -> bool {
+    title_words_present(room.title_include.as_deref())
+        || title_words_present(room.title_exclude.as_deref())
+}
+
+/// 无可信本场标题时是否允许自动尝试开录：
+/// 无关键词直接允许；只设排除词须等本场一次补查结束（明确单房查空也算结束）；
+/// 设了有效包含词时缺失标题一律不允许。
+pub(crate) fn title_allows_missing(room: &RoomRecord) -> bool {
+    let include_active = title_words_present(room.title_include.as_deref());
+    let exclude_active = title_words_present(room.title_exclude.as_deref());
+    if !include_active && !exclude_active {
+        return true;
+    }
+    if include_active {
+        return false;
+    }
+    evidence::title_refetch_completed(&room.id)
+}
+
+fn title_fetch_blocked(err: &crate::platform::PlatformError) -> bool {
+    err.is_proxy_blocked()
+        || err.prevents_alternate()
+        || matches!(
+            err,
+            crate::platform::PlatformError::Unsupported(_)
+                | crate::platform::PlatformError::RoomNotFound(_)
+                | crate::platform::PlatformError::StreamNotReady(_)
+        )
 }
 
 fn scene_error_is_stream_not_ready(err: &AppError) -> bool {
@@ -271,7 +369,6 @@ impl Recorder {
                 old_session,
                 latest_info: Some(Arc::new(info.clone())),
                 title,
-                title_checked: false,
                 retry_used: false,
                 retry_at: None,
                 pending: true,
@@ -377,9 +474,312 @@ impl Recorder {
         record.latest_info = Some(Arc::new(info.clone()));
         if let Some(title) = crate::scene::usable_title(info) {
             record.title = Some(title);
-            record.title_checked = true;
         }
         true
+    }
+
+    fn auto_title_aborted(&self, room_id: &str, epoch: u64, scene_generation: u64) -> bool {
+        self.is_shutting_down()
+            || crate::monitor::room_epoch(room_id) != epoch
+            || self.room_removed(room_id)
+            || evidence::scene_generation(room_id) != scene_generation
+    }
+
+    /// 统一的一次标题补查：先占用当前房间场次的唯一名额，再走同房新鲜单查。
+    /// 占用来回由守卫收尾，取消/提前返回也不会留下永久在途。
+    async fn fetch_scene_title_once(&self, broker: &StreamBroker, room: &RoomRecord) -> TitleFetch {
+        let Some(permit) = evidence::begin_title_refetch(&room.id) else {
+            return TitleFetch::AlreadyChecked;
+        };
+        let guard = TitleRefetchGuard::new(&room.id, permit);
+        #[cfg(test)]
+        {
+            let injected = {
+                let mut guard = self
+                    .title_fetch_override
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.as_mut().map(|queue| {
+                    queue.pop_front().unwrap_or_else(|| {
+                        Err(crate::platform::PlatformError::Network(
+                            "unexpected title refresh".into(),
+                        ))
+                    })
+                })
+            };
+            if let Some(result) = injected {
+                self.title_fetch_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return self.map_title_fetch(&room.id, guard, result);
+            }
+        }
+        let reference = crate::monitor::room_ref(room);
+        let result = crate::proxy::notice::with_rooms(
+            vec![room.id.clone()],
+            broker.room_info_fresh(&reference),
+        )
+        .await;
+        self.map_title_fetch(&room.id, guard, result)
+    }
+
+    fn map_title_fetch(
+        &self,
+        room_id: &str,
+        guard: TitleRefetchGuard,
+        result: Result<Arc<RoomInfo>, crate::platform::PlatformError>,
+    ) -> TitleFetch {
+        match result {
+            Ok(info) => TitleFetch::Info(info, guard),
+            Err(crate::platform::PlatformError::NotLive) => TitleFetch::NotLive(guard),
+            Err(err) if title_fetch_blocked(&err) => {
+                tracing::warn!(%err, room_id, "标题补查受访问限制，保留原有限制等待恢复");
+                TitleFetch::Blocked(guard)
+            }
+            Err(err) => {
+                tracing::warn!(%err, room_id, "标题补查普通失败，等待后续监控");
+                TitleFetch::Failed(guard)
+            }
+        }
+    }
+
+    fn apply_scene_title_fetch(
+        self: &Arc<Self>,
+        app: Option<&AppHandle>,
+        broker: &StreamBroker,
+        room: &RoomRecord,
+        epoch: u64,
+        scene_generation: u64,
+        fetched: TitleFetch,
+    ) -> TitleRefreshOutcome {
+        if self.auto_title_aborted(&room.id, epoch, scene_generation) {
+            return TitleRefreshOutcome::Stale;
+        }
+        let (info, guard) = match fetched {
+            TitleFetch::AlreadyChecked => return TitleRefreshOutcome::AlreadyChecked,
+            TitleFetch::NotLive(guard) => {
+                guard.abandon();
+                let _ = evidence::observe_parts(&room.id, 0, false, None);
+                return TitleRefreshOutcome::Offline;
+            }
+            TitleFetch::Blocked(guard) => {
+                guard.abandon();
+                return TitleRefreshOutcome::Blocked;
+            }
+            TitleFetch::Failed(guard) => {
+                if evidence::has_pending_scene(&room.id) {
+                    guard.abandon();
+                    return TitleRefreshOutcome::Deferred;
+                }
+                if !evidence::live_judgment_usable(&room.id) {
+                    guard.abandon();
+                    return TitleRefreshOutcome::Offline;
+                }
+                match self.db.get_room(&room.id) {
+                    Ok(Some(current)) if current.removed_at.is_some() => {
+                        guard.abandon();
+                        return TitleRefreshOutcome::Stale;
+                    }
+                    Ok(Some(current)) if current.is_live => {
+                        guard.complete();
+                        return TitleRefreshOutcome::Failed;
+                    }
+                    Ok(Some(_)) => {
+                        guard.abandon();
+                        return TitleRefreshOutcome::Offline;
+                    }
+                    Ok(None) => {
+                        guard.abandon();
+                        return TitleRefreshOutcome::Stale;
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, room_id = %room.id, "标题补查失败后读取房间失败，保留待核实状态");
+                        guard.abandon();
+                        return TitleRefreshOutcome::WriteFailed;
+                    }
+                }
+            }
+            TitleFetch::Info(info, guard) => (info, guard),
+        };
+        if !evidence::matches_room(room, &info) {
+            guard.abandon();
+            return TitleRefreshOutcome::Stale;
+        }
+        let before = crate::monitor::TitleVisibility::capture(self, room);
+        let verdict = evidence::observe(room, &info);
+        if verdict == evidence::Verdict::Stale {
+            guard.abandon();
+            return TitleRefreshOutcome::Stale;
+        }
+        let current = match crate::monitor::commit_refreshed_observation(
+            room, &info, &self.db, epoch,
+        ) {
+            Ok(Some(current)) => current,
+            Ok(None) => {
+                evidence::block_title_refetch_for_generation(&room.id, guard.permit.generation());
+                guard.abandon();
+                return TitleRefreshOutcome::Stale;
+            }
+            Err(err) => {
+                tracing::warn!(%err, room_id = %room.id, "标题补查结果写库失败，保留待核实状态");
+                evidence::block_title_refetch_for_generation(&room.id, guard.permit.generation());
+                guard.abandon();
+                return TitleRefreshOutcome::WriteFailed;
+            }
+        };
+        if !info.is_live {
+            guard.abandon();
+            return TitleRefreshOutcome::Offline;
+        }
+        if evidence::has_pending_scene(&room.id) {
+            match self.confirm_pending_scene(broker, &current, &info) {
+                SceneConfirmOutcome::Confirmed(_) => {
+                    if let Some(app) = app {
+                        self.wake_scene_start(app, &room.id);
+                    }
+                    guard.abandon();
+                    return TitleRefreshOutcome::NewScene;
+                }
+                SceneConfirmOutcome::Deferred => {
+                    guard.abandon();
+                    return TitleRefreshOutcome::Deferred;
+                }
+                SceneConfirmOutcome::NotPending => {}
+            }
+        }
+        match crate::scene::usable_title(&info) {
+            Some(title) => {
+                self.clear_scene_title_waiting(None, &room.id);
+                guard.complete();
+                if let Some(app) = app {
+                    before.notify_if_changed(app, self, &current, false);
+                }
+                TitleRefreshOutcome::Title { title, info }
+            }
+            None => {
+                guard.complete();
+                TitleRefreshOutcome::Missing { info }
+            }
+        }
+    }
+
+    /// 自动开录前的统一标题门禁：只用已确认本场的可信标题；关键词生效且缺失时
+    /// 每房间场次最多主动补查一次，仍未得到则等待后续正常监控；仅排除且补查已结束
+    /// （含明确单查空、普通失败）可按缺失放行，访问受限/在途不得抢跑。
+    pub(crate) async fn resolve_auto_start_title(
+        self: &Arc<Self>,
+        app: Option<&AppHandle>,
+        broker: &StreamBroker,
+        room: &RoomRecord,
+        epoch: u64,
+        scene_generation: u64,
+    ) -> AutoTitleResolution {
+        if self.auto_title_aborted(&room.id, epoch, scene_generation)
+            || evidence::has_pending_scene(&room.id)
+        {
+            return AutoTitleResolution::Aborted;
+        }
+        let current = match self.db.get_room(&room.id) {
+            Ok(Some(current)) if current.removed_at.is_none() => current,
+            _ => return AutoTitleResolution::Aborted,
+        };
+        if let Some(title) = evidence::committed_title(&room.id) {
+            self.clear_scene_title_waiting(app, &room.id);
+            return AutoTitleResolution::Ready(Some(title));
+        }
+        if !scene_keywords_active(&current) {
+            return AutoTitleResolution::Ready(None);
+        }
+        if title_allows_missing(&current) {
+            self.clear_scene_title_waiting(app, &room.id);
+            return AutoTitleResolution::Ready(None);
+        }
+        if evidence::title_refetch_in_flight(&room.id) || evidence::title_refetch_claimed(&room.id)
+        {
+            self.report_scene_title_waiting(app, &current);
+            return AutoTitleResolution::Waiting;
+        }
+        let fetched = self.fetch_scene_title_once(broker, &current).await;
+        if self.auto_title_aborted(&room.id, epoch, scene_generation) {
+            return AutoTitleResolution::Aborted;
+        }
+        let _commit = self.room_commit(&room.id).await;
+        match self.apply_scene_title_fetch(app, broker, &current, epoch, scene_generation, fetched)
+        {
+            TitleRefreshOutcome::Title { title, .. } => {
+                if self.auto_title_aborted(&room.id, epoch, scene_generation)
+                    || evidence::has_pending_scene(&room.id)
+                {
+                    return AutoTitleResolution::Aborted;
+                }
+                AutoTitleResolution::Ready(Some(title))
+            }
+            TitleRefreshOutcome::Missing { .. } | TitleRefreshOutcome::Failed => {
+                if self.auto_title_aborted(&room.id, epoch, scene_generation)
+                    || evidence::has_pending_scene(&room.id)
+                {
+                    return AutoTitleResolution::Aborted;
+                }
+                let latest = match self.db.get_room(&room.id) {
+                    Ok(Some(latest)) if latest.removed_at.is_none() => latest,
+                    _ => return AutoTitleResolution::Aborted,
+                };
+                if title_allows_missing(&latest) {
+                    if !evidence::live_judgment_usable(&room.id) {
+                        self.freeze_scene_start_for_offline(&room.id);
+                        return AutoTitleResolution::Aborted;
+                    }
+                    self.clear_scene_title_waiting(app, &room.id);
+                    AutoTitleResolution::Ready(None)
+                } else {
+                    self.report_scene_title_waiting(app, &latest);
+                    AutoTitleResolution::Waiting
+                }
+            }
+            TitleRefreshOutcome::Blocked => AutoTitleResolution::Waiting,
+            TitleRefreshOutcome::WriteFailed => {
+                self.report_scene_title_waiting(app, &current);
+                AutoTitleResolution::Waiting
+            }
+            TitleRefreshOutcome::Offline => {
+                self.freeze_scene_start_for_offline(&room.id);
+                AutoTitleResolution::Aborted
+            }
+            TitleRefreshOutcome::AlreadyChecked => {
+                if self.auto_title_aborted(&room.id, epoch, scene_generation)
+                    || evidence::has_pending_scene(&room.id)
+                {
+                    return AutoTitleResolution::Aborted;
+                }
+                let latest = match self.db.get_room(&room.id) {
+                    Ok(Some(latest)) if latest.removed_at.is_none() => latest,
+                    _ => return AutoTitleResolution::Aborted,
+                };
+                if let Some(title) = evidence::committed_title(&room.id) {
+                    self.clear_scene_title_waiting(app, &room.id);
+                    AutoTitleResolution::Ready(Some(title))
+                } else if !scene_keywords_active(&latest) || title_allows_missing(&latest) {
+                    self.clear_scene_title_waiting(app, &room.id);
+                    AutoTitleResolution::Ready(None)
+                } else {
+                    self.report_scene_title_waiting(app, &latest);
+                    AutoTitleResolution::Waiting
+                }
+            }
+            TitleRefreshOutcome::NewScene
+            | TitleRefreshOutcome::Deferred
+            | TitleRefreshOutcome::Stale => AutoTitleResolution::Aborted,
+        }
+    }
+
+    /// 同步已确认场次的标题到对应的新场待启动记录。
+    pub(crate) fn note_scene_title(&self, room_id: &str, title: &str) {
+        let generation = evidence::scene_generation(room_id);
+        let mut inner = self.scene_starts.lock();
+        if let Some(record) = inner.records.get_mut(room_id) {
+            if record.scene_generation == generation {
+                record.title = Some(title.to_string());
+            }
+        }
     }
 
     pub(crate) fn scene_start_tracked(&self, room_id: &str) -> bool {
@@ -393,25 +793,6 @@ impl Recorder {
             }
             None => false,
         }
-    }
-
-    /// 当前已确认新场的开播时间依据（可能为 None），供手停抑制绑定对应场次。
-    pub(crate) fn scene_start_marker(&self, room_id: &str) -> Option<Option<i64>> {
-        let generation = evidence::scene_generation(room_id);
-        let inner = self.scene_starts.lock();
-        inner.records.get(room_id).and_then(|record| {
-            (record.scene_generation == generation).then_some(record.scene_started_at)
-        })
-    }
-
-    /// 当前已确认新场仍在等待可信标题（不能拿库中回填旧标题替代）。
-    pub(crate) fn scene_title_missing(&self, room_id: &str) -> bool {
-        let generation = evidence::scene_generation(room_id);
-        let inner = self.scene_starts.lock();
-        inner
-            .records
-            .get(room_id)
-            .is_some_and(|record| record.scene_generation == generation && record.title.is_none())
     }
 
     /// 同场监控条件满足时重新激活（保留标题补查/5秒补试已用标记）。
@@ -441,6 +822,28 @@ impl Recorder {
                 .any(|text| msg == text || *msg == crate::i18n::translate_to_english(text))
         }) {
             errors.remove(room_id);
+        }
+    }
+
+    /// 本场拿到可信标题或不再需要标题后，只清除“等待确认本场标题”提示。
+    pub(crate) fn clear_scene_title_waiting(&self, app: Option<&AppHandle>, room_id: &str) {
+        let removed = {
+            let mut errors = self.errors.lock().expect("错误状态被污染");
+            if errors.get(room_id).is_some_and(|msg| {
+                msg == WAITING_TITLE
+                    || msg == &crate::i18n::translate_to_english(WAITING_TITLE)
+                    || msg == &crate::i18n::translate(WAITING_TITLE)
+            }) {
+                errors.remove(room_id);
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            if let Some(app) = app {
+                self.broadcast_room(app, room_id);
+            }
         }
     }
 
@@ -524,13 +927,27 @@ impl Recorder {
     }
 
     fn report_scene_waiting(&self, app: &AppHandle, room: &RoomRecord, message: &str) {
+        self.report_scene_waiting_to(Some(app), room, message);
+    }
+
+    fn report_scene_waiting_to(&self, app: Option<&AppHandle>, room: &RoomRecord, message: &str) {
+        if message == WAITING_TITLE && self.last_error(&room.id).is_some() {
+            // 独立标题状态由 RoomView 显示，不覆盖磁盘、网络、权限等错误。
+            return;
+        }
         let message = crate::i18n::translate(message);
         if self.last_error(&room.id).as_deref() == Some(message.as_str()) {
             return;
         }
         tracing::info!(platform = %room.platform, message, "新场自动开录等待");
         self.set_error(&room.id, message);
-        self.broadcast_room(app, &room.id);
+        if let Some(app) = app {
+            self.broadcast_room(app, &room.id);
+        }
+    }
+
+    pub(crate) fn report_scene_title_waiting(&self, app: Option<&AppHandle>, room: &RoomRecord) {
+        self.report_scene_waiting_to(app, room, WAITING_TITLE);
     }
 
     fn report_scene_start_error(&self, app: &AppHandle, room: &RoomRecord, err: &AppError) {
@@ -617,6 +1034,7 @@ impl Recorder {
         force_clear: bool,
     ) {
         let keep_for_title = !force_clear
+            && !title_allows_missing(room)
             && scene_keywords_active(room)
             && self
                 .scene_starts
@@ -627,7 +1045,6 @@ impl Recorder {
             let _ = self.scene_starts.update_if(room_id, request_id, |record| {
                 record.pending = false;
                 record.retry_at = None;
-                record.title_checked = true;
             });
         } else {
             self.scene_starts.remove_request(room_id, request_id);
@@ -759,7 +1176,17 @@ impl Recorder {
             return;
         };
         let request_id = record.request_id;
-        if record.title.is_none() {
+        if let Some(title) = evidence::committed_title(room_id) {
+            if record.title.as_deref() != Some(title.as_str()) {
+                if let Some(updated) = self.scene_starts.update_if(room_id, request_id, |record| {
+                    if record.title.as_deref() != Some(title.as_str()) {
+                        record.title = Some(title.clone());
+                    }
+                }) {
+                    record = updated;
+                }
+            }
+        } else if record.title.is_none() {
             if let Some(title) = record
                 .latest_info
                 .as_ref()
@@ -774,33 +1201,18 @@ impl Recorder {
                 }
             }
         }
-        if scene_keywords_active(&room) && record.title.is_none() {
-            if record.title_checked {
+        if scene_keywords_active(&room) && record.title.is_none() && !title_allows_missing(&room) {
+            if evidence::title_refetch_claimed(room_id) {
                 self.report_scene_waiting(app, &room, WAITING_TITLE);
                 return;
             }
-            if self
-                .scene_starts
-                .update_if(room_id, request_id, |record| {
-                    record.title_checked = true;
-                    record.retry_at = None;
-                })
-                .is_none()
-            {
-                return;
-            }
             let broker = app.state::<crate::state::AppState>().broker.clone();
-            let reference = crate::monitor::room_ref(&room);
-            let fetched = crate::proxy::notice::with_rooms(
-                vec![room_id.to_string()],
-                broker.room_info_fresh(&reference),
-            )
-            .await;
+            let fetched = self.fetch_scene_title_once(&broker, &room).await;
             if self.is_shutting_down()
                 || crate::monitor::room_epoch(room_id) != epoch
                 || self.room_removed(room_id)
             {
-                self.scene_starts.remove_request(room_id, record.request_id);
+                self.scene_starts.remove_request(room_id, request_id);
                 return;
             }
             let Some(current_record) = self.scene_starts.snapshot(room_id) else {
@@ -813,95 +1225,79 @@ impl Recorder {
                 return;
             }
             match fetched {
-                Ok(info) => {
-                    if !crate::monitor::evidence::matches_room(&room, &info) {
-                        return;
+                TitleFetch::AlreadyChecked => {
+                    if let Some(title) = evidence::committed_title(room_id).or(current_record.title)
+                    {
+                        let _ = self.scene_starts.update_if(room_id, request_id, |record| {
+                            record.title = Some(title.clone());
+                        });
+                    } else {
+                        self.report_scene_waiting(app, &room, WAITING_TITLE);
                     }
-                    let verdict = evidence::observe(&room, &info);
-                    if verdict == evidence::Verdict::Stale {
-                        return;
-                    }
-                    match crate::monitor::commit_refreshed_observation(
-                        &room, &info, &self.db, epoch,
+                    return;
+                }
+                fetched => {
+                    let _commit = self.room_commit(&room.id).await;
+                    match self.apply_scene_title_fetch(
+                        Some(app),
+                        &broker,
+                        &room,
+                        epoch,
+                        generation,
+                        fetched,
                     ) {
-                        Ok(Some(current)) => {
-                            if !info.is_live {
-                                self.freeze_scene_start_for_offline(room_id);
+                        TitleRefreshOutcome::Title { title, info } => {
+                            let Some(updated) =
+                                self.scene_starts.update_if(room_id, request_id, |record| {
+                                    record.latest_info = Some(info);
+                                    record.title = Some(title);
+                                })
+                            else {
                                 return;
-                            }
-                            if evidence::has_pending_scene(room_id) {
-                                match self.confirm_pending_scene_inner(
-                                    &broker, &current, &info, false, true,
-                                ) {
-                                    SceneConfirmOutcome::Confirmed(_) => {
-                                        self.wake_scene_start(app, room_id);
-                                        return;
-                                    }
-                                    SceneConfirmOutcome::Deferred => return,
-                                    SceneConfirmOutcome::NotPending => {}
-                                }
-                            }
-                            let usable_title = crate::scene::usable_title(&info);
-                            if let Some(title) = usable_title.as_deref() {
-                                evidence::note_scene_title(room_id, title);
-                                if self.last_error(room_id).as_deref()
-                                    == Some(crate::i18n::translate(WAITING_TITLE).as_str())
-                                {
-                                    self.clear_error(room_id);
-                                    self.broadcast_room(app, room_id);
-                                }
-                            }
-                            if self
+                            };
+                            record = updated;
+                        }
+                        TitleRefreshOutcome::Missing { info } => {
+                            let _ = self.scene_starts.update_if(room_id, request_id, |record| {
+                                record.latest_info = Some(info);
+                            });
+                        }
+                        TitleRefreshOutcome::Failed => {}
+                        TitleRefreshOutcome::Blocked => {
+                            // 只撤销本次请求，不能把并发确认的新场请求一起取消。
+                            let cancelled = self
                                 .scene_starts
                                 .update_if(room_id, request_id, |record| {
-                                    record.latest_info = Some(Arc::clone(&info));
-                                    if let Some(title) = usable_title {
-                                        record.title = Some(title);
-                                        record.title_checked = true;
+                                    record.pending = false;
+                                    if record.retry_at.take().is_some() {
+                                        record.retry_used = true;
                                     }
                                 })
-                                .is_none()
-                            {
-                                return;
+                                .is_some();
+                            if cancelled {
+                                self.clear_scene_waiting(room_id);
                             }
-                            if scene_keywords_active(&current)
-                                && self
-                                    .scene_starts
-                                    .snapshot(room_id)
-                                    .is_none_or(|record| record.title.is_none())
-                            {
-                                self.report_scene_waiting(app, &current, WAITING_TITLE);
-                                return;
-                            }
-                        }
-                        Ok(None) => {
-                            self.scene_starts.remove_request(room_id, record.request_id);
                             return;
                         }
-                        Err(err) => {
-                            // 写库失败保留待核实证据，下一次有效监控确认可恢复。
-                            tracing::warn!(%err, room_id, "新场标题补查结果写库失败，保留待核实状态");
+                        TitleRefreshOutcome::WriteFailed => {
+                            self.report_scene_waiting(app, &room, WAITING_TITLE);
+                            return;
+                        }
+                        TitleRefreshOutcome::Offline => {
+                            self.freeze_scene_start_for_offline(room_id);
+                            return;
+                        }
+                        TitleRefreshOutcome::NewScene => return,
+                        TitleRefreshOutcome::Deferred => return,
+                        TitleRefreshOutcome::Stale => {
+                            self.scene_starts.remove_request(room_id, request_id);
+                            return;
+                        }
+                        TitleRefreshOutcome::AlreadyChecked => {
+                            self.report_scene_waiting(app, &room, WAITING_TITLE);
                             return;
                         }
                     }
-                }
-                Err(crate::platform::PlatformError::NotLive) => {
-                    let _ = evidence::observe_parts(room_id, 0, false, None);
-                    self.freeze_scene_start_for_offline(room_id);
-                    return;
-                }
-                Err(crate::platform::PlatformError::Throttled { .. }) => {
-                    self.cancel_scene_start(room_id);
-                    return;
-                }
-                Err(crate::platform::PlatformError::Proxy(_)) => {
-                    self.report_scene_waiting(app, &room, WAITING_TITLE);
-                    return;
-                }
-                Err(err) => {
-                    tracing::warn!(%err, room_id, "新场标题补查失败，等待后续监控");
-                    self.report_scene_waiting(app, &room, WAITING_TITLE);
-                    return;
                 }
             }
         }
@@ -955,7 +1351,19 @@ impl Recorder {
         {
             return;
         }
-        let title_for_rules = record.title.clone().unwrap_or_default();
+        let trusted_title = evidence::committed_title(room_id).or_else(|| record.title.clone());
+        let title_for_rules = match trusted_title {
+            Some(title) => title,
+            None if title_allows_missing(&room) => {
+                self.clear_scene_title_waiting(Some(app), room_id);
+                String::new()
+            }
+            None if scene_keywords_active(&room) => {
+                self.report_scene_waiting(app, &room, WAITING_TITLE);
+                return;
+            }
+            None => String::new(),
+        };
         if !crate::monitor::auto_record_allowed(&room, &title_for_rules) {
             self.clear_scene_waiting(room_id);
             self.finish_scene_failure_state(room_id, request_id, &room, true);
@@ -966,13 +1374,16 @@ impl Recorder {
             room_epoch: record.room_epoch,
             request_id: record.request_id,
             scene_generation: record.scene_generation,
-            title: record.title.clone(),
             scene_started_at: record.scene_started_at,
             scene_started_source: record.scene_started_source,
         };
         let broker = app.state::<crate::state::AppState>().broker.clone();
+        let guard = AutoStartGuard {
+            room_epoch: ctx.room_epoch,
+            scene_generation: ctx.scene_generation,
+        };
         let outcome = self
-            .start_inner(app, &broker, &room, true, true, None, Some(ctx))
+            .start_inner(app, &broker, &room, Some(&guard), Some(ctx))
             .await;
         match outcome {
             Ok(_) => {
@@ -1045,7 +1456,6 @@ mod tests {
             old_session: Some("before".into()),
             latest_info: None,
             title: None,
-            title_checked: false,
             retry_used: false,
             retry_at: None,
             pending: true,
@@ -1092,6 +1502,8 @@ mod tests {
     #[test]
     fn new_observation_updates_title_without_resetting_retry_or_title_once() {
         let rec = test_recorder("scene-start-state");
+        evidence::forget("scene-room");
+        assert!(evidence::claim_title_refetch("scene-room"));
         let due = Instant::now() + Duration::from_secs(5);
         rec.scene_starts.insert_record(
             "scene-room",
@@ -1103,7 +1515,6 @@ mod tests {
                 old_session: Some("old-session".into()),
                 latest_info: None,
                 title: Some("决赛下半场".into()),
-                title_checked: true,
                 retry_used: true,
                 retry_at: Some(due),
                 pending: true,
@@ -1114,7 +1525,11 @@ mod tests {
         assert!(rec.note_scene_live_observation("scene-room", &live_info("决赛下半场", Some(200))));
         let snapshot = rec.scene_starts.snapshot("scene-room").expect("记录");
         assert_eq!(snapshot.title.as_deref(), Some("决赛下半场"));
-        assert!(snapshot.title_checked, "同场观测不能重开标题补查");
+        assert!(
+            evidence::title_refetch_claimed("scene-room"),
+            "同场观测不能重开标题补查"
+        );
+        assert!(!evidence::claim_title_refetch("scene-room"));
         assert!(snapshot.retry_used, "同场观测不能重置一次 5 秒补试");
         assert_eq!(snapshot.retry_at, Some(due), "新观测不重置补试定时器");
         rec.set_error("scene-room", WAITING_ADDRESS);
@@ -1131,6 +1546,7 @@ mod tests {
         assert!(frozen.retry_at.is_none());
         assert!(frozen.retry_used);
         rec.clear_scene_state("scene-room");
+        evidence::forget("scene-room");
     }
 
     #[test]
@@ -1174,5 +1590,678 @@ mod tests {
         rec.finish_scene_failure_state("sr", record.request_id, &room, false);
         assert!(rec.scene_starts.snapshot("sr").is_none());
         evidence::forget("sr");
+    }
+
+    fn title_room(
+        rec: &Recorder,
+        id: &str,
+        title: &str,
+        include: Option<&str>,
+        exclude: Option<&str>,
+    ) -> RoomRecord {
+        let sql = |value: Option<&str>| {
+            value
+                .map(|text| format!("'{text}'"))
+                .unwrap_or_else(|| "NULL".into())
+        };
+        rec.db
+            .exec_batch_for_test(&format!(
+                "INSERT INTO room(id,platform,room_key,canonical_url,title,host_name,is_live,\
+                 started_at,auto_record,title_include,title_exclude,created_at,updated_at) \
+                 VALUES('{id}','bilibili','1','https://live.bilibili.com/1','{title}','主播',1,100,1,\
+                 {},{},1,1);",
+                sql(include),
+                sql(exclude)
+            ))
+            .unwrap();
+        rec.db.get_room(id).unwrap().unwrap()
+    }
+
+    fn title_info(title: &str, started_at: Option<i64>, from_response: bool) -> Arc<RoomInfo> {
+        let mut info = live_info(title, started_at);
+        crate::scene::mark_title_from_response(&mut info.extra, from_response);
+        Arc::new(info)
+    }
+
+    fn inject_title_fetch(
+        rec: &Recorder,
+        results: Vec<Result<Arc<RoomInfo>, crate::platform::PlatformError>>,
+    ) {
+        *rec.title_fetch_override
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(results.into_iter().collect());
+        rec.title_fetch_calls
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn title_fetch_calls(rec: &Recorder) -> usize {
+        rec.title_fetch_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn auto_title_gate_rejects_old_db_title_for_include_and_exclude() {
+        let cases = [
+            ("title-backfill-include", "决赛", false, Some("决赛"), None),
+            ("title-placeholder-include", "-", true, Some("决赛"), None),
+            ("title-empty-include", "", true, Some("决赛"), None),
+            ("title-backfill-exclude", "决赛", false, None, Some("重播")),
+            ("title-placeholder-exclude", "-", true, None, Some("重播")),
+            ("title-empty-exclude", "", true, None, Some("重播")),
+        ];
+        let broker = StreamBroker::new();
+        for (id, incoming, from_response, include, exclude) in cases {
+            let rec = Arc::new(test_recorder(id));
+            evidence::forget(id);
+            let room = title_room(&rec, id, "决赛", include, exclude);
+            inject_title_fetch(
+                &rec,
+                vec![Ok(title_info(incoming, Some(100), from_response))],
+            );
+            let epoch = crate::monitor::room_epoch(id);
+            let generation = evidence::scene_generation(id);
+            let first = rec
+                .resolve_auto_start_title(None, &broker, &room, epoch, generation)
+                .await;
+            assert_eq!(title_fetch_calls(&rec), 1, "{id}: 应主动补查一次");
+            assert_eq!(evidence::committed_title(id), None);
+            assert!(!rec.scene_start_tracked(id), "{id}: 同场补标题不得登记新场");
+            assert_eq!(evidence::scene_generation(id), 0);
+            assert!(!evidence::title_refetch_in_flight(id));
+            assert!(evidence::title_refetch_completed(id));
+            assert_eq!(title_allows_missing(&room), include.is_none());
+            if include.is_some() {
+                assert!(
+                    matches!(first, AutoTitleResolution::Waiting),
+                    "{id}: 有包含词时缺失/占位/回填旧标题必须等待本场可信标题"
+                );
+                assert_eq!(rec.last_error(id).as_deref(), Some(WAITING_TITLE));
+                let second = rec
+                    .resolve_auto_start_title(None, &broker, &room, epoch, generation)
+                    .await;
+                assert!(matches!(second, AutoTitleResolution::Waiting));
+                assert_eq!(title_fetch_calls(&rec), 1, "{id}: 同场不能重复主动补查");
+                let gate = rec.room_start_gate(id);
+                let removed = gate
+                    .removed_generation
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                let err = rec
+                    .check_room_start_with_title(id, &gate, removed, true, Some(""))
+                    .expect_err("包含词生效且缺标题必须等待");
+                assert!(matches!(
+                    err,
+                    AppError::StartDeferred(ref message) if message == WAITING_TITLE
+                ));
+                assert!(!start_failure_is_counted(&err));
+            } else {
+                assert!(
+                    matches!(first, AutoTitleResolution::Ready(None)),
+                    "{id}: 仅排除词且补查已结束仍未知时允许尝试开录，不能凭旧标题等待"
+                );
+                assert!(title_allows_missing(&room));
+                assert_ne!(rec.last_error(id).as_deref(), Some(WAITING_TITLE));
+                let second = rec
+                    .resolve_auto_start_title(None, &broker, &room, epoch, generation)
+                    .await;
+                assert!(matches!(second, AutoTitleResolution::Ready(None)));
+                assert_eq!(title_fetch_calls(&rec), 1, "{id}: 同场不能重复主动补查");
+                let gate = rec.room_start_gate(id);
+                let removed = gate
+                    .removed_generation
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                assert!(
+                    rec.check_room_start_with_title(id, &gate, removed, true, Some(""))
+                        .is_ok(),
+                    "{id}: 统一门禁按仅排除且已结束放行，不再误拦空标题"
+                );
+            }
+            evidence::forget(id);
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_title_gate_accepts_fresh_title_same_as_db_and_enforces_rules() {
+        let broker = StreamBroker::new();
+        let id = "title-fresh-same-text";
+        let rec = Arc::new(test_recorder(id));
+        evidence::forget(id);
+        let room = title_room(&rec, id, "决赛", Some("决赛"), None);
+        inject_title_fetch(&rec, vec![Ok(title_info("决赛", Some(100), true))]);
+        let resolution = rec
+            .resolve_auto_start_title(
+                None,
+                &broker,
+                &room,
+                crate::monitor::room_epoch(id),
+                evidence::scene_generation(id),
+            )
+            .await;
+        match resolution {
+            AutoTitleResolution::Ready(Some(title)) => assert_eq!(title, "决赛"),
+            _ => panic!("本次响应带回的同名标题应视为可信"),
+        }
+        assert_eq!(title_fetch_calls(&rec), 1);
+        assert_eq!(evidence::committed_title(id).as_deref(), Some("决赛"));
+        let gate = rec.room_start_gate(id);
+        let removed = gate
+            .removed_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert!(rec
+            .check_room_start_with_title(id, &gate, removed, true, Some("决赛"))
+            .is_ok());
+        assert!(!rec.scene_start_tracked(id));
+        evidence::forget(id);
+
+        // 仅排除“重播”：本次真实标题命中排除词时不得开录；包含词命中才放行。
+        let id = "title-exclude-fresh";
+        let rec = Arc::new(test_recorder(id));
+        evidence::forget(id);
+        let room = title_room(&rec, id, "决赛重播", None, Some("重播"));
+        assert!(rec.view_for_room(room.clone()).title_missing);
+        let before = crate::monitor::TitleVisibility::capture(&rec, &room);
+        inject_title_fetch(&rec, vec![Ok(title_info("决赛重播", Some(100), true))]);
+        let resolution = rec
+            .resolve_auto_start_title(
+                None,
+                &broker,
+                &room,
+                crate::monitor::room_epoch(id),
+                evidence::scene_generation(id),
+            )
+            .await;
+        assert!(matches!(
+            resolution,
+            AutoTitleResolution::Ready(Some(ref title)) if title == "决赛重播"
+        ));
+        assert_eq!(evidence::committed_title(id).as_deref(), Some("决赛重播"));
+        let after = rec.room_view(id).unwrap();
+        assert!(!after.title_missing);
+        assert_eq!(after.title_state.as_deref(), Some("excluded"));
+        assert_ne!(
+            before,
+            crate::monitor::TitleVisibility::capture(&rec, &after.room)
+        );
+        let gate = rec.room_start_gate(id);
+        let removed = gate
+            .removed_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let err = rec
+            .check_room_start_with_title(id, &gate, removed, true, Some("决赛重播"))
+            .expect_err("排除词命中必须跳过");
+        assert!(matches!(
+            err,
+            AppError::User(ref message) if message == "直播标题不符合自动录制规则"
+        ));
+        assert!(!start_failure_is_counted(&err));
+        assert!(rec
+            .check_room_start_with_title(id, &gate, removed, true, Some("决赛下半场"))
+            .is_ok());
+        evidence::forget(id);
+
+        let id = "title-include-fresh";
+        let rec = Arc::new(test_recorder(id));
+        evidence::forget(id);
+        let room = title_room(&rec, id, "决赛", Some("决赛"), None);
+        inject_title_fetch(&rec, vec![Ok(title_info("决赛下半场", Some(100), true))]);
+        let resolution = rec
+            .resolve_auto_start_title(
+                None,
+                &broker,
+                &room,
+                crate::monitor::room_epoch(id),
+                evidence::scene_generation(id),
+            )
+            .await;
+        assert!(matches!(
+            resolution,
+            AutoTitleResolution::Ready(Some(ref title)) if title == "决赛下半场"
+        ));
+        assert_eq!(evidence::committed_title(id).as_deref(), Some("决赛下半场"));
+        evidence::forget(id);
+    }
+
+    #[tokio::test]
+    async fn auto_title_gate_reuses_trusted_same_scene_title_and_skips_no_keyword_fetch() {
+        let broker = StreamBroker::new();
+        let id = "title-trusted-reuse";
+        let rec = Arc::new(test_recorder(id));
+        evidence::forget(id);
+        let room = title_room(&rec, id, "旧库标题", Some("决赛"), None);
+        // 同场正常监控已经带回过可信标题。
+        assert_eq!(
+            evidence::observe(&room, &title_info("决赛", Some(100), true)),
+            evidence::Verdict::Live
+        );
+        inject_title_fetch(&rec, vec![]);
+        let resolution = rec
+            .resolve_auto_start_title(
+                None,
+                &broker,
+                &room,
+                crate::monitor::room_epoch(id),
+                evidence::scene_generation(id),
+            )
+            .await;
+        assert!(matches!(
+            resolution,
+            AutoTitleResolution::Ready(Some(ref title)) if title == "决赛"
+        ));
+        assert_eq!(title_fetch_calls(&rec), 0, "已有可信同场标题不应补查");
+        evidence::forget(id);
+
+        // 无关键词且缺标题：不补查也不拦，交给 start 使用安全默认标题。
+        let id = "title-no-keywords-missing";
+        let rec = Arc::new(test_recorder(id));
+        evidence::forget(id);
+        let room = title_room(&rec, id, "旧库标题", None, None);
+        inject_title_fetch(&rec, vec![]);
+        let resolution = rec
+            .resolve_auto_start_title(
+                None,
+                &broker,
+                &room,
+                crate::monitor::room_epoch(id),
+                evidence::scene_generation(id),
+            )
+            .await;
+        assert!(matches!(resolution, AutoTitleResolution::Ready(None)));
+        assert_eq!(title_fetch_calls(&rec), 0);
+        let gate = rec.room_start_gate(id);
+        let removed = gate
+            .removed_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert!(rec
+            .check_room_start_with_title(id, &gate, removed, true, Some(""))
+            .is_ok());
+        assert_eq!(evidence::committed_title(id), None);
+        evidence::forget(id);
+    }
+
+    #[tokio::test]
+    async fn title_refetch_that_reveals_new_scene_hands_off_without_starting_old_title() {
+        let broker = StreamBroker::new();
+        let id = "title-new-scene-handoff";
+        let rec = Arc::new(test_recorder(id));
+        evidence::forget(id);
+        let room = title_room(&rec, id, "决赛", Some("决赛"), None);
+        evidence::seed_scene(id, "bilibili", Some(100), None, None);
+        inject_title_fetch(&rec, vec![Ok(title_info("新场标题", Some(200), true))]);
+        let resolution = rec
+            .resolve_auto_start_title(
+                None,
+                &broker,
+                &room,
+                crate::monitor::room_epoch(id),
+                evidence::scene_generation(id),
+            )
+            .await;
+        assert!(matches!(resolution, AutoTitleResolution::Aborted));
+        assert_eq!(evidence::scene_generation(id), 1);
+        assert!(rec.scene_start_tracked(id));
+        let record = rec.scene_starts.snapshot(id).expect("新场待启动");
+        assert_eq!(record.title.as_deref(), Some("新场标题"));
+        assert_eq!(evidence::committed_title(id).as_deref(), Some("新场标题"));
+        assert!(!record.retry_used, "新场取流补试尚未使用");
+        assert_eq!(title_fetch_calls(&rec), 1);
+        evidence::forget(id);
+    }
+
+    #[tokio::test]
+    async fn same_scene_title_refetch_keeps_stop_rolling_cooldown_and_no_new_scene_retry() {
+        let broker = StreamBroker::new();
+        let id = "title-preserve-state";
+        let rec = Arc::new(test_recorder(id));
+        evidence::forget(id);
+        let room = title_room(&rec, id, "决赛", Some("决赛"), None);
+        rec.record_manual_stop(id);
+        for _ in 0..3 {
+            rec.note_start_failure(id);
+        }
+        let now = rec.mono_now_ms();
+        for _ in 0..huya_retry::ROLLING_MAX_RESTARTS {
+            assert!(rec.try_record_restart(id, Some(100), now));
+        }
+        assert!(rec.auto_suppressed(id));
+        assert!(rec.in_start_cooldown(id));
+        assert!(rec.auto_start_rolling_remaining_ms(id).is_some());
+        assert_eq!(rec.rolling_restart_count(id, now), 12);
+
+        inject_title_fetch(&rec, vec![Ok(title_info("决赛", Some(100), true))]);
+        let resolution = rec
+            .resolve_auto_start_title(
+                None,
+                &broker,
+                &room,
+                crate::monitor::room_epoch(id),
+                evidence::scene_generation(id),
+            )
+            .await;
+        assert!(matches!(
+            resolution,
+            AutoTitleResolution::Ready(Some(ref title)) if title == "决赛"
+        ));
+        assert!(rec.auto_suppressed(id), "补标题不得重置手停");
+        assert!(rec.in_start_cooldown(id), "补标题不得清冷却");
+        assert!(rec.auto_start_rolling_remaining_ms(id).is_some());
+        assert_eq!(rec.rolling_restart_count(id, now), 12, "补标题不得重置滚动");
+        assert_eq!(evidence::scene_generation(id), 0);
+        assert!(!rec.scene_start_tracked(id), "普通同场开录不得登记为新场");
+        assert!(
+            rec.scene_starts.snapshot(id).is_none(),
+            "不得获得新场 5 秒补试"
+        );
+        evidence::forget(id);
+    }
+    #[test]
+    fn title_allows_missing_rules_and_refetch_states() {
+        let rec = test_recorder("title-missing-matrix");
+        let no_rules = title_room(&rec, "tm-no-rules", "旧标题", None, None);
+        assert!(title_allows_missing(&no_rules));
+        let commas = title_room(
+            &test_recorder("tm-commas"),
+            "tm-commas",
+            "旧标题",
+            Some(" ,， "),
+            Some("  "),
+        );
+        assert!(title_allows_missing(&commas));
+        let include = title_room(
+            &test_recorder("tm-include"),
+            "tm-include",
+            "旧标题",
+            Some("决赛"),
+            None,
+        );
+        evidence::forget("tm-include");
+        let permit = evidence::begin_title_refetch("tm-include").unwrap();
+        assert!(evidence::complete_title_refetch("tm-include", permit));
+        assert!(
+            !title_allows_missing(&include),
+            "有包含词时补查结束也不能放行缺失标题"
+        );
+        evidence::forget("tm-include");
+
+        let exclude = title_room(
+            &test_recorder("tm-exclude"),
+            "tm-exclude",
+            "旧标题",
+            None,
+            Some("重播"),
+        );
+        evidence::forget("tm-exclude");
+        assert!(!title_allows_missing(&exclude), "仅排除且未查不得提前放行");
+        let permit = evidence::begin_title_refetch("tm-exclude").unwrap();
+        assert!(evidence::title_refetch_in_flight("tm-exclude"));
+        assert!(!evidence::title_refetch_completed("tm-exclude"));
+        assert!(!title_allows_missing(&exclude), "补查在途不能当成查完仍空");
+        evidence::block_title_refetch("tm-exclude", permit);
+        assert!(!evidence::title_refetch_in_flight("tm-exclude"));
+        assert!(!evidence::title_refetch_completed("tm-exclude"));
+        assert!(!title_allows_missing(&exclude), "访问阻断/取消不算已结束");
+        evidence::forget("tm-exclude");
+        let permit = evidence::begin_title_refetch("tm-exclude").unwrap();
+        assert!(evidence::complete_title_refetch("tm-exclude", permit));
+        assert!(evidence::title_refetch_completed("tm-exclude"));
+        assert!(title_allows_missing(&exclude));
+        evidence::forget("tm-exclude");
+    }
+
+    #[tokio::test]
+    async fn only_exclude_waits_for_refetch_end_and_distinguishes_failure_from_block() {
+        let broker = StreamBroker::new();
+        // 在途等待：另一入口已占用补查时不重复发请求、不抢跑。
+        let id = "title-exclude-inflight";
+        let rec = Arc::new(test_recorder(id));
+        evidence::forget(id);
+        let room = title_room(&rec, id, "旧标题", None, Some("重播"));
+        let permit = evidence::begin_title_refetch(id).unwrap();
+        inject_title_fetch(&rec, vec![]);
+        let resolution = rec
+            .resolve_auto_start_title(
+                None,
+                &broker,
+                &room,
+                crate::monitor::room_epoch(id),
+                evidence::scene_generation(id),
+            )
+            .await;
+        assert!(matches!(resolution, AutoTitleResolution::Waiting));
+        assert_eq!(title_fetch_calls(&rec), 0, "未发出新请求不得消耗名额");
+        assert!(evidence::title_refetch_in_flight(id));
+        assert!(evidence::complete_title_refetch(id, permit));
+        let resolution = rec
+            .resolve_auto_start_title(
+                None,
+                &broker,
+                &room,
+                crate::monitor::room_epoch(id),
+                evidence::scene_generation(id),
+            )
+            .await;
+        assert!(matches!(resolution, AutoTitleResolution::Ready(None)));
+        assert_eq!(title_fetch_calls(&rec), 0);
+        evidence::forget(id);
+
+        // 补查仍未知：结束后仅排除词放行，且同场不再补查。
+        let id = "title-exclude-missing";
+        let rec = Arc::new(test_recorder(id));
+        evidence::forget(id);
+        let room = title_room(&rec, id, "旧标题", None, Some("重播"));
+        inject_title_fetch(&rec, vec![Ok(title_info("-", Some(100), true))]);
+        let resolution = rec
+            .resolve_auto_start_title(
+                None,
+                &broker,
+                &room,
+                crate::monitor::room_epoch(id),
+                evidence::scene_generation(id),
+            )
+            .await;
+        assert!(matches!(resolution, AutoTitleResolution::Ready(None)));
+        assert_eq!(title_fetch_calls(&rec), 1);
+        assert!(evidence::title_refetch_completed(id));
+        assert!(!evidence::title_refetch_in_flight(id));
+        let again = rec
+            .resolve_auto_start_title(
+                None,
+                &broker,
+                &room,
+                crate::monitor::room_epoch(id),
+                evidence::scene_generation(id),
+            )
+            .await;
+        assert!(matches!(again, AutoTitleResolution::Ready(None)));
+        assert_eq!(title_fetch_calls(&rec), 1);
+        evidence::forget(id);
+
+        // 普通网络失败：在播仍有效且无访问限制时可作为已结束，仅排除放行。
+        let id = "title-exclude-network-fail";
+        let rec = Arc::new(test_recorder(id));
+        evidence::forget(id);
+        let room = title_room(&rec, id, "旧标题", None, Some("重播"));
+        inject_title_fetch(
+            &rec,
+            vec![Err(crate::platform::PlatformError::Network(
+                "timeout".into(),
+            ))],
+        );
+        let resolution = rec
+            .resolve_auto_start_title(
+                None,
+                &broker,
+                &room,
+                crate::monitor::room_epoch(id),
+                evidence::scene_generation(id),
+            )
+            .await;
+        assert!(matches!(resolution, AutoTitleResolution::Ready(None)));
+        assert_eq!(title_fetch_calls(&rec), 1);
+        assert!(evidence::title_refetch_completed(id));
+        assert!(!evidence::title_refetch_in_flight(id));
+        evidence::forget(id);
+
+        // 限流/代理阻断：解除在途但不算已结束，不抢跑，恢复后由正常监控重判。
+        for (id, err) in [
+            (
+                "title-exclude-throttled",
+                crate::platform::PlatformError::Throttled { retry_after: 30 },
+            ),
+            (
+                "title-exclude-proxy",
+                crate::platform::PlatformError::Proxy(crate::proxy::Blocked {
+                    code: "proxy_restricted".into(),
+                }),
+            ),
+        ] {
+            let rec = Arc::new(test_recorder(id));
+            evidence::forget(id);
+            let room = title_room(&rec, id, "旧标题", None, Some("重播"));
+            inject_title_fetch(&rec, vec![Err(err)]);
+            let resolution = rec
+                .resolve_auto_start_title(
+                    None,
+                    &broker,
+                    &room,
+                    crate::monitor::room_epoch(id),
+                    evidence::scene_generation(id),
+                )
+                .await;
+            assert!(matches!(resolution, AutoTitleResolution::Waiting), "{id}");
+            assert_eq!(title_fetch_calls(&rec), 1);
+            assert!(!evidence::title_refetch_in_flight(id));
+            assert!(!evidence::title_refetch_completed(id));
+            assert!(
+                !title_allows_missing(&room),
+                "{id}: 访问阻断不得当作查空放行"
+            );
+            let again = rec
+                .resolve_auto_start_title(
+                    None,
+                    &broker,
+                    &room,
+                    crate::monitor::room_epoch(id),
+                    evidence::scene_generation(id),
+                )
+                .await;
+            assert!(matches!(again, AutoTitleResolution::Waiting));
+            assert_eq!(title_fetch_calls(&rec), 1, "{id}: 阻断后不得反复补查");
+            // 限制解除后，新一轮正常在播观测（即使仍缺标题）才重新判断；
+            // 仅排除且补查已消费，不再补查。
+            let normal_live = live_info("", None);
+            assert_eq!(
+                evidence::observe(&room, &normal_live),
+                evidence::Verdict::Live
+            );
+            assert!(evidence::title_refetch_completed(id));
+            assert!(title_allows_missing(&room));
+            let recovered = rec
+                .resolve_auto_start_title(
+                    None,
+                    &broker,
+                    &room,
+                    crate::monitor::room_epoch(id),
+                    evidence::scene_generation(id),
+                )
+                .await;
+            assert!(matches!(recovered, AutoTitleResolution::Ready(None)));
+            assert_eq!(title_fetch_calls(&rec), 1, "{id}: 恢复正常后不重复补查");
+            evidence::forget(id);
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_empty_single_query_allows_only_exclude_without_extra_request() {
+        let broker = StreamBroker::new();
+        let id = "title-exclude-explicit-empty";
+        let rec = Arc::new(test_recorder(id));
+        evidence::forget(id);
+        let room = title_room(&rec, id, "旧标题", None, Some("重播"));
+        let mut empty = live_info("", Some(100));
+        crate::scene::mark_title_from_response(&mut empty.extra, true);
+        crate::scene::mark_title_explicit_empty(&mut empty.extra, true);
+        assert_eq!(
+            evidence::observe(&room, &Arc::new(empty)),
+            evidence::Verdict::Live
+        );
+        assert!(evidence::title_refetch_completed(id));
+        assert!(!evidence::title_refetch_in_flight(id));
+        assert!(title_allows_missing(&room));
+        inject_title_fetch(&rec, vec![]);
+        let resolution = rec
+            .resolve_auto_start_title(
+                None,
+                &broker,
+                &room,
+                crate::monitor::room_epoch(id),
+                evidence::scene_generation(id),
+            )
+            .await;
+        assert!(matches!(resolution, AutoTitleResolution::Ready(None)));
+        assert_eq!(title_fetch_calls(&rec), 0, "明确单查空不得再额外补查");
+        assert_eq!(
+            evidence::committed_title(id),
+            None,
+            "旧库标题不得成为本场可信标题"
+        );
+        evidence::forget(id);
+    }
+
+    #[tokio::test]
+    async fn include_rule_waits_after_ordinary_failure_and_only_exclude_allows_after_rule_change() {
+        let broker = StreamBroker::new();
+        let id = "title-include-ordinary-fail";
+        let rec = Arc::new(test_recorder(id));
+        evidence::forget(id);
+        let room = title_room(&rec, id, "旧标题", Some("决赛"), Some("重播"));
+        inject_title_fetch(
+            &rec,
+            vec![Err(crate::platform::PlatformError::Network(
+                "timeout".into(),
+            ))],
+        );
+        let resolution = rec
+            .resolve_auto_start_title(
+                None,
+                &broker,
+                &room,
+                crate::monitor::room_epoch(id),
+                evidence::scene_generation(id),
+            )
+            .await;
+        assert!(matches!(resolution, AutoTitleResolution::Waiting));
+        assert!(evidence::title_refetch_completed(id));
+        assert!(!title_allows_missing(&room));
+        let second = rec
+            .resolve_auto_start_title(
+                None,
+                &broker,
+                &room,
+                crate::monitor::room_epoch(id),
+                evidence::scene_generation(id),
+            )
+            .await;
+        assert!(matches!(second, AutoTitleResolution::Waiting));
+        assert_eq!(title_fetch_calls(&rec), 1);
+
+        // 保存规则改成仅排除后重读最新规则：已结束的补查可立即按缺失放行。
+        rec.db
+            .exec_batch_for_test(&format!(
+                "UPDATE room SET title_include=NULL WHERE id='{id}';"
+            ))
+            .unwrap();
+        let latest = rec.db.get_room(id).unwrap().unwrap();
+        assert!(title_allows_missing(&latest));
+        let third = rec
+            .resolve_auto_start_title(
+                None,
+                &broker,
+                &latest,
+                crate::monitor::room_epoch(id),
+                evidence::scene_generation(id),
+            )
+            .await;
+        assert!(matches!(third, AutoTitleResolution::Ready(None)));
+        assert_eq!(title_fetch_calls(&rec), 1);
+        evidence::forget(id);
     }
 }

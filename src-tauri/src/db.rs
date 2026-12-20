@@ -212,6 +212,25 @@ CREATE TABLE IF NOT EXISTS credential_refresh (
 );
 ";
 
+/// 已结束的原始任务按组计场次。合并副本只计文件与体积，不因删除其他
+/// 任务或新增录像而改变统计身份。正在录制的任务不能提前计作成功。
+const ROOM_TASK_CTE: &str = "
+WITH scoped AS (
+    SELECT started_at, status, reason, file_path, file_size, duration_ms,
+           COALESCE(group_id, id) AS group_key
+      FROM record_session
+     WHERE room_id = ?1
+),
+tasks AS (
+    SELECT MIN(started_at) AS started_at,
+           SUM(duration_ms) AS duration_ms,
+           MAX(status IN ('failed', 'aborted')) AS failed
+      FROM scoped
+     WHERE reason IS NOT 'merge'
+     GROUP BY group_key
+    HAVING MAX(status = 'recording') = 0
+)";
+
 /// 任务中心保留策略的删除结果，供日志与测试使用。
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct PrunedTaskData {
@@ -496,9 +515,11 @@ impl Db {
             .map(|room| {
                 let (session_count, total_bytes) = conn
                     .query_row(
-                        "SELECT COUNT(DISTINCT COALESCE(group_id, id)),
-                                COALESCE(SUM(file_size), 0)
-                           FROM record_session WHERE room_id = ?1",
+                        &format!(
+                            "{ROOM_TASK_CTE}
+                             SELECT (SELECT COUNT(*) FROM tasks),
+                                    (SELECT COALESCE(SUM(file_size), 0) FROM scoped)"
+                        ),
                         params![room.id],
                         |row| Ok((row.get(0)?, row.get(1)?)),
                     )
@@ -753,10 +774,31 @@ impl Db {
     }
 
     pub fn update_room_info(&self, id: &str, info: &RoomInfo) -> Result<(), AppError> {
-        self.update_room_info_at(id, info, now_ts())
+        self.update_room_info_inner(id, info, now_ts(), false)
     }
 
+    /// 抖音关注批量命中后，把关注身份与本次房态一起写入，避免预先补标记
+    /// 改动 updated_at 后让本次快照在 apply_room_info 里被误判为过期。
+    pub(crate) fn update_room_info_and_mark_douyin_batch(
+        &self,
+        id: &str,
+        info: &RoomInfo,
+    ) -> Result<(), AppError> {
+        self.update_room_info_inner(id, info, now_ts(), true)
+    }
+
+    #[cfg(test)]
     fn update_room_info_at(&self, id: &str, info: &RoomInfo, now: i64) -> Result<(), AppError> {
+        self.update_room_info_inner(id, info, now, false)
+    }
+
+    fn update_room_info_inner(
+        &self,
+        id: &str,
+        info: &RoomInfo,
+        now: i64,
+        mark_douyin_batch: bool,
+    ) -> Result<(), AppError> {
         let conn = self.lock();
         let existing_host: Option<String> = conn
             .query_row(
@@ -778,6 +820,14 @@ impl Db {
         } else {
             info.host_name.clone()
         };
+        // 关注列表里的抖音 UID 按原字符串保存，不能按其他接口的整型规则截断。
+        let platform_uid = mark_douyin_batch
+            .then(|| info.extra["uid"].as_str())
+            .flatten()
+            .map(str::trim)
+            .filter(|uid| !uid.is_empty())
+            .map(str::to_owned)
+            .or_else(|| platform_uid_of(info));
         conn.execute(
             "UPDATE room SET
                 title = CASE WHEN ?2 <> '' THEN ?2 ELSE title END,
@@ -794,6 +844,7 @@ impl Db {
                 online_written_at = CASE WHEN ?9 IS NOT NULL THEN ?10 ELSE online_written_at END,
                 platform_uid = COALESCE(?11, platform_uid),
                 internal_room_id = COALESCE(?12, internal_room_id),
+                batch_follow = CASE WHEN ?13 = 1 AND platform = 'douyin' THEN 1 ELSE batch_follow END,
                 last_checked_at = ?10, updated_at = ?10
               WHERE id = ?1",
             params![
@@ -807,8 +858,9 @@ impl Db {
                 info.started_at,
                 info.online.map(|value| value as i64),
                 now,
-                platform_uid_of(info),
+                platform_uid,
                 internal_room_id_of(info),
+                mark_douyin_batch as i64,
             ],
         )
         .map_err(db_err)?;
@@ -1013,7 +1065,6 @@ impl Db {
     }
 
     /// 关注池项已转成正式房间，后续不再扫描它。
-    #[cfg(test)]
     pub fn mark_douyin_follow_promoted(
         &self,
         uid: &str,
@@ -1024,7 +1075,7 @@ impl Db {
             .execute(
                 "UPDATE douyin_follow
                     SET promoted_room_id = ?2, is_live = 1, last_checked_at = ?3, updated_at = ?3
-                  WHERE uid = ?1",
+                  WHERE uid = ?1 AND promoted_room_id IS NULL",
                 params![uid, promoted_room_id, now],
             )
             .map_err(db_err)?;
@@ -1868,35 +1919,37 @@ impl Db {
         Ok(sessions)
     }
 
-    /// 单房间录制历史汇总：不随分页变化，详情抽屉的合计和可合并数用它。
+    /// 单房间录制历史汇总：场次/失败/最近 7 天/时长按原任务分组，不随分页变化；
+    /// 磁盘体积仍按实际文件累计，可合并数量只计实际可参与合并的原始文件行。
     pub fn session_summary(&self, room_id: &str) -> Result<SessionSummary, AppError> {
         let conn = self.lock();
         let since = now_ts() - 7 * 86_400;
-        conn.query_row(
-            "SELECT COUNT(*),
-                    COALESCE(SUM(file_size), 0),
-                    COALESCE(SUM(CASE WHEN status != 'recording' AND file_path IS NOT NULL THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(duration_ms), 0),
-                    COALESCE(SUM(CASE WHEN started_at >= ?2 THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN started_at >= ?2 THEN duration_ms ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN started_at >= ?2 THEN file_size ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN status IN ('failed', 'aborted') THEN 1 ELSE 0 END), 0)
-               FROM record_session
-              WHERE room_id = ?1",
-            params![room_id, since],
-            |row| {
-                Ok(SessionSummary {
-                    total: row.get(0)?,
-                    total_bytes: row.get(1)?,
-                    mergeable: row.get(2)?,
-                    total_duration_ms: row.get(3)?,
-                    recent_count: row.get(4)?,
-                    recent_duration_ms: row.get(5)?,
-                    recent_bytes: row.get(6)?,
-                    failed_count: row.get(7)?,
-                })
-            },
-        )
+        let sql = format!(
+            "{ROOM_TASK_CTE}
+             SELECT totals.*, files.bytes, files.mergeable, files.recent_bytes, files.count
+               FROM (SELECT COUNT(*), COALESCE(SUM(duration_ms), 0),
+                    COUNT(*) FILTER (WHERE started_at >= ?2),
+                    COALESCE(SUM(duration_ms) FILTER (WHERE started_at >= ?2), 0),
+                    COALESCE(SUM(failed), 0) FROM tasks) AS totals
+               CROSS JOIN (SELECT COALESCE(SUM(file_size), 0) AS bytes,
+                            COUNT(*) FILTER (WHERE reason IS NOT 'merge') AS mergeable,
+                            COALESCE(SUM(file_size) FILTER (WHERE started_at >= ?2), 0) AS recent_bytes,
+                            COUNT(*) AS count
+                       FROM scoped WHERE status <> 'recording' AND file_path <> '') AS files"
+        );
+        conn.query_row(&sql, params![room_id, since], |row| {
+            Ok(SessionSummary {
+                total: row.get(0)?,
+                total_duration_ms: row.get(1)?,
+                recent_count: row.get(2)?,
+                recent_duration_ms: row.get(3)?,
+                failed_count: row.get(4)?,
+                total_bytes: row.get(5)?,
+                mergeable: row.get(6)?,
+                recent_bytes: row.get(7)?,
+                file_count: row.get(8)?,
+            })
+        })
         .map_err(db_err)
     }
 
@@ -2255,6 +2308,90 @@ impl Db {
             refresh_room_last_session(&conn, &room_id).map_err(db_err)?;
         }
         Ok(())
+    }
+
+    /// 原子删除一段已经移入回收站的录制分组：核对房间、分组起点与完整片段集合后，
+    /// 在同一事务里清理全部会话、关联索引和最近一场摘要；任一分支不符或删除失败则整体回滚。
+    pub(crate) fn delete_recording_group_atomic(
+        &self,
+        room_id: &str,
+        root_session_id: &str,
+        expected_ids: &[String],
+    ) -> Result<(), AppError> {
+        let expected: std::collections::BTreeSet<&str> =
+            expected_ids.iter().map(String::as_str).collect();
+        if expected.is_empty() || expected.len() != expected_ids.len() {
+            return Err(AppError::User("本次录像分组会话清单无效".into()));
+        }
+        let mut guard = self.lock();
+        let tx = guard.transaction().map_err(db_err)?;
+        let root: Option<(String, Option<String>)> = tx
+            .query_row(
+                "SELECT room_id, group_id FROM record_session WHERE id = ?1",
+                params![root_session_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(db_err)?;
+        let Some((root_room, root_group)) = root else {
+            return Err(AppError::User("录像不存在或不属于该房间".into()));
+        };
+        if root_room != room_id
+            || root_group
+                .as_deref()
+                .is_some_and(|group| group != root_session_id)
+        {
+            return Err(AppError::User(
+                "录像不属于该房间或不是本次任务的起始分组".into(),
+            ));
+        }
+        let rows: Vec<(String, String, String)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, room_id, COALESCE(group_id, id)
+                       FROM record_session
+                      WHERE COALESCE(group_id, id) = ?1
+                      ORDER BY clip_index, started_at, id",
+                )
+                .map_err(db_err)?;
+            let mapped = stmt
+                .query_map(params![root_session_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .map_err(db_err)?;
+            mapped.collect::<Result<Vec<_>, _>>().map_err(db_err)?
+        };
+        let actual: std::collections::BTreeSet<&str> =
+            rows.iter().map(|(id, _, _)| id.as_str()).collect();
+        if rows.is_empty()
+            || rows
+                .iter()
+                .any(|(_, room, group)| room != room_id || group != root_session_id)
+            || actual != expected
+        {
+            return Err(AppError::User(
+                "录像分组或片段已变化，清理已取消，请刷新后重试".into(),
+            ));
+        }
+        tx.execute(
+            "DELETE FROM clip_check WHERE group_id = ?1",
+            params![root_session_id],
+        )
+        .map_err(db_err)?;
+        for id in &actual {
+            let changed = tx
+                .execute(
+                    "DELETE FROM record_session
+                      WHERE id = ?1 AND room_id = ?2 AND COALESCE(group_id, id) = ?3",
+                    params![id, room_id, root_session_id],
+                )
+                .map_err(db_err)?;
+            if changed != 1 {
+                return Err(AppError::User("录像记录已变化，清理已取消".into()));
+            }
+        }
+        refresh_room_last_session(&tx, room_id).map_err(db_err)?;
+        tx.commit().map_err(db_err)
     }
 
     /// 这条录像所属场次一共有几个片段。老数据没有 group_id 时算 1。
@@ -4665,6 +4802,7 @@ fn map_douyin_follow(row: &Row<'_>) -> rusqlite::Result<DouyinFollow> {
             .get::<_, Option<i64>>(10)?
             .map(|value| value.max(0) as u64),
         started_at: row.get(11)?,
+        started_at_source: None,
         in_pool: true,
         monitor: row.get::<_, i64>(12)? != 0,
         auto_record: row.get::<_, i64>(13)? != 0,
@@ -6492,6 +6630,7 @@ mod tests {
             area_name: None,
             online: None,
             started_at: None,
+            started_at_source: None,
             in_pool: false,
             monitor: true,
             auto_record: false,
@@ -6563,6 +6702,7 @@ mod tests {
             area_name: None,
             online: None,
             started_at: None,
+            started_at_source: None,
             in_pool: true,
             monitor: true,
             auto_record: true,
@@ -8159,6 +8299,160 @@ mod tests {
         // 显式 0 也是明确的有效时长，不能再被墙钟差 180s 覆盖。
         assert_eq!(finish(Some(0)).duration_ms, 0);
         assert_eq!(db.session_summary("r").unwrap().total_duration_ms, 0);
+    }
+
+    #[test]
+    fn session_summary_counts_split_task_once_and_keeps_merged_copy_as_file_only() {
+        let db = Db::open(Path::new(":memory:")).expect("内存库");
+        let recent = now_ts() - 60;
+        db.exec_batch_for_test(&format!(
+            "INSERT INTO room(id,platform,room_key,canonical_url,created_at,updated_at)
+             VALUES('r','douyu','1','https://www.douyu.com/1',1,1);
+             INSERT INTO record_session
+                (id,room_id,started_at,status,reason,file_path,file_size,duration_ms,group_id,clip_index)
+             VALUES
+                ('a0','r',{recent},'finished','stopped','/tmp/a0.mp4',100,1000,NULL,0),
+                ('a1','r',{recent},'finished','stopped','/tmp/a1.mp4',200,1100,'a0',1),
+                ('a2','r',{recent},'finished','stopped','/tmp/a2.mp4',300,900,'a0',2),
+                ('merged','r',{recent},'finished','merge','/tmp/merged.mp4',600,3000,NULL,0);"
+        ))
+        .unwrap();
+
+        let summary = db.session_summary("r").unwrap();
+        assert_eq!(summary.total, 1, "三片分片和合并副本只算一次原任务");
+        assert_eq!(summary.total_duration_ms, 3000, "合并副本不重复累计时长");
+        assert_eq!(summary.recent_count, 1);
+        assert_eq!(summary.recent_duration_ms, 3000);
+        assert_eq!(summary.failed_count, 0);
+        assert_eq!(summary.total_bytes, 1200, "磁盘体积按实际文件累计");
+        assert_eq!(summary.file_count, 4);
+        assert_eq!(summary.recent_bytes, 1200);
+        assert_eq!(summary.mergeable, 3, "合并产物不能再参与合并");
+
+        assert_eq!(db.list_sessions(Some("r"), 2, 0).unwrap().len(), 2);
+        assert_eq!(
+            db.list_sessions(Some("r"), 2, 2).unwrap().len(),
+            2,
+            "分页仍按原始文件行返回"
+        );
+        let (media, total) = db
+            .media_list(&MediaFilter {
+                room_id: Some("r".into()),
+                ..MediaFilter::default()
+            })
+            .unwrap();
+        assert_eq!(total, 4);
+        assert_eq!(media.len(), 4);
+        assert_eq!(db.media_group_items("a0").unwrap().len(), 3);
+    }
+
+    #[test]
+    fn session_summary_counts_files_without_inventing_finished_sessions() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        db.exec_batch_for_test(
+            "INSERT INTO room(id,platform,room_key,canonical_url,created_at,updated_at)
+             VALUES('r','douyu','1','https://www.douyu.com/1',1,1);
+             INSERT INTO record_session(id,room_id,started_at,status,reason,file_path,file_size,duration_ms)
+             VALUES ('m1','r',1,'finished','merge','/tmp/m1.mp4',700,4000);"
+        ).unwrap();
+        for _ in 0..2 {
+            let s = db.session_summary("r").unwrap();
+            assert_eq!((s.total, s.failed_count, s.total_duration_ms), (0, 0, 0));
+            assert_eq!((s.file_count, s.total_bytes, s.mergeable), (1, 700, 0));
+            db.exec_batch_for_test(
+                "INSERT OR IGNORE INTO record_session(id,room_id,started_at,status,file_path)
+                 VALUES ('live','r',2,'recording','/tmp/work.mp4');",
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn session_summary_groups_failed_and_recent_by_original_task() {
+        let db = Db::open(Path::new(":memory:")).expect("内存库");
+        let now = now_ts();
+        let recent = now - 60;
+        let stale = now - 7 * 86_400 - 60;
+        db.exec_batch_for_test(&format!(
+            "INSERT INTO room(id,platform,room_key,canonical_url,created_at,updated_at)
+             VALUES('r','douyu','1','https://www.douyu.com/1',1,1);
+             INSERT INTO record_session
+                (id,room_id,started_at,status,reason,file_path,file_size,duration_ms,group_id,clip_index)
+             VALUES
+                ('f0','r',{recent},'failed','error','/tmp/f0.mp4',10,200,NULL,0),
+                ('f1','r',{recent},'aborted','app_exit','/tmp/f1.mp4',20,300,'f0',1),
+                ('o0','r',{stale},'finished','stopped','/tmp/o0.mp4',100,1000,NULL,0),
+                ('o1','r',{stale},'finished','stopped','/tmp/o1.mp4',200,2000,'o0',1),
+                ('n0','r',{recent},'finished','stopped','/tmp/n0.mp4',70,700,NULL,0),
+                ('n1','r',{recent},'finished','stopped','/tmp/n1.mp4',80,800,'n0',1);"
+        ))
+        .unwrap();
+
+        let summary = db.session_summary("r").unwrap();
+        assert_eq!(summary.total, 3);
+        assert_eq!(summary.total_duration_ms, 5000);
+        assert_eq!(summary.recent_count, 2);
+        assert_eq!(summary.recent_duration_ms, 2000);
+        assert_eq!(summary.recent_bytes, 180);
+        assert_eq!(summary.failed_count, 1, "同组多个失败片段只记一场失败");
+        assert_eq!(summary.total_bytes, 480);
+        assert_eq!(summary.mergeable, 6);
+    }
+
+    #[test]
+    fn session_summary_does_not_guess_groups_for_legacy_rows_without_group_id() {
+        let db = Db::open(Path::new(":memory:")).expect("内存库");
+        let recent = now_ts() - 60;
+        db.exec_batch_for_test(&format!(
+            "INSERT INTO room(id,platform,room_key,canonical_url,created_at,updated_at)
+             VALUES('r','douyu','1','https://www.douyu.com/1',1,1);
+             INSERT INTO record_session
+                (id,room_id,started_at,status,reason,file_path,file_size,duration_ms,group_id)
+             VALUES
+                ('p','r',{recent},'finished','stopped','/tmp/p.mp4',111,100,NULL),
+                ('q','r',{recent},'finished','stopped','/tmp/q.mp4',222,200,NULL);"
+        ))
+        .unwrap();
+
+        let summary = db.session_summary("r").unwrap();
+        assert_eq!(summary.total, 2, "缺少 group_id 的旧行按各自原任务统计");
+        assert_eq!(summary.total_duration_ms, 300);
+        assert_eq!(summary.recent_count, 2);
+        assert_eq!(summary.recent_duration_ms, 300);
+        assert_eq!(summary.total_bytes, 333);
+        assert_eq!(summary.mergeable, 2);
+    }
+
+    #[test]
+    fn removed_room_session_count_uses_original_tasks_and_actual_bytes() {
+        let db = Db::open(Path::new(":memory:")).expect("内存库");
+        let recent = now_ts() - 60;
+        db.exec_batch_for_test(&format!(
+            "INSERT INTO room(id,platform,room_key,canonical_url,created_at,updated_at,removed_at)
+             VALUES('r','douyu','1','https://www.douyu.com/1',1,1,100);
+             INSERT INTO record_session
+                (id,room_id,started_at,status,reason,file_path,file_size,duration_ms,group_id,clip_index)
+             VALUES
+                ('a0','r',{recent},'finished','stopped','/tmp/a0.mp4',100,1000,NULL,0),
+                ('a1','r',{recent},'finished','stopped','/tmp/a1.mp4',200,1100,'a0',1),
+                ('a2','r',{recent},'finished','stopped','/tmp/a2.mp4',300,900,'a0',2),
+                ('merged','r',{recent},'finished','merge','/tmp/merged.mp4',600,3000,NULL,0);"
+        ))
+        .unwrap();
+
+        let removed = db.list_removed_rooms().unwrap();
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].session_count, 1);
+        assert_eq!(removed[0].total_bytes, 1200);
+
+        db.exec_batch_for_test("DELETE FROM record_session WHERE id IN ('a0','a1','a2');")
+            .unwrap();
+        let removed = db.list_removed_rooms().unwrap();
+        assert_eq!(
+            removed[0].session_count, 0,
+            "单独保留的成片不凭空新增录制任务"
+        );
+        assert_eq!(removed[0].total_bytes, 600);
     }
 
     #[test]

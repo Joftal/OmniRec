@@ -15,6 +15,7 @@ const QUALITY_REPLACEMENTS: Replacement[] = [
   { source: "超清", key: "watch.qn.250" },
   { source: "高清", key: "watch.qn.150" },
   { source: "流畅", key: "watch.qn.80" },
+  { source: "极速", key: "watch.qn.79" },
   { source: "标清", key: "watch.qualityText.sd" },
   { source: "杜比", key: "watch.qn.30000" },
 ].sort((a, b) => b.source.length - a.source.length);

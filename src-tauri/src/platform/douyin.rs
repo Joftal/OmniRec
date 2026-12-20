@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use async_trait::async_trait;
 use omnirec_ipc::QualityInfo;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::json;
 use url::Url;
 
@@ -418,60 +418,7 @@ impl PlatformAdapter for DouyinAdapter {
             Err(err) => return Err(err),
         };
 
-        let host_name = anchor
-            .as_ref()
-            .map(|user| user.nickname.clone())
-            .filter(|name| !name.is_empty())
-            .or_else(|| {
-                payload
-                    .owner
-                    .as_ref()
-                    .map(|user| user.nickname.clone())
-                    .filter(|name| !name.is_empty())
-            })
-            .unwrap_or_else(|| format!("主播 {rid}"));
-
-        let (started_at, start_source) = if payload.status == 2 {
-            room_started_at(payload.start_time, payload.create_time)
-        } else {
-            (None, None)
-        };
-        Ok(RoomInfo {
-            host_name,
-            room_name: payload.title.clone(),
-            avatar_url: anchor
-                .as_ref()
-                .and_then(|user| user.avatar_thumb.as_ref())
-                .and_then(Image::first)
-                .or_else(|| {
-                    payload
-                        .owner
-                        .as_ref()
-                        .and_then(|user| user.avatar_thumb.as_ref())
-                        .and_then(Image::first)
-                }),
-            cover_url: payload.cover.as_ref().and_then(Image::first),
-            // enter 接口不给分区，room_view_stats 是「x 在线观众」，不能当分区用。
-            area_name: None,
-            // status: 2 直播中，4 已结束；room_status 同理（0 在播，2 结束）。
-            is_live: payload.status == 2,
-            started_at,
-            online: payload
-                .user_count_str
-                .as_deref()
-                .and_then(parse_count)
-                .or(payload.user_count.map(|count| count.max(0) as u64)),
-            stable_id: Some(rid),
-            extra: with_start_source(
-                json!({
-                    "roomId": payload.id_str,
-                    "status": payload.status,
-                    "roomStatus": payload.room_status,
-                    "secUid": anchor.as_ref().map(|user| user.sec_uid.clone()).unwrap_or_default(),
-                }),
-                start_source,
-            ),
-        })
+        Ok(room_info_from_payload(payload, anchor, &rid))
     }
 
     async fn stream_plan(&self, room: &RoomRef, qn: u32) -> Result<StreamPlan, PlatformError> {
@@ -518,12 +465,24 @@ struct EnterData {
     user: Option<Anchor>,
 }
 
+/// 只把字符串当作标题字段；缺失、null 或非字符串按未知处理。
+fn deserialize_optional_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::String(text) => Some(text),
+        _ => None,
+    })
+}
+
 #[derive(Debug, Deserialize, Default)]
 struct RoomPayload {
     #[serde(default)]
     id_str: String,
-    #[serde(default)]
-    title: String,
+    #[serde(default, deserialize_with = "deserialize_optional_string")]
+    title: Option<String>,
     #[serde(default)]
     status: i64,
     #[serde(default)]
@@ -670,6 +629,69 @@ pub(crate) async fn live_room_id(
         ));
     }
     Ok((payload.id_str, payload.status == 2))
+}
+
+fn room_info_from_payload(payload: RoomPayload, anchor: Option<Anchor>, rid: &str) -> RoomInfo {
+    let host_name = anchor
+        .as_ref()
+        .map(|user| user.nickname.clone())
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            payload
+                .owner
+                .as_ref()
+                .map(|user| user.nickname.clone())
+                .filter(|name| !name.is_empty())
+        })
+        .unwrap_or_else(|| format!("主播 {rid}"));
+    let title_field_present = payload.title.is_some();
+    let room_name = payload.title.unwrap_or_default();
+    let title_text = !room_name.trim().is_empty();
+    let (started_at, start_source) = if payload.status == 2 {
+        room_started_at(payload.start_time, payload.create_time)
+    } else {
+        (None, None)
+    };
+    let mut extra = with_start_source(
+        json!({
+            "roomId": payload.id_str,
+            "status": payload.status,
+            "roomStatus": payload.room_status,
+            "secUid": anchor.as_ref().map(|user| user.sec_uid.clone()).unwrap_or_default(),
+        }),
+        start_source,
+    );
+    // 单房 enter 原始 title 字段缺失/null/非字符串按未知处理，字符串纯空白才算明确空。
+    crate::scene::mark_title_from_response(&mut extra, title_field_present && title_text);
+    crate::scene::mark_title_explicit_empty(&mut extra, title_field_present && !title_text);
+    RoomInfo {
+        host_name,
+        room_name,
+        avatar_url: anchor
+            .as_ref()
+            .and_then(|user| user.avatar_thumb.as_ref())
+            .and_then(Image::first)
+            .or_else(|| {
+                payload
+                    .owner
+                    .as_ref()
+                    .and_then(|user| user.avatar_thumb.as_ref())
+                    .and_then(Image::first)
+            }),
+        cover_url: payload.cover.as_ref().and_then(Image::first),
+        // enter 接口不给分区，room_view_stats 是「x 在线观众」，不能当分区用。
+        area_name: None,
+        // status: 2 直播中，4 已结束；room_status 同理（0 在播，2 结束）。
+        is_live: payload.status == 2,
+        started_at,
+        online: payload
+            .user_count_str
+            .as_deref()
+            .and_then(parse_count)
+            .or(payload.user_count.map(|count| count.max(0) as u64)),
+        stable_id: Some(rid.to_string()),
+        extra,
+    }
 }
 
 fn offline_room_info(rid: String) -> RoomInfo {
@@ -1679,7 +1701,7 @@ mod tests {
     #[test]
     fn parses_enter_payload() {
         let (payload, anchor) = fixture_room();
-        assert_eq!(payload.title, "测试直播间");
+        assert_eq!(payload.title.as_deref(), Some("测试直播间"));
         assert_eq!(payload.status, 2);
         assert_eq!(payload.user_count_str.as_deref(), Some("1.2万"));
         assert_eq!(
@@ -1698,6 +1720,59 @@ mod tests {
         assert_eq!(qualities[0].name, "原画");
         assert_eq!(qualities[1].key, "sd");
         assert_eq!(qualities[1].qn, 150);
+    }
+
+    #[test]
+    fn t02_single_room_enter_title_marks_explicit_empty_only_for_present_blank_string() {
+        let text = payload_from(serde_json::json!({
+            "id_str": "7708331906513767187",
+            "status": 2,
+            "title": "今晚决赛",
+            "start_time": 1_700_000_000
+        }));
+        let info = room_info_from_payload(text, None, "938611933111");
+        assert_eq!(
+            crate::scene::usable_title(&info).as_deref(),
+            Some("今晚决赛")
+        );
+        assert!(!crate::scene::explicit_empty_title(&info));
+        assert_eq!(start_source_of(&info.extra), Some(START_SOURCE_START));
+
+        for blank in ["", "   ", "\t\n"] {
+            let payload = payload_from(serde_json::json!({
+                "id_str": "7708331906513767187",
+                "status": 2,
+                "title": blank,
+                "create_time": 1_690_000_000
+            }));
+            let info = room_info_from_payload(payload, None, "938611933111");
+            assert!(crate::scene::explicit_empty_title(&info), "{blank:?}");
+            assert!(crate::scene::usable_title(&info).is_none());
+            assert_eq!(start_source_of(&info.extra), Some(START_SOURCE_CREATE));
+        }
+
+        for raw in [
+            serde_json::json!({"id_str": "7708331906513767187", "status": 2}),
+            serde_json::json!({"id_str": "7708331906513767187", "status": 2, "title": null}),
+            serde_json::json!({"id_str": "7708331906513767187", "status": 2, "title": 123}),
+            serde_json::json!({"id_str": "7708331906513767187", "status": 2, "title": "-"}),
+        ] {
+            let info = room_info_from_payload(payload_from(raw), None, "938611933111");
+            assert!(
+                !crate::scene::explicit_empty_title(&info),
+                "缺失/null/非字符串/占位都不是单房明确空: {:?}",
+                info.room_name
+            );
+            assert!(crate::scene::usable_title(&info).is_none());
+        }
+
+        let offline = payload_from(serde_json::json!({
+            "id_str": "7708331906513767187",
+            "status": 4,
+            "title": ""
+        }));
+        let info = room_info_from_payload(offline, None, "938611933111");
+        assert!(!crate::scene::explicit_empty_title(&info));
     }
 
     #[test]

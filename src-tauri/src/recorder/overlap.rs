@@ -1867,6 +1867,109 @@ mod hevc_tests {
     }
 
     #[test]
+    fn closed_recheck_confirms_huya_hevc_short_adjacent_overlap() {
+        // 虎牙 H265 同档换线：新片开头约 1.3 秒声画与旧尾紧挨重复，随后才是新内容。
+        const V_STEP: i64 = 40_000;
+        const A_STEP: i64 = 23_000;
+        const T0: i64 = 1_000_000;
+        let old_v_len = 72usize;
+        let old_a_len = 90usize;
+        let lv = 32usize;
+        let la = 56usize;
+        let extra = 8usize;
+        let old_v: Vec<WindowPacket> = (0..old_v_len)
+            .map(|i| WindowPacket {
+                packet: packet(
+                    (i + 1) as u8,
+                    Some(T0 + i as i64 * V_STEP),
+                    i + 1 >= old_v_len - lv,
+                ),
+                part_pos: 0,
+            })
+            .collect();
+        let old_a: Vec<WindowPacket> = (0..old_a_len)
+            .map(|i| WindowPacket {
+                packet: packet((i + 1) as u8, Some(T0 + i as i64 * A_STEP), false),
+                part_pos: 0,
+            })
+            .collect();
+        let old = OldWindow {
+            parts: vec![3],
+            video: old_v.clone(),
+            audio: old_a.clone(),
+            full: true,
+            hevc: true,
+        };
+        // H265 重封装的前两个匹配视频包允许偏移抖动，后续包必须稳定。
+        let stable_v = 120_000i64;
+        let diffs: Vec<i64> = (0..lv)
+            .map(|i| match i {
+                0 => stable_v + 49_000,
+                1 => stable_v - 24_500,
+                _ => stable_v,
+            })
+            .collect();
+        let v_cut = old_v_len - lv;
+        let a_cut = old_a_len - la;
+        let mut new_v: Vec<Packet> = (0..lv)
+            .map(|i| {
+                let old_pkt = old_v[v_cut + i].packet;
+                packet(
+                    (v_cut + i + 1) as u8,
+                    Some(old_pkt.dts_us.unwrap() - diffs[i]),
+                    i == 0,
+                )
+            })
+            .collect();
+        let new_v_extra_start = new_v[lv - 1].dts_us.unwrap() + V_STEP;
+        for i in 0..extra {
+            new_v.push(packet(
+                (200 + i) as u8,
+                Some(new_v_extra_start + i as i64 * V_STEP),
+                false,
+            ));
+        }
+        let stable_a = 80_000i64;
+        let mut new_a: Vec<Packet> = (0..la)
+            .map(|i| {
+                packet(
+                    (a_cut + i + 1) as u8,
+                    Some(old_a[a_cut + i].packet.dts_us.unwrap() - stable_a),
+                    false,
+                )
+            })
+            .collect();
+        let new_a_extra_start = new_a[la - 1].dts_us.unwrap() + A_STEP;
+        for i in 0..extra {
+            new_a.push(packet(
+                (210 + i) as u8,
+                Some(new_a_extra_start + i as i64 * A_STEP),
+                false,
+            ));
+        }
+        let new = NewTracks {
+            video: new_v,
+            audio: new_a,
+            truncated: false,
+        };
+        let (analysis, reason) = classify_with_reason(&old, &new, true);
+        let Analysis::Partial(plan) = analysis else {
+            panic!("封口完整后应确认 H265 短重叠: {reason:?}");
+        };
+        assert_eq!(reason, None);
+        assert_eq!(plan.old_part, 3);
+        assert_eq!(plan.dropped_video, lv as u64);
+        assert_eq!(plan.dropped_audio, la as u64);
+        assert_eq!(plan.overlap_ms, 1_329);
+        assert_eq!(plan.video_offset_us, stable_v + 49_000);
+        assert_eq!(
+            plan.audio_shift_us,
+            stable_a - (stable_v + 49_000),
+            "音频修正仍以首对有效 DTS 锚点相减"
+        );
+    }
+
+    #[test]
     fn hevc_leading_deviation_needs_stable_tail_and_100ms_cap() {
         let stable = 200_000;
         let at_cap = pairs(&[stable + 100_000, stable - 100_000, stable, stable, stable]);

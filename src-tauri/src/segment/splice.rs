@@ -16,6 +16,8 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use crate::ffmpeg;
 use crate::recorder::overlap::Cut;
 
+mod internal;
+
 const REMUX_TIMEOUT_SECS: u64 = 300;
 const PROBE_TIMEOUT_SECS: u64 = 300;
 const MERGE_TIMEOUT_SECS: u64 = 600;
@@ -39,10 +41,13 @@ pub(crate) struct Prepared {
     _scratch: Option<tempfile::TempDir>,
     parts: Vec<PreparedPart>,
     duration_us: i64,
+    internal: internal::InternalState,
 }
 
 struct PreparedPart {
     index: u32,
+    /// 该物理临时片覆盖的原始分片号及各自原始修改时间（联合重封装时为多片）。
+    covered: Vec<(u32, i64, u64)>,
     /// 未受影响的原始分片路径，或临时目录里的重封装分片路径。
     path: PathBuf,
     /// 实际保留内容的大小（原始字节或重封装后字节）。
@@ -107,6 +112,38 @@ impl Prepared {
         cuts: &[Cut],
         duplicates: &[u32],
     ) -> Result<Self, String> {
+        Self::build_internal(source, cuts, duplicates, &[]).await
+    }
+
+    /// 在既有裁剪/整片跳过之外，应用 291 的片内无损滤包与局部校时决定。
+    /// 没有片内命中时完全保持原 `build` 路径。
+    pub(crate) async fn build_internal(
+        source: &Path,
+        cuts: &[Cut],
+        duplicates: &[u32],
+        hits: &[crate::recorder::internal_scan::Hit],
+    ) -> Result<Self, String> {
+        if hits.is_empty() {
+            return Self::build_legacy(source, cuts, duplicates).await;
+        }
+        internal::build(source, cuts, duplicates, hits, &[]).await
+    }
+
+    /// 显式传入进程代次分界，禁止把重启前后各自归零的分片当作连续写入。
+    pub(crate) async fn build_for_runs(
+        source: &Path,
+        cuts: &[Cut],
+        duplicates: &[u32],
+        hits: &[crate::recorder::internal_scan::Hit],
+        run_starts: &[u32],
+    ) -> Result<Self, String> {
+        if hits.is_empty() {
+            return Self::build_legacy(source, cuts, duplicates).await;
+        }
+        internal::build(source, cuts, duplicates, hits, run_starts).await
+    }
+
+    async fn build_legacy(source: &Path, cuts: &[Cut], duplicates: &[u32]) -> Result<Self, String> {
         if crate::process::shutting_down() {
             return Err("应用正在退出，已取消分片合并".into());
         }
@@ -393,6 +430,7 @@ impl Prepared {
                 };
             prepared_parts.push(PreparedPart {
                 index: plan.index,
+                covered: vec![(plan.index, plan.mtime, plan.prepared_size)],
                 path: plan.prepared_path.clone(),
                 size: plan.prepared_size,
                 mtime: plan.mtime,
@@ -424,15 +462,45 @@ impl Prepared {
             _scratch: scratch,
             parts: prepared_parts,
             duration_us,
+            internal: internal::InternalState::default(),
         })
     }
 
     /// 返回保留分片的（片号，实际大小，原始分片 mtime Unix 秒），按片号升序。
+    /// 联合重封装的相邻分片保留各自原片号与修改时间，共享同一物理临时片。
     pub(crate) fn metas(&self) -> Vec<(u32, u64, i64)> {
-        self.parts
-            .iter()
-            .map(|part| (part.index, part.size, part.mtime))
-            .collect()
+        let mut metas = Vec::new();
+        for part in &self.parts {
+            if part.covered.is_empty() {
+                metas.push((part.index, part.size, part.mtime));
+            } else {
+                for &(index, mtime, size) in &part.covered {
+                    metas.push((index, size, mtime));
+                }
+            }
+        }
+        metas
+    }
+
+    /// 该输出片号范围 `[start, end)` 是否从中间切开了联合重封装依赖。
+    /// 独立开头即可播放的普通分片始终返回 false。
+    pub(crate) fn conflict_split(&self, start: u32, end: Option<u32>) -> bool {
+        self.parts.iter().any(|part| {
+            if part.covered.is_empty() {
+                return false;
+            }
+            let mut inside = false;
+            let mut outside = false;
+            for &(index, _, _) in &part.covered {
+                let in_range = index >= start && end.is_none_or(|end| index < end);
+                if in_range {
+                    inside = true;
+                } else {
+                    outside = true;
+                }
+            }
+            inside && outside
+        })
     }
 
     /// 裁剪拼接后的有效总时长（微秒）。
@@ -445,16 +513,39 @@ impl Prepared {
     ///
     /// 沿用原合并的容器参数与 FLV 音频时间修正；先写临时文件并校验各轨压缩包
     /// 数量，再原子改名提交。已存在且非空的成品不会被覆盖，任何异常返回 `Err`。
+    #[cfg(test)]
     pub(crate) async fn merge_range(
         &self,
         output: &Path,
         start: u32,
         end: Option<u32>,
     ) -> Result<u64, String> {
+        self.merge_with_receipt(output, start, end, None).await
+    }
+
+    /// 先把校验通过的临时成片摘要交给清单持有者，清单落盘后才允许发布。
+    pub(crate) async fn merge_with_receipt(
+        &self,
+        output: &Path,
+        start: u32,
+        end: Option<u32>,
+        record: Option<&mut (dyn FnMut(String) -> Result<(), String> + Send)>,
+    ) -> Result<u64, String> {
+        if self.conflict_split(start, end) {
+            return Err("合并范围切断了不可拆的内部分片依赖".into());
+        }
         let selected: Vec<&PreparedPart> = self
             .parts
             .iter()
-            .filter(|part| part.index >= start && end.is_none_or(|end| part.index < end))
+            .filter(|part| {
+                if part.covered.is_empty() {
+                    part.index >= start && end.is_none_or(|end| part.index < end)
+                } else {
+                    part.covered
+                        .iter()
+                        .any(|&(index, _, _)| index >= start && end.is_none_or(|end| index < end))
+                }
+            })
             .collect();
         if selected.is_empty() {
             return Err("没有分片".into());
@@ -558,9 +649,32 @@ impl Prepared {
         let expected_video: u64 = selected.iter().map(|part| part.video_packets).sum();
         let expected_audio: u64 = selected.iter().map(|part| part.audio_packets).sum();
         verify_merged_output(&staging, expected_video, expected_audio).await?;
+        if self.internal.has_internal {
+            internal::verify_merged_tracks(&staging, expected_video, expected_audio).await?;
+        }
         // 每条裁剪接缝前后做短区间解码，不重编码，也不逐帧解码整场直播。
         for part in selected.iter().filter(|part| part.seam) {
             validate_seam_decode(&staging, part.offset_us, selected[0].offset_us).await?;
+        }
+        // 片内重复滤除与联合重封装的每处接缝同样做局部严格解码复验。
+        for part in &selected {
+            if let Some(rel_offsets) = self.internal.unit_checks.get(&part.index) {
+                for &rel in rel_offsets {
+                    let join_offset_us = part
+                        .offset_us
+                        .checked_add(rel)
+                        .ok_or_else(|| "内部修复接缝时间溢出".to_string())?;
+                    validate_seam_decode(&staging, join_offset_us, selected[0].offset_us).await?;
+                }
+            }
+        }
+        if let Some(record) = record {
+            let path = staging.clone();
+            let hash = tokio::task::spawn_blocking(move || crate::fsutil::file_sha256(&path))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            record(hash)?;
         }
         let staging_path = staging.clone();
         let output_path = output.to_path_buf();
@@ -869,12 +983,7 @@ async fn run_ffprobe(
     })
 }
 
-async fn remux_part(
-    original: &Path,
-    output: &Path,
-    trim: Option<(u64, u64)>,
-    shift_ticks: i64,
-) -> Result<(), String> {
+fn local_copy_command(original: &Path) -> tokio::process::Command {
     let mut command = crate::process::background_async(ffmpeg::binary());
     command
         .arg("-hide_banner")
@@ -892,6 +1001,16 @@ async fn remux_part(
         .arg("0:a")
         .arg("-c")
         .arg("copy");
+    command
+}
+
+async fn remux_part(
+    original: &Path,
+    output: &Path,
+    trim: Option<(u64, u64)>,
+    shift_ticks: i64,
+) -> Result<(), String> {
+    let mut command = local_copy_command(original);
     if let Some((keep_video, _)) = trim {
         command
             .arg("-bsf:v")

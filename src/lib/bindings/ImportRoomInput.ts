@@ -11,7 +11,11 @@ platform: string | null, uid: string, roomId: string, shortId: string | null, un
 /**
  * 平台给出的本场开播时间；导入时带上，避免沿用上一次的开播时间。
  */
-startedAt: number | null, online: number | null,
+startedAt: number | null,
+/**
+ * 开播时间来源（抖音区分 start_time / create_time）；旧调用方可缺失，未知不当作 start_time。
+ */
+startedAtSource: string | null, online: number | null,
 /**
  * 斗鱼轮播标志；导入时写进房间 extra，避免刷新后误判。
  */

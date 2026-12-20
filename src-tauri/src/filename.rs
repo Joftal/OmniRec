@@ -10,6 +10,8 @@ use jiff::ZonedDateTime;
 
 /// 默认模板：平台-主播-标题-日期_时间。
 pub const DEFAULT_TEMPLATE: &str = "{platform}-{host}-{title}-{date}_{time}";
+/// 本场没有可信标题时，仅在路径模板的 `{title}` 变量位置使用的占位词。
+pub const UNTITLED_TITLE: &str = "未命名直播";
 /// 模板长度上限：再长就只是在浪费路径预算。
 pub const MAX_TEMPLATE_CHARS: usize = 180;
 /// Windows 默认路径上限 260（按 UTF-16 码元计）。
@@ -87,7 +89,7 @@ pub fn render(
         out.push_str(&value);
     }
 
-    let stem = sanitize(&out, "未命名直播", max_chars, strip_emoji);
+    let stem = sanitize(&out, UNTITLED_TITLE, max_chars, strip_emoji);
     Ok(stem)
 }
 
@@ -129,7 +131,19 @@ fn value_of(name: &str, parts: &NameParts, time: &ZonedDateTime) -> Result<Strin
         "platform" => parts.platform.to_string(),
         "platform_id" => parts.platform_id.to_string(),
         "host" => parts.host.to_string(),
-        "title" => parts.title.to_string(),
+        "title" => {
+            let title = parts.title.trim();
+            if title.is_empty()
+                || matches!(
+                    title,
+                    "-" | "--" | "—" | "null" | "undefined" | "N/A" | "n/a"
+                )
+            {
+                UNTITLED_TITLE.to_string()
+            } else {
+                parts.title.to_string()
+            }
+        }
         "area" => parts.area.to_string(),
         "room_key" => parts.room_key.to_string(),
         "qn" => parts.qn.to_string(),
@@ -403,6 +417,56 @@ mod tests {
             stem,
             format!("哔哩哔哩-示例主播-示例直播标题 🎮-{date}_{time}")
         );
+    }
+
+    #[test]
+    fn missing_title_only_falls_back_at_title_variable() {
+        let mut missing = parts();
+        missing.title = "";
+        let ts = 1_791_366_450;
+        assert_eq!(
+            render("{host}-{title}-{time}", &missing, ts, false, 120).expect("render"),
+            format!(
+                "示例主播-{}-{}",
+                UNTITLED_TITLE,
+                crate::clock::local_at(ts).strftime("%H-%M-%S")
+            )
+        );
+        assert_eq!(
+            render("{title}", &missing, ts, false, 120).expect("render"),
+            UNTITLED_TITLE
+        );
+        // 没有 {title} 变量的模板保持原样，不因缺标题额外拼入占位词。
+        assert_eq!(
+            render("{host}-{time}", &missing, ts, false, 120).expect("render"),
+            format!(
+                "示例主播-{}",
+                crate::clock::local_at(ts).strftime("%H-%M-%S")
+            )
+        );
+        // 纯空白与占位词都按缺标题处理；仅替换变量值。
+        missing.title = "   ";
+        assert_eq!(
+            render("{host}-{title}", &missing, ts, false, 120).expect("render"),
+            format!("示例主播-{UNTITLED_TITLE}")
+        );
+        for placeholder in ["-", "--", "—", "null", "undefined", "N/A", "n/a"] {
+            missing.title = placeholder;
+            assert_eq!(
+                render("{title}", &missing, ts, false, 120).expect("render"),
+                UNTITLED_TITLE,
+                "占位词 {placeholder} 不进入路径"
+            );
+        }
+        let titled = parts();
+        assert_eq!(
+            render("{host}-{title}", &titled, ts, false, 120).expect("render"),
+            "示例主播-示例直播标题 🎮"
+        );
+        // 占位词只在路径中使用，长度预算和清洗仍由同一渲染器约束。
+        let fallback = render("{host}-{title}", &missing, ts, true, 4).expect("render");
+        assert_eq!(utf16_len(&fallback), 4);
+        assert!(!fallback.is_empty());
     }
 
     #[test]

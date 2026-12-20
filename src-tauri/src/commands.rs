@@ -28,6 +28,8 @@ use crate::stream::demo;
 #[cfg(debug_assertions)]
 use omnirec_ipc::StreamDescriptor;
 
+mod title_rules;
+
 #[tauri::command]
 pub async fn app_info(state: State<'_, AppState>) -> Result<AppInfo, AppError> {
     let mut info = state.info.clone();
@@ -88,11 +90,7 @@ pub async fn rooms_list(state: State<'_, AppState>) -> Result<Vec<RoomView>, App
     let rooms = state.db.list_rooms()?;
     Ok(rooms
         .into_iter()
-        .map(|room| RoomView {
-            recording: state.recorder.active(&room.id),
-            error: state.recorder.last_error(&room.id),
-            room,
-        })
+        .map(|room| state.recorder.view_for_room(room))
         .collect())
 }
 
@@ -120,11 +118,7 @@ pub async fn room_restore(
         .ok_or_else(|| AppError::Internal("房间不存在".into()))?;
     state.broker.invalidate(&room_ref(&room));
     let _ = app.emit(EVENT_ROOMS_CHANGED, ());
-    Ok(RoomView {
-        recording: state.recorder.active(&room.id),
-        error: state.recorder.last_error(&room.id),
-        room,
-    })
+    Ok(state.recorder.view_for_room(room))
 }
 
 #[tauri::command]
@@ -170,13 +164,122 @@ fn canonical_reference(reference: &RoomRef, info: &RoomInfo) -> RoomRef {
     }
 }
 
-/// 添加房间：先解析稳定 ID，再查重；同一直播间只保留一条记录。
-/// 新增房间时是否立即自动开录：除了开播与自动录制开关，还必须遵守该房间
-/// 之前保存的标题包含/排除规则（F-60，软删重加也不能绕过）。
-fn room_auto_start_on_add(room: &RoomRecord) -> bool {
-    room.is_live && room.auto_record && crate::monitor::auto_record_allowed(room, &room.title)
+/// 添加/恢复/导入房间时是否满足立即自动开录的用户意图与已知标题规则。
+fn room_auto_start_on_add(room: &RoomRecord, trusted_title: Option<&str>) -> bool {
+    room.is_live
+        && room.auto_record
+        && !room.monitor_paused
+        && title_rules::title_gate_allows_start(room, trusted_title)
 }
 
+/// 新建或软删重加都算新身份：先清掉旧刷新/旧任务/旧离线证据，再登记本次新鲜房态响应，
+/// 让 start_checked 能取到本场真实标题与开播时间来源；旧观测不得污染重加。
+fn register_fresh_room_observation(room: &RoomRecord, info: &crate::platform::RoomInfo) -> bool {
+    crate::monitor::bump_room_epoch(&room.id);
+    crate::monitor::forget_room_evidence(&room.id);
+    crate::monitor::evidence::observe(room, info) != crate::monitor::evidence::Verdict::Stale
+}
+
+/// 抖音开播时间来源只接受平台明确标为 start_time 的本次响应；create_time/未知不算。
+fn import_douyin_start_source(value: Option<&str>) -> Option<&'static str> {
+    match value.map(str::trim) {
+        Some(crate::platform::douyin::START_SOURCE_START) => {
+            Some(crate::platform::douyin::START_SOURCE_START)
+        }
+        Some(crate::platform::douyin::START_SOURCE_CREATE) => {
+            Some(crate::platform::douyin::START_SOURCE_CREATE)
+        }
+        _ => None,
+    }
+}
+
+/// 已确认立即自动开录且缺可靠开播时间依据的抖音房间，才需要一次新鲜房态查询；
+/// 不逐条查询全部导入关注。若本场仍会进行唯一一次标题补查，该补查会顺带取得
+/// 新鲜房态/来源，这里不重复请求；包含词仍缺标题时本来就会等待，也不再单独查房。
+/// 仅排除词且补查已经结束、标题仍未知时会放行开录，因此仍须一次新鲜房态核实来源。
+fn douyin_start_needs_fresh_query(room: &RoomRecord, trusted_title: Option<&str>) -> bool {
+    if room.platform != "douyin" || !room.is_live || !room.auto_record || room.monitor_paused {
+        return false;
+    }
+    if room
+        .started_at
+        .and_then(crate::scene::usable_start_seconds)
+        .is_some()
+        && crate::monitor::evidence::session_started_source(&room.id, room.started_at)
+            == Some(crate::platform::douyin::START_SOURCE_START)
+    {
+        return false;
+    }
+    // 本场标题规则与补查状态仍不允许放行（包含词等待标题、仅排除但补查在途/未结束）：
+    // 由 start_checked 的唯一一次标题补查或等待处理，不再单独发新鲜房态查询。
+    if trusted_title.is_none()
+        && title_rules::keywords_active(room)
+        && !crate::recorder::title_allows_missing(room)
+    {
+        return false;
+    }
+    true
+}
+
+/// 添加、导入、重新开启自动录制及规则保存重判共用相同的标题和场次检查。
+/// 手动添加刚做过单房查询，不重复请求。导入或恢复时缺失来源才通过监控取得新鲜房态。
+async fn start_from_command_parts(
+    app: &AppHandle,
+    db: &crate::db::Db,
+    broker: &crate::broker::StreamBroker,
+    recorder: &std::sync::Arc<crate::recorder::Recorder>,
+    room: &RoomRecord,
+    just_queried: bool,
+) {
+    let title = crate::monitor::evidence::committed_title(&room.id);
+    if !room_auto_start_on_add(room, title.as_deref()) || recorder.is_recording(&room.id) {
+        return;
+    }
+    if crate::settings::load(db).monitor_interval_sec == 0
+        || title_rules::auto_start_limited(recorder, room)
+    {
+        return;
+    }
+    if !just_queried && douyin_start_needs_fresh_query(room, title.as_deref()) {
+        crate::monitor::check_room(app, db, broker, recorder, room).await;
+        return;
+    }
+    if let Err(err) = recorder.start_checked(app, broker, room).await {
+        if matches!(&err, AppError::StartDeferred(message) if message == "等待确认本场标题")
+        {
+            recorder.report_scene_title_waiting(Some(app), room);
+            return;
+        }
+        if crate::recorder::auto_start_stopped(&err) {
+            return;
+        }
+        let message = err.localized_message();
+        if recorder.last_error(&room.id).as_deref() != Some(message.as_str()) {
+            tracing::warn!(room_id = %room.id, error = %err, "自动开录未完成");
+            recorder.set_error(&room.id, message);
+            recorder.broadcast_room(app, &room.id);
+        }
+    }
+}
+
+async fn start_from_command(
+    app: &AppHandle,
+    state: &AppState,
+    room: &RoomRecord,
+    just_queried: bool,
+) {
+    start_from_command_parts(
+        app,
+        &state.db,
+        &state.broker,
+        &state.recorder,
+        room,
+        just_queried,
+    )
+    .await;
+}
+
+/// 添加房间：先解析稳定 ID，再查重；同一直播间只保留一条记录。
 #[tauri::command]
 pub async fn room_add(
     app: AppHandle,
@@ -195,7 +298,8 @@ pub async fn room_add(
     };
     let reference = resolve_input(expanded.as_deref().unwrap_or(&input))?;
     let info =
-        crate::proxy::notice::with_rooms(Vec::new(), state.broker.room_info(&reference)).await?;
+        crate::proxy::notice::with_rooms(Vec::new(), state.broker.room_info_fresh(&reference))
+            .await?;
     let canonical = canonical_reference(&reference, &info);
     let monitor = monitor.unwrap_or(true);
     // 不监控就没有「自动录制」可言，直接按关闭处理，避免出现看不见的录制。
@@ -243,6 +347,7 @@ pub async fn room_add(
     }
     if let Some(ref existing) = existing {
         if !state.db.room_removed(&existing.id)? {
+            let _commit = state.recorder.room_commit(&existing.id).await;
             // 与监控/刷新共用判定顺序：身份不符或比已提交房态更旧的迟到回应不得反向覆盖资料。
             let observed = crate::monitor::evidence::matches_room(existing, &info)
                 && crate::monitor::evidence::observe(existing, &info)
@@ -254,10 +359,20 @@ pub async fn room_add(
                 .db
                 .get_room(&existing.id)?
                 .ok_or_else(|| AppError::Internal("房间不存在".into()))?;
+            if observed {
+                if let Some(started) = crate::broker::room_observation_start(&info) {
+                    state
+                        .recorder
+                        .review_live_title(Some(&app), &room, &info, started, false);
+                }
+            }
+            let view = state.recorder.view_for_room(room);
             return Ok(AddRoomResult {
-                recording: state.recorder.active(&room.id),
-                error: state.recorder.last_error(&room.id),
-                room,
+                room: view.room,
+                recording: view.recording,
+                error: view.error,
+                title_state: view.title_state,
+                title_missing: view.title_missing,
                 created: false,
             });
         }
@@ -320,9 +435,9 @@ pub async fn room_add(
     };
 
     let room = state.db.insert_room(&draft, &info)?;
-    // 新建或软删重加都算新身份：旧刷新/旧任务/旧离线证据不得接续。
-    crate::monitor::bump_room_epoch(&room.id);
-    crate::monitor::forget_room_evidence(&room.id);
+    // 新建或软删重加都算新身份：先清掉旧证据，再登记本次新鲜房态响应，
+    // 保留真实标题与开播时间来源（与手动开录的 observe 语义一致）。
+    let observed = register_fresh_room_observation(&room, &info);
     state.recorder.clear_detect_error(&room.id);
     tracing::info!(
         target: "omnirec_lib::commands",
@@ -335,23 +450,17 @@ pub async fn room_add(
     );
     let _ = app.emit(EVENT_ROOMS_CHANGED, ());
 
-    if room_auto_start_on_add(&room) {
-        // 走 start_checked：拿锁后重新读库复查移除/暂停/自动录制与失败冷却，
-        // 与监控路径完全同构。
-        if let Err(err) = state
-            .recorder
-            .start_checked(&app, &state.broker, &room)
-            .await
-        {
-            tracing::warn!(target: "omnirec_lib::commands", room_id = %room.id, error = %err, "添加房间后自动开录失败");
-            state.recorder.set_error(&room.id, err.localized_message());
-        }
+    if observed {
+        start_from_command(&app, &state, &room, true).await;
     }
 
+    let view = state.recorder.view_for_room(room);
     Ok(AddRoomResult {
-        recording: state.recorder.active(&room.id),
-        error: state.recorder.last_error(&room.id),
-        room,
+        room: view.room,
+        recording: view.recording,
+        error: view.error,
+        title_state: view.title_state,
+        title_missing: view.title_missing,
         created: true,
     })
 }
@@ -626,7 +735,7 @@ fn import_room_info(
 ) -> crate::platform::RoomInfo {
     // 两个平台的 extra 是刷新时回填状态的缓存，键不能混用：
     // 斗鱼没有 UID，轮播标记必须保留；B 站继续用 UID 做批量状态映射。
-    let extra = if platform == "douyu" {
+    let mut extra = if platform == "douyu" {
         serde_json::json!({
             "roomId": item.room_id.trim(),
             "liveStatus": if item.is_live { 1 } else { 0 },
@@ -655,6 +764,24 @@ fn import_room_info(
             "liveStatus": if item.is_live { 1 } else { 0 },
         })
     };
+    if platform == "douyin" {
+        let source = if item.is_live && item.started_at.is_some() {
+            import_douyin_start_source(item.started_at_source.as_deref())
+        } else {
+            None
+        };
+        extra = crate::platform::douyin::with_start_source(extra, source);
+    }
+    // 只有这次关注快照确实带回的标题/开播时间才算本场响应依据；
+    // 没来源（旧调用方或空值）时保留展示值，但绝不能标成可靠 start_time。
+    crate::scene::mark_title_from_response(
+        &mut extra,
+        item.is_live && !item.title.trim().is_empty(),
+    );
+    crate::scene::mark_started_at_from_response(
+        &mut extra,
+        item.is_live && item.started_at.is_some(),
+    );
     crate::platform::RoomInfo {
         host_name: uname.to_string(),
         room_name: item.title.clone(),
@@ -858,14 +985,7 @@ pub async fn rooms_import(
         );
     }
     for room in outcome.started {
-        if let Err(err) = state
-            .recorder
-            .start_checked(&app, &state.broker, &room)
-            .await
-        {
-            tracing::warn!(target: "omnirec_lib::commands", room_id = %room.id, error = %err, "导入后自动开录失败");
-            state.recorder.set_error(&room.id, err.localized_message());
-        }
+        start_from_command(&app, &state, &room, false).await;
     }
 
     Ok(RoomsImportResult {
@@ -1080,7 +1200,12 @@ fn import_rooms_batch(
                             uid,
                             "导入关注：恢复已移除房间"
                         );
-                        if restored_room.is_live && restored_room.auto_record {
+                        let observed = register_fresh_room_observation(&restored_room, &info);
+                        let trusted_title =
+                            crate::monitor::evidence::committed_title(&restored_room.id);
+                        if observed
+                            && room_auto_start_on_add(&restored_room, trusted_title.as_deref())
+                        {
                             started.push(restored_room);
                         }
                     }
@@ -1239,7 +1364,9 @@ fn import_rooms_batch(
                     uid,
                     "导入关注：新建房间"
                 );
-                if room.is_live && room.auto_record {
+                let observed = register_fresh_room_observation(&room, &info);
+                let trusted_title = crate::monitor::evidence::committed_title(&room.id);
+                if observed && room_auto_start_on_add(&room, trusted_title.as_deref()) {
                     started.push(room);
                 }
             }
@@ -1374,11 +1501,7 @@ pub async fn room_refresh(
     if room.removed_at.is_none() {
         state.recorder.broadcast_room(&app, &room.id);
     }
-    Ok(RoomView {
-        recording: state.recorder.active(&room.id),
-        error: state.recorder.last_error(&room.id),
-        room,
-    })
+    Ok(state.recorder.view_for_room(room))
 }
 
 #[tauri::command]
@@ -1389,6 +1512,7 @@ pub async fn room_set_auto_record(
     enabled: bool,
 ) -> Result<(), AppError> {
     tracing::info!(target: "omnirec_lib::commands", room_id = %id, enabled, "设置自动录制");
+    let commit = state.recorder.room_commit(&id).await;
     let room = state
         .db
         .get_room(&id)?
@@ -1399,33 +1523,23 @@ pub async fn room_set_auto_record(
         ));
     }
     state.db.set_auto_record(&id, enabled)?;
+    let mut room = room;
+    room.auto_record = enabled;
 
     if enabled {
         state.recorder.resume_auto(&id);
+    } else {
+        // 关闭自动录制只撤销尚未接管的自动开录与待启动，不停止已开始的录像，也不取消手动开录。
+        state.recorder.cancel_auto_start(&id);
     }
+    // 先释放提交锁再触发新自动开录，避免开录接管复查与这里互相等待。
+    drop(commit);
     if enabled && room.is_live && !room.monitor_paused && !state.recorder.is_recording(&id) {
         if state.recorder.scene_start_tracked(&id) {
             // 新场阶段恢复自动录制也回到统一调度（可信标题/一次补查规则）。
             state.recorder.reactivate_scene_start(&app, &id);
-        } else if crate::monitor::auto_record_allowed(&room, &room.title) {
-            // 走 start_checked：用户从关闭到再次打开可能只隔一瞬，拿锁后必须
-            // 重新读库确认自动录制仍然是开的，否则这次开录会盖掉刚做的关闭。
-            if let Err(err) = state
-                .recorder
-                .start_checked(&app, &state.broker, &room)
-                .await
-            {
-                tracing::warn!(target: "omnirec_lib::commands", room_id = %id, error = %err, "开启自动录制后开录失败");
-                state.recorder.set_error(&id, err.localized_message());
-            }
-        }
-    } else if !enabled {
-        // 解析线路可能已经跑了几秒：先打取消标记，让在途的自动开录在拉 ffmpeg 前退出。
-        state.recorder.cancel_start(&id);
-        if state.recorder.is_recording(&id) {
-            if let Err(err) = state.recorder.stop(&app, &id, "stopped").await {
-                tracing::warn!(target: "omnirec_lib::commands", room_id = %id, error = %err, "关闭自动录制时停止录制失败");
-            }
+        } else {
+            start_from_command(&app, &state, &room, false).await;
         }
     }
     state.recorder.broadcast_room(&app, &id);
@@ -1441,6 +1555,7 @@ pub async fn room_set_monitor(
     paused: bool,
 ) -> Result<(), AppError> {
     tracing::info!(target: "omnirec_lib::commands", room_id = %id, paused, "设置房间监控");
+    let _commit = state.recorder.room_commit(&id).await;
     state.db.set_monitor_paused(&id, paused)?;
     if paused {
         // 暂停监控只撤销待启动/补试，不打断正在录制的健康会话。
@@ -1490,6 +1605,38 @@ fn validate_room_split_rule(
     ))
 }
 
+/// 写回单房规则并返回标题关键词是否发生有效变化；写库失败时原规则保持不变。
+#[allow(clippy::too_many_arguments)]
+fn save_room_rules(
+    db: &crate::db::Db,
+    id: &str,
+    note: &str,
+    tags: &str,
+    title_include: Option<&str>,
+    title_exclude: Option<&str>,
+    split_max_duration_sec: Option<i64>,
+    split_max_size_mb: Option<i64>,
+    notify_live: Option<bool>,
+    notify_error: Option<bool>,
+) -> Result<bool, AppError> {
+    let previous = db.get_room(id)?;
+    let keywords_changed = previous
+        .as_ref()
+        .is_some_and(|room| title_rules::rules_changed(room, title_include, title_exclude));
+    db.set_room_rules(
+        id,
+        note,
+        tags,
+        title_include,
+        title_exclude,
+        split_max_duration_sec,
+        split_max_size_mb,
+        notify_live,
+        notify_error,
+    )?;
+    Ok(keywords_changed)
+}
+
 /// 单房间规则/备注：一次写回，前端保存按钮触发。
 // 前端一次提交完整规则表，保持扁平参数与 IPC 形状一致。
 #[allow(clippy::too_many_arguments)]
@@ -1514,18 +1661,36 @@ pub async fn room_set_rules(
     };
     let (split_max_duration_sec, split_max_size_mb) =
         validate_room_split_rule(split_max_duration_sec, split_max_size_mb)?;
-    state.db.set_room_rules(
+    let clean_include = clean(title_include);
+    let clean_exclude = clean(title_exclude);
+    let _commit = state.recorder.room_commit(&id).await;
+    let keywords_changed = save_room_rules(
+        &state.db,
         &id,
         note.trim(),
         tags.trim(),
-        clean(title_include).as_deref(),
-        clean(title_exclude).as_deref(),
+        clean_include.as_deref(),
+        clean_exclude.as_deref(),
         split_max_duration_sec,
         split_max_size_mb,
         notify_live,
         notify_error,
     )?;
+    if keywords_changed {
+        // 正式录制中实质修改规则：结束尚未完成的首次标题核对，不拿新规则追删当前录像。
+        state.recorder.cancel_title_review(&id);
+    }
     state.recorder.broadcast_room(&app, &id);
+    if keywords_changed {
+        // 保存成功立即返回；重判、查房与开录都在后台按最新已保存规则异步进行。
+        title_rules::schedule_rule_review(
+            &app,
+            state.db.clone(),
+            state.broker.clone(),
+            state.recorder.clone(),
+            &id,
+        );
+    }
     Ok(())
 }
 
@@ -4672,6 +4837,32 @@ mod tests {
         }
     }
 
+    fn douyin_import_item(
+        room_id: &str,
+        internal_room_id: &str,
+        title: &str,
+        started_at: Option<i64>,
+        started_at_source: Option<&str>,
+    ) -> ImportRoomInput {
+        ImportRoomInput {
+            platform: Some("douyin".into()),
+            uid: "uid-dy".into(),
+            room_id: room_id.into(),
+            short_id: Some(room_id.into()),
+            uname: "抖音主播".into(),
+            title: title.into(),
+            avatar_url: None,
+            cover_url: None,
+            area_name: None,
+            is_live: true,
+            started_at,
+            started_at_source: started_at_source.map(str::to_string),
+            online: Some(10),
+            video_loop: None,
+            internal_room_id: Some(internal_room_id.into()),
+        }
+    }
+
     #[test]
     fn room_add_restoration_respects_stored_title_filters() {
         let db = crate::db::Db::open(Path::new(":memory:")).unwrap();
@@ -4709,19 +4900,455 @@ mod tests {
         assert_eq!(mismatch.title_include.as_deref(), Some("新番"));
         assert_eq!(mismatch.title_exclude.as_deref(), Some("录播"));
         assert!(
-            !room_auto_start_on_add(&mismatch),
+            !room_auto_start_on_add(&mismatch, Some("录播回放")),
             "不满足标题包含规则时重加不得自动开录"
+        );
+        assert!(
+            room_auto_start_on_add(&mismatch, None),
+            "可信标题未知时不能用库中历史标题直接否决，应留给 start_checked 补查一次"
         );
         let excluded = db.insert_room(&draft, &info("新番 录播")).unwrap();
         assert!(
-            !room_auto_start_on_add(&excluded),
+            !room_auto_start_on_add(&excluded, Some("新番 录播")),
             "命中标题排除规则时重加不得自动开录"
         );
         let matched = db.insert_room(&draft, &info("新番 第1集")).unwrap();
         assert!(
-            room_auto_start_on_add(&matched),
+            room_auto_start_on_add(&matched, Some("新番 第1集")),
             "标题满足原保存规则时才允许自动开录"
         );
+    }
+
+    #[test]
+    fn room_rule_save_flags_only_effective_keyword_changes_and_keeps_old_rules_on_failure() {
+        let db = crate::db::Db::open(Path::new(":memory:")).unwrap();
+        db.exec_batch_for_test(
+            "INSERT INTO room (id, platform, room_key, canonical_url, title, host_name,
+                               is_live, auto_record, created_at, updated_at, note, tags,
+                               title_include, title_exclude)
+             VALUES ('rules', 'bilibili', '100', 'https://live.bilibili.com/100', '标题', '主播',
+                     1, 1, 1, 1, '旧备注', '旧标签', 'LPL，决赛', '重播');",
+        )
+        .unwrap();
+        // 备注、标签、通知、切分覆盖及等价关键词写法都不算有效变化。
+        assert!(!save_room_rules(
+            &db,
+            "rules",
+            "新备注",
+            "新标签",
+            Some(" 决赛 , lpl , lpl "),
+            Some("重播，重播"),
+            Some(0),
+            Some(128),
+            Some(true),
+            Some(false),
+        )
+        .unwrap());
+        let room = db.get_room("rules").unwrap().unwrap();
+        assert_eq!(room.note, "新备注");
+        assert_eq!(room.tags, "新标签");
+        assert_eq!(room.title_include.as_deref(), Some(" 决赛 , lpl , lpl "));
+        // 任一栏的有效词集合真正变化才返回 true。
+        assert!(save_room_rules(
+            &db,
+            "rules",
+            "新备注",
+            "新标签",
+            Some("决赛"),
+            Some("重播"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap());
+        assert!(save_room_rules(
+            &db,
+            "rules",
+            "新备注",
+            "新标签",
+            Some("决赛"),
+            Some("重播,录播"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap());
+        // 写库失败：旧规则保持不变，也不会报告保存成功。
+        db.exec_batch_for_test(
+            "CREATE TRIGGER reject_rules_update BEFORE UPDATE ON room
+             BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+        )
+        .unwrap();
+        assert!(save_room_rules(
+            &db,
+            "rules",
+            "失败备注",
+            "失败标签",
+            Some("新番"),
+            Some("重播"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .is_err());
+        let room = db.get_room("rules").unwrap().unwrap();
+        assert_eq!(room.note, "新备注");
+        assert_eq!(room.title_include.as_deref(), Some("决赛"));
+        assert_eq!(room.title_exclude.as_deref(), Some("重播,录播"));
+    }
+
+    #[test]
+    fn douyin_restored_import_observes_fresh_source_and_forgets_old_evidence() {
+        use crate::monitor::evidence::{self, Verdict};
+        use crate::platform::douyin::START_SOURCE_START;
+        let db = crate::db::Db::open(Path::new(":memory:")).unwrap();
+        db.exec_batch_for_test(
+            "INSERT INTO room (id, platform, room_key, canonical_url, title, host_name,
+                               is_live, auto_record, created_at, updated_at, title_include, title_exclude)
+             VALUES ('dy-import-restore', 'douyin', '938611933111',
+                     'https://live.douyin.com/938611933111', '录播回放', '主播',
+                     1, 1, 1, 1, '新番', '录播');",
+        )
+        .unwrap();
+        db.delete_room("dy-import-restore").unwrap();
+        // 旧场证据（旧标题、更晚的待核实时间、旧观测序号）不得接续到重加房间。
+        evidence::forget("dy-import-restore");
+        evidence::seed_scene(
+            "dy-import-restore",
+            "douyin",
+            Some(100),
+            Some(START_SOURCE_START),
+            Some("旧标题"),
+        );
+        assert_eq!(
+            evidence::observe_parts("dy-import-restore", 99, true, Some(200)),
+            Verdict::Live
+        );
+        assert!(evidence::has_pending_scene("dy-import-restore"));
+
+        let item = douyin_import_item(
+            "938611933111",
+            "7708331906513767187",
+            "新番 第1集",
+            Some(300),
+            Some(START_SOURCE_START),
+        );
+        let settings = crate::settings::load(&db);
+        let outcome = import_rooms_batch(&db, vec![item], true, true, &settings, 1).unwrap();
+        assert_eq!((outcome.added, outcome.restored), (1, 1));
+        assert_eq!(outcome.started.len(), 1);
+        let room = &outcome.started[0];
+        assert_eq!(room.id, "dy-import-restore");
+        assert_eq!(room.removed_at, None);
+        assert_eq!(room.title_include.as_deref(), Some("新番"));
+        assert_eq!(room.title_exclude.as_deref(), Some("录播"));
+        assert!(
+            !evidence::has_pending_scene(&room.id),
+            "恢复重加前必须先清掉旧场待核实证据"
+        );
+        assert_eq!(
+            crate::monitor::evidence::committed_title(&room.id).as_deref(),
+            Some("新番 第1集"),
+            "必须保留本次响应的真实标题"
+        );
+        assert_eq!(
+            evidence::session_started_source(&room.id, Some(300)),
+            Some(START_SOURCE_START),
+            "必须保留本次响应的 start_time 来源，start_inner 才能拿到"
+        );
+        assert_eq!(evidence::session_started_source(&room.id, Some(200)), None);
+        assert_eq!(
+            crate::monitor::evidence::committed_title("dy-import-restore").as_deref(),
+            Some("新番 第1集"),
+            "旧证据不能覆盖重加后的标题"
+        );
+        evidence::forget(&room.id);
+    }
+
+    #[test]
+    fn douyin_import_does_not_fabricate_start_source_and_fresh_query_is_narrow() {
+        use crate::monitor::evidence;
+        use crate::platform::douyin::{START_SOURCE_CREATE, START_SOURCE_START};
+        let db = crate::db::Db::open(Path::new(":memory:")).unwrap();
+        let settings = crate::settings::load(&db);
+
+        let missing = douyin_import_item(
+            "938611933112",
+            "7708331906513767188",
+            "未知来源",
+            Some(310),
+            None,
+        );
+        let batch = import_rooms_batch(&db, vec![missing], true, true, &settings, 1).unwrap();
+        let missing_room = batch.started.first().expect("缺省来源仍按在播导入");
+        assert_eq!(
+            evidence::session_started_source(&missing_room.id, Some(310)),
+            None,
+            "没来源的导入不能伪造成 start_time"
+        );
+        let trusted = crate::monitor::evidence::committed_title(&missing_room.id);
+        assert!(
+            douyin_start_needs_fresh_query(missing_room, trusted.as_deref()),
+            "确需立即开录又缺可靠来源的抖音房间需要一次新鲜查询"
+        );
+        let mut gated = missing_room.clone();
+        gated.title_include = Some("新番".into());
+        assert!(
+            !douyin_start_needs_fresh_query(&gated, None),
+            "关键词生效且标题未知时应交给 start_checked 的唯一一次标题补查，不重复查询"
+        );
+        assert!(
+            douyin_start_needs_fresh_query(&gated, Some("未知来源")),
+            "可信标题已知时缺少来源仍需为开录补一次新鲜房态"
+        );
+        let mut not_auto = missing_room.clone();
+        not_auto.auto_record = false;
+        assert!(!douyin_start_needs_fresh_query(
+            &not_auto,
+            trusted.as_deref()
+        ));
+        evidence::forget(&missing_room.id);
+
+        let created = douyin_import_item(
+            "938611933113",
+            "7708331906513767189",
+            "只有创建时间",
+            Some(320),
+            Some(START_SOURCE_CREATE),
+        );
+        let batch = import_rooms_batch(&db, vec![created], true, true, &settings, 1).unwrap();
+        let created_room = batch
+            .started
+            .first()
+            .expect("create_time 可展示并如实记录来源");
+        assert_eq!(
+            evidence::session_started_source(&created_room.id, Some(320)),
+            Some(START_SOURCE_CREATE),
+            "create_time 保留真实来源，不得升级为 start_time"
+        );
+        assert!(douyin_start_needs_fresh_query(
+            created_room,
+            crate::monitor::evidence::committed_title(&created_room.id).as_deref()
+        ));
+        evidence::forget(&created_room.id);
+
+        let started = douyin_import_item(
+            "938611933114",
+            "7708331906513767190",
+            "真实开播",
+            Some(330),
+            Some(START_SOURCE_START),
+        );
+        let batch = import_rooms_batch(&db, vec![started], true, true, &settings, 1).unwrap();
+        let started_room = batch.started.first().expect("start_time 可直接开录");
+        assert_eq!(
+            evidence::session_started_source(&started_room.id, Some(330)),
+            Some(START_SOURCE_START)
+        );
+        assert!(
+            !douyin_start_needs_fresh_query(
+                started_room,
+                crate::monitor::evidence::committed_title(&started_room.id).as_deref()
+            ),
+            "已有真实 start_time 来源时不得再发多余的新鲜查询"
+        );
+        evidence::forget(&started_room.id);
+
+        // 旧调用方缺失来源字段时，整理出的 RoomInfo 不能伪造 start_time 标记。
+        let legacy = ImportRoomInput {
+            started_at_source: None,
+            ..douyin_import_item(
+                "938611933115",
+                "7708331906513767191",
+                "旧调用",
+                Some(340),
+                None,
+            )
+        };
+        let info = import_room_info(&legacy, "douyin", "uid-dy", "抖音主播");
+        assert_eq!(crate::platform::douyin::start_source_of(&info.extra), None);
+        assert_eq!(
+            crate::scene::reliable_info_start("douyin", &info),
+            None,
+            "缺来源时即使带展示时间也不能当作可靠 start_time"
+        );
+    }
+
+    #[test]
+    fn douyin_fresh_query_keeps_title_refetch_shared_and_checks_source_after_exclude_only() {
+        use crate::monitor::evidence;
+        use crate::platform::douyin::START_SOURCE_START;
+        let mut room = filtered_room("旧标题", None, Some("重播"));
+        room.id = "dy-286-refetch".into();
+        room.platform = "douyin".into();
+        room.room_key = "286286".into();
+        room.canonical_url = "https://live.douyin.com/286286".into();
+        room.is_live = true;
+        room.started_at = Some(500);
+        evidence::forget(&room.id);
+        // 仅排除、缺标题且本场补查尚未结束：由 start_checked 的唯一一次标题补查取得新鲜房态与来源。
+        assert!(!douyin_start_needs_fresh_query(&room, None));
+        // 包含词缺标题必然等待标题，不额外发起新鲜房态查询。
+        let mut include = room.clone();
+        include.title_include = Some("决赛".into());
+        assert!(!douyin_start_needs_fresh_query(&include, None));
+        // 无关键词不触发标题补查，开录前仍须核实来源。
+        let mut plain = room.clone();
+        plain.title_exclude = None;
+        assert!(douyin_start_needs_fresh_query(&plain, None));
+        // 仅排除且本场补查已结束、标题仍为空时会按缺失标题放行，因此必须补一次
+        // 新鲜房态核实抖音开播时间来源，不能因放宽排除词省掉。
+        let permit = evidence::begin_title_refetch(&room.id).expect("占用本场唯一补查");
+        assert!(evidence::complete_title_refetch(&room.id, permit));
+        assert!(douyin_start_needs_fresh_query(&room, None));
+        // 新鲜响应已给出可靠 start_time 来源时不再重复查房。
+        let info = RoomInfo {
+            host_name: "主播".into(),
+            room_name: String::new(),
+            avatar_url: None,
+            cover_url: None,
+            area_name: None,
+            is_live: true,
+            started_at: Some(500),
+            online: None,
+            stable_id: Some("286286".into()),
+            extra: crate::platform::douyin::with_start_source(
+                serde_json::json!({"roomId": "286286"}),
+                Some(START_SOURCE_START),
+            ),
+        };
+        assert_eq!(evidence::observe(&room, &info), evidence::Verdict::Live);
+        assert!(!douyin_start_needs_fresh_query(&room, None));
+        evidence::forget(&room.id);
+    }
+
+    #[test]
+    fn douyin_import_restore_known_mismatch_skips_but_unknown_title_keeps_refetch() {
+        use crate::monitor::evidence;
+        use crate::platform::douyin::START_SOURCE_START;
+        let db = crate::db::Db::open(Path::new(":memory:")).unwrap();
+        let seed = |id: &str, key: &str| {
+            db.exec_batch_for_test(&format!(
+                "INSERT INTO room (id, platform, room_key, canonical_url, title, host_name,
+                                   is_live, auto_record, created_at, updated_at, title_include, title_exclude)
+                 VALUES ('{id}', 'douyin', '{key}', 'https://live.douyin.com/{key}',
+                         '录播回放', '主播', 1, 1, 1, 1, '新番', '录播');"
+            ))
+            .unwrap();
+            db.delete_room(id).unwrap();
+        };
+        let settings = crate::settings::load(&db);
+        seed("dy-known-mismatch", "938611933121");
+        let known = douyin_import_item(
+            "938611933121",
+            "7708331906513767201",
+            "录播回放",
+            Some(400),
+            Some(START_SOURCE_START),
+        );
+        let outcome = import_rooms_batch(&db, vec![known], true, true, &settings, 1).unwrap();
+        assert_eq!(outcome.restored, 1);
+        assert!(
+            outcome.started.is_empty(),
+            "本次响应真实标题已知不符合规则时必须正常跳过"
+        );
+        assert_eq!(
+            crate::monitor::evidence::committed_title("dy-known-mismatch").as_deref(),
+            Some("录播回放"),
+            "即使不自动开录，也要保留本次新鲜响应标题"
+        );
+        evidence::forget("dy-known-mismatch");
+
+        seed("dy-unknown-title", "938611933122");
+        let unknown = douyin_import_item(
+            "938611933122",
+            "7708331906513767202",
+            "",
+            Some(410),
+            Some(START_SOURCE_START),
+        );
+        let outcome = import_rooms_batch(&db, vec![unknown], true, true, &settings, 1).unwrap();
+        let room = outcome
+            .started
+            .first()
+            .expect("可信标题未知时不能拿库中历史标题否决补查机会");
+        assert_eq!(room.title, "录播回放", "库中历史标题仅用于展示沿用");
+        assert_eq!(
+            crate::monitor::evidence::committed_title(&room.id),
+            None,
+            "历史回填标题不算本场可信标题"
+        );
+        assert!(
+            evidence::committed_title_state(&room.id) == Some(None),
+            "场景已初始化但本场标题未知，留给 start_checked 补查一次"
+        );
+        assert!(room_auto_start_on_add(room, None));
+        assert!(
+            !douyin_start_needs_fresh_query(room, None),
+            "标题补查会走同一次新鲜查询，不额外重复请求"
+        );
+        evidence::forget(&room.id);
+    }
+
+    #[test]
+    fn douyin_fresh_start_observation_updates_evidence_and_db() {
+        use crate::monitor::evidence;
+        use crate::platform::douyin::START_SOURCE_START;
+        let db = crate::db::Db::open(Path::new(":memory:")).unwrap();
+        let item = douyin_import_item(
+            "938611933131",
+            "7708331906513767211",
+            "旧标题",
+            Some(500),
+            None,
+        );
+        let settings = crate::settings::load(&db);
+        let outcome = import_rooms_batch(&db, vec![item], true, true, &settings, 1).unwrap();
+        let room = outcome.started.first().expect("导入在播房间").clone();
+        let info = RoomInfo {
+            host_name: "抖音主播".into(),
+            room_name: "新鲜标题".into(),
+            avatar_url: None,
+            cover_url: None,
+            area_name: None,
+            is_live: true,
+            started_at: Some(500),
+            online: Some(12),
+            stable_id: Some("938611933131".into()),
+            extra: crate::platform::douyin::with_start_source(
+                serde_json::json!({
+                    "roomId": "7708331906513767211",
+                    "uid": "uid-dy",
+                    "shortId": "938611933131",
+                    "liveStatus": 1,
+                }),
+                Some(START_SOURCE_START),
+            ),
+        };
+        let epoch = crate::monitor::room_epoch(&room.id);
+        assert_eq!(evidence::observe(&room, &info), evidence::Verdict::Live);
+        let current = crate::monitor::commit_refreshed_observation(&room, &info, &db, epoch)
+            .unwrap()
+            .expect("新鲜响应应写回当前房间");
+        assert_eq!(current.title, "新鲜标题");
+        assert_eq!(
+            crate::monitor::evidence::committed_title(&room.id).as_deref(),
+            Some("新鲜标题")
+        );
+        assert_eq!(
+            evidence::session_started_source(&room.id, Some(500)),
+            Some(START_SOURCE_START)
+        );
+        assert!(!evidence::has_pending_scene(&room.id));
+        assert_eq!(
+            db.get_room(&room.id).unwrap().unwrap().title,
+            "新鲜标题",
+            "开录前重读库必须拿到本次新鲜响应资料"
+        );
+        evidence::forget(&room.id);
     }
 
     #[tokio::test]
@@ -4749,7 +5376,7 @@ mod tests {
         assert!(recorder.last_error("rm").is_none());
         assert_eq!(room_broker_target(&db, "missing").unwrap(), None);
         assert!(
-            room_auto_start_on_add(&filtered_room("任意标题", None, None)),
+            room_auto_start_on_add(&filtered_room("任意标题", None, None), None),
             "辅助构造器保持基本自动开录条件"
         );
     }
@@ -5542,6 +6169,7 @@ mod tests {
             area_name: None,
             is_live: true,
             started_at: Some(1_792_050_615),
+            started_at_source: None,
             online: Some(10),
             video_loop: None,
             internal_room_id: None,
@@ -5568,6 +6196,7 @@ mod tests {
             area_name: None,
             is_live: false,
             started_at: None,
+            started_at_source: None,
             online: None,
             video_loop: None,
             internal_room_id: None,
@@ -5616,6 +6245,7 @@ mod tests {
             area_name: None,
             is_live: false,
             started_at: None,
+            started_at_source: None,
             online: Some(0),
             video_loop: Some(true),
             internal_room_id: None,
@@ -5753,6 +6383,7 @@ mod tests {
             area_name: None,
             is_live,
             started_at: is_live.then_some(1_700_000_000),
+            started_at_source: None,
             online: is_live.then_some(100),
             video_loop: Some(false),
             internal_room_id: None,
@@ -5774,6 +6405,7 @@ mod tests {
                 area_name: None,
                 is_live: true,
                 started_at: Some(1_600_000_000),
+                started_at_source: None,
                 online: Some(10),
                 video_loop: None,
                 internal_room_id: None,

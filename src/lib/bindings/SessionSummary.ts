@@ -3,7 +3,11 @@
 /**
  * 单个房间的录制历史汇总；详情抽屉的合计/可合并数不依赖分页结果。
  */
-export type SessionSummary = { total: number, totalBytes: number, mergeable: number, totalDurationMs: number,
+export type SessionSummary = {
+/**
+ * 已登记的录像文件数，含合并成片。场次与时长只统计已结束的原录制任务。
+ */
+fileCount: number, total: number, totalBytes: number, mergeable: number, totalDurationMs: number,
 /**
  * 最近 7 天的场次、时长与体积。
  */

@@ -27,6 +27,8 @@ const BACKOFF_BASE: Duration = Duration::from_secs(5);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
 /// 房态证据 ID 在 extra 中的隐藏键；不参与前端展示，也不携带任何路由信息。
 const OBSERVATION_FIELD: &str = "_omnirecObservationId";
+/// 房态请求实际发起时刻（相对进程内单调锚点的纳秒偏移）；用于区分开录前后发出的请求。
+const OBSERVATION_START_FIELD: &str = "_omnirecObservationStartedAtNanos";
 /// 路由切换、凭据变化导致的过期结果最多重新解析次数，避免配置持续变动时死循环。
 const MAX_RESOLVE_ATTEMPTS: usize = 4;
 
@@ -90,18 +92,78 @@ pub fn observation_id(info: &RoomInfo) -> u64 {
 
 /// 把证据 ID 写入 extra 的隐藏字段，保留平台原有字段。
 fn attach_observation_id(info: &mut RoomInfo, id: u64) {
+    set_hidden_number(info, OBSERVATION_FIELD, id);
+}
+
+/// 隐藏数值字段统一写入逻辑：不破坏非对象 extra，原有内容包在 `value` 中保留。
+fn set_hidden_number(info: &mut RoomInfo, key: &str, value: u64) {
     if let serde_json::Value::Object(map) = &mut info.extra {
-        map.insert(OBSERVATION_FIELD.to_string(), serde_json::Value::from(id));
+        map.insert(key.to_string(), serde_json::Value::from(value));
         return;
     }
     let old = std::mem::replace(&mut info.extra, serde_json::Value::Null);
     let mut map = serde_json::Map::new();
-    map.insert(OBSERVATION_FIELD.to_string(), serde_json::Value::from(id));
+    map.insert(key.to_string(), serde_json::Value::from(value));
     if !old.is_null() {
-        // 非对象 extra 也不能丢原内容，包一层保留。
         map.insert("value".to_string(), old);
     }
     info.extra = serde_json::Value::Object(map);
+}
+
+fn observation_clock_anchor() -> Instant {
+    static ANCHOR: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *ANCHOR.get_or_init(Instant::now)
+}
+
+/// 写入本次真实请求的发起时刻；读取时无需依赖 broker 实例或响应完成时刻。
+fn attach_observation_start(info: &mut RoomInfo, started: Instant) {
+    let anchor = observation_clock_anchor();
+    let offset = match started.checked_duration_since(anchor) {
+        Some(ahead) => ahead.as_nanos().min(i64::MAX as u128) as i64,
+        None => {
+            -(anchor
+                .saturating_duration_since(started)
+                .as_nanos()
+                .min(i64::MAX as u128) as i64)
+        }
+    };
+    if let serde_json::Value::Object(map) = &mut info.extra {
+        map.insert(
+            OBSERVATION_START_FIELD.to_string(),
+            serde_json::Value::from(offset),
+        );
+        return;
+    }
+    let old = std::mem::replace(&mut info.extra, serde_json::Value::Null);
+    let mut map = serde_json::Map::new();
+    map.insert(
+        OBSERVATION_START_FIELD.to_string(),
+        serde_json::Value::from(offset),
+    );
+    if !old.is_null() {
+        map.insert("value".to_string(), old);
+    }
+    info.extra = serde_json::Value::Object(map);
+}
+
+/// 本次房态响应对应的实际请求发起时间；缺失标记（合成/批量/快照数据）返回 None。
+pub fn room_observation_start(info: &RoomInfo) -> Option<Instant> {
+    let offset = info
+        .extra
+        .get(OBSERVATION_START_FIELD)
+        .and_then(serde_json::Value::as_i64)?;
+    let delta = Duration::from_nanos(offset.unsigned_abs());
+    let anchor = observation_clock_anchor();
+    Some(if offset >= 0 {
+        anchor + delta
+    } else {
+        anchor - delta
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn attach_observation_start_for_test(info: &mut RoomInfo, started: Instant) {
+    attach_observation_start(info, started);
 }
 
 /// 只基于 Route 的公开字段生成可比较快照，避免依赖具体实现的私有字段。
@@ -874,6 +936,7 @@ impl StreamBroker {
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                         .wrapping_add(1);
                     attach_observation_id(&mut info, observation);
+                    attach_observation_start(&mut info, started);
                     let info = Arc::new(info);
                     let mut inner = self.inner.lock().expect("broker 状态被污染");
                     if inner.epoch_for(&room.platform) != epoch
@@ -2290,6 +2353,84 @@ mod tests {
         let serialized = serde_json::to_string(&broker_result.extra).unwrap();
         assert!(!serialized.contains("http://"));
         assert!(!serialized.contains("127.0.0.1"));
+    }
+
+    #[test]
+    fn observation_start_records_request_initiation_and_preserves_extra() {
+        let mut plain = info(serde_json::json!({ "roomId": 9999 }));
+        assert_eq!(room_observation_start(&plain), None);
+        let first = Instant::now();
+        attach_observation_start(&mut plain, first);
+        attach_observation_id(&mut plain, 7);
+        let decoded = room_observation_start(&plain).expect("应能读回请求发起时间");
+        let drift = if decoded >= first {
+            decoded - first
+        } else {
+            first - decoded
+        };
+        assert!(
+            drift <= Duration::from_micros(1),
+            "时间往返误差过大：{drift:?}"
+        );
+        assert_eq!(observation_id(&plain), 7);
+        assert_eq!(plain.extra["roomId"], 9999);
+
+        // 同一响应被多处消费/共享时携带同一发起时刻，不因读取时刻改变。
+        let cached = Arc::new(plain.clone());
+        let consumer = cached.clone();
+        assert_eq!(
+            room_observation_start(&cached),
+            room_observation_start(&consumer)
+        );
+        let serialized = serde_json::to_string(&cached.extra).unwrap();
+        assert!(!serialized.contains("http://"));
+        assert!(!serialized.contains("127.0.0.1"));
+
+        // 非对象 extra 也要保留原内容，并区分不同请求的发起时刻。
+        let mut wrapped = info(serde_json::json!("legacy"));
+        let second = first + Duration::from_secs(5);
+        attach_observation_start(&mut wrapped, second);
+        assert_eq!(wrapped.extra["value"], "legacy");
+        let later = room_observation_start(&wrapped).expect("包装 extra 后仍可读取");
+        assert!(later > decoded, "后发起的请求必须保持更晚的发起时刻");
+        let later_drift = if later >= second {
+            later - second
+        } else {
+            second - later
+        };
+        assert!(later_drift <= Duration::from_micros(1));
+    }
+
+    #[test]
+    fn shared_fresh_info_result_keeps_original_request_start() {
+        let started = Instant::now();
+        let mut shared = info(serde_json::json!({ "roomId": 1 }));
+        attach_observation_id(&mut shared, 11);
+        attach_observation_start(&mut shared, started);
+        let result = FreshInfoResult {
+            seq: 1,
+            info: Arc::new(shared),
+            route: RouteStamp {
+                platform: "bilibili".into(),
+                purpose: Purpose::Room,
+                endpoint: None,
+                direct: true,
+                revision: 1,
+            },
+            credential_generation: 0,
+        };
+        let waiter = result.info.clone();
+        assert_eq!(
+            room_observation_start(&result.info),
+            room_observation_start(&waiter)
+        );
+        let decoded = room_observation_start(&waiter).expect("共享结果应带发起时间");
+        let drift = if decoded >= started {
+            decoded - started
+        } else {
+            started - decoded
+        };
+        assert!(drift <= Duration::from_micros(1));
     }
 
     #[test]

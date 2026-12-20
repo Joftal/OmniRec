@@ -11,11 +11,13 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use super::internal_scan::{Hit, Span};
 use super::overlap::Cut;
 use super::timeline::Timeline;
 use crate::segment::{self, Prepared};
 
-const SPLICING_VERSION: u32 = 1;
+const SPLICING_VERSION_V1: u32 = 1;
+const SPLICING_VERSION: u32 = 2;
 
 type PartMeta = (u32, u64, i64);
 
@@ -46,9 +48,12 @@ pub(crate) struct ManifestSplicing {
     /// 有效时间轴映射摘要（不含弹幕校正记录，可在校正后复用）。
     #[serde(default)]
     pub(crate) timeline_sha256: String,
-    /// 裁剪决定（cuts + duplicate_parts）的输入摘要。
+    /// 裁剪决定（cuts + duplicate_parts，v2 还含 internal）的输入摘要。
     #[serde(default)]
     pub(crate) decisions_sha256: String,
+    /// 片内重复修复决定（v2 新增）；v1 回执没有该字段时必须为空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) internal: Vec<Hit>,
 }
 
 /// 将未被时间窗口接受的试录原件移出分片集合，不删除。仅针对同一场最后一次试启动。
@@ -95,14 +100,182 @@ pub(crate) fn normalize_decisions(cuts: &[Cut], duplicate_parts: &[u32]) -> (Vec
     (cuts, duplicate_parts)
 }
 
-fn decisions_digest(cuts: &[Cut], duplicate_parts: &[u32]) -> String {
+fn decisions_digest_v1(cuts: &[Cut], duplicate_parts: &[u32]) -> String {
     let body = serde_json::to_vec(&serde_json::json!({
-        "version": SPLICING_VERSION,
+        "version": SPLICING_VERSION_V1,
         "cuts": cuts,
         "duplicate_parts": duplicate_parts,
     }))
     .unwrap_or_default();
     sha256_hex(&body)
+}
+
+fn decisions_digest_v2(cuts: &[Cut], duplicate_parts: &[u32], internal: &[Hit]) -> String {
+    let body = serde_json::to_vec(&serde_json::json!({
+        "version": SPLICING_VERSION,
+        "cuts": cuts,
+        "duplicate_parts": duplicate_parts,
+        "internal": internal,
+    }))
+    .unwrap_or_default();
+    sha256_hex(&body)
+}
+
+/// 回执版本与片内决定必须匹配：v1 只能无片内决定，v2 必须实际携带片内决定。
+fn check_receipt_version(receipt: &ManifestSplicing) -> Result<(), String> {
+    match receipt.version {
+        SPLICING_VERSION_V1 if receipt.internal.is_empty() => Ok(()),
+        SPLICING_VERSION_V1 => Err("v1 裁剪回执不能包含内部修复决定".into()),
+        SPLICING_VERSION if !receipt.internal.is_empty() => Ok(()),
+        SPLICING_VERSION => Err("v2 裁剪回执缺少内部修复决定".into()),
+        _ => Err("裁剪回执版本不受支持".into()),
+    }
+}
+
+fn ranges_overlap(a: [u64; 2], b: [u64; 2]) -> bool {
+    a[0] < a[1] && b[0] < b[1] && a[0] < b[1] && b[0] < a[1]
+}
+
+fn range_overlaps_tail(range: [u64; 2], keep: u64) -> bool {
+    range[0] < range[1] && range[1] > keep
+}
+
+fn span_has_packets(span: &Span) -> bool {
+    span.video[0] < span.video[1] || span.audio[0] < span.audio[1]
+}
+
+/// 校验单处片内重复决定的结构：A/B 两侧齐全、包范围合法、同片同轨互不重叠。
+pub(crate) fn validate_internal_shape(hit: &Hit) -> Result<(), &'static str> {
+    if hit.start_ms < 0
+        || hit.end_ms <= hit.start_ms
+        || hit.audio_rate == 0
+        || hit.audio_samples == 0
+    {
+        return Err("内部修复可疑区间非法");
+    }
+    if hit.spans.is_empty() {
+        return Err("内部修复缺少分片范围");
+    }
+    let mut totals = [[0u64; 2]; 2];
+    let first_part = hit.spans[0].part;
+    if hit.spans.len() > 4 {
+        return Err("内部修复超出相邻片范围");
+    }
+    for (index, span) in hit.spans.iter().enumerate() {
+        if span.video[0] > span.video[1] || span.audio[0] > span.audio[1] {
+            return Err("内部修复包范围非法");
+        }
+        if !span_has_packets(span) || span.part.abs_diff(first_part) > 1 || span.part < first_part {
+            return Err("内部修复缺少连续的分片");
+        }
+        for (track, [lo, hi]) in [span.video, span.audio].into_iter().enumerate() {
+            let n = &mut totals[usize::from(!span.first)][track];
+            *n = n.checked_add(hi - lo).ok_or("内部修复包数越界")?;
+        }
+        for prev in &hit.spans[..index] {
+            if prev.part == span.part
+                && (ranges_overlap(prev.video, span.video)
+                    || ranges_overlap(prev.audio, span.audio))
+            {
+                return Err("内部修复轨迹范围重叠");
+            }
+        }
+    }
+    if totals[0].contains(&0) || totals[0] != totals[1] {
+        return Err("内部修复缺少保留或丢弃范围");
+    }
+    for video in [true, false] {
+        let mut seq: Vec<_> = hit
+            .spans
+            .iter()
+            .filter_map(|s| {
+                let [lo, hi] = if video { s.video } else { s.audio };
+                (lo != hi).then_some((s.part, lo, hi, s.first))
+            })
+            .collect();
+        seq.sort_unstable();
+        if seq.windows(2).any(|pair| {
+            let [(part, _, hi, keep), (next, lo, _, keep_next)] = pair else {
+                unreachable!()
+            };
+            (!keep && *keep_next) || (part == next && hi != lo) || (part != next && *lo != 0)
+        }) {
+            return Err("内部修复双轨包顺序不连续");
+        }
+    }
+    Ok(())
+}
+
+/// 片内修复与已有裁剪、纯重复或更早片内决定是否范围冲突。
+/// 同一包的保留/丢弃归属只能有一个决定；已有安全决定优先于片内修复。
+pub(crate) fn internal_conflicts(hit: &Hit, cuts: &[Cut], dups: &[u32], earlier: &[Hit]) -> bool {
+    for (index, span) in hit.spans.iter().enumerate() {
+        if span.video[0] > span.video[1] || span.audio[0] > span.audio[1] {
+            return true;
+        }
+        for prev in &hit.spans[..index] {
+            if prev.part == span.part
+                && (ranges_overlap(prev.video, span.video)
+                    || ranges_overlap(prev.audio, span.audio))
+            {
+                return true;
+            }
+        }
+        if dups.contains(&span.part) {
+            return true;
+        }
+        if cuts
+            .iter()
+            .any(|cut| span.part > cut.old_part && span.part < cut.new_part)
+        {
+            return true;
+        }
+        for cut in cuts.iter().filter(|cut| cut.old_part == span.part) {
+            if cut.keep_video == 0 || cut.keep_audio == 0 {
+                return true;
+            }
+            if span_has_packets(span)
+                && (range_overlaps_tail(span.video, cut.keep_video)
+                    || range_overlaps_tail(span.audio, cut.keep_audio))
+            {
+                return true;
+            }
+        }
+    }
+    for cut in cuts {
+        let touches_before = hit.spans.iter().any(|span| span.part <= cut.old_part);
+        let touches_after = hit.spans.iter().any(|span| span.part >= cut.new_part);
+        if touches_before && touches_after {
+            return true;
+        }
+    }
+    earlier.iter().any(|prev| {
+        hit.spans.iter().any(|a| {
+            prev.spans.iter().any(|b| {
+                a.part == b.part
+                    && (ranges_overlap(a.video, b.video) || ranges_overlap(a.audio, b.audio))
+            })
+        })
+    })
+}
+
+fn validate_internal(
+    internal: &[Hit],
+    cuts: &[Cut],
+    duplicate_parts: &[u32],
+    originals: &[PartFingerprint],
+) -> Result<(), String> {
+    let parts: HashSet<u32> = originals.iter().map(|item| item.part).collect();
+    for (index, hit) in internal.iter().enumerate() {
+        validate_internal_shape(hit).map_err(str::to_string)?;
+        if hit.spans.iter().any(|span| !parts.contains(&span.part)) {
+            return Err("内部修复引用了不存在的分片号".into());
+        }
+        if internal_conflicts(hit, cuts, duplicate_parts, &internal[..index]) {
+            return Err("内部修复范围与已有决定冲突".into());
+        }
+    }
+    Ok(())
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -227,19 +400,31 @@ fn validate_metas(metas: &[PartMeta], originals: &[PartFingerprint]) -> Result<(
 fn build_receipt(
     cuts: Vec<Cut>,
     duplicate_parts: Vec<u32>,
+    internal: Vec<Hit>,
     metas: Vec<PartMeta>,
     originals: Vec<PartFingerprint>,
     timeline: &Timeline,
 ) -> ManifestSplicing {
-    let decisions_sha256 = decisions_digest(&cuts, &duplicate_parts);
+    let (version, decisions_sha256) = if internal.is_empty() {
+        (
+            SPLICING_VERSION_V1,
+            decisions_digest_v1(&cuts, &duplicate_parts),
+        )
+    } else {
+        (
+            SPLICING_VERSION,
+            decisions_digest_v2(&cuts, &duplicate_parts, &internal),
+        )
+    };
     ManifestSplicing {
-        version: SPLICING_VERSION,
+        version,
         cuts,
         duplicate_parts,
         retained: metas,
         originals,
         timeline_sha256: timeline.mapping_sha256(),
         decisions_sha256,
+        internal,
     }
 }
 
@@ -251,20 +436,44 @@ pub(crate) async fn prepare(
     timeline: &Timeline,
 ) -> Result<(Prepared, Vec<PartMeta>, ManifestSplicing), String> {
     let (cuts, duplicate_parts) = normalize_decisions(cuts, duplicate_parts);
-    if cuts.is_empty() && duplicate_parts.is_empty() {
+    let internal = timeline.internal_hits().to_vec();
+    if cuts.is_empty() && duplicate_parts.is_empty() && internal.is_empty() {
         return Err("没有裁剪决定".into());
     }
     let originals = collect_originals(source).await?;
     validate_decisions(&cuts, &duplicate_parts, &originals)?;
+    validate_internal(&internal, &cuts, &duplicate_parts, &originals)?;
     let (timeline_cuts, timeline_dups) =
         normalize_decisions(timeline.cuts(), timeline.duplicate_parts());
     if timeline_cuts != cuts || timeline_dups != duplicate_parts {
         return Err("裁剪决定与有效时间轴记录不一致".into());
     }
-    let prepared = Prepared::build(source, &cuts, &duplicate_parts).await?;
+    let prepared = if internal.is_empty() {
+        Prepared::build(source, &cuts, &duplicate_parts).await?
+    } else {
+        Prepared::build_for_runs(
+            source,
+            &cuts,
+            &duplicate_parts,
+            &internal,
+            &timeline
+                .runs()
+                .iter()
+                .map(|r| r.first_part)
+                .collect::<Vec<_>>(),
+        )
+        .await?
+    };
     let metas = prepared.metas();
     validate_metas(&metas, &originals)?;
-    let receipt = build_receipt(cuts, duplicate_parts, metas.clone(), originals, timeline);
+    let receipt = build_receipt(
+        cuts,
+        duplicate_parts,
+        internal,
+        metas.clone(),
+        originals,
+        timeline,
+    );
     Ok((prepared, metas, receipt))
 }
 
@@ -278,14 +487,17 @@ pub(crate) async fn receipt_from_timeline(
         return Err("时间轴会话与待恢复场次不一致".into());
     }
     let (cuts, duplicate_parts) = normalize_decisions(timeline.cuts(), timeline.duplicate_parts());
-    if cuts.is_empty() && duplicate_parts.is_empty() {
+    let internal = timeline.internal_hits().to_vec();
+    if cuts.is_empty() && duplicate_parts.is_empty() && internal.is_empty() {
         return Err("时间轴没有裁剪决定".into());
     }
     let originals = collect_originals(source).await?;
     validate_decisions(&cuts, &duplicate_parts, &originals)?;
+    validate_internal(&internal, &cuts, &duplicate_parts, &originals)?;
     Ok(build_receipt(
         cuts,
         duplicate_parts,
+        internal,
         Vec::new(),
         originals,
         timeline,
@@ -301,9 +513,7 @@ pub(crate) async fn verify_manifest(
     receipt: &ManifestSplicing,
     check_originals: bool,
 ) -> Result<(), String> {
-    if receipt.version != SPLICING_VERSION {
-        return Err("裁剪回执版本不受支持".into());
-    }
+    check_receipt_version(receipt)?;
     if !timeline.session_id().is_empty() && timeline.session_id() != session_id {
         return Err("时间轴会话与清单不一致".into());
     }
@@ -316,9 +526,15 @@ pub(crate) async fn verify_manifest(
     if timeline_cuts != cuts || timeline_dups != duplicate_parts {
         return Err("清单裁剪决定与时间轴不一致".into());
     }
-    if receipt.decisions_sha256.is_empty()
-        || receipt.decisions_sha256 != decisions_digest(&cuts, &duplicate_parts)
-    {
+    if receipt.internal != timeline.internal_hits() {
+        return Err("清单内部修复决定与时间轴不一致".into());
+    }
+    let expected_digest = if receipt.version == SPLICING_VERSION_V1 {
+        decisions_digest_v1(&cuts, &duplicate_parts)
+    } else {
+        decisions_digest_v2(&cuts, &duplicate_parts, &receipt.internal)
+    };
+    if receipt.decisions_sha256.is_empty() || receipt.decisions_sha256 != expected_digest {
         return Err("裁剪决定摘要不一致".into());
     }
     if receipt.timeline_sha256.is_empty() || receipt.timeline_sha256 != timeline.mapping_sha256() {
@@ -329,6 +545,12 @@ pub(crate) async fn verify_manifest(
         return Err("裁剪回执原件指纹重复".into());
     }
     validate_decisions(&cuts, &duplicate_parts, &receipt.originals)?;
+    validate_internal(
+        &receipt.internal,
+        &cuts,
+        &duplicate_parts,
+        &receipt.originals,
+    )?;
     if check_originals {
         let current = collect_originals(source).await?;
         if current != receipt.originals {
@@ -384,12 +606,29 @@ pub(crate) fn verify_originals_sync(
     receipt: &ManifestSplicing,
     allow_missing: bool,
 ) -> Result<(), String> {
-    if receipt.version != SPLICING_VERSION {
-        return Err("裁剪回执版本不受支持".into());
-    }
+    check_receipt_version(receipt)?;
     let stored_parts: HashSet<u32> = receipt.originals.iter().map(|item| item.part).collect();
     if receipt.originals.len() != stored_parts.len() {
         return Err("裁剪回执原件指纹重复".into());
+    }
+    if receipt.version == SPLICING_VERSION {
+        let (cuts, duplicate_parts) = normalize_decisions(&receipt.cuts, &receipt.duplicate_parts);
+        if receipt.cuts != cuts || receipt.duplicate_parts != duplicate_parts {
+            return Err("裁剪回执决定未规范化".into());
+        }
+        if receipt.decisions_sha256.is_empty()
+            || receipt.decisions_sha256
+                != decisions_digest_v2(&cuts, &duplicate_parts, &receipt.internal)
+        {
+            return Err("裁剪决定摘要不一致".into());
+        }
+        validate_decisions(&cuts, &duplicate_parts, &receipt.originals)?;
+        validate_internal(
+            &receipt.internal,
+            &cuts,
+            &duplicate_parts,
+            &receipt.originals,
+        )?;
     }
     let current = collect_originals_sync(source)?;
     if !allow_missing {
@@ -606,6 +845,296 @@ mod tests {
             .await
             .is_ok());
         assert!(verify_manifest(&source, "s1", &timeline, &receipt, true)
+            .await
+            .is_err());
+    }
+
+    fn span(part: u32, first: bool, video: [u64; 2], audio: [u64; 2]) -> Span {
+        Span {
+            part,
+            video,
+            audio,
+            first,
+        }
+    }
+
+    fn make_sample_hit(spans: Vec<Span>, start_ms: i64, end_ms: i64) -> Hit {
+        Hit {
+            spans,
+            start_ms,
+            end_ms,
+            audio_rate: 48_000,
+            audio_samples: 1024,
+        }
+    }
+
+    fn sample_hit() -> Hit {
+        make_sample_hit(
+            vec![
+                span(0, true, [0, 4], [0, 6]),
+                span(0, false, [4, 8], [6, 12]),
+            ],
+            0,
+            2_000,
+        )
+    }
+
+    #[test]
+    fn internal_conflicts_detect_cut_tail_duplicates_overlap_and_cut_crossing() {
+        let trim = Cut {
+            old_part: 1,
+            keep_video: 10,
+            keep_audio: 8,
+            new_part: 3,
+            audio_shift_us: 0,
+            overlap_ms: 1_000,
+            video_offset_us: 0,
+        };
+        let cuts = vec![trim.clone()];
+        let kept_prefix = make_sample_hit(
+            vec![
+                span(1, true, [0, 5], [0, 4]),
+                span(1, false, [5, 10], [4, 8]),
+            ],
+            0,
+            2_000,
+        );
+        assert!(!internal_conflicts(&kept_prefix, &cuts, &[], &[]));
+        let mut tail = kept_prefix.clone();
+        tail.spans[1].video = [5, 11];
+        assert!(internal_conflicts(&tail, &cuts, &[], &[]));
+        let mut audio_tail = kept_prefix.clone();
+        audio_tail.spans[1].audio = [4, 9];
+        assert!(internal_conflicts(&audio_tail, &cuts, &[], &[]));
+        assert!(internal_conflicts(&kept_prefix, &cuts, &[1], &[]));
+        assert!(!internal_conflicts(&kept_prefix, &cuts, &[2], &[]));
+        // 跨越裁剪旧片与新片的单处修复不能独立证明坐标。
+        let crossing = make_sample_hit(
+            vec![
+                span(1, true, [0, 5], [0, 4]),
+                span(3, false, [0, 2], [0, 2]),
+            ],
+            0,
+            2_000,
+        );
+        assert!(internal_conflicts(&crossing, &cuts, &[], &[]));
+        // 新片内独立修复可与裁剪共存。
+        let new_side = make_sample_hit(
+            vec![
+                span(3, true, [4, 6], [4, 6]),
+                span(3, false, [6, 8], [6, 8]),
+            ],
+            0,
+            1_000,
+        );
+        assert!(!internal_conflicts(&new_side, &cuts, &[], &[]));
+        // 单轨可在片界为空，整份 A 缺失就不能作为修复依据。
+        let zero = make_sample_hit(
+            vec![
+                span(0, true, [4, 4], [6, 6]),
+                span(0, false, [8, 12], [12, 16]),
+            ],
+            1_000,
+            2_000,
+        );
+        assert!(validate_internal_shape(&zero).is_err());
+        assert!(!internal_conflicts(&zero, &[], &[], &[sample_hit()]));
+        let overlapping = make_sample_hit(
+            vec![
+                span(0, true, [2, 6], [2, 6]),
+                span(0, false, [10, 12], [10, 12]),
+            ],
+            0,
+            1_000,
+        );
+        assert!(internal_conflicts(&overlapping, &[], &[], &[sample_hit()]));
+        assert!(!internal_conflicts(&sample_hit(), &[], &[], &[zero]));
+    }
+
+    #[test]
+    fn internal_shape_requires_both_sides_and_rejects_malformed_ranges() {
+        assert!(validate_internal_shape(&sample_hit()).is_ok());
+        let only_drop = make_sample_hit(vec![span(0, false, [4, 8], [6, 12])], 0, 10);
+        assert!(validate_internal_shape(&only_drop).is_err());
+        let only_keep = make_sample_hit(vec![span(0, true, [0, 4], [0, 6])], 0, 10);
+        assert!(validate_internal_shape(&only_keep).is_err());
+        let bad_range = make_sample_hit(
+            vec![
+                span(0, true, [2, 1], [0, 1]),
+                span(0, false, [4, 8], [0, 2]),
+            ],
+            0,
+            10,
+        );
+        assert!(validate_internal_shape(&bad_range).is_err());
+        let reversed_time = make_sample_hit(sample_hit().spans, 20, 10);
+        assert!(validate_internal_shape(&reversed_time).is_err());
+        let self_overlap = make_sample_hit(
+            vec![
+                span(0, true, [0, 5], [0, 4]),
+                span(0, false, [4, 8], [4, 8]),
+            ],
+            0,
+            10,
+        );
+        assert!(validate_internal_shape(&self_overlap).is_err());
+    }
+
+    #[tokio::test]
+    async fn legacy_v1_receipt_keeps_original_digest_and_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("live.flv");
+        std::fs::write(crate::segment::part_name(&source, 0), b"old-part").unwrap();
+        std::fs::write(crate::segment::part_name(&source, 1), b"new-part").unwrap();
+        let w = 1_700_000_000_000i64;
+        let legacy = cut(0, 1, 4_000);
+        let timeline_json = serde_json::json!({
+            "version": 1,
+            "session_id": "s1",
+            "writer_start_ms": w,
+            "runs": [
+                {"media_start_ms": 0, "media_end_ms": 10_000, "wall_start_ms": w,
+                 "wall_end_ms": w + 10_000, "first_part": 0, "last_part": 0, "recovered": false},
+                {"media_start_ms": 10_000, "media_end_ms": 16_000, "wall_start_ms": w + 14_000,
+                 "wall_end_ms": w + 20_000, "first_part": 1, "last_part": 1, "recovered": false}
+            ],
+            "gaps": [],
+            "cuts": [serde_json::to_value(&legacy).unwrap()],
+            "duplicate_parts": []
+        });
+        std::fs::write(
+            super::super::timeline::timeline_path(&source),
+            timeline_json.to_string(),
+        )
+        .unwrap();
+        let timeline = super::super::timeline::Timeline::load(&source)
+            .unwrap()
+            .unwrap();
+        let receipt = receipt_from_timeline(&source, "s1", &timeline)
+            .await
+            .unwrap();
+        assert_eq!(receipt.version, 1);
+        assert!(receipt.internal.is_empty());
+        let old_body = serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "cuts": [legacy],
+            "duplicate_parts": [],
+        }))
+        .unwrap();
+        assert_eq!(receipt.decisions_sha256, sha256_hex(&old_body));
+        assert_eq!(receipt.timeline_sha256, timeline.mapping_sha256());
+        assert!(verify_manifest(&source, "s1", &timeline, &receipt, true)
+            .await
+            .is_ok());
+        assert!(verify_originals(&source, &receipt, false).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn v2_internal_receipt_validates_consistency_conflicts_and_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("live.flv");
+        std::fs::write(crate::segment::part_name(&source, 0), b"part-zero").unwrap();
+        std::fs::write(crate::segment::part_name(&source, 1), b"part-one").unwrap();
+        let w = 1_700_000_000_000i64;
+        let sample = sample_hit();
+        let timeline_json = serde_json::json!({
+            "version": 1,
+            "session_id": "s1",
+            "writer_start_ms": w,
+            "runs": [
+                {"media_start_ms": 0, "media_end_ms": 20_000, "wall_start_ms": w,
+                 "wall_end_ms": w + 20_000, "first_part": 0, "last_part": 1, "recovered": false}
+            ],
+            "gaps": [],
+            "internal": [serde_json::to_value(&sample).unwrap()]
+        });
+        std::fs::write(
+            super::super::timeline::timeline_path(&source),
+            timeline_json.to_string(),
+        )
+        .unwrap();
+        let timeline = super::super::timeline::Timeline::load(&source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(timeline.internal_hits(), std::slice::from_ref(&sample));
+        let receipt = receipt_from_timeline(&source, "s1", &timeline)
+            .await
+            .unwrap();
+        assert_eq!(receipt.version, 2);
+        assert_eq!(receipt.internal, vec![sample.clone()]);
+        assert_eq!(
+            receipt.decisions_sha256,
+            decisions_digest_v2(&[], &[], std::slice::from_ref(&sample))
+        );
+        verify_manifest(&source, "s1", &timeline, &receipt, true)
+            .await
+            .unwrap();
+        verify_originals(&source, &receipt, false).await.unwrap();
+
+        // 时间轴改动内部决定、回执摘要被改写、v1 夹带内部决定都必须拒绝。
+        let mut changed_timeline = timeline.clone();
+        changed_timeline.set_internal_hits(Vec::new());
+        assert!(
+            verify_manifest(&source, "s1", &changed_timeline, &receipt, true)
+                .await
+                .is_err()
+        );
+        let mut bad_digest = receipt.clone();
+        bad_digest.decisions_sha256 = decisions_digest_v1(&[], &[]);
+        assert!(verify_manifest(&source, "s1", &timeline, &bad_digest, true)
+            .await
+            .is_err());
+        assert!(verify_originals(&source, &bad_digest, false).await.is_err());
+        let mut wrong_version = receipt.clone();
+        wrong_version.version = 1;
+        assert!(
+            verify_manifest(&source, "s1", &timeline, &wrong_version, true)
+                .await
+                .is_err()
+        );
+        assert!(verify_originals(&source, &wrong_version, false)
+            .await
+            .is_err());
+        let mut empty_v2 = receipt.clone();
+        empty_v2.internal.clear();
+        empty_v2.decisions_sha256 = decisions_digest_v2(&[], &[], &[]);
+        assert!(verify_manifest(&source, "s1", &timeline, &empty_v2, true)
+            .await
+            .is_err());
+        assert!(verify_originals(&source, &empty_v2, false).await.is_err());
+
+        // 回执内部范围与原件归属不一致（不存在的分片）必须拒绝。
+        let missing_part = make_sample_hit(
+            vec![
+                span(5, true, [0, 2], [0, 2]),
+                span(5, false, [2, 4], [2, 4]),
+            ],
+            0,
+            1_000,
+        );
+        let mut invalid_internal = receipt.clone();
+        invalid_internal.internal = vec![missing_part.clone()];
+        invalid_internal.decisions_sha256 =
+            decisions_digest_v2(&[], &[], std::slice::from_ref(&missing_part));
+        assert!(verify_originals(&source, &invalid_internal, false)
+            .await
+            .is_err());
+        // 回执与清单内部决定的冲突由独立校验拒绝。
+        let mut conflict_internal = receipt.clone();
+        let overlapping = vec![
+            sample.clone(),
+            make_sample_hit(
+                vec![
+                    span(0, true, [2, 6], [2, 6]),
+                    span(0, false, [10, 12], [10, 12]),
+                ],
+                0,
+                1_000,
+            ),
+        ];
+        conflict_internal.internal = overlapping.clone();
+        conflict_internal.decisions_sha256 = decisions_digest_v2(&[], &[], &overlapping);
+        assert!(verify_originals(&source, &conflict_internal, false)
             .await
             .is_err());
     }

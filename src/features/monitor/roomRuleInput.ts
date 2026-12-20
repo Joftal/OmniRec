@@ -15,6 +15,22 @@ export function parseTags(tags: string): string[] {
   return out;
 }
 
+/** 标题关键词与标签一样按中英文逗号拆分，去首尾空白、空项与重复词。 */
+export function parseTitleKeywords(raw: string): string[] {
+  return parseTags(raw);
+}
+
+/** 只有有效排除词时才需要在规则编辑区提示无标题误录后的自动清理。 */
+export function isExcludeOnlyTitleRules(input: {
+  titleInclude?: string | null;
+  titleExclude?: string | null;
+}): boolean {
+  return (
+    parseTitleKeywords(input.titleInclude ?? "").length === 0 &&
+    parseTitleKeywords(input.titleExclude ?? "").length > 0
+  );
+}
+
 /** InlineTags 的 Escape 决策：TagInput 已消费（取消高亮）时保持编辑，否则取消编辑且不保存。 */
 export function resolveInlineTagsEscape(key: string, defaultPrevented: boolean): "ignore" | "cancel-edit" {
   if (key !== "Escape" || defaultPrevented) return "ignore";

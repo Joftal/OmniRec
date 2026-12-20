@@ -5,4 +5,12 @@ import type { RoomRecord } from "./RoomRecord";
 /**
  * 监控页列表项 = 房间 + 实时录制状态 + 最近的错误。
  */
-export type RoomView = { room: RoomRecord, recording: RecordingInfo | null, error: string | null, };
+export type RoomView = { room: RoomRecord, recording: RecordingInfo | null, error: string | null,
+/**
+ * 标题过滤及误录处理状态，与网络或磁盘错误分开。
+ */
+titleState: string | null,
+/**
+ * 数据库可能保留上次标题，不能把它显示成本场标题。
+ */
+titleMissing: boolean, };

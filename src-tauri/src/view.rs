@@ -39,6 +39,16 @@ const MAX_RETRIES: u32 = 10;
 const STOP_TIMEOUT: Duration = Duration::from_secs(4);
 /// 起播超时的统一错误文案（与子进程提前退出严格区分）。
 const READY_TIMEOUT_MESSAGE: &str = "起播超时（12 秒内没有输出分片）";
+/// 首片 ready 只用于尽快交给播放器起播；连续有效播放的判定按 index.m3u8 实际新增分片累计，
+/// 不用进程存活墙钟时间代替（进程挂住无新分片不能恢复预算）。
+const STABLE_PLAYBACK_MS: u64 = 60_000;
+/// 至少连续观察到多个媒体分片，避免单条异常 EXTINF 直接判稳定。
+const STABLE_MIN_SEGMENTS: u32 = 2;
+/// 稳定判定读取 index.m3u8 的低频间隔与单次读取上限（ffmpeg 产出 6 片滑窗清单很小）。
+const STABILITY_READ_INTERVAL: Duration = Duration::from_secs(2);
+const STABILITY_PLAYLIST_MAX_BYTES: usize = 16 * 1024;
+/// 普通直连（仅虎牙）从 FFmpeg 日志明确识别到源站 HTTP 拒绝（401/403/412/429）时的默认冷却秒数。
+const DIRECT_REJECTION_COOLDOWN: u64 = 30;
 /// ffmpeg.log 尾行排查上限：最多 20 行 / 2 KiB。
 const FFMPEG_LOG_TAIL_LINES: usize = 20;
 const FFMPEG_LOG_TAIL_BYTES: usize = 2 * 1024;
@@ -294,8 +304,8 @@ enum Cycle {
     Closed,
     /// 画质/线路变了，立刻用新参数重启
     Restart,
-    /// ffmpeg 自己退出了，需要重连
-    Exited,
+    /// ffmpeg 自己退出了，需要重连；`stable` 表示实际连续输出媒体已满足稳定门槛
+    Exited { stable: bool },
 }
 
 /// 一轮取流的结果：槽位已换代/关闭需回到外层重新读取，或者本轮失败进入等待。
@@ -352,7 +362,7 @@ impl RoundFailure {
     fn interrupted() -> Self {
         Self {
             code: Some("stream_interrupted"),
-            message: crate::i18n::text("观看转封装中断", "Stream remuxing was interrupted.")
+            message: crate::i18n::text("直播流已中断", "The live stream was interrupted.")
                 .to_owned(),
         }
     }
@@ -382,27 +392,41 @@ fn wait_mode_for(code: Option<&str>) -> WaitMode {
     }
 }
 
-/// 观看重试计数：仅在换代或确认起播后清零；订阅提前唤醒与同代重取不重置次数。
+/// 观看重试计数：仅在换代或真正持续有效播放后清零；首片 ready、订阅提前唤醒与同代重取不重置次数。
 #[derive(Default)]
 struct RetryTracker {
     generation: Option<u64>,
     attempts: u32,
+    consecutive_stream_ends: usize,
 }
 
 impl RetryTracker {
     /// 进入一轮：新代次返回 `false`（初次取流可用缓存），同代后续轮次返回 `true`（重取，fresh=true）。
     fn enter_round(&mut self, generation: u64) -> bool {
         if self.generation != Some(generation) {
-            self.generation = Some(generation);
-            self.attempts = 0;
+            *self = Self {
+                generation: Some(generation),
+                ..Self::default()
+            };
             false
         } else {
             true
         }
     }
 
-    fn note_ready(&mut self) {
+    /// 首片 ready 只允许起播，不能清空此前累计的失败次数；稳定门槛由调用方按实际媒体分片输出判定。
+    fn note_stable_playback(&mut self) {
         self.attempts = 0;
+        self.consecutive_stream_ends = 0;
+    }
+
+    // 只在虎牙自动选线的连续流中断时轮换。平台拒绝、代理和解析失败不触发换线。
+    fn note_stream_end(&mut self, platform: &str, code: Option<&str>) {
+        if platform == "huya" && matches!(code, Some("ffmpeg_failed" | "stream_interrupted")) {
+            self.consecutive_stream_ends += 1;
+        } else {
+            self.consecutive_stream_ends = 0;
+        }
     }
 
     fn note_failure(&mut self) -> u32 {
@@ -976,6 +1000,7 @@ impl ViewManager {
             let mode = broker
                 .view_backoff(&room.id)
                 .map_or_else(|| wait_mode_for(failure.code), WaitMode::Source);
+            tracker.note_stream_end(&room.platform, failure.code);
             let attempts = if mode == WaitMode::Repair {
                 tracker.attempts()
             } else {
@@ -1039,18 +1064,35 @@ impl ViewManager {
         let mut switched = false;
         loop {
             let outcome = self
-                .start_once(app, broker, handle, room, qn, preferred, generation, fresh)
+                .start_once(
+                    app,
+                    broker,
+                    handle,
+                    room,
+                    qn,
+                    preferred,
+                    generation,
+                    fresh,
+                    tracker.consecutive_stream_ends,
+                )
                 .await;
+            let mut diagnose_direct_rejection = false;
             let mut failure = match outcome {
                 Ok(()) => {
-                    // 只有确认起播才清零本轮失败次数。
-                    tracker.note_ready();
+                    // 首片 ready 只用于起播，不在这里清空失败次数；只有持续有效播放才恢复预算。
                     match self.wait_cycle(handle, generation).await {
                         Cycle::Closed | Cycle::Restart => {
                             let _ = self.teardown(handle).await;
                             return RoundResult::Restart;
                         }
-                        Cycle::Exited => RoundFailure::interrupted(),
+                        Cycle::Exited { stable } => {
+                            if stable {
+                                tracker.note_stable_playback();
+                            } else {
+                                diagnose_direct_rejection = true;
+                            }
+                            RoundFailure::interrupted()
+                        }
                     }
                 }
                 Err(StartFailure::Cancelled) => {
@@ -1060,10 +1102,10 @@ impl ViewManager {
                 Err(StartFailure::Failed(failure)) => failure,
             };
             // 子进程退出后再读走 MediaInput.failure()，最新阻断码优先于通用退出文案。
-            let report = self.teardown(handle).await;
+            let report = self.teardown_with(handle, diagnose_direct_rejection).await;
             if let Some((status, seconds)) = report.rejection {
                 broker.note_view_rejection(&room.id, status, seconds);
-                return RoundResult::Failed(source_rejection(seconds));
+                return RoundResult::Failed(source_rejection_with_status(Some(status), seconds));
             }
             if let Some(code) = report.failure {
                 failure.code = Some(code);
@@ -1103,6 +1145,7 @@ impl ViewManager {
         preferred: Option<&str>,
         generation: u64,
         fresh: bool,
+        stream_ends: usize,
     ) -> Result<(), StartFailure> {
         {
             let mut state = handle.lock();
@@ -1140,17 +1183,24 @@ impl ViewManager {
         // 预读成功后的实际起播（例如 FFmpeg Range 重取）若失败，继续在同一路由内
         // 有界尝试剩余合规候选；每次失败都先回收旧进程、缓存目录与媒体输入。
         loop {
+            let prepare_rejection = Mutex::new(None);
             let prepared = candidates
                 .prepare_next(
                     &routed,
-                    |groups| pick_view_candidate(groups, preferred),
+                    |groups| pick_view_candidate(groups, preferred, stream_ends),
                     |candidate| {
                         let route = &routed.route;
+                        let prepare_rejection = &prepare_rejection;
                         async move {
                             crate::proxy::media::prepare_with_rejection(
                                 route,
                                 &candidate,
-                                |status, delay| broker.note_view_rejection(&room.id, status, delay),
+                                |status, delay| {
+                                    broker.note_view_rejection(&room.id, status, delay);
+                                    if let Ok(mut slot) = prepare_rejection.lock() {
+                                        *slot = Some((status, delay));
+                                    }
+                                },
                             )
                             .await
                         }
@@ -1170,7 +1220,14 @@ impl ViewManager {
                     )));
                 }
                 Err(err) => {
-                    let failure = RoundFailure::from_error(&err);
+                    let rejection = prepare_rejection
+                        .lock()
+                        .ok()
+                        .and_then(|mut slot| slot.take());
+                    let failure = match rejection {
+                        Some((status, delay)) => source_rejection_with_status(Some(status), delay),
+                        None => RoundFailure::from_error(&err),
+                    };
                     tracing::warn!(
                         room_id = %room.id,
                         qn,
@@ -1288,6 +1345,7 @@ impl ViewManager {
 
             // 等第一个分片落盘再交给播放器，否则前端会拿到 404 的 m3u8 直接报错。
             let mut early_exit_without_media = false;
+            let mut diagnose_direct_rejection = false;
             let mut failure = match self.wait_ready(handle, &dir, generation).await {
                 Ready::Ok => {
                     let url = self.server.playlist_url(&session_id);
@@ -1329,6 +1387,7 @@ impl ViewManager {
                 }
                 Ready::Exited { code } => {
                     early_exit_without_media = true;
+                    diagnose_direct_rejection = true;
                     finish_log_task(handle, STDERR_JOIN_TIMEOUT).await;
                     let detail = read_sanitized_ffmpeg_tail(&dir.join("ffmpeg.log")).await;
                     if let Some(detail) = detail.as_deref() {
@@ -1353,10 +1412,13 @@ impl ViewManager {
             };
             // teardown 在进程退出后取得输入层最后一次故障。FFmpeg 的通用退出码
             // 不能遮住输入层的配置错误，也不能阻止没有输入故障的空流换候选。
-            let report = self.teardown(handle).await;
+            let report = self.teardown_with(handle, diagnose_direct_rejection).await;
             if let Some((status, seconds)) = report.rejection {
                 broker.note_view_rejection(&room.id, status, seconds);
-                return Err(StartFailure::Failed(source_rejection(seconds)));
+                return Err(StartFailure::Failed(source_rejection_with_status(
+                    Some(status),
+                    seconds,
+                )));
             }
             let retry = failure.start_candidate_failure(
                 report.failure,
@@ -1405,6 +1467,9 @@ impl ViewManager {
     }
 
     async fn wait_cycle(&self, handle: &Arc<Slot>, generation: u64) -> Cycle {
+        let dir = { handle.lock().dir.clone() };
+        let mut stability = PlaybackStability::default();
+        let mut next_stability_read = Instant::now();
         loop {
             tokio::time::sleep(POLL).await;
             let (closed, restart, exited) = {
@@ -1421,8 +1486,18 @@ impl ViewManager {
             if restart {
                 return Cycle::Restart;
             }
+            if !stability.is_stable() && Instant::now() >= next_stability_read {
+                if let Some(dir) = dir.as_deref() {
+                    if let Some(playlist) = read_playlist_bounded(dir).await {
+                        stability.observe(&playlist);
+                    }
+                }
+                next_stability_read = Instant::now() + STABILITY_READ_INTERVAL;
+            }
             if exited {
-                return Cycle::Exited;
+                return Cycle::Exited {
+                    stable: stability.is_stable(),
+                };
             }
         }
     }
@@ -1430,10 +1505,22 @@ impl ViewManager {
     /// 收掉当前子进程、释放本代媒体输入、收尾日志任务、注销会话并删缓存目录。
     /// 返回本代 MediaInput 记录的最近阻断码，供断流/起播失败分类。
     async fn teardown(&self, handle: &Arc<Slot>) -> CleanReport {
-        Self::clean_slot(&self.server, handle).await
+        self.teardown_with(handle, false).await
     }
 
-    async fn clean_slot(server: &StreamServer, handle: &Slot) -> CleanReport {
+    async fn teardown_with(
+        &self,
+        handle: &Arc<Slot>,
+        diagnose_direct_rejection: bool,
+    ) -> CleanReport {
+        Self::clean_slot(&self.server, handle, diagnose_direct_rejection).await
+    }
+
+    async fn clean_slot(
+        server: &StreamServer,
+        handle: &Slot,
+        diagnose_direct_rejection: bool,
+    ) -> CleanReport {
         let _cleanup = handle.cleanup.lock().await;
         let (session, dir, mut child) = {
             let mut state = handle.lock();
@@ -1454,12 +1541,18 @@ impl ViewManager {
         drop(child);
         finish_log_task(handle, STDERR_JOIN_TIMEOUT).await;
         // 进程确认退出后才释放本代 MediaInput：先取最新 failure()，再让 RAII 租约随 drop 归零。
-        let report = {
+        let (mut report, direct) = {
             let input = handle.lock().media_input.take();
-            CleanReport {
-                failure: input.as_ref().and_then(MediaInput::failure),
-                rejection: input.as_ref().and_then(MediaInput::huya_rejection),
-            }
+            let direct = input
+                .as_ref()
+                .is_some_and(|input| input.diagnostic_route().0 == "direct");
+            (
+                CleanReport {
+                    failure: input.as_ref().and_then(MediaInput::failure),
+                    rejection: input.as_ref().and_then(MediaInput::huya_rejection),
+                },
+                direct,
+            )
         };
         if let Some(session) = session.as_deref() {
             server.unregister(session);
@@ -1474,6 +1567,18 @@ impl ViewManager {
                     tail = %tail,
                     "观看转封装 ffmpeg.log 尾行"
                 );
+                // 普通直连没有受控媒体诊断；仅虎牙非稳定异常退出时，才把 FFmpeg 明确记录
+                // 的源站 HTTP 拒绝作为当前失败证据，避免历史日志、手停/切换和无关平台误报。
+                if report.rejection.is_none() {
+                    if let Some(diagnosis) = direct_rejection_diagnosis(
+                        &handle.room.platform,
+                        direct,
+                        diagnose_direct_rejection,
+                        &tail,
+                    ) {
+                        report.rejection = Some(diagnosis);
+                    }
+                }
             }
             cleanup_dir(dir, "观看分片目录").await;
         }
@@ -1491,10 +1596,153 @@ struct CleanReport {
     rejection: Option<(u16, u64)>,
 }
 
+/// 直连 FFmpeg 日志只在虎牙非稳定异常退出时作为拒绝证据；手停、切换、稳定播放或
+/// 非虎牙平台不据此新增全线路冷却。
+fn direct_rejection_diagnosis(
+    platform: &str,
+    direct: bool,
+    diagnose_direct_rejection: bool,
+    tail: &str,
+) -> Option<(u16, u64)> {
+    if !diagnose_direct_rejection || !direct || !platform.eq_ignore_ascii_case("huya") {
+        return None;
+    }
+    direct_rejection(tail).map(|status| (status, DIRECT_REJECTION_COOLDOWN))
+}
+
 fn source_rejection(retry_after: u64) -> RoundFailure {
-    RoundFailure::from_error(&AppError::from(crate::platform::PlatformError::Throttled {
-        retry_after,
-    }))
+    source_rejection_with_status(None, retry_after)
+}
+
+/// 只有确认源站媒体拒绝（受控诊断或直连 FFmpeg 明确 HTTP 拒绝）才构造该失败文案。
+fn source_rejection_with_status(status: Option<u16>, retry_after: u64) -> RoundFailure {
+    RoundFailure {
+        code: Some("platform_throttled"),
+        message: rejection_message(crate::i18n::is_english(), status, retry_after.max(1)),
+    }
+}
+
+fn rejection_message(english: bool, status: Option<u16>, seconds: u64) -> String {
+    let seconds = seconds.max(1);
+    match (english, status) {
+        (true, Some(status)) => format!(
+            "The streaming platform temporarily denied media access (HTTP {status}). Try again in {seconds} seconds."
+        ),
+        (true, None) => format!(
+            "The streaming platform temporarily denied media access. Try again in {seconds} seconds."
+        ),
+        (false, Some(status)) => {
+            format!("直播平台暂时拒绝访问媒体（HTTP {status}），请 {seconds} 秒后重试")
+        }
+        (false, None) => format!("直播平台暂时拒绝访问媒体，请 {seconds} 秒后重试"),
+    }
+}
+
+/// 仅识别 FFmpeg 明确记录的源站 HTTP 拒绝行，用于普通直连（本机受控代理返回的 403 不算）。
+fn direct_http_rejection(line: &str) -> Option<u16> {
+    let lower = line.to_ascii_lowercase();
+    let tail = lower
+        .split_once("http error ")
+        .or_else(|| lower.split_once("server returned "))?
+        .1;
+    let status = tail.split_whitespace().next()?.parse::<u16>().ok()?;
+    matches!(status, 401 | 403 | 412 | 429).then_some(status)
+}
+
+fn direct_rejection(tail: &str) -> Option<u16> {
+    tail.lines().rev().find_map(direct_http_rejection)
+}
+
+/// 有界读取 index.m3u8；ffmpeg 产出 6 片滑窗清单很小，超过上限视为不可用。
+async fn read_playlist_bounded(dir: &Path) -> Option<String> {
+    let file = tokio::fs::File::open(dir.join("index.m3u8")).await.ok()?;
+    let mut bytes = Vec::with_capacity(1024);
+    let mut reader = file.take(STABILITY_PLAYLIST_MAX_BYTES as u64 + 1);
+    reader.read_to_end(&mut bytes).await.ok()?;
+    if bytes.len() > STABILITY_PLAYLIST_MAX_BYTES {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn parse_extinf_ms(value: &str) -> Option<u64> {
+    let seconds: f64 = value.trim().parse().ok()?;
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return None;
+    }
+    Some((seconds * 1000.0).round().min(u64::MAX as f64) as u64)
+}
+
+fn segment_index_from_uri(uri: &str) -> Option<u64> {
+    let name = uri.rsplit('/').next().unwrap_or(uri);
+    let name = name.split(['?', '#']).next().unwrap_or(name);
+    let digits = name.strip_prefix("seg_")?;
+    let digits = digits.split('.').next().unwrap_or(digits);
+    digits.parse::<u64>().ok()
+}
+
+fn parse_media_segments(playlist: &str) -> Vec<(u64, u64)> {
+    let mut segments = Vec::new();
+    let mut pending_ms = None;
+    for raw in playlist.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#EXTINF:") {
+            pending_ms = rest.split(',').next().and_then(parse_extinf_ms);
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Some(ms) = pending_ms.take() {
+            if let Some(id) = segment_index_from_uri(line) {
+                segments.push((id, ms));
+            }
+        }
+    }
+    segments
+}
+
+/// 观看稳定判定：按 index.m3u8 滑窗中实际连续新增的媒体分片及 EXTINF 时长累计。
+/// 同一滑窗重复、进程挂住无新分片或单段时长不足都不会推进；分片编号跳变会清零重来。
+#[derive(Default)]
+struct PlaybackStability {
+    last_segment: Option<u64>,
+    media_ms: u64,
+    segments: u32,
+}
+
+impl PlaybackStability {
+    fn is_stable(&self) -> bool {
+        self.media_ms >= STABLE_PLAYBACK_MS && self.segments >= STABLE_MIN_SEGMENTS
+    }
+
+    fn observe(&mut self, playlist: &str) {
+        if self.is_stable() {
+            return;
+        }
+        let parsed = parse_media_segments(playlist);
+        for &(id, ms) in &parsed {
+            if let Some(last) = self.last_segment {
+                if id <= last {
+                    continue;
+                }
+                if last.checked_add(1) != Some(id) {
+                    // 跳过缺失的窗口，从下一张清单开始重新累计。
+                    *self = Self {
+                        last_segment: parsed.last().map(|entry| entry.0),
+                        ..Self::default()
+                    };
+                    return;
+                }
+            }
+            self.last_segment = Some(id);
+            self.media_ms = self.media_ms.saturating_add(ms);
+            self.segments = self.segments.saturating_add(1);
+        }
+    }
 }
 
 /// 等待下一轮：有退避则定时唤醒，同时订阅代理版本变化/槽位状态变化提前唤醒。
@@ -1560,6 +1808,12 @@ enum Ready {
 /// 子进程提前退出与 12 秒超时的文案必须可区分，方便日志/界面定位真实原因。
 fn early_exit_message(code: Option<i32>) -> String {
     match code {
+        // 界面只给自然语言提示；原始退出码仍保留在上方 tracing 的 exit_code 字段。
+        Some(0) => crate::i18n::text(
+            "直播流在开始播放前已结束",
+            "The live stream ended before playback started.",
+        )
+        .to_string(),
         Some(code) => format!("拉流进程异常退出（退出码 {code}）"),
         None => "拉流进程异常退出（被信号终止）".to_string(),
     }
@@ -1959,6 +2213,7 @@ fn backoff(attempts: u32) -> Duration {
 fn pick_view_candidate(
     groups: &[StreamGroup],
     preferred: Option<&str>,
+    stream_ends: usize,
 ) -> Option<(StreamCandidate, StreamGroup)> {
     if let Some(name) = preferred {
         match groups.iter().find(|group| group.name == name) {
@@ -1973,12 +2228,27 @@ fn pick_view_candidate(
             None => tracing::warn!(line = name, "指定线路不存在，改用其它线路"),
         }
     }
-    for group in groups {
-        if let Some(candidate) = best_in_group(group) {
-            return Some((candidate, group.clone()));
+    let mut choices = groups
+        .iter()
+        .filter_map(|group| best_in_group(group).map(|c| (c, group)));
+    let (first, group) = choices.next()?;
+    // 首次断流仍按原顺序重试。连续两次未播稳后，用下一轮原有预算试同档其它线路。
+    // 不额外请求，不改变手选线路、编解码偏好或用户画质。
+    if preferred.is_none() && stream_ends >= 2 && actual_qn(&first) != 0 {
+        let alternatives: Vec<_> = choices
+            .filter(|(c, g)| {
+                g.name != group.name && actual_qn(c) == actual_qn(&first) && c.codec == first.codec
+            })
+            .collect();
+        if !alternatives.is_empty() {
+            let index = (stream_ends - 1) % (alternatives.len() + 1);
+            if index > 0 {
+                let (candidate, line) = &alternatives[index - 1];
+                return Some((candidate.clone(), (*line).clone()));
+            }
         }
     }
-    None
+    Some((first, group.clone()))
 }
 
 fn best_in_group(group: &StreamGroup) -> Option<StreamCandidate> {
@@ -2083,7 +2353,7 @@ mod tests {
                 candidate(StreamFormat::Flv, Codec::H264, 250),
             ],
         };
-        let (picked, _) = pick_view_candidate(&[group], None).expect("有候选");
+        let (picked, _) = pick_view_candidate(&[group], None, 0).expect("有候选");
         assert_eq!(picked.codec, Some(Codec::H264));
         assert_eq!(actual_qn(&picked), 250);
     }
@@ -2097,7 +2367,7 @@ mod tests {
             priority: 0,
             candidates: vec![broken],
         };
-        assert!(pick_view_candidate(&[group], None).is_none());
+        assert!(pick_view_candidate(&[group], None, 0).is_none());
     }
 
     #[tokio::test]
@@ -2151,7 +2421,7 @@ mod tests {
         slot.lock().dir = Some(dir.clone());
         let server = StreamServer::start().await.unwrap();
         let guard = slot.cleanup.lock().await;
-        let close = ViewManager::clean_slot(&server, &slot);
+        let close = ViewManager::clean_slot(&server, &slot, false);
         tokio::pin!(close);
         assert!(futures_util::poll!(close.as_mut()).is_pending());
         drop(guard);
@@ -2303,12 +2573,55 @@ mod tests {
     }
 
     #[test]
+    fn huya_unstable_auto_view_rotates_only_matching_lines_within_existing_rounds() {
+        let mut groups = vec![
+            line_group("A", Some("a")),
+            line_group("lower", Some("c")),
+            line_group("B", Some("b")),
+            line_group("empty", None),
+        ];
+        groups[1].candidates[0] = candidate(StreamFormat::Flv, Codec::H264, 250);
+        let line = |preferred, n| pick_view_candidate(&groups, preferred, n).unwrap().1.name;
+        let mut t = RetryTracker::default();
+        t.enter_round(1);
+        for code in ["ffmpeg_failed", "stream_interrupted"] {
+            assert_eq!(line(None, t.consecutive_stream_ends), "A");
+            t.note_stream_end("huya", Some(code));
+        }
+        assert_eq!(line(None, t.consecutive_stream_ends), "B");
+        assert_eq!(line(Some("A"), t.consecutive_stream_ends), "A");
+        assert_eq!(line(None, 3), "A");
+        assert_eq!(
+            pick_view_candidate(&groups[..2], None, 2).unwrap().1.name,
+            "A"
+        );
+        for code in [
+            "platform_throttled",
+            "proxy_config",
+            "proxy_restricted",
+            "proxy_retry",
+        ] {
+            t.note_stream_end("huya", Some("stream_interrupted"));
+            t.note_stream_end("huya", Some(code));
+            assert_eq!(t.consecutive_stream_ends, 0);
+        }
+        t.note_stream_end("douyin", Some("stream_interrupted"));
+        assert_eq!(t.consecutive_stream_ends, 0);
+        t.note_stream_end("huya", Some("ffmpeg_failed"));
+        t.note_stable_playback();
+        assert_eq!(t.consecutive_stream_ends, 0);
+        t.note_stream_end("huya", Some("ffmpeg_failed"));
+        t.enter_round(2);
+        assert_eq!(t.consecutive_stream_ends, 0);
+    }
+
+    #[test]
     fn preferred_line_wins() {
         let groups = vec![
             line_group("A", Some("https://a/1.flv")),
             line_group("B", Some("https://b/1.flv")),
         ];
-        let (picked, group) = pick_view_candidate(&groups, Some("B")).expect("应该挑到候选");
+        let (picked, group) = pick_view_candidate(&groups, Some("B"), 0).expect("应该挑到候选");
         assert_eq!(group.name, "B");
         assert_eq!(picked.url.as_deref(), Some("https://b/1.flv"));
     }
@@ -2332,14 +2645,14 @@ mod tests {
             line_group("A", Some("https://a/1.flv")),
             line_group("C", None),
         ];
-        let (_, group) = pick_view_candidate(&groups, Some("C")).expect("应该回退到可用线路");
+        let (_, group) = pick_view_candidate(&groups, Some("C"), 0).expect("应该回退到可用线路");
         assert_eq!(group.name, "A");
     }
 
     #[test]
     fn unknown_preferred_line_falls_back() {
         let groups = vec![line_group("A", Some("https://a/1.flv"))];
-        let (_, group) = pick_view_candidate(&groups, Some("Z")).expect("应该回退到可用线路");
+        let (_, group) = pick_view_candidate(&groups, Some("Z"), 0).expect("应该回退到可用线路");
         assert_eq!(group.name, "A");
     }
 
@@ -2351,6 +2664,22 @@ mod tests {
         assert!(READY_TIMEOUT_MESSAGE.contains("起播超时"));
         assert!(!READY_TIMEOUT_MESSAGE.contains("拉流进程异常退出"));
         assert_ne!(early, READY_TIMEOUT_MESSAGE);
+        let normal_end = early_exit_message(Some(0));
+        let expected_end = crate::i18n::text(
+            "直播流在开始播放前已结束",
+            "The live stream ended before playback started.",
+        );
+        assert_eq!(normal_end.as_str(), expected_end);
+        assert!(
+            !normal_end.contains("异常退出"),
+            "退出码 0 不应恐吓为异常：{normal_end}"
+        );
+        assert!(
+            !normal_end.contains("退出码 0"),
+            "界面不暴露原始退出码：{normal_end}"
+        );
+        assert!(!normal_end.contains("起播超时"), "{normal_end}");
+        assert_ne!(normal_end, READY_TIMEOUT_MESSAGE);
         let signal = early_exit_message(None);
         assert!(signal.contains("被信号终止"), "{signal}");
         assert!(!signal.contains("起播超时"));
@@ -2566,7 +2895,7 @@ mod tests {
     }
 
     #[test]
-    fn retry_tracker_only_resets_on_generation_change_or_ready() {
+    fn retry_tracker_only_resets_on_generation_change_or_stable_playback() {
         let mut tracker = RetryTracker::default();
         assert!(!tracker.enter_round(7), "同代初次取流 fresh=false");
         assert_eq!(tracker.note_failure(), 1);
@@ -2577,10 +2906,212 @@ mod tests {
         assert_eq!(tracker.attempts(), 0, "换代清零次数");
         assert_eq!(tracker.note_failure(), 1);
         assert!(tracker.enter_round(8));
-        tracker.note_ready();
-        assert_eq!(tracker.attempts(), 0, "确认起播后才清零次数");
+        // 首片 ready 只负责起播，同代短暂 ready 后退出不能清空失败预算。
+        assert_eq!(tracker.attempts(), 1, "首片短暂 ready 不清空次数");
+        tracker.note_stable_playback();
+        assert_eq!(tracker.attempts(), 0, "持续有效播放后才清零次数");
         assert!(tracker.enter_round(8));
         assert_eq!(tracker.attempts(), 0);
+    }
+
+    #[test]
+    fn brief_ready_repeated_exit_still_exhausts_bounded_retries() {
+        let mut tracker = RetryTracker::default();
+        assert!(!tracker.enter_round(3));
+        for expected in 1..=MAX_RETRIES {
+            // 模拟每轮首片短暂 ready 后马上退出：换代未变，失败次数继续累加。
+            assert!(tracker.enter_round(3));
+            assert_eq!(tracker.note_failure(), expected);
+        }
+        assert_eq!(
+            tracker.note_failure(),
+            MAX_RETRIES + 1,
+            "短暂 ready 反复退出最终必须耗尽重试预算"
+        );
+        // 真正稳定播放后恢复预算，下一次失败从第 1 次重新累计。
+        tracker.note_stable_playback();
+        assert_eq!(tracker.attempts(), 0);
+        assert_eq!(tracker.note_failure(), 1);
+    }
+
+    fn playlist_window(start: u64, count: u64, extinf: &str) -> String {
+        let mut text = String::from("#EXTM3U\n#EXT-X-VERSION:7\n");
+        for id in start..start + count {
+            text.push_str(&format!("#EXTINF:{extinf},\nseg_{id:05}.m4s\n"));
+        }
+        text
+    }
+
+    #[test]
+    fn playlist_stability_requires_continuous_media_segments_and_duration() {
+        let mut stability = PlaybackStability::default();
+        stability.observe(&playlist_window(1, 6, "1.000000"));
+        assert_eq!(stability.media_ms, 6_000);
+        assert!(!stability.is_stable(), "首窗 6 秒不足以稳定");
+        // 进程挂住或重复同一 6 片滑窗，不能累计、也不能凭空恢复预算。
+        for _ in 0..20 {
+            stability.observe(&playlist_window(1, 6, "1.000000"));
+        }
+        assert_eq!(stability.media_ms, 6_000);
+        assert!(!stability.is_stable());
+
+        // 每次滑窗只前进 1 片，累计到 59 秒仍不稳定，第 60 秒才恢复。
+        for last in 7..=59 {
+            stability.observe(&playlist_window(last - 5, 6, "1.000000"));
+        }
+        assert_eq!(stability.media_ms, 59_000);
+        assert!(!stability.is_stable(), "累计 59 秒不能恢复预算");
+        // 重复最后窗口不能重复计数。
+        stability.observe(&playlist_window(54, 6, "1.000000"));
+        assert_eq!(stability.media_ms, 59_000);
+        stability.observe(&playlist_window(55, 6, "1.000000"));
+        assert!(stability.is_stable());
+        assert_eq!(stability.media_ms, 60_000);
+        assert_eq!(stability.segments, 60);
+
+        // 稳定后不再推进内部计数（调用方也不再读盘）。
+        stability.observe(&playlist_window(200, 6, "10.000000"));
+        assert_eq!(stability.media_ms, 60_000);
+    }
+
+    #[test]
+    fn playlist_stability_rejects_insufficient_output_growth_and_discontinuity() {
+        let mut low = PlaybackStability::default();
+        low.observe(&playlist_window(1, 6, "0.100000"));
+        for last in 7..=205 {
+            low.observe(&playlist_window(last - 5, 6, "0.100000"));
+        }
+        assert_eq!(low.segments, 205);
+        assert_eq!(low.media_ms, 20_500);
+        assert!(!low.is_stable(), "分片持续增加但媒体时长不足不能恢复预算");
+
+        let mut gap = PlaybackStability::default();
+        gap.observe(&playlist_window(1, 6, "1.000000"));
+        gap.observe(&playlist_window(7, 6, "1.000000"));
+        assert_eq!(gap.media_ms, 12_000);
+        // 分片编号跳变视为不连续：旧累计清零，只把最新分片作为新基线。
+        gap.observe(&playlist_window(100, 6, "1.000000"));
+        assert_eq!(gap.media_ms, 0);
+        assert_eq!(gap.segments, 0);
+        assert!(!gap.is_stable());
+        gap.observe(&playlist_window(101, 6, "1.000000"));
+        assert_eq!(gap.media_ms, 1_000);
+        assert!(!gap.is_stable());
+    }
+
+    #[test]
+    fn playlist_parser_ignores_non_media_lines_and_keeps_extinf() {
+        let playlist = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1.500000,\nseg_00001.m4s\n#EXT-X-DISCONTINUITY\n#EXTINF:0.500000,\nseg_00002.m4s?token=x\n#EXTINF:1.000000,\n";
+        let segments = parse_media_segments(playlist);
+        assert_eq!(segments, vec![(1, 1_500), (2, 500)]);
+    }
+
+    #[tokio::test]
+    async fn bounded_playlist_read_rejects_oversized_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("index.m3u8"),
+            "#EXTM3U\n#EXTINF:1.0,\nseg_00001.m4s\n",
+        )
+        .unwrap();
+        let text = read_playlist_bounded(dir.path())
+            .await
+            .expect("正常清单可读");
+        assert!(text.contains("seg_00001.m4s"));
+
+        std::fs::write(
+            dir.path().join("index.m3u8"),
+            "x".repeat(STABILITY_PLAYLIST_MAX_BYTES + 1),
+        )
+        .unwrap();
+        assert!(
+            read_playlist_bounded(dir.path()).await.is_none(),
+            "超过读取上限的清单不能无界读取"
+        );
+    }
+
+    #[test]
+    fn media_rejection_message_mentions_platform_denial_only_for_media_rejection() {
+        let zh = rejection_message(false, Some(403), 30);
+        assert!(zh.contains("直播平台暂时拒绝访问媒体"), "{zh}");
+        assert!(zh.contains("403") && zh.contains("30"), "{zh}");
+        let en = rejection_message(true, Some(403), 30);
+        assert!(
+            en.contains("platform temporarily denied media access"),
+            "{en}"
+        );
+        assert!(en.contains("403") && en.contains("30"), "{en}");
+        let without_status = rejection_message(false, None, 5);
+        assert!(
+            without_status.contains("拒绝访问媒体") && without_status.contains("5"),
+            "{without_status}"
+        );
+
+        let failure = source_rejection_with_status(Some(403), 30);
+        assert_eq!(failure.code, Some("platform_throttled"));
+        assert!(
+            failure.message.contains("拒绝访问媒体")
+                || failure.message.contains("denied media access"),
+            "{}",
+            failure.message
+        );
+        let generic =
+            RoundFailure::from_error(&AppError::Ffmpeg("拉流进程异常退出（退出码 1）".into()));
+        assert!(!generic.message.contains("拒绝访问媒体"));
+        assert!(!generic.message.contains("denied media access"));
+    }
+
+    #[test]
+    fn direct_ffmpeg_http_rejection_is_detected_without_local_403_false_positive() {
+        for (line, expected) in [
+            ("[http @ 0x1] HTTP error 403 Forbidden", Some(403)),
+            ("Server returned 403 Forbidden", Some(403)),
+            ("[http @ 0x1] HTTP error 401 Unauthorized", Some(401)),
+            ("[http @ 0x1] HTTP error 412 Precondition Failed", Some(412)),
+            ("[http @ 0x1] HTTP error 429 Too Many Requests", Some(429)),
+            ("[http @ 0x1] HTTP error 500 Internal Server Error", None),
+            ("[http @ 0x1] http error 403 forbidden", Some(403)),
+            ("local 403 from policy", None),
+            (
+                "GET http://127.0.0.1:9999/s/index.m3u8 HTTP/1.1 403 Forbidden",
+                None,
+            ),
+        ] {
+            assert_eq!(direct_http_rejection(line), expected, "{line}");
+        }
+        let tail = "line one\n[http @ 0x1] HTTP error 403 Forbidden\n\n";
+        assert_eq!(direct_rejection(tail), Some(403));
+        assert_eq!(direct_rejection("Conversion failed!\n"), None);
+    }
+
+    #[test]
+    fn direct_403_log_diagnosis_is_huya_only_and_skips_stop_or_historical_checks() {
+        let tail = "[http @ 0x1] HTTP error 403 Forbidden\nServer returned 403 Forbidden\n";
+        assert_eq!(
+            direct_rejection_diagnosis("huya", true, true, tail),
+            Some((403, DIRECT_REJECTION_COOLDOWN))
+        );
+        assert_eq!(
+            direct_rejection_diagnosis("HUYA", true, true, tail),
+            Some((403, DIRECT_REJECTION_COOLDOWN))
+        );
+        for (platform, direct, unexpected) in [
+            ("bilibili", true, true),
+            ("douyu", true, true),
+            ("douyin", true, true),
+            ("huya", false, true),
+            ("huya", true, false),
+        ] {
+            assert_eq!(
+                direct_rejection_diagnosis(platform, direct, unexpected, tail),
+                None,
+                "{platform}/{direct}/{unexpected} 不应新增直接流拒绝冷却"
+            );
+        }
+        assert_eq!(
+            direct_rejection_diagnosis("huya", true, true, "HTTP error 500\n"),
+            None
+        );
     }
 
     #[test]

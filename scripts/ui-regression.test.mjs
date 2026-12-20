@@ -34,11 +34,24 @@ import { shouldAllowNativeContextMenu } from "../src/lib/contextMenuGuard.ts";
 import {
   createRoomRulesQueue,
   diffRoomRules,
+  isExcludeOnlyTitleRules,
   parseTags,
+  parseTitleKeywords,
   resolveInlineTagsEscape,
   toRulesInput,
 } from "../src/features/monitor/roomRuleInput.ts";
+import { parseRoomTitleState } from "../src/features/monitor/roomTitleState.ts";
+import { mergeRoomViews, patchRoomView } from "../src/features/monitor/roomViewPatch.ts";
 import { planDouyinImport } from "../src/features/monitor/importFollowPlan.ts";
+import {
+  findLineChoice,
+  lineChoiceValue,
+  lineStateKey,
+  platformQualityName,
+  resolveLineChoiceValue,
+  resolveLineState,
+  resolveQualityLabel,
+} from "../src/features/monitor/streamChoiceText.ts";
 import { addBusyKey, removeBusyKey } from "../src/lib/busySet.ts";
 import { invalidateRequestSeq, isLatestRequestSeq, nextRequestSeq } from "../src/lib/requestSequence.ts";
 import { createEmoteFailureCache, EMOTE_FAILURE_TTL_MS, MAX_FAILED_EMOTES } from "../src/features/watch/emoteFailureCache.ts";
@@ -736,6 +749,28 @@ test("mergeDouyinFollow keeps live-feed metadata when following pages are offlin
   assert.equal(promoted.title, "翻页标题");
   assert.equal(promoted.online, 5678);
   assert.equal(promoted.avatarUrl, "https://example.com/avatar.jpg");
+});
+
+test("Douyin import keeps start time and source together, without carrying an old title into a new live", () => {
+  const feed = {
+    uid: "live-1", uname: "主播", isLive: true, webRid: "101", internalRoomId: "1011",
+    startedAt: 1700000060, startedAtSource: "start_time", title: "决赛",
+  };
+  const list = { ...feed, startedAt: 1700000000, startedAtSource: "create_time", title: "" };
+  const merged = mergeDouyinFollow(feed, list);
+  assert.equal(merged.startedAt, feed.startedAt);
+  assert.equal(merged.startedAtSource, "start_time");
+  assert.equal(merged.title, "决赛");
+  const later = mergeDouyinFollow(feed, { ...feed, startedAt: 1700000360, title: "" });
+  assert.equal(later.title, "");
+  const changed = mergeDouyinFollow(feed, { ...list, internalRoomId: "1012" });
+  assert.equal(changed.title, "");
+  assert.equal(changed.startedAtSource, "create_time");
+  for (const meta of [merged, changed]) {
+    const { roomInputs } = planDouyinImport([], [{ user: { uid: "live-1", uname: "主播" }, meta }]);
+    assert.equal(roomInputs[0].startedAt, meta.startedAt);
+    assert.equal(roomInputs[0].startedAtSource, meta.startedAtSource);
+  }
 });
 
 test("canTriggerFollowImport allows Douyin live-first import but keeps other platforms on ready", () => {
@@ -2015,11 +2050,24 @@ test("replay image decoder fails closed for remote sources and uses the resolver
 test("monitor and task center show frozen media duration, waiting countdown and stop", () => {
   const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
   const monitor = read("../src/features/monitor/MonitorPage.tsx");
-  assert.match(monitor, /function LiveDuration\(\{ mediaDurationMs \}/);
-  assert.match(monitor, /clockMs\(Math\.max\(0, mediaDurationMs \?\? 0\)\)/);
+  const liveStart = monitor.indexOf("function LiveDuration(");
+  const liveEnd = monitor.indexOf("function WaitingRemaining(", liveStart);
+  assert.ok(liveStart >= 0 && liveEnd > liveStart);
+  const live = monitor.slice(liveStart, liveEnd);
+  assert.match(live, /\{[\s\S]*roomId,[\s\S]*sessionId,[\s\S]*mediaDurationMs,/);
+  assert.match(live, /liveDurationHub\.subscribe\(roomId, sessionId, onRecordingProgress/);
+  assert.match(live, /clockMs\(Math\.max\(0, mediaDurationMs \?\? 0, liveMs\)\)/);
+  assert.doesNotMatch(live, /Date\.now|performance\.now|setInterval|setTimeout|startedAt/);
   assert.doesNotMatch(monitor, /now \/ 1000 - startedAt/);
-  const liveDurations = monitor.match(/<LiveDuration mediaDurationMs=\{/g) ?? [];
+  const liveDurations = monitor.match(/<LiveDuration\b[^>]*\/>/g) ?? [];
   assert.equal(liveDurations.length, 2);
+  for (const usage of liveDurations) {
+    assert.match(usage, /roomId=\{room\.id\}/);
+    assert.match(usage, /sessionId=\{/);
+    assert.match(usage, /mediaDurationMs=\{/);
+  }
+  assert.match(monitor, /sessionId=\{view\.recording\.sessionId\} mediaDurationMs=\{view\.recording\.mediaDurationMs\}/);
+  assert.match(monitor, /sessionId=\{recording\.sessionId\} mediaDurationMs=\{recording\.mediaDurationMs\}/);
   assert.match(monitor, /function WaitingRemaining\(/);
   assert.match(monitor, /useSecondsLeft\(deadlineMs\)/);
   assert.match(monitor, /monitor\.waitingRemaining/);
@@ -2033,6 +2081,102 @@ test("monitor and task center show frozen media duration, waiting countdown and 
   assert.match(tasks, /tasks\.waitingRemaining/);
   assert.match(tasks, /await recordStop\(roomId\)/);
   assert.match(tasks, /tasks\.stopRecording/);
+});
+
+test("live duration events reuse one watcher and one frontend IPC listener per app", async () => {
+  const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
+  const ipc = read("../src/lib/ipc.ts");
+  assert.match(ipc, /export const EVENT_RECORDING_PROGRESS = "recording:\/\/progress";/);
+  assert.match(ipc, /export type RecordingDurationUpdate = \{/);
+  assert.match(ipc, /export function onRecordingProgress\(/);
+  assert.match(ipc, /listen<RecordingDurationUpdate>\(EVENT_RECORDING_PROGRESS/);
+
+  const recorder = read("../src-tauri/src/recorder.rs");
+  const watcherStart = recorder.indexOf("fn spawn_watcher(");
+  const watcherEnd = recorder.indexOf("fn stderr_tail(", watcherStart);
+  assert.ok(watcherStart >= 0 && watcherEnd > watcherStart);
+  const watcher = recorder.slice(watcherStart, watcherEnd);
+  // Real watcher cadence stays ~1s; progress is emitted only when the recorded media advances.
+  assert.match(watcher, /\.unwrap_or\(Duration::from_millis\(1000\)\)/);
+  assert.match(watcher, /active\.recording\.session_id == current_session/);
+  assert.match(watcher, /duration != last_media_duration_ms/);
+  assert.match(watcher, /app\.emit\(\s*"recording:\/\/progress"/);
+  assert.match(watcher, /"roomId": &room_id/);
+  assert.match(watcher, /"sessionId": &current_session/);
+  assert.match(watcher, /"mediaDurationMs": media_duration_ms/);
+  assert.doesNotMatch(watcher, /broadcast_room\(|room_view\(|db\.get_room/);
+
+  const { createLiveDurationHub } = await import("../src/features/monitor/liveDuration.ts");
+  const hub = createLiveDurationHub();
+  const callbacks = [];
+  let listenCount = 0;
+  let stopCount = 0;
+  const listen = (handler) => {
+    listenCount += 1;
+    callbacks.push(handler);
+    return Promise.resolve(() => {
+      stopCount += 1;
+    });
+  };
+
+  const oldA = [];
+  const oldB = [];
+  const unsubOldA = hub.subscribe("room-1", "session-old", listen, (ms) => oldA.push(ms));
+  const unsubOldB = hub.subscribe("room-1", "session-old", listen, (ms) => oldB.push(ms));
+  assert.equal(listenCount, 1, "list row and detail share a single IPC listener");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(stopCount, 0);
+
+  callbacks[0]({ roomId: "room-1", sessionId: "session-old", mediaDurationMs: 1000 });
+  assert.deepEqual(oldA, [1000]);
+  assert.deepEqual(oldB, [1000]);
+  callbacks[0]({ roomId: "room-1", sessionId: "session-old", mediaDurationMs: 600 });
+  // Repeated values, another room, and a new session in the same room do not disturb old components.
+  callbacks[0]({ roomId: "room-1", sessionId: "session-old", mediaDurationMs: 1000 });
+  callbacks[0]({ roomId: "room-1", sessionId: "session-new", mediaDurationMs: 200 });
+  callbacks[0]({ roomId: "room-2", sessionId: "session-old", mediaDurationMs: 9000 });
+  assert.deepEqual(oldA, [1000]);
+  assert.deepEqual(oldB, [1000]);
+  // No event while disconnected/waiting: cached value stays frozen with no wall-clock synthesis.
+  assert.equal(hub.current("room-1", "session-old"), 1000);
+  assert.equal(hub.current("room-1", "session-new"), 200);
+
+  const nextSession = [];
+  const unsubNext = hub.subscribe("room-1", "session-new", listen, (ms) => nextSession.push(ms));
+  assert.equal(listenCount, 1);
+  assert.deepEqual(nextSession, [200], "new session starts from its own cached duration");
+  callbacks[0]({ roomId: "room-1", sessionId: "session-new", mediaDurationMs: 500 });
+  assert.deepEqual(nextSession, [200, 500]);
+  assert.deepEqual(oldA, [1000]);
+  assert.deepEqual(oldB, [1000]);
+
+  unsubOldA();
+  unsubOldB();
+  assert.equal(stopCount, 0, "remaining new-session subscriber keeps the shared listener");
+  unsubNext();
+  assert.equal(stopCount, 1);
+  assert.equal(hub.current("room-1", "session-old"), undefined);
+
+  // Unmounting before listen() resolves still cleans up the late listener.
+  const delayedHub = createLiveDurationHub();
+  let resolveListen;
+  let lateStops = 0;
+  const unsubEarly = delayedHub.subscribe(
+    "room-3",
+    "session-1",
+    () =>
+      new Promise((resolve) => {
+        resolveListen = resolve;
+      }),
+    () => {},
+  );
+  unsubEarly();
+  await new Promise((resolve) => setImmediate(resolve));
+  resolveListen(() => {
+    lateStops += 1;
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(lateStops, 1);
 });
 
 test("watch page shows inline proxy wait/repair and danmaku connection faults without extra toasts", () => {
@@ -2132,6 +2276,133 @@ test("recording quality IPC sends only the changed field and recording menu opti
   }
 });
 
+test("doc 286 title states map checking counts and keep normal waiting/skip states separate from errors", () => {
+  for (const [raw, checked] of [["checking0", 0], ["checking1", 1], ["checking2", 2]]) {
+    const state = parseRoomTitleState(raw);
+    assert.equal(state.kind, "checking");
+    assert.equal(state.checked, checked);
+    assert.equal(state.shortKey, "monitor.titleState.checkingShort");
+    assert.equal(state.detailKey, "monitor.titleState.checking");
+    assert.equal(state.tone, "neutral");
+    assert.equal(state.verifying, true);
+  }
+  for (const raw of ["waiting", "excluded", "notIncluded", "moving", "trashed"]) {
+    const state = parseRoomTitleState(raw);
+    assert.equal(state.kind, raw);
+    assert.equal(state.checked, null);
+    assert.equal(state.tone, "neutral");
+    assert.equal(state.verifying, false);
+  }
+  const incomplete = parseRoomTitleState("incomplete");
+  assert.equal(incomplete.kind, "incomplete");
+  assert.equal(incomplete.tone, "warn");
+  assert.equal(parseRoomTitleState("checking3"), null);
+  assert.equal(parseRoomTitleState("unknown"), null);
+  assert.equal(parseRoomTitleState(null), null);
+
+  const zh = JSON.parse(readFileSync(new URL("../src/i18n/zh-CN.json", import.meta.url), "utf8"));
+  const en = JSON.parse(readFileSync(new URL("../src/i18n/en-US.json", import.meta.url), "utf8"));
+  assert.equal(zh.monitor.titleMissing, "本场标题暂缺");
+  assert.ok(en.monitor.titleMissing.length > 0);
+  assert.match(zh.monitor.titleState.checking, /\{\{checked\}\}\/3 次/);
+  assert.match(en.monitor.titleState.checking, /\{\{checked\}\}\/3/);
+  for (const phrase of ["等待确认本场标题", "命中排除词", "未命中包含词", "废纸篓"]) {
+    assert.ok(Object.values(zh.monitor.titleState).some((text) => text.includes(phrase)), `zh missing ${phrase}`);
+  }
+  assert.match(zh.monitor.titleExcludeOnlyWarning, /前 3 次有效监控/);
+  assert.match(zh.monitor.titleExcludeOnlyWarning, /废纸篓/);
+  assert.match(zh.monitor.titleExcludeOnlyWarning, /不限已录时长/);
+  assert.match(en.monitor.titleExcludeOnlyWarning, /first 3 effective checks/i);
+  assert.match(en.monitor.titleExcludeOnlyWarning, /Trash/);
+  assert.match(zh.monitor.tip.titleInclude, /暂时没有标题就等监控确认/);
+  assert.match(zh.monitor.tip.titleExclude, /只设排除词且始终查不到标题时会先录制/);
+  assert.match(en.monitor.tip.titleInclude, /waits to confirm/i);
+  assert.match(en.monitor.tip.titleExclude, /exclusions take priority/i);
+});
+
+test("doc 286 exclude-only title rules show the cleanup warning and title split hints", () => {
+  assert.deepEqual(parseTitleKeywords(" LPL，决赛, lpl,  "), ["LPL", "决赛"]);
+  assert.equal(isExcludeOnlyTitleRules({ titleInclude: "", titleExclude: "重播" }), true);
+  assert.equal(isExcludeOnlyTitleRules({ titleInclude: " , ， ", titleExclude: "重播, replay" }), true);
+  assert.equal(isExcludeOnlyTitleRules({ titleInclude: "决赛", titleExclude: "重播" }), false);
+  assert.equal(isExcludeOnlyTitleRules({ titleInclude: "决赛", titleExclude: " , " }), false);
+  assert.equal(isExcludeOnlyTitleRules({ titleInclude: " , ", titleExclude: " , " }), false);
+  assert.equal(isExcludeOnlyTitleRules({ titleInclude: null, titleExclude: null }), false);
+
+  const rules = readFileSync(new URL("../src/features/monitor/RoomRules.tsx", import.meta.url), "utf8");
+  const monitor = readFileSync(new URL("../src/features/monitor/MonitorPage.tsx", import.meta.url), "utf8");
+  assert.match(rules, /isExcludeOnlyTitleRules\(\{ titleInclude, titleExclude \}\)/);
+  assert.match(rules, /\{excludeOnly \? \(/);
+  assert.match(rules, /monitor\.titleExcludeOnlyWarning/);
+  assert.match(rules, /monitor\.titleRulesHint/);
+  assert.match(rules, /monitor\.splitTitleHint/);
+  assert.match(rules, /monitor\.tip\.titleInclude/);
+  assert.match(rules, /monitor\.tip\.titleExclude/);
+
+  const zh = JSON.parse(readFileSync(new URL("../src/i18n/zh-CN.json", import.meta.url), "utf8"));
+  const en = JSON.parse(readFileSync(new URL("../src/i18n/en-US.json", import.meta.url), "utf8"));
+  assert.match(zh.settings.splitOnTitleHint, /首次取得标题不分割/);
+  assert.match(zh.monitor.splitTitleHint, /首次取得标题不分割/);
+  assert.match(en.settings.splitOnTitleHint, /first title does not split/i);
+  assert.match(en.monitor.titleRulesHint, /Manual recording is unaffected/i);
+  assert.match(zh.monitor.titleRulesHint, /手动录制不受影响/);
+
+  assert.match(monitor, /const titleStateText = \(value: string \| null \| undefined\)/);
+  assert.equal((monitor.match(/titleStateText\(view\.titleState\)/g) ?? []).length, 2);
+  assert.ok((monitor.match(/t\("monitor\.titleMissing"\)/g) ?? []).length >= 2);
+  assert.match(monitor, /error=\{view\.error\}/);
+  assert.match(monitor, /t\("monitor\.statusRecording"\)/);
+  assert.match(monitor, /t\("monitor\.statusIdle"\)/);
+  assert.match(monitor, /title=\{titleState\.detail\}/);
+  assert.match(monitor, /\{titleState\.detail\}/);
+  assert.match(monitor, /titleState\.tone === "warn"/);
+});
+
+test("doc 286 roomViewPatch refreshes titleState/titleMissing incrementally and merges unchanged rows", () => {
+  const base = {
+    room: sampleRoomRecord({ id: "room-title", isLive: true, title: "昨日重播" }),
+    recording: null,
+    error: null,
+    titleState: null,
+    titleMissing: true,
+  };
+  const initial = [base];
+  const waiting = { ...base, titleState: "waiting" };
+  const patched = patchRoomView(initial, waiting);
+  assert.ok(patched && patched !== initial);
+  assert.equal(patched.length, 1);
+  assert.equal(patched[0].titleState, "waiting");
+  assert.equal(patched[0].titleMissing, true);
+  assert.equal(patchRoomView(patched, { ...waiting }), patched);
+
+  const confirmed = {
+    ...waiting,
+    titleState: "checking1",
+    titleMissing: false,
+    room: { ...waiting.room, title: "今晚决赛" },
+  };
+  const checked = patchRoomView(patched, confirmed);
+  assert.ok(checked && checked !== patched);
+  assert.equal(checked[0].titleState, "checking1");
+  assert.equal(checked[0].titleMissing, false);
+  assert.equal(checked[0].room.title, "今晚决赛");
+
+  const failedCleanup = {
+    ...confirmed,
+    recording: { sessionId: "s-1", startedAt: 1, filePath: "/tmp/test.mp4" },
+    titleState: "incomplete",
+    error: "network failed",
+  };
+  const merged = mergeRoomViews(checked, [failedCleanup]);
+  assert.notEqual(merged[0], checked[0]);
+  assert.equal(merged[0].titleState, "incomplete");
+  assert.equal(merged[0].error, "network failed");
+  assert.ok(merged[0].recording);
+  const stable = mergeRoomViews(merged, [{ ...failedCleanup, room: { ...failedCleanup.room } }]);
+  assert.equal(stable, merged);
+  assert.equal(stable[0], merged[0]);
+});
+
 test("docs 275 §8 monitor separates pending target from live actual and handles lines and paused monitoring", () => {
   const monitor = readFileSync(new URL("../src/features/monitor/MonitorPage.tsx", import.meta.url), "utf8");
   const settings = readFileSync(new URL("../src/features/settings/SettingsView.tsx", import.meta.url), "utf8");
@@ -2158,7 +2429,7 @@ test("docs 275 §8 monitor separates pending target from live actual and handles
   // 线路使用平台标识保存；未知旧值/同名线路安全显示，不泄露原始 ID。
   assert.match(monitor, /lineId/);
   assert.match(monitor, /recordLine/);
-  assert.match(monitor, /monitor\.lineUnavailable/);
+  assert.match(monitor, /monitor\.lineSavedState/);
   assert.match(monitor, /monitor\.lineDuplicateLabel/);
   assert.match(monitor, /monitor\.lineQualityPending/);
 
@@ -2191,4 +2462,209 @@ test("docs 275 §8 monitor separates pending target from live actual and handles
   assert.match(settings, /settings\.recordQualityPolicy/);
   assert.match(read("../src/lib/appNoticeFormat.ts"), /quality_above/);
   assert.match(read("../src/lib/appNoticeFormat.ts"), /qualityAbove/);
+});
+
+test("docs 288 quality labels prefer trusted scoped platform names, platform fallbacks, and keep highest semantics", () => {
+  // Real case: Douyin qn=250 loaded menu says 蓝光 even though the generic qn copy is 超清.
+  const loaded = resolveQualityLabel({
+    roomId: "douyin-room-a",
+    platform: "douyin",
+    qn: 250,
+    mode: "record",
+    loaded: { roomId: "douyin-room-a", platform: "douyin", qn: 250, label: "蓝光" },
+  });
+  assert.deepEqual(loaded, { kind: "label", label: "蓝光", source: "loaded" });
+
+  // The recording target is trusted only when it belongs to the same room and qn.
+  const target = resolveQualityLabel({
+    roomId: "douyin-room-a",
+    platform: "douyin",
+    qn: 250,
+    mode: "record",
+    target: { roomId: "douyin-room-a", platform: "douyin", qn: 250, label: "蓝光" },
+  });
+  assert.equal(target.kind, "label");
+  assert.equal(target.label, "蓝光");
+  assert.equal(target.source, "target");
+  const wrongQnTarget = resolveQualityLabel({
+    roomId: "douyin-room-a",
+    platform: "douyin",
+    qn: 150,
+    mode: "record",
+    target: { roomId: "douyin-room-a", platform: "douyin", qn: 250, label: "蓝光" },
+  });
+  assert.equal(wrongQnTarget.kind, "label");
+  assert.equal(wrongQnTarget.label, "高清");
+  assert.equal(wrongQnTarget.source, "platform");
+
+  // Loaded catalogs from another room or platform must never leak across rooms.
+  const otherRoom = resolveQualityLabel({
+    roomId: "douyin-room-b",
+    platform: "douyin",
+    qn: 250,
+    mode: "record",
+    loaded: { roomId: "douyin-room-a", platform: "douyin", qn: 250, label: "蓝光" },
+  });
+  assert.equal(otherRoom.kind, "label");
+  assert.equal(otherRoom.label, "超清");
+  assert.equal(otherRoom.source, "platform");
+  const otherPlatform = resolveQualityLabel({
+    roomId: "douyin-room-b",
+    platform: "douyin",
+    qn: 250,
+    mode: "record",
+    loaded: { roomId: "douyin-room-b", platform: "bilibili", qn: 250, label: "蓝光" },
+  });
+  assert.equal(otherPlatform.label, "超清");
+  assert.equal(otherPlatform.source, "platform");
+
+  // Platform fallbacks match each platform's own tier table instead of Bilibili/generic copy.
+  assert.equal(platformQualityName("douyin", 80), "标清");
+  assert.equal(platformQualityName("douyin", 79), "极速");
+  assert.equal(platformQualityName("douyin", 400), "蓝光");
+  assert.equal(platformQualityName("bilibili", 80), "流畅");
+  assert.equal(platformQualityName("douyu", 400), "蓝光4M");
+  assert.equal(platformQualityName("douyu", 401), "蓝光8M");
+  assert.equal(platformQualityName("huya", 104000), "蓝光4M");
+  assert.equal(platformQualityName("huya", 100000), "原画");
+  assert.equal(
+    resolveQualityLabel({ roomId: "r", platform: "douyin", qn: 80, mode: "record" }).label,
+    "标清",
+  );
+
+  // Highest-available and auto semantics stay intact even when a catalog has another label.
+  const highest = resolveQualityLabel({
+    roomId: "r",
+    platform: "douyin",
+    qn: 40000,
+    mode: "record",
+    loaded: { roomId: "r", platform: "douyin", qn: 40000, label: "蓝光" },
+  });
+  assert.deepEqual(highest, { kind: "highest", key: "monitor.qn.40000", source: "highest" });
+  assert.deepEqual(
+    resolveQualityLabel({ roomId: "r", platform: "douyin", qn: 0, mode: "view" }),
+    { kind: "auto", key: "watch.qn.auto", source: "auto" },
+  );
+  // Backend placeholder targets such as "#250" are not trusted display names.
+  const placeholder = resolveQualityLabel({
+    roomId: "r",
+    platform: "douyin",
+    qn: 250,
+    mode: "record",
+    target: { roomId: "r", platform: "douyin", qn: 250, label: "#250" },
+  });
+  assert.equal(placeholder.source, "platform");
+  assert.equal(placeholder.label, "超清");
+
+  const zh = JSON.parse(readFileSync(new URL("../src/i18n/zh-CN.json", import.meta.url), "utf8"));
+  const en = JSON.parse(readFileSync(new URL("../src/i18n/en-US.json", import.meta.url), "utf8"));
+  assert.equal(en.monitor.qn[250], en.watch.qn[250]);
+  assert.equal(en.monitor.qn[250], "Ultra HD");
+  assert.equal(en.monitor.qn[150], "HD");
+  assert.equal(en.monitor.qn[80], "Smooth");
+  assert.equal(en.monitor.qn[10000], "Original");
+  assert.equal(zh.monitor.qn[79], "极速");
+  assert.equal(en.monitor.qn[79], "Fastest");
+  assert.equal(zh.watch.qn[79], "极速");
+  assert.equal(en.watch.qn[79], "Fastest");
+  assert.match(zh.settings.qnHighest, /最高可用/);
+  assert.match(en.settings.qnHighest, /Highest available/);
+  assert.match(readFileSync(new URL("../src/lib/platformText.ts", import.meta.url), "utf8"), /source: "极速", key: "watch\.qn\.79"/);
+
+  const monitor = readFileSync(new URL("../src/features/monitor/MonitorPage.tsx", import.meta.url), "utf8");
+  assert.match(monitor, /resolveQualityLabel/);
+  assert.match(monitor, /qualityLabelForQn\(\s*room\.platform,\s*room\.id,/);
+  assert.match(monitor, /loaded: quality, target/);
+  assert.match(monitor, /target:\s*\{ qn: recording\.targetQn, label: recording\.targetQuality \}/);
+  assert.match(monitor, /recordControls\?\.qualities\.find\(\(quality\) => quality\.qn === room\.recordQn\)/);
+});
+
+test("docs 288 line labels distinguish unloaded, loading, failed, unconfirmed, and alternate states", () => {
+  const lines = [
+    { lineId: "cdn:A", name: "线路A" },
+    { lineId: "cdn:B", name: "线路B" },
+  ];
+  assert.equal(lineChoiceValue(lines[0]), "cdn:A");
+  assert.equal(resolveLineChoiceValue("线路A", lines), "cdn:A");
+  assert.equal(resolveLineChoiceValue("cdn:A", null), "cdn:A");
+  assert.equal(findLineChoice("cdn:B", lines)?.name, "线路B");
+
+  // Saving a manual line clears the preview: that is unloaded, never "previous line unavailable".
+  const unloaded = resolveLineState({ savedLine: "cdn:B", loadState: "idle", lines: null });
+  assert.equal(unloaded.selection, "not-loaded");
+  assert.equal(unloaded.kind, "not-loaded");
+  assert.equal(lineStateKey(unloaded.selection), "monitor.lineStateNotLoaded");
+  const loading = resolveLineState({ savedLine: "cdn:B", loadState: "loading", lines: null });
+  assert.equal(loading.selection, "loading");
+  assert.equal(lineStateKey(loading.selection), "monitor.lineStateLoading");
+  const failed = resolveLineState({ savedLine: "cdn:B", loadState: "error", lines: null });
+  assert.equal(failed.selection, "load-failed");
+  assert.equal(lineStateKey(failed.selection), "monitor.lineStateLoadFailed");
+
+  // Reloading succeeds and still shows the saved line: confirmed.
+  const confirmed = resolveLineState({ savedLine: "cdn:B", loadState: "success", lines });
+  assert.equal(confirmed.selection, "confirmed");
+  assert.equal(confirmed.matched?.name, "线路B");
+  assert.equal(lineStateKey(confirmed.selection), "monitor.lineStateConfirmed");
+  // Success without the saved line in the list is a separate, non-misleading state.
+  const unconfirmed = resolveLineState({ savedLine: "cdn:C", loadState: "success", lines });
+  assert.equal(unconfirmed.selection, "unconfirmed");
+  assert.equal(unconfirmed.matched, null);
+  assert.equal(lineStateKey(unconfirmed.selection), "monitor.lineStateUnconfirmed");
+  assert.equal(resolveLineState({ savedLine: null, loadState: "success", lines }).selection, "auto");
+  assert.equal(
+    resolveLineState({ savedLine: "cdn:B", loadState: "idle", lines: null, alternate: true }).kind,
+    "alternate",
+  );
+
+  const zh = JSON.parse(readFileSync(new URL("../src/i18n/zh-CN.json", import.meta.url), "utf8"));
+  const en = JSON.parse(readFileSync(new URL("../src/i18n/en-US.json", import.meta.url), "utf8"));
+  for (const key of [
+    "lineStateNotLoaded",
+    "lineStateLoading",
+    "lineStateLoadFailed",
+    "lineStateUnconfirmed",
+    "lineStateAlternate",
+    "lineStateConfirmed",
+    "lineSavedState",
+    "lineStatusNotLoaded",
+    "lineStatusLoading",
+    "lineStatusLoadFailed",
+    "lineStatusUnconfirmed",
+    "lineStatusAlternate",
+    "lineAlternateActual",
+  ]) {
+    assert.equal(typeof zh.monitor[key], "string", `zh-CN missing monitor.${key}`);
+    assert.equal(typeof en.monitor[key], "string", `en-US missing monitor.${key}`);
+  }
+  assert.match(zh.monitor.lineStatusNotLoaded, /未加载/);
+  assert.match(zh.monitor.lineStatusLoading, /加载/);
+  assert.match(zh.monitor.lineStatusLoadFailed, /失败/);
+  assert.match(zh.monitor.lineStatusUnconfirmed, /未在列表中确认/);
+  assert.match(zh.monitor.lineStatusAlternate, /替代线路/);
+  assert.doesNotMatch(zh.monitor.lineStatusNotLoaded, /之前.*不可用/);
+  assert.match(en.monitor.lineStatusNotLoaded, /not loaded/i);
+  assert.match(en.monitor.lineStatusLoading, /Loading/i);
+  assert.match(en.monitor.lineStatusLoadFailed, /Failed/i);
+  assert.match(en.monitor.lineStatusUnconfirmed, /not confirmed/i);
+  assert.match(en.monitor.lineStatusAlternate, /alternate line/i);
+  assert.match(zh.monitor.qualityState.alternate, /替代线路/);
+  assert.match(en.monitor.qualityState.alternate, /alternate line/i);
+  assert.doesNotMatch(en.monitor.qualityState.alternate, /temporarily unavailable/i);
+
+  const monitor = readFileSync(new URL("../src/features/monitor/MonitorPage.tsx", import.meta.url), "utf8");
+  assert.match(monitor, /resolveLineState/);
+  assert.match(monitor, /recordOptionsLoad/);
+  assert.match(monitor, /setRecordOptionsLoad\("loading"\)/);
+  assert.match(monitor, /setRecordOptionsLoad\("error"\)/);
+  assert.match(monitor, /setRecordOptionsLoad\("idle"\)/);
+  assert.match(monitor, /lineSavedState/);
+  assert.match(monitor, /lineStatusNotLoaded/);
+  assert.match(monitor, /lineStatusLoading/);
+  assert.match(monitor, /lineStatusLoadFailed/);
+  assert.match(monitor, /lineStatusUnconfirmed/);
+  assert.match(monitor, /lineStatusAlternate/);
+  assert.match(monitor, /lineAlternateActual/);
+  assert.match(monitor, /lineOptionsFor\(room\.recordLine, availableLines, recordLinesLoadState\)/);
+  assert.doesNotMatch(monitor, /opts\.push\(\{ value: savedLine, label: t\("monitor\.lineUnavailable"\) \}\)/);
 });

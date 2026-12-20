@@ -180,6 +180,265 @@ async fn u08_removing_room_clears_rolling_even_while_active() {
     stop_test_active(&mut active).await;
 }
 
+fn scene_room_fixture(room_id: &str, platform: &str) -> omnirec_ipc::RoomRecord {
+    serde_json::from_value(serde_json::json!({
+        "id": room_id,
+        "platform": platform,
+        "roomKey": room_id,
+        "canonicalUrl": format!("https://example.invalid/{room_id}"),
+        "title": "旧标题",
+        "hostName": "主播",
+        "note": "",
+        "tags": "",
+        "isLive": true,
+        "autoRecord": true,
+        "monitorPaused": false,
+        "recordQn": 0,
+        "viewQn": 0,
+        "createdAt": 0,
+        "updatedAt": 0,
+        "lastSessionDurationMs": 0,
+        "lastSessionFileSize": 0,
+        "internalRoomId": format!("{room_id}-internal")
+    }))
+    .expect("room fixture")
+}
+
+fn scene_live_info(
+    room_id: &str,
+    obs_id: u64,
+    started_at: Option<i64>,
+    start_source: Option<&'static str>,
+) -> crate::platform::RoomInfo {
+    let extra = serde_json::json!({
+        "roomId": room_id,
+        "_omnirecObservationId": obs_id,
+    });
+    crate::platform::RoomInfo {
+        host_name: "主播".into(),
+        room_name: "标题".into(),
+        avatar_url: None,
+        cover_url: None,
+        area_name: None,
+        is_live: true,
+        started_at,
+        online: None,
+        stable_id: Some(room_id.to_string()),
+        extra: crate::platform::douyin::with_start_source(extra, start_source),
+    }
+}
+
+#[test]
+fn manual_stop_first_scene_gen0_ignores_douyin_source_switch_and_display_changes() {
+    use crate::platform::douyin::{START_SOURCE_CREATE, START_SOURCE_START};
+    let rec = test_recorder("manual-stop-gen0-douyin");
+    let room_id = "rolling-stop-gen0-douyin";
+    evidence::forget(room_id);
+    let room = scene_room_fixture(room_id, "douyin");
+    let base = LIVE + 10_000;
+    // 首次观测只有 create_time：可信场次基准仍缺失，代次为 0。
+    assert_eq!(
+        evidence::observe(
+            &room,
+            &scene_live_info(room_id, 1, Some(base), Some(START_SOURCE_CREATE))
+        ),
+        Verdict::Live
+    );
+    assert_eq!(evidence::scene_generation(room_id), 0);
+    rec.record_manual_stop(room_id);
+    assert!(rec.auto_suppressed(room_id));
+    assert_eq!(
+        rec.suppressed.lock().unwrap().get(room_id).copied(),
+        Some(0),
+        "首场手停也必须绑定明确的场次代次 0"
+    );
+    // 同一场后续补到 start_time，展示值改变但代次仍为 0，不得解锁。
+    assert_eq!(
+        evidence::observe(
+            &room,
+            &scene_live_info(room_id, 2, Some(base + 120), Some(START_SOURCE_START))
+        ),
+        Verdict::Live
+    );
+    assert_eq!(evidence::scene_generation(room_id), 0);
+    assert!(
+        rec.auto_suppressed(room_id),
+        "抖音 create_time 切到 start_time 不能仅因展示值不同解除抑制"
+    );
+    for (obs, value, source) in [
+        (3, Some((base + 120) * 1_000), Some(START_SOURCE_START)),
+        (4, Some(base), Some(START_SOURCE_CREATE)),
+        (5, None, None),
+    ] {
+        assert_eq!(
+            evidence::observe(&room, &scene_live_info(room_id, obs, value, source)),
+            Verdict::Live
+        );
+        assert!(rec.auto_suppressed(room_id));
+    }
+    // 只有可靠 start_time 推进并确认换场后（代次 1）才正常放行。
+    assert_eq!(
+        evidence::observe(
+            &room,
+            &scene_live_info(room_id, 6, Some(base + 240), Some(START_SOURCE_START))
+        ),
+        Verdict::Live
+    );
+    assert!(evidence::has_pending_scene(room_id));
+    let conf = evidence::confirm_scene(
+        room_id,
+        "douyin",
+        Some(base + 240),
+        Some(START_SOURCE_START),
+        Some("新场"),
+    );
+    assert!(conf.new_scene);
+    assert_eq!(evidence::scene_generation(room_id), 1);
+    assert!(!rec.auto_suppressed(room_id));
+    // 新场待启动/取流中再次手停：按已确认代次 1 绑定，不依赖启动标记的展示值。
+    rec.record_manual_stop(room_id);
+    assert_eq!(
+        rec.suppressed.lock().unwrap().get(room_id).copied(),
+        Some(1)
+    );
+    assert!(rec.auto_suppressed(room_id));
+    evidence::forget(room_id);
+}
+
+#[test]
+fn manual_stop_without_scene_basis_and_first_fill_stays_bound_to_first_scene() {
+    let rec = test_recorder("manual-stop-gen0-nobasis");
+    let room_id = "rolling-stop-gen0-no-basis";
+    evidence::forget(room_id);
+    // 停录时没有已确认场次依据：仍按首场代次 0 绑定，不因缺时间而丢失。
+    rec.record_manual_stop(room_id);
+    assert_eq!(
+        rec.suppressed.lock().unwrap().get(room_id).copied(),
+        Some(0)
+    );
+    assert!(rec.auto_suppressed(room_id));
+    // 首次补全开播时间只建立首场基准，代次保持 0，抑制继续生效。
+    let room = scene_room_fixture(room_id, "bilibili");
+    assert_eq!(
+        evidence::observe(&room, &scene_live_info(room_id, 1, Some(100), None)),
+        Verdict::Live
+    );
+    assert_eq!(evidence::scene_generation(room_id), 0);
+    assert!(rec.auto_suppressed(room_id));
+    // 真实新场时间进入待核实，确认后只解除旧场抑制。
+    assert_eq!(
+        evidence::observe(&room, &scene_live_info(room_id, 2, Some(200), None)),
+        Verdict::Live
+    );
+    let conf = evidence::confirm_scene(room_id, "bilibili", Some(200), None, Some("新场"));
+    assert!(conf.new_scene);
+    assert!(!rec.auto_suppressed(room_id));
+    evidence::forget(room_id);
+}
+
+#[test]
+fn manual_stop_released_by_confirmed_offline_live_and_resume_paths() {
+    let rec = test_recorder("manual-stop-release");
+    let room_id = "rolling-stop-release";
+    evidence::forget(room_id);
+    // 确认下播后再在播：共享离线证据结算时清掉手停，随后新场代次推进。
+    rec.record_manual_stop(room_id);
+    assert!(rec.auto_suppressed(room_id));
+    assert_eq!(
+        evidence::observe_parts(room_id, 1, false, None),
+        Verdict::OfflinePending
+    );
+    let Verdict::OfflineReady(token) = evidence::observe_parts(room_id, 2, false, None) else {
+        panic!("两次独立离线应到期");
+    };
+    assert!(rec.commit_offline_end(room_id, token));
+    assert!(!rec.auto_suppressed(room_id));
+    assert_eq!(
+        evidence::observe_parts(room_id, 3, true, None),
+        Verdict::Live
+    );
+    let conf = evidence::confirm_scene(room_id, "douyu", None, None, None);
+    assert!(conf.new_scene);
+    assert_eq!(conf.generation, 1);
+    assert!(!rec.auto_suppressed(room_id));
+    // 重新启用自动录制或手动开录走 resume_auto，正常放行。
+    rec.record_manual_stop(room_id);
+    assert!(rec.auto_suppressed(room_id));
+    rec.resume_auto(room_id);
+    assert!(!rec.auto_suppressed(room_id));
+    // 离线后又报在播的 H7 路径同样解除首场抑制。
+    rec.record_manual_stop(room_id);
+    rec.note_offline_seen(room_id);
+    assert!(rec.new_session_after_offline(room_id));
+    assert!(!rec.auto_suppressed(room_id));
+    evidence::forget(room_id);
+}
+
+#[test]
+fn normal_end_block_ignores_display_changes_and_releases_by_scene_evidence() {
+    let rec = test_recorder("ended-gen0");
+    let room_id = "rolling-ended-gen0";
+    evidence::forget(room_id);
+    let base = LIVE + 20_000;
+    rec.mark_ended(room_id);
+    assert!(rec.auto_blocked(room_id, Some(base)));
+    // 展示值不同（毫秒、回退、回填、缺失）不能解除正常结束保护。
+    for value in [Some(base + 120), Some(base * 1_000), Some(base - 60), None] {
+        assert!(
+            rec.auto_blocked(room_id, value),
+            "展示值变化不得解除结束保护: {value:?}"
+        );
+    }
+    // 抖音来源切换和首次补全没有推进代次，仍按同场保护。
+    let room = scene_room_fixture(room_id, "douyin");
+    use crate::platform::douyin::{START_SOURCE_CREATE, START_SOURCE_START};
+    assert_eq!(
+        evidence::observe(
+            &room,
+            &scene_live_info(room_id, 1, Some(base), Some(START_SOURCE_CREATE))
+        ),
+        Verdict::Live
+    );
+    assert_eq!(
+        evidence::observe(
+            &room,
+            &scene_live_info(room_id, 2, Some(base + 120), Some(START_SOURCE_START))
+        ),
+        Verdict::Live
+    );
+    assert_eq!(evidence::scene_generation(room_id), 0);
+    assert!(rec.auto_blocked(room_id, Some(base + 120)));
+    // 真实确认换场后代次推进，正常放行。
+    assert_eq!(
+        evidence::observe(
+            &room,
+            &scene_live_info(room_id, 6, Some(base + 240), Some(START_SOURCE_START))
+        ),
+        Verdict::Live
+    );
+    let conf = evidence::confirm_scene(
+        room_id,
+        "douyin",
+        Some(base + 240),
+        Some(START_SOURCE_START),
+        Some("新场"),
+    );
+    assert!(conf.new_scene);
+    assert!(!rec.auto_blocked(room_id, Some(base + 240)));
+    // 离线/重新授权同样正常解除。
+    evidence::forget(room_id);
+    rec.mark_ended(room_id);
+    assert!(rec.auto_blocked(room_id, Some(base)));
+    rec.note_offline_seen(room_id);
+    assert!(rec.new_session_after_offline(room_id));
+    assert!(!rec.auto_blocked(room_id, Some(base)));
+    rec.mark_ended(room_id);
+    assert!(rec.auto_blocked(room_id, Some(base)));
+    rec.resume_auto(room_id);
+    assert!(!rec.auto_blocked(room_id, Some(base)));
+    evidence::forget(room_id);
+}
+
 #[test]
 fn rolling_saved_message_rounds_up_only_when_auto_can_retry() {
     let message = |ms| RetryLimit::Rolling.saved_message(ms);

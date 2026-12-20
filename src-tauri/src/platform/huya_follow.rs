@@ -119,11 +119,11 @@ async fn fetch_follow_page_raw(page: u32) -> Result<HuyaFollowingPage, PlatformE
 
 /// 批量状态：按 lUid 取关注列表，同时免费搭便车探测手动添加房是否已出现在已翻页面里。
 ///
-/// - `required_uids` 是已知的关注批量房（`batch_follow = true` 且已有 `platform_uid`），
+/// - `required_rooms` 每项为已有关注房的 (主播 UID, 数字房号)，
 ///   决定翻页早停条件，找齐后立即停翻，绝不因为未关注的手动房多翻一页。
 /// - `probe_uids` / `probe_room_keys` 是手动添加房（或尚缺 `platform_uid` 的房间）：
-///   - 当 `required_uids` 非空时，只在已翻页面顺带匹配（0 额外 WUP 请求）；
-///   - 当 `required_uids` 为空（全是手动房）时，严格只拉第 1 页（前 120 条，在播置顶），
+///   - 当 `required_rooms` 非空时，只在已翻页面顺带匹配（0 额外 WUP 请求）；
+///   - 当 `required_rooms` 为空（全是手动房）时，严格只拉第 1 页（前 120 条，在播置顶），
 ///     绝不翻第 2..50 页。
 ///
 /// 一次关注批量查询的覆盖范围；`incomplete` 表示还有未读页，
@@ -144,12 +144,12 @@ pub struct FollowStatusBatch {
 
 /// 缺项由调用方按覆盖范围区分未读与真实缺项，这里绝不把「没返回」解释成「已下播」。
 pub async fn fetch_live_statuses(
-    required_uids: &[String],
+    required_rooms: &[(&str, &str)],
     probe_uids: &[String],
     probe_room_keys: &[String],
 ) -> Result<FollowStatusBatch, PlatformError> {
     fetch_live_statuses_with(
-        required_uids,
+        required_rooms,
         probe_uids,
         probe_room_keys,
         Duration::from_millis(150),
@@ -190,7 +190,7 @@ fn matches_probe(
 }
 
 async fn fetch_live_statuses_with<F, Fut>(
-    required_uids: &[String],
+    required_rooms: &[(&str, &str)],
     probe_uids: &[String],
     probe_room_keys: &[String],
     inter_page_delay: Duration,
@@ -200,10 +200,18 @@ where
     F: FnMut(u32) -> Fut,
     Fut: Future<Output = Result<HuyaFollowingPage, PlatformError>>,
 {
-    let required: HashSet<&str> = required_uids
+    let required: HashSet<&str> = required_rooms
         .iter()
-        .map(|uid| uid.trim())
+        .map(|(uid, _)| uid.trim())
         .filter(|uid| !uid.is_empty())
+        .collect();
+    // 旧 UID 在关注流里消失时，同一数字房号仍是本轮必查项。不能仅凭别名更换 UID。
+    let required_by_room: HashMap<_, _> = required_rooms
+        .iter()
+        .map(|(uid, key)| (key.trim(), uid.trim()))
+        .filter(|(key, uid)| {
+            !uid.is_empty() && !key.is_empty() && key.bytes().all(|b| b.is_ascii_digit())
+        })
         .collect();
     let probes: HashSet<&str> = probe_uids
         .iter()
@@ -228,7 +236,7 @@ where
 
     let max_pages = if required.is_empty() { 1 } else { MAX_PAGES };
     let mut found: HashMap<String, LiveStatus> = HashMap::new();
-    let mut found_required: HashSet<String> = HashSet::new();
+    let mut found_required: HashSet<&str> = HashSet::new();
     let mut page = 1u32;
     loop {
         // 批量只复核调用方要的房间，不能为页内每个在播关注都打一次页面。
@@ -253,12 +261,19 @@ where
         coverage.fetched_pages = page;
         coverage.page_count = fetched.page_count.max(1);
         for status in fetched.items {
-            if required.contains(status.uid.as_str()) {
-                found_required.insert(status.uid.clone());
-                found.entry(status.uid.clone()).or_insert(status);
-            } else if matches_probe(&status, &probes, &probe_keys_lower) {
-                found.entry(status.uid.clone()).or_insert(status);
+            let uid_match = required.get(status.uid.as_str());
+            let room_match = status
+                .room_id
+                .as_deref()
+                .and_then(|key| required_by_room.get(key.trim()));
+            // 新 UID 可能恰好是另一个房间的旧 UID。一条记录只算一个房间，
+            // 以明确的数字房号为准，避免漏掉下一页的另一个房间。
+            if let Some(&matched) = room_match.or(uid_match) {
+                found_required.insert(matched);
+            } else if !matches_probe(&status, &probes, &probe_keys_lower) {
+                continue;
             }
+            found.entry(status.uid.clone()).or_insert(status);
         }
         let required_done = !required.is_empty() && found_required.len() >= required.len();
         if required_done || page >= coverage.page_count {
@@ -323,6 +338,14 @@ pub async fn confirm_live(statuses: Vec<LiveStatus>) -> ConfirmLiveOutcome {
             };
             match HuyaAdapter::new().room_info(&room).await {
                 Ok(info) => {
+                    // 复核页若跳到了别的数字房号，不能把那一间的状态提交给原房间。
+                    if info
+                        .stable_id
+                        .as_deref()
+                        .is_some_and(|actual| actual != key)
+                    {
+                        return (status, false);
+                    }
                     apply_confirmation(&mut status, &info);
                     (status, true)
                 }
@@ -359,8 +382,10 @@ fn split_confirm_outcomes(outcomes: Vec<(LiveStatus, bool)>) -> ConfirmLiveOutco
 fn apply_confirmation(status: &mut LiveStatus, info: &RoomInfo) {
     status.is_live = info.is_live;
     if info.is_live {
-        if !info.room_name.trim().is_empty() {
-            status.title = info.room_name.clone();
+        // 单房已确认的本场标题（J_roomTitle / introduction / roomName）与列表复核保持一致；
+        // 空值、缺失、占位和历史回填不覆盖列表已知标题。
+        if let Some(title) = crate::scene::usable_title(info) {
+            status.title = title;
         }
         status.started_at = info.started_at.or(status.started_at);
         if info.online.is_some() {
@@ -1081,6 +1106,47 @@ mod tests {
     }
 
     #[test]
+    fn t10_follow_live_desc_is_list_text_and_blank_stays_unknown() {
+        let live = LiveItem {
+            uid: 1,
+            room_id: 660000,
+            is_live: 1,
+            live_desc: "  决赛重播  ".into(),
+            ..Default::default()
+        }
+        .into_status()
+        .unwrap();
+        assert_eq!(live.title, "决赛重播");
+        for blank in ["", "   ", "\t"] {
+            let status = LiveItem {
+                uid: 1,
+                room_id: 660000,
+                is_live: 1,
+                live_desc: blank.into(),
+                ..Default::default()
+            }
+            .into_status()
+            .unwrap();
+            assert_eq!(status.title, "");
+            // 列表结果不产生单房明确空标题标记。
+            let info = RoomInfo {
+                host_name: status.uname,
+                room_name: status.title,
+                avatar_url: None,
+                cover_url: None,
+                area_name: None,
+                is_live: true,
+                started_at: None,
+                online: None,
+                stable_id: None,
+                extra: serde_json::json!({}),
+            };
+            assert!(!crate::scene::explicit_empty_title(&info));
+            assert!(crate::scene::usable_title(&info).is_none());
+        }
+    }
+
+    #[test]
     fn page_count_covers_remainder_and_empty() {
         assert_eq!(page_count(0, 120), 1);
         assert_eq!(page_count(11, 120), 1);
@@ -1249,6 +1315,145 @@ mod tests {
         }
     }
 
+    fn confirmed_room_info(
+        room_name: &str,
+        source: &str,
+        from_response: bool,
+        explicit_empty: bool,
+    ) -> RoomInfo {
+        let mut extra = serde_json::json!({"titleSource": source});
+        crate::scene::mark_title_from_response(&mut extra, from_response);
+        crate::scene::mark_title_explicit_empty(&mut extra, explicit_empty);
+        RoomInfo {
+            host_name: "主播".into(),
+            room_name: room_name.into(),
+            avatar_url: None,
+            cover_url: None,
+            area_name: None,
+            is_live: true,
+            started_at: Some(1_793_000_000),
+            online: Some(20),
+            stable_id: Some("660000".into()),
+            extra,
+        }
+    }
+
+    #[test]
+    fn t10_confirmation_uses_verified_single_room_title_for_follow_review() {
+        let mut status = mock_huya_status("101", "660000", None);
+        status.title = "列表旧标题".into();
+
+        // 单房优先取到网页 J_roomTitle，复核结果必须与单房一致，覆盖列表里的旧预告 roomName。
+        let page_conflict = confirmed_room_info("本场真实标题", "J_roomTitle", true, false);
+        apply_confirmation(&mut status, &page_conflict);
+        assert_eq!(status.title, "本场真实标题");
+        assert_eq!(status.started_at, Some(1_793_000_000));
+        assert_eq!(status.online, Some(20));
+
+        let decoded_entities = confirmed_room_info("A&B \"决赛\"", "J_roomTitle", true, false);
+        apply_confirmation(&mut status, &decoded_entities);
+        assert_eq!(status.title, "A&B \"决赛\"");
+
+        // 页面缺 J_roomTitle 时，已验证的 introduction 同样覆盖列表文字并用于过滤/分割。
+        let mut intro_status = mock_huya_status("102", "660001", None);
+        intro_status.title = "列表旧预告".into();
+        let intro = confirmed_room_info("本场介绍标题", "introduction", true, false);
+        apply_confirmation(&mut intro_status, &intro);
+        assert_eq!(intro_status.title, "本场介绍标题");
+
+        // 空值、占位、字段缺失和历史回填都不能覆盖列表已知标题。
+        let mut kept = mock_huya_status("103", "660002", None);
+        kept.title = "列表标题".into();
+        let explicit_empty = confirmed_room_info("", "J_roomTitle", false, true);
+        apply_confirmation(&mut kept, &explicit_empty);
+        assert_eq!(kept.title, "列表标题");
+        let placeholder = confirmed_room_info("--", "introduction", true, false);
+        apply_confirmation(&mut kept, &placeholder);
+        assert_eq!(kept.title, "列表标题");
+        let missing = confirmed_room_info("", "missing", false, false);
+        apply_confirmation(&mut kept, &missing);
+        assert_eq!(kept.title, "列表标题");
+        let history = confirmed_room_info("历史标题", "roomName", false, false);
+        apply_confirmation(&mut kept, &history);
+        assert_eq!(kept.title, "列表标题");
+    }
+
+    #[tokio::test]
+    async fn changed_uid_matches_required_room_and_does_not_extend_pagination() {
+        let batch = fetch_live_statuses_with(
+            &[("101", "660000"), ("202", "770000")],
+            &[],
+            &[],
+            Duration::ZERO,
+            |page| async move {
+                let items = match page {
+                    1 => vec![
+                        mock_huya_status("303", "660000", None),
+                        // 别名碰巧与目标房号相同，不能提前结束翻页。
+                        mock_huya_status("404", "990000", Some("770000")),
+                    ],
+                    2 => vec![mock_huya_status("202", "770000", None)],
+                    _ => panic!("两个必查房间都找到后不应继续翻页"),
+                };
+                Ok(mock_huya_page(page, 4, items))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(batch.coverage.fetched_pages, 2);
+        assert!(!batch.coverage.incomplete);
+        let found: HashSet<_> = batch.statuses.iter().map(|s| s.uid.as_str()).collect();
+        assert_eq!(found, HashSet::from(["303", "202"]));
+    }
+
+    #[tokio::test]
+    async fn one_uid_change_cannot_finish_two_required_rooms() {
+        let batch = fetch_live_statuses_with(
+            &[("101", "660000"), ("202", "770000")],
+            &[],
+            &[],
+            Duration::ZERO,
+            |page| async move {
+                let item = match page {
+                    1 => mock_huya_status("202", "660000", None),
+                    2 => mock_huya_status("303", "770000", None),
+                    _ => panic!("两个房间已经找齐"),
+                };
+                Ok(mock_huya_page(page, 3, vec![item]))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(batch.coverage.fetched_pages, 2);
+        assert_eq!(batch.statuses.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn uid_fallback_survives_a_later_page_failure() {
+        let batch = fetch_live_statuses_with(
+            &[("101", "660000"), ("202", "770000")],
+            &[],
+            &[],
+            Duration::ZERO,
+            |page| async move {
+                if page == 1 {
+                    Ok(mock_huya_page(
+                        1,
+                        2,
+                        vec![mock_huya_status("303", "660000", None)],
+                    ))
+                } else {
+                    Err(PlatformError::Network("timeout".into()))
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(batch.coverage.incomplete);
+        assert_eq!(batch.statuses.len(), 1);
+        assert_eq!(batch.statuses[0].uid, "303");
+    }
+
     #[tokio::test]
     async fn probe_only_stops_after_first_page_and_matches_by_room_id_or_alias() {
         let mut fetched_pages = Vec::new();
@@ -1293,7 +1498,7 @@ mod tests {
     async fn unfollowed_probe_never_extends_pagination_past_required_uids() {
         let mut fetched_pages = Vec::new();
         let statuses = fetch_live_statuses_with(
-            &["101".into()],
+            &[("101", "660000")],
             &[],
             &["unfollowed-888".into()],
             Duration::ZERO,
@@ -1326,7 +1531,7 @@ mod tests {
     #[tokio::test]
     async fn second_page_transient_error_keeps_first_page_results() {
         let statuses = fetch_live_statuses_with(
-            &["101".into(), "202".into()],
+            &[("101", "660000"), ("202", "770000")],
             &[],
             &[],
             Duration::ZERO,
@@ -1354,7 +1559,7 @@ mod tests {
     #[tokio::test]
     async fn first_page_transient_error_returns_incomplete_coverage_instead_of_full_fallback() {
         let batch = fetch_live_statuses_with(
-            &["101".into(), "202".into()],
+            &[("101", "660000"), ("202", "770000")],
             &[],
             &[],
             Duration::ZERO,
@@ -1390,7 +1595,7 @@ mod tests {
     #[tokio::test]
     async fn second_page_rate_limit_or_auth_error_still_fails() {
         let throttled = fetch_live_statuses_with(
-            &["101".into(), "202".into()],
+            &[("101", "660000"), ("202", "770000")],
             &[],
             &[],
             Duration::ZERO,
@@ -1413,7 +1618,7 @@ mod tests {
         ));
 
         let auth = fetch_live_statuses_with(
-            &["101".into(), "202".into()],
+            &[("101", "660000"), ("202", "770000")],
             &[],
             &[],
             Duration::ZERO,

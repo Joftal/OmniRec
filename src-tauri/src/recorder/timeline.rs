@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, BufReader};
 
 use super::chat_clock::{ChatClock, Position};
+use super::internal_scan::Hit;
 use super::overlap::Cut;
 
 const TIMELINE_VERSION: u32 = 1;
@@ -447,6 +448,13 @@ impl<'de> Deserialize<'de> for CalibrationSlot {
     }
 }
 
+/// 正式分片已封口、试录已隔离，但尚未写入输出计划的短暂状态。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct PendingScan {
+    pub(super) parts: Vec<(u32, u64, i64)>,
+    pub(super) chat: bool,
+}
+
 /// 单场录像的有效媒体时间轴；`Default` 即空时间轴。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Timeline {
@@ -467,6 +475,11 @@ pub(super) struct Timeline {
     raw_runs: Vec<Run>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     raw_gaps: Vec<Gap>,
+    /// 已确认可无损去掉的片内重复决定；不改变有效媒体跨度与墙钟映射。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    internal: Vec<Hit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pending_scan: Option<PendingScan>,
     #[serde(default)]
     calibration: CalibrationSlot,
     /// 每进程原始进度时钟（未扣重、含停顿）；旧时间轴没有该字段。
@@ -489,6 +502,8 @@ impl Default for Timeline {
             duplicate_parts: Vec::new(),
             raw_runs: Vec::new(),
             raw_gaps: Vec::new(),
+            internal: Vec::new(),
+            pending_scan: None,
             calibration: CalibrationSlot::default(),
             clock: ChatClock::default(),
             open: false,
@@ -532,9 +547,22 @@ impl Timeline {
         !self.gaps.is_empty()
     }
 
-    /// 本场存在已确认的重叠或纯重复裁剪决定。
+    /// 本场存在已确认的重叠、纯重复或片内重复裁剪决定。
     pub fn has_splicing(&self) -> bool {
-        !self.cuts.is_empty() || !self.duplicate_parts.is_empty()
+        !self.cuts.is_empty() || !self.duplicate_parts.is_empty() || !self.internal.is_empty()
+    }
+
+    /// 已持久化的片内重复修复决定（原始片内包坐标）。
+    pub(crate) fn internal_hits(&self) -> &[Hit] {
+        &self.internal
+    }
+
+    /// 更新片内重复修复决定；时间轴跨度与墙钟映射保持原样。
+    pub(crate) fn set_internal_hits(&mut self, hits: Vec<Hit>) {
+        if self.internal != hits {
+            self.internal = hits;
+            self.calibration.set(None);
+        }
     }
 
     pub fn cuts(&self) -> &[Cut] {
@@ -557,7 +585,7 @@ impl Timeline {
     }
 
     fn needs_sidecar(&self) -> bool {
-        self.has_gap() || self.has_splicing()
+        self.has_gap() || self.has_splicing() || self.pending_scan.is_some()
     }
 
     /// 在有效写入后调用：传入本次进程起点分片号、writer 起点和媒体进度，可重复。
@@ -688,6 +716,118 @@ impl Timeline {
         }
     }
 
+    /// 收尾阶段对实时未确定的续录接缝确认后，把重叠裁剪应用到已经按原片累计的时间轴。
+    /// 只有全部前置条件与时间轴不变量校验通过才整体替换；失败不修改现有时间轴。
+    pub(super) fn apply_late_cut(&mut self, cut: &Cut) -> Result<(), &'static str> {
+        if cut.overlap_ms < 0 || cut.old_part >= cut.new_part {
+            return Err("裁剪决定片号或重叠长度非法");
+        }
+        if let Some(existing) = self.cuts.iter().find(|c| c.new_part == cut.new_part) {
+            return if existing == cut {
+                Ok(())
+            } else {
+                Err("裁剪决定与已有记录冲突")
+            };
+        }
+        if self.duplicate_parts.contains(&cut.new_part)
+            || self.duplicate_parts.contains(&cut.old_part)
+        {
+            return Err("裁剪决定与纯重复分片冲突");
+        }
+        let mut next = self.clone();
+        next.ensure_raw();
+        let run_positions: Vec<usize> = next
+            .runs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, run)| (run.first_part == cut.new_part).then_some(index))
+            .collect();
+        if run_positions.len() != 1 || run_positions[0] == 0 {
+            return Err("缺少唯一对应的非首段有效区间");
+        }
+        let run_index = run_positions[0];
+        let raw_positions: Vec<usize> = next
+            .raw_runs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, run)| (run.first_part == cut.new_part).then_some(index))
+            .collect();
+        if raw_positions.len() != 1 {
+            return Err("缺少唯一对应的原始区间");
+        }
+        let raw_run = next.raw_runs[raw_positions[0]].clone();
+        let run = next.runs[run_index].clone();
+        let overlap = cut.overlap_ms;
+        let raw_len = raw_run
+            .media_end_ms
+            .checked_sub(raw_run.media_start_ms)
+            .ok_or("原始区间长度无效")?;
+        let run_len = run
+            .media_end_ms
+            .checked_sub(run.media_start_ms)
+            .ok_or("有效区间长度无效")?;
+        if raw_len <= 0 || raw_len != run_len {
+            return Err("时间轴与原始区间不一致");
+        }
+        if overlap >= run_len {
+            return Err("重叠长度覆盖全部有效区间");
+        }
+        if run.media_start_ms < overlap {
+            return Err("重叠长度超出已有媒体");
+        }
+        let new_wall_start = raw_run
+            .wall_start_ms
+            .checked_add(overlap)
+            .ok_or("重叠后墙钟区间无效")?;
+        if new_wall_start < run.wall_start_ms || new_wall_start > run.wall_end_ms {
+            return Err("重叠后墙钟区间无效");
+        }
+        // 与运行时 update_spliced 保持一致：只扣新进程开头重放区，墙钟从真正新增开始，
+        // 原始区间与时钟观测仍保持未扣重状态供弹幕定位和回退原片。
+        next.runs[run_index].media_end_ms = run.media_start_ms + (run_len - overlap);
+        next.runs[run_index].wall_start_ms = new_wall_start;
+        for gap in &mut next.gaps {
+            if gap.resume_part == Some(cut.new_part) && gap.to_wall_ms.is_some() {
+                gap.to_wall_ms = Some(new_wall_start);
+                gap.resume_media_ms = Some(run.media_start_ms);
+            }
+        }
+        if overlap > 0 {
+            for later in next.runs.iter_mut().skip(run_index + 1) {
+                later.media_start_ms = later
+                    .media_start_ms
+                    .checked_sub(overlap)
+                    .ok_or("后续区间媒体时间下溢")?;
+                later.media_end_ms = later
+                    .media_end_ms
+                    .checked_sub(overlap)
+                    .ok_or("后续区间媒体时间下溢")?;
+            }
+            for gap in &mut next.gaps {
+                let Some(part) = gap.resume_part else {
+                    continue;
+                };
+                if part == cut.new_part {
+                    continue;
+                }
+                let Some(pos) = next.runs.iter().position(|run| run.first_part == part) else {
+                    continue;
+                };
+                if pos > run_index {
+                    if let Some(media) = gap.resume_media_ms.as_mut() {
+                        *media = (*media).checked_sub(overlap).ok_or("缺口媒体时间下溢")?;
+                    }
+                }
+            }
+        }
+        next.cuts.push(cut.clone());
+        next.sort_decisions();
+        next.calibration.set(None);
+        next.validate()?;
+        *self = next;
+        Ok(())
+    }
+
     /// 登记整段纯重复的尝试：分片号加入跳过清单并立即落盘；原始回退时间轴
     /// 按真实进度继续累计，保证回退原片时时间轴与全部原件一致。
     pub fn note_duplicates(
@@ -810,12 +950,10 @@ impl Timeline {
         let _ = self.persist(path);
     }
 
-    /// 封口：有缺口或裁剪决定时持久化最后区间与决定；普通无缺口会话不创建旁挂。
+    /// 封口：有缺口或裁剪决定时持久化最后区间与决定；普通无缺口会话不创建旁挂，
+    /// 并清掉此前已撤销决定留下的旧旁挂。
     pub fn finish(&mut self, path: &Path) -> io::Result<()> {
-        if !self.needs_sidecar() {
-            return Ok(());
-        }
-        self.persist(path)
+        self.save_snapshot(path)
     }
 
     fn persist(&self, path: &Path) -> io::Result<()> {
@@ -861,7 +999,7 @@ impl Timeline {
         if self.writer_start_ms < 0 {
             return Err("弹幕写入起点非法");
         }
-        if self.runs.is_empty() || (self.gaps.is_empty() && !self.has_splicing()) {
+        if self.runs.is_empty() || !self.needs_sidecar() {
             return Err("缺少有效区间或缺口");
         }
         validate_runs(&self.runs, &self.gaps)?;
@@ -901,6 +1039,25 @@ impl Timeline {
         if !self.raw_runs.is_empty() {
             validate_runs(&self.raw_runs, &self.raw_gaps)?;
         }
+        for (index, hit) in self.internal.iter().enumerate() {
+            let run = self.runs.iter().find(|r| {
+                hit.spans
+                    .iter()
+                    .all(|s| (r.first_part..=r.last_part).contains(&s.part))
+            });
+            if run.is_none() {
+                return Err("内部修复越过正式写入进程范围");
+            }
+            super::splicing::validate_internal_shape(hit)?;
+            if super::splicing::internal_conflicts(
+                hit,
+                &self.cuts,
+                &self.duplicate_parts,
+                &self.internal[..index],
+            ) {
+                return Err("内部修复范围与已有决定冲突");
+            }
+        }
         Ok(())
     }
 
@@ -914,6 +1071,9 @@ impl Timeline {
             return None;
         } else if !self.cuts.is_empty() {
             self.rebuild_raw_from_cuts()?
+        } else if !self.internal.is_empty() {
+            // 片内修复不改变跨度与墙钟；回退原片只需撤销决定。
+            (self.runs.clone(), self.gaps.clone())
         } else {
             return None;
         };
@@ -922,6 +1082,8 @@ impl Timeline {
         raw.gaps = gaps;
         raw.cuts.clear();
         raw.duplicate_parts.clear();
+        raw.internal.clear();
+        raw.pending_scan = None;
         raw.raw_runs.clear();
         raw.raw_gaps.clear();
         raw.calibration.set(None);
@@ -1023,15 +1185,29 @@ impl Timeline {
     }
 
     pub(crate) fn mapping_sha256(&self) -> String {
-        let mapping = serde_json::json!({
-            "version": self.version,
-            "session_id": self.session_id,
-            "writer_start_ms": self.writer_start_ms,
-            "runs": self.runs,
-            "gaps": self.gaps,
-            "cuts": self.cuts,
-            "duplicate_parts": self.duplicate_parts,
-        });
+        // 旧时间轴没有片内决定时保持原有字段集合与摘要完全一致。
+        let mapping = if self.internal.is_empty() {
+            serde_json::json!({
+                "version": self.version,
+                "session_id": self.session_id,
+                "writer_start_ms": self.writer_start_ms,
+                "runs": self.runs,
+                "gaps": self.gaps,
+                "cuts": self.cuts,
+                "duplicate_parts": self.duplicate_parts,
+            })
+        } else {
+            serde_json::json!({
+                "version": self.version,
+                "session_id": self.session_id,
+                "writer_start_ms": self.writer_start_ms,
+                "runs": self.runs,
+                "gaps": self.gaps,
+                "cuts": self.cuts,
+                "duplicate_parts": self.duplicate_parts,
+                "internal": self.internal,
+            })
+        };
         sha256_hex(
             serde_json::to_string(&mapping)
                 .unwrap_or_default()
@@ -1103,6 +1279,36 @@ impl Timeline {
         } else {
             Position::Gap
         }
+    }
+
+    /// 仅供片内重复弹幕保护：要求该位置有真实进度时钟依据，否则视为无法定位。
+    pub(super) fn trusted_chat_position(&self, wall: i64) -> Position {
+        let index = self.runs.partition_point(|run| run.wall_end_ms < wall);
+        if let Some(run) = self.runs.get(index).filter(|run| wall >= run.wall_start_ms) {
+            if self.clock.position(run.first_part, wall).is_none() {
+                return Position::Unclear;
+            }
+            return self.chat_position(wall);
+        }
+        if let Some((_, pos)) = self.prefix_info(wall) {
+            return pos;
+        }
+        self.chat_position(wall)
+    }
+
+    /// 原始分片所属有效区间：`(首片, 媒体起点, 媒体终点, 墙钟起点, 墙钟终点, 首片重连重叠ms)`。
+    pub(super) fn run_anchor_for_part(&self, part: u32) -> Option<(u32, i64, i64, i64, i64, i64)> {
+        let index = self.runs.partition_point(|run| run.first_part <= part);
+        let run = self.runs.get(index.checked_sub(1)?)?;
+        let overlap = self.cut_overlap_ms(run.first_part);
+        Some((
+            run.first_part,
+            run.media_start_ms,
+            run.media_end_ms,
+            run.wall_start_ms,
+            run.wall_end_ms,
+            overlap,
+        ))
     }
 
     pub(super) fn progress_jumps(&self) -> Vec<(i64, i64)> {
@@ -1282,14 +1488,26 @@ impl Timeline {
     }
 
     fn calibration_record(&self, raw: &[u8], done: &Calibrated) -> Calibration {
-        let mapping = serde_json::json!({
-            "version": self.version,
-            "writer_start_ms": self.writer_start_ms,
-            "runs": self.runs,
-            "gaps": self.gaps,
-            "cuts": self.cuts,
-            "duplicate_parts": self.duplicate_parts,
-        });
+        let mapping = if self.internal.is_empty() {
+            serde_json::json!({
+                "version": self.version,
+                "writer_start_ms": self.writer_start_ms,
+                "runs": self.runs,
+                "gaps": self.gaps,
+                "cuts": self.cuts,
+                "duplicate_parts": self.duplicate_parts,
+            })
+        } else {
+            serde_json::json!({
+                "version": self.version,
+                "writer_start_ms": self.writer_start_ms,
+                "runs": self.runs,
+                "gaps": self.gaps,
+                "cuts": self.cuts,
+                "duplicate_parts": self.duplicate_parts,
+                "internal": self.internal,
+            })
+        };
         let mapping_sha256 = sha256_hex(
             serde_json::to_string(&mapping)
                 .unwrap_or_default()
@@ -2747,6 +2965,102 @@ mod tests {
     }
 
     #[test]
+    fn late_cut_after_unverified_overlap_updates_timeline_and_preserves_raw_restore() {
+        let f = Fixture::new();
+        let mut timeline = Timeline::default();
+        timeline.set_session("s-late");
+        timeline.update(&f.media, W0, 0, &progress_at(100_000, W0 + 100_000));
+        timeline.gap(&f.media);
+        // 实时未确定退回旧判定：新进程原始进度从重放 1.3 秒开始，全部按有效媒体累计。
+        timeline.update(&f.media, W0, 1, &progress_at(10_000, W0 + 113_000));
+        timeline.gap(&f.media);
+        timeline.update(&f.media, W0, 2, &progress_at(5_000, W0 + 128_000));
+        assert_eq!(timeline.duration_ms(), 115_000);
+        let cut = splice_cut(0, 1, 1_300);
+
+        timeline
+            .apply_late_cut(&cut)
+            .expect("封口完整后确认的重叠应能安全应用");
+        assert_eq!(timeline.cuts(), std::slice::from_ref(&cut));
+        assert_eq!(timeline.duration_ms(), 113_700);
+        let first = &timeline.runs()[1];
+        assert_eq!(
+            (first.media_start_ms, first.media_end_ms),
+            (100_000, 108_700)
+        );
+        assert_eq!(
+            (first.wall_start_ms, first.wall_end_ms),
+            (W0 + 104_300, W0 + 113_000)
+        );
+        let second = &timeline.runs()[2];
+        assert_eq!(
+            (second.media_start_ms, second.media_end_ms),
+            (108_700, 113_700)
+        );
+        assert_eq!(
+            timeline.gaps[0].to_wall_ms,
+            Some(W0 + 104_300),
+            "等待缺口延伸到重放结束后的真正新增起点"
+        );
+        assert_eq!(timeline.gaps[1].resume_media_ms, Some(108_700));
+        assert_eq!(
+            timeline.prefix_info(W0 + 103_500),
+            Some((1, Position::At(99_200))),
+            "重叠区可定位弹幕仍映射到旧段对应位置"
+        );
+        assert!(matches!(
+            timeline.chat_position(W0 + 103_500),
+            Position::Gap
+        ));
+        timeline.note_part(2);
+        timeline.finish(&f.media).unwrap();
+        let loaded = Timeline::load(&f.media).unwrap().expect("load");
+        assert_eq!(loaded.cuts(), std::slice::from_ref(&cut));
+        assert_eq!(loaded.duration_ms(), 113_700);
+        // 重复应用同一决定幂等，冲突决定拒绝且不改变时间轴。
+        let mut again = loaded.clone();
+        again.apply_late_cut(&cut).unwrap();
+        assert_eq!(again.mapping_sha256(), loaded.mapping_sha256());
+        let mut conflicting = cut.clone();
+        conflicting.overlap_ms += 100;
+        assert!(again.apply_late_cut(&conflicting).is_err());
+        assert_eq!(again.mapping_sha256(), loaded.mapping_sha256());
+        // 回退原片恢复未裁剪区间和时钟映射。
+        let raw = loaded.raw_restored().expect("raw restore");
+        assert!(raw.cuts().is_empty());
+        assert_eq!(raw.duration_ms(), 115_000);
+        assert_eq!(raw.chat_position(W0 + 103_500), Position::At(100_500));
+        assert_eq!(raw.media_at(W0 + 103_500), Some(100_500));
+        assert_eq!(raw.media_at(W0 + 113_000), Some(110_000));
+    }
+
+    #[test]
+    fn late_cut_rejects_invalid_input_without_mutation() {
+        let f = Fixture::new();
+        let mut timeline = Timeline::default();
+        timeline.update(&f.media, W0, 0, &progress_at(100_000, W0 + 100_000));
+        timeline.gap(&f.media);
+        timeline.update(&f.media, W0, 1, &progress_at(10_000, W0 + 113_000));
+        let before = timeline.mapping_sha256();
+        for bad in [
+            splice_cut(0, 1, -1),
+            splice_cut(1, 1, 1_000),
+            splice_cut(0, 9, 1_000),
+            splice_cut(0, 1, 10_000),
+        ] {
+            assert!(timeline.apply_late_cut(&bad).is_err(), "{bad:?}");
+            assert_eq!(timeline.mapping_sha256(), before);
+            assert!(timeline.cuts().is_empty());
+            assert!(!timeline.has_splicing());
+        }
+        // 首段没有旧段可对齐，不能把首段重放裁掉。
+        let mut first_only = Timeline::default();
+        first_only.update(&f.media, W0, 0, &progress_at(10_000, W0 + 10_000));
+        assert!(first_only.apply_late_cut(&splice_cut(9, 0, 1_000)).is_err());
+        assert_eq!(first_only.duration_ms(), 10_000);
+    }
+
+    #[test]
     fn overlap_with_wait_gap_and_duplicate_attempts_restore_raw_timeline() {
         let f = Fixture::new();
         let mut timeline = Timeline::default();
@@ -3003,5 +3317,183 @@ mod tests {
             at_ms(map_run_position(&stretched, 0, 180_000, None)),
             Some(70_000)
         );
+    }
+    fn internal_span(
+        part: u32,
+        first: bool,
+        video: [u64; 2],
+        audio: [u64; 2],
+    ) -> crate::recorder::internal_scan::Span {
+        crate::recorder::internal_scan::Span {
+            part,
+            video,
+            audio,
+            first,
+        }
+    }
+
+    fn internal_hit() -> Hit {
+        Hit {
+            spans: vec![
+                internal_span(0, true, [0, 2], [0, 3]),
+                internal_span(0, false, [2, 4], [3, 6]),
+            ],
+            start_ms: 0,
+            end_ms: 1_000,
+            audio_rate: 48_000,
+            audio_samples: 1024,
+        }
+    }
+
+    #[test]
+    fn old_timeline_mapping_digest_stays_identical_without_internal_hits() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("live.flv");
+        let w = W0;
+        let legacy = serde_json::json!({
+            "version": 1,
+            "session_id": "s1",
+            "writer_start_ms": w,
+            "runs": [
+                {"media_start_ms": 0, "media_end_ms": 10_000, "wall_start_ms": w,
+                 "wall_end_ms": w + 10_000, "first_part": 0, "last_part": 1, "recovered": false}
+            ],
+            "gaps": [],
+            "cuts": [],
+            "duplicate_parts": [2]
+        });
+        std::fs::write(timeline_path(&media), legacy.to_string()).unwrap();
+        let timeline = Timeline::load(&media).unwrap().unwrap();
+        let old = serde_json::json!({
+            "version": 1,
+            "session_id": "s1",
+            "writer_start_ms": w,
+            "runs": timeline.runs(),
+            "gaps": timeline.gaps,
+            "cuts": timeline.cuts,
+            "duplicate_parts": timeline.duplicate_parts,
+        });
+        let expected = sha256_hex(serde_json::to_string(&old).unwrap().as_bytes());
+        assert_eq!(timeline.mapping_sha256(), expected);
+        assert!(timeline.internal_hits().is_empty());
+        assert!(timeline.has_splicing());
+    }
+
+    #[test]
+    fn internal_hits_keep_original_span_persist_and_clear_on_raw_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("live.flv");
+        let w = W0;
+        let mut timeline = Timeline::default();
+        timeline.set_session("s1");
+        timeline.update(
+            &media,
+            w,
+            0,
+            &Progress::fixed_at(10_000, None, w, w + 10_000),
+        );
+        let before_digest = timeline.mapping_sha256();
+        let before_runs = timeline.runs().to_vec();
+        let hit = internal_hit();
+        timeline.set_internal_hits(vec![hit.clone()]);
+        assert_eq!(timeline.internal_hits(), std::slice::from_ref(&hit));
+        assert!(timeline.has_splicing());
+        assert!(timeline.has_mapping());
+        assert_eq!(timeline.duration_ms(), 10_000);
+        assert_eq!(timeline.runs(), before_runs.as_slice());
+        let with_hit_digest = timeline.mapping_sha256();
+        assert_ne!(with_hit_digest, before_digest);
+        timeline.finish(&media).unwrap();
+        assert!(timeline_path(&media).is_file());
+        let loaded = Timeline::load(&media).unwrap().unwrap();
+        assert_eq!(loaded.internal_hits(), std::slice::from_ref(&hit));
+        assert_eq!(loaded.mapping_sha256(), with_hit_digest);
+        assert_eq!(loaded.runs(), before_runs.as_slice());
+        assert_eq!(loaded.duration_ms(), 10_000);
+
+        let raw = loaded.raw_restored().expect("仅片内修复也可回退原片");
+        assert!(raw.internal_hits().is_empty());
+        assert!(raw.cuts().is_empty());
+        assert!(raw.duplicate_parts().is_empty());
+        assert_eq!(raw.runs(), before_runs.as_slice());
+        assert_eq!(raw.duration_ms(), 10_000);
+        assert_eq!(raw.mapping_sha256(), before_digest);
+        raw.save_snapshot(&media).unwrap();
+        assert!(!timeline_path(&media).exists());
+
+        let mut cleared = loaded.clone();
+        cleared.set_internal_hits(Vec::new());
+        assert_eq!(cleared.mapping_sha256(), before_digest);
+        assert!(!cleared.has_splicing());
+    }
+
+    #[test]
+    fn timeline_validation_rejects_conflicting_internal_hits() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("live.flv");
+        let w = W0;
+        let mut timeline = Timeline::default();
+        timeline.set_session("s1");
+        timeline.update(
+            &media,
+            w,
+            0,
+            &Progress::fixed_at(10_000, None, w, w + 10_000),
+        );
+        let mut overlapping = internal_hit();
+        overlapping.spans[1].video = [1, 4];
+        timeline.set_internal_hits(vec![overlapping]);
+        assert!(timeline.validate().is_err());
+
+        let mut duplicate = internal_hit();
+        duplicate.spans[0].part = 2;
+        duplicate.spans[1].part = 2;
+        timeline.set_internal_hits(vec![duplicate]);
+        timeline.duplicate_parts = vec![2];
+        assert!(timeline.validate().is_err());
+
+        let mut bad_time = internal_hit();
+        bad_time.start_ms = -1;
+        timeline.set_internal_hits(vec![bad_time]);
+        timeline.duplicate_parts.clear();
+        assert!(timeline.validate().is_err());
+
+        timeline.set_internal_hits(vec![internal_hit()]);
+        assert!(timeline.validate().is_ok());
+    }
+
+    #[test]
+    fn trusted_chat_position_and_part_anchor_use_observed_clock_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("live.flv");
+        let w = W0;
+        let mut timeline = Timeline::default();
+        timeline.set_session("s1");
+        timeline.update(
+            &media,
+            w,
+            0,
+            &Progress::fixed_at(10_000, None, w, w + 10_000),
+        );
+        assert_eq!(
+            timeline.run_anchor_for_part(0),
+            Some((0, 0, 10_000, w, w + 10_000, 0))
+        );
+        assert_eq!(
+            timeline.trusted_chat_position(w + 5_000),
+            Position::At(5_000)
+        );
+        let mut value = serde_json::to_value(&timeline).unwrap();
+        value.as_object_mut().unwrap().remove("clock");
+        let mut legacy: Timeline = serde_json::from_value(value).unwrap();
+        assert!(matches!(
+            legacy.trusted_chat_position(w + 5_000),
+            Position::Unclear
+        ));
+        legacy.set_internal_hits(vec![internal_hit()]);
+        assert!(matches!(
+            legacy.trusted_chat_position(w + 5_000),
+            Position::Unclear
+        ));
     }
 }

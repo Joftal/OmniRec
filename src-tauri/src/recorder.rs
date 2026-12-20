@@ -46,9 +46,17 @@ mod chat_clock;
 mod chat_gaps;
 mod chat_tracks;
 mod huya_retry;
+static MERGES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+mod internal_finalize;
+#[cfg(test)]
+mod internal_media_tests;
+pub(crate) mod internal_scan;
 pub(crate) mod overlap;
 mod scene_start;
-pub(crate) use scene_start::SceneConfirmOutcome;
+mod title_cleanup;
+mod title_review;
+pub(crate) use scene_start::{scene_keywords_active, title_allows_missing, SceneConfirmOutcome};
 mod splicing;
 mod timeline;
 
@@ -806,6 +814,40 @@ fn media_write_valid(progress_ms: i64, bytes: u64, baseline_bytes: u64) -> bool 
     progress_ms > 0 && bytes > baseline_bytes
 }
 
+/// 边界降级为 `unverified` 后的封口复核总预算，保证收尾最多多等一个有界时长。
+const BOUNDARY_RECHECK_BUDGET: Duration = Duration::from_secs(8);
+/// 单场最多复核的实时未确定接缝数，防止异常会话收尾无界尝试。
+const MAX_BOUNDARY_RECHECKS: usize = 4;
+
+/// 实时边界未确定的续录接缝元数据；封口完整后据此只读复核原始分片。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BoundarySeam {
+    new_part: u32,
+    old_parts: Vec<u32>,
+    reason: Option<&'static str>,
+}
+
+/// 封口复核结果：确认无重叠/确认重叠并安全应用；或未确认需保留原片提示。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SeamRecheckOutcome {
+    Fresh,
+    Cut(overlap::Cut),
+    Unconfirmed(&'static str),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct BoundaryRecheckReport {
+    resolved: usize,
+    unresolved: usize,
+    cuts_applied: usize,
+}
+
+impl BoundaryRecheckReport {
+    fn suspected(&self) -> bool {
+        self.unresolved > 0
+    }
+}
+
 /// 当前进程是否已被边界闭合结论或分片跳过登记确认为整段只有旧内容。
 /// 该结论与平台无关：四平台同文件续录共用边界 Tracker，重试策略仍按各平台规则处理。
 fn active_duplicate_only(active: &Active) -> bool {
@@ -1504,6 +1546,7 @@ struct Active {
     title: String,
     title_changes: Vec<i64>,
     title_checked: Instant,
+    title_review: Option<title_review::Review>,
     /// ffmpeg 最近几十行 stderr：默认只进 debug，异常收尾时把尾部打进 WARN。
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     /// 开录时快照的后处理配置：中途改设置只影响新会话。
@@ -1540,6 +1583,12 @@ struct Active {
     wait: Option<WaitWindow>,
     /// 虎牙同场进程重建的边界判定状态（仅已有媒体后的同文件续录存在）。
     boundary: Option<boundary::Tracker>,
+    /// 当前边界 tracker 对应的新片与旧尾快照，供实时未确定后的封口复核。
+    boundary_seam: Option<BoundarySeam>,
+    /// 已被后续重建替换、但仍待分片封口后复核的实时未确定接缝。
+    pending_boundary_rechecks: Vec<BoundarySeam>,
+    #[cfg(test)]
+    boundary_recheck_override: VecDeque<(u32, Result<overlap::Decision, &'static str>)>,
     /// 仅在等待期间试启动时设置，截止前有效写入或确认整段重复后解除。
     waiting_trial: Option<u32>,
     /// 兼容续录/升级待提交的新画质与线路：首次有效新增后提交一次。
@@ -1653,6 +1702,7 @@ impl ActiveAssemble {
             title: self.title,
             title_changes: self.title_changes,
             title_checked: now,
+            title_review: None,
             stderr_tail: self.stderr_tail,
             post: self.post,
             auto_ass: self.auto_ass,
@@ -1672,6 +1722,10 @@ impl ActiveAssemble {
             gap_open: self.gap_open,
             wait: self.wait,
             boundary: None,
+            boundary_seam: None,
+            pending_boundary_rechecks: Vec::new(),
+            #[cfg(test)]
+            boundary_recheck_override: VecDeque::new(),
             waiting_trial: None,
             pending_respawn: None,
             pending_media: None,
@@ -1883,6 +1937,202 @@ impl Active {
     }
 }
 
+fn push_boundary_seam(seams: &mut Vec<BoundarySeam>, seam: BoundarySeam) {
+    if !seams
+        .iter()
+        .any(|existing| existing.new_part == seam.new_part)
+    {
+        seams.push(seam);
+    }
+}
+
+fn current_unverified_seam(active: &Active) -> Option<BoundarySeam> {
+    let tracker = active.boundary.as_ref()?;
+    let seam = active.boundary_seam.as_ref()?;
+    let phase = tracker.phase_code();
+    if !matches!(phase, "pending" | "duplicate_seen" | "unverified") {
+        return None;
+    }
+    let mut entry = seam.clone();
+    entry.reason = match phase {
+        "unverified" => tracker.degrade_reason().or(Some("unknown")),
+        "pending" => Some("pending"),
+        "duplicate_seen" => Some("duplicate_seen"),
+        _ => None,
+    };
+    Some(entry)
+}
+
+/// 新进程接管前保存上一进程尚未确定的接缝，避免被新的 Tracker 覆盖后丢失。
+fn archive_unverified_boundary(active: &mut Active) {
+    let Some(seam) = current_unverified_seam(active) else {
+        return;
+    };
+    push_boundary_seam(&mut active.pending_boundary_rechecks, seam);
+}
+
+fn pending_boundary_seams(active: &Active) -> Vec<BoundarySeam> {
+    let mut seams = active.pending_boundary_rechecks.clone();
+    if let Some(seam) = current_unverified_seam(active) {
+        push_boundary_seam(&mut seams, seam);
+    }
+    seams.sort_by_key(|seam| seam.new_part);
+    seams.dedup_by_key(|seam| seam.new_part);
+    seams
+}
+
+/// 将封口复核结论只读落到内存：Partial 必须先通过接缝绑定与既有时间轴一致性校验。
+fn apply_boundary_recheck_decision(
+    active: &mut Active,
+    seam: &BoundarySeam,
+    decision: overlap::Decision,
+) -> SeamRecheckOutcome {
+    match decision {
+        overlap::Decision::Fresh => SeamRecheckOutcome::Fresh,
+        overlap::Decision::Partial(cut) => {
+            if cut.new_part != seam.new_part
+                || !seam.old_parts.contains(&cut.old_part)
+                || cut.old_part >= cut.new_part
+                || cut.overlap_ms < 0
+            {
+                return SeamRecheckOutcome::Unconfirmed("cut_mismatch");
+            }
+            if active.duplicate_parts.contains(&cut.new_part)
+                || active.duplicate_parts.contains(&cut.old_part)
+            {
+                return SeamRecheckOutcome::Unconfirmed("decision_conflict");
+            }
+            if let Some(existing) = active
+                .cuts
+                .iter()
+                .find(|existing| existing.new_part == cut.new_part)
+            {
+                if existing != &cut {
+                    return SeamRecheckOutcome::Unconfirmed("decision_conflict");
+                }
+            }
+            match active.timeline.apply_late_cut(&cut) {
+                Ok(()) => {
+                    if !active.cuts.contains(&cut) {
+                        active.cuts.push(cut.clone());
+                        active
+                            .cuts
+                            .sort_by_key(|item| (item.new_part, item.old_part));
+                    }
+                    active.recording.media_duration_ms = Some(active.timeline.duration_ms());
+                    SeamRecheckOutcome::Cut(cut)
+                }
+                Err(reason) => SeamRecheckOutcome::Unconfirmed(reason),
+            }
+        }
+        overlap::Decision::Duplicate => SeamRecheckOutcome::Unconfirmed("duplicate_preserved"),
+        overlap::Decision::Pending => SeamRecheckOutcome::Unconfirmed("pending"),
+        overlap::Decision::Unknown => SeamRecheckOutcome::Unconfirmed("unknown"),
+    }
+}
+
+/// 对实时未确定的续录接缝在分片封口完整后有界复核：只用已落盘原始分片重新判定，
+/// 确认重叠才应用既有安全裁剪；失败/超时/结果冲突保留原片并提示可能重复。
+async fn recheck_unverified_boundaries(
+    active: &mut Active,
+    source: &Path,
+) -> BoundaryRecheckReport {
+    let seams = pending_boundary_seams(active);
+    if seams.is_empty() {
+        return BoundaryRecheckReport::default();
+    }
+    let deadline = tokio::time::Instant::now() + BOUNDARY_RECHECK_BUDGET;
+    let mut report = BoundaryRecheckReport::default();
+    for (index, seam) in seams.iter().enumerate() {
+        if index >= MAX_BOUNDARY_RECHECKS {
+            report.unresolved += 1;
+            tracing::warn!(
+                new_part = seam.new_part,
+                reason = "recheck_limit",
+                "封口后续录接缝超过复核上限，保留原片并提示可能重复"
+            );
+            continue;
+        }
+        #[cfg(test)]
+        let injected = {
+            let position = active
+                .boundary_recheck_override
+                .iter()
+                .position(|(part, _)| *part == seam.new_part);
+            position.map(|position| {
+                active
+                    .boundary_recheck_override
+                    .remove(position)
+                    .expect("测试复核注入位置有效")
+                    .1
+            })
+        };
+        #[cfg(not(test))]
+        let injected: Option<Result<overlap::Decision, &'static str>> = None;
+        let outcome = if let Some(result) = injected {
+            match result {
+                Ok(decision) => apply_boundary_recheck_decision(active, seam, decision),
+                Err(reason) => SeamRecheckOutcome::Unconfirmed(reason),
+            }
+        } else if seam.old_parts.is_empty() {
+            SeamRecheckOutcome::Unconfirmed("no_comparable_range")
+        } else if tokio::time::Instant::now() >= deadline {
+            SeamRecheckOutcome::Unconfirmed("recheck_deadline")
+        } else {
+            match tokio::time::timeout_at(
+                deadline,
+                overlap::inspect_detailed(source, &seam.old_parts, seam.new_part, true),
+            )
+            .await
+            {
+                Ok(inspected) => {
+                    if matches!(inspected.decision, overlap::Decision::Unknown) {
+                        SeamRecheckOutcome::Unconfirmed(
+                            inspected.unknown_reason.unwrap_or("unknown"),
+                        )
+                    } else {
+                        apply_boundary_recheck_decision(active, seam, inspected.decision)
+                    }
+                }
+                Err(_) => SeamRecheckOutcome::Unconfirmed("recheck_timeout"),
+            }
+        };
+        match outcome {
+            SeamRecheckOutcome::Fresh => {
+                report.resolved += 1;
+                tracing::info!(new_part = seam.new_part, "封口复核确认续录接缝无重叠");
+            }
+            SeamRecheckOutcome::Cut(cut) => {
+                report.resolved += 1;
+                report.cuts_applied += 1;
+                tracing::info!(
+                    new_part = seam.new_part,
+                    overlap_ms = cut.overlap_ms,
+                    "封口复核确认续录重叠并应用安全裁剪"
+                );
+            }
+            SeamRecheckOutcome::Unconfirmed(reason) => {
+                report.unresolved += 1;
+                tracing::warn!(
+                    new_part = seam.new_part,
+                    reason,
+                    realtime_reason = seam.reason.unwrap_or("unknown"),
+                    "封口复核未能确认续录接缝，保留原片并提示可能重复"
+                );
+            }
+        }
+    }
+    if report.resolved > 0 || report.unresolved > 0 {
+        tracing::info!(
+            resolved = report.resolved,
+            unresolved = report.unresolved,
+            cuts_applied = report.cuts_applied,
+            "封口续录接缝复核完成"
+        );
+    }
+    report
+}
+
 /// 录制命名策略：模板 + 两个开关，设置页保存后立即对新录制生效。
 #[derive(Debug, Clone)]
 pub struct Naming {
@@ -1901,13 +2151,13 @@ impl Default for Naming {
     }
 }
 
-/// 上一场自然结束：(结束时刻, 那场的开播时间, 是否平台确认离线)。
-type EndedRecord = (Instant, Option<i64>, bool);
+/// 上一场自然结束：(结束时刻, 结束时的场次代次, 是否平台确认离线)。
+type EndedRecord = (Instant, u64, bool);
 
 #[derive(Default)]
 struct RoomStartGate {
     serial: AsyncMutex<()>,
-    commit: AsyncMutex<()>,
+    commit: Arc<AsyncMutex<()>>,
     removed_generation: AtomicU64,
 }
 
@@ -2174,6 +2424,7 @@ pub struct Recorder {
     /// 文件名模板与清洗开关，同样开录时现取。
     naming: std::sync::RwLock<Naming>,
     inner: Mutex<HashMap<String, Active>>,
+    title_results: Mutex<HashMap<String, title_review::ResultState>>,
     failures: Mutex<HashMap<String, (u32, Instant)>>,
     /// 最近一次失败原因，展示在监控页行内
     errors: Mutex<HashMap<String, String>>,
@@ -2185,15 +2436,12 @@ pub struct Recorder {
     /// 每房间一把开录锁：监控循环、添加房间、手动开录可能同时触发 start，
     /// 只有先拿到锁的那次能真正拉起 ffmpeg，其余走到里面会发现已有进程直接返回。
     start_locks: Mutex<HashMap<String, Arc<RoomStartGate>>>,
-    /// 用户手动停录过的房间 → 停录时的开播时间。
-    /// 同一场直播内不再自动开录，换了新场次自动放行（S3）。
-    suppressed: Mutex<HashMap<String, Option<i64>>>,
-    /// 新场阶段手停绑定的已确认场次代次：即使平台时间缺失/后补也不误放行同场。
-    suppressed_scenes: Mutex<HashMap<String, u64>>,
+    /// 手停绑定当前已确认的场次，首场代次 0 同样有效。
+    suppressed: Mutex<HashMap<String, u64>>,
     /// 平台确认离线后才停录的房间（A8）：这类收尾是「确认下播」，
     /// 不该再挡 10 分钟自动开录。
     offline_stops: Mutex<HashSet<String>>,
-    /// 上一场自然结束：房间 →（结束时刻, 那场的开播时间, 是否平台确认离线）。
+    /// 上一场自然结束：房间 →（结束时刻, 结束时的场次代次, 是否平台确认离线）。
     /// 平台下播状态滞后时先别再开一条秒退的会话（S2）。
     /// 用单调时钟：改系统时间不该让静默窗口提前结束或永不结束（R4）。
     ended: Mutex<HashMap<String, EndedRecord>>,
@@ -2210,8 +2458,9 @@ pub struct Recorder {
     upgrade_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     /// 正在开录的房间：停录请求要能看见「ffmpeg 已经在起、但还没进 active」的这段窗口（C5）。
     starting: Mutex<HashSet<String>>,
-    /// 开录在途时被取消自动录制的房间：解析线路要几秒，期间关掉自动录制也必须在拉 ffmpeg 前拦住。
-    start_cancelled: Mutex<HashSet<String>>,
+    /// 每房自动开录取消代次：关闭自动录制、换场或离线冻结只递增代次，
+    /// 让尚未接管的自动开录失效，重新开启也不会让旧请求复活。
+    start_epochs: Mutex<HashMap<String, u64>>,
     /// 开录在途时收到的停录请求：房间 → 原因。等 start 把会话挂进 active 再消费。
     pending_stop: Mutex<HashMap<String, String>>,
     /// 正在短交接的房间：从摘除 active 到登记 capture_closed_at 并释放开录许可为止。
@@ -2241,6 +2490,20 @@ pub struct Recorder {
     rolling_restarts: Mutex<huya_retry::RollingRestarts>,
     /// 第 3 批换场待开录调度：每房至多一项请求，记录场次代次、标题补查与 5 秒补试状态。
     scene_starts: scene_start::SceneStarts,
+    #[cfg(test)]
+    title_fetch_override: Mutex<Option<TitleResponses>>,
+    #[cfg(test)]
+    title_fetch_calls: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+type TitleResponses =
+    VecDeque<Result<Arc<crate::platform::RoomInfo>, crate::platform::PlatformError>>;
+
+/// 自动开录绑定的房间代次与已确认场次；异步取流/补标题返回后据此避免旧场误开。
+struct AutoStartGuard {
+    room_epoch: u64,
+    scene_generation: u64,
 }
 
 impl Recorder {
@@ -2251,12 +2514,13 @@ impl Recorder {
             media_root: std::sync::RwLock::new(media_root),
             naming: std::sync::RwLock::new(Naming::default()),
             inner: Mutex::new(HashMap::new()),
+            title_results: Mutex::new(HashMap::new()),
             failures: Mutex::new(HashMap::new()),
             errors: Mutex::new(HashMap::new()),
             detect_errors: Mutex::new(HashMap::new()),
             start_locks: Mutex::new(HashMap::new()),
             starting: Mutex::new(HashSet::new()),
-            start_cancelled: Mutex::new(HashSet::new()),
+            start_epochs: Mutex::new(HashMap::new()),
             pending_stop: Mutex::new(HashMap::new()),
             finalizing: Mutex::new(HashSet::new()),
             background_finalizes: Mutex::new(HashMap::new()),
@@ -2268,7 +2532,6 @@ impl Recorder {
             child_launches: tokio::sync::RwLock::new(()),
             watcher_work: Arc::default(),
             suppressed: Mutex::new(HashMap::new()),
-            suppressed_scenes: Mutex::new(HashMap::new()),
             offline_stops: Mutex::new(HashSet::new()),
             ended: Mutex::new(HashMap::new()),
             offline_seen: Mutex::new(HashSet::new()),
@@ -2281,6 +2544,10 @@ impl Recorder {
             clock_anchor: Instant::now(),
             rolling_restarts: Mutex::new(huya_retry::RollingRestarts::default()),
             scene_starts: scene_start::SceneStarts::default(),
+            #[cfg(test)]
+            title_fetch_override: Mutex::new(None),
+            #[cfg(test)]
+            title_fetch_calls: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -2476,37 +2743,54 @@ impl Recorder {
         self.watcher_work.try_write().is_err()
     }
 
-    /// 自动录制在开录在途时被关闭：给这条在途请求打取消标记，拉 ffmpeg 前拦下。
+    /// 自动开录当前取消代次；自动请求在发起时记录，代次变化后旧请求永久失效。
+    fn start_epoch(&self, room_id: &str) -> u64 {
+        self.start_epochs
+            .lock()
+            .expect("开录取消代次被污染")
+            .get(room_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn is_start_cancelled(&self, room_id: &str, epoch: u64) -> bool {
+        self.start_epoch(room_id) != epoch
+    }
+
+    /// 只有自动开录请求携带取消代次；手动开录（None）不读取自动取消。
+    fn auto_start_cancelled(&self, room_id: &str, auto_epoch: Option<u64>) -> bool {
+        auto_epoch.is_some_and(|epoch| self.is_start_cancelled(room_id, epoch))
+    }
+
+    /// 自动录制在开录在途时被关闭：取消尚未接管的自动开录与待启动。
     pub fn cancel_start(&self, room_id: &str) {
-        let mut cancelled = self.start_cancelled.lock().expect("开录取消标记被污染");
+        {
+            let mut epochs = self.start_epochs.lock().expect("开录取消代次被污染");
+            let next = epochs.get(room_id).copied().unwrap_or(0).wrapping_add(1);
+            epochs.insert(room_id.to_string(), next);
+        }
         if self
             .starting
             .lock()
             .expect("开录标记被污染")
             .contains(room_id)
         {
-            cancelled.insert(room_id.to_string());
-            tracing::info!(room_id, "自动录制已关闭，取消在途开录");
-        } else {
-            cancelled.remove(room_id);
+            tracing::info!(room_id, "取消尚未接管的自动开录");
         }
-        drop(cancelled);
         self.cancel_scene_start_for_start_cancel(room_id);
     }
 
-    fn is_start_cancelled(&self, room_id: &str) -> bool {
-        self.start_cancelled
-            .lock()
-            .expect("开录取消标记被污染")
-            .contains(room_id)
+    /// 关闭房间自动录制：撤销待启动与尚未接管的自动开录；
+    /// 已开始的录像和正在开录中的手动任务不受影响。
+    pub fn cancel_auto_start(&self, room_id: &str) {
+        self.cancel_start(room_id);
+        // 撤销本次无标题自动开录的后续核对，避免关停后迅速重开仍清理当前录像。
+        self.cancel_title_review(room_id);
+        self.scene_starts.invalidate_request(room_id);
     }
 
     /// 登记「这一路正在开录」：stop 靠它判断停录请求是在 start 之前还是之中到达（C5）。
     fn begin_start<'a>(&'a self, room_id: &str) -> StartGuard<'a> {
-        self.start_cancelled
-            .lock()
-            .expect("开录取消标记被污染")
-            .remove(room_id);
         self.starting
             .lock()
             .expect("开录标记被污染")
@@ -2516,6 +2800,18 @@ impl Recorder {
             room_id: room_id.to_string(),
             inserted: false,
         }
+    }
+
+    fn clear_start_markers(&self, room_id: &str) -> Option<String> {
+        let mut starting = self.starting.lock().expect("开录标记被污染");
+        starting.remove(room_id);
+        let pending = self
+            .pending_stop
+            .lock()
+            .expect("停录标记被污染")
+            .remove(room_id);
+        drop(starting);
+        pending
     }
 
     pub fn active(&self, room_id: &str) -> Option<RecordingInfo> {
@@ -2529,11 +2825,7 @@ impl Recorder {
     /// 组装某个房间当前的完整视图；前端收到增量事件后直接替换这一行。
     pub fn room_view(&self, room_id: &str) -> Option<RoomView> {
         let room = self.db.get_room(room_id).ok().flatten()?;
-        Some(RoomView {
-            recording: self.active(room_id),
-            error: self.last_error(room_id),
-            room,
-        })
+        Some(self.view_for_room(room))
     }
 
     /// 只广播一个房间的最新视图，避免监控页因为一次在线人数变化而整表重拉。
@@ -2611,54 +2903,27 @@ impl Recorder {
 
     /// 手动停录后是否仍处于「不要再自动开录」状态。
     ///
-    /// live_started 是本轮检查到的开播时间：与停录时不同就说明已经换了一场直播，
-    /// 标记自动失效（S3：下播后快速重开不会被上一场的停录卡住）。
-    pub fn auto_suppressed(&self, room_id: &str, live_started: Option<i64>) -> bool {
-        let scene_generation = crate::monitor::evidence::scene_generation(room_id);
-        if scene_generation != 0 {
-            let mut scenes = self.suppressed_scenes.lock().expect("停录场次标记被污染");
-            match scenes.get(room_id).copied() {
-                Some(stopped) if stopped != scene_generation => {
-                    scenes.remove(room_id);
-                    self.suppressed
-                        .lock()
-                        .expect("停录标记被污染")
-                        .remove(room_id);
-                    return false;
-                }
-                Some(_) => return true,
-                None => {}
-            }
-        }
-        let mut map = self.suppressed.lock().expect("停录标记被污染");
-        match map.get(room_id).copied() {
-            None => false,
-            Some(stored) => {
-                if let (Some(stored_at), Some(now_at)) = (stored, live_started) {
-                    if stored_at != now_at {
-                        map.remove(room_id);
-                        return false;
-                    }
-                }
-                true
-            }
-        }
+    /// 抑制按已确认场次代次绑定，包括首场代次 0；展示用开播时间的回填、补全、
+    /// 秒/毫秒切换、回退或抖音来源切换都不代表换场，不单独解除抑制。
+    /// 只有确认换场（代次推进）或显式 `resume_auto` 才放行。
+    pub fn auto_suppressed(&self, room_id: &str) -> bool {
+        let stopped = self
+            .suppressed
+            .lock()
+            .expect("停录标记被污染")
+            .get(room_id)
+            .copied();
+        stopped.is_some_and(|generation| {
+            generation == crate::monitor::evidence::scene_generation(room_id)
+        })
     }
 
-    /// 记录用户手动停录：同一场直播不再自动拉起（S3）。
-    fn record_manual_stop(&self, room_id: &str, live_started: Option<i64>) {
+    fn record_manual_stop(&self, room_id: &str) {
+        let generation = crate::monitor::evidence::scene_generation(room_id);
         self.suppressed
             .lock()
             .expect("停录标记被污染")
-            .insert(room_id.to_string(), live_started);
-        let scene_generation = crate::monitor::evidence::scene_generation(room_id);
-        let mut scenes = self.suppressed_scenes.lock().expect("停录场次标记被污染");
-        if scene_generation != 0 {
-            scenes.insert(room_id.to_string(), scene_generation);
-        } else {
-            scenes.remove(room_id);
-        }
-        drop(scenes);
+            .insert(room_id.to_string(), generation);
         // 用户亲自停的：之前若刚被标记成「确认下播」，以用户操作为准。
         self.offline_stops
             .lock()
@@ -2669,13 +2934,8 @@ impl Recorder {
     /// 自动开录路径复查用户手动停录标记（F-63.2）。
     ///
     /// 返回 `AppError::User`，不计入连续开录失败，也不清除 `suppressed`。
-    fn reject_suppressed_auto_start(
-        &self,
-        room_id: &str,
-        live_started: Option<i64>,
-        recheck: bool,
-    ) -> Result<(), AppError> {
-        if recheck && self.auto_suppressed(room_id, live_started) {
+    fn reject_suppressed_auto_start(&self, room_id: &str, recheck: bool) -> Result<(), AppError> {
+        if recheck && self.auto_suppressed(room_id) {
             tracing::info!(room_id, "拒绝自动开录：本场已手动停止录制");
             return Err(AppError::User("本场已手动停止录制".into()));
         }
@@ -2684,24 +2944,23 @@ impl Recorder {
 
     /// 上一场刚自然结束、平台却还显示在播：先别自动开录（S2）。
     ///
-    /// 解除条件（任一）：成功看到一次离线（resume_auto）、平台给出新的开播时间、
-    /// 或者过了 ENDED_BLOCK_SECS 的兜底窗口。
+    /// 解除条件（任一）：成功看到一次离线（resume_auto）、确认换场（场次代次推进）、
+    /// 或者过了 ENDED_BLOCK_SECS 的兜底窗口。展示用开播时间的变化不作为换场依据。
     pub fn auto_blocked(&self, room_id: &str, live_started: Option<i64>) -> bool {
+        let scene_generation = crate::monitor::evidence::scene_generation(room_id);
         let mut map = self.ended.lock().expect("结束标记被污染");
-        let Some((at, stored, confirmed)) = map.get(room_id).copied() else {
+        let Some((at, ended_generation, confirmed)) = map.get(room_id).copied() else {
             return false;
         };
         if at.elapsed() > ENDED_BLOCK {
             map.remove(room_id);
             return false;
         }
-        if let (Some(stored_at), Some(now_at)) = (stored, live_started) {
-            if stored_at != now_at {
-                map.remove(room_id);
-                return false;
-            }
+        if ended_generation != scene_generation {
+            map.remove(room_id);
+            return false;
         }
-        // 上一场是「平台确认离线」才收的尾，现在平台又说在播（开播时间没变）：
+        // 上一场是「平台确认离线」才收的尾，现在平台又说在播：
         // 十有八九是那两次离线都是误报，别真的把这一场晾满 10 分钟（A8）。
         // 真下播时重开只会换来一次秒退，失败计数会把它挡住。
         if confirmed && live_started.is_some() {
@@ -2721,16 +2980,17 @@ impl Recorder {
     }
 
     /// 记下「这一场自然结束了」，用于挡住平台状态滞后引起的二次开录。
-    pub fn mark_ended(&self, room_id: &str, live_started: Option<i64>) {
+    pub fn mark_ended(&self, room_id: &str) {
         // 只有监控侧确认过离线才消费这个标记；误停/手动停不该留下「确认下播」。
         let confirmed = self
             .offline_stops
             .lock()
             .expect("离线停录标记被污染")
             .remove(room_id);
+        let scene_generation = crate::monitor::evidence::scene_generation(room_id);
         self.ended.lock().expect("结束标记被污染").insert(
             room_id.to_string(),
-            (Instant::now(), live_started, confirmed),
+            (Instant::now(), scene_generation, confirmed),
         );
     }
 
@@ -2739,10 +2999,6 @@ impl Recorder {
         self.suppressed
             .lock()
             .expect("停录标记被污染")
-            .remove(room_id);
-        self.suppressed_scenes
-            .lock()
-            .expect("停录场次标记被污染")
             .remove(room_id);
         self.ended.lock().expect("结束标记被污染").remove(room_id);
     }
@@ -2780,10 +3036,6 @@ impl Recorder {
             .expect("停录标记被污染")
             .remove(room_id)
             .is_some();
-        self.suppressed_scenes
-            .lock()
-            .expect("停录场次标记被污染")
-            .remove(room_id);
         // 只有真的解掉过什么才值得打日志：正常每场开播都会走到这里一次。
         had_ended || had_suppressed
     }
@@ -3041,8 +3293,10 @@ impl Recorder {
         reason: &str,
         confirmed_end: bool,
         wait_timeout_stop: bool,
-        live_started_at: Option<i64>,
     ) -> u32 {
+        if matches!(reason, title_review::EXCLUDED | "title_cancelled") {
+            return 0;
+        }
         // 新场已接管或已登记待启动：旧会话迟到的成功/失败结算只归旧任务，
         // 不得覆盖新场的冷却、结束静默或失败计数。
         if self
@@ -3060,7 +3314,7 @@ impl Recorder {
             return 0;
         }
         if final_status == "finished" && reason == "stream_ended" && confirmed_end {
-            self.mark_ended(room_id, live_started_at);
+            self.mark_ended(room_id);
         }
         let unconfirmed = unconfirmed_end(final_status, reason, confirmed_end);
         let failed_streak = if final_status == "failed" {
@@ -3278,6 +3532,26 @@ impl Recorder {
             .map(|active| active.started.elapsed())
     }
 
+    /// 自动开录的当前房间场次护栏：异步补标题/取流期间发生换场或新场待核实，
+    /// 不得把旧场录制继续拉起。
+    fn check_auto_start_guard(
+        &self,
+        room_id: &str,
+        guard: Option<&AutoStartGuard>,
+    ) -> Result<(), AppError> {
+        let Some(guard) = guard else {
+            return Ok(());
+        };
+        if crate::monitor::room_epoch(room_id) != guard.room_epoch
+            || crate::monitor::evidence::scene_generation(room_id) != guard.scene_generation
+            || crate::monitor::evidence::has_pending_scene(room_id)
+            || crate::monitor::evidence::has_pending_offline(room_id)
+        {
+            return Err(AppError::User("开录场次已变更".into()));
+        }
+        Ok(())
+    }
+
     /// 开录。已有进程时直接返回现有快照（幂等）。
     pub async fn start(
         self: &Arc<Self>,
@@ -3285,8 +3559,7 @@ impl Recorder {
         broker: &StreamBroker,
         room: &RoomRecord,
     ) -> Result<RecordingInfo, AppError> {
-        self.start_inner(app, broker, room, false, true, None, None)
-            .await
+        self.start_inner(app, broker, room, None, None).await
     }
 
     /// 监控专用入口：拿锁后复查房间是否刚被移除或暂停（R3）。
@@ -3294,6 +3567,9 @@ impl Recorder {
     /// 监控用的是每轮开始时的房间快照；从快照到真正拉起 ffmpeg 之间，用户
     /// 可能在界面上移除房间或点「停止监控」。重新读一次库，避免给已经移除的
     /// 房间留下一个没有停止入口的「幽灵录制」。
+    ///
+    /// 自动开录只使用已确认本场的可信标题；关键词生效且缺标题时按房间场次
+    /// 最多主动补查一次，仍未知等待后续监控。手动开录走 `start`，不受此限制。
     pub async fn start_checked(
         self: &Arc<Self>,
         app: &AppHandle,
@@ -3304,8 +3580,32 @@ impl Recorder {
         if self.in_start_cooldown(&room.id) {
             return Err(AppError::User("连续开录失败，已暂停自动重试 5 分钟".into()));
         }
+        let epoch = crate::monitor::room_epoch(&room.id);
+        let scene_generation = crate::monitor::evidence::scene_generation(&room.id);
+        let auto_epoch = self.start_epoch(&room.id);
+        match self
+            .resolve_auto_start_title(Some(app), broker, room, epoch, scene_generation)
+            .await
+        {
+            scene_start::AutoTitleResolution::Ready(title) => {
+                tracing::debug!(room_id = %room.id, has_title = title.is_some(), "已检查本场标题");
+            }
+            scene_start::AutoTitleResolution::Waiting => {
+                return Err(AppError::StartDeferred("等待确认本场标题".into()));
+            }
+            scene_start::AutoTitleResolution::Aborted => {
+                return Err(AppError::User("开录场次已变更".into()));
+            }
+        };
+        if self.is_start_cancelled(&room.id, auto_epoch) {
+            return Err(AppError::User("自动录制已关闭".into()));
+        }
+        let guard = AutoStartGuard {
+            room_epoch: epoch,
+            scene_generation,
+        };
         let result = self
-            .start_inner(app, broker, room, true, true, None, None)
+            .start_inner_with_epoch(app, broker, room, Some(&guard), None, Some(auto_epoch))
             .await;
         match &result {
             Ok(_) => self.clear_start_failure(&room.id),
@@ -3322,6 +3622,11 @@ impl Recorder {
             .entry(room_id.to_owned())
             .or_default()
             .clone()
+    }
+
+    /// 只串行同房的短提交。网络请求、分片扫描和播放器等待均在锁外完成。
+    pub(crate) async fn room_commit(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        self.room_start_gate(id).commit.clone().lock_owned().await
     }
 
     pub(crate) async fn mark_room_removed(&self, room_id: &str) -> Result<usize, AppError> {
@@ -3374,6 +3679,7 @@ impl Recorder {
         if active || starting || finalizing || pending_finalize {
             return;
         }
+        self.title_results.lock().unwrap().remove(room_id);
         self.failures
             .lock()
             .expect("失败状态被污染")
@@ -3386,10 +3692,6 @@ impl Recorder {
         self.suppressed
             .lock()
             .expect("停录标记被污染")
-            .remove(room_id);
-        self.suppressed_scenes
-            .lock()
-            .expect("停录场次标记被污染")
             .remove(room_id);
         self.ended.lock().expect("结束标记被污染").remove(room_id);
         self.offline_stops
@@ -3408,9 +3710,9 @@ impl Recorder {
             .lock()
             .expect("开录失败状态被污染")
             .remove(room_id);
-        self.start_cancelled
+        self.start_epochs
             .lock()
-            .expect("开录取消标记被污染")
+            .expect("开录取消代次被污染")
             .remove(room_id);
         self.pending_stop
             .lock()
@@ -3471,7 +3773,7 @@ impl Recorder {
         {
             return Err(AppError::User("房间已移除".into()));
         }
-        let fresh = self
+        let mut fresh = self
             .db
             .get_room(room_id)?
             .ok_or_else(|| AppError::User("房间不存在".into()))?;
@@ -3485,10 +3787,30 @@ impl Recorder {
             if crate::settings::load(&self.db).monitor_interval_sec == 0 {
                 return Err(AppError::User("自动检测已关闭".into()));
             }
-            let title = title_override.unwrap_or(fresh.title.as_str());
-            if title_override.is_some()
+        }
+        // 自动与手动都只认本场可信标题；库中旧标题只供展示，不能用于规则或路径。
+        // 没有可信标题时保留空串，由文件名渲染器仅替换模板里的 {title}。
+        fresh.title = match title_override {
+            Some(title) => {
+                let title = title.trim();
+                if title.is_empty()
+                    || matches!(
+                        title,
+                        "-" | "--" | "—" | "null" | "undefined" | "N/A" | "n/a"
+                    )
+                {
+                    String::new()
+                } else {
+                    title.to_string()
+                }
+            }
+            None => crate::monitor::evidence::committed_title(room_id).unwrap_or_default(),
+        };
+        if automatic {
+            let title = fresh.title.as_str();
+            if title.is_empty()
                 && scene_start::scene_keywords_active(&fresh)
-                && title.trim().is_empty()
+                && !scene_start::title_allows_missing(&fresh)
             {
                 return Err(AppError::StartDeferred("等待确认本场标题".into()));
             }
@@ -3628,49 +3950,58 @@ impl Recorder {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn start_inner(
         self: &Arc<Self>,
         app: &AppHandle,
         broker: &StreamBroker,
         room: &RoomRecord,
-        recheck: bool,
-        notify_started: bool,
-        handoff: Option<&str>,
+        auto_guard: Option<&AutoStartGuard>,
         scene: Option<scene_start::SceneStartContext>,
     ) -> Result<RecordingInfo, AppError> {
+        let auto_epoch = auto_guard.map(|_| self.start_epoch(&room.id));
+        self.start_inner_with_epoch(app, broker, room, auto_guard, scene, auto_epoch)
+            .await
+    }
+
+    async fn start_inner_with_epoch(
+        self: &Arc<Self>,
+        app: &AppHandle,
+        broker: &StreamBroker,
+        room: &RoomRecord,
+        auto_guard: Option<&AutoStartGuard>,
+        scene: Option<scene_start::SceneStartContext>,
+        auto_epoch: Option<u64>,
+    ) -> Result<RecordingInfo, AppError> {
+        let recheck = auto_guard.is_some();
+        let auto_epoch = if recheck {
+            Some(auto_epoch.unwrap_or_else(|| self.start_epoch(&room.id)))
+        } else {
+            None
+        };
+        if self.auto_start_cancelled(&room.id, auto_epoch) {
+            return Err(AppError::User("自动录制已关闭".into()));
+        }
         // 旧任务交接登记失败留下的现场先复核补交；成功后才能继续判断是否能开录。
         self.retry_capture_for(app, Some(&room.id)).await;
         // 先拿房间级开录锁，再复查状态；否则并发调用会各自拉起一个 ffmpeg 写同一个文件。
         let gate = self.room_start_gate(&room.id);
         let generation = gate.removed_generation.load(Ordering::SeqCst);
         let _gate = gate.serial.lock().await;
-        let scene_title_override = scene
-            .as_ref()
-            .map(|context| context.title.as_deref().unwrap_or(""));
-        // 监控快照可能是几秒前的旧行（旧标题/旧开播时间/旧规则）：统一以最新落库
-        // 的 RoomRecord 驱动命名、Active 初始化、live_started_at 与单房规则。
-        let fresh_room = self.check_room_start_with_title(
-            &room.id,
-            &gate,
-            generation,
-            recheck,
-            scene_title_override,
-        )?;
-        let adjusted_room = if let Some(context) = scene.as_ref() {
+        if self.auto_start_cancelled(&room.id, auto_epoch) {
+            return Err(AppError::User("自动录制已关闭".into()));
+        }
+        self.check_auto_start_guard(&room.id, auto_guard)?;
+        // 取锁后重读最新规则与本场标题。后续检查也重读，避免在途更新后继续用旧快照。
+        let mut fresh_room =
+            self.check_room_start_with_title(&room.id, &gate, generation, recheck, None)?;
+        if let Some(context) = scene.as_ref() {
             if !self.scene_context_valid(&room.id, context) {
                 return Err(AppError::User("开录场次已变更".into()));
             }
-            let mut adjusted = fresh_room.clone();
-            adjusted.title = context.title.clone().unwrap_or_default();
-            // 新场不使用库中上一场遗留的开播时间，按已确认场次依据初始化。
-            adjusted.started_at = context.scene_started_at;
-            Some(adjusted)
-        } else {
-            None
-        };
-        let room = adjusted_room.as_ref().unwrap_or(&fresh_room);
-        self.reject_suppressed_auto_start(&room.id, room.started_at, recheck)?;
+            fresh_room.started_at = context.scene_started_at;
+        }
+        let room = &fresh_room;
+        self.reject_suppressed_auto_start(&room.id, recheck)?;
 
         if let Some(existing) = self.active(&room.id) {
             if scene.is_some() {
@@ -3697,7 +4028,7 @@ impl Recorder {
             tracing::debug!(room_id = %room.id, "拒绝开录：上一场仍在收尾");
             return Err(AppError::StartDeferred("上一场正在收尾".into()));
         }
-        if self.db.room_has_unclosed_recording(&room.id, handoff)? {
+        if self.db.room_has_unclosed_recording(&room.id, None)? {
             return Err(AppError::StartDeferred(
                 "上一场录制尚未确认退出，请恢复录像目录后重新启动".into(),
             ));
@@ -3726,21 +4057,15 @@ impl Recorder {
         if self.is_shutting_down() {
             return Err(AppError::User("应用正在退出".into()));
         }
-        self.reject_suppressed_auto_start(&room.id, room.started_at, recheck)?;
+        self.reject_suppressed_auto_start(&room.id, recheck)?;
 
-        // begin_start 之前的一瞬用户可能刚好关掉自动录制：cancel_start 看到
-        // 还没进入 starting，不会留下标记。进入在途后立刻再读一次库，
-        // 把这个窗口也关上；此后的关闭会由 is_start_cancelled 拦住。
-        if recheck
-            && !self
-                .db
-                .get_room(&room.id)
-                .ok()
-                .flatten()
-                .is_some_and(|fresh| fresh.auto_record)
-        {
-            tracing::info!(room = %room.host_name, "开录在途时自动录制已关闭，取消本次开录");
-            return Err(AppError::User("自动录制已关闭".into()));
+        // 自动开录请求在进入在途前后都可能被关闭；代次在发起时记录，重新开启后
+        // 旧请求仍然是过期代次，不能复活接管。
+        if let Some(epoch) = auto_epoch {
+            if self.is_start_cancelled(&room.id, epoch) || self.auto_recording_disabled(&room.id) {
+                tracing::info!(room = %room.host_name, "开录在途时自动录制已关闭，取消本次开录");
+                return Err(AppError::User("自动录制已关闭".into()));
+            }
         }
 
         // 磁盘写满会让 ffmpeg 直接退出，还会把系统拖死，所以先拦一道。
@@ -3778,6 +4103,7 @@ impl Recorder {
                 return Err(AppError::User("开录场次已变更".into()));
             }
         }
+        self.check_auto_start_guard(&room.id, auto_guard)?;
         let reference = crate::monitor::room_ref(room);
         let mut attempts = 0;
         let mut reroute_left = true;
@@ -3831,19 +4157,15 @@ impl Recorder {
                 )
                 .await
             };
-            self.check_room_start_with_title(
-                &room.id,
-                &gate,
-                generation,
-                recheck,
-                scene_title_override,
-            )?;
+            let latest_room =
+                self.check_room_start_with_title(&room.id, &gate, generation, recheck, None)?;
             if let Some(context) = scene.as_ref() {
                 if !self.scene_context_valid(&room.id, context) {
                     return Err(AppError::User("开录场次已变更".into()));
                 }
             }
-            if self.is_start_cancelled(&room.id) {
+            self.check_auto_start_guard(&room.id, auto_guard)?;
+            if self.auto_start_cancelled(&room.id, auto_epoch) {
                 return Err(AppError::User("自动录制已关闭".into()));
             }
             if credential_generation != crate::credential::generation(&room.platform) {
@@ -3933,7 +4255,7 @@ impl Recorder {
                     platform_id: &room.platform,
                     platform: platform_label(&room.platform),
                     host: &room.host_name,
-                    title: &room.title,
+                    title: &latest_room.title,
                     area: room.area_name.as_deref().unwrap_or(""),
                     room_key: &room.room_key,
                     qn: if actual_qn > 0 { actual_qn } else { record_qn },
@@ -3952,20 +4274,15 @@ impl Recorder {
                 // 守卫必须在整个提交/拉起块内存活：阻止退出收尾持写锁与房间移除提交穿插。
                 let _launch = self.child_launches.read().await;
                 let _commit = gate.commit.lock().await;
-                self.check_room_start_with_title(
-                    &room.id,
-                    &gate,
-                    generation,
-                    recheck,
-                    scene_title_override,
-                )?;
-                self.reject_suppressed_auto_start(&room.id, room.started_at, recheck)?;
+                self.check_room_start_with_title(&room.id, &gate, generation, recheck, None)?;
+                self.reject_suppressed_auto_start(&room.id, recheck)?;
                 if let Some(context) = scene.as_ref() {
                     if !self.scene_context_valid(&room.id, context) {
                         return Err(AppError::User("开录场次已变更".into()));
                     }
                 }
-                if self.is_start_cancelled(&room.id) {
+                self.check_auto_start_guard(&room.id, auto_guard)?;
+                if self.auto_start_cancelled(&room.id, auto_epoch) {
                     return Err(AppError::User("自动录制已关闭".into()));
                 }
                 if self.is_shutting_down() {
@@ -3977,7 +4294,7 @@ impl Recorder {
                         None
                     } else {
                         // stop() 写入 suppressed 不经过 commit 锁：拉起 ffmpeg 前最后复查一次（F-63.2）。
-                        self.reject_suppressed_auto_start(&room.id, room.started_at, recheck)?;
+                        self.reject_suppressed_auto_start(&room.id, recheck)?;
                         self.reject_rolling_limited_auto_start(&room.id, recheck)?;
                         let reserved_path = crate::filename::reserve_unique_path(&path)
                             .map_err(|err| AppError::from_io(err, &path))?;
@@ -4097,7 +4414,7 @@ impl Recorder {
                     abort = Some("exit");
                     break;
                 }
-                if self.is_start_cancelled(&room.id)
+                if self.auto_start_cancelled(&room.id, auto_epoch)
                     || (recheck && self.auto_recording_disabled(&room.id))
                 {
                     abort = Some("auto_off");
@@ -4116,6 +4433,10 @@ impl Recorder {
                         abort = Some("scene");
                         break;
                     }
+                }
+                if self.check_auto_start_guard(&room.id, auto_guard).is_err() {
+                    abort = Some("scene");
+                    break;
                 }
                 if let Ok(Some(status)) = child.try_wait() {
                     exit_status = Some(status);
@@ -4152,7 +4473,269 @@ impl Recorder {
                 }
                 tokio::time::sleep(TRIAL_POLL).await;
             }
+            // 正式接管前的最后一次异步等待只有分片扫描；扫描结束后立即同步复查
+            // 规则、最新标题、取消状态与场次护栏，再决定取消或接管，避免扫描期间
+            // 已生效的标题/设置被漏掉。
+            let mut init_scan = PartScan::default();
+            if abort.is_none() && confirmed_now {
+                let scan_path = path.clone();
+                init_scan = tokio::task::spawn_blocking(move || scan_parts(&scan_path))
+                    .await
+                    .unwrap_or_default();
+            }
+            let commit = gate.commit.lock().await;
+            let mut title_abort: Option<AppError> = None;
+            let mut final_title = room.title.clone();
+            let mut final_room: Option<RoomRecord> = None;
+            if abort.is_none() {
+                if let Some(context) = scene.as_ref() {
+                    if !self.scene_context_valid(&room.id, context) {
+                        abort = Some("scene");
+                    }
+                }
+            }
+            if abort.is_none() && self.check_auto_start_guard(&room.id, auto_guard).is_err() {
+                abort = Some("scene");
+            }
+            if abort.is_none() && self.auto_start_cancelled(&room.id, auto_epoch) {
+                abort = Some("auto_off");
+            }
+            if abort.is_none() && recheck && self.auto_recording_disabled(&room.id) {
+                abort = Some("auto_off");
+            }
+            if abort.is_none() && self.has_pending_stop(&room.id) {
+                abort = Some("stopped");
+            }
+            if abort.is_none() && self.room_removed(&room.id) {
+                abort = Some("removed");
+            }
+            if abort.is_none() && self.is_shutting_down() {
+                abort = Some("exit");
+            }
+            // 换场调度可能已经因为最新标题被撤销，仍须识别为规则取消并保留可恢复试片。
+            if abort.is_none()
+                || (abort == Some("scene")
+                    && recheck
+                    && self.check_auto_start_guard(&room.id, auto_guard).is_ok())
+            {
+                match self.check_room_start_with_title(&room.id, &gate, generation, recheck, None) {
+                    Ok(checked) => {
+                        final_title = checked.title.clone();
+                        final_room = Some(checked);
+                    }
+                    Err(err) => {
+                        let reason = if recheck {
+                            match &err {
+                                AppError::StartDeferred(message)
+                                    if message == "等待确认本场标题" =>
+                                {
+                                    "title_wait"
+                                }
+                                AppError::User(message)
+                                    if message == "直播标题不符合自动录制规则" =>
+                                {
+                                    "title_rule"
+                                }
+                                AppError::User(message)
+                                    if message == "自动录制已关闭"
+                                        || message == "自动检测已关闭" =>
+                                {
+                                    "auto_off"
+                                }
+                                AppError::User(message)
+                                    if message == "房间已移除" || message == "房间不存在" =>
+                                {
+                                    "removed"
+                                }
+                                _ => "scene",
+                            }
+                        } else if matches!(
+                            &err,
+                            AppError::User(message)
+                                if message == "房间已移除" || message == "房间不存在"
+                        ) {
+                            "removed"
+                        } else {
+                            "scene"
+                        };
+                        abort = Some(reason);
+                        if matches!(reason, "title_wait" | "title_rule") {
+                            title_abort = Some(err);
+                        }
+                    }
+                }
+            }
+            // room_set_auto_record 同样持有 gate.commit。上方最终检查到正式挂入
+            // active 已由这把房间锁保护，清理试片和等待进程退出前先释放它。
             if let Some(reason) = abort {
+                drop(commit);
+                if matches!(reason, "title_rule" | "title_wait") {
+                    let title_error = title_abort.unwrap_or_else(|| {
+                        if reason == "title_wait" {
+                            AppError::StartDeferred("等待确认本场标题".into())
+                        } else {
+                            AppError::User("直播标题不符合自动录制规则".into())
+                        }
+                    });
+                    // 先停止本次试拉并确认退出；已有有效或可恢复媒体时不得清理现场。
+                    if exit_status.is_none() {
+                        let _ = child.start_kill();
+                        exit_status = wait_exit(&mut child, Duration::from_secs(2)).await;
+                    }
+                    let probe_path = path.clone();
+                    let scan =
+                        tokio::task::spawn_blocking(move || segment::try_parts_total(&probe_path))
+                            .await
+                            .unwrap_or_else(|_| Err(std::io::Error::other("scan task failed")));
+                    let (bytes, scan_known) = match scan {
+                        Ok(bytes) => (bytes, true),
+                        Err(_) => (0, false),
+                    };
+                    let keep_media = exit_status.is_none()
+                        || !scan_known
+                        || confirmed_now
+                        || bytes > RECOVERABLE_TRIAL_BYTES
+                        || media_write_valid(progress.elapsed_ms(), bytes, 0);
+                    if keep_media {
+                        // 保留本次媒体、时间轴与弹幕，按现有安全收尾流程处理；
+                        // 不发布开录成功通知，也不计入开录失败。
+                        if let (Some(hub), Some(writer)) = (&self.danmaku, &danmaku) {
+                            hub.detach_capture(&room.id, writer);
+                        }
+                        let scan_path = path.clone();
+                        let recovered_scan =
+                            tokio::task::spawn_blocking(move || scan_parts(&scan_path))
+                                .await
+                                .unwrap_or_default();
+                        let mut timeline = timeline::Timeline::default();
+                        timeline.set_session(&session_id);
+                        timeline.update(&path, writer_start_ms, 0, &progress);
+                        timeline.note_part(recovered_scan.part_or(0));
+                        let media_duration_ms = Some(timeline.duration_ms());
+                        let target_quality = target_quality_label(
+                            &acquired.routed.qualities,
+                            record_qn,
+                            &candidate.name,
+                        );
+                        let recording = RecordingInfo {
+                            saved_codec: None,
+                            saved_source_format: None,
+                            saved_line: preferred.clone(),
+                            quality_state: None,
+                            room_id: room.id.clone(),
+                            session_id: session_id.clone(),
+                            file_path: path.display().to_string(),
+                            started_at,
+                            quality: candidate.name.clone(),
+                            line: line.clone(),
+                            codec: if confirmed_now {
+                                candidate_codec_string(candidate.codec)
+                            } else {
+                                None
+                            },
+                            source_format: confirmed_now
+                                .then(|| candidate.format.as_str().to_string()),
+                            target_qn: record_qn,
+                            target_quality,
+                            phase: "recording".into(),
+                            waiting_reason: None,
+                            waiting_since_ms: None,
+                            deadline_ms: None,
+                            media_duration_ms,
+                        };
+                        let preserved_title = crate::monitor::evidence::committed_title(&room.id)
+                            .unwrap_or_else(|| room.title.clone());
+                        let entry = ActiveAssemble {
+                            quality_ranks: acquired.routed.qualities.clone(),
+                            cdn: candidate.attrs.get("cdn").cloned(),
+                            recording,
+                            child,
+                            stop_reason: Some("title_cancelled".to_owned()),
+                            started: trial_started,
+                            host_name: room.host_name.clone(),
+                            danmaku,
+                            chat_create_failed,
+                            live_started_at: room.started_at,
+                            live_started_source,
+                            qn: actual_qn,
+                            target_qn: record_qn,
+                            plan_qn: record_qn,
+                            quality_history,
+                            line: preferred.clone(),
+                            prefs,
+                            codec: candidate.codec,
+                            format: candidate.format,
+                            split,
+                            title: preserved_title,
+                            title_changes: Vec::new(),
+                            stderr_tail,
+                            post,
+                            auto_ass: settings.record_danmaku_auto_ass,
+                            notify_live: room.notify_live.unwrap_or(true),
+                            notify_error: room.notify_error.unwrap_or(true),
+                            platform: room.platform.clone(),
+                            timeline,
+                            progress,
+                            first_part: 0,
+                            media_input: Some(acquired.media.clone()),
+                            writer_start_ms,
+                            media_baseline_bytes: 0,
+                            process_media: confirmed_now,
+                            confirmed_media: confirmed_now,
+                            gap_open: false,
+                            wait: None,
+                            egress_key,
+                        }
+                        .into_active();
+                        self.inner
+                            .lock()
+                            .expect("录制状态被污染")
+                            .insert(room.id.clone(), entry);
+                        let rec = Arc::clone(self);
+                        let app_handle = app.clone();
+                        let room_id = room.id.clone();
+                        let session = session_id.clone();
+                        let status = exit_status.unwrap_or_default();
+                        tauri::async_runtime::spawn(async move {
+                            let finished = rec
+                                .finalize(
+                                    &app_handle,
+                                    &room_id,
+                                    &session,
+                                    status,
+                                    Some("title_cancelled".to_owned()),
+                                    false,
+                                    false,
+                                )
+                                .await;
+                            if !finished {
+                                // 进程未确认退出时 active 已放回，交 watcher 继续核实并重试收尾。
+                                rec.spawn_watcher(app_handle.clone(), room_id, session);
+                            }
+                        });
+                        tracing::info!(
+                            room_id = %room.id,
+                            reason,
+                            "标题不符合规则，已停止本次启动；已保留可恢复媒体交安全收尾"
+                        );
+                        return Err(title_error);
+                    }
+                    self.cleanup_trial(
+                        &room.id,
+                        Some(&session_id),
+                        &path,
+                        &danmaku_path,
+                        danmaku.as_ref(),
+                        &mut child,
+                    )
+                    .await;
+                    tracing::info!(
+                        room_id = %room.id,
+                        reason,
+                        "标题不符合规则，已停止本次启动；已清理无媒体试启动"
+                    );
+                    return Err(title_error);
+                }
                 self.cleanup_trial(
                     &room.id,
                     Some(&session_id),
@@ -4173,6 +4756,7 @@ impl Recorder {
                 return Err(AppError::User(message.into()));
             }
             if !confirmed_now {
+                drop(commit);
                 let denied = note_recording_denial(broker, &room.id, &acquired.media, &stderr_tail);
                 let code = failure_code.map(static_proxy_code);
                 let transient =
@@ -4349,11 +4933,7 @@ impl Recorder {
             }
 
             // 确认首个有效音视频写入：记时间轴、发布开录并挂 watcher。
-            // 分片号在锁外扫描一次，避免在录制表锁内做目录 I/O。
-            let init_path = path.clone();
-            let init_scan = tokio::task::spawn_blocking(move || scan_parts(&init_path))
-                .await
-                .unwrap_or_default();
+            // 分片扫描已在最终复查前完成，复查与接管之间不再有异步等待。
             let mut timeline = timeline::Timeline::default();
             timeline.set_session(&session_id);
             timeline.update(&path, writer_start_ms, 0, &progress);
@@ -4403,7 +4983,7 @@ impl Recorder {
                 codec: candidate.codec,
                 format: candidate.format,
                 split,
-                title: room.title.clone(),
+                title: final_title,
                 title_changes: Vec::new(),
                 stderr_tail,
                 post,
@@ -4424,12 +5004,17 @@ impl Recorder {
                 egress_key,
             }
             .into_active();
-            // 录制数量由用户控制：这里只把会话挂进 active，不再做全局并发上限检查。
-            self.inner
-                .lock()
-                .expect("录制状态被污染")
-                .insert(room.id.clone(), entry);
-            let (cancelled, requested_stop) = slot.finish();
+            {
+                let mut active = self.inner.lock().expect("录制状态被污染");
+                let mut entry = entry;
+                let review_room = final_room.as_ref().unwrap_or(room);
+                entry.title_review =
+                    title_review::Review::begin(review_room, &session_id, recheck, &entry.title);
+                self.title_results.lock().unwrap().remove(&room.id);
+                active.insert(room.id.clone(), entry);
+            }
+            let requested_stop = slot.finish();
+            drop(commit);
             // 正式会话已挂入 active：撤销本场待启动请求与延迟补试；旧场/非本场开始
             // 不误清新场请求，手动开录成功则按既有规则撤销对应待启动。
             if let Some(context) = scene.as_ref() {
@@ -4446,20 +5031,12 @@ impl Recorder {
                 Some(&recording.quality),
             );
 
-            // 挂入 active 后已经取走本次的取消与停录标记，再复查最新的自动录制开关。
-            let auto_off = recheck && self.auto_recording_disabled(&room.id);
-            // 开录在途时用户点了停录：会话既然已经挂上，就立刻按这个原因收尾（C5）。
-            let pending = if cancelled || auto_off {
-                Some("stopped".to_string())
-            } else {
-                requested_stop
-            };
-            if let Some(reason) = pending {
+            // 会话已正式接管：关闭自动录制只影响未来自动开录，不再停止本场；
+            // 只处理开录在途时用户明确点下的停录请求（C5）。
+            if let Some(reason) = requested_stop {
                 tracing::info!(
                     room = %room.host_name,
                     reason = %reason,
-                    auto_off,
-                    cancelled,
                     "开录在途时收到停止请求，立即收尾"
                 );
                 {
@@ -4493,7 +5070,7 @@ impl Recorder {
             );
             self.clear_error(&room.id);
             self.broadcast_room(app, &room.id);
-            if notify_started && room.notify_live.unwrap_or(true) {
+            if room.notify_live.unwrap_or(true) {
                 emit_notice(app, "started", &room.id, &room.host_name, None);
             }
             if !matches!(record_qn, 0 | 40000) && actual_qn != record_qn && actual_qn != 0 {
@@ -4579,18 +5156,7 @@ impl Recorder {
             }
         }
         if reason == "stopped" {
-            // 记住这场的开播时间：同一场不再自动拉起，换新场次自动放行（S3）。
-            // 已确认新场的场次依据优先于库里可能残留的上一场时间。
-            let live = match self.scene_start_marker(room_id) {
-                Some(marker) => marker,
-                None => self
-                    .db
-                    .get_room(room_id)
-                    .ok()
-                    .flatten()
-                    .and_then(|room| room.started_at),
-            };
-            self.record_manual_stop(room_id, live);
+            self.record_manual_stop(room_id);
         }
         {
             let mut inner = self.inner.lock().expect("录制状态被污染");
@@ -4602,6 +5168,10 @@ impl Recorder {
             if !should_restop(active.stop_reason.as_deref(), reason) {
                 return Ok(());
             }
+            if active.stop_reason.as_deref() == Some(title_review::EXCLUDED) {
+                self.title_results.lock().unwrap().remove(room_id);
+            }
+            active.title_review = None;
             active.stop_reason = Some(reason.to_string());
             active.request_stop();
         }
@@ -4733,15 +5303,14 @@ impl Recorder {
         }
     }
 
-    /// 轮询标题，记录变化时刻（用于收尾时分割）。每 5 秒最多查一次库。
+    /// 轮询本场可信标题：首个有效标题只记住不切段；之后有效改名才记录变化时刻。
+    /// 即使关闭标题分割也更新 Active.title，供展示和后续独立生成路径使用。
     fn track_title(&self, room_id: &str) {
         let due = {
             let inner = self.inner.lock().expect("录制状态被污染");
             match inner.get(room_id) {
-                Some(active) if active.split.on_title => {
-                    active.title_checked.elapsed() >= Duration::from_secs(5)
-                }
-                _ => false,
+                Some(active) => active.title_checked.elapsed() >= Duration::from_secs(5),
+                None => false,
             }
         };
         if !due {
@@ -4753,27 +5322,33 @@ impl Recorder {
         {
             return;
         }
-        let title = match crate::monitor::evidence::committed_title_state(room_id) {
-            Some(Some(title)) => title,
-            Some(None) => String::new(),
-            None => match self.db.get_room(room_id) {
-                Ok(Some(room)) => room.title,
-                _ => return,
-            },
-        };
+        let latest_title = crate::monitor::evidence::committed_title(room_id);
         let mut inner = self.inner.lock().expect("录制状态被污染");
         let Some(active) = inner.get_mut(room_id) else {
             return;
         };
         active.title_checked = Instant::now();
-        if active.title != title {
-            tracing::info!(
-                room_id,
-                old = %active.title,
-                new = %title,
-                "直播标题变化，收尾时按此分割"
-            );
+        let Some(title) = latest_title else {
+            return;
+        };
+        let previous = active.title.trim().to_string();
+        if previous == title {
+            return;
+        }
+        if previous.is_empty() {
+            // 空标题开录后的首个有效标题只作为比较基准，不切出开场短片。
+            tracing::info!(room_id, new = %title, "取得本场首个有效标题，不触发标题分割");
             active.title = title;
+            return;
+        }
+        tracing::info!(
+            room_id,
+            old = %previous,
+            new = %title,
+            "直播标题变化，收尾时按此分割"
+        );
+        active.title = title;
+        if active.split.on_title {
             active.title_changes.push(crate::db::now_ts());
         }
     }
@@ -5058,6 +5633,7 @@ impl Recorder {
     /// 用 room_info_fresh 复核当前同场/下播/换场；与监控/刷新共用证据并按房间身份、代次过滤。
     async fn query_scene(
         &self,
+        app: &AppHandle,
         broker: &StreamBroker,
         room_id: &str,
     ) -> Result<SceneCheck, crate::proxy::Blocked> {
@@ -5094,6 +5670,7 @@ impl Recorder {
             broker.room_info_fresh(&crate::monitor::room_ref(&room)),
         )
         .await;
+        let _commit = self.room_commit(room_id).await;
         // 异步返回后核对房间身份代次与软删除；旧回包不能写共享证据或触发停录。
         if crate::monitor::room_epoch(room_id) != epoch
             || !matches!(self.db.room_removed(room_id), Ok(false))
@@ -5107,6 +5684,7 @@ impl Recorder {
                     tracing::debug!(room_id, "房态回包房间身份不符，忽略旧结果");
                     return Ok(SceneCheck::Unknown);
                 }
+                let before = crate::monitor::TitleVisibility::capture(self, &room);
                 let verdict = crate::monitor::evidence::observe(&room, &info);
                 if verdict == Verdict::Stale {
                     if info.is_live && self.scene_start_tracked(room_id) {
@@ -5148,13 +5726,23 @@ impl Recorder {
                                 }
                             };
                             let _ = self.confirm_scene_from_query(broker, &current, &info);
+                            before.notify_if_changed(app, self, &current, false);
                             SceneCheck::NewScene
                         } else {
-                            // 同场：尽量顺带更新库中资料，失败也不影响旧文件继续/复核。
+                            // 同场复核不是一次定时监控，但可以提前取得本场首个可信标题。
                             match crate::monitor::commit_refreshed_observation(
                                 &room, &info, &self.db, epoch,
                             ) {
-                                Ok(Some(_)) => {}
+                                Ok(Some(current)) => {
+                                    if let Some(started) =
+                                        crate::broker::room_observation_start(&info)
+                                    {
+                                        self.review_live_title(
+                                            None, &current, &info, started, false,
+                                        );
+                                    }
+                                    before.notify_if_changed(app, self, &current, false);
+                                }
                                 Ok(None) => return Ok(SceneCheck::Unknown),
                                 Err(err) => {
                                     tracing::warn!(%err, room_id, "录制复核同场资料写库失败");
@@ -5185,7 +5773,12 @@ impl Recorder {
 
     /// 旧场代理等待/复核次数用尽前，若有待核实的新场信号先主动复核一次，
     /// 不能因为旧场保护分支或超时直接吞掉已取得的新场结论。
-    async fn pending_scene_before_timeout(&self, broker: &StreamBroker, room_id: &str) -> bool {
+    async fn pending_scene_before_timeout(
+        &self,
+        app: &AppHandle,
+        broker: &StreamBroker,
+        room_id: &str,
+    ) -> bool {
         if self.scene_start_tracked(room_id) {
             return true;
         }
@@ -5193,7 +5786,7 @@ impl Recorder {
             return false;
         }
         matches!(
-            self.query_scene(broker, room_id).await,
+            self.query_scene(app, broker, room_id).await,
             Ok(SceneCheck::NewScene)
         )
     }
@@ -5241,7 +5834,7 @@ impl Recorder {
         if self.user_signal_pending(room_id) {
             return None;
         }
-        let result = self.query_scene(broker, room_id).await;
+        let result = self.query_scene(app, broker, room_id).await;
         let scene = self.resolve_scene_check(room_id, result);
         if scene.is_none() && self.has_wait(room_id) {
             self.broadcast_room(app, room_id);
@@ -5579,13 +6172,18 @@ impl Recorder {
             target_quality_label(&acquired.routed.qualities, target_qn, &candidate.name);
         let requested_qn = plan_qn;
         let started_at = crate::db::now_ts();
+        // 同场另存只使用本场可信标题或 Active 记录的已确认标题；缺失时交给渲染器
+        // 生成「未命名直播」，不能从房间表旧值或已有文件名反推。
+        let path_title = crate::monitor::evidence::committed_title(room_id)
+            .filter(|latest| !latest.trim().is_empty())
+            .unwrap_or_else(|| title.trim().to_string());
         let path = session_path(
             &media_root,
             &crate::filename::NameParts {
                 platform_id: &room.platform,
                 platform: platform_label(&room.platform),
                 host: &host_name,
-                title: &title,
+                title: &path_title,
                 area: room.area_name.as_deref().unwrap_or(""),
                 room_key: &room.room_key,
                 qn: if actual_qn > 0 {
@@ -5960,6 +6558,12 @@ impl Recorder {
                 hub.handoff(room_id, trial, Some(start));
             }
             SegmentTrial::inherit_retry_counts(&mut entry, previous);
+            entry.title_review = previous.title_review.clone();
+            if let Some(reason) = previous.stop_reason.as_ref() {
+                // 交接窗口内到达的停录也必须交给新写入器，不能丢掉刚刚命中的标题。
+                entry.stop_reason = Some(reason.clone());
+                entry.request_stop();
+            }
             entry.restore = previous.restore.clone();
             restoration::on_media(&mut entry, Instant::now());
             inner.insert(room_id.to_string(), entry)
@@ -6059,7 +6663,10 @@ impl Recorder {
         failure: Option<&'static str>,
         reroute_left: &mut bool,
     ) -> WatchStep {
-        if self.pending_scene_before_timeout(broker, room_id).await {
+        if self
+            .pending_scene_before_timeout(app, broker, room_id)
+            .await
+        {
             return WatchStep::ended(true);
         }
         match failure.and_then(wait_kind_for_code) {
@@ -6447,7 +7054,10 @@ impl Recorder {
                 *reroute_left = true;
             }
             if let Some(kind) = self.wait_expired_kind(room_id) {
-                if self.pending_scene_before_timeout(broker, room_id).await {
+                if self
+                    .pending_scene_before_timeout(app, broker, room_id)
+                    .await
+                {
                     let _ = self.kill_and_wait(room_id).await;
                     return WatchStep::Finalize {
                         status: std::process::ExitStatus::default(),
@@ -6515,7 +7125,10 @@ impl Recorder {
                     confirmed: true,
                 };
             }
-            if self.pending_scene_before_timeout(broker, room_id).await {
+            if self
+                .pending_scene_before_timeout(app, broker, room_id)
+                .await
+            {
                 return WatchStep::Finalize {
                     status,
                     reason: Some("stream_ended".into()),
@@ -6632,7 +7245,9 @@ impl Recorder {
                 "ffmpeg 退出后检测到录制目录不可用，按 disk_lost 收尾"
             );
             self.mark_gap(room_id);
-            let _ = self.pending_scene_before_timeout(broker, room_id).await;
+            let _ = self
+                .pending_scene_before_timeout(app, broker, room_id)
+                .await;
             return WatchStep::Finalize {
                 status,
                 reason: Some("disk_lost".into()),
@@ -6663,7 +7278,9 @@ impl Recorder {
                 });
         if denied {
             // 保留旧会话被拒绝的真实原因。新场仍受平台退避约束。
-            let _ = self.pending_scene_before_timeout(broker, room_id).await;
+            let _ = self
+                .pending_scene_before_timeout(app, broker, room_id)
+                .await;
             return WatchStep::Finalize {
                 status,
                 reason: Some("media_rejected".into()),
@@ -6720,7 +7337,10 @@ impl Recorder {
             if self.user_signal_pending(room_id) {
                 return WatchStep::Continue;
             }
-            if self.pending_scene_before_timeout(broker, room_id).await {
+            if self
+                .pending_scene_before_timeout(app, broker, room_id)
+                .await
+            {
                 return WatchStep::Finalize {
                     status,
                     reason: Some("stream_ended".into()),
@@ -6959,7 +7579,10 @@ impl Recorder {
             }
         }
         if let Some(kind) = self.wait_expired_kind(room_id) {
-            if self.pending_scene_before_timeout(broker, room_id).await {
+            if self
+                .pending_scene_before_timeout(app, broker, room_id)
+                .await
+            {
                 if let Some(done) = trial.take() {
                     self.isolate_segment_trial_for_new_scene(room_id, done)
                         .await;
@@ -7014,6 +7637,9 @@ impl Recorder {
             let mut trial: Option<SegmentTrial> = None;
             let mut reroute_left = true;
             let mut current_session = session_id.clone();
+            // 只记住本 watcher 当前会话上次发出的媒体时长；复用已有 ~1s 轮询，
+            // 仅在真实媒体进度变化时发轻量事件，不读库、不广播整行 RoomView。
+            let mut last_media_duration_ms = None;
             loop {
                 let Some(rec) = recorder.upgrade() else {
                     break;
@@ -7060,7 +7686,7 @@ impl Recorder {
                 if trial.is_none() {
                     rec.schedule_restore(&app, &broker, &room_id);
                 }
-                match rec
+                let step = rec
                     .watch_tick(
                         &app,
                         &broker,
@@ -7069,8 +7695,30 @@ impl Recorder {
                         &mut trial,
                         &mut reroute_left,
                     )
-                    .await
+                    .await;
+                let duration = rec
+                    .inner
+                    .lock()
+                    .expect("录制状态被污染")
+                    .get(&room_id)
+                    .filter(|active| active.recording.session_id == current_session)
+                    .and_then(|active| active.recording.media_duration_ms);
+                if let Some(media_duration_ms) =
+                    duration.filter(|_| duration != last_media_duration_ms)
                 {
+                    if let Err(err) = app.emit(
+                        "recording://progress",
+                        serde_json::json!({
+                            "roomId": &room_id,
+                            "sessionId": &current_session,
+                            "mediaDurationMs": media_duration_ms,
+                        }),
+                    ) {
+                        tracing::debug!(%room_id, %err, "广播录制媒体进度失败");
+                    }
+                }
+                last_media_duration_ms = duration;
+                match step {
                     WatchStep::Continue => {}
                     WatchStep::StopWatcher => break,
                     WatchStep::Finalize {
@@ -7764,6 +8412,12 @@ impl Recorder {
         let boundary_path = PathBuf::from(&active.recording.file_path);
         let boundary_room = active.recording.room_id.clone();
         let boundary_progress = active.progress.clone();
+        archive_unverified_boundary(active);
+        active.boundary_seam = req.check_boundary.then(|| BoundarySeam {
+            new_part: req.start_number,
+            old_parts: req.old_parts.to_vec(),
+            reason: None,
+        });
         active.boundary = req.check_boundary.then(|| {
             let mut tracker =
                 boundary::Tracker::new(boundary_path, req.old_parts.to_vec(), req.start_number);
@@ -8123,6 +8777,11 @@ impl Recorder {
                 .insert(room_id.to_string());
             removed
         };
+        let stop_reason = if active.stop_reason.as_deref() == Some(title_review::EXCLUDED) {
+            active.stop_reason.clone()
+        } else {
+            stop_reason
+        };
         let post_job = Self::begin_finalize_job(app, &active);
         // 离开等待状态收尾时同步撤下等待通知成员。
         if active.wait.is_some() {
@@ -8301,7 +8960,17 @@ impl Recorder {
                 recorder: &rec,
                 session_id,
             };
+            let cleanup = handoff
+                .active
+                .title_review
+                .as_ref()
+                .filter(|_| handoff.reason == title_review::EXCLUDED)
+                .cloned();
             rec.run_background_finalize(&app, post_job, handoff).await;
+            if let Some(review) = cleanup {
+                rec.finish_title_cleanup(&app, &room_id, &_guard.session_id, &review)
+                    .await;
+            }
         })
     }
 
@@ -8778,7 +9447,6 @@ impl Recorder {
                 reason,
                 confirmed_end,
                 wait_timeout_stop,
-                active.live_started_at,
             )
         } else {
             0
@@ -8896,6 +9564,10 @@ impl Recorder {
                 );
             }
         }
+        // 实时未确定的接缝在分片封口完整后有界复核，确认重叠才应用到时间轴，
+        // 失败/超时保持原片并沿用任务中心现有提示说明可能重复。
+        let boundary_recheck = recheck_unverified_boundaries(&mut active, &source_path).await;
+        let mut overlap_suspected = boundary_recheck.suspected();
         if let Err(err) = active.timeline.finish(&source_path) {
             tracing::warn!(
                 %err,
@@ -8903,7 +9575,14 @@ impl Recorder {
                 "封口时间轴旁挂失败，仍按内存时间轴收尾"
             );
         }
-        let post_cfg = active.post.clone();
+        // 误录仍要封口、校正弹幕和登记历史。跳过额外转码、自定义命令和封面，
+        // 避免与即将进行的移入废纸篓互相占用，也不在这里触发按保留策略删除。
+        let recycle = reason == title_review::EXCLUDED && active.title_review.is_some();
+        let post_cfg = if recycle {
+            crate::post::PostConfig::default()
+        } else {
+            active.post.clone()
+        };
         // 多片段收尾会连续跑多个后处理任务；取消要覆盖整场，先登记会话级作用域。
         let _post_scope = crate::post::begin_session(&active.recording.session_id);
         // 收尾里的合并与后处理同样会写文件：登记成任务，退出时才会等它写完再走。
@@ -8984,8 +9663,17 @@ impl Recorder {
         // 同场进程重建的裁剪决定：先校验原件并构建 Prepared 临时保留片；
         // 任何校验/构建失败都在规划与合并前回退原片并恢复原始时间轴。
         if has_archive && active.timeline.has_splicing() {
+            let cuts_before_protect = active.timeline.cuts().to_vec();
+            let dups_before_protect = active.timeline.duplicate_parts().to_vec();
             match chat_tracks::protect(&source_path, &mut active.timeline).await {
                 Ok(()) => {
+                    if active.timeline.cuts() != cuts_before_protect.as_slice()
+                        || active.timeline.duplicate_parts() != dups_before_protect.as_slice()
+                    {
+                        // 重叠区存在无法定位的新弹幕：保留原片避免误删消息，并提示可能重复。
+                        overlap_suspected = true;
+                        tracing::warn!("重叠区弹幕无法安全定位，保留原片并提示可能重复");
+                    }
                     active.cuts = active.timeline.cuts().to_vec();
                     active.duplicate_parts = active.timeline.duplicate_parts().to_vec();
                 }
@@ -8993,6 +9681,7 @@ impl Recorder {
                     tracing::warn!(%e,"无法验证接缝弹幕位置，保留重放");
                     active.timeline.keep_chat_cuts(None);
                     active.cuts.clear();
+                    overlap_suspected = true;
                 }
             }
             if let Err(e) = active.timeline.save_snapshot(&source_path) {
@@ -9007,69 +9696,273 @@ impl Recorder {
         let (splice_cuts, splice_dups) = splicing::normalize_decisions(&cut_all, &dup_all);
         // 先完成安全交接和弹幕归档，再限制并行的全片扫描、接缝处理与合并。
         // 采集不需要此许可，后处理使用 post 独立的并发限制。
-        static MERGES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
         let merge_permit = MERGES.acquire().await.expect("合并队列不关闭");
-        let mut splice_prepared: Option<segment::Prepared> = None;
-        let mut splice_receipt: Option<splicing::ManifestSplicing> = None;
-        let mut splice_metas: Option<Vec<(u32, u64, i64)>> = None;
+        let mut splice_prepared;
+        let splice_receipt;
         let mut pending_fallback_receipt: Option<splicing::ManifestSplicing> = None;
         let mut splicing_unsafe_detail: Option<String> = None;
         if !splice_cuts.is_empty() || !splice_dups.is_empty() {
             active
                 .timeline
                 .sync_decisions(&source_path, &splice_cuts, &splice_dups);
+        }
+        // 291：即使全程没有重连或弹幕，也要按录制代次逐片检查时间与局部重复。
+        // 试录隔离失败或外接盘掉线时不扫描；误录回收场次不为将回收的录像增加耗时。
+        let discovery = if !recycle
+            && trial_error.is_none()
+            && stop_reason.as_deref() != Some("disk_lost")
+            && disk_status != crate::disk::DiskStatus::Missing
+            && source_path.parent().is_some_and(Path::is_dir)
+        {
+            let parts = scan_part_metas(&source_path);
+            if let Some((last, ..)) = parts.last() {
+                active.timeline.note_part(*last);
+            }
+            if !parts.is_empty() && active.timeline.duration_ms() > 0 && archive_ready {
+                active.timeline.pending_scan = Some(timeline::PendingScan {
+                    parts,
+                    chat: has_archive,
+                });
+                if let Err(err) = active.timeline.save_snapshot(&source_path) {
+                    tracing::warn!(%err,"保存封口记录失败，重启后不能首次检查");
+                }
+            }
+            internal_finalize::discover(
+                &source_path,
+                &active.timeline,
+                &splice_cuts,
+                &splice_dups,
+                has_archive,
+                archive_ready,
+                |index, total| {
+                    let percent = 1 + (index.min(total) as i64 * 3 / total.max(1) as i64);
+                    post_job.progress(
+                        percent.clamp(1, 4),
+                        internal_finalize::CHECKING_STAGE_NAME,
+                        Some(&internal_finalize::checking_message(index, total)),
+                    );
+                },
+            )
+            .await
+        } else {
+            internal_finalize::Discovery::default()
+        };
+        if let Some(pending) = active.timeline.pending_scan.take() {
+            if pending.parts != scan_part_metas(&source_path)
+                || crate::process::shutting_down()
+                || crate::process::probes_stopped()
+            {
+                splicing_unsafe_detail = Some("检查中止或分片发生变化，已保留原件等待重试".into());
+            } else if !active.timeline.has_splicing() && discovery.hits.is_empty() {
+                if let Err(err) = active.timeline.save_snapshot(&source_path) {
+                    tracing::warn!(%err,"未能移除检查记录");
+                }
+            }
+        }
+        let internal_protected = discovery.protected;
+        let internal_scan_incomplete = discovery.scan_incomplete;
+        let mut internal_hits = discovery.hits;
+        if splicing_unsafe_detail.is_some() {
+            internal_hits.clear();
+        }
+        let mut internal_unsafe = discovery.unsafe_count;
+        let mut internal_fallback = false;
+        let mut internal_tried = false;
+        let mut isolation_budget = 16usize;
+        let mut prepare_failed_last = false;
+        let has_cuts = !splice_cuts.is_empty() || !splice_dups.is_empty();
+        let mut plans: Vec<ClipPlan>;
+        // 准备、分割与局部撤销：每轮至少撤销一项候选并重建计划；基座裁剪失败才回退原片。
+        loop {
+            if splicing_unsafe_detail.is_some() || internal_hits.is_empty() && !has_cuts {
+                if internal_tried && prepare_failed_last {
+                    internal_fallback = true;
+                }
+                active.timeline.set_internal_hits(Vec::new());
+                splice_prepared = None;
+                splice_receipt = None;
+                plans =
+                    clip_plans_async(&active, None, pending_fallback_receipt.is_some(), closed_at)
+                        .await;
+                break;
+            }
+            active.timeline.set_internal_hits(internal_hits.clone());
+            if !internal_hits.is_empty() {
+                internal_tried = true;
+            }
             match splicing::prepare(&source_path, &splice_cuts, &splice_dups, &active.timeline)
                 .await
             {
                 Ok((built, metas, receipt)) => {
-                    splice_prepared = Some(built);
-                    splice_metas = Some(metas);
-                    splice_receipt = Some(receipt);
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        %err,
-                        source = %source_path.display(),
-                        "裁剪准备失败，核对原件后准备回退原片"
-                    );
-                    // 先只读核对裁剪决定、原件指纹与原片时间轴；清单落盘前不改写时间轴旁挂。
-                    match fallback_receipt_from_timeline(
-                        &source_path,
-                        &active.recording.session_id,
-                        &active.timeline,
-                        &splice_cuts,
-                        &splice_dups,
-                    )
-                    .await
-                    {
-                        Ok((receipt, raw_timeline)) => {
-                            tracing::warn!(
-                                source = %source_path.display(),
-                                "裁剪准备失败且原件指纹一致，改用原片计划"
+                    let candidate_plans =
+                        clip_plans_async(&active, Some(metas.clone()), false, closed_at).await;
+                    if !internal_hits.is_empty() && candidate_plans.len() > 1 {
+                        let conflicts: Vec<usize> = candidate_plans
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, plan)| built.conflict_split(plan.start, plan.end))
+                            .map(|(index, _)| index)
+                            .collect();
+                        if !conflicts.is_empty() {
+                            let before = internal_hits.len();
+                            internal_hits = internal_finalize::drop_hits_for_split_conflicts(
+                                &internal_hits,
+                                &candidate_plans,
+                                &conflicts,
                             );
-                            pending_fallback_receipt = Some(receipt);
-                            active.timeline = raw_timeline;
-                        }
-                        Err(fb_err) => {
-                            splicing_unsafe_detail = Some(fb_err.clone());
-                            tracing::error!(
-                                %fb_err,
-                                source = %source_path.display(),
-                                "无法核对原件指纹或还原原片时间轴，保留全部原件与清单，不执行合并清理"
-                            );
+                            let removed = before.saturating_sub(internal_hits.len());
+                            if removed > 0 {
+                                internal_unsafe = internal_unsafe
+                                    .saturating_add(removed.min(u32::MAX as usize) as u32);
+                                prepare_failed_last = false;
+                                tracing::warn!(
+                                    removed,
+                                    "最终分割会破坏独立播放，已撤销对应片内修复并重新规划"
+                                );
+                                continue;
+                            }
+                            if !internal_hits.is_empty() {
+                                let remaining = internal_hits.len();
+                                internal_hits.clear();
+                                internal_unsafe = internal_unsafe
+                                    .saturating_add(remaining.min(u32::MAX as usize) as u32);
+                                prepare_failed_last = false;
+                                tracing::warn!(
+                                    remaining,
+                                    "最终分割与片内修复冲突且无法对应到单处事件，撤销全部片内修复"
+                                );
+                                continue;
+                            }
                         }
                     }
+                    if !internal_hits.is_empty() {
+                        if let Err(err) = active.timeline.save_snapshot(&source_path) {
+                            tracing::warn!(%err, "片内修复时间轴落盘失败，撤销全部片内修复");
+                            archive_ready = false;
+                            let dropped = internal_hits.len().min(u32::MAX as usize) as u32;
+                            internal_hits.clear();
+                            active.timeline.set_internal_hits(Vec::new());
+                            let _ = active.timeline.save_snapshot(&source_path);
+                            internal_unsafe = internal_unsafe.saturating_add(dropped);
+                            prepare_failed_last = false;
+                            continue;
+                        }
+                    }
+                    splice_prepared = Some(built);
+                    splice_receipt = Some(receipt);
+                    plans = candidate_plans;
+                    break;
+                }
+                Err(err) => {
+                    if crate::process::shutting_down() || crate::process::probes_stopped() {
+                        splicing_unsafe_detail = Some("应用正在退出，已保留原件等待重试".into());
+                        continue;
+                    }
+                    if !internal_hits.is_empty() {
+                        internal_tried = true;
+                        let initial = internal_hits.len();
+                        internal_finalize::isolate_failed(
+                            &source_path,
+                            &splice_cuts,
+                            &splice_dups,
+                            &mut internal_hits,
+                            &mut isolation_budget,
+                        )
+                        .await;
+                        internal_unsafe =
+                            internal_unsafe.saturating_add((initial - internal_hits.len()) as u32);
+                        prepare_failed_last = true;
+                        tracing::warn!(
+                            %err,
+                            remaining = internal_hits.len(),
+                            "片内修复准备失败，撤销一处候选并重新规划"
+                        );
+                        continue;
+                    }
+                    if has_cuts {
+                        tracing::warn!(
+                            %err,
+                            source = %source_path.display(),
+                            "裁剪准备失败，核对原件后准备回退原片"
+                        );
+                        // 先只读核对裁剪决定、原件指纹与原片时间轴；清单落盘前不改写时间轴旁挂。
+                        match fallback_receipt_from_timeline(
+                            &source_path,
+                            &active.recording.session_id,
+                            &active.timeline,
+                            &splice_cuts,
+                            &splice_dups,
+                        )
+                        .await
+                        {
+                            Ok((receipt, mut raw_timeline)) => {
+                                tracing::warn!(
+                                    source = %source_path.display(),
+                                    "裁剪准备失败且原件指纹一致，改用原片计划"
+                                );
+                                raw_timeline.set_internal_hits(Vec::new());
+                                if internal_tried {
+                                    internal_fallback = true;
+                                }
+                                pending_fallback_receipt = Some(receipt);
+                                active.timeline = raw_timeline;
+                            }
+                            Err(fb_err) => {
+                                splicing_unsafe_detail = Some(fb_err.clone());
+                                tracing::error!(
+                                    %fb_err,
+                                    source = %source_path.display(),
+                                    "无法核对原件指纹或还原原片时间轴，保留全部原件与清单，不执行合并清理"
+                                );
+                            }
+                        }
+                        splice_prepared = None;
+                        splice_receipt = None;
+                        plans = clip_plans_async(
+                            &active,
+                            None,
+                            pending_fallback_receipt.is_some(),
+                            closed_at,
+                        )
+                        .await;
+                        break;
+                    }
+                    tracing::warn!(%err, "片内修复无法安全应用，保留原片");
+                    active.timeline.set_internal_hits(Vec::new());
+                    if internal_tried {
+                        internal_fallback = true;
+                    }
+                    splice_prepared = None;
+                    splice_receipt = None;
+                    plans = clip_plans_async(&active, None, false, closed_at).await;
+                    break;
                 }
             }
         }
-        // 分割只在收尾做：录制期间始终是一个连续 ffmpeg，不存在停旧起新的空窗。
-        let mut plans = clip_plans_async(
-            &active,
-            splice_metas.clone(),
-            pending_fallback_receipt.is_some(),
-            closed_at,
-        )
-        .await;
+        if internal_tried
+            && internal_hits.is_empty()
+            && !has_cuts
+            && splicing_unsafe_detail.is_none()
+        {
+            if let Err(err) = active.timeline.save_snapshot(&source_path) {
+                splicing_unsafe_detail = Some(err.to_string());
+            }
+        }
+        let applied_internal = splice_receipt
+            .as_ref()
+            .map_or(0, |receipt| receipt.internal.len());
+        let internal_summary_data = internal_finalize::InternalRepairSummary {
+            scan_incomplete: internal_scan_incomplete,
+            protected: internal_protected,
+            unsafe_count: internal_unsafe,
+            fallback: internal_fallback,
+            locations: Vec::new(),
+            outputs: Default::default(),
+        };
+        let mut internal_summary = internal_summary_data
+            .is_reportable(applied_internal)
+            .then_some(internal_summary_data);
         // 有实际缺口或重叠裁剪时，清单与时间轴共用同一份有效媒体窗口；
         // 普通无缺口会话保持旧清单格式。只有重叠没有缺口同样必须写回执。
         let gap_total_ms = active.timeline.duration_ms().max(0);
@@ -9229,10 +10122,19 @@ impl Recorder {
                 ),
                 None => (3u8, None, Vec::new()),
             };
+            if let Some(summary) = internal_summary.as_mut() {
+                if splice_cuts.is_empty() && splice_dups.is_empty() {
+                    summary.locations =
+                        internal_finalize::locations(&source_path, &clips, &discovery.positions)
+                            .await;
+                }
+            }
             let mut manifest = SplitManifest {
                 writer_started_ms: danmaku_path.as_ref().and(writer_started_ms),
                 danmaku_windows,
-                version: if splice_receipt.is_some() && pending_fallback_receipt.is_none() {
+                version: if internal_summary.is_some() {
+                    6
+                } else if splice_receipt.is_some() && pending_fallback_receipt.is_none() {
                     5
                 } else {
                     version
@@ -9261,6 +10163,7 @@ impl Recorder {
                     &active.title_changes,
                     active.recording.started_at,
                 )),
+                suspected_overlap: overlap_suspected,
                 fallback: pending_fallback_receipt
                     .as_ref()
                     .map(|previous| ManifestFallback {
@@ -9270,6 +10173,7 @@ impl Recorder {
                         raw_timeline_sha256: active.timeline.mapping_sha256(),
                         raw_has_sidecar: active.timeline.has_gap(),
                     }),
+                internal_summary: internal_summary.clone(),
             };
             let file = manifest_path(&source_path);
             if let Err(err) = write_manifest(&file, &manifest) {
@@ -9355,6 +10259,7 @@ impl Recorder {
                 "合并分片"
             }),
         );
+        let mut products_ok = true;
         let mut merge_index = 0usize;
         while merge_index < plans.len() {
             let index = merge_index;
@@ -9366,6 +10271,7 @@ impl Recorder {
                 plan.start,
                 plan.end,
                 splice_prepared.as_ref(),
+                manifest.as_mut(),
             )
             .await;
             if source_size <= 0
@@ -9485,6 +10391,10 @@ impl Recorder {
                 ended_at: plan.ended_at,
             });
             if let Some(manifest) = manifest.as_mut() {
+                if let Err(err) = internal_finalize::note_product(manifest, &source_clip).await {
+                    products_ok = false;
+                    tracing::warn!(%err,"未能记录成片身份，保留原件");
+                }
                 manifest.clips[index].path = source_clip.display().to_string();
                 manifest.rendered = index + 1;
                 let file = manifest_path(&source_path);
@@ -9595,6 +10505,10 @@ impl Recorder {
                 ended_at: clip.ended_at,
             });
             if let Some(manifest) = manifest.as_mut() {
+                if let Err(err) = internal_finalize::note_product(manifest, &outcome.path).await {
+                    products_ok = false;
+                    tracing::warn!(%err,"未能记录后处理成品身份，保留原件");
+                }
                 manifest.clips[index].final_path = Some(outcome.path.display().to_string());
                 manifest.clips[index].post_state = Some(clip_state);
                 manifest.clips[index].post_error = clip_error;
@@ -9710,7 +10624,7 @@ impl Recorder {
         // 片段历史是否全部落库；失败时不能删清单，否则恢复逻辑再没有重试依据。
         // videos_ok 只表示视频成品与行登记成功，弹幕/时长待重试不 downgrade 已保存的视频。
         let mut videos_ok = stored_path.is_file() && file_size > 0;
-        let mut history_ok = videos_ok;
+        let mut history_ok = videos_ok && products_ok;
         let mut tracks_ok = true;
         if !history_ok && !is_empty_failure {
             tracing::warn!(
@@ -9969,7 +10883,7 @@ impl Recorder {
                             clip.delete_source.as_deref(),
                         )
                         .await;
-                        if final_status == "finished" {
+                        if !recycle && final_status == "finished" {
                             self.queue_thumb(app, &clip_id);
                         }
                     }
@@ -10057,9 +10971,36 @@ impl Recorder {
         if let Some(mut manifest) = manifest.take() {
             let file = manifest_path(&source_path);
             let fallback_used = manifest.fallback.is_some();
+            let warn_possible_overlap = fallback_used || manifest.suspected_overlap;
             let mut success_notice_sent = false;
             let mut success_notice_failed = false;
-            if history_ok && fallback_used {
+            let mut internal_notice_sent = false;
+            let has_internal_result = manifest.internal_summary.is_some()
+                || manifest
+                    .splicing
+                    .as_ref()
+                    .is_some_and(|receipt| !receipt.internal.is_empty());
+            if history_ok && has_internal_result {
+                let internal_legacy_overlap = internal_finalize::legacy_overlap_warning(&manifest);
+                match internal_finalize::emit_repair_summary(
+                    &self.db,
+                    &manifest,
+                    internal_legacy_overlap,
+                ) {
+                    Ok(emitted) => {
+                        internal_notice_sent = emitted;
+                        if emitted {
+                            success_notice_sent = true;
+                        }
+                    }
+                    Err(err) => {
+                        history_ok = false;
+                        success_notice_failed = true;
+                        tracing::warn!(%err, "片内修复结果事件写入失败，保留清单待补发");
+                    }
+                }
+            }
+            if history_ok && warn_possible_overlap && !internal_notice_sent {
                 match emit_finalize_notice(
                     &self.db,
                     &active.recording.session_id,
@@ -10072,7 +11013,7 @@ impl Recorder {
                     Err(err) => {
                         history_ok = false;
                         success_notice_failed = true;
-                        tracing::warn!(%err, "回退成功提示写入失败，保留清单待补发");
+                        tracing::warn!(%err, "可能重复提示写入失败，保留清单待补发");
                     }
                 }
             }
@@ -10179,7 +11120,7 @@ impl Recorder {
         }
 
         // 缩略图只依赖可用成品；时长估算或弹幕待校准不阻塞封面，由清单重试补齐其余步骤。
-        if final_status == "finished" && videos_ok {
+        if !recycle && final_status == "finished" && videos_ok {
             post_job.progress(98, "thumbnail", Some("生成封面缩略图"));
             self.queue_thumb(app, &active.recording.session_id);
         }
@@ -10227,6 +11168,9 @@ impl Recorder {
 
         // 每次收尾跑一次保留策略：录制是媒体库唯一的增长来源。
         drop(media);
+        if recycle {
+            return;
+        }
         if history_ok {
             crate::cross_clip::schedule(&self.db, Some(&active.recording.session_id));
         }
@@ -10327,11 +11271,13 @@ pub(crate) const AUTO_START_ROLLING_LIMITED: &str = "直播连接频繁中断，
 
 /// 正常的用户停录 / 关闭自动录制 / 滚动名额暂缓导致的拒绝：不是故障（F-63.2）。
 pub(crate) fn auto_start_stopped(err: &AppError) -> bool {
-    matches!(err, AppError::User(message)
+    matches!(err, AppError::StartDeferred(message) if message == "等待确认本场标题")
+        || matches!(err, AppError::User(message)
         if message == "本场已手动停止录制"
             || message == "自动录制已关闭"
             || message == "自动检测已关闭"
             || message == "开录场次已变更"
+            || message == "直播标题不符合自动录制规则"
             || message == AUTO_START_ROLLING_LIMITED)
 }
 
@@ -10376,18 +11322,9 @@ struct StartGuard<'a> {
 }
 
 impl StartGuard<'_> {
-    fn finish(mut self) -> (bool, Option<String>) {
-        let mut cancelled = self.recorder.start_cancelled.lock().expect("取消标记");
-        let mut starting = self.recorder.starting.lock().expect("开录标记");
-        starting.remove(&self.room_id);
-        let pending = self
-            .recorder
-            .pending_stop
-            .lock()
-            .expect("停录标记")
-            .remove(&self.room_id);
+    fn finish(mut self) -> Option<String> {
         self.inserted = true;
-        (cancelled.remove(&self.room_id), pending)
+        self.recorder.clear_start_markers(&self.room_id)
     }
 }
 
@@ -10396,23 +11333,8 @@ impl Drop for StartGuard<'_> {
         if self.inserted {
             return;
         }
-        // 与 begin_start / cancel_start 保持同一把锁顺序：先 cancel 标记，再 starting。
-        self.recorder
-            .start_cancelled
-            .lock()
-            .expect("开录取消标记被污染")
-            .remove(&self.room_id);
-        self.recorder
-            .starting
-            .lock()
-            .expect("开录标记被污染")
-            .remove(&self.room_id);
-        // 开录失败：这条停录请求没有对应的会话可停，别留给下一次开录。
-        self.recorder
-            .pending_stop
-            .lock()
-            .expect("停录标记被污染")
-            .remove(&self.room_id);
+        // 开录失败：摘掉在途标记，没有对应会话的停录请求别留给下一次开录。
+        let _ = self.recorder.clear_start_markers(&self.room_id);
     }
 }
 
@@ -10483,6 +11405,8 @@ fn final_outcome_for_stop(
     abnormal_disk_reason: Option<&str>,
 ) -> (&'static str, &'static str) {
     match stop_reason {
+        Some(title_review::EXCLUDED) => ("finished", title_review::EXCLUDED),
+        Some("title_cancelled") => ("finished", "title_cancelled"),
         Some("stopped") => ("finished", "stopped"),
         Some("stream_ended") if confirmed_end => ("finished", "stream_ended"),
         Some("stream_ended") => ("finished", "stream_interrupted"),
@@ -11071,6 +11995,13 @@ fn complete_split_manifest(
     file: &Path,
     manifest: &mut SplitManifest,
 ) -> Result<(), AppError> {
+    if !internal_finalize::manifest_version_supported(manifest)
+        || !internal_finalize::manifest_internal_consistent(manifest)
+    {
+        return Err(AppError::User(
+            "收尾清单版本不受支持，已保留原件与清单".into(),
+        ));
+    }
     let source = Path::new(&manifest.source);
     if !manifest.completed {
         if chat_tracks::exists(source) {
@@ -11251,9 +12182,19 @@ struct SplitManifest {
     /// 重建原片方案时用于重新计算分割边界；旧清单没有该字段时按已有片段范围恢复。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     split_plan: Option<ManifestSplitPlan>,
+    /// 实时未确定的续录接缝在封口复核后仍需提示可能重复；恢复成功后补发同一提示。
+    #[serde(default, skip_serializing_if = "is_false")]
+    suspected_overlap: bool,
     /// 裁剪失败切回原片时间轴的可选回退标记；旧清单缺字段按普通录像读取。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fallback: Option<ManifestFallback>,
+    /// 291 片内检查与修复汇总；旧清单没有该字段，v6 清单在涉及 291 时写入。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    internal_summary: Option<internal_finalize::InternalRepairSummary>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// 清单里持久化的分割策略快照，供回退原片时按原策略重算片段与弹幕窗口。
@@ -11463,7 +12404,11 @@ fn build_raw_fallback_manifest(
         None => (3u8, None, Vec::new()),
     };
     let mut next = manifest.clone();
-    next.version = version;
+    next.version = if manifest.version >= 6 || manifest.internal_summary.is_some() {
+        6
+    } else {
+        version
+    };
     next.clips = clips;
     next.rendered = 0;
     next.completed = false;
@@ -11680,11 +12625,12 @@ async fn prepare_raw_fallback_from_manifest(
         .as_ref()
         .ok_or_else(|| "缺少裁剪回执，不能回退原片".to_string())?;
     splicing::verify_manifest(source, &manifest.session_id, timeline, receipt, true).await?;
-    let raw_timeline = timeline
+    let mut raw_timeline = timeline
         .raw_restored()
         .ok_or_else(|| "无法还原原片时间轴".to_string())?;
+    raw_timeline.set_internal_hits(Vec::new());
     let plans = fallback_raw_plans(source, manifest, &raw_timeline, now);
-    let (next, stale_outputs) = build_raw_fallback_manifest(
+    let (mut next, stale_outputs) = build_raw_fallback_manifest(
         manifest,
         source,
         &plans,
@@ -11692,6 +12638,7 @@ async fn prepare_raw_fallback_from_manifest(
         receipt.clone(),
         FALLBACK_STATE_PENDING,
     )?;
+    internal_finalize::mark_internal_fallback(&mut next);
     Ok(RawFallbackPlan {
         manifest: next,
         timeline: raw_timeline,
@@ -11735,9 +12682,10 @@ async fn fallback_receipt_from_timeline(
     if got_cuts != cuts || got_duplicates != duplicates {
         return Err("裁剪决定与时间轴记录不一致".to_string());
     }
-    let raw_timeline = timeline
+    let mut raw_timeline = timeline
         .raw_restored()
         .ok_or_else(|| "无法还原原片时间轴".to_string())?;
+    raw_timeline.set_internal_hits(Vec::new());
     Ok((receipt, raw_timeline))
 }
 
@@ -12537,6 +13485,12 @@ pub(crate) fn relocate_manifest(file: &Path, previous: &Path, root: &Path) -> Re
     let Ok(mut manifest) = read_manifest(file) else {
         return Ok(());
     };
+    if !internal_finalize::manifest_version_supported(&manifest)
+        || !internal_finalize::manifest_internal_consistent(&manifest)
+    {
+        // 未知版本或字段不一致的清单保持原样，不重写也不清理。
+        return Ok(());
+    }
     let mut changed = false;
     let mut relocate = |value: &mut String| {
         if let Some(path) = crate::paths::relocated(Path::new(value), previous, root) {
@@ -12559,7 +13513,12 @@ pub(crate) fn relocate_manifest(file: &Path, previous: &Path, root: &Path) -> Re
 }
 
 pub(crate) fn split_manifest_needs_recovery(path: &Path) -> bool {
-    path.is_file() && !read_manifest(path).is_ok_and(|manifest| manifest.completed)
+    path.is_file()
+        && !read_manifest(path).is_ok_and(|manifest| {
+            internal_finalize::manifest_version_supported(&manifest)
+                && internal_finalize::manifest_internal_consistent(&manifest)
+                && manifest.completed
+        })
 }
 
 fn read_manifest(path: &Path) -> Result<SplitManifest, String> {
@@ -12654,7 +13613,15 @@ async fn finish_range_with_prepared(
     start: u32,
     end: Option<u32>,
     prepared: Option<&segment::Prepared>,
+    manifest: Option<&mut SplitManifest>,
 ) -> (PathBuf, i64) {
+    let tracked = manifest
+        .as_ref()
+        .is_some_and(|m| m.internal_summary.is_some());
+    if tracked && tokio::fs::metadata(output).await.is_ok_and(|m| m.len() > 0) {
+        tracing::warn!("成片位置存在其他文件，禁止认领");
+        return (output.to_owned(), 0);
+    }
     let Some(prepared) = prepared else {
         return finish_range(base, output, start, end).await;
     };
@@ -12663,7 +13630,23 @@ async fn finish_range_with_prepared(
             return (output.to_path_buf(), meta.len() as i64);
         }
     }
-    match prepared.merge_range(output, start, end).await {
+    let mut manifest = manifest;
+    let mut record = |hash: String| {
+        let manifest = manifest.as_deref_mut().ok_or("收尾清单缺失")?;
+        let summary = manifest.internal_summary.as_mut().ok_or("修复依据缺失")?;
+        let name = output
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("无效输出路径")?;
+        summary.outputs.insert(name.to_string(), hash);
+        write_manifest(&manifest_path(base), manifest)
+    };
+    let callback: Option<&mut (dyn FnMut(String) -> Result<(), String> + Send)> =
+        if tracked { Some(&mut record) } else { None };
+    match prepared
+        .merge_with_receipt(output, start, end, callback)
+        .await
+    {
         Ok(size) if size > 0 => (output.to_path_buf(), size as i64),
         Ok(_) => {
             tracing::warn!(path = %output.display(), "裁剪片段合并产物为空，保留原件等待恢复");
@@ -12851,8 +13834,23 @@ async fn recover_split_manifest(
             return None;
         }
     };
+    if !internal_finalize::manifest_version_supported(&manifest)
+        || !internal_finalize::manifest_internal_consistent(&manifest)
+    {
+        tracing::warn!(
+            version = manifest.version,
+            file = %file.display(),
+            "分割清单版本不受支持或字段不一致，保留原件与清单"
+        );
+        return None;
+    }
     if manifest.session_id != session_id || manifest.clips.is_empty() {
         return None;
+    }
+    if let Err(err) = internal_finalize::verify_products(&manifest).await {
+        emit_incomplete_manifest_notice(db, &manifest, Path::new(&manifest.source), Some(&err))
+            .await;
+        return Some((0, 0));
     }
     // Old versions persisted a recoverable-looking receipt for an empty recording.
     // Require the terminal DB row, the exact single-output receipt and a readable directory.
@@ -12890,6 +13888,7 @@ async fn recover_split_manifest(
         return Some((0, 0));
     }
 
+    let _merge_permit = MERGES.acquire().await.ok()?;
     // 清单里可能有多个片段要补后处理：作用域覆盖整轮，取消一次就停掉后面的片段。
     let _post_scope = crate::post::begin_session(&manifest.session_id);
     let source = PathBuf::from(&manifest.source);
@@ -12966,7 +13965,7 @@ async fn recover_split_manifest(
                         emit_incomplete_manifest_notice(db, &manifest, &source, Some(&err)).await;
                         return Some((0, 0));
                     }
-                    let Some(raw_timeline) = timeline.raw_restored() else {
+                    let Some(mut raw_timeline) = timeline.raw_restored() else {
                         tracing::warn!(
                             session = %manifest.session_id,
                             source = %source.display(),
@@ -12981,6 +13980,7 @@ async fn recover_split_manifest(
                         .await;
                         return Some((0, 0));
                     };
+                    raw_timeline.set_internal_hits(Vec::new());
                     if !fallback.raw_timeline_sha256.is_empty()
                         && raw_timeline.mapping_sha256() != fallback.raw_timeline_sha256
                     {
@@ -13182,81 +14182,103 @@ async fn recover_split_manifest(
             return Some((0, 0));
         }
         if needs_merge {
-            let built =
-                match segment::Prepared::build(&source, &receipt.cuts, &receipt.duplicate_parts)
-                    .await
+            let build_result = if receipt.internal.is_empty() {
+                segment::Prepared::build(&source, &receipt.cuts, &receipt.duplicate_parts).await
+            } else {
+                segment::Prepared::build_for_runs(
+                    &source,
+                    &receipt.cuts,
+                    &receipt.duplicate_parts,
+                    &receipt.internal,
+                    &timeline
+                        .runs()
+                        .iter()
+                        .map(|r| r.first_part)
+                        .collect::<Vec<_>>(),
+                )
+                .await
+            };
+            let build_result = build_result.and_then(|prepared| {
+                if !receipt.internal.is_empty()
+                    && manifest
+                        .clips
+                        .iter()
+                        .any(|clip| prepared.conflict_split(clip.start, clip.end))
                 {
-                    Ok(prepared) => Some(prepared),
-                    Err(err) => {
-                        tracing::warn!(
-                            %err,
-                            session = %manifest.session_id,
-                            source = %source.display(),
-                            "裁剪恢复准备失败，检查是否可回退原片"
-                        );
-                        if !manifest_has_saved_product(&manifest) {
-                            let now = manifest
-                                .clips
-                                .last()
-                                .map(|clip| clip.ended_at)
-                                .unwrap_or_else(crate::db::now_ts);
-                            match prepare_raw_fallback_from_manifest(
-                                &manifest, &source, timeline, now,
-                            )
+                    Err("片内修复与片段独立播放冲突，无法安全恢复".to_string())
+                } else {
+                    Ok(prepared)
+                }
+            });
+            let built = match build_result {
+                Ok(prepared) => Some(prepared),
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        session = %manifest.session_id,
+                        source = %source.display(),
+                        "裁剪恢复准备失败，检查是否可回退原片"
+                    );
+                    if !manifest_has_saved_product(&manifest) {
+                        let now = manifest
+                            .clips
+                            .last()
+                            .map(|clip| clip.ended_at)
+                            .unwrap_or_else(crate::db::now_ts);
+                        match prepare_raw_fallback_from_manifest(&manifest, &source, timeline, now)
                             .await
-                            {
-                                Ok(plan) => {
-                                    match commit_raw_fallback_switch(file, &source, plan).await {
-                                        Ok(switched) => {
-                                            tracing::warn!(
-                                                source = %source.display(),
-                                                "裁剪恢复准备失败且尚无成品，已切换为原片计划"
-                                            );
-                                            manifest = switched.manifest;
-                                            loaded_timeline = Some(switched.timeline);
-                                        }
-                                        Err(switch_err) => {
-                                            tracing::warn!(
-                                                %switch_err,
-                                                session = %manifest.session_id,
-                                                "回退原片切换失败，保留原件与清单待重试"
-                                            );
-                                            emit_incomplete_manifest_notice(
-                                                db,
-                                                &manifest,
-                                                &source,
-                                                Some(switch_err.as_str()),
-                                            )
-                                            .await;
-                                            return Some((0, 0));
-                                        }
+                        {
+                            Ok(plan) => {
+                                match commit_raw_fallback_switch(file, &source, plan).await {
+                                    Ok(switched) => {
+                                        tracing::warn!(
+                                            source = %source.display(),
+                                            "裁剪恢复准备失败且尚无成品，已切换为原片计划"
+                                        );
+                                        manifest = switched.manifest;
+                                        loaded_timeline = Some(switched.timeline);
+                                    }
+                                    Err(switch_err) => {
+                                        tracing::warn!(
+                                            %switch_err,
+                                            session = %manifest.session_id,
+                                            "回退原片切换失败，保留原件与清单待重试"
+                                        );
+                                        emit_incomplete_manifest_notice(
+                                            db,
+                                            &manifest,
+                                            &source,
+                                            Some(switch_err.as_str()),
+                                        )
+                                        .await;
+                                        return Some((0, 0));
                                     }
                                 }
-                                Err(fallback_err) => {
-                                    tracing::warn!(
-                                        %fallback_err,
-                                        session = %manifest.session_id,
-                                        source = %source.display(),
-                                        "裁剪恢复失败且原件指纹不符，禁止误回退合并"
-                                    );
-                                    emit_incomplete_manifest_notice(
-                                        db,
-                                        &manifest,
-                                        &source,
-                                        Some(&fallback_err),
-                                    )
-                                    .await;
-                                    return Some((0, 0));
-                                }
                             }
-                        } else {
-                            emit_incomplete_manifest_notice(db, &manifest, &source, Some(&err))
+                            Err(fallback_err) => {
+                                tracing::warn!(
+                                    %fallback_err,
+                                    session = %manifest.session_id,
+                                    source = %source.display(),
+                                    "裁剪恢复失败且原件指纹不符，禁止误回退合并"
+                                );
+                                emit_incomplete_manifest_notice(
+                                    db,
+                                    &manifest,
+                                    &source,
+                                    Some(&fallback_err),
+                                )
                                 .await;
-                            return Some((0, 0));
+                                return Some((0, 0));
+                            }
                         }
-                        None
+                    } else {
+                        emit_incomplete_manifest_notice(db, &manifest, &source, Some(&err)).await;
+                        return Some((0, 0));
                     }
-                };
+                    None
+                }
+            };
             if manifest.splicing.is_some() {
                 let Some(built) = built else {
                     return Some((0, 0));
@@ -13397,6 +14419,7 @@ async fn recover_split_manifest(
                     clip.start,
                     clip.end,
                     Some(prepared),
+                    Some(&mut manifest),
                 )
                 .await;
                 if result.1 <= 0 && !manifest_has_saved_product(&manifest) {
@@ -13542,6 +14565,16 @@ async fn recover_split_manifest(
             continue;
         }
 
+        if let Some(original) = source_path.as_deref() {
+            if let Err(err) = internal_finalize::note_product(&mut manifest, original).await {
+                tracing::warn!(%err,"恢复成片身份登记失败，保留原件");
+                return Some((0, 0));
+            }
+        }
+        if let Err(err) = internal_finalize::note_product(&mut manifest, &final_path).await {
+            tracing::warn!(%err,"恢复最终文件身份登记失败，保留原件");
+            return Some((0, 0));
+        }
         manifest.clips[index].path = source_path
             .as_ref()
             .map(|path| path.display().to_string())
@@ -13780,9 +14813,26 @@ async fn recover_split_manifest(
         );
     }
     db_ok = db_ok && tracks_ok;
-    let fallback_used = manifest.fallback.is_some();
+    let fallback_used = manifest.fallback.is_some() || manifest.suspected_overlap;
     if recovered == manifest.clips.len() && db_ok {
-        if fallback_used {
+        let mut internal_notice_sent = false;
+        let has_internal_result = manifest.internal_summary.is_some()
+            || manifest
+                .splicing
+                .as_ref()
+                .is_some_and(|receipt| !receipt.internal.is_empty());
+        if has_internal_result {
+            let internal_legacy_overlap = internal_finalize::legacy_overlap_warning(&manifest);
+            match internal_finalize::emit_repair_summary(db, &manifest, internal_legacy_overlap) {
+                Ok(emitted) => internal_notice_sent = emitted,
+                Err(err) => {
+                    tracing::warn!(%err, "片内修复结果事件写入失败，保留清单待补发");
+                    let _ = write_manifest(file, &manifest);
+                    return Some((recovered, bytes));
+                }
+            }
+        }
+        if fallback_used && !internal_notice_sent {
             if let Err(err) = emit_finalize_notice(
                 db,
                 &manifest.session_id,
@@ -13791,7 +14841,7 @@ async fn recover_split_manifest(
                 true,
                 None,
             ) {
-                tracing::warn!(%err, "回退成功提示写入失败，保留清单待补发");
+                tracing::warn!(%err, "可能重复提示写入失败，保留清单待补发");
                 let _ = write_manifest(file, &manifest);
                 return Some((recovered, bytes));
             }
@@ -13955,6 +15005,11 @@ async fn recover_terminal_session(
         if existing.session_id != id {
             return Err(AppError::User("同名清单属于其他场次".into()));
         }
+        if !internal_finalize::manifest_version_supported(&existing)
+            || !internal_finalize::manifest_internal_consistent(&existing)
+        {
+            return Err(AppError::User("同名清单版本不受支持，已保留原件".into()));
+        }
     } else {
         let already_done = complete && registered;
         let original = path.display().to_string();
@@ -13966,7 +15021,7 @@ async fn recover_terminal_session(
         if let Err(err) = &gap_loaded {
             tracing::warn!(%err, source = %path.display(), "时间轴旁挂损坏，先保全媒体与原始弹幕待重试");
         }
-        let loaded_timeline = gap_loaded.ok().flatten();
+        let mut loaded_timeline = gap_loaded.ok().flatten();
         if let Some(timeline) = loaded_timeline.as_ref() {
             if !timeline.session_id().is_empty() && timeline.session_id() != id {
                 tracing::warn!(
@@ -13975,6 +15030,55 @@ async fn recover_terminal_session(
                     "时间轴会话与待恢复场次不一致，保留原件与时间轴待处理"
                 );
                 return Ok(None);
+            }
+        }
+        // 仅封口后留有本场完整进程、分片和弹幕依据的任务能首次扫描。
+        // 既有清单和已发布文件不会走这条路径。
+        let mut recovered_summary = None;
+        let mut pending_only = false;
+        if let Some(tl) = loaded_timeline.as_mut() {
+            if let Some(pending) = tl.pending_scan.take() {
+                if complete
+                    || registered
+                    || tl.session_id() != id
+                    || pending.parts.is_empty()
+                    || pending.parts != scan_part_metas(path)
+                    || tl.duration_ms() <= 0
+                    || pending.chat != chat_tracks::exists(path)
+                    || (!pending.chat && path.with_extension("jsonl").is_file())
+                {
+                    tracing::warn!(session_id = id, "封口记录与现场不一致，保留原件");
+                    return Ok(None);
+                }
+                let _budget = MERGES.acquire().await.expect("合并队列不关闭");
+                let discovery = internal_finalize::discover(
+                    path,
+                    tl,
+                    tl.cuts(),
+                    tl.duplicate_parts(),
+                    pending.chat,
+                    true,
+                    |_, _| {},
+                )
+                .await;
+                if crate::process::shutting_down()
+                    || crate::process::probes_stopped()
+                    || pending.parts != scan_part_metas(path)
+                {
+                    return Ok(None);
+                }
+                let summary = internal_finalize::InternalRepairSummary {
+                    protected: discovery.protected,
+                    unsafe_count: discovery.unsafe_count,
+                    scan_incomplete: discovery.scan_incomplete,
+                    ..Default::default()
+                };
+                recovered_summary = summary
+                    .is_reportable(discovery.hits.len())
+                    .then_some(summary);
+                tl.set_internal_hits(discovery.hits);
+                pending_only = !tl.has_mapping();
+                tl.save_snapshot(path)?;
             }
         }
         let mut gap_timeline =
@@ -14045,7 +15149,7 @@ async fn recover_terminal_session(
                         vec![(0, total)],
                     )
                 }
-                None if corrupt_sidecar || sidecar_exists => (
+                None if corrupt_sidecar || (sidecar_exists && !pending_only) => (
                     4u8,
                     Some(ManifestTimeline {
                         // 时长未知：保留 0 并标待确认，依赖时间轴的弹幕步骤暂缓。
@@ -14060,10 +15164,15 @@ async fn recover_terminal_session(
                 ),
                 None => (2u8, None, None, Vec::new()),
             };
+        let has_internal_receipt = splicing_receipt
+            .as_ref()
+            .is_some_and(|receipt| !receipt.internal.is_empty());
         let manifest = SplitManifest {
             writer_started_ms,
             danmaku_windows,
-            version: if splicing_receipt.is_some() {
+            version: if has_internal_receipt || recovered_summary.is_some() {
+                6
+            } else if splicing_receipt.is_some() {
                 5
             } else {
                 version
@@ -14092,7 +15201,11 @@ async fn recover_terminal_session(
             timeline: timeline_receipt,
             splicing: splicing_receipt,
             split_plan: None,
+            suspected_overlap: false,
             fallback: None,
+            internal_summary: recovered_summary.or_else(|| {
+                has_internal_receipt.then(internal_finalize::InternalRepairSummary::default)
+            }),
         };
         write_manifest(&file, &manifest).map_err(AppError::Internal)?;
     }
@@ -15097,6 +16210,24 @@ mod tests {
         };
         let path = session_path(&root, &parts, 1_760_000_000, "flv", &flat);
         assert_eq!(path.parent(), Some(root.as_path()));
+
+        // 缺可信标题时只替换 {title} 变量，其他模板部分保持原样。
+        let missing = crate::filename::NameParts { title: "", ..parts };
+        let p = session_path(&root, &missing, 1_760_000_000, "flv", &flat);
+        assert!(p
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains(&format!("主播-{}", crate::filename::UNTITLED_TITLE)));
+        let custom = Naming {
+            template: "{host}-{date}".into(),
+            group_dirs: false,
+            ..naming
+        };
+        let p = session_path(&root, &missing, 1_760_000_000, "flv", &custom);
+        let name = p.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("主播-"));
+        assert!(!name.contains(crate::filename::UNTITLED_TITLE));
     }
 
     pub(super) fn test_recorder(tag: &str) -> Recorder {
@@ -15212,6 +16343,7 @@ mod tests {
             title: title.to_string(),
             title_changes: Vec::new(),
             title_checked: Instant::now(),
+            title_review: None,
             stderr_tail: Arc::new(Mutex::new(VecDeque::new())),
             post: crate::post::PostConfig::default(),
             auto_ass: false,
@@ -15231,6 +16363,10 @@ mod tests {
             gap_open: false,
             wait: None,
             boundary: None,
+            boundary_seam: None,
+            pending_boundary_rechecks: Vec::new(),
+            #[cfg(test)]
+            boundary_recheck_override: VecDeque::new(),
             waiting_trial: None,
             pending_respawn: None,
             pending_media: None,
@@ -15299,6 +16435,7 @@ mod tests {
     #[tokio::test]
     async fn auto_start_uses_fresh_room_row_for_title_started_at_and_rules() {
         let rec = test_recorder("f02-fresh");
+        crate::monitor::evidence::forget("r1");
         rec.db
             .exec_batch_for_test(
                 "INSERT INTO room(id,platform,room_key,canonical_url,title,created_at,updated_at) \
@@ -15344,7 +16481,7 @@ mod tests {
         let gate = rec.room_start_gate("r1");
         let generation = gate.removed_generation.load(Ordering::SeqCst);
         let fresh = rec
-            .check_room_start("r1", &gate, generation, true)
+            .check_room_start_with_title("r1", &gate, generation, true, Some("新标题"))
             .expect("自动开录复查应返回最新行");
         assert_eq!(fresh.title, "新标题");
         assert_eq!(fresh.started_at, Some(250));
@@ -15380,8 +16517,15 @@ mod tests {
         );
         assert!(!path.to_string_lossy().contains("旧标题"));
 
-        // Active.title is initialized from the fresh row: after 5s the title
-        // tracker must see no diff and must not create a spurious split at t=0.
+        // Active.title is initialized from the latest trusted title: after 5s the
+        // title tracker must see no diff and must not create a spurious split at t=0.
+        crate::monitor::evidence::seed_scene(
+            "r1",
+            "bilibili",
+            fresh.started_at,
+            None,
+            Some(fresh.title.as_str()),
+        );
         let mut active = test_active("r1", "s1", &path, dummy_child(), &fresh.title);
         active.live_started_at = fresh.started_at;
         active.title_checked = Instant::now() - Duration::from_secs(6);
@@ -15399,6 +16543,102 @@ mod tests {
             let _ = child.start_kill();
             let _ = child.wait().await;
         }
+        crate::monitor::evidence::forget("r1");
+    }
+
+    #[tokio::test]
+    async fn track_title_ignores_missing_and_cuts_only_on_real_rename() {
+        let rec = test_recorder("track-title-first");
+        let id = "track-title-first-room";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.flv");
+        crate::monitor::evidence::forget(id);
+        let mut active = test_active(id, "s1", &path, dummy_child(), "");
+        active.title_checked = Instant::now() - Duration::from_secs(6);
+        rec.inner.lock().unwrap().insert(id.into(), active);
+
+        // 空标题开录后的首个有效标题只作为比较基准，不切出开场短片。
+        crate::monitor::evidence::seed_scene(id, "bilibili", Some(100), None, Some("排位上分"));
+        rec.track_title(id);
+        {
+            let inner = rec.inner.lock().unwrap();
+            let active = inner.get(id).unwrap();
+            assert_eq!(active.title, "排位上分");
+            assert!(active.title_changes.is_empty(), "首次取得标题不得触发分割");
+        }
+
+        // 同标题不产生改名；未知/缺失也不覆盖已知标题或制造改名。
+        {
+            let mut inner = rec.inner.lock().unwrap();
+            inner.get_mut(id).unwrap().title_checked = Instant::now() - Duration::from_secs(6);
+        }
+        rec.track_title(id);
+        crate::monitor::evidence::forget(id);
+        crate::monitor::evidence::seed_scene(id, "bilibili", Some(100), None, None);
+        {
+            let mut inner = rec.inner.lock().unwrap();
+            inner.get_mut(id).unwrap().title_checked = Instant::now() - Duration::from_secs(6);
+        }
+        rec.track_title(id);
+        {
+            let inner = rec.inner.lock().unwrap();
+            let active = inner.get(id).unwrap();
+            assert_eq!(active.title, "排位上分");
+            assert!(active.title_changes.is_empty());
+        }
+
+        // 真实改名记录一次变化；关闭标题分割时仍更新展示标题但不切分。
+        crate::monitor::evidence::forget(id);
+        crate::monitor::evidence::seed_scene(id, "bilibili", Some(100), None, Some("巅峰赛"));
+        {
+            let mut inner = rec.inner.lock().unwrap();
+            inner.get_mut(id).unwrap().title_checked = Instant::now() - Duration::from_secs(6);
+        }
+        rec.track_title(id);
+        {
+            let inner = rec.inner.lock().unwrap();
+            let active = inner.get(id).unwrap();
+            assert_eq!(active.title, "巅峰赛");
+            assert_eq!(active.title_changes.len(), 1);
+        }
+        {
+            let mut inner = rec.inner.lock().unwrap();
+            let active = inner.get_mut(id).unwrap();
+            active.split.on_title = false;
+            active.title_checked = Instant::now() - Duration::from_secs(6);
+        }
+        crate::monitor::evidence::forget(id);
+        crate::monitor::evidence::seed_scene(id, "bilibili", Some(100), None, Some("新标题"));
+        rec.track_title(id);
+        {
+            let inner = rec.inner.lock().unwrap();
+            let active = inner.get(id).unwrap();
+            assert_eq!(active.title, "新标题");
+            assert_eq!(active.title_changes.len(), 1, "关闭分割后改名不追加切分点");
+        }
+        // 关闭分割时首个有效标题同样只更新 Active.title。
+        {
+            let mut inner = rec.inner.lock().unwrap();
+            let active = inner.get_mut(id).unwrap();
+            active.title.clear();
+            active.title_checked = Instant::now() - Duration::from_secs(6);
+        }
+        crate::monitor::evidence::forget(id);
+        crate::monitor::evidence::seed_scene(id, "bilibili", Some(100), None, Some("首个标题"));
+        rec.track_title(id);
+        {
+            let inner = rec.inner.lock().unwrap();
+            let active = inner.get(id).unwrap();
+            assert_eq!(active.title, "首个标题");
+            assert_eq!(active.title_changes.len(), 1);
+        }
+
+        let mut active = rec.inner.lock().unwrap().remove(id).unwrap();
+        if let Some(child) = active.child.as_mut() {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
+        crate::monitor::evidence::forget(id);
     }
 
     #[tokio::test]
@@ -15606,7 +16846,7 @@ mod tests {
         );
 
         let rid = "refresh-shared-confirm";
-        recorder.mark_ended(rid, None);
+        recorder.mark_ended(rid);
         assert_eq!(
             crate::monitor::evidence::observe_parts(rid, 1, false, None),
             crate::monitor::evidence::Verdict::OfflinePending
@@ -15620,7 +16860,7 @@ mod tests {
         assert!(recorder.commit_offline_end(rid, token));
         assert!(!recorder.commit_offline_end(rid, token));
         assert!(!recorder.auto_blocked(rid, None));
-        recorder.mark_ended(rid, None);
+        recorder.mark_ended(rid);
         assert!(recorder.new_session_after_offline(rid));
         crate::monitor::evidence::forget(rid);
     }
@@ -15629,20 +16869,20 @@ mod tests {
     fn new_session_requires_a_confirmed_offline_first() {
         // 平台单次误报在播不能解除上一场的静默；只有「先离线、后在播」才是新一场（H7）。
         let recorder = test_recorder("h7");
-        recorder.mark_ended("r1", None);
+        recorder.mark_ended("r1");
         recorder
             .suppressed
             .lock()
             .expect("锁")
-            .insert("r1".to_string(), None);
+            .insert("r1".to_string(), 0);
         assert!(!recorder.new_session_after_offline("r1"));
         assert!(recorder.auto_blocked("r1", None));
-        assert!(recorder.auto_suppressed("r1", None));
+        assert!(recorder.auto_suppressed("r1"));
 
         recorder.note_offline_seen("r1");
         assert!(recorder.new_session_after_offline("r1"));
         assert!(!recorder.auto_blocked("r1", None));
-        assert!(!recorder.auto_suppressed("r1", None));
+        assert!(!recorder.auto_suppressed("r1"));
         // 记号只消费一次，不会把之后的静默也一路放行。
         assert!(!recorder.new_session_after_offline("r1"));
         // 没有静默可解时返回 false，不刷「按新一场处理」的日志。
@@ -15715,13 +16955,17 @@ mod tests {
                 "UPDATE room SET title_include='LLOWED',title_exclude='BLOCKED' WHERE id='r1';",
             )
             .unwrap();
-        assert!(recorder.check_room_start("r1", &gate, fresh, true).is_ok());
+        assert!(recorder
+            .check_room_start_with_title("r1", &gate, fresh, true, Some("allowed"))
+            .is_ok());
         for title in ["other", "allowed BLOCKED"] {
             recorder
                 .db
                 .exec_batch_for_test(&format!("UPDATE room SET title='{title}' WHERE id='r1';"))
                 .unwrap();
-            assert!(recorder.check_room_start("r1", &gate, fresh, true).is_err());
+            assert!(recorder
+                .check_room_start_with_title("r1", &gate, fresh, true, Some(title))
+                .is_err());
             assert!(recorder.check_room_start("r1", &gate, fresh, false).is_ok());
         }
     }
@@ -15729,44 +16973,71 @@ mod tests {
     #[test]
     fn manual_stop_suppresses_auto_start() {
         let recorder = test_recorder("suppress");
-        assert!(!recorder.auto_suppressed("r1", Some(100)));
-        recorder
-            .suppressed
-            .lock()
-            .expect("锁")
-            .insert("r1".to_string(), Some(100));
-        assert!(recorder.auto_suppressed("r1", Some(100)));
-        // 平台没给开播时间时保守拦截。
-        assert!(recorder.auto_suppressed("r1", None));
-        recorder.resume_auto("r1");
-        assert!(!recorder.auto_suppressed("r1", Some(100)));
+        let room = "legacy-suppress-room";
+        assert!(!recorder.auto_suppressed(room));
+        recorder.record_manual_stop(room);
+        assert!(recorder.auto_suppressed(room));
+        recorder.resume_auto(room);
+        assert!(!recorder.auto_suppressed(room));
     }
 
     #[test]
     fn manual_stop_only_blocks_the_same_live_session() {
         let recorder = test_recorder("suppress-next");
-        recorder
-            .suppressed
-            .lock()
-            .expect("锁")
-            .insert("r1".to_string(), Some(100));
-        // 换成新一场（开播时间变了）：上一场的停录不该继续挡着。
-        assert!(!recorder.auto_suppressed("r1", Some(200)));
-        assert!(!recorder.auto_suppressed("r1", Some(100)));
+        let room = "legacy-suppress-next-room";
+        crate::monitor::evidence::forget(room);
+        recorder.record_manual_stop(room);
+        // 只有展示开播时间变化：没有已确认换场，不能解锁。
+        assert!(recorder.auto_suppressed(room));
+        // 取得真实场次证据并确认换场后才解除上一场停录。
+        crate::monitor::evidence::seed_scene(room, "bilibili", Some(100), None, Some("旧标题"));
+        assert_eq!(
+            crate::monitor::evidence::observe_parts(room, 1, true, Some(200)),
+            crate::monitor::evidence::Verdict::Live
+        );
+        let conf = crate::monitor::evidence::confirm_scene(
+            room,
+            "bilibili",
+            Some(200),
+            None,
+            Some("新标题"),
+        );
+        assert!(conf.new_scene);
+        assert!(!recorder.auto_suppressed(room));
+        crate::monitor::evidence::forget(room);
     }
 
     #[test]
     fn natural_end_blocks_auto_start_until_offline_or_new_live() {
         let recorder = test_recorder("ended");
-        recorder.mark_ended("r1", Some(100));
-        assert!(recorder.auto_blocked("r1", Some(100)));
+        let room = "legacy-ended-room";
+        crate::monitor::evidence::forget(room);
+        recorder.mark_ended(room);
+        assert!(recorder.auto_blocked(room, Some(100)));
+        // 仅展示时间不同（秒/毫秒、回填或回退）不能解除结束静默。
+        assert!(recorder.auto_blocked(room, Some(200)));
+        assert!(recorder.auto_blocked(room, Some(100_000)));
         // 成功看到离线后解除。
-        recorder.resume_auto("r1");
-        assert!(!recorder.auto_blocked("r1", Some(100)));
-        // 平台给出新的开播时间也解除。
-        recorder.mark_ended("r1", Some(100));
-        assert!(!recorder.auto_blocked("r1", Some(200)));
-        assert!(!recorder.auto_blocked("r1", Some(100)));
+        recorder.resume_auto(room);
+        assert!(!recorder.auto_blocked(room, Some(100)));
+        // 取得真实场次证据并确认换场后才解除。
+        recorder.mark_ended(room);
+        crate::monitor::evidence::seed_scene(room, "bilibili", Some(100), None, Some("旧标题"));
+        assert_eq!(
+            crate::monitor::evidence::observe_parts(room, 1, true, Some(200)),
+            crate::monitor::evidence::Verdict::Live
+        );
+        let conf = crate::monitor::evidence::confirm_scene(
+            room,
+            "bilibili",
+            Some(200),
+            None,
+            Some("新标题"),
+        );
+        assert!(conf.new_scene);
+        assert!(!recorder.auto_blocked(room, Some(200)));
+        assert!(!recorder.auto_blocked(room, Some(100)));
+        crate::monitor::evidence::forget(room);
     }
 
     #[test]
@@ -15798,7 +17069,7 @@ mod tests {
     fn only_confirmed_offline_unblocks_jitter() {
         let recorder = test_recorder("jitter-plain");
         // 没经过「确认离线」的自然结束：按 S2 挡满 10 分钟。
-        recorder.mark_ended("r1", Some(100));
+        recorder.mark_ended("r1");
         assert!(recorder.auto_blocked("r1", Some(100)));
     }
 
@@ -15807,7 +17078,7 @@ mod tests {
         let recorder = test_recorder("jitter-confirmed");
         // 监控确认离线后才停的录：记下「确认下播」。
         recorder.note_offline_stop("r1");
-        recorder.mark_ended("r1", Some(100));
+        recorder.mark_ended("r1");
         // 平台抖动：开播时间没变又报在播 → 立刻解除静默（A8）。
         assert!(!recorder.auto_blocked("r1", Some(100)));
         // 解除是一次性的：标记已消费，不会反复放行。
@@ -15818,13 +17089,13 @@ mod tests {
     fn confirmed_end_keeps_blocking_while_platform_says_offline() {
         let recorder = test_recorder("confirmed-offline");
         recorder.note_offline_stop("r1");
-        recorder.mark_ended("r1", Some(100));
+        recorder.mark_ended("r1");
         // 平台仍说离线（live_started 为空）：静默照旧，等真正开播再放行。
         assert!(recorder.auto_blocked("r1", None));
         let plain = test_recorder("mark-consumed");
         plain.note_offline_stop("r2");
-        plain.mark_ended("r2", Some(100));
-        plain.mark_ended("r3", Some(100));
+        plain.mark_ended("r2");
+        plain.mark_ended("r3");
         assert!(plain.auto_blocked("r3", Some(100)), "标记不能被别场消费");
     }
 
@@ -16096,14 +17367,8 @@ mod tests {
             .insert("r1".into(), (2, Instant::now()));
         // 三次续录重试后仍未确认下播：累计未确认失败并进入长冷却，但不写静默、不发通知。
         for expected in 1..=FAILED_STREAK_LIMIT {
-            let streak = rec.settle_room_final_state(
-                "r1",
-                "finished",
-                "stream_interrupted",
-                false,
-                false,
-                Some(100),
-            );
+            let streak =
+                rec.settle_room_final_state("r1", "finished", "stream_interrupted", false, false);
             assert_eq!(streak, expected);
             assert_eq!(
                 final_notice_kind("finished", "stream_interrupted", false, streak),
@@ -16122,8 +17387,7 @@ mod tests {
 
         // 确认下播才写静默、发 ended 通知，并清零失败计数与冷却。
         rec.note_offline_stop("r1");
-        let streak =
-            rec.settle_room_final_state("r1", "finished", "stream_ended", true, false, Some(100));
+        let streak = rec.settle_room_final_state("r1", "finished", "stream_ended", true, false);
         assert_eq!(streak, 0);
         assert_eq!(
             final_notice_kind("finished", "stream_ended", true, streak),
@@ -16139,8 +17403,7 @@ mod tests {
 
         // 历史遗留或误写的 finished/stream_ended（confirmed=false）同样不能算下播。
         let rec = test_recorder("f2-legacy-unconfirmed");
-        let streak =
-            rec.settle_room_final_state("r1", "finished", "stream_ended", false, false, Some(100));
+        let streak = rec.settle_room_final_state("r1", "finished", "stream_ended", false, false);
         assert_eq!(streak, 1);
         assert_eq!(
             final_notice_kind("finished", "stream_ended", false, streak),
@@ -16159,8 +17422,7 @@ mod tests {
                 .insert("r1".into(), (2, Instant::now()));
             assert_eq!(rec.note_hard_failure("r1"), 1);
             assert_eq!(rec.note_hard_failure("r1"), 2);
-            let streak =
-                rec.settle_room_final_state("r1", "finished", reason, false, true, Some(100));
+            let streak = rec.settle_room_final_state("r1", "finished", reason, false, true);
             assert_eq!(streak, 0);
             assert_eq!(final_notice_kind("finished", reason, false, streak), None);
             assert!(
@@ -16182,8 +17444,7 @@ mod tests {
         // 普通失败照常累计，并只在第 1 次与进入长冷却那一次提醒。
         let rec = test_recorder("f2-ordinary-fail");
         for (expected, notice) in [(1, Some("failed")), (2, None), (3, Some("failed"))] {
-            let streak =
-                rec.settle_room_final_state("r1", "failed", "error", false, false, Some(100));
+            let streak = rec.settle_room_final_state("r1", "failed", "error", false, false);
             assert_eq!(streak, expected);
             assert_eq!(final_notice_kind("failed", "error", false, streak), notice);
         }
@@ -16193,17 +17454,17 @@ mod tests {
         // 停止、退出、磁盘错误保持各自通知与静默语义。
         let rec = test_recorder("f2-other-outcomes");
         assert_eq!(
-            rec.settle_room_final_state("r1", "finished", "stopped", false, false, Some(100)),
+            rec.settle_room_final_state("r1", "finished", "stopped", false, false),
             0
         );
         assert_eq!(final_notice_kind("finished", "stopped", false, 0), None);
         assert_eq!(
-            rec.settle_room_final_state("r1", "aborted", "app_exit", true, false, Some(100)),
+            rec.settle_room_final_state("r1", "aborted", "app_exit", true, false),
             0
         );
         assert_eq!(final_notice_kind("aborted", "app_exit", true, 0), None);
         assert_eq!(
-            rec.settle_room_final_state("r1", "aborted", "disk_full", false, false, Some(100)),
+            rec.settle_room_final_state("r1", "aborted", "disk_full", false, false),
             0
         );
         assert_eq!(
@@ -16211,7 +17472,7 @@ mod tests {
             Some("disk_full")
         );
         assert_eq!(
-            rec.settle_room_final_state("r1", "aborted", "disk_lost", false, false, Some(100)),
+            rec.settle_room_final_state("r1", "aborted", "disk_lost", false, false),
             0
         );
         assert_eq!(
@@ -16247,17 +17508,23 @@ mod tests {
     }
 
     #[test]
-    fn finished_start_consumes_both_stop_markers() {
+    fn finished_start_consumes_pending_stop_and_keeps_old_cancel_epoch_stale() {
         let recorder = test_recorder("start-guard");
+        let old_epoch = recorder.start_epoch("r1");
         let guard = recorder.begin_start("r1");
         recorder.cancel_start("r1");
+        assert!(recorder.is_start_cancelled("r1", old_epoch));
+        let fresh_epoch = recorder.start_epoch("r1");
+        assert!(!recorder.is_start_cancelled("r1", fresh_epoch));
         recorder
             .pending_stop
             .lock()
             .unwrap()
             .insert("r1".into(), "stopped".into());
-        assert_eq!(guard.finish(), (true, Some("stopped".into())));
-        assert_eq!(recorder.begin_start("r1").finish(), (false, None));
+        assert_eq!(guard.finish(), Some("stopped".into()));
+        assert_eq!(recorder.begin_start("r1").finish(), None);
+        assert!(recorder.is_start_cancelled("r1", old_epoch));
+        assert!(!recorder.is_start_cancelled("r1", fresh_epoch));
     }
 
     #[test]
@@ -16362,7 +17629,9 @@ mod tests {
             timeline: None,
             splicing: None,
             split_plan: None,
+            suspected_overlap: false,
             fallback: None,
+            internal_summary: None,
         };
         write_manifest(&file, &manifest).expect("写清单");
         let read = read_manifest(&file).expect("读清单");
@@ -16523,7 +17792,9 @@ mod tests {
             timeline: None,
             splicing: None,
             split_plan: None,
+            suspected_overlap: false,
             fallback: None,
+            internal_summary: None,
         };
         write_manifest(&file, &manifest).expect("写清单");
         db.set_split_manifest("s1", Some(&file.display().to_string()))
@@ -16707,7 +17978,9 @@ mod tests {
             timeline: None,
             splicing: None,
             split_plan: None,
+            suspected_overlap: false,
             fallback: None,
+            internal_summary: None,
         };
         write_manifest(&file, &manifest).expect("写清单");
         db.set_split_manifest("s1", Some(&file.display().to_string()))
@@ -16771,7 +18044,9 @@ mod tests {
             timeline: None,
             splicing: None,
             split_plan: None,
+            suspected_overlap: false,
             fallback: None,
+            internal_summary: None,
         };
         write_manifest(&file, &manifest).unwrap();
         db.set_split_manifest("s1", Some(&file.display().to_string()))
@@ -16861,7 +18136,9 @@ mod tests {
             timeline: None,
             splicing: None,
             split_plan: None,
+            suspected_overlap: false,
             fallback: None,
+            internal_summary: None,
         };
         write_manifest(&file, &manifest).expect("写清单");
         db.set_split_manifest("s1", Some(&file.display().to_string()))
@@ -17033,7 +18310,9 @@ mod tests {
             timeline: None,
             splicing: None,
             split_plan: None,
+            suspected_overlap: false,
             fallback: None,
+            internal_summary: None,
         };
         write_manifest(&file, &manifest).expect("写清单");
         db.set_split_manifest("s1", Some(&file.display().to_string()))
@@ -17694,7 +18973,9 @@ mod tests {
             timeline: None,
             splicing: None,
             split_plan: None,
+            suspected_overlap: false,
             fallback: None,
+            internal_summary: None,
         };
         let tracks = slice_recording_tracks(&manifest).unwrap();
         assert_eq!(tracks[0].as_ref().map(|(_, c)| *c), Some(1));
@@ -17952,7 +19233,9 @@ mod tests {
                 timeline: None,
                 splicing: None,
                 split_plan: None,
+                suspected_overlap: false,
                 fallback: None,
+                internal_summary: None,
             };
             write_manifest(&file, &manifest).unwrap();
             db.set_split_manifest("s1", Some(&file.display().to_string()))
@@ -17977,23 +19260,25 @@ mod tests {
     #[test]
     fn auto_start_rejected_after_manual_stop_without_counting_failure() {
         let recorder = test_recorder("f63-2");
+        let rid = "f63-2-room";
+        crate::monitor::evidence::forget(rid);
         recorder
             .db
-            .exec_batch_for_test(
+            .exec_batch_for_test(&format!(
                 "INSERT INTO room(id,platform,room_key,canonical_url,title,host_name,auto_record,started_at,created_at,updated_at)
-                 VALUES('r1','bilibili','1','fixture','标题','主播',1,100,1,1);",
-            )
+                 VALUES('{rid}','bilibili','{rid}','fixture','标题','主播',1,100,1,1);"
+            ))
             .unwrap();
-        let room = recorder.db.get_room("r1").unwrap().unwrap();
+        let room = recorder.db.get_room(rid).unwrap().unwrap();
         assert_eq!(room.started_at, Some(100));
 
         // 模拟 stop(..., "stopped") 在 start_inner 的 begin_start 之前落入：
         // 只写 suppressed，还没登记 starting/active。
-        recorder.record_manual_stop("r1", room.started_at);
-        assert!(recorder.auto_suppressed("r1", Some(100)));
+        recorder.record_manual_stop(rid);
+        assert!(recorder.auto_suppressed(rid));
 
         let err = recorder
-            .reject_suppressed_auto_start("r1", room.started_at, true)
+            .reject_suppressed_auto_start(rid, true)
             .expect_err("自动开录必须被手动停录标记拦截");
         assert_eq!(err.localized_message_for(false), "本场已手动停止录制");
         assert!(auto_start_stopped(&err));
@@ -18002,36 +19287,47 @@ mod tests {
             "用户手动停录不能计入连续开录失败"
         );
         assert!(
-            recorder.auto_suppressed("r1", Some(100)),
+            recorder.auto_suppressed(rid),
             "拒绝自动开录后必须保留 suppressed"
         );
-        assert!(!recorder.is_recording("r1"));
-        assert!(!recorder.in_start_cooldown("r1"));
+        assert!(!recorder.is_recording(rid));
+        assert!(!recorder.in_start_cooldown(rid));
 
         // begin_start 之后、拉起 ffmpeg 之前的复查同样拦住，并清掉在途标记。
         {
-            let _slot = recorder.begin_start("r1");
+            let _slot = recorder.begin_start(rid);
             let err = recorder
-                .reject_suppressed_auto_start("r1", room.started_at, true)
+                .reject_suppressed_auto_start(rid, true)
                 .expect_err("begin_start 之后仍须拦住");
             assert!(!start_failure_is_counted(&err));
-            assert!(recorder.auto_suppressed("r1", Some(100)));
+            assert!(recorder.auto_suppressed(rid));
         }
         assert!(recorder.starting_rooms().is_empty());
         assert!(recorder.pending_stop.lock().unwrap().is_empty());
-        assert!(!recorder.is_recording("r1"));
+        assert!(!recorder.is_recording(rid));
 
-        // 新场次（开播时间变化）放行。
-        assert!(recorder
-            .reject_suppressed_auto_start("r1", Some(200), true)
-            .is_ok());
+        // 仅展示开播时间变化不能放行，必须有真实场次证据确认换场。
+        assert!(recorder.reject_suppressed_auto_start(rid, true).is_err());
+        crate::monitor::evidence::seed_scene(rid, "bilibili", Some(100), None, Some("旧标题"));
+        assert_eq!(
+            crate::monitor::evidence::observe_parts(rid, 1, true, Some(200)),
+            crate::monitor::evidence::Verdict::Live
+        );
+        let conf = crate::monitor::evidence::confirm_scene(
+            rid,
+            "bilibili",
+            Some(200),
+            None,
+            Some("新标题"),
+        );
+        assert!(conf.new_scene);
+        assert!(recorder.reject_suppressed_auto_start(rid, true).is_ok());
 
         // 手动开录（recheck = false）不受上一场停录标记阻拦。
-        recorder.record_manual_stop("r1", Some(100));
-        assert!(recorder
-            .reject_suppressed_auto_start("r1", Some(100), false)
-            .is_ok());
-        assert!(recorder.auto_suppressed("r1", Some(100)));
+        recorder.record_manual_stop(rid);
+        assert!(recorder.reject_suppressed_auto_start(rid, false).is_ok());
+        assert!(recorder.auto_suppressed(rid));
+        crate::monitor::evidence::forget(rid);
     }
 
     #[test]
@@ -18039,6 +19335,61 @@ mod tests {
         let cancelled = AppError::User("自动录制已关闭".into());
         assert!(auto_start_stopped(&cancelled));
         assert!(!start_failure_is_counted(&cancelled));
+    }
+
+    #[test]
+    fn reenable_does_not_revive_an_old_auto_start_epoch() {
+        let recorder = test_recorder("auto-off-reenable");
+        let old_epoch = recorder.start_epoch("r1");
+        recorder.cancel_auto_start("r1");
+        // 恢复自动录制只清理停录抑制/结束静默，不回退取消代次。
+        recorder.resume_auto("r1");
+        assert!(recorder.auto_start_cancelled("r1", Some(old_epoch)));
+        let fresh_epoch = recorder.start_epoch("r1");
+        assert_eq!(fresh_epoch, old_epoch.wrapping_add(1));
+        assert!(!recorder.auto_start_cancelled("r1", Some(fresh_epoch)));
+        assert!(
+            !recorder.auto_start_cancelled("r1", None),
+            "手动开录不读取自动开录取消代次"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_auto_start_keeps_active_and_manual_inflight_recordings() {
+        let recorder = test_recorder("auto-off-active");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.flv");
+        recorder.inner.lock().unwrap().insert(
+            "r1".into(),
+            test_active("r1", "s1", &path, dummy_child(), "标题"),
+        );
+        let old_epoch = recorder.start_epoch("r1");
+        recorder.cancel_auto_start("r1");
+        assert!(recorder.auto_start_cancelled("r1", Some(old_epoch)));
+        // 关闭自动录制不停止已开始录像、不写手动停录抑制、不留停录请求。
+        assert!(recorder.is_recording("r1"));
+        assert!(!recorder.stopping("r1"));
+        assert_eq!(recorder.stop_reason("r1").as_deref(), None);
+        assert!(!recorder.auto_suppressed("r1"));
+        assert!(recorder.pending_stop.lock().unwrap().is_empty());
+
+        // 手动开录在途没有自动代次：关闭自动录制不挂起它，也不留下取消/停录标记。
+        let manual_guard = recorder.begin_start("manual");
+        recorder.cancel_auto_start("manual");
+        assert!(!recorder.auto_start_cancelled("manual", None));
+        assert!(recorder
+            .starting_rooms()
+            .iter()
+            .any(|id| id.as_str() == "manual"));
+        assert!(recorder.pending_stop.lock().unwrap().is_empty());
+        drop(manual_guard);
+        assert!(recorder.starting_rooms().is_empty());
+
+        let mut active = recorder.inner.lock().unwrap().remove("r1").unwrap();
+        if let Some(child) = active.child.as_mut() {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
     }
 
     #[test]
@@ -18076,12 +19427,12 @@ mod tests {
                 .suppressed
                 .lock()
                 .unwrap()
-                .insert(room.to_string(), Some(100));
+                .insert(room.to_string(), 0);
             recorder
                 .ended
                 .lock()
                 .unwrap()
-                .insert(room.to_string(), (now, Some(100), false));
+                .insert(room.to_string(), (now, 0, false));
             recorder
                 .offline_stops
                 .lock()
@@ -18103,10 +19454,10 @@ mod tests {
                 .unwrap()
                 .insert(room.to_string(), (1, now));
             recorder
-                .start_cancelled
+                .start_epochs
                 .lock()
                 .unwrap()
-                .insert(room.to_string());
+                .insert(room.to_string(), 1);
             recorder
                 .pending_stop
                 .lock()
@@ -18134,7 +19485,7 @@ mod tests {
                 || recorder.offline_seen.lock().unwrap().contains(room)
                 || recorder.hard_failures.lock().unwrap().contains_key(room)
                 || recorder.start_failures.lock().unwrap().contains_key(room)
-                || recorder.start_cancelled.lock().unwrap().contains(room)
+                || recorder.start_epochs.lock().unwrap().contains_key(room)
                 || recorder.pending_stop.lock().unwrap().contains_key(room)
                 || recorder.upgrading_rooms.lock().unwrap().contains(room)
                 || recorder.start_locks.lock().unwrap().contains_key(room)
@@ -18163,7 +19514,7 @@ mod tests {
                 && !recorder.offline_seen.lock().unwrap().contains("r1")
                 && !recorder.hard_failures.lock().unwrap().contains_key("r1")
                 && !recorder.start_failures.lock().unwrap().contains_key("r1")
-                && !recorder.start_cancelled.lock().unwrap().contains("r1")
+                && !recorder.start_epochs.lock().unwrap().contains_key("r1")
                 && !recorder.pending_stop.lock().unwrap().contains_key("r1")
                 && !recorder.upgrading_rooms.lock().unwrap().contains("r1"),
             "非锁状态必须清干净"
@@ -18210,7 +19561,7 @@ mod tests {
             .suppressed
             .lock()
             .unwrap()
-            .insert("rm".to_string(), Some(1));
+            .insert("rm".to_string(), 0);
         recorder
             .start_failures
             .lock()
@@ -20585,6 +21936,130 @@ mod tests {
         rec.purge_room_state("r2");
         assert_eq!(rec.rolling_restart_count("r2", 10), 0);
     }
+
+    #[test]
+    fn automatic_start_gate_rejects_old_db_title_but_manual_is_not_blocked() {
+        let rec = test_recorder("auto-title-gate");
+        let id = "auto-title-gate-room";
+        crate::monitor::evidence::forget(id);
+        rec.db
+            .exec_batch_for_test(&format!(
+                "INSERT INTO room(id,platform,room_key,canonical_url,title,host_name,is_live,started_at,\
+                 auto_record,monitor_paused,title_include,created_at,updated_at) \
+                 VALUES('{id}','bilibili','1','https://live.bilibili.com/1','决赛','主播',1,100,1,0,'决赛',1,1);"
+            ))
+            .unwrap();
+        let gate = rec.room_start_gate(id);
+        let generation = gate.removed_generation.load(Ordering::SeqCst);
+        let err = rec
+            .check_room_start_with_title(id, &gate, generation, true, None)
+            .expect_err("自动入口不能用库中旧标题通过包含词");
+        assert!(matches!(
+            err,
+            AppError::StartDeferred(ref message) if message == "等待确认本场标题"
+        ));
+        assert!(!start_failure_is_counted(&err));
+        // 有包含词时即使补查已结束仍缺标题也必须等待本场可信标题。
+        let permit = crate::monitor::evidence::begin_title_refetch(id).expect("首次补查");
+        assert!(crate::monitor::evidence::complete_title_refetch(id, permit));
+        assert!(matches!(
+            rec.check_room_start_with_title(id, &gate, generation, true, None),
+            Err(AppError::StartDeferred(ref message)) if message == "等待确认本场标题"
+        ));
+        // 手动开录不受标题门禁影响，也不能把库中旧标题当作本场标题。
+        let manual = rec
+            .check_room_start_with_title(id, &gate, generation, false, None)
+            .expect("手动开录允许");
+        assert!(manual.title.is_empty(), "手动开录不能回退使用库中旧标题");
+        crate::monitor::evidence::forget(id);
+
+        // 仅排除“重播”：库中旧标题“决赛”不命中排除词，也不能凭旧标题提前放行；
+        // 补查结束仍无标题后才允许尝试自动开录。
+        rec.db
+            .exec_batch_for_test(&format!(
+                "UPDATE room SET title_include=NULL,title_exclude='重播' WHERE id='{id}';"
+            ))
+            .unwrap();
+        let err = rec
+            .check_room_start_with_title(id, &gate, generation, true, None)
+            .expect_err("仅排除且补查未完成不得凭旧库标题开录");
+        assert!(matches!(
+            err,
+            AppError::StartDeferred(ref message) if message == "等待确认本场标题"
+        ));
+        let permit = crate::monitor::evidence::begin_title_refetch(id).expect("首次补查");
+        assert!(crate::monitor::evidence::title_refetch_in_flight(id));
+        assert!(matches!(
+            rec.check_room_start_with_title(id, &gate, generation, true, None),
+            Err(AppError::StartDeferred(ref message)) if message == "等待确认本场标题"
+        ));
+        assert!(crate::monitor::evidence::complete_title_refetch(id, permit));
+        let allowed = rec
+            .check_room_start_with_title(id, &gate, generation, true, None)
+            .expect("仅排除且补查已结束，缺标题允许尝试自动开录");
+        assert!(allowed.title.is_empty(), "旧库标题不能成为本场可信标题");
+        let excluded = rec
+            .check_room_start_with_title(id, &gate, generation, true, Some("决赛重播"))
+            .expect_err("排除词命中不得开录");
+        assert!(matches!(
+            excluded,
+            AppError::User(ref message) if message == "直播标题不符合自动录制规则"
+        ));
+        assert!(!start_failure_is_counted(&excluded));
+        assert!(rec
+            .check_room_start_with_title(id, &gate, generation, true, Some("决赛"))
+            .is_ok());
+        crate::monitor::evidence::forget(id);
+    }
+
+    #[test]
+    fn auto_start_guard_rejects_scene_switch_or_pending_scene_during_async_start() {
+        let rec = test_recorder("auto-guard");
+        let id = "auto-guard-room";
+        crate::monitor::evidence::forget(id);
+        rec.db
+            .exec_batch_for_test(&format!(
+                "INSERT INTO room(id,platform,room_key,canonical_url,title,host_name,is_live,started_at,\
+                 auto_record,monitor_paused,created_at,updated_at) \
+                 VALUES('{id}','bilibili','1','https://live.bilibili.com/1','旧标题','主播',1,100,1,0,1,1);"
+            ))
+            .unwrap();
+        let guard = AutoStartGuard {
+            room_epoch: crate::monitor::room_epoch(id),
+            scene_generation: 0,
+        };
+        assert!(rec.check_auto_start_guard(id, Some(&guard)).is_ok());
+        crate::monitor::evidence::seed_scene(id, "bilibili", Some(100), None, Some("旧标题"));
+        assert_eq!(
+            crate::monitor::evidence::observe_parts(id, 1, true, Some(200)),
+            crate::monitor::evidence::Verdict::Live
+        );
+        assert!(crate::monitor::evidence::has_pending_scene(id));
+        let err = rec
+            .check_auto_start_guard(id, Some(&guard))
+            .expect_err("异步取流期间出现新场待核实应停止旧场开录");
+        assert!(matches!(
+            err,
+            AppError::User(ref message) if message == "开录场次已变更"
+        ));
+        assert!(auto_start_stopped(&err));
+        assert!(!start_failure_is_counted(&err));
+        let conf = crate::monitor::evidence::confirm_scene(
+            id,
+            "bilibili",
+            Some(200),
+            None,
+            Some("新场标题"),
+        );
+        assert!(conf.new_scene);
+        assert!(rec.check_auto_start_guard(id, Some(&guard)).is_err());
+        let fresh_guard = AutoStartGuard {
+            room_epoch: crate::monitor::room_epoch(id),
+            scene_generation: crate::monitor::evidence::scene_generation(id),
+        };
+        assert!(rec.check_auto_start_guard(id, Some(&fresh_guard)).is_ok());
+        crate::monitor::evidence::forget(id);
+    }
 }
 
 #[cfg(test)]
@@ -20808,7 +22283,9 @@ mod gap_tests {
             }),
             splicing: None,
             split_plan: None,
+            suspected_overlap: false,
             fallback: None,
+            internal_summary: None,
         };
         (manifest, source)
     }
@@ -20939,7 +22416,9 @@ mod gap_tests {
             }),
             splicing: None,
             split_plan: None,
+            suspected_overlap: false,
             fallback: None,
+            internal_summary: None,
         };
         write_manifest(&file, &manifest).unwrap();
         db.set_split_manifest("s1", file.to_str()).unwrap();

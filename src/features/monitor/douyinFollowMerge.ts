@@ -33,6 +33,14 @@ export function mergeDouyinFollow(
   }
 
   if (incomingLive) {
+    // 不把上次直播的标题和时间带进另一间房或新场。时间与来源必须成对保留。
+    const sameRoom = existingLive && existing.webRid === incoming.webRid &&
+      !(existing.internalRoomId && incoming.internalRoomId && existing.internalRoomId !== incoming.internalRoomId);
+    const laterStart = existing.startedAtSource === "start_time" && incoming.startedAtSource === "start_time" &&
+      existing.startedAt != null && incoming.startedAt != null && incoming.startedAt > existing.startedAt;
+    const sameScene = sameRoom && !laterStart;
+    const keepStart = sameScene && (incoming.startedAt == null ||
+      (existing.startedAtSource === "start_time" && incoming.startedAtSource !== "start_time"));
     return {
       ...existing,
       ...incoming,
@@ -40,10 +48,11 @@ export function mergeDouyinFollow(
       avatarUrl: hasText(incoming.avatarUrl) ? incoming.avatarUrl : existing.avatarUrl,
       uname: hasText(incoming.uname) ? incoming.uname : existing.uname,
       internalRoomId: incoming.internalRoomId ?? existing.internalRoomId,
-      title: hasText(incoming.title) ? incoming.title : existing.title,
+      title: hasText(incoming.title) ? incoming.title : sameScene ? existing.title : "",
       coverUrl: incoming.coverUrl ?? existing.coverUrl,
       online: incoming.online ?? existing.online,
-      startedAt: incoming.startedAt ?? existing.startedAt,
+      startedAt: keepStart ? existing.startedAt : incoming.startedAt,
+      startedAtSource: keepStart ? existing.startedAtSource : incoming.startedAtSource,
       inPool: incoming.inPool,
       promotedRoomId: incoming.promotedRoomId,
     };
@@ -61,6 +70,7 @@ export function mergeDouyinFollow(
     areaName: incoming.areaName ?? existing.areaName,
     online: incoming.online ?? existing.online,
     startedAt: incoming.startedAt ?? existing.startedAt,
+    startedAtSource: incoming.startedAt == null ? existing.startedAtSource : incoming.startedAtSource,
     inPool: incoming.inPool,
     promotedRoomId: incoming.promotedRoomId,
   };

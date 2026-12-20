@@ -1268,3 +1268,253 @@ async fn ordinary_checks_unconfirmed_media_and_stop_never_open_scene_wait() {
         assert_eq!(rec.stop_reason("r1").as_deref(), Some("user"));
     }
 }
+
+fn late_overlap_cut() -> overlap::Cut {
+    overlap::Cut {
+        old_part: 0,
+        new_part: 1,
+        keep_video: 120,
+        keep_audio: 150,
+        audio_shift_us: 0,
+        video_offset_us: 0,
+        overlap_ms: 1_300,
+    }
+}
+
+/// 实时查重返回未确定：新进程已经按回退口径写入时间轴，等待封口复核。
+async fn unverified_overlap_active(
+    platform: &str,
+    source: &Path,
+    wall: i64,
+    anchor: Instant,
+) -> Active {
+    let mut active = idle_active(platform, source).await;
+    active.first_part = 1;
+    active.process_media = true;
+    active.confirmed_media = true;
+    active.timeline.set_session("s-late");
+    active.timeline.update(
+        source,
+        wall,
+        0,
+        &Progress::fixed_at(100_000, Some(anchor), wall, wall + 100_000),
+    );
+    active.timeline.gap(source);
+    active.timeline.update(
+        source,
+        wall,
+        1,
+        &Progress::fixed_at(30_000, Some(anchor), wall + 103_000, wall + 133_000),
+    );
+    active.recording.media_duration_ms = Some(active.timeline.duration_ms());
+    let mut tracker = boundary::Tracker::new(source.to_path_buf(), vec![0], 1);
+    tracker.inject_for_test(overlap::Decision::Unknown, false);
+    tracker.observe(
+        timeline::ProgressSnapshot::default(),
+        1,
+        0,
+        1,
+        false,
+        anchor,
+        wall + 133_000,
+    );
+    assert_eq!(tracker.phase_code(), "unverified");
+    active.boundary = Some(tracker);
+    active.boundary_seam = Some(BoundarySeam {
+        new_part: 1,
+        old_parts: vec![0],
+        reason: Some(overlap::reasons::OFFSET_OR_AMBIGUOUS),
+    });
+    active
+}
+
+#[tokio::test]
+async fn unverified_boundary_recheck_applies_confirmed_partial_for_all_platforms() {
+    let wall = 1_700_000_000_000_i64;
+    for platform in PLATFORMS {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("live.flv");
+        let anchor = Instant::now();
+        let mut active = unverified_overlap_active(platform, &source, wall, anchor).await;
+        let seams = pending_boundary_seams(&active);
+        assert_eq!(seams.len(), 1, "{platform}");
+        assert_eq!(seams[0].new_part, 1);
+        assert_eq!(seams[0].old_parts, vec![0]);
+        let cut = late_overlap_cut();
+        active
+            .boundary_recheck_override
+            .push_back((1, Ok(overlap::Decision::Partial(cut.clone()))));
+        let report = recheck_unverified_boundaries(&mut active, &source).await;
+        assert_eq!(
+            report,
+            BoundaryRecheckReport {
+                resolved: 1,
+                unresolved: 0,
+                cuts_applied: 1,
+            },
+            "{platform}"
+        );
+        assert!(!report.suspected());
+        assert_eq!(active.cuts, vec![cut.clone()]);
+        assert_eq!(active.timeline.cuts(), std::slice::from_ref(&cut));
+        assert_eq!(active.timeline.duration_ms(), 128_700);
+        assert_eq!(active.recording.media_duration_ms, Some(128_700));
+        assert!(active.timeline.has_splicing());
+        assert_eq!(
+            active.timeline.raw_restored().unwrap().duration_ms(),
+            130_000,
+            "{platform} 必须保留未裁剪原片时间轴供失败回退"
+        );
+        stop_test_active(&mut active).await;
+    }
+}
+
+#[tokio::test]
+async fn closed_recheck_fresh_does_not_warn_but_unconfirmed_keeps_original() {
+    let wall = 1_700_000_000_000_i64;
+    for platform in PLATFORMS {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("live.flv");
+        let anchor = Instant::now();
+        let mut active = unverified_overlap_active(platform, &source, wall, anchor).await;
+        let before = active.timeline.mapping_sha256();
+        active
+            .boundary_recheck_override
+            .push_back((1, Ok(overlap::Decision::Fresh)));
+        let report = recheck_unverified_boundaries(&mut active, &source).await;
+        assert_eq!(
+            report,
+            BoundaryRecheckReport {
+                resolved: 1,
+                unresolved: 0,
+                cuts_applied: 0,
+            },
+            "{platform}"
+        );
+        assert!(!report.suspected(), "{platform} 正常无重叠不得误告");
+        assert!(active.cuts.is_empty());
+        assert!(!active.timeline.has_splicing());
+        assert_eq!(active.timeline.duration_ms(), 130_000);
+        assert_eq!(active.timeline.mapping_sha256(), before);
+        stop_test_active(&mut active).await;
+    }
+}
+
+#[tokio::test]
+async fn boundary_recheck_failure_protects_original_and_requests_duplicate_notice() {
+    let wall = 1_700_000_000_000_i64;
+    let valid = late_overlap_cut();
+    let mut bad_old = valid.clone();
+    bad_old.old_part = 9;
+    let mut bad_new = valid.clone();
+    bad_new.new_part = 2;
+    let mut bad_negative = valid.clone();
+    bad_negative.overlap_ms = -1;
+    let mut bad_cover = valid.clone();
+    bad_cover.overlap_ms = 30_000;
+    let cases: Vec<(&str, Result<overlap::Decision, &'static str>)> = vec![
+        ("unknown", Ok(overlap::Decision::Unknown)),
+        ("pending", Ok(overlap::Decision::Pending)),
+        ("duplicate", Ok(overlap::Decision::Duplicate)),
+        ("timeout", Err("recheck_timeout")),
+        ("bad_old", Ok(overlap::Decision::Partial(bad_old))),
+        ("bad_new", Ok(overlap::Decision::Partial(bad_new))),
+        (
+            "negative_overlap",
+            Ok(overlap::Decision::Partial(bad_negative)),
+        ),
+        (
+            "overlap_covers_run",
+            Ok(overlap::Decision::Partial(bad_cover)),
+        ),
+    ];
+    for (name, injected) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("live.flv");
+        let anchor = Instant::now();
+        let mut active = unverified_overlap_active("huya", &source, wall, anchor).await;
+        let before_mapping = active.timeline.mapping_sha256();
+        let before_runs = active.timeline.runs().to_vec();
+        active.boundary_recheck_override.push_back((1, injected));
+        let report = recheck_unverified_boundaries(&mut active, &source).await;
+        assert_eq!(
+            report,
+            BoundaryRecheckReport {
+                resolved: 0,
+                unresolved: 1,
+                cuts_applied: 0,
+            },
+            "{name}"
+        );
+        assert!(report.suspected(), "{name} 未确认必须提示可能重复");
+        assert!(active.cuts.is_empty(), "{name}");
+        assert!(active.timeline.cuts().is_empty(), "{name}");
+        assert!(!active.timeline.has_splicing(), "{name}");
+        assert_eq!(active.timeline.duration_ms(), 130_000, "{name}");
+        assert_eq!(active.timeline.mapping_sha256(), before_mapping, "{name}");
+        assert_eq!(active.timeline.runs(), before_runs.as_slice(), "{name}");
+        assert!(active.timeline.raw_restored().is_none(), "{name}");
+        assert_eq!(active.recording.media_duration_ms, Some(130_000), "{name}");
+        stop_test_active(&mut active).await;
+    }
+
+    // 旧尾清单缺失时不能凭空复核，也不调用探测工具，直接保留原片并提示。
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("live.flv");
+    let anchor = Instant::now();
+    let mut active = unverified_overlap_active("huya", &source, wall, anchor).await;
+    active.boundary_seam.as_mut().unwrap().old_parts.clear();
+    let before = active.timeline.mapping_sha256();
+    let report = recheck_unverified_boundaries(&mut active, &source).await;
+    assert!(report.suspected());
+    assert_eq!(report.unresolved, 1);
+    assert!(active.cuts.is_empty());
+    assert_eq!(active.timeline.mapping_sha256(), before);
+    stop_test_active(&mut active).await;
+}
+
+#[tokio::test]
+async fn new_respawn_archives_previous_unverified_seam_for_final_recheck() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("live.flv");
+    let wall = 1_700_000_000_000_i64;
+    let anchor = Instant::now();
+    let rec = test_recorder("archive-unverified-seam");
+    let mut active = unverified_overlap_active("huya", &source, wall, anchor).await;
+    let old_parts = [0u32, 1];
+    let req = RespawnSpawn {
+        check_boundary: true,
+        old_parts: &old_parts,
+        start_number: 2,
+        ..respawn_req(&source, 10_000, "原画", "线路2", false, 10_000)
+    };
+    rec.install_respawn_child(
+        &mut active,
+        dummy_child(),
+        Arc::new(Mutex::new(VecDeque::new())),
+        Progress::default(),
+        &req,
+        0,
+        Instant::now(),
+    );
+    assert_eq!(active.pending_boundary_rechecks.len(), 1);
+    assert_eq!(active.pending_boundary_rechecks[0].new_part, 1);
+    assert_eq!(active.boundary_seam.as_ref().unwrap().new_part, 2);
+    assert_eq!(active.boundary_seam.as_ref().unwrap().old_parts, vec![0, 1]);
+    let seams = pending_boundary_seams(&active);
+    // 新进程尚未写出结论（pending）也保留待封口复核，但旧接缝不能被覆盖丢失。
+    assert_eq!(
+        seams.iter().map(|seam| seam.new_part).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    stop_test_active(&mut active).await;
+}
+
+#[test]
+fn suspected_overlap_reuses_existing_task_center_duplicate_notice() {
+    assert!(
+        finalize_notice_message(FinalizeNoticeKind::FallbackSuccess, true, None)
+            .contains("可能出现重复")
+    );
+    assert!(is_false(&false) && !is_false(&true));
+}

@@ -21,6 +21,38 @@ pub(crate) enum Verdict {
     Stale,
 }
 
+/// 当前场次标题主动补查进度：未查 / 正在查 / 已结束（可据缺失标题放行）/
+/// 已发起但无结论（访问受限、取消、过期或写库失败），未结束时不得把缺失当已确认空。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum TitleRefetchPhase {
+    #[default]
+    Unchecked,
+    InFlight {
+        generation: u64,
+        request: u64,
+    },
+    Completed {
+        generation: u64,
+    },
+    Blocked {
+        generation: u64,
+    },
+}
+
+/// 一次已占用的标题补查凭据；旧场或已被更新的明确空值取代时不再生效。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TitleRefetchPermit {
+    generation: u64,
+    request: u64,
+    epoch: u64,
+}
+
+impl TitleRefetchPermit {
+    pub(crate) fn generation(self) -> u64 {
+        self.generation
+    }
+}
+
 #[derive(Default)]
 struct RoomEvidence {
     last_obs: u64,
@@ -47,6 +79,11 @@ struct RoomEvidence {
     pending_title: Option<String>,
     /// 已提交确认下播后再次有效在播：无需开播时间也构成新场。
     pending_after_offline: bool,
+    /// 当前场次标题补查进度；确认换场后随新代次清空。
+    title_refetch: TitleRefetchPhase,
+    title_refetch_seq: u64,
+    /// 待确认新场的最新单房响应已明确查空（随确认带入新场）。
+    pending_explicit_empty: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,6 +111,32 @@ fn lock() -> std::sync::MutexGuard<'static, Hub> {
     hub()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn mark_title_refetch_completed(entry: &mut RoomEvidence) {
+    let generation = entry.scene_generation;
+    entry.title_refetch = TitleRefetchPhase::Completed { generation };
+}
+
+/// 同一已确认场次又收到新鲜的正常在播观测：明确单房查空直接算结束；
+/// 之前因访问受限/取消终结的补查在新的可达观测出现后可按最新结果重判。
+fn mark_title_refetch_live_observation(
+    entry: &mut RoomEvidence,
+    has_title: bool,
+    explicit_empty_title: bool,
+) {
+    if has_title {
+        return;
+    }
+    if explicit_empty_title
+        || matches!(
+            entry.title_refetch,
+            TitleRefetchPhase::Blocked { generation }
+                if generation == entry.scene_generation
+        )
+    {
+        mark_title_refetch_completed(entry);
+    }
 }
 
 /// 房间移除或重加时清空证据，旧任务/旧回包不能接续新房间。
@@ -143,6 +206,7 @@ pub(crate) fn observe_capture(
         return Verdict::Stale;
     }
     let title = crate::scene::usable_title(info);
+    let explicit_empty = info.is_live && crate::scene::explicit_empty_title(info);
     observe_full(
         &room.id,
         Some(room.platform.as_str()),
@@ -151,6 +215,7 @@ pub(crate) fn observe_capture(
         info.started_at,
         crate::platform::douyin::start_source_of(&info.extra),
         title.as_deref(),
+        explicit_empty,
         crate::scene::started_at_from_response(info),
         capturing,
     )
@@ -163,7 +228,7 @@ pub(crate) fn observe_parts(
     started_at: Option<i64>,
 ) -> Verdict {
     observe_full(
-        room_id, None, obs_id, is_live, started_at, None, None, true, false,
+        room_id, None, obs_id, is_live, started_at, None, None, false, true, false,
     )
 }
 
@@ -183,6 +248,7 @@ fn observe_with_source(
         started_at,
         started_source,
         None,
+        false,
         true,
         false,
     )
@@ -226,6 +292,7 @@ fn observe_full(
     started_at: Option<i64>,
     started_source: Option<&'static str>,
     title: Option<&str>,
+    explicit_empty_title: bool,
     start_from_response: bool,
     capturing: bool,
 ) -> Verdict {
@@ -280,6 +347,7 @@ fn observe_full(
             entry.pending_start = reliable;
             entry.pending_source = reliable.and(started_source);
             entry.pending_title = title.map(str::to_string);
+            entry.pending_explicit_empty = explicit_empty_title && title.is_none();
             return Verdict::Live;
         }
         if entry.pending_after_offline {
@@ -287,8 +355,11 @@ fn observe_full(
                 entry.pending_start = reliable;
                 entry.pending_source = started_source;
             }
-            if title.is_some() {
-                entry.pending_title = title.map(str::to_string);
+            if let Some(title) = title {
+                entry.pending_title = Some(title.to_owned());
+                entry.pending_explicit_empty = false;
+            } else if explicit_empty_title {
+                entry.pending_explicit_empty = true;
             }
             return Verdict::Live;
         }
@@ -297,12 +368,16 @@ fn observe_full(
                 // 只保留一个待核实信号。重复回包缺标题时保留本场已核实的标题。
                 if entry.pending_start != Some(new) {
                     entry.pending_title = None;
+                    entry.pending_explicit_empty = false;
                 }
                 entry.pending_start = Some(new);
                 entry.pending_during_capture = capturing;
                 entry.pending_source = started_source;
                 if let Some(title) = title {
                     entry.pending_title = Some(title.to_owned());
+                    entry.pending_explicit_empty = false;
+                } else if explicit_empty_title {
+                    entry.pending_explicit_empty = true;
                 }
             }
             Some(new) => {
@@ -310,6 +385,7 @@ fn observe_full(
                 entry.pending_start = None;
                 entry.pending_source = None;
                 entry.pending_title = None;
+                entry.pending_explicit_empty = false;
                 entry.scene_initialized = true;
                 entry.committed_start = Some(new);
                 if started_source.is_some() {
@@ -318,18 +394,27 @@ fn observe_full(
                 if let Some(title) = title {
                     entry.committed_title = Some(title.to_owned());
                 }
+                mark_title_refetch_live_observation(entry, title.is_some(), explicit_empty_title);
             }
             None => {
                 if entry.pending_start.is_some() {
                     // 单查缺时间不能否定仍有效的同房新场证据；有效标题可补入待确认场次。
-                    if title.is_some() {
-                        entry.pending_title = title.map(str::to_string);
+                    if let Some(title) = title {
+                        entry.pending_title = Some(title.to_owned());
+                        entry.pending_explicit_empty = false;
+                    } else if explicit_empty_title {
+                        entry.pending_explicit_empty = true;
                     }
                 } else {
                     entry.scene_initialized = true;
                     if let Some(title) = title {
                         entry.committed_title = Some(title.to_string());
                     }
+                    mark_title_refetch_live_observation(
+                        entry,
+                        title.is_some(),
+                        explicit_empty_title,
+                    );
                 }
             }
         }
@@ -408,6 +493,7 @@ pub(crate) fn dismiss_unverified_signal(room_id: &str) {
         entry.pending_start = None;
         entry.pending_title = None;
         entry.pending_source = None;
+        entry.pending_explicit_empty = false;
         entry.pending_during_capture = false;
     }
 }
@@ -417,6 +503,19 @@ pub(crate) fn has_pending_scene(room_id: &str) -> bool {
         .rooms
         .get(room_id)
         .is_some_and(|entry| entry.pending_start.is_some() || entry.pending_after_offline)
+}
+
+/// 补查普通失败后是否仍可沿用原在播判断：未确认离线、无待复核离线/待确认新场。
+/// 没有任何证据记录时（直接命令入口）保留既有调用语义，由调用方保证在播。
+pub(crate) fn live_judgment_usable(room_id: &str) -> bool {
+    lock().rooms.get(room_id).is_none_or(|entry| {
+        !entry.ended
+            && entry.last_live != Some(false)
+            && entry.offline_count == 0
+            && entry.ready_token == 0
+            && entry.pending_start.is_none()
+            && !entry.pending_after_offline
+    })
 }
 
 pub(crate) fn scene_generation(room_id: &str) -> u64 {
@@ -435,6 +534,145 @@ pub(crate) fn committed_title_state(room_id: &str) -> Option<Option<String>> {
         .then(|| entry.committed_title.clone())
 }
 
+/// 已确认场次可用的可信标题；未初始化或本场尚无有效响应标题时返回 None。
+pub(crate) fn committed_title(room_id: &str) -> Option<String> {
+    committed_title_state(room_id).flatten()
+}
+
+/// 为当前场次开始唯一一次标题主动补查；已占用（在途/已结束/受限）时返回 None。
+/// 无请求发出前不得调用；凭据把结束作用域限定在本场本次。
+pub(crate) fn begin_title_refetch(room_id: &str) -> Option<TitleRefetchPermit> {
+    let mut guard = lock();
+    let epoch = guard.epochs.get(room_id).copied().unwrap_or(0);
+    let entry = guard.rooms.entry(room_id.to_string()).or_default();
+    let generation = entry.scene_generation;
+    let claimed = match entry.title_refetch {
+        TitleRefetchPhase::Unchecked => false,
+        TitleRefetchPhase::InFlight { generation: g, .. }
+        | TitleRefetchPhase::Completed { generation: g }
+        | TitleRefetchPhase::Blocked { generation: g } => g == generation,
+    };
+    if claimed {
+        return None;
+    }
+    entry.title_refetch_seq = entry.title_refetch_seq.wrapping_add(1).max(1);
+    let request = entry.title_refetch_seq;
+    entry.title_refetch = TitleRefetchPhase::InFlight {
+        generation,
+        request,
+    };
+    Some(TitleRefetchPermit {
+        epoch,
+        generation,
+        request,
+    })
+}
+
+/// 兼容旧调用：占用当前场次的一次标题补查名额。
+#[cfg(test)]
+pub(crate) fn claim_title_refetch(room_id: &str) -> bool {
+    begin_title_refetch(room_id).is_some()
+}
+
+/// 补查完成：返回有效标题、仍缺标题（含明确单查空）或普通失败均可放行缺失判断。
+/// 只结束凭据所属的那一次在途请求；换场/过期/已由明确单查空结算的回包不覆盖。
+pub(crate) fn complete_title_refetch(room_id: &str, permit: TitleRefetchPermit) -> bool {
+    let mut guard = lock();
+    if guard.epochs.get(room_id).copied().unwrap_or(0) != permit.epoch {
+        return false;
+    }
+    let Some(entry) = guard.rooms.get_mut(room_id) else {
+        return false;
+    };
+    if entry.scene_generation != permit.generation {
+        return false;
+    }
+    if matches!(
+        entry.title_refetch,
+        TitleRefetchPhase::InFlight { generation, request }
+            if generation == permit.generation && request == permit.request
+    ) {
+        entry.title_refetch = TitleRefetchPhase::Completed {
+            generation: permit.generation,
+        };
+        return true;
+    }
+    false
+}
+
+/// 补查在无有效结论时结束（访问受限、取消、离线、串房/过期等）：解除在途但不冒充已查空。
+pub(crate) fn block_title_refetch(room_id: &str, permit: TitleRefetchPermit) -> bool {
+    let mut guard = lock();
+    if guard.epochs.get(room_id).copied().unwrap_or(0) != permit.epoch {
+        return false;
+    }
+    let Some(entry) = guard.rooms.get_mut(room_id) else {
+        return false;
+    };
+    if entry.scene_generation != permit.generation {
+        return false;
+    }
+    if matches!(
+        entry.title_refetch,
+        TitleRefetchPhase::InFlight { generation, request }
+            if generation == permit.generation && request == permit.request
+    ) {
+        entry.title_refetch = TitleRefetchPhase::Blocked {
+            generation: permit.generation,
+        };
+        return true;
+    }
+    false
+}
+
+/// 观测写入失败等需要撤销本场刚登记的完成标记时使用；不跨场影响新场。
+pub(crate) fn block_title_refetch_for_generation(room_id: &str, generation: u64) -> bool {
+    let mut guard = lock();
+    let Some(entry) = guard.rooms.get_mut(room_id) else {
+        return false;
+    };
+    if entry.scene_generation != generation {
+        return false;
+    }
+    entry.title_refetch = TitleRefetchPhase::Blocked { generation };
+    true
+}
+
+/// 当前场次标题补查是否已经结束（明确单查空/得到标题/普通失败均算结束）。
+pub(crate) fn title_refetch_completed(room_id: &str) -> bool {
+    lock().rooms.get(room_id).is_some_and(|entry| {
+        matches!(
+            entry.title_refetch,
+            TitleRefetchPhase::Completed { generation }
+                if generation == entry.scene_generation
+        )
+    })
+}
+
+/// 当前场次标题补查是否正在途中；不得把它当成查完仍空而抢先取流。
+pub(crate) fn title_refetch_in_flight(room_id: &str) -> bool {
+    lock().rooms.get(room_id).is_some_and(|entry| {
+        matches!(
+            entry.title_refetch,
+            TitleRefetchPhase::InFlight { generation, .. }
+                if generation == entry.scene_generation
+        )
+    })
+}
+
+/// 当前场次是否已经占用过唯一一次补查名额（在途、结束或受限终态）。
+pub(crate) fn title_refetch_claimed(room_id: &str) -> bool {
+    lock()
+        .rooms
+        .get(room_id)
+        .is_some_and(|entry| match entry.title_refetch {
+            TitleRefetchPhase::Unchecked => false,
+            TitleRefetchPhase::InFlight { generation: g, .. }
+            | TitleRefetchPhase::Completed { generation: g }
+            | TitleRefetchPhase::Blocked { generation: g } => g == entry.scene_generation,
+        })
+}
+
 /// 房态复核/手动开录拿到本次响应的有效标题后，写回当前已确认场次。
 pub(crate) fn note_scene_title(room_id: &str, title: &str) {
     let title = title.trim();
@@ -449,6 +687,7 @@ pub(crate) fn note_scene_title(room_id: &str, title: &str) {
     entry.committed_title = Some(title.to_string());
     if entry.pending_start.is_some() || entry.pending_after_offline {
         entry.pending_title = Some(title.to_string());
+        entry.pending_explicit_empty = false;
     }
 }
 
@@ -484,8 +723,11 @@ pub(crate) fn confirm_scene(
             .is_some_and(|committed| incoming > committed)
     });
     let new_scene = after_offline || pending_newer || incoming_newer;
+    let pending_explicit_empty = entry.pending_explicit_empty;
     if new_scene {
         entry.scene_generation = entry.scene_generation.wrapping_add(1).max(1);
+        entry.title_refetch = TitleRefetchPhase::Unchecked;
+        entry.pending_explicit_empty = false;
         entry.scene_initialized = true;
         let chosen = pending.or(incoming);
         entry.committed_start = if after_offline {
@@ -507,6 +749,9 @@ pub(crate) fn confirm_scene(
         entry.pending_title = None;
         entry.pending_after_offline = false;
         entry.ended = false;
+        if entry.committed_title.is_none() && pending_explicit_empty {
+            mark_title_refetch_completed(entry);
+        }
     } else {
         if let Some(title) = title.map(str::trim).filter(|value| !value.is_empty()) {
             entry.scene_initialized = true;
@@ -574,6 +819,7 @@ pub(crate) fn commit_offline(room_id: &str, token: u64) -> bool {
     entry.pending_start = None;
     entry.pending_source = None;
     entry.pending_title = None;
+    entry.pending_explicit_empty = false;
     entry.pending_after_offline = false;
     true
 }
@@ -875,6 +1121,163 @@ mod tests {
             Some(Some("新场标题".into()))
         );
         forget("ev-backfill");
+    }
+
+    #[test]
+    fn title_refetch_is_claimed_once_per_room_scene_and_resets_on_new_scene() {
+        let id = "ev-title-claim";
+        forget(id);
+        assert!(!title_refetch_claimed(id));
+        assert!(claim_title_refetch(id));
+        assert!(title_refetch_claimed(id));
+        assert!(!claim_title_refetch(id), "同场第二次不得再主动补查");
+        seed_scene(id, "bilibili", Some(100), None, None);
+        assert_eq!(observe_parts(id, 1, true, Some(100)), Verdict::Live);
+        assert_eq!(committed_title(id), None);
+        assert_eq!(
+            observe(
+                &scene_room(id, "bilibili", "100"),
+                &scene_info("本场标题", Some(100))
+            ),
+            Verdict::Live
+        );
+        assert_eq!(committed_title(id).as_deref(), Some("本场标题"));
+        // 确认新场后重置一次补查机会，旧场标题不再穿透。
+        let conf = confirm_scene(id, "bilibili", Some(200), None, None);
+        assert!(conf.new_scene);
+        assert_eq!(committed_title(id), None);
+        assert!(!title_refetch_claimed(id));
+        assert!(claim_title_refetch(id));
+        forget(id);
+    }
+
+    #[test]
+    fn title_refetch_progress_distinguishes_inflight_completed_and_blocked() {
+        let id = "ev-refetch-progress";
+        forget(id);
+        assert!(!title_refetch_in_flight(id));
+        assert!(!title_refetch_completed(id));
+        assert!(!title_refetch_claimed(id));
+        let permit = begin_title_refetch(id).expect("首次应可占用");
+        assert!(title_refetch_in_flight(id));
+        assert!(!title_refetch_completed(id));
+        assert!(title_refetch_claimed(id));
+        assert!(begin_title_refetch(id).is_none(), "在途不得重复补查");
+        assert!(block_title_refetch(id, permit));
+        assert!(!title_refetch_in_flight(id));
+        assert!(!title_refetch_completed(id), "访问阻断/取消不得当作已查空");
+        assert!(title_refetch_claimed(id));
+        assert!(begin_title_refetch(id).is_none(), "已发起补查不因失败重置");
+        forget(id);
+
+        let permit = begin_title_refetch(id).expect("新场/新记录可重新占用");
+        assert!(complete_title_refetch(id, permit));
+        assert!(!title_refetch_in_flight(id));
+        assert!(title_refetch_completed(id));
+        assert!(title_refetch_claimed(id));
+        assert!(begin_title_refetch(id).is_none(), "同场结束不得重复补查");
+        forget(id);
+        assert!(!title_refetch_completed(id));
+        assert!(!title_refetch_in_flight(id));
+    }
+
+    #[test]
+    fn old_refetch_cannot_finish_the_first_request_after_readding_a_room() {
+        let id = "refetch-readded-286";
+        let old = begin_title_refetch(id).unwrap();
+        bump_epoch(id);
+        forget(id);
+        let fresh = begin_title_refetch(id).unwrap();
+        assert!(!complete_title_refetch(id, old));
+        assert!(!block_title_refetch(id, old));
+        assert!(title_refetch_in_flight(id));
+        assert!(complete_title_refetch(id, fresh));
+        forget(id);
+    }
+
+    #[test]
+    fn old_refetch_permit_only_ends_its_own_scene_request() {
+        let id = "ev-refetch-old-permit";
+        forget(id);
+        seed_scene(id, "bilibili", Some(100), None, Some("旧标题"));
+        let old = begin_title_refetch(id).expect("第一场占用");
+        assert_eq!(observe_parts(id, 1, true, Some(200)), Verdict::Live);
+        assert!(has_pending_scene(id));
+        let conf = confirm_scene(id, "bilibili", Some(200), None, None);
+        assert!(conf.new_scene);
+        assert_eq!(conf.generation, 1);
+        assert!(!title_refetch_in_flight(id), "换场清空旧在途");
+        assert!(!title_refetch_completed(id));
+        assert!(!complete_title_refetch(id, old), "旧回包不得结束新场补查");
+        assert!(!block_title_refetch(id, old));
+        assert!(!title_refetch_completed(id));
+        let fresh = begin_title_refetch(id).expect("新场重新拥有一次补查");
+        assert!(title_refetch_in_flight(id));
+        assert!(!complete_title_refetch(id, old), "新场在途不被旧凭据结束");
+        assert!(title_refetch_in_flight(id));
+        assert!(complete_title_refetch(id, fresh));
+        assert!(title_refetch_completed(id));
+        assert!(!title_refetch_in_flight(id));
+        forget(id);
+    }
+
+    #[test]
+    fn explicit_empty_single_query_completes_first_scene_and_confirmed_new_scene() {
+        let id = "ev-explicit-empty-first";
+        forget(id);
+        let room = scene_room(id, "douyu", "100");
+        let mut empty = scene_info("", Some(100));
+        crate::scene::mark_title_from_response(&mut empty.extra, true);
+        crate::scene::mark_title_explicit_empty(&mut empty.extra, true);
+        assert!(crate::scene::explicit_empty_title(&empty));
+        assert_eq!(observe(&room, &empty), Verdict::Live);
+        assert!(title_refetch_completed(id));
+        assert!(!title_refetch_in_flight(id));
+
+        // 既有可信标题优先于后续明确空白，不被清掉。
+        let mut titled = scene_info("今晚决赛", Some(100));
+        crate::scene::mark_title_from_response(&mut titled.extra, true);
+        assert_eq!(observe(&room, &titled), Verdict::Live);
+        assert_eq!(committed_title(id).as_deref(), Some("今晚决赛"));
+        let mut blank = scene_info("", Some(100));
+        crate::scene::mark_title_from_response(&mut blank.extra, true);
+        crate::scene::mark_title_explicit_empty(&mut blank.extra, true);
+        assert_eq!(observe(&room, &blank), Verdict::Live);
+        assert_eq!(committed_title(id).as_deref(), Some("今晚决赛"));
+        forget(id);
+
+        // 占位/回填不是明确单房查空，不得登记为已结束。
+        for (id, name, from_response) in [
+            ("ev-explicit-placeholder", "-", true),
+            ("ev-explicit-backfill", "", false),
+        ] {
+            forget(id);
+            let room = scene_room(id, "douyu", "100");
+            let mut info = scene_info(name, Some(100));
+            crate::scene::mark_title_from_response(&mut info.extra, from_response);
+            assert_eq!(observe(&room, &info), Verdict::Live);
+            assert!(!title_refetch_completed(id), "{id}: 非明确单房查空");
+            forget(id);
+        }
+
+        // 换场：单查空属于待确认新场，确认前不结束旧场；确认后带入新场作为已结束。
+        let id = "ev-explicit-empty-new-scene";
+        forget(id);
+        let old_room = scene_room(id, "douyu", "100");
+        seed_scene(id, "douyu", Some(100), None, Some("旧标题"));
+        let mut pending_empty = scene_info("", Some(200));
+        crate::scene::mark_title_from_response(&mut pending_empty.extra, true);
+        crate::scene::mark_title_explicit_empty(&mut pending_empty.extra, true);
+        assert_eq!(observe(&old_room, &pending_empty), Verdict::Live);
+        assert!(has_pending_scene(id));
+        assert!(!title_refetch_completed(id), "待确认新场不能提前结束旧场");
+        let conf = confirm_scene(id, "douyu", Some(200), None, None);
+        assert!(conf.new_scene);
+        assert_eq!(conf.generation, 1);
+        assert_eq!(committed_title(id), None);
+        assert!(title_refetch_completed(id), "确认换场后明确单查空归入新场");
+        assert!(!title_refetch_in_flight(id));
+        forget(id);
     }
 
     #[test]

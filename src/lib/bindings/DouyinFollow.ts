@@ -8,6 +8,10 @@
  */
 export type DouyinFollow = { uid: string, secUid: string, uname: string, avatarUrl: string | null, isLive: boolean, webRid: string | null, internalRoomId: string | null, title: string, coverUrl: string | null, areaName: string | null, online: number | null, startedAt: number | null,
 /**
+ * 仅随本次平台响应传递，历史关注池中的时间来源未知。
+ */
+startedAtSource: string | null,
+/**
  * 已在关注池里（含已转成正式房间的项）。
  */
 inPool: boolean,

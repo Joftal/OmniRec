@@ -41,3 +41,38 @@ export function mergeRoomViews(prev: RoomView[], next: RoomView[]): RoomView[] {
   if (!changed && prev.every((view, index) => merged[index] === view)) return prev;
   return merged;
 }
+
+/**
+ * 两个页面各持有一个实例。只在读取列表期间暂存单房间事件，防止迟到的快照
+ * 覆盖新标题。房间是否仍在列表由快照决定，不从事件重新添加已移除的房间。
+ */
+export class RoomViewSync {
+  current: RoomView[] = [];
+  private pending = new Set<Map<string, RoomView>>();
+
+  patch(view: RoomView): RoomView[] | null {
+    for (const changes of this.pending) changes.set(view.room.id, view);
+    const next = patchRoomView(this.current, view);
+    if (next) this.current = next;
+    return next;
+  }
+
+  async refresh(fetch: () => Promise<RoomView[]>): Promise<RoomView[]> {
+    const changes = new Map<string, RoomView>();
+    this.pending.add(changes);
+    try {
+      const snapshot = await fetch();
+      if (!this.pending.has(changes)) return this.current;
+      // 观看页挂载和用户操作可能并行读取。新请求先成功时，作废尚未返回的旧请求。
+      for (const earlier of this.pending) {
+        if (earlier === changes) break;
+        this.pending.delete(earlier);
+      }
+      const latest = snapshot.map((view) => changes.get(view.room.id) ?? view);
+      this.current = mergeRoomViews(this.current, latest);
+      return this.current;
+    } finally {
+      this.pending.delete(changes);
+    }
+  }
+}

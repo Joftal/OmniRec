@@ -88,6 +88,7 @@ export function planDouyinImport(
       areaName: meta.areaName,
       isLive: meta.isLive,
       startedAt: meta.startedAt,
+      startedAtSource: meta.startedAtSource ?? null,
       online: meta.online,
       videoLoop: false,
     });

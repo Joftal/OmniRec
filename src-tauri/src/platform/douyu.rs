@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use omnirec_ipc::QualityInfo;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::json;
 use url::Url;
 
@@ -99,6 +99,52 @@ fn system_hostname() -> Option<String> {
     }
 }
 
+fn room_info_from_betard(data: BetardRoom, room_key: &str) -> Result<RoomInfo, PlatformError> {
+    let title_field_present = data.room_name.is_some();
+    let raw_title = data.room_name.unwrap_or_default();
+    if data.show_status == 0 && raw_title.is_empty() {
+        return Err(PlatformError::RoomNotFound(format!("斗鱼房间 {room_key}")));
+    }
+
+    let host_name = if !data.owner_name.is_empty() {
+        data.owner_name.clone()
+    } else if !data.nickname.is_empty() {
+        data.nickname.clone()
+    } else {
+        format!("主播 {}", data.room_id)
+    };
+    let room_name = decode_html_entities(&raw_title);
+    let title_text = !room_name.trim().is_empty();
+    // 明确空只认原始字符串字段存在且为空白；&nbsp; 等转义后为空、占位、
+    // 缺失/null 都不是平台明确给出的空标题。
+    let explicit_empty = title_field_present && raw_title.trim().is_empty();
+    let mut extra = json!({
+        "roomId": data.room_id,
+        "showStatus": data.show_status,
+        "videoLoop": data.video_loop,
+    });
+    crate::scene::mark_title_from_response(&mut extra, title_field_present && title_text);
+    crate::scene::mark_title_explicit_empty(&mut extra, explicit_empty);
+
+    Ok(RoomInfo {
+        host_name,
+        room_name,
+        avatar_url: data
+            .owner_avatar
+            .or_else(|| data.avatar.and_then(|avatar| avatar.big)),
+        cover_url: data.room_pic,
+        area_name: data.second_lvl_name,
+        // videoLoop=1 是轮播录像，不能当直播，否则会 7×24 一直录。
+        is_live: data.show_status == 1 && data.video_loop == 0,
+        started_at: None,
+        online: None,
+        // 别名房间（/xxkk）也要归一到真实数字房间号：监控用别名查状态，
+        // 导入关注拿到的却是数字 room_id，没有稳定 ID 会留下两条重复记录。
+        stable_id: Some(data.room_id.to_string()),
+        extra,
+    })
+}
+
 /// 取流 did 的纯决策：仅登录态（`is_ok`）才读 Cookie 的 `dy_did`，过期态回落匿名派生值。
 fn effective_did_for(fallback: &str, logged_in: bool, cookie: Option<&str>) -> String {
     if !logged_in {
@@ -130,6 +176,63 @@ fn candidate_headers(referer: &str, did: &str) -> BTreeMap<String, String> {
     ])
 }
 
+/// 斗鱼标题里会出现 &amp;、&nbsp; 等 HTML 实体；单房与关注列表必须共用同一解码规则。
+pub(super) fn decode_html_entities(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(index) = rest.find('&') {
+        out.push_str(&rest[..index]);
+        let tail = &rest[index..];
+        let Some(end) = tail.find(';').filter(|end| *end <= 10) else {
+            out.push('&');
+            rest = &tail[1..];
+            continue;
+        };
+        let entity = &tail[1..end];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "nbsp" => Some(' '),
+            _ => entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                .or_else(|| {
+                    entity
+                        .strip_prefix('#')
+                        .and_then(|dec| dec.parse::<u32>().ok())
+                })
+                .and_then(char::from_u32),
+        };
+        match decoded {
+            Some(ch) => {
+                out.push(ch);
+                rest = &tail[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn deserialize_optional_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::String(text) => Some(text),
+        _ => None,
+    })
+}
+
 #[derive(Debug, Deserialize)]
 struct Betard {
     #[serde(default)]
@@ -140,8 +243,8 @@ struct Betard {
 struct BetardRoom {
     #[serde(default)]
     room_id: i64,
-    #[serde(default)]
-    room_name: String,
+    #[serde(default, deserialize_with = "deserialize_optional_string")]
+    room_name: Option<String>,
     #[serde(default)]
     owner_name: String,
     #[serde(default)]
@@ -300,40 +403,7 @@ impl PlatformAdapter for DouyuAdapter {
         let data = betard
             .room
             .ok_or_else(|| PlatformError::RoomNotFound(format!("斗鱼房间 {room_key}")))?;
-
-        if data.show_status == 0 && data.room_name.is_empty() {
-            return Err(PlatformError::RoomNotFound(format!("斗鱼房间 {room_key}")));
-        }
-
-        let host_name = if !data.owner_name.is_empty() {
-            data.owner_name.clone()
-        } else if !data.nickname.is_empty() {
-            data.nickname.clone()
-        } else {
-            format!("主播 {}", data.room_id)
-        };
-
-        Ok(RoomInfo {
-            host_name,
-            room_name: data.room_name,
-            avatar_url: data
-                .owner_avatar
-                .or_else(|| data.avatar.and_then(|avatar| avatar.big)),
-            cover_url: data.room_pic,
-            area_name: data.second_lvl_name,
-            // videoLoop=1 是轮播录像，不能当直播，否则会 7×24 一直录。
-            is_live: data.show_status == 1 && data.video_loop == 0,
-            started_at: None,
-            online: None,
-            // 别名房间（/xxkk）也要归一到真实数字房间号：监控用别名查状态，
-            // 导入关注拿到的却是数字 room_id，没有稳定 ID 会留下两条重复记录。
-            stable_id: Some(data.room_id.to_string()),
-            extra: json!({
-                "roomId": data.room_id,
-                "showStatus": data.show_status,
-                "videoLoop": data.video_loop,
-            }),
-        })
+        room_info_from_betard(data, &room_key)
     }
 
     async fn stream_plan(&self, room: &RoomRef, qn: u32) -> Result<StreamPlan, PlatformError> {
@@ -1035,6 +1105,77 @@ fn extract_room_id(body: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn single_room(value: serde_json::Value) -> Result<RoomInfo, PlatformError> {
+        let betard: Betard = serde_json::from_value(value).expect("betard fixture");
+        room_info_from_betard(betard.room.expect("fixture 应带 room"), "9999")
+    }
+
+    #[test]
+    fn t02_single_room_decodes_html_and_marks_explicit_empty_source() {
+        let live = single_room(serde_json::json!({
+            "room": {
+                "room_id": 9999,
+                "show_status": 1,
+                "videoLoop": 0,
+                "room_name": "崩铁&amp;原神&nbsp;直播"
+            }
+        }))
+        .unwrap();
+        assert_eq!(live.room_name, "崩铁&原神 直播");
+        assert_eq!(
+            crate::scene::usable_title(&live).as_deref(),
+            Some("崩铁&原神 直播")
+        );
+        assert!(!crate::scene::explicit_empty_title(&live));
+
+        for blank in ["", "   ", "\t\n"] {
+            let info = single_room(serde_json::json!({
+                "room": {"room_id": 9999, "show_status": 1, "videoLoop": 0, "room_name": blank}
+            }))
+            .unwrap();
+            assert!(crate::scene::explicit_empty_title(&info), "{blank:?}");
+            assert!(crate::scene::usable_title(&info).is_none());
+        }
+
+        for room in [
+            serde_json::json!({"room_id": 9999, "show_status": 1, "videoLoop": 0}),
+            serde_json::json!({"room_id": 9999, "show_status": 1, "videoLoop": 0, "room_name": null}),
+            serde_json::json!({"room_id": 9999, "show_status": 1, "videoLoop": 0, "room_name": 123}),
+            serde_json::json!({"room_id": 9999, "show_status": 1, "videoLoop": 0, "room_name": "-"}),
+            serde_json::json!({"room_id": 9999, "show_status": 1, "videoLoop": 0, "room_name": "&nbsp;"}),
+        ] {
+            let info = single_room(serde_json::json!({ "room": room })).unwrap();
+            assert!(
+                !crate::scene::explicit_empty_title(&info),
+                "缺失/null/非字符串/占位/转义空白都不是原始明确空白: {:?}",
+                info.room_name
+            );
+            assert!(crate::scene::usable_title(&info).is_none());
+        }
+
+        let offline = single_room(serde_json::json!({
+            "room": {"room_id": 9999, "show_status": 0, "videoLoop": 0, "room_name": "   "}
+        }))
+        .unwrap();
+        assert!(!crate::scene::explicit_empty_title(&offline));
+
+        let looped = single_room(serde_json::json!({
+            "room": {"room_id": 9999, "show_status": 1, "videoLoop": 1, "room_name": "轮播"}
+        }))
+        .unwrap();
+        assert!(!looped.is_live);
+        assert!(crate::scene::usable_title(&looped).is_none());
+    }
+
+    #[test]
+    fn empty_room_without_status_or_title_is_not_found_like_before() {
+        let err = single_room(serde_json::json!({
+            "room": {"room_id": 9999, "show_status": 0, "videoLoop": 0, "room_name": ""}
+        }))
+        .expect_err("空房名且未开播仍应判不存在");
+        assert!(matches!(err, PlatformError::RoomNotFound(_)));
+    }
 
     #[test]
     fn address_readiness_requires_both_explicitly_empty_fields_and_non_replay() {

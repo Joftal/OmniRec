@@ -5,4 +5,4 @@ import type { RoomRecord } from "./RoomRecord";
 /**
  * 添加房间的结果：`created=false` 表示本地已有同一直播间，本次没有新增。
  */
-export type AddRoomResult = { room: RoomRecord, recording: RecordingInfo | null, error: string | null, created: boolean, };
+export type AddRoomResult = { titleState: string | null, titleMissing: boolean, room: RoomRecord, recording: RecordingInfo | null, error: string | null, created: boolean, };

@@ -73,7 +73,8 @@ import { lineText, qualityText, unavailableQualityHint } from "../../lib/platfor
 import { applyRoomOpen } from "./split";
 import { runViewTransition, saveWatchLayout, whenViewsIdle, whenWatchLayoutSaved } from "../../lib/viewLifecycle";
 import { useWatchPrefs } from "../../lib/watchPrefs";
-import { patchRoomView } from "../monitor/roomViewPatch";
+import { RoomViewSync } from "../monitor/roomViewPatch";
+import { confirmedRoomTitle, displayRoomTitle, isLiveTitleMissing } from "../monitor/roomTitleState";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "../../lib/invoke";
@@ -187,6 +188,7 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
   // 播放器面板的修改是整页临时的：离开观看页就恢复全局默认，不带给回放/下次启动。
   useEffect(() => () => useDanmakuPrefs.getState().resetOverride(), []);
   const [rooms, setRooms] = useState<RoomView[]>([]);
+  const [roomSync] = useState(() => new RoomViewSync());
   const [slots, setSlots] = useState<ViewSlotInfo[]>([]);
   // 直播观看计时与播放器寿命解耦：按 roomId + 本次打开代次保存，换源/重载不归零。
   const [clockStore] = useState(() => new WatchClockStore());
@@ -288,8 +290,8 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
 
   const load = useCallback(async () => {
     try {
-      const [nextRooms, nextSlots] = await Promise.all([roomsList(), viewSlots()]);
-      setRooms(nextRooms);
+      const [, nextSlots] = await Promise.all([roomSync.refresh(roomsList), viewSlots()]);
+      setRooms(roomSync.current);
       setSlots(nextSlots);
       setRoomsLoaded(true);
       loadErrorShown.current = false;
@@ -299,7 +301,7 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
         if (!isProxyError(err)) notify.error(err);
       }
     }
-  }, [notify]);
+  }, [roomSync, notify]);
 
   useEffect(() => {
     if (!isTauri()) return;
@@ -316,16 +318,26 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
       }
     };
 
-    void keepListener(onRoomsChanged(() => {
+    const scheduleRoomsReload = () => {
       if (disposed) return;
       // 集合级变化（添加/移除/导入）仍然整表重拉；单房间变化走下面的增量事件。
       if (roomsTimer !== undefined) window.clearTimeout(roomsTimer);
       roomsTimer = window.setTimeout(() => {
-        void roomsList().then((next) => { if (!disposed) setRooms(next); }).catch(() => undefined);
+        roomsTimer = undefined;
+        void roomSync.refresh(roomsList)
+          .then(() => { if (!disposed) setRooms(roomSync.current); })
+          .catch(() => undefined);
       }, 200);
-    }));
-    void keepListener(onRoomChanged((view) => {
-      if (!disposed) setRooms((prev) => patchRoomView(prev, view) ?? prev);
+    };
+    void keepListener(onRoomsChanged(scheduleRoomsReload));
+    const roomReady = keepListener(onRoomChanged((view) => {
+      if (disposed) return;
+      const next = roomSync.patch(view);
+      if (!next) {
+        scheduleRoomsReload();
+        return;
+      }
+      setRooms(next);
     }));
 
     // 先订阅 onViewChanged，订阅生效后才拉取初始快照；期间若收到视图事件会重新拉取，
@@ -334,17 +346,19 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
       subscribeViews: onViewChanged,
       fetchSnapshot: async () => {
         // 先等上一次「离开观看页」的挂起跑完，避免读到还没清掉的旧槽位。
-        await Promise.all([whenViewsIdle(), whenWatchLayoutSaved()]);
-        const [rawLayout, rooms, slots] = await Promise.all([layoutGet(), roomsList(), viewSlots()]);
+        await Promise.all([whenViewsIdle(), whenWatchLayoutSaved(), roomReady]);
+        const [rawLayout, rooms, slots] = await Promise.all([
+          layoutGet(), roomSync.refresh(roomsList), viewSlots(),
+        ]);
         return { rawLayout, rooms, slots };
       },
       isSeedActive,
       onViewEvent: (next) => {
         if (!disposed) setSlots(next);
       },
-      onReady: async ({ rawLayout: raw, rooms: nextRooms, slots: nextSlots }, meta) => {
+      onReady: async ({ rawLayout: raw, slots: nextSlots }, meta) => {
         if (disposed) return;
-        setRooms(nextRooms);
+        setRooms(roomSync.current);
         setRoomsLoaded(true);
         if (meta.seedActive || isSeedActive()) {
           // 监控指定的布局已由 applySeed 应用，启动快照不能覆盖它。
@@ -978,7 +992,7 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
     const needle = query.trim().toLowerCase();
     if (!needle) return true;
     return (
-      (view.room.title ?? "").toLowerCase().includes(needle) ||
+      confirmedRoomTitle(view).toLowerCase().includes(needle) ||
       (view.room.hostName ?? "").toLowerCase().includes(needle)
     );
   });
@@ -1063,7 +1077,7 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
                               key={view.room.id}
                               type="button"
                               onClick={() => void watchRoom(view.room.id)}
-                              title={view.room.title || view.room.hostName}
+                              title={displayRoomTitle(view, t("monitor.titleMissing"), view.room.hostName)}
                               className="focus-ring group flex w-full items-center gap-2.5 rounded-card px-2 py-2 text-left transition-colors hover:bg-raised"
                             >
                               <RemoteAvatar
@@ -1072,13 +1086,13 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
                                 className="h-7 w-7 shrink-0 rounded-full bg-raised object-cover ring-1 ring-line"
                                 fallback={
                                   <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-raised text-meta font-medium text-muted">
-                                    {(view.room.hostName || view.room.title || "?").slice(0, 1).toUpperCase()}
+                                    {(view.room.hostName || confirmedRoomTitle(view) || "?").slice(0, 1).toUpperCase()}
                                   </span>
                                 }
                               />
                               <span className="min-w-0 flex-1">
                                 <span className="block truncate text-caption font-medium text-ink">
-                                  {view.room.title || view.room.hostName}
+                                  {displayRoomTitle(view, t("monitor.titleMissing"), view.room.hostName)}
                                 </span>
                                 <span className="mt-0.5 block truncate text-meta text-faint">
                                   {view.room.hostName}
@@ -1111,10 +1125,13 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
                 const view = roomId ? roomById.get(roomId) : undefined;
                 if (!session) {
                   const room = view?.room;
+                  const fallback = view ? view.room.hostName || view.room.roomKey : "";
                   return (
                     <div className="flex h-full flex-col items-center justify-center gap-1.5 rounded-card border border-dashed border-line bg-surface/60 px-4 text-center">
                       <span className="max-w-full truncate text-body font-medium text-ink-soft">
-                        {room ? room.hostName || room.title || room.roomKey : t("watch.stage.empty")}
+                        {view
+                          ? view.room.hostName || displayRoomTitle(view, t("monitor.titleMissing"), fallback)
+                          : t("watch.stage.empty")}
                       </span>
                       {room ? (
                         <span className="text-meta text-faint">
@@ -1145,6 +1162,7 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
                     key={session.roomId}
                     session={session}
                     room={view?.room}
+                    titleMissing={view ? isLiveTitleMissing(view) : false}
                     count={count}
                     compact={compact}
                     volume={volumes[session.roomId] ?? 0}
@@ -1231,7 +1249,7 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
                           pickerTimer.current = window.setTimeout(() => setPicker(null), 160);
                         }}
                         onClick={() => void watchRoom(view.room.id)}
-                        title={view.room.title || view.room.hostName}
+                        title={displayRoomTitle(view, t("monitor.titleMissing"), view.room.hostName)}
                         className="group flex cursor-pointer items-center gap-2.5 rounded-card px-2.5 py-2 transition-colors hover:bg-raised"
                       >
                         <RemoteAvatar
@@ -1240,13 +1258,13 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
                           className="h-7 w-7 shrink-0 rounded-full bg-raised object-cover ring-1 ring-line"
                           fallback={
                             <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-raised text-meta font-medium text-muted">
-                              {(view.room.hostName || view.room.title || "?").slice(0, 1).toUpperCase()}
+                              {(view.room.hostName || confirmedRoomTitle(view) || "?").slice(0, 1).toUpperCase()}
                             </span>
                           }
                         />
                         <div className="min-w-0 flex-1">
                           <div className="truncate text-body font-medium leading-4 text-ink">
-                            {view.room.title || view.room.hostName}
+                            {displayRoomTitle(view, t("monitor.titleMissing"), view.room.hostName)}
                           </div>
                           <div className="mt-0.5 flex items-center gap-1.5 text-meta leading-4 text-faint">
                             <span className="truncate">{view.room.hostName}</span>
@@ -1517,6 +1535,7 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
 type CellProps = {
   session: ViewSlotInfo;
   room?: RoomView["room"];
+  titleMissing: boolean;
   count: number;
   compact: boolean;
   volume: number;
@@ -1535,6 +1554,7 @@ type CellProps = {
 function SlotCell({
   session,
   room,
+  titleMissing,
   count,
   compact,
   volume,
@@ -1728,6 +1748,7 @@ function SlotCell({
   const terminalRepair =
     session.status === "error" &&
     (session.errorCode === "proxy_config" || session.errorCode === "proxy_restricted" || repairWaiting);
+  const cellTitle = titleMissing ? t("monitor.titleMissing") : (room?.title ?? t("watch.unknownRoom"));
 
   return (
     <section
@@ -1763,8 +1784,11 @@ function SlotCell({
           fallback={<span className="h-5 w-5 shrink-0 rounded-full bg-white/15" />}
         />
         <div className="pointer-events-auto min-w-0 flex-1 leading-tight">
-          <div className="truncate text-caption font-medium text-white/90 [text-shadow:0_1px_2px_rgba(0,0,0,0.5)]">
-            {room?.title ?? t("watch.unknownRoom")}
+          <div
+            className="truncate text-caption font-medium text-white/90 [text-shadow:0_1px_2px_rgba(0,0,0,0.5)]"
+            title={cellTitle}
+          >
+            {cellTitle}
           </div>
         </div>
 

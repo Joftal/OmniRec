@@ -726,6 +726,7 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
           areaName: status?.areaName ?? null,
           isLive: status?.isLive ?? false,
           startedAt: status?.startedAt ?? null,
+          startedAtSource: null,
           online: status?.online ?? null,
           videoLoop: status?.videoLoop ?? false,
           internalRoomId: null,

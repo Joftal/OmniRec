@@ -474,6 +474,21 @@ export function onRoomChanged(handler: (view: RoomView) => void): Promise<Unlist
   return listen<RoomView>(EVENT_ROOM_CHANGED, (event) => handler(event.payload));
 }
 
+/** 单条在录任务的轻量媒体进度：只含时长组件需要的房间、会话与已写入媒体时长。 */
+export const EVENT_RECORDING_PROGRESS = "recording://progress";
+
+export type RecordingDurationUpdate = {
+  roomId: string;
+  sessionId: string;
+  mediaDurationMs: number;
+};
+
+export function onRecordingProgress(
+  handler: (update: RecordingDurationUpdate) => void,
+): Promise<UnlistenFn> {
+  return listen<RecordingDurationUpdate>(EVENT_RECORDING_PROGRESS, (event) => handler(event.payload));
+}
+
 // ---- M2 观看 ----
 
 export const EVENT_VIEW_CHANGED = "view://changed";

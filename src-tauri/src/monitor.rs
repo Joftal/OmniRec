@@ -1204,7 +1204,8 @@ fn tick(
                             &recorder,
                             &room,
                             Arc::new(info),
-                            Some(epoch),
+                            // 复用内存关注快照，不参与首次标题核对。
+                            (Some(epoch), ObservationSource::Snapshot),
                         )
                         .await;
                     }
@@ -1386,6 +1387,13 @@ async fn run_douyin_follow_cycle(
 
     let started = Instant::now();
     let total = rooms.len();
+    // 本轮关注在播流的真实发起时刻供批量结果对账，不能用返回时刻。
+    let request_started = Instant::now();
+    let epochs: HashMap<_, _> = rooms
+        .iter()
+        .chain(&probe_rooms)
+        .map(|r| (r.id.as_str(), room_epoch(&r.id)))
+        .collect();
     match douyin_follow::fetch_live_follows().await {
         Ok(lives) => {
             let mut by_web_rid: HashMap<String, douyin_follow::DouyinLiveFollow> = HashMap::new();
@@ -1428,11 +1436,12 @@ async fn run_douyin_follow_cycle(
                 if let Some(live) =
                     match_douyin_live_follow(room, &by_web_rid, &by_uid, &by_internal_room_id)
                 {
+                    let _commit = recorder.room_commit(&room.id).await;
+                    if !batch_snapshot_current(&db, room, epochs[room.id.as_str()]) {
+                        continue;
+                    }
                     probe_hits += 1;
-                    let uid_changed = room.platform_uid.as_deref() != Some(live.uid.as_str());
-                    let internal_changed =
-                        room.internal_room_id.as_deref() != Some(live.internal_room_id.as_str());
-                    if !room.batch_follow || uid_changed || internal_changed {
+                    if douyin_live_needs_batch_mark(room, live) {
                         match db.mark_douyin_batch_room(
                             &room.id,
                             Some(&live.uid),
@@ -1465,8 +1474,10 @@ async fn run_douyin_follow_cycle(
                 probe_rooms.len(),
                 probe_hits,
             );
-            let existing_room_ids: HashSet<String> =
-                rooms.iter().map(|room| room.id.clone()).collect();
+            let batch_by_key: HashMap<_, _> = rooms
+                .iter()
+                .map(|room| (room.room_key.as_str(), room))
+                .collect();
 
             let mut promoted = 0usize;
             // 步骤 A：待首播关注转正（覆盖场景 4、5）。
@@ -1476,13 +1487,29 @@ async fn run_douyin_follow_cycle(
                         let Some(live) = by_uid.get(follow.uid.trim()) else {
                             continue;
                         };
+                        // 已在本拍的正式关注房只关联关注池，房态和编号留给步骤 B。
+                        // 不先改房间再重读，否则会把请求期间用户改过的规则当成旧请求的依据。
+                        if let Some(room) = batch_by_key.get(live.web_rid.as_str()) {
+                            let _commit = recorder.room_commit(&room.id).await;
+                            if batch_snapshot_current(&db, room, epochs[room.id.as_str()]) {
+                                let status =
+                                    douyin_follow::live_follow_to_douyin_follow(live.clone());
+                                match db.update_douyin_follow_status(&status).and_then(|_| {
+                                    db.mark_douyin_follow_promoted(&follow.uid, &room.id)
+                                }) {
+                                    Ok(()) => {
+                                        use tauri::Emitter;
+                                        promoted += 1;
+                                        let _ = app.emit(crate::recorder::EVENT_ROOMS_CHANGED, ());
+                                    }
+                                    Err(err) => tracing::warn!(%err, "关联已有抖音关注房失败"),
+                                }
+                            }
+                            continue;
+                        }
                         match douyin_follow::promote_live(&db, &app, live, &follow) {
                             Ok(Some((room_id, info))) => {
                                 promoted += 1;
-                                if existing_room_ids.contains(&room_id) {
-                                    // 合并到本拍已有的手动房，留给步骤 B 统一检查一次。
-                                    continue;
-                                }
                                 match db.get_room(&room_id) {
                                     Ok(Some(promoted_room)) => {
                                         if !promoted_room.monitor_paused {
@@ -1493,6 +1520,7 @@ async fn run_douyin_follow_cycle(
                                                 &recorder,
                                                 &promoted_room,
                                                 Arc::new(info),
+                                                ObservationSource::ScheduledBatch(request_started),
                                             )
                                             .await;
                                         }
@@ -1527,47 +1555,36 @@ async fn run_douyin_follow_cycle(
             // 两遍批量选择器决定本拍哪些单房抽查、哪些合成离线保持。
             let mut missed_rooms: Vec<omnirec_ipc::RoomRecord> = Vec::new();
             for room in &rooms {
+                if room.monitor_paused {
+                    send_batch_outcome(&tx, &completed, room.id.clone(), Outcome::Ok);
+                    continue;
+                }
                 match match_douyin_live_follow(room, &by_web_rid, &by_uid, &by_internal_room_id) {
                     Some(live) => {
                         clear_batch_missing(&missing_streaks, &room.id);
                         clear_batch_missing(&unfollow_misses, &room.id);
-                        let uid_changed = room.platform_uid.as_deref() != Some(live.uid.as_str());
-                        let internal_changed = room.internal_room_id.as_deref()
-                            != Some(live.internal_room_id.as_str());
-                        if !room.batch_follow || uid_changed || internal_changed {
-                            match db.mark_douyin_batch_room(
-                                &room.id,
-                                Some(&live.uid),
-                                Some(&live.internal_room_id),
-                            ) {
-                                Ok(()) => {
-                                    if !room.batch_follow {
-                                        tracing::info!(
-                                            target: "omnirec_lib::monitor",
-                                            room_id = %room.id,
-                                            room_key = %room.room_key,
-                                            uid = %live.uid,
-                                            "抖音手动房命中关注在播列表，自动加入批量状态"
-                                        );
-                                    }
-                                }
-                                Err(err) => tracing::warn!(
-                                    target: "omnirec_lib::monitor",
-                                    room_id = %room.id,
-                                    error = %err,
-                                    "抖音房间补齐批量标记失败"
-                                ),
-                            }
-                        }
+                        // 不在校验前预写 mark_douyin_batch_room（会改 updated_at 导致
+                        // 旧快照被 apply_room_info 拒绝）；把身份变化与本次房态一起
+                        // 通过 update_room_info 路径写入。
                         let info = Arc::new(douyin_follow::live_follow_to_room_info(
                             live,
                             Some(room),
                             None,
                             None,
                         ));
-                        let outcome =
-                            check_room_info_deferred(&app, &db, &broker, &recorder, room, info)
-                                .await;
+                        let outcome = check_room_info_deferred(
+                            &app,
+                            &db,
+                            &broker,
+                            &recorder,
+                            room,
+                            info,
+                            ObservationSource::FollowBatch(
+                                request_started,
+                                epochs[room.id.as_str()],
+                            ),
+                        )
+                        .await;
                         send_batch_outcome(&tx, &completed, room.id.clone(), outcome);
                     }
                     None => missed_rooms.push(room.clone()),
@@ -1590,8 +1607,16 @@ async fn run_douyin_follow_cycle(
                     missing_rooms.push(room);
                 } else {
                     let info = Arc::new(offline_room_info(&room));
-                    let outcome =
-                        check_room_info_deferred(&app, &db, &broker, &recorder, &room, info).await;
+                    let outcome = check_room_info_deferred(
+                        &app,
+                        &db,
+                        &broker,
+                        &recorder,
+                        &room,
+                        info,
+                        ObservationSource::ScheduledBatch(request_started),
+                    )
+                    .await;
                     send_batch_outcome(&tx, &completed, room.id.clone(), outcome);
                 }
             }
@@ -1711,6 +1736,16 @@ async fn run_douyin_follow_cycle(
     }
 }
 
+/// 抖音在播关注命中后是否需要补写批量身份：手动房纳入批量，或关注 UID/内部房间号变化。
+fn douyin_live_needs_batch_mark(
+    room: &omnirec_ipc::RoomRecord,
+    live: &crate::platform::douyin_follow::DouyinLiveFollow,
+) -> bool {
+    !room.batch_follow
+        || room.platform_uid.as_deref() != Some(live.uid.as_str())
+        || room.internal_room_id.as_deref() != Some(live.internal_room_id.as_str())
+}
+
 /// 按优先级用 web_rid、platform_uid、internal_room_id 匹配在播关注项。
 fn match_douyin_live_follow<'a>(
     room: &omnirec_ipc::RoomRecord,
@@ -1794,6 +1829,8 @@ struct BatchFetchResult {
     incomplete_coverage: bool,
     cooldown: Option<u64>,
     unreviewed: usize,
+    /// 虎牙在播项复核阶段的实际发起时刻；其他平台直接用批量请求发起时刻。
+    review_started: Option<Instant>,
 }
 
 impl BatchFetchResult {
@@ -1917,65 +1954,51 @@ async fn run_batch_check(
     let started = Instant::now();
     let total = rooms.len();
     let authed = crate::credential::is_ok(platform);
-    // B 站按账号 UID 映射；斗鱼分「必找关注房」和「免费探测手动房」；
-    // 虎牙分「必找关注 UID」和「探测 UID / 房号（兼容手动房尚缺 platform_uid）」。
-    let (keys, probe_uids, probe_room_keys): (Vec<String>, Vec<String>, Vec<String>) =
-        if platform == "douyu" {
-            let mut required = Vec::new();
-            let mut probes = Vec::new();
-            for room in &rooms {
+    // 虎牙保留必查房间的数字房号，UID 失效时仍能在同一批找到它。
+    let mut huya_required = Vec::new();
+    let mut keys = Vec::new();
+    let mut probe_uids = Vec::new();
+    let mut probe_room_keys = Vec::new();
+    match platform {
+        "huya" => {
+            for room in rooms.iter().chain(&probe_rooms) {
+                let uid = room.platform_uid.as_deref().unwrap_or("").trim();
+                let key = room.room_key.trim();
+                if is_huya_required_batch_room(room) {
+                    huya_required.push((uid, key));
+                    continue;
+                }
+                if !uid.is_empty() {
+                    probe_uids.push(uid.to_owned());
+                }
+                if !key.is_empty() {
+                    probe_room_keys.push(key.to_owned());
+                }
+            }
+        }
+        "douyu" => {
+            for room in rooms.iter().chain(&probe_rooms) {
                 let key = room.room_key.trim();
                 if key.is_empty() {
                     continue;
                 }
                 if room.batch_follow {
-                    required.push(key.to_string());
-                } else {
-                    probes.push(key.to_string());
+                    keys.push(key.to_owned());
+                } else if !probe_uids.iter().any(|probe| probe == key) {
+                    probe_uids.push(key.to_owned());
                 }
             }
-            for room in &probe_rooms {
-                let key = room.room_key.trim();
-                if !key.is_empty() && !probes.iter().any(|probe| probe == key) {
-                    probes.push(key.to_string());
-                }
-            }
-            (required, probes, Vec::new())
-        } else if platform == "huya" {
-            let mut required = Vec::new();
-            let mut p_uids = Vec::new();
-            let mut p_keys = Vec::new();
-            for room in rooms.iter().chain(probe_rooms.iter()) {
-                let uid = room
-                    .platform_uid
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|uid| !uid.is_empty());
-                if is_huya_required_batch_room(room) {
-                    if let Some(uid) = uid {
-                        required.push(uid.to_string());
-                    }
-                } else {
-                    if let Some(uid) = uid {
-                        p_uids.push(uid.to_string());
-                    }
-                    let key = room.room_key.trim();
-                    if !key.is_empty() {
-                        p_keys.push(key.to_string());
-                    }
-                }
-            }
-            (required, p_uids, p_keys)
-        } else {
-            (
-                rooms
-                    .iter()
-                    .filter_map(|room| room.platform_uid.clone())
-                    .collect(),
-                Vec::new(),
-                Vec::new(),
-            )
-        };
+        }
+        _ => keys.extend(rooms.iter().filter_map(|room| room.platform_uid.clone())),
+    }
+    let key_count = keys.len() + huya_required.len();
+    let epochs: Vec<_> = rooms.iter().map(|room| room_epoch(&room.id)).collect();
+    let probe_epochs: Vec<_> = probe_rooms
+        .iter()
+        .map(|room| room_epoch(&room.id))
+        .collect();
+    // 本轮批量请求的真实发起时刻（不是返回/落库时刻），供标题核对和旧回包区分。
+    let request_started = Instant::now();
     let fetched: Result<BatchFetchResult, crate::platform::PlatformError> = if platform == "douyu" {
         crate::platform::douyu_follow::fetch_live_statuses(&keys, &probe_uids)
             .await
@@ -1986,7 +2009,7 @@ async fn run_batch_check(
             })
     } else if platform == "huya" {
         match crate::platform::huya_follow::fetch_live_statuses(
-            &keys,
+            &huya_required,
             &probe_uids,
             &probe_room_keys,
         )
@@ -1995,11 +2018,13 @@ async fn run_batch_check(
             // 关注列表把重播也算在播：只复核在播项；未复核项单独标记，
             // 不进入可提交状态，也不能拿来开停录。
             Ok(batch) => {
+                let review_started = Instant::now();
                 let outcome = crate::platform::huya_follow::confirm_live(batch.statuses).await;
                 let mut result = BatchFetchResult {
                     statuses: outcome.reviewed,
                     incomplete_coverage: batch.coverage.incomplete,
                     unreviewed: outcome.unreviewed.len(),
+                    review_started: Some(review_started),
                     ..Default::default()
                 };
                 for item in &outcome.unreviewed {
@@ -2038,7 +2063,9 @@ async fn run_batch_check(
                 incomplete_coverage,
                 cooldown,
                 unreviewed: confirm_failed,
+                review_started,
             } = batch;
+            let batch_round_started = review_started.unwrap_or(request_started);
             let partial_until = cooldown.map(|wait| Instant::now() + Duration::from_secs(wait));
             if let Some(until) = partial_until {
                 *not_before.lock().unwrap_or_else(|e| e.into_inner()) = Some(until);
@@ -2095,13 +2122,17 @@ async fn run_batch_check(
                         by_short_id,
                     } = &snapshot.data
                     {
-                        for room in &probe_rooms {
+                        for (room, sent) in probe_rooms.iter().zip(probe_epochs) {
                             let matched = if platform == "huya" {
                                 match_huya_follow_status(room, by_uid, by_room_id, by_short_id)
                             } else {
                                 by_uid.get(room.room_key.trim())
                             };
                             if let Some(status) = matched {
+                                let _commit = recorder.room_commit(&room.id).await;
+                                if !batch_snapshot_current(&db, room, sent) {
+                                    continue;
+                                }
                                 maybe_promote_follow_room(&db, platform, room, status);
                                 probe_hits += 1;
                             }
@@ -2112,7 +2143,7 @@ async fn run_batch_check(
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(snapshot);
             }
-            for room in rooms {
+            for (room, sent) in rooms.into_iter().zip(epochs) {
                 let matched = if platform == "huya" {
                     match_huya_follow_status(&room, &by_key, &huya_by_room_id, &huya_by_short_id)
                 } else {
@@ -2126,13 +2157,21 @@ async fn run_batch_check(
                 match matched {
                     Some(status) => {
                         clear_batch_missing(&missing_streaks, &room.id);
-                        maybe_promote_follow_room(&db, platform, &room, status);
+                        // 正式批量房已带 batch_follow。此处预写 UID 会改 updated_at，
+                        // 使本轮回包被自己的快照检查拒绝。交给房态提交一起写入。
                         let info = Arc::new(batch_room_info(status, &room, platform));
                         // 先写状态、推事件，再把开录/停录扔到独立任务：
                         // 第 50 个房间不该等前 49 个 ffmpeg 启动完才更新。
-                        let outcome =
-                            check_room_info_deferred(&app, &db, &broker, &recorder, &room, info)
-                                .await;
+                        let outcome = check_room_info_deferred(
+                            &app,
+                            &db,
+                            &broker,
+                            &recorder,
+                            &room,
+                            info,
+                            ObservationSource::FollowBatch(batch_round_started, sent),
+                        )
+                        .await;
                         send_batch_outcome(&tx, &completed, room.id, outcome);
                     }
                     // 批量没返回这个房间：先区分平台冷却、未完成/未读范围与真实缺项；
@@ -2230,7 +2269,7 @@ async fn run_batch_check(
                 platform,
                 authed,
                 rooms = total,
-                keys = keys.len(),
+                keys = key_count,
                 returned,
                 live,
                 missing,
@@ -2356,6 +2395,7 @@ fn match_huya_follow_status<'a>(
     by_room_id: &'a HashMap<String, omnirec_ipc::LiveStatus>,
     by_short_id: &'a HashMap<String, omnirec_ipc::LiveStatus>,
 ) -> Option<&'a omnirec_ipc::LiveStatus> {
+    let key = room.room_key.trim();
     if let Some(uid) = room
         .platform_uid
         .as_deref()
@@ -2363,10 +2403,19 @@ fn match_huya_follow_status<'a>(
         .filter(|uid| !uid.is_empty())
     {
         if let Some(status) = by_uid.get(uid) {
+            // 旧 UID 指向另一间时，优先使用本轮明确属于当前数字房号的结果。
+            if !key.is_empty()
+                && key.bytes().all(|b| b.is_ascii_digit())
+                && status.room_id.as_deref().map(str::trim) != Some(key)
+            {
+                if let Some(exact) = by_room_id.get(key) {
+                    return Some(exact);
+                }
+            }
             return Some(status);
         }
     }
-    let key = room.room_key.trim().to_ascii_lowercase();
+    let key = key.to_ascii_lowercase();
     if !key.is_empty() {
         if let Some(status) = by_room_id.get(&key) {
             return Some(status);
@@ -2403,12 +2452,10 @@ fn maybe_promote_follow_room(
                 "斗鱼房间补齐批量标记失败"
             ),
         },
-        "huya" => {
+        "huya" if !is_huya_required_batch_room(room) => {
             let uid = status.uid.trim();
-            let uid_changed = !uid.is_empty() && room.platform_uid.as_deref() != Some(uid);
-            if !room.batch_follow || uid_changed {
-                let uid_opt = (!uid.is_empty()).then_some(uid);
-                match db.mark_platform_batch_room(&room.id, "huya", uid_opt) {
+            if !uid.is_empty() {
+                match db.mark_platform_batch_room(&room.id, "huya", Some(uid)) {
                     Ok(()) => {
                         if !room.batch_follow {
                             tracing::info!(
@@ -2462,10 +2509,7 @@ fn try_match_follow_snapshot(
             let live = match_douyin_live_follow(room, by_web_rid, by_uid, by_internal)?;
             let current = db.get_room(&room.id).ok().flatten();
             let target = current.as_ref().unwrap_or(room);
-            let uid_changed = target.platform_uid.as_deref() != Some(live.uid.as_str());
-            let internal_changed =
-                target.internal_room_id.as_deref() != Some(live.internal_room_id.as_str());
-            if !target.batch_follow || uid_changed || internal_changed {
+            if douyin_live_needs_batch_mark(target, live) {
                 match db.mark_douyin_batch_room(
                     &target.id,
                     Some(&live.uid),
@@ -2689,7 +2733,7 @@ fn batch_room_info(
         "liveStatus": if status.is_live { 1 } else { 0 },
         "videoLoop": status.video_loop,
     });
-    // 只有 B 站有账号 UID；斗鱼的 status.uid 就是房间号，写进 extra
+    // B 站和虎牙有账号 UID；斗鱼的 status.uid 就是房间号，写进 extra
     // 会被 platform_uid_of 当成账号 UID 落库，污染「斗鱼没有 UID」的约束。
     if platform == "bilibili" || platform == "huya" {
         extra["uid"] = serde_json::Value::String(status.uid.clone());
@@ -2716,7 +2760,58 @@ fn batch_room_info(
     }
 }
 
-/// 单房间检查入口。
+/// 本次房态结果的来源：决定是否参与首次标题核对以及用于对账的请求发起时刻。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ObservationSource {
+    /// 正常定时监控的单房请求（含关注批量失败/缺失后的单房回退）。
+    Scheduled,
+    /// 正常定时监控的批量/复核结果，携带本轮实际请求发起时刻，不依赖响应完成时间。
+    ScheduledBatch(Instant),
+    /// 由已登记房间发起的批量检查同时绑定请求发起时的房间代次。
+    FollowBatch(Instant, u64),
+    /// 用户手动刷新，不消耗定时核对次数。
+    ManualRefresh,
+    /// 新增、恢复、命令查询等主动入口，不消耗定时核对次数。
+    Command,
+    /// 复用关注列表/内存缓存快照，可能早于开录，不参与核对。
+    Snapshot,
+}
+
+/// 可下发给录制器的一次有效观测轮次：真实请求发起时刻 + 是否正常定时监控。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ObservationRound {
+    started: Instant,
+    scheduled: bool,
+}
+
+impl ObservationSource {
+    fn review_round(self, info: &RoomInfo) -> Option<ObservationRound> {
+        match self {
+            Self::Scheduled => {
+                crate::broker::room_observation_start(info).map(|started| ObservationRound {
+                    started,
+                    scheduled: true,
+                })
+            }
+            Self::ScheduledBatch(started) | Self::FollowBatch(started, _) => {
+                Some(ObservationRound {
+                    started,
+                    scheduled: true,
+                })
+            }
+            Self::ManualRefresh | Self::Command => {
+                crate::broker::room_observation_start(info).map(|started| ObservationRound {
+                    started,
+                    scheduled: false,
+                })
+            }
+            // 复用快照可能是旧请求/缓存数据，即使内容看起来新鲜也不能计次或触发清理。
+            Self::Snapshot => None,
+        }
+    }
+}
+
+/// 单房间检查入口（监控内部）：正常定时轮次，允许首次标题核对计次。
 ///
 /// 这里故意没有信号量：平台的请求节流交给 broker（同房间 1.5 秒闸门、
 /// 平台失败退避）和房间自己的排期，不再用固定并发池把几百个房间串成队列。
@@ -2727,7 +2822,15 @@ async fn run_check(
     recorder: &Arc<Recorder>,
     room: &omnirec_ipc::RoomRecord,
 ) -> Outcome {
-    check_room(app, db, broker, recorder, room).await
+    check_room_with_source(
+        app,
+        db,
+        broker,
+        recorder,
+        room,
+        ObservationSource::Scheduled,
+    )
+    .await
 }
 
 /// 平台报离线时到底停不停录（R2）。
@@ -2741,38 +2844,33 @@ pub(crate) fn should_stop_for_offline(
     confirmed && growth == crate::recorder::FileGrowth::Stopped
 }
 
-/// 单房间自动录制规则：标题包含/排除关键词。
+/// 按设计 286 第 2 节归一关键词：中英文逗号拆词、去首尾空白、忽略大小写并去重。
+pub(crate) fn normalized_keywords(value: Option<&str>) -> Vec<String> {
+    let mut words: Vec<String> = value
+        .unwrap_or_default()
+        .split([',', '，'])
+        .map(str::trim)
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    words.sort_unstable();
+    words.dedup();
+    words
+}
+
+/// 先看排除词，再判断是否至少命中一个包含词。与设置保存和首次标题核对共用拆词规则。
+pub(crate) fn title_mismatch(room: &omnirec_ipc::RoomRecord, name: &str) -> Option<&'static str> {
+    let title = name.to_lowercase();
+    let matches = |words: &[String]| words.iter().any(|word| title.contains(word));
+    if matches(&normalized_keywords(room.title_exclude.as_deref())) {
+        return Some("excluded");
+    }
+    let include = normalized_keywords(room.title_include.as_deref());
+    (!include.is_empty() && !matches(&include)).then_some("notIncluded")
+}
+
 pub(crate) fn auto_record_allowed(room: &omnirec_ipc::RoomRecord, room_name: &str) -> bool {
-    let title = room_name.to_lowercase();
-    let keywords = |value: &str| {
-        value
-            .split([',', '，'])
-            .map(str::trim)
-            .filter(|word| !word.is_empty())
-            .map(str::to_lowercase)
-            .collect::<Vec<_>>()
-    };
-    if let Some(include) = room
-        .title_include
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-    {
-        let words = keywords(include);
-        if !words.is_empty() && !words.iter().any(|word| title.contains(word)) {
-            return false;
-        }
-    }
-    if let Some(exclude) = room
-        .title_exclude
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-    {
-        let words = keywords(exclude);
-        if words.iter().any(|word| title.contains(word)) {
-            return false;
-        }
-    }
-    true
+    title_mismatch(room, room_name).is_none()
 }
 
 /// 这一路录制实际在往哪个目录写（R5）。
@@ -2796,20 +2894,34 @@ async fn fetch_room_info_fresh(
 }
 
 /// 检测一个房间，并把结果归类成排期需要的四种情况。
-async fn check_room(
+/// 命令/恢复/新增触发的主动查询按非定时轮次传递，不消耗首次标题核对次数。
+pub(crate) async fn check_room(
     app: &AppHandle,
     db: &Db,
     broker: &StreamBroker,
     recorder: &Arc<Recorder>,
     room: &omnirec_ipc::RoomRecord,
 ) -> Outcome {
+    check_room_with_source(app, db, broker, recorder, room, ObservationSource::Command).await
+}
+
+async fn check_room_with_source(
+    app: &AppHandle,
+    db: &Db,
+    broker: &StreamBroker,
+    recorder: &Arc<Recorder>,
+    room: &omnirec_ipc::RoomRecord,
+    source: ObservationSource,
+) -> Outcome {
     let epoch = room_epoch(&room.id);
     match fetch_room_info_fresh(broker, room).await {
-        Ok(info) => check_room_info(app, db, broker, recorder, room, info, Some(epoch)).await,
+        Ok(info) => {
+            check_room_info(app, db, broker, recorder, room, info, (Some(epoch), source)).await
+        }
         Err(PlatformError::NotLive) => {
             // 平台明确返回「未开播」：统一走离线状态推进，确保 is_live 归零并触发自动停录确认。
             let info = Arc::new(offline_room_info(room));
-            check_room_info(app, db, broker, recorder, room, info, Some(epoch)).await
+            check_room_info(app, db, broker, recorder, room, info, (Some(epoch), source)).await
         }
         Err(err) => check_room_error(app, db, recorder, room, err, Some(epoch)).await,
     }
@@ -2827,12 +2939,30 @@ async fn check_room_with_live(
     match fetch_room_info_fresh(broker, room).await {
         Ok(info) => {
             let is_live = info.is_live;
-            let outcome = check_room_info(app, db, broker, recorder, room, info, Some(epoch)).await;
+            let outcome = check_room_info(
+                app,
+                db,
+                broker,
+                recorder,
+                room,
+                info,
+                (Some(epoch), ObservationSource::Scheduled),
+            )
+            .await;
             (outcome, Some(is_live))
         }
         Err(PlatformError::NotLive) => {
             let info = Arc::new(offline_room_info(room));
-            let outcome = check_room_info(app, db, broker, recorder, room, info, Some(epoch)).await;
+            let outcome = check_room_info(
+                app,
+                db,
+                broker,
+                recorder,
+                room,
+                info,
+                (Some(epoch), ObservationSource::Scheduled),
+            )
+            .await;
             (outcome, Some(false))
         }
         Err(err) => (
@@ -2859,10 +2989,9 @@ async fn check_room_info(
     recorder: &Arc<Recorder>,
     room: &omnirec_ipc::RoomRecord,
     info: Arc<crate::platform::RoomInfo>,
-    expected_epoch: Option<u64>,
+    context: (Option<u64>, ObservationSource),
 ) -> Outcome {
-    let (outcome, action) =
-        apply_room_info(app, db, broker, recorder, room, info, expected_epoch).await;
+    let (outcome, action) = apply_room_info(app, db, broker, recorder, room, info, context).await;
     if let Some(action) = action {
         run_room_action(app, broker, recorder, room, action).await;
     }
@@ -2880,8 +3009,10 @@ async fn check_room_info_deferred(
     recorder: &Arc<Recorder>,
     room: &omnirec_ipc::RoomRecord,
     info: Arc<crate::platform::RoomInfo>,
+    source: ObservationSource,
 ) -> Outcome {
-    let (outcome, action) = apply_room_info(app, db, broker, recorder, room, info, None).await;
+    let (outcome, action) =
+        apply_room_info(app, db, broker, recorder, room, info, (None, source)).await;
     if let Some(action) = action {
         let app = app.clone();
         let broker = broker.clone();
@@ -2916,6 +3047,53 @@ fn needs_room_write(room: &omnirec_ipc::RoomRecord, info: &RoomInfo) -> bool {
             .is_some_and(|uid| room.platform_uid.as_deref() != Some(uid.as_str()))
         || crate::db::internal_room_id_of(info)
             .is_some_and(|id| room.internal_room_id.as_deref() != Some(id.as_str()))
+}
+
+fn batch_snapshot_current(db: &Db, room: &omnirec_ipc::RoomRecord, sent: u64) -> bool {
+    sent == room_epoch(&room.id) && room_snapshot_is_current(db, room, None, sent)
+}
+
+/// 批量/单查从快照到真正落库之间用户可能已经移除、删除重加或改动规则/暂停：
+/// 软删行、旧代次结果、批量旧时间戳快照一律拒绝，不写状态也不触发开录/停录。
+fn room_snapshot_is_current(
+    db: &Db,
+    room: &omnirec_ipc::RoomRecord,
+    expected_epoch: Option<u64>,
+    epoch: u64,
+) -> bool {
+    if let Some(expected) = expected_epoch {
+        return expected == epoch && matches!(db.room_removed(&room.id), Ok(false));
+    }
+    // 批量请求在发起时取得房间快照。updated_at 只有秒级精度，同一秒的设置变化也要拦住。
+    let Ok(Some(current)) = db.get_room(&room.id) else {
+        return false;
+    };
+    current.removed_at.is_none()
+        && current.updated_at == room.updated_at
+        && current.platform == room.platform
+        && current.room_key == room.room_key
+        && current.monitor_paused == room.monitor_paused
+        && current.auto_record == room.auto_record
+        && current.title_include == room.title_include
+        && current.title_exclude == room.title_exclude
+        && current.record_qn == room.record_qn
+        && current.record_line == room.record_line
+        && current.internal_room_id == room.internal_room_id
+        && current.batch_follow == room.batch_follow
+        && current.platform_uid == room.platform_uid
+}
+
+fn commit_room_info_write(
+    db: &Db,
+    room_id: &str,
+    info: &RoomInfo,
+    promote_douyin_batch: bool,
+) -> Result<(), crate::error::AppError> {
+    if promote_douyin_batch {
+        db.update_room_info_and_mark_douyin_batch(room_id, info)
+    } else {
+        db.update_room_info(room_id, info)
+    }
 }
 
 /// 供录制复核/标题补查共用：先核对房间代次、身份与在播证据再写库并读回最新行。
@@ -2953,6 +3131,99 @@ fn auto_start_eligible(
         && auto_record_allowed(room, effective_title)
 }
 
+/// 监控自动开录判定：只接收已确认本场的可信标题；缺标题且关键词生效时
+/// 每个房间场次最多安排一次补查，分清未查/在途/结束：在途不得当查空抢先开录，
+/// 仅排除词且补查已结束（含明确单查空/普通失败）才允许按缺失标题尝试开录。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AutoStartPlan {
+    Idle,
+    Start,
+    FetchTitleThenStart,
+    WaitTitle,
+    WakeTracked,
+    CancelTracked,
+}
+
+fn plan_auto_start(
+    room: &omnirec_ipc::RoomRecord,
+    trusted_title: Option<&str>,
+    rolling_wait_ms: Option<i64>,
+    safety_ok: bool,
+    physical_ok: bool,
+    tracked: bool,
+    title_refetch_claimed: bool,
+) -> AutoStartPlan {
+    let keywords_active = crate::recorder::scene_keywords_active(room);
+    let title_missing = keywords_active && trusted_title.is_none();
+    let missing_allowed = title_missing && crate::recorder::title_allows_missing(room);
+    let in_flight = title_missing && evidence::title_refetch_in_flight(&room.id);
+    let effective_title = trusted_title.unwrap_or("");
+    let eligible_now = (!title_missing || missing_allowed)
+        && auto_start_eligible(room, effective_title, rolling_wait_ms);
+    let user_ok = room.auto_record && !room.monitor_paused && rolling_wait_ms.is_none();
+    if tracked {
+        let intent_ok = safety_ok && (eligible_now || (user_ok && title_missing));
+        if !intent_ok {
+            AutoStartPlan::CancelTracked
+        } else if physical_ok {
+            AutoStartPlan::WakeTracked
+        } else {
+            AutoStartPlan::Idle
+        }
+    } else if title_missing {
+        if !safety_ok || !user_ok || !physical_ok {
+            AutoStartPlan::Idle
+        } else if missing_allowed {
+            AutoStartPlan::Start
+        } else if title_refetch_claimed || in_flight {
+            AutoStartPlan::WaitTitle
+        } else {
+            AutoStartPlan::FetchTitleThenStart
+        }
+    } else if safety_ok && eligible_now && physical_ok {
+        AutoStartPlan::Start
+    } else {
+        AutoStartPlan::Idle
+    }
+}
+
+/// 监控页可见的标题/可信状态快照：用于判断一次成功房态应用后是否需要补发单房事件。
+/// 只包含用户可见字段与场次代次，同文字已确认、同场重复观测不会伪造成变化。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TitleVisibility {
+    scene_generation: u64,
+    live: bool,
+    title: String,
+    title_missing: bool,
+    title_state: Option<String>,
+}
+
+impl TitleVisibility {
+    pub(crate) fn capture(recorder: &Recorder, room: &omnirec_ipc::RoomRecord) -> Self {
+        let view = recorder.view_for_room(room.clone());
+        Self {
+            scene_generation: evidence::scene_generation(&room.id),
+            live: view.room.is_live,
+            title: view.room.title,
+            title_missing: view.title_missing,
+            title_state: view.title_state,
+        }
+    }
+
+    /// 标题补查可能直接命中排除词，之后不会有开录事件替它刷新界面。
+    pub(crate) fn notify_if_changed(
+        &self,
+        app: &AppHandle,
+        recorder: &Recorder,
+        room: &omnirec_ipc::RoomRecord,
+        force: bool,
+    ) {
+        if force || *self != Self::capture(recorder, room) {
+            recorder.broadcast_room(app, &room.id);
+        }
+    }
+}
+
 /// 已经拿到平台房间信息后的统一收尾：写库、判断是否需要开录/停录。
 ///
 /// 单房间轮询和 B 站批量状态都走这里，避免两条路径对「在播/离线」的判断分叉。
@@ -2963,40 +3234,25 @@ async fn apply_room_info(
     recorder: &Arc<Recorder>,
     room: &omnirec_ipc::RoomRecord,
     info: Arc<crate::platform::RoomInfo>,
-    expected_epoch: Option<u64>,
+    (expected_epoch, source): (Option<u64>, ObservationSource),
 ) -> (Outcome, Option<RoomAction>) {
-    // 批量/单查从快照到真正落库之间用户可能已经移除或删除重加：
-    // 软删行、旧代次结果不再写状态，更不能触发开录/停录。
-    match db.room_removed(&room.id) {
-        Ok(false) => {}
-        Ok(true) => {
-            tracing::debug!(room_id = %room.id, "房间已移除，忽略本轮状态");
-            return (Outcome::Ok, None);
-        }
-        Err(err) => {
-            tracing::warn!(%err, room_id = %room.id, "读取房间移除标记失败，忽略本轮状态");
-            return (Outcome::Ok, None);
-        }
-    }
+    let review_round = source.review_round(&info);
+    let commit = recorder.room_commit(&room.id).await;
     let epoch = room_epoch(&room.id);
-    if expected_epoch.is_some_and(|expected| epoch != expected) {
-        tracing::debug!(room_id = %room.id, "房间已删除重加，忽略旧回包");
+    let douyin_hit =
+        room.platform == "douyin" && matches!(source, ObservationSource::FollowBatch(..));
+    if matches!(source, ObservationSource::FollowBatch(_, sent) if sent != epoch)
+        || !room_snapshot_is_current(db, room, expected_epoch, epoch)
+    {
         return (Outcome::Ok, None);
-    }
-    // 批量路径没有随请求携带代次：用快照 updated_at 复核行身份，
-    // 删除重加、规则变更或并发刷新后的旧批量回包一律作废。
-    if expected_epoch.is_none() {
-        match db.get_room(&room.id) {
-            Ok(Some(current))
-                if current.removed_at.is_none() && current.updated_at == room.updated_at => {}
-            _ => return (Outcome::Ok, None),
-        }
     }
     // 核实平台、规范房间与稳定标识；身份不符的迟到/串房回包不写库也不进证据。
     if !evidence::matches_room(room, &info) {
         tracing::debug!(room_id = %room.id, "房态回包房间身份不符，忽略本轮状态");
         return (Outcome::Ok, None);
     }
+    // 用户可见的标题/可信状态基线：只有这一行发生变化时才补广播。
+    let title_before = TitleVisibility::capture(recorder, room);
     // 已有 Active 的旧场基准先写入证据，避免恢复后首次新观测被当作基准。
     recorder.seed_scene_evidence(&room.id);
     // 共享离线证据：迟到旧回包丢弃，同一判定 ID 的重复消费者不重复计数/开停录。
@@ -3021,14 +3277,14 @@ async fn apply_room_info(
         recorder.freeze_scene_start_for_offline(&room.id);
     }
     let mut action = None;
-    // 这一拍查通了：之前那条检测错误已经过时，清掉再推一次事件，
-    // 否则监控页会一直挂着「房间不存在」之类的旧提示（F1）。
-    if recorder.clear_detect_error(&room.id) {
-        recorder.broadcast_room(app, &room.id);
-    }
-    // 只有结构性字段变化才整行写库并推前端（G2）：在线人数按 10 秒节流，
+    // 只有结构性字段变化才整行写库（G2）：在线人数按 10 秒节流，
     // 但每次有效房态都会推进成功时间，失败尝试不会覆盖它。
-    let structural = needs_room_write(room, &info);
+    let structural = needs_room_write(room, &info)
+        || (douyin_hit
+            && info.extra["uid"]
+                .as_str()
+                .is_some_and(|uid| !uid.is_empty() && Some(uid) != room.platform_uid.as_deref()));
+    let mut force_broadcast = false;
     if structural {
         if info.is_live != room.is_live {
             tracing::info!(
@@ -3039,22 +3295,40 @@ async fn apply_room_info(
                 "房间开播状态变化"
             );
         }
-        if let Err(err) = db.update_room_info(&room.id, &info) {
-            // 关键写入失败：不拿旧快照继续判断开录/停录。
+        if let Err(err) = commit_room_info_write(db, &room.id, &info, douyin_hit) {
+            // 关键写入失败：不拿旧快照继续判断开录/停录。明确单房查空也随写入失败
+            // 撤销标题门禁完成标记，避免未落库的观测被后续当成已结束。
+            if info.is_live
+                && crate::scene::usable_title(&info).is_none()
+                && crate::scene::explicit_empty_title(&info)
+            {
+                evidence::block_title_refetch_for_generation(
+                    &room.id,
+                    evidence::scene_generation(&room.id),
+                );
+            }
             tracing::warn!(%err, room_id = %room.id, "更新房间信息失败");
             return (Outcome::Ok, None);
         }
-        recorder.broadcast_room(app, &room.id);
+        force_broadcast = true;
     } else {
         match db.touch_room_throttled(&room.id, info.online, ROOM_TOUCH_INTERVAL) {
             Ok(touched) => {
                 // 只在库中人数真的变化时广播；节流命中、人数缺失或同值不刷前端。
                 if touched.online_changed {
-                    recorder.broadcast_room(app, &room.id);
+                    force_broadcast = true;
                 }
             }
-            Err(err) => tracing::debug!(%err, "节流更新房间信息失败"),
+            Err(err) => {
+                tracing::warn!(%err, "节流更新房间信息失败，本轮不参与开录与首次标题核对");
+                return (Outcome::Ok, None);
+            }
         }
+    }
+    // 这一拍查通了且落库成功：之前那条检测错误已经过时，清掉并合并进本轮广播，
+    // 否则监控页会一直挂着「房间不存在」之类的旧提示（F1）。
+    if recorder.clear_detect_error(&room.id) {
+        force_broadcast = true;
     }
 
     // 状态落库后重新读取房间行：读取失败/已移除时不能拿旧快照启动或停录。
@@ -3066,6 +3340,9 @@ async fn apply_room_info(
             return (Outcome::Ok, None);
         }
     };
+    // 首次核对、等待标题和本轮房态在同一房间锁内完成。只推送最终状态，
+    // 避免先显示过时的提示，也不遗漏同名标题从暂缺到已确认的变化。
+    let notify = |force| title_before.notify_if_changed(app, recorder, &current, force);
     match verdict {
         evidence::Verdict::Live | evidence::Verdict::DuplicateLive => {
             if room_epoch(&room.id) != epoch || recorder.room_removed(&room.id) {
@@ -3081,6 +3358,7 @@ async fn apply_room_info(
                             "已确认新场，检查自动开录条件"
                         );
                         recorder.wake_scene_start(app, &room.id);
+                        notify(force_broadcast);
                         return (Outcome::Ok, None);
                     }
                     crate::recorder::SceneConfirmOutcome::Deferred => {
@@ -3088,6 +3366,7 @@ async fn apply_room_info(
                             room_id = %room.id,
                             "新场信号待核实：旧录像仍有效录制，暂不切换或重置次数"
                         );
+                        notify(force_broadcast);
                         return (Outcome::Ok, None);
                     }
                     crate::recorder::SceneConfirmOutcome::NotPending => {}
@@ -3107,49 +3386,77 @@ async fn apply_room_info(
                 reliable_start,
                 start_source,
             );
+            // 已确认同场/有效观测且状态已落库：把本轮真实请求发起时刻与来源交给首次标题核对。
+            if let Some(round) = review_round {
+                recorder.review_live_title(None, &current, &info, round.started, round.scheduled);
+            }
             // 已确认新场阶段的同房观测只更新最新信息/可信标题，不重置标题补查或 5 秒补试。
             let tracked = recorder.note_scene_live_observation(&room.id, &info);
+            // 只消费共享证据里属于本场的可信标题；回填/占位/旧库标题不作为依据。
+            let trusted_title = evidence::committed_title(&room.id);
+            if tracked {
+                if let Some(title) = trusted_title.as_deref() {
+                    recorder.note_scene_title(&room.id, title);
+                }
+            }
+            let keywords_active = crate::recorder::scene_keywords_active(&current);
+            if trusted_title.is_some()
+                || !keywords_active
+                || crate::recorder::title_allows_missing(&current)
+            {
+                recorder.clear_scene_title_waiting(None, &room.id);
+            }
             let rolling_wait_ms = recorder.auto_start_rolling_remaining_ms(&room.id);
-            // 有效标题才参与过滤：本次未取到标题时沿用库中最近一次有效标题。
-            let effective_title = if info.room_name.trim().is_empty() {
-                current.title.as_str()
-            } else {
-                info.room_name.as_str()
-            };
-            // 手动停录、上一场静默、失败冷却、收尾互斥与滚动名额都保留。
-            let eligible_now = auto_start_eligible(&current, effective_title, rolling_wait_ms);
-            let title_pending = tracked && recorder.scene_title_missing(&room.id);
-            let user_ok =
-                current.auto_record && !current.monitor_paused && rolling_wait_ms.is_none();
-            let safety_ok = !recorder.auto_suppressed(&room.id, reliable_start.or(info.started_at))
-                && !recorder.auto_blocked(&room.id, reliable_start.or(info.started_at))
+            let safety_ok = !recorder.auto_suppressed(&room.id)
+                && !recorder.auto_blocked(&room.id, reliable_start)
                 && !recorder.in_failure_cooldown(&room.id)
                 && !recorder.in_start_cooldown(&room.id);
-            let intent_ok = safety_ok && (eligible_now || (user_ok && title_pending));
-            let eligible =
-                intent_ok && !recorder.is_recording(&room.id) && !recorder.is_finalizing(&room.id);
+            let physical_ok = !recorder.is_recording(&room.id) && !recorder.is_finalizing(&room.id);
+            let plan = plan_auto_start(
+                &current,
+                trusted_title.as_deref(),
+                rolling_wait_ms,
+                safety_ok,
+                physical_ok,
+                tracked,
+                evidence::title_refetch_claimed(&room.id),
+            );
             if tracked {
                 // 新场阶段所有自动入口都走同一调度与标题门禁；不再直接开第二条。
-                if !intent_ok {
-                    let previous = recorder.last_error(&room.id);
-                    recorder.cancel_scene_start(&room.id);
-                    if previous != recorder.last_error(&room.id) {
-                        recorder.broadcast_room(app, &room.id);
+                match plan {
+                    AutoStartPlan::CancelTracked => {
+                        let previous = recorder.last_error(&room.id);
+                        recorder.cancel_scene_start(&room.id);
+                        if previous != recorder.last_error(&room.id) {
+                            force_broadcast = true;
+                        }
                     }
-                } else if eligible {
-                    recorder.reactivate_scene_start(app, &room.id);
+                    AutoStartPlan::WakeTracked => {
+                        recorder.reactivate_scene_start(app, &room.id);
+                    }
+                    _ => {}
                 }
+                notify(force_broadcast);
                 return (Outcome::Ok, None);
             }
-            if eligible {
-                action = Some(RoomAction::Start(
-                    Box::new(current.clone()),
-                    epoch,
-                    evidence::scene_generation(&room.id),
-                ));
+            match plan {
+                AutoStartPlan::Start | AutoStartPlan::FetchTitleThenStart => {
+                    action = Some(RoomAction::Start(
+                        Box::new(current.clone()),
+                        epoch,
+                        evidence::scene_generation(&room.id),
+                    ));
+                }
+                AutoStartPlan::WaitTitle => {
+                    recorder.report_scene_title_waiting(None, &current);
+                }
+                _ => {}
             }
+            notify(force_broadcast);
         }
         evidence::Verdict::OfflineReady(token) => {
+            notify(force_broadcast);
+            drop(commit);
             // 两次独立有效离线后复核录像是否仍在增长：增长则丢弃本轮证据并保留手停，
             // 增长未知（读目录/元数据/统计任务失败）暂缓，不能当成停止增长。
             let observed = recorder.active(&room.id);
@@ -3183,7 +3490,7 @@ async fn apply_room_info(
                 action = Some(RoomAction::Stop(epoch, recording.session_id));
             }
         }
-        _ => {}
+        _ => notify(force_broadcast),
     }
     (Outcome::Ok, action)
 }
@@ -3301,7 +3608,16 @@ pub(crate) async fn apply_refreshed_room(
     info: Arc<crate::platform::RoomInfo>,
     expected_epoch: Option<u64>,
 ) -> Outcome {
-    check_room_info(app, db, broker, recorder, room, info, expected_epoch).await
+    check_room_info(
+        app,
+        db,
+        broker,
+        recorder,
+        room,
+        info,
+        (expected_epoch, ObservationSource::ManualRefresh),
+    )
+    .await
 }
 
 /// 平台请求失败：只更新提示与排期分类，不猜测开播状态，不覆盖上次成功时间。
@@ -3697,6 +4013,19 @@ mod tests {
                 .uid,
             "1346609715"
         );
+        let mut changed = status_uid.clone();
+        changed.uid = "303".into();
+        changed.room_id = Some("770000".into());
+        room.room_key = "770000".into();
+        let changed_room = HashMap::from([("770000".into(), changed)]);
+        assert_eq!(
+            match_huya_follow_status(&room, &by_uid, &changed_room, &by_short)
+                .unwrap()
+                .uid,
+            "303",
+            "旧 UID 命中其他房间时仍能找到本房的新 UID"
+        );
+        room.room_key = "660000".into();
         room.platform_uid = None;
         assert_eq!(
             match_huya_follow_status(&room, &HashMap::new(), &by_room, &HashMap::new())
@@ -3713,6 +4042,83 @@ mod tests {
             "1346609715",
             "别名手动房大小写不敏感命中 short_id"
         );
+    }
+
+    #[test]
+    fn huya_uid_change_is_committed_with_first_live_status_after_validation() {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        db.exec_batch_for_test(
+            "INSERT INTO room(id, platform, room_key, canonical_url, platform_uid, batch_follow,
+             auto_record, is_live, host_name, title, created_at, updated_at)
+             VALUES ('hy-290', 'huya', '660000', 'https://www.huya.com/660000', '101', 1,
+             1, 0, '主播', '上一场', 1, 1)",
+        )
+        .unwrap();
+        let room = db.get_room("hy-290").unwrap().unwrap();
+        let sent = room_epoch(&room.id);
+        let status = omnirec_ipc::LiveStatus {
+            uid: "303".into(),
+            room_id: Some("660000".into()),
+            short_id: None,
+            uname: "主播".into(),
+            title: "今天决赛".into(),
+            avatar_url: None,
+            cover_url: None,
+            area_name: None,
+            is_live: true,
+            video_loop: false,
+            started_at: None,
+            online: None,
+        };
+        let by_id = HashMap::from([("660000".into(), status)]);
+        let hit = match_huya_follow_status(&room, &HashMap::new(), &by_id, &HashMap::new())
+            .cloned()
+            .unwrap();
+        // 即使另一个入口尝试晋升，正式房间的 UID 和时间戳也不能提前改变。
+        maybe_promote_follow_room(&db, "huya", &room, &hit);
+        assert!(batch_snapshot_current(&db, &room, sent));
+        let info = batch_room_info(&hit, &room, "huya");
+        assert!(evidence::matches_room(&room, &info));
+        assert!(needs_room_write(&room, &info));
+        assert_eq!(evidence::observe(&room, &info), evidence::Verdict::Live);
+        commit_room_info_write(&db, &room.id, &info, false).unwrap();
+        let fresh = db.get_room(&room.id).unwrap().unwrap();
+        assert!(fresh.batch_follow && fresh.is_live);
+        assert_eq!(fresh.platform_uid.as_deref(), Some("303"));
+        assert_eq!(fresh.internal_room_id.as_deref(), Some("660000"));
+        let title = evidence::committed_title(&room.id);
+        assert_eq!(
+            plan_auto_start(&fresh, title.as_deref(), None, true, true, false, false),
+            AutoStartPlan::Start
+        );
+        evidence::forget(&room.id);
+    }
+
+    #[test]
+    fn huya_old_batch_cannot_overwrite_a_same_second_edit_or_restored_room() {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        db.exec_batch_for_test(
+            "INSERT INTO room(id, platform, room_key, canonical_url, platform_uid, batch_follow, created_at, updated_at)
+             VALUES ('hy-290-stale', 'huya', '770000', 'https://www.huya.com/770000', '101', 1, 1, 1)",
+        ).unwrap();
+        let id = "hy-290-stale";
+        let sent = room_epoch(id);
+        for change in [
+            "platform_uid='202'",
+            "title_exclude='重播'",
+            "monitor_paused=1",
+            "batch_follow=0",
+        ] {
+            let snapshot = db.get_room(id).unwrap().unwrap();
+            assert!(batch_snapshot_current(&db, &snapshot, sent));
+            db.exec_batch_for_test(&format!("UPDATE room SET {change} WHERE id='hy-290-stale'"))
+                .unwrap();
+            assert!(!batch_snapshot_current(&db, &snapshot, sent));
+        }
+        let latest = db.get_room(id).unwrap().unwrap();
+        bump_room_epoch(id);
+        assert!(!batch_snapshot_current(&db, &latest, sent));
+        evidence::forget(id);
     }
 
     #[test]
@@ -3996,6 +4402,69 @@ mod tests {
         let again_hy = db.get_room("hy-m").unwrap().unwrap();
         assert!(again_hy.batch_follow);
         assert_eq!(again_hy.platform_uid.as_deref(), Some("1346609715"));
+    }
+
+    #[test]
+    fn observation_source_distinguishes_scheduled_batch_refresh_command_and_snapshot() {
+        let started = Instant::now();
+        let mut info = RoomInfo {
+            host_name: "主播".into(),
+            room_name: "标题".into(),
+            avatar_url: None,
+            cover_url: None,
+            area_name: None,
+            is_live: true,
+            started_at: None,
+            online: None,
+            stable_id: Some("1".into()),
+            extra: serde_json::json!({ "roomId": 1 }),
+        };
+        // 没有 broker 真实发起时间（合成/缓存）不能把当前时刻当成请求发起时刻。
+        assert_eq!(ObservationSource::Scheduled.review_round(&info), None);
+        assert_eq!(ObservationSource::ManualRefresh.review_round(&info), None);
+        assert_eq!(ObservationSource::Command.review_round(&info), None);
+        assert_eq!(ObservationSource::Snapshot.review_round(&info), None);
+
+        crate::broker::attach_observation_start_for_test(&mut info, started);
+        let shared = info.clone();
+        assert_eq!(
+            ObservationSource::Scheduled.review_round(&info),
+            Some(ObservationRound {
+                started: ObservationSource::Scheduled
+                    .review_round(&shared)
+                    .unwrap()
+                    .started,
+                scheduled: true,
+            })
+        );
+        for source in [ObservationSource::ManualRefresh, ObservationSource::Command] {
+            let round = source.review_round(&info).expect("手动/命令可下发真实时间");
+            assert_eq!(
+                round.started,
+                ObservationSource::Scheduled
+                    .review_round(&info)
+                    .unwrap()
+                    .started
+            );
+            assert!(!round.scheduled, "只有正常定时监控计次");
+        }
+        // 复用关注快照即使内容/时间看似新鲜也不下发，避免旧结果触发清理。
+        assert_eq!(ObservationSource::Snapshot.review_round(&info), None);
+
+        let batch_started = started + Duration::from_millis(25);
+        assert_eq!(
+            ObservationSource::ScheduledBatch(batch_started).review_round(&info),
+            Some(ObservationRound {
+                started: batch_started,
+                scheduled: true,
+            })
+        );
+        // 同一轮批量内所有平台共享同一发起时刻，供录制器按轮去重。
+        let batch_round = ObservationSource::ScheduledBatch(batch_started);
+        assert_eq!(
+            batch_round.review_round(&info).map(|r| r.started),
+            batch_round.review_round(&shared).map(|r| r.started)
+        );
     }
 
     #[test]
@@ -4351,6 +4820,231 @@ mod tests {
             started_at: None,
             started_at_source: None,
         }
+    }
+
+    #[test]
+    fn douyin_batch_internal_id_change_accepts_first_round_and_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("omnirec.db")).unwrap();
+        db.exec_batch_for_test(
+            "INSERT INTO room (id, platform, room_key, platform_uid, internal_room_id, canonical_url, host_name, title, is_live, auto_record, monitor_paused, batch_follow, created_at, updated_at)
+             VALUES ('dy-289-change', 'douyin', 'W-CHANGE', 'U0', 'OLD-ROOM', 'https://live.douyin.com/W-CHANGE', '主播', '旧标题', 0, 1, 0, 1, 0, 0)",
+        )
+        .unwrap();
+        let snapshot = db.get_room("dy-289-change").unwrap().unwrap();
+        let live = live_follow_for("U1", "W-CHANGE", "NEW-ROOM");
+        let promote = douyin_live_needs_batch_mark(&snapshot, &live);
+        assert!(promote, "内部 room_id 变化应触发本次身份一起写入");
+        assert!(room_snapshot_is_current(
+            &db,
+            &snapshot,
+            None,
+            room_epoch(&snapshot.id)
+        ));
+        let info = crate::platform::douyin_follow::live_follow_to_room_info(
+            &live,
+            Some(&snapshot),
+            None,
+            None,
+        );
+        assert!(needs_room_write(&snapshot, &info) || promote);
+        commit_room_info_write(&db, &snapshot.id, &info, promote).unwrap();
+
+        let after = db.get_room(&snapshot.id).unwrap().unwrap();
+        assert_eq!(after.id, snapshot.id, "首轮写入不得更换房间 ID");
+        assert!(after.batch_follow);
+        assert!(after.is_live);
+        assert_eq!(after.platform_uid.as_deref(), Some("U1"));
+        assert_eq!(after.internal_room_id.as_deref(), Some("NEW-ROOM"));
+
+        evidence::forget(&snapshot.id);
+        assert_eq!(
+            evidence::observe(&snapshot, &info),
+            evidence::Verdict::Live,
+            "内部编号变化后旧快照仍应通过同房身份校验"
+        );
+        let trusted = evidence::committed_title(&snapshot.id);
+        assert_eq!(
+            plan_auto_start(&after, trusted.as_deref(), None, true, true, false, false),
+            AutoStartPlan::Start,
+            "首轮房态落库后应进入自动开录"
+        );
+        evidence::forget(&snapshot.id);
+    }
+
+    #[test]
+    fn douyin_batch_unchanged_internal_id_keeps_identity_and_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("omnirec.db")).unwrap();
+        db.exec_batch_for_test(
+            "INSERT INTO room (id, platform, room_key, platform_uid, internal_room_id, canonical_url, host_name, title, is_live, auto_record, monitor_paused, batch_follow, created_at, updated_at)
+             VALUES ('dy-289-same', 'douyin', 'W-SAME', 'U1', 'SAME-ROOM', 'https://live.douyin.com/W-SAME', '主播', '旧标题', 0, 1, 0, 1, 0, 0)",
+        )
+        .unwrap();
+        let snapshot = db.get_room("dy-289-same").unwrap().unwrap();
+        let live = live_follow_for("U1", "W-SAME", "SAME-ROOM");
+        let promote = douyin_live_needs_batch_mark(&snapshot, &live);
+        assert!(!promote, "关注身份与内部编号均未变化时无需补写批量标记");
+        assert!(room_snapshot_is_current(
+            &db,
+            &snapshot,
+            None,
+            room_epoch(&snapshot.id)
+        ));
+        let info = crate::platform::douyin_follow::live_follow_to_room_info(
+            &live,
+            Some(&snapshot),
+            None,
+            None,
+        );
+        commit_room_info_write(&db, &snapshot.id, &info, promote).unwrap();
+
+        let after = db.get_room(&snapshot.id).unwrap().unwrap();
+        assert_eq!(after.id, snapshot.id);
+        assert_eq!(after.internal_room_id.as_deref(), Some("SAME-ROOM"));
+        assert!(after.is_live);
+        evidence::forget(&snapshot.id);
+        assert_eq!(evidence::observe(&snapshot, &info), evidence::Verdict::Live);
+        let trusted = evidence::committed_title(&snapshot.id);
+        assert_eq!(
+            plan_auto_start(&after, trusted.as_deref(), None, true, true, false, false),
+            AutoStartPlan::Start
+        );
+        evidence::forget(&snapshot.id);
+    }
+
+    #[test]
+    fn douyin_pending_promotion_merge_keeps_room_id_and_accepts_first_round() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("omnirec.db")).unwrap();
+        db.exec_batch_for_test(
+            "INSERT INTO room (id, platform, room_key, canonical_url, host_name, title, is_live, auto_record, monitor_paused, batch_follow, created_at, updated_at)
+             VALUES ('dy-289-merge', 'douyin', 'W-MERGE', 'https://live.douyin.com/W-MERGE', '手动主播', '手动标题', 0, 1, 0, 0, 0, 0)",
+        )
+        .unwrap();
+        let live = live_follow_for("U-MERGE", "W-MERGE", "ROOM-MERGE");
+        let mut pending =
+            crate::platform::douyin_follow::live_follow_to_douyin_follow(live.clone());
+        pending.monitor = true;
+        pending.auto_record = true;
+        db.upsert_douyin_follow(&pending, true, true).unwrap();
+
+        let (room_id, info) =
+            crate::platform::douyin_follow::promote_live_in_db(&db, &live, &pending)
+                .unwrap()
+                .expect("应合并到已有手动房");
+        assert_eq!(room_id, "dy-289-merge", "待首播合并不得改变原房间 ID");
+        let promoted = db.get_room(&room_id).unwrap().unwrap();
+        assert!(promoted.batch_follow);
+        assert_eq!(promoted.platform_uid.as_deref(), Some("U-MERGE"));
+        assert_eq!(promoted.internal_room_id.as_deref(), Some("ROOM-MERGE"));
+        assert!(room_snapshot_is_current(
+            &db,
+            &promoted,
+            None,
+            room_epoch(&room_id)
+        ));
+        evidence::forget(&room_id);
+        assert_eq!(evidence::observe(&promoted, &info), evidence::Verdict::Live);
+        let trusted = evidence::committed_title(&room_id);
+        assert_eq!(
+            plan_auto_start(
+                &promoted,
+                trusted.as_deref(),
+                None,
+                true,
+                true,
+                false,
+                false
+            ),
+            AutoStartPlan::Start
+        );
+        evidence::forget(&room_id);
+    }
+
+    #[test]
+    fn douyin_batch_stale_rules_pause_removal_and_cross_room_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("omnirec.db")).unwrap();
+        db.exec_batch_for_test(
+            "INSERT INTO room (id, platform, room_key, platform_uid, internal_room_id, canonical_url, host_name, title, is_live, auto_record, monitor_paused, batch_follow, created_at, updated_at)
+             VALUES
+               ('dy-289-rule', 'douyin', 'W-RULE', 'U1', 'OLD-RULE', 'https://live.douyin.com/W-RULE', '主播', '旧标题', 0, 1, 0, 1, 0, 0),
+               ('dy-289-pause', 'douyin', 'W-PAUSE', 'U1', 'OLD-PAUSE', 'https://live.douyin.com/W-PAUSE', '主播', '旧标题', 0, 1, 0, 1, 0, 0),
+               ('dy-289-remove', 'douyin', 'W-REMOVE', 'U1', 'OLD-REMOVE', 'https://live.douyin.com/W-REMOVE', '主播', '旧标题', 0, 1, 0, 1, 0, 0),
+               ('dy-289-cross', 'douyin', 'W-CROSS', 'U1', 'OLD-CROSS', 'https://live.douyin.com/W-CROSS', '主播', '旧标题', 0, 1, 0, 1, 0, 0)",
+        )
+        .unwrap();
+
+        let rule_snapshot = db.get_room("dy-289-rule").unwrap().unwrap();
+        db.set_room_rules(
+            "dy-289-rule",
+            "",
+            "",
+            Some("只录这个"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!room_snapshot_is_current(
+            &db,
+            &rule_snapshot,
+            None,
+            room_epoch("dy-289-rule")
+        ));
+        let rule_after = db.get_room("dy-289-rule").unwrap().unwrap();
+        let mut same_second = rule_snapshot.clone();
+        same_second.updated_at = rule_after.updated_at;
+        assert!(!batch_snapshot_current(
+            &db,
+            &same_second,
+            room_epoch(&same_second.id)
+        ));
+        assert!(!batch_snapshot_current(
+            &db,
+            &rule_after,
+            room_epoch(&rule_after.id) + 1
+        ));
+        assert!(!rule_after.is_live);
+        assert_eq!(rule_after.internal_room_id.as_deref(), Some("OLD-RULE"));
+
+        let pause_snapshot = db.get_room("dy-289-pause").unwrap().unwrap();
+        db.set_monitor_paused("dy-289-pause", true).unwrap();
+        assert!(!room_snapshot_is_current(
+            &db,
+            &pause_snapshot,
+            None,
+            room_epoch("dy-289-pause")
+        ));
+        let pause_after = db.get_room("dy-289-pause").unwrap().unwrap();
+        assert!(!pause_after.is_live);
+        assert_eq!(pause_after.internal_room_id.as_deref(), Some("OLD-PAUSE"));
+
+        let remove_snapshot = db.get_room("dy-289-remove").unwrap().unwrap();
+        db.delete_room("dy-289-remove").unwrap();
+        assert!(!room_snapshot_is_current(
+            &db,
+            &remove_snapshot,
+            None,
+            room_epoch("dy-289-remove")
+        ));
+        db.restore_room("dy-289-remove").unwrap();
+        assert!(
+            !room_snapshot_is_current(&db, &remove_snapshot, None, room_epoch("dy-289-remove")),
+            "删除重加后的旧批量快照也必须拒绝"
+        );
+
+        let cross_snapshot = db.get_room("dy-289-cross").unwrap().unwrap();
+        let foreign = live_follow_for("U-OTHER", "W-OTHER", "OTHER-ROOM");
+        let foreign_info =
+            crate::platform::douyin_follow::live_follow_to_room_info(&foreign, None, None, None);
+        assert!(
+            !evidence::matches_room(&cross_snapshot, &foreign_info),
+            "其它房间的在播回包不得通过身份校验"
+        );
     }
 
     #[test]
@@ -5528,5 +6222,271 @@ mod tests {
         assert!(!auto_start_eligible(&filtered, title, None));
         // 滚动到期恢复资格后仍需全部既有条件成立。
         assert!(auto_start_eligible(&room, title, None));
+    }
+
+    #[test]
+    fn monitor_auto_start_uses_only_trusted_scene_title_not_db_old_title() {
+        use crate::monitor::evidence;
+        let status = omnirec_ipc::LiveStatus {
+            uid: "42".into(),
+            room_id: None,
+            short_id: None,
+            uname: String::new(),
+            title: String::new(),
+            avatar_url: None,
+            cover_url: None,
+            area_name: None,
+            is_live: true,
+            video_loop: false,
+            started_at: Some(100),
+            online: Some(2),
+        };
+        for (id, include, exclude) in [
+            ("plan-old-include", Some("决赛"), None),
+            ("plan-old-exclude", None, Some("重播")),
+        ] {
+            let mut room = batch_room();
+            room.id = id.into();
+            room.title = "决赛".into();
+            room.title_include = include.map(str::to_string);
+            room.title_exclude = exclude.map(str::to_string);
+            let info = batch_room_info(&status, &room, "bilibili");
+            evidence::forget(id);
+            assert_eq!(evidence::observe(&room, &info), evidence::Verdict::Live);
+            assert!(
+                evidence::committed_title(id).is_none(),
+                "{id}: 批量回填旧标题不能成为本场可信标题"
+            );
+            let trusted = evidence::committed_title(id);
+            assert_eq!(
+                plan_auto_start(&room, trusted.as_deref(), None, true, true, false, false),
+                AutoStartPlan::FetchTitleThenStart,
+                "{id}: 缺标题应安排一次补查，而不是直接放行"
+            );
+            let permit = evidence::begin_title_refetch(id).expect("应可占用本场一次补查");
+            assert!(evidence::title_refetch_in_flight(id));
+            assert_eq!(
+                plan_auto_start(&room, trusted.as_deref(), None, true, true, false, true),
+                AutoStartPlan::WaitTitle,
+                "{id}: 补查在途不能当成查完仍空，不得抢先开录"
+            );
+            assert!(evidence::complete_title_refetch(id, permit));
+            assert!(!evidence::title_refetch_in_flight(id));
+            assert!(evidence::title_refetch_completed(id));
+            if exclude.is_some() {
+                assert_eq!(
+                    plan_auto_start(&room, trusted.as_deref(), None, true, true, false, true),
+                    AutoStartPlan::Start,
+                    "{id}: 仅排除且补查已结束（仍缺标题）允许尝试开录"
+                );
+            } else {
+                assert_eq!(
+                    plan_auto_start(&room, trusted.as_deref(), None, true, true, false, true),
+                    AutoStartPlan::WaitTitle,
+                    "{id}: 包含词缺标题补查结束后仍须等待后续监控取得标题"
+                );
+            }
+            // 无关键词缺标题不等待；已有可信同场标题按规则判断。
+            let no_keywords = omnirec_ipc::RoomRecord {
+                title_include: None,
+                title_exclude: None,
+                ..room.clone()
+            };
+            assert_eq!(
+                plan_auto_start(&no_keywords, None, None, true, true, false, false),
+                AutoStartPlan::Start
+            );
+            let allowed_title = if include.is_some() {
+                "决赛"
+            } else {
+                "决赛下半场"
+            };
+            assert_eq!(
+                plan_auto_start(&room, Some(allowed_title), None, true, true, false, false),
+                AutoStartPlan::Start
+            );
+            if exclude.is_some() {
+                assert_eq!(
+                    plan_auto_start(&room, Some("决赛重播"), None, true, true, false, false),
+                    AutoStartPlan::Idle,
+                    "排除词优先：即使已有可信标题也不开录"
+                );
+            }
+            // 手停/冷却/滚动等安全条件与已有录制状态仍优先。
+            assert_eq!(
+                plan_auto_start(&room, None, None, false, true, false, false),
+                AutoStartPlan::Idle
+            );
+            assert_eq!(
+                plan_auto_start(&room, None, Some(1), true, true, false, false),
+                AutoStartPlan::Idle
+            );
+            assert_eq!(
+                plan_auto_start(&room, Some(allowed_title), None, true, false, false, false),
+                AutoStartPlan::Idle
+            );
+            evidence::forget(id);
+        }
+    }
+
+    #[test]
+    fn monitor_tracked_scene_missing_title_wakes_unified_title_gate() {
+        let id = "plan-tracked-missing";
+        evidence::forget(id);
+        let mut room = batch_room();
+        room.id = id.into();
+        room.title = "决赛".into();
+        room.title_include = Some("决赛".into());
+        room.title_exclude = Some("重播".into());
+        assert_eq!(
+            plan_auto_start(&room, None, None, true, true, true, true),
+            AutoStartPlan::WakeTracked,
+            "已确认换场等待标题也交给统一调度等待提示"
+        );
+        assert_eq!(
+            plan_auto_start(&room, Some("决赛重播"), None, true, true, true, true),
+            AutoStartPlan::CancelTracked
+        );
+        evidence::forget(id);
+    }
+
+    fn title_visibility_room(
+        platform: &str,
+        title: &str,
+        include: Option<&str>,
+        exclude: Option<&str>,
+    ) -> (Recorder, omnirec_ipc::RoomRecord) {
+        let db = Arc::new(Db::open(std::path::Path::new(":memory:")).expect("内存库"));
+        let id = format!("title-vis-{platform}-{}", uuid::Uuid::new_v4());
+        let sql_value = |value: Option<&str>| {
+            value
+                .map(|text| format!("'{text}'"))
+                .unwrap_or_else(|| "NULL".into())
+        };
+        db.exec_batch_for_test(&format!(
+            "INSERT INTO room(id,platform,room_key,canonical_url,title,host_name,is_live,\
+             started_at,auto_record,title_include,title_exclude,created_at,updated_at) \
+             VALUES('{id}','{platform}','123','https://example.org/123','{title}','host',1,100,1,{},{},1,1)",
+            sql_value(include),
+            sql_value(exclude)
+        ))
+        .unwrap();
+        let recorder = Recorder::new(db.clone(), std::env::temp_dir(), None);
+        let room = db.get_room(&id).unwrap().unwrap();
+        evidence::forget(&id);
+        (recorder, room)
+    }
+
+    fn title_visibility_info(title: &str, obs: u64, started_at: Option<i64>) -> RoomInfo {
+        RoomInfo {
+            host_name: "host".into(),
+            room_name: title.into(),
+            avatar_url: None,
+            cover_url: None,
+            area_name: None,
+            is_live: true,
+            started_at,
+            online: Some(7),
+            stable_id: Some("123".into()),
+            extra: serde_json::json!({ "_omnirecObservationId": obs }),
+        }
+    }
+
+    #[test]
+    fn title_visibility_broadcasts_same_text_trust_change_once_and_not_when_unchanged() {
+        for platform in ["bilibili", "douyu", "huya", "douyin"] {
+            let (recorder, room) =
+                title_visibility_room(platform, "历史重播", Some("决赛"), Some("重播"));
+            let before = TitleVisibility::capture(&recorder, &room);
+            assert!(before.title_missing, "{platform}: 本场尚无可信标题");
+            assert_eq!(before.title_state, None);
+
+            // 新回包标题与库中旧文字完全相同，但这次是本场可信标题：用户可见状态仍变化。
+            let first = title_visibility_info("历史重播", 1, Some(100));
+            assert_eq!(evidence::observe(&room, &first), evidence::Verdict::Live);
+            let after = TitleVisibility::capture(&recorder, &room);
+            assert_eq!(after.title, "历史重播");
+            assert!(
+                !after.title_missing,
+                "{platform}: 同文字可信标题应清除标题暂缺"
+            );
+            assert_eq!(
+                after.title_state.as_deref(),
+                Some("excluded"),
+                "{platform}: 命中排除词应显示对应未录制原因"
+            );
+            assert!(
+                before != after,
+                "{platform}: 缺标题到可信/排除变化必须补广播"
+            );
+
+            // 同一文字、同一可信状态、同一人数再次确认：无变化不得再广播。
+            let second = title_visibility_info("历史重播", 2, Some(100));
+            assert_eq!(evidence::observe(&room, &second), evidence::Verdict::Live);
+            let again = TitleVisibility::capture(&recorder, &room);
+            assert_eq!(again, after, "{platform}: 同文字同状态不应产生可见变化");
+
+            evidence::forget(&room.id);
+        }
+    }
+
+    #[test]
+    fn title_visibility_tracks_waiting_match_exclude_and_scene_changes() {
+        let (recorder, room) = title_visibility_room("bilibili", "旧标题", Some("决赛"), None);
+        let missing = TitleVisibility::capture(&recorder, &room);
+        assert!(missing.title_missing);
+        assert_eq!(missing.title_state, None);
+
+        // 明确空标题结束本场补查：界面从暂缺转为“等待确认本场标题”。
+        let mut empty = title_visibility_info("", 1, Some(100));
+        crate::scene::mark_title_explicit_empty(&mut empty.extra, true);
+        assert_eq!(evidence::observe(&room, &empty), evidence::Verdict::Live);
+        let waiting = TitleVisibility::capture(&recorder, &room);
+        assert!(waiting.title_missing);
+        assert_eq!(waiting.title_state.as_deref(), Some("waiting"));
+        assert!(missing != waiting);
+
+        // 收到符合包含词的标题（即使文字需要替换展示）应结束等待。
+        let matched_info = title_visibility_info("决赛下半场", 2, Some(100));
+        assert_eq!(
+            evidence::observe(&room, &matched_info),
+            evidence::Verdict::Live
+        );
+        let matched = TitleVisibility::capture(&recorder, &room);
+        assert!(!matched.title_missing);
+        assert_eq!(matched.title, "决赛下半场");
+        assert_eq!(matched.title_state, None);
+        assert!(waiting != matched);
+
+        let not_included_info = title_visibility_info("今日排位", 3, Some(100));
+        assert_eq!(
+            evidence::observe(&room, &not_included_info),
+            evidence::Verdict::Live
+        );
+        let not_included = TitleVisibility::capture(&recorder, &room);
+        assert_eq!(not_included.title_state.as_deref(), Some("notIncluded"));
+        assert!(matched != not_included);
+
+        // 换场即使标题文字和展示状态碰巧相同，可信场次代次变化也必须通知对应房间。
+        let new_scene_info = title_visibility_info("今日排位", 4, Some(200));
+        assert_eq!(
+            evidence::observe(&room, &new_scene_info),
+            evidence::Verdict::Live
+        );
+        let confirm =
+            evidence::confirm_scene(&room.id, "bilibili", Some(200), None, Some("今日排位"));
+        assert!(confirm.new_scene);
+        let switched = TitleVisibility::capture(&recorder, &room);
+        assert_eq!(switched.scene_generation, not_included.scene_generation + 1);
+        assert_eq!(switched.title_state, not_included.title_state);
+        assert_eq!(switched.title, not_included.title);
+        assert!(not_included != switched);
+
+        // 同场后续观测没有可信状态/标题/场次变化：不广播。
+        let repeat = title_visibility_info("今日排位", 5, Some(200));
+        assert_eq!(evidence::observe(&room, &repeat), evidence::Verdict::Live);
+        let unchanged = TitleVisibility::capture(&recorder, &room);
+        assert_eq!(unchanged, switched);
+        evidence::forget(&room.id);
     }
 }

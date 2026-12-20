@@ -39,6 +39,8 @@ fn receipt(source: &Path, clips: Vec<ManifestClip>) -> SplitManifest {
         splicing: None,
         split_plan: None,
         fallback: None,
+        suspected_overlap: false,
+        internal_summary: None,
     }
 }
 
@@ -1727,5 +1729,29 @@ fn restart_uses_only_matching_capture_receipts_after_process_verification() {
         let restored = matches && !unknown_pid;
         assert_eq!(db.capture_closed_at("s1").unwrap(), restored.then_some(135));
         assert_eq!(receipt.exists(), !restored);
+    }
+}
+
+#[tokio::test]
+async fn unknown_and_inconsistent_repair_versions_keep_the_files_and_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("unrecognized.flv");
+    let part = PathBuf::from(segment::part_name(&source, 0));
+    std::fs::write(&part, b"original").unwrap();
+    let db = Db::open(Path::new(":memory:")).unwrap();
+    seed_recovery_session(&db, &source);
+    let file = manifest_path(&source);
+    for version in [0, 6, 7, 255] {
+        let mut receipt = receipt(&source, vec![clip("s1", &source, 0, None)]);
+        receipt.version = version;
+        receipt.completed = true;
+        write_manifest(&file, &receipt).unwrap();
+        let before = std::fs::read(&file).unwrap();
+        assert!(split_manifest_needs_recovery(&file));
+        assert!(recover_split_manifest(&db, &file, "s1", false)
+            .await
+            .is_none());
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert_eq!(std::fs::read(&part).unwrap(), b"original");
     }
 }

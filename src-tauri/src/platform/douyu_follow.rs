@@ -19,6 +19,7 @@ use omnirec_ipc::{DouyuFollowingPage, LiveStatus};
 
 use crate::proxy::Purpose;
 
+use super::douyu::decode_html_entities;
 use super::http;
 use super::PlatformError;
 
@@ -55,7 +56,7 @@ struct FollowData {
 struct FollowItem {
     #[serde(default, deserialize_with = "de_id_string")]
     room_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_title_string")]
     room_name: String,
     #[serde(default)]
     nickname: String,
@@ -311,6 +312,19 @@ where
     })
 }
 
+/// 关注列表标题只接受字符串；缺失、null 或非字符串按无标题（未知）处理，
+/// 不能从最终空串反推明确空标题。
+fn de_title_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::String(text) => text,
+        _ => String::new(),
+    })
+}
+
 /// 斗鱼在线人数是 "475.4万"、"2093" 这类字符串；解析失败不阻断整行导入。
 fn parse_online(raw: &str) -> Option<u64> {
     let raw = raw.trim();
@@ -329,52 +343,6 @@ fn parse_online(raw: &str) -> Option<u64> {
         return None;
     }
     Some((value * factor).round() as u64)
-}
-
-/// 斗鱼标题里会出现 &amp;、&nbsp; 等 HTML 实体；只解码常见实体，避免引入依赖。
-fn decode_html_entities(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while let Some(index) = rest.find('&') {
-        out.push_str(&rest[..index]);
-        let tail = &rest[index..];
-        let Some(end) = tail.find(';').filter(|end| *end <= 10) else {
-            out.push('&');
-            rest = &tail[1..];
-            continue;
-        };
-        let entity = &tail[1..end];
-        let decoded = match entity {
-            "amp" => Some('&'),
-            "lt" => Some('<'),
-            "gt" => Some('>'),
-            "quot" => Some('"'),
-            "apos" => Some('\''),
-            "nbsp" => Some(' '),
-            _ => entity
-                .strip_prefix("#x")
-                .or_else(|| entity.strip_prefix("#X"))
-                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-                .or_else(|| {
-                    entity
-                        .strip_prefix('#')
-                        .and_then(|dec| dec.parse::<u32>().ok())
-                })
-                .and_then(char::from_u32),
-        };
-        match decoded {
-            Some(ch) => {
-                out.push(ch);
-                rest = &tail[end + 1..];
-            }
-            None => {
-                out.push('&');
-                rest = &tail[1..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out
 }
 
 #[cfg(test)]
@@ -426,6 +394,70 @@ mod tests {
         assert_eq!(parse_online("1.2亿"), Some(120_000_000));
         assert_eq!(parse_online(""), None);
         assert_eq!(parse_online("bad"), None);
+    }
+
+    #[test]
+    fn t02_follow_title_uses_shared_html_decode_and_blank_is_unknown() {
+        let live = FollowItem {
+            room_name: "A&amp;B&#32;直播".into(),
+            ..item("9999", 1, 0)
+        }
+        .into_status()
+        .unwrap();
+        assert_eq!(live.title, "A&B 直播");
+        // 列表空标题只是未知，不能标记为明确空；是否补查由上层根据来源判断。
+        let blank = FollowItem {
+            room_name: "&nbsp;".into(),
+            ..item("9998", 1, 0)
+        };
+        let raw = serde_json::json!({
+            "room_id": "9997",
+            "room_name": blank.room_name,
+            "nickname": "主播",
+            "show_status": 1,
+            "videoLoop": 0,
+            "show_time": 100,
+            "online": "10"
+        });
+        let status = FollowItem::into_status(serde_json::from_value(raw).unwrap()).unwrap();
+        assert_eq!(status.title, " ");
+        assert!(!crate::scene::explicit_empty_title(
+            &crate::platform::RoomInfo {
+                host_name: status.uname.clone(),
+                room_name: status.title.clone(),
+                avatar_url: None,
+                cover_url: None,
+                area_name: None,
+                is_live: true,
+                started_at: None,
+                online: None,
+                stable_id: None,
+                extra: serde_json::json!({}),
+            }
+        ));
+        let blank_raw = FollowItem {
+            room_name: "   ".into(),
+            ..item("9996", 1, 0)
+        };
+        let raw = serde_json::json!({
+            "room_id": "9996",
+            "room_name": blank_raw.room_name,
+            "nickname": "主播",
+            "show_status": 1,
+            "videoLoop": 0,
+            "show_time": 100,
+            "online": "10"
+        });
+        let status = FollowItem::into_status(serde_json::from_value(raw).unwrap()).unwrap();
+        assert_eq!(status.title, "   ");
+        for missing in [
+            serde_json::json!({"room_id": "9995", "show_status": 1}),
+            serde_json::json!({"room_id": "9995", "show_status": 1, "room_name": null}),
+            serde_json::json!({"room_id": "9995", "show_status": 1, "room_name": 123}),
+        ] {
+            let item: FollowItem = serde_json::from_value(missing).expect("缺标题列表项仍应解析");
+            assert_eq!(item.into_status().unwrap().title, "");
+        }
     }
 
     #[test]
