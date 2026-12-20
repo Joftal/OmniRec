@@ -537,8 +537,25 @@ pub(super) async fn build(
     }
     for (hit_index, hit) in hit_plans.iter().enumerate() {
         let ordinal = hit_index + 1;
-        verify_hit_pair(ordinal, "视频", &hit.a_v, &hit.b_v, &part_rows, true)?;
-        verify_hit_pair(ordinal, "音频", &hit.a_a, &hit.b_a, &part_rows, false)?;
+        let source = &hits[hit_index];
+        let copies = source.terminal.map_or(1, |t| t.copies);
+        if source.terminal.is_some() {
+            if !source.valid_terminal_layout() {
+                return Err(format!("第 {ordinal} 处尾部重放范围非法"));
+            }
+            let tail = &source.spans[1];
+            let rows = &part_rows[&tail.part];
+            if tail.video[1] != rows.video.len() as u64 || tail.audio[1] != rows.audio.len() as u64
+            {
+                return Err(format!("第 {ordinal} 处尾部重放未到达双轨末尾"));
+            }
+        }
+        verify_hit_pair(
+            ordinal, "视频", &hit.a_v, &hit.b_v, &part_rows, true, copies,
+        )?;
+        verify_hit_pair(
+            ordinal, "音频", &hit.a_a, &hit.b_a, &part_rows, false, copies,
+        )?;
     }
 
     // B 从后一片片头开始丢弃时，只有后一片不能独立开头/校时，或首帧非关键帧时，
@@ -996,17 +1013,18 @@ fn verify_hit_pair(
     b: &[HitRange],
     part_rows: &HashMap<u32, PartRows>,
     video: bool,
+    copies: u8,
 ) -> Result<(), String> {
     let a_rows = collect_hit_rows(a, part_rows, video)?;
     let b_rows = collect_hit_rows(b, part_rows, video)?;
-    if a_rows.len() != b_rows.len() {
+    if a_rows.is_empty() || a_rows.len().checked_mul(copies.into()) != Some(b_rows.len()) {
         return Err(format!(
             "第 {ordinal} 处内部重复的{label}两份包数不一致：{} / {}",
             a_rows.len(),
             b_rows.len()
         ));
     }
-    for (index, (first, second)) in a_rows.iter().zip(&b_rows).enumerate() {
+    for (index, (first, second)) in a_rows.iter().cycle().zip(&b_rows).enumerate() {
         if first.hash != second.hash {
             return Err(format!(
                 "第 {ordinal} 处内部重复的{label}第 {index} 个包内容摘要不一致"
@@ -1545,7 +1563,14 @@ fn hit_join_time_us(hit: &HitPlan, members: &[MemberPlan]) -> Result<Option<i64>
             }
         }
     }
-    Ok(None)
+    // 尾部没有下一包作为接缝，改为校验最后一帧所在的解码窗口。
+    members
+        .iter()
+        .rev()
+        .find_map(|m| m.planned_video.last())
+        .and_then(|row| row.dts)
+        .map(ticks_to_us_checked)
+        .transpose()
 }
 
 fn noise_drop_expr(ranges: &[(u64, u64)]) -> Option<String> {

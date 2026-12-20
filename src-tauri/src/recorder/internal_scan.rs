@@ -78,6 +78,45 @@ pub(crate) struct Hit {
     pub(crate) end_ms: i64,
     pub(crate) audio_rate: u32,
     pub(crate) audio_samples: u32,
+    /// 尾部被压缩的额外副本数。普通命中不写字段，兼容已有任务和回执。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) terminal: Option<TerminalReplay>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct TerminalReplay {
+    pub(crate) copies: u8,
+    /// 以分片起点为零，双轨都仍有内容的保守终点。
+    pub(crate) retained_ms: i64,
+}
+
+impl Hit {
+    pub(crate) fn valid_terminal_layout(&self) -> bool {
+        let (
+            Some(TerminalReplay {
+                copies: count @ 1..=2,
+                retained_ms,
+            }),
+            [a, b],
+        ) = (self.terminal, self.spans.as_slice())
+        else {
+            return false;
+        };
+        retained_ms > self.start_ms
+            && retained_ms <= self.end_ms
+            && a.first
+            && !b.first
+            && a.part == b.part
+            && [(a.video, b.video), (a.audio, b.audio)]
+                .iter()
+                .all(|([lo, mid], [start, end])| {
+                    *lo > 0
+                        && lo < mid
+                        && mid == start
+                        && start < end
+                        && (mid - lo).checked_mul(count.into()) == Some(end - start)
+                })
+    }
 }
 
 /// 单片、单侧（保留 A 或丢弃 B）的双轨原始包区间，0 基左闭右开。
@@ -1466,6 +1505,118 @@ enum AudioOutcome {
     None { want_prev: bool, want_next: bool },
 }
 
+/// 仅处理连续写入最后一片的完整尾部重放。没有后锚点，必须由密集时间段
+/// 唯一确定重放起点，两轨同时到达文件末尾，且每份逐包相同。
+fn terminal_replay(
+    combined: &Combined,
+    infos: &[PartInfo],
+    b: usize,
+    max_len: usize,
+) -> Option<Hit> {
+    let info = &infos[combined.infos[0]];
+    let video = &combined.video;
+    let audio = &combined.audio;
+    let v_step = info
+        .video
+        .normal_step_us
+        .or(info.video.median_duration_us)?;
+    let a_step = info
+        .audio
+        .median_duration_us
+        .or(info.audio.normal_step_us)?;
+    if !(1..=250_000).contains(&v_step) || !(1..=100_000).contains(&a_step) {
+        return None;
+    }
+    let tail = video.get(b..)?;
+    if tail.is_empty() || tail.len() > max_len * 2 || !tail[0].key {
+        return None;
+    }
+    let len = minimal_period(tail);
+    let copies = tail.len() / len;
+    let a = b.checked_sub(len)?;
+    if !(1..=2).contains(&copies)
+        || !(MIN_VIDEO_PACKETS..=max_len).contains(&len)
+        || a == 0
+        || !slices_equal(video, a, b, len)
+        || (a >= len && slices_equal(video, a - len, a, len))
+    {
+        return None;
+    }
+    let duration = range_duration_us(combined, infos, true, a, b).ok()?;
+    if !(500_000..=WINDOW_US).contains(&duration) {
+        return None;
+    }
+    let time = |v, i| packet_start_content_us(combined, infos, &[0], v, i);
+    let start = time(true, a)?;
+    let last = time(true, b - 1)?;
+    // 第一份必须正常推进。额外副本的总时间跨度不得超过一份的四分之一。
+    if last
+        .checked_sub(start)?
+        .checked_add(v_step)?
+        .abs_diff(duration)
+        > 2 * v_step as u64
+        || video[a..b].windows(2).any(|w| w[0].dts >= w[1].dts)
+        || time(true, video.len() - 1)?.abs_diff(last) > duration as u64 / 4
+    {
+        return None;
+    }
+
+    // 由第一份视频时长缩小音频搜索范围。TS 的同一 PES 内可能按采样重建
+    // 局部时间，检查整个重复区的界限，而非要求每个 AAC 间隔都密集。
+    let tolerance = (v_step + 2 * a_step).clamp(50_000, 150_000);
+    let min = MIN_AUDIO_PACKETS.max(((duration - tolerance) / a_step) as usize);
+    let max = window_packets_limit(Some(a_step)).min(((duration + tolerance) / a_step) as usize);
+    let mut matched = None;
+    for n in min..=max {
+        let Some(first) = audio.len().checked_sub(n * (copies + 1)) else {
+            break;
+        };
+        let second = first + n;
+        if first == 0
+            || !(0..copies).all(|i| slices_equal(audio, first, second + i * n, n))
+            || minimal_period(&audio[first..second]) != n
+            || (first >= n && slices_equal(audio, first - n, first, n))
+            || time(false, first)?.abs_diff(start) > tolerance as u64
+            || time(false, second - 1)?.abs_diff(last) > tolerance as u64
+            || audio[first..second]
+                .windows(2)
+                .any(|w| w[0].dts >= w[1].dts)
+            || !(second..audio.len())
+                .all(|i| time(false, i).is_some_and(|ts| ts.abs_diff(last) <= duration as u64 / 4))
+        {
+            continue;
+        }
+        if matched.replace((first, second, audio.len())).is_some() {
+            return None;
+        }
+    }
+    validate_video_codec_for_range(combined, infos, a, video.len()).ok()?;
+    let audio_range = matched?;
+    validate_audio_codec_for_range(combined, infos, audio_range.0, audio.len()).ok()?;
+    let mut hit = make_hit(
+        combined,
+        infos,
+        &[0],
+        (a, b, video.len()),
+        audio_range,
+        duration,
+        v_step,
+        a_step,
+    )
+    .ok()?;
+    let retained_end = last
+        .checked_add(v_step)?
+        .min(time(false, audio_range.1 - 1)?.checked_add(a_step)?);
+    hit.terminal = Some(TerminalReplay {
+        copies: copies as u8,
+        retained_ms: retained_end / 1000,
+    });
+    if !hit.valid_terminal_layout() {
+        return None;
+    }
+    Some(hit)
+}
+
 fn evaluate_combined(
     combined: &Combined,
     infos: &[PartInfo],
@@ -1487,6 +1638,16 @@ fn evaluate_combined(
             .or(current.video.median_duration_us),
     );
     let video_len = combined.video.len();
+
+    if combined.infos.len() == 1
+        && candidate.info_idx + 1 == infos.len()
+        && candidate.anomaly.kind == AnomalyKind::Dense
+        && be == video_len
+    {
+        if let Some(hit) = terminal_replay(combined, infos, bs.saturating_add(1), max_len) {
+            return Ok(EvalOutcome::Match(hit));
+        }
+    }
 
     let (b, len) = match find_video_square(&combined.video, bs, be, max_len) {
         SquareOutcome::Found { b, len } => (b, len),
@@ -2167,6 +2328,7 @@ fn make_hit(
         end_ms,
         audio_rate,
         audio_samples,
+        terminal: None,
     })
 }
 

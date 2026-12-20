@@ -55,6 +55,17 @@ fn replay(input: &[u8], only_video: bool, advance: bool) -> Vec<u8> {
 }
 
 fn replay_span(input: &[u8], only_video: bool, advance: bool, span_ms: u32) -> Vec<u8> {
+    replay_tags(input, only_video, advance, span_ms, None)
+}
+
+// Some(n) ends the input after n extra copies, without a new frame after the last one.
+fn replay_tags(
+    input: &[u8],
+    only_video: bool,
+    advance: bool,
+    span_ms: u32,
+    tail: Option<u8>,
+) -> Vec<u8> {
     let mut pos = 13;
     let mut start = None;
     let mut end = None;
@@ -93,10 +104,15 @@ fn replay_span(input: &[u8], only_video: bool, advance: bool, span_ms: u32) -> V
         }
     }
     let shift = if advance { end - start } else { 0 };
-    for &(stamp, tag) in &tags {
-        if (start..end).contains(&stamp) && (!only_video || tag[0] == 9) {
-            add(tag, stamp + shift);
+    for copy in 1..=tail.unwrap_or(1) {
+        for &(stamp, tag) in &tags {
+            if (start..end).contains(&stamp) && (!only_video || tag[0] == 9) {
+                add(tag, stamp + shift * u32::from(copy));
+            }
         }
+    }
+    if tail.is_some() {
+        return result;
     }
     for &(stamp, tag) in &tags {
         if stamp >= end {
@@ -309,4 +325,56 @@ async fn sealed_replay_survives_registration_failure_and_restart() {
             .count(),
         1
     );
+}
+
+#[tokio::test]
+#[ignore = "requires ffmpeg, ffprobe and libx264"]
+async fn terminal_replay_matches_clean_prefix_after_real_capture_and_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = source(dir.path());
+    let mut reference = None;
+    for (name, copies, only_video, advance) in [
+        ("prefix", 0, false, false),
+        ("forward", 2, false, true),
+        ("video-only", 2, true, false),
+        ("one", 1, false, false),
+        ("two", 2, false, false),
+    ] {
+        let input = dir.path().join(format!("{name}-in.flv"));
+        let output = dir.path().join(format!("{name}.flv"));
+        std::fs::write(
+            &input,
+            replay_tags(&data, only_video, advance, 2470, Some(copies)),
+        )
+        .unwrap();
+        let capture = build_command(&output, input.to_str().unwrap(), &[], None, 0, 300)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            capture.status.success(),
+            "{}",
+            String::from_utf8_lossy(&capture.stderr)
+        );
+        let part = segment::collect_parts(&output).remove(0);
+        let raw = std::fs::read(&part).unwrap();
+        let hits = internal_scan::scan(&[(0, part.clone())]).await.unwrap();
+        if copies == 0 {
+            assert!(hits.is_empty());
+            segment::merge(&output).await.unwrap();
+            reference = Some(decoded(&output));
+        } else if only_video || advance {
+            assert!(hits.is_empty(), "{name}: {hits:?}");
+        } else {
+            assert_eq!(hits.len(), 1, "{name}: {hits:?}");
+            assert_eq!(hits[0].terminal.map(|t| t.copies), Some(copies));
+            super::splicing::validate_internal_shape(&hits[0]).unwrap();
+            let prepared = segment::Prepared::build_internal(&output, &[], &[], &hits)
+                .await
+                .unwrap();
+            prepared.merge_range(&output, 0, None).await.unwrap();
+            assert_eq!(decoded(&output), *reference.as_ref().unwrap());
+            assert_eq!(std::fs::read(&part).unwrap(), raw);
+        }
+    }
 }

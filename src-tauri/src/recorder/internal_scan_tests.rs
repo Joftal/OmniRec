@@ -354,8 +354,77 @@ fn hit_serialization_roundtrip() {
         end_ms: 30_534,
         audio_rate: 48_000,
         audio_samples: 1024,
+        terminal: None,
     };
     let text = serde_json::to_string(&hit).unwrap();
     let back: Hit = serde_json::from_str(&text).unwrap();
     assert_eq!(hit, back);
+}
+
+#[test]
+fn dense_terminal_replay_requires_entire_matching_tracks_and_final_part() {
+    // 前文 32 帧，正常 32 帧配 50 个 AAC 包，后两份都被挤到最后几个毫秒。
+    let packets = |size: usize, step: i64| -> Vec<HashPacket> {
+        (0..4 * size)
+            .map(|i| {
+                let id = if i < size { i } else { size + i % size };
+                let mut p = hash_packet(id as u64, id % size == 0);
+                p.duration = Some(step);
+                p.dts = Some(if i < 2 * size {
+                    i as i64 * step
+                } else {
+                    (2 * size - 1) as i64 * step + (i + 1 - 2 * size) as i64
+                });
+                p
+            })
+            .collect()
+    };
+    let mut combined = Combined {
+        infos: vec![0],
+        video: packets(32, 3000),
+        audio: packets(50, 1920),
+        video_parts: vec![(0, 0, 128)],
+        audio_parts: vec![(0, 0, 200)],
+    };
+    let mut state = ScreenState::new();
+    for packet in &combined.video {
+        state
+            .feed_line(&packet_line(0, packet.dts.unwrap(), 3000, packet.key))
+            .unwrap();
+    }
+    for packet in &combined.audio {
+        state
+            .feed_line(&packet_line(1, packet.dts.unwrap(), 1920, true))
+            .unwrap();
+    }
+    push_stream_lines(&mut state).unwrap();
+    let info = state.finish(0, PathBuf::from("part.ts")).unwrap();
+    let candidate = CandidateRef {
+        info_idx: 0,
+        anomaly: info.anomalies[0].clone(),
+    };
+    let infos = std::slice::from_ref(&info);
+    let EvalOutcome::Match(mut hit) = evaluate_combined(&combined, infos, &candidate).unwrap()
+    else {
+        panic!("双轨尾部重复未命中")
+    };
+    assert_eq!(hit.spans[1].video, [64, 128]);
+    assert_eq!(hit.spans[1].audio, [100, 200]);
+    assert!(hit.valid_terminal_layout());
+    hit.spans[1].audio[1] -= 1;
+    assert!(!hit.valid_terminal_layout());
+    assert!(!matches!(
+        evaluate_combined(&combined, &[info.clone(), info.clone()], &candidate),
+        Ok(EvalOutcome::Match(_))
+    ));
+    combined.audio[199].hash[0] ^= 1;
+    assert!(terminal_replay(&combined, infos, 64, 500).is_none());
+    combined.audio[199].hash[0] ^= 1;
+    combined.video[127].key = true;
+    assert!(terminal_replay(&combined, infos, 64, 500).is_none());
+    combined.video[127].key = false;
+    for (i, p) in combined.audio.iter_mut().enumerate() {
+        p.dts = Some(i as i64 * 1920);
+    }
+    assert!(terminal_replay(&combined, infos, 64, 500).is_none());
 }

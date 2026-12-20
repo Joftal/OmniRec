@@ -1049,6 +1049,9 @@ impl Timeline {
                 return Err("内部修复越过正式写入进程范围");
             }
             super::splicing::validate_internal_shape(hit)?;
+            if hit.terminal.is_some() && run.is_some_and(|r| r.last_part != hit.spans[0].part) {
+                return Err("尾部修复未位于连续写入的末片");
+            }
             if super::splicing::internal_conflicts(
                 hit,
                 &self.cuts,
@@ -3342,6 +3345,7 @@ mod tests {
             end_ms: 1_000,
             audio_rate: 48_000,
             audio_samples: 1024,
+            terminal: None,
         }
     }
 

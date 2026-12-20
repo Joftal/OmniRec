@@ -532,7 +532,17 @@ async fn hit_window(
     }
     let media_origin = media_start.checked_sub(overlap)?.checked_add(prior_ms)?;
     let hit_start = media_origin.checked_add(hit.start_ms)?;
-    let hit_end = media_origin.checked_add(hit.end_ms)?;
+    let mut hit_end = media_origin.checked_add(hit.end_ms)?;
+    if let Some(tail) = hit.terminal {
+        // 进度上报使用包时间，扫描计入末包时长和解码重排。只有已保留双轨
+        // 全部落入实测区间且偏差很小时才容许这点差异，弹幕仍核对到整段末尾。
+        if media_origin.checked_add(tail.retained_ms)? > media_end
+            || hit_end.saturating_sub(media_end) > 250
+        {
+            return None;
+        }
+        hit_end = media_end;
+    }
     let lower = media_start.checked_sub(overlap)?;
     if hit_start < lower || hit_end > media_end || hit_start > hit_end {
         return None;
@@ -625,6 +635,21 @@ async fn hit_allows(
         run_wall_end: run_end,
         ..window
     };
+    if let Some(tail) = hit.terminal {
+        // 即使原时钟能定位，落在被删除的尾巴上的新消息也没有后续画面可承接。
+        let Some(limit) = window
+            .media_start
+            .checked_add(tail.retained_ms.saturating_sub(hit.start_ms))
+        else {
+            return false;
+        };
+        if events[broad_first..broad_last]
+            .iter()
+            .any(|event| event.reliable_ms.is_some_and(|ms| ms >= limit))
+        {
+            return false;
+        }
+    }
     events_allow_hit(events, &window)
 }
 
@@ -683,6 +708,7 @@ mod tests {
             end_ms,
             audio_rate: 48_000,
             audio_samples: 1024,
+            terminal: None,
         }
     }
 
@@ -840,6 +866,29 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(kept, vec![hit]);
+    }
+
+    #[tokio::test]
+    async fn terminal_replay_keeps_messages_beyond_retained_media() {
+        for (offset, end, safe) in [
+            (8_200, 10_067, true),
+            (9_600, 10_067, false),
+            (8_200, 10_500, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("tail.flv");
+            let w = 1_000_000;
+            let timeline = linear_timeline(&src, w);
+            let mut hit = hit_on(0, 8_000, end);
+            hit.terminal = Some(crate::recorder::internal_scan::TerminalReplay {
+                copies: 1,
+                retained_ms: 9_500,
+            });
+            write_events(&src, &[(w + offset, "batch:0")]);
+            freeze(&src, "s1", &timeline, 1, 0, 0, Default::default()).unwrap();
+            let kept = protect_internal(&src, &timeline, vec![hit]).await.unwrap();
+            assert_eq!(!kept.is_empty(), safe);
+        }
     }
 
     #[tokio::test]

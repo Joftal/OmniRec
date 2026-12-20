@@ -256,7 +256,13 @@ where
     let mut safe: Vec<Hit> = Vec::with_capacity(raw_hits.len());
     let mut unsafe_count = 0u32;
     for hit in raw_hits {
-        if splicing::internal_conflicts(&hit, cuts, dups, &safe) {
+        // 缺片或被排除片也会切断扫描分组。组尾不一定是本次连续写入的真正末尾。
+        let false_tail = hit.terminal.is_some()
+            && !timeline
+                .runs()
+                .iter()
+                .any(|run| run.last_part == hit.spans[0].part);
+        if false_tail || splicing::internal_conflicts(&hit, cuts, dups, &safe) {
             unsafe_count = unsafe_count.saturating_add(1);
             tracing::info!(
                 start_ms = hit.start_ms,
@@ -592,6 +598,7 @@ mod tests {
             end_ms: 2000,
             audio_rate: 48_000,
             audio_samples: 1024,
+            terminal: None,
         }
     }
 

@@ -254,6 +254,15 @@ struct LineExitAttempt {
     manual: bool,
 }
 
+fn process_line_id(platform: &str, line: &str, cdn: Option<&str>) -> String {
+    if matches!(platform, "huya" | "douyu") {
+        if let Some(cdn) = cdn {
+            return format!("cdn:{cdn}");
+        }
+    }
+    line.to_owned()
+}
+
 fn line_exit_attempt(active: &Active) -> Option<LineExitAttempt> {
     if !matches!(
         active.platform.as_str(),
@@ -261,15 +270,11 @@ fn line_exit_attempt(active: &Active) -> Option<LineExitAttempt> {
     ) {
         return None;
     }
-    let id = if matches!(active.platform.as_str(), "huya" | "douyu") {
-        active
-            .process_cdn
-            .as_ref()
-            .map(|v| format!("cdn:{v}"))
-            .unwrap_or_else(|| active.process_line().to_owned())
-    } else {
-        active.process_line().to_owned()
-    };
+    let id = process_line_id(
+        &active.platform,
+        active.process_line(),
+        active.process_cdn.as_deref(),
+    );
     let qn = active
         .pending_respawn
         .as_ref()
@@ -1513,6 +1518,7 @@ enum OfflineSettlement {
 enum OfflineRecheck {
     Confirmed,
     NewScene,
+    Same,
     Unconfirmed,
 }
 
@@ -1532,7 +1538,7 @@ fn offline_recheck_finalize(
             reason: resolve_offline_stop_reason(stop_reason, true),
             confirmed: true,
         },
-        OfflineRecheck::Unconfirmed => WatchStep::Finalize {
+        OfflineRecheck::Same | OfflineRecheck::Unconfirmed => WatchStep::Finalize {
             status,
             reason: resolve_offline_stop_reason(stop_reason, false),
             confirmed: false,
@@ -1968,6 +1974,40 @@ impl Active {
             .map_or(self.recording.line.as_str(), |pending| {
                 pending.group_name.as_str()
             })
+    }
+
+    /// 旧进程已经结束，未接管的空试片没有自己的 Active。只更新选线记忆，
+    /// 不提交画质、线路、进程号，也不再次消耗重建次数。
+    fn note_empty_segment(
+        &mut self,
+        candidate: &StreamCandidate,
+        line: &str,
+        preferred: Option<&str>,
+        egress: u64,
+        now_ms: i64,
+    ) {
+        if self.stop_reason.is_some()
+            || self.wait.is_some()
+            || self.upgrading
+            || self.child.is_some()
+        {
+            return;
+        }
+        let id = process_line_id(
+            &self.platform,
+            line,
+            candidate.attrs.get("cdn").map(String::as_str),
+        );
+        let manual = preferred.is_some_and(|value| value == line || value == id);
+        self.retry.begin_connection(egress);
+        self.retry.note_selection_exit(
+            &id,
+            candidate_qn(candidate),
+            candidate.codec,
+            candidate.format,
+            manual,
+            now_ms,
+        );
     }
 
     /// 提交一次普通线路失败记录：同一进程只记一次，且排除用户/等待/升级/受限/代理异常。
@@ -6068,6 +6108,7 @@ impl Recorder {
                     | crate::monitor::evidence::Verdict::OfflineDuplicate,
                 ) if attempt == 0 => {}
                 SceneCheck::NewScene => return Some(OfflineRecheck::NewScene),
+                SceneCheck::Same => return Some(OfflineRecheck::Same),
                 _ => return Some(OfflineRecheck::Unconfirmed),
             }
         }
@@ -6803,6 +6844,7 @@ impl Recorder {
         broker: &StreamBroker,
         room_id: &str,
         failure: Option<&'static str>,
+        trial: &mut Option<SegmentTrial>,
         reroute_left: &mut bool,
     ) -> WatchStep {
         if self
@@ -6833,6 +6875,25 @@ impl Recorder {
                 let Some(outcome) = self.confirm_offline_twice(app, broker, room_id).await else {
                     return WatchStep::Continue;
                 };
+                // 换档/换编码试片未产出时，旧段仍是唯一正式录像。试片拉起已扣过
+                // 一次普通重建，不能走免计数的等待恢复，也不能再扣一次正常 EOF。
+                if outcome == OfflineRecheck::Same {
+                    tracing::info!(room_id, "同场试片无有效媒体，按剩余次数继续续录");
+                    let retry = self
+                        .respawn_inner(
+                            app,
+                            broker,
+                            room_id,
+                            RespawnSpec::restart(true, *reroute_left),
+                        )
+                        .await;
+                    if !matches!(
+                        self.apply_respawn(app, room_id, trial, retry).await,
+                        RespawnHandled::Failed
+                    ) {
+                        return WatchStep::Continue;
+                    }
+                }
                 offline_recheck_finalize(outcome, std::process::ExitStatus::default(), None)
             }
         }
@@ -6899,52 +6960,54 @@ impl Recorder {
             }
             return WatchStep::Continue;
         }
-        if let Ok(Some(status)) = running.child.try_wait() {
-            let denied =
-                note_recording_denial(broker, room_id, &running.media, &running.stderr_tail);
-            let failure = running.media.failure().map(static_proxy_code);
-            if let Some(done) = trial.take() {
-                if crate::monitor::evidence::has_pending_scene(room_id)
-                    || self.scene_start_tracked(room_id)
-                {
-                    self.isolate_segment_trial_for_new_scene(room_id, done)
-                        .await;
-                } else {
-                    self.discard_segment_trial(room_id, done).await;
-                }
-            }
-            // 新编码的试录还没接管便被源站拒绝。旧段仍需正常收尾，不推断下播。
-            // 已在等待的会话沿用其截止时间，用户停录优先。
-            if denied && !self.has_wait(room_id) {
-                return WatchStep::Finalize {
-                    status,
-                    reason: self
-                        .stop_reason(room_id)
-                        .or_else(|| Some("media_rejected".into())),
-                    confirmed: false,
-                };
-            }
-            return self
-                .segment_trial_failed(app, broker, room_id, failure, reroute_left)
-                .await;
+        let exit = running.child.try_wait().ok().flatten();
+        if exit.is_none() && running.started_mono.elapsed() < STALL_TIMEOUT {
+            return WatchStep::Continue;
         }
-        if running.started_mono.elapsed() >= STALL_TIMEOUT {
-            let failure = running.media.failure().map(static_proxy_code);
-            if let Some(done) = trial.take() {
-                if crate::monitor::evidence::has_pending_scene(room_id)
-                    || self.scene_start_tracked(room_id)
+        let denied = exit.is_some()
+            && note_recording_denial(broker, room_id, &running.media, &running.stderr_tail);
+        let failure = running.media.failure().map(static_proxy_code);
+        if let Some(done) = trial.take() {
+            if crate::monitor::evidence::has_pending_scene(room_id)
+                || self.scene_start_tracked(room_id)
+            {
+                self.isolate_segment_trial_for_new_scene(room_id, done)
+                    .await;
+            } else {
+                if !denied
+                    && failure.is_none()
+                    && !done.quality_trial
+                    && !self.user_signal_pending(room_id)
                 {
-                    self.isolate_segment_trial_for_new_scene(room_id, done)
-                        .await;
-                } else {
-                    self.discard_segment_trial(room_id, done).await;
+                    let mut inner = self.inner.lock().expect("录制状态被污染");
+                    if let Some(active) = inner
+                        .get_mut(room_id)
+                        .filter(|a| a.recording.session_id == old_session_id)
+                    {
+                        active.note_empty_segment(
+                            &done.candidate,
+                            &done.line,
+                            done.preferred_line.as_deref(),
+                            done.egress_key,
+                            self.mono_now_ms(),
+                        );
+                    }
                 }
+                self.discard_segment_trial(room_id, done).await;
             }
-            return self
-                .segment_trial_failed(app, broker, room_id, failure, reroute_left)
-                .await;
         }
-        WatchStep::Continue
+        // 受限目标不按线路故障重试。已有等待窗口沿用原截止时间。
+        if denied && !self.has_wait(room_id) {
+            return WatchStep::Finalize {
+                status: exit.unwrap_or_default(),
+                reason: self
+                    .stop_reason(room_id)
+                    .or_else(|| Some("media_rejected".into())),
+                confirmed: false,
+            };
+        }
+        self.segment_trial_failed(app, broker, room_id, failure, trial, reroute_left)
+            .await
     }
 
     /// 没有等待窗口的无进程断流（如升级回退失败）：fresh 确认同场后按普通恢复尝试。
@@ -7756,7 +7819,8 @@ impl Recorder {
         // 同场另存还在试录时，旧 Active 已摘掉子进程。只有试录完成或已被回收
         // 才能再取流，否则下一轮会覆盖 trial，丢下仍显示「录制中」的会话。
         // 保持在等待截止判断之后，让试录不能延长网络/修复窗口。
-        if trial.is_some() {
+        // 试片失败后的普通重建也可能直接恢复到原档，不能在同一拍再次取流。
+        if trial.is_some() || self.has_child(room_id) {
             return WatchStep::Continue;
         }
         if self.has_wait(room_id) {
@@ -8284,6 +8348,7 @@ impl Recorder {
             return RespawnOutcome::Cancelled;
         }
         let mut reroute_left = spec.allow_reroute;
+        let mut recheck_address = confirmed && spec.budget == RespawnBudget::Restart;
         let mut fresh = spec.fresh;
         let mut remaining = None;
         let acquired = loop {
@@ -8347,7 +8412,31 @@ impl Recorder {
                     return RespawnOutcome::Failed;
                 }
                 AcquireOutcome::StreamNotReady { message } => {
-                    tracing::warn!(room_id, %message, "续录时源站暂未生成播放地址，等待复核");
+                    if recheck_address {
+                        recheck_address = false;
+                        tracing::info!(room_id, "续录地址暂未就绪，5 秒后复核同场并补查一次");
+                        if self
+                            .sleep_respawn_delay(room_id, &session_id, Duration::from_secs(5))
+                            .await
+                        {
+                            return RespawnOutcome::Cancelled;
+                        }
+                        match self.scene_check(app, broker, room_id).await {
+                            Some(SceneCheck::Same) => {
+                                remaining = None;
+                                fresh = true;
+                                continue;
+                            }
+                            Some(SceneCheck::NewScene) => {
+                                self.cancel_respawn_for_new_scene(app, broker, room_id)
+                                    .await;
+                                return RespawnOutcome::Cancelled;
+                            }
+                            None => return RespawnOutcome::Cancelled,
+                            _ => {}
+                        }
+                    }
+                    tracing::warn!(room_id, %message, "续录时源站暂未生成播放地址");
                     return RespawnOutcome::Failed;
                 }
                 AcquireOutcome::Failed(err) => {

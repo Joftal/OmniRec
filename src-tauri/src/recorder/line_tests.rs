@@ -1178,3 +1178,42 @@ fn menu_preview_matches_stream_prefs_and_reports_explicit_unrecordable_reason() 
         None
     );
 }
+
+#[tokio::test]
+async fn empty_segment_counts_attempted_quality_without_committing_it_or_charging_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    for platform in ["bilibili", "douyu", "huya", "douyin"] {
+        let mut active = auto_active(platform, "old", &dir.path().join("old.flv"));
+        stop_test_active(&mut active).await;
+        active.stop_reason = None;
+        active.child = None;
+        let mut next = candidate("原画", 10000, Codec::H264, StreamFormat::Flv, 5000);
+        next.attrs.insert("cdn".into(), "new".into());
+        let id = line_id(platform, "new");
+        for attempt in 1..=2 {
+            SegmentTrial::note_launch(&mut active, true);
+            let now = i64::from(attempt) * 1000;
+            active.note_empty_segment(&next, "new", Some(&id), 7, now);
+            assert_eq!(active.restarts, attempt);
+            assert_eq!(active.eof_retries, 0);
+            assert_eq!(active.recording.line, "old");
+            assert_eq!(active.qn, 250);
+            let lines = active.retry.lines();
+            assert_eq!(lines.selection_quality_streak(7, 10000, now), attempt);
+            assert_eq!(lines.selection_quality_streak(7, 250, now), 0);
+            assert_eq!(
+                lines.selection_combo_demoted(7, 10000, next.codec, next.format, &id, now),
+                attempt == 2
+            );
+        }
+        active.stop_reason = Some("stopped".into());
+        active.note_empty_segment(&next, "new", None, 7, 3000);
+        assert_eq!(
+            active
+                .retry
+                .lines()
+                .selection_quality_streak(7, 10000, 3000),
+            2
+        );
+    }
+}

@@ -181,7 +181,11 @@ pub(crate) fn validate_internal_shape(hit: &Hit) -> Result<(), &'static str> {
             }
         }
     }
-    if totals[0].contains(&0) || totals[0] != totals[1] {
+    if hit.terminal.is_some() {
+        if !hit.valid_terminal_layout() {
+            return Err("内部修复尾部副本与原始范围不一致");
+        }
+    } else if totals[0].contains(&0) || totals[0] != totals[1] {
         return Err("内部修复缺少保留或丢弃范围");
     }
     for video in [true, false] {
@@ -865,6 +869,7 @@ mod tests {
             end_ms,
             audio_rate: 48_000,
             audio_samples: 1024,
+            terminal: None,
         }
     }
 
