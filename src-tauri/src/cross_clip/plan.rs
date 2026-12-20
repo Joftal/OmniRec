@@ -438,11 +438,11 @@ pub(crate) async fn prepare(
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Receipt {
-    ids: Vec<String>,
+    pub(crate) ids: Vec<String>,
     versions: Vec<String>,
     ranges: Vec<(i64, i64)>,
     canvas: Option<(u32, u32)>,
-    token: String,
+    pub(crate) token: String,
 }
 impl Edit {
     fn canvas(&self) -> Option<(u32, u32)> {

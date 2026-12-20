@@ -128,8 +128,20 @@ test("each restore stage and reason maps to structured copy without parsing mess
   assert.equal(view("retrying", "temporary", 3).detailKey, "monitor.restoreState.detailLimit");
   assert.equal(view("retrying", "temporary", 3).showNextCheck, false);
   assert.equal(view("retrying", "unsafe", 1).detailKey, "monitor.restoreState.detailUnsafe");
+  assert.ok(RESTORE_REASONS.includes("quick_fallback"));
   assert.equal(view("paused", "limit", 3).detailKey, "monitor.restoreState.detailLimit");
   assert.equal(view("paused", "unstable", 0).detailKey, "monitor.restoreState.detailUnstable");
+  assert.equal(view("paused", "quick_fallback", 0).detailKey, "monitor.restoreState.detailQuickFallback");
+  assert.equal(view("paused", "quick_fallback", 0).tone, "warn");
+  assert.equal(view("paused", "quick_fallback", 0).showAttempts, false);
+  assert.equal(view("paused", "quick_fallback", 0).showNextCheck, false);
+  assert.notEqual(
+    view("paused", "quick_fallback", 0).detailKey,
+    view("paused", "unstable", 0).detailKey,
+  );
+  assert.equal(view("retrying", "quick_fallback", 0).detailKey, "monitor.restoreState.detailQuickFallback");
+  assert.equal(view("deferred", "quick_fallback", 0).detailKey, "monitor.restoreState.detailQuickFallback");
+  assert.equal(view("checked_once", "quick_fallback", 0).detailKey, "monitor.restoreState.detailQuickFallback");
   assert.equal(view("paused", "credential", 0).detailKey, "monitor.restoreState.detailCredential");
   assert.equal(view("paused", null).detailKey, "monitor.restoreState.detailPaused");
   assert.equal(view("retrying", "unstable", 0).detailKey, "monitor.restoreState.detailUnstable");
@@ -183,6 +195,18 @@ test("restore copy matches the zh-CN / en-US product wording with meta only when
   assert.deepEqual(limit.meta, []);
   assert.match(render("retrying", "temporary", 3).detail, /原画已试 3 次，暂未录通/);
   assert.match(render("paused", "unstable", 0).detail, /两次升到原画后都很快中断/);
+  const quickFallback = render("paused", "quick_fallback", 0);
+  assert.equal(
+    quickFallback.detail,
+    "原画两次恢复后很快断开，已继续录制高清。本场暂停主动升档，断流重连时仍会尝试原画。",
+  );
+  assert.notEqual(quickFallback.detail, render("paused", "unstable", 0).detail);
+  assert.deepEqual(quickFallback.meta, []);
+  const quickFallbackEn = render("paused", "quick_fallback", 0, "en");
+  assert.match(quickFallbackEn.detail, /restored twice/);
+  assert.match(quickFallbackEn.detail, /paused/i);
+  assert.match(quickFallbackEn.detail, /reconnect/i);
+  assert.doesNotMatch(quickFallbackEn.detail + quickFallbackEn.meta.join(" "), CJK);
   assert.match(render("paused", "unsafe", 0).detail, /无法确认画面能接上/);
   assert.match(render("paused", "credential", 0).detail, /原画需要登录或会员权限/);
   assert.match(render("paused", null, 0).detail, /主动检查已暂停/);

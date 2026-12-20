@@ -473,3 +473,51 @@ async fn independent_chat_in_new_legacy_and_mixed_merges() {
         }
     }
 }
+
+/// 真实平台很难稳定提供同参数的两个交接档位，使用已知时间轴验证正式交接到成片登记。
+#[tokio::test]
+#[ignore = "requires FFmpeg and libx264"]
+async fn automatic_lossless_merge_saves_one_copy_without_touching_originals() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let files = [
+        sample(dir, "a", 0., "libx264", ""),
+        sample(dir, "b", 10., "libx264", ""),
+    ];
+    let hashes = files
+        .each_ref()
+        .map(|f| crate::fsutil::file_sha256(f).unwrap());
+    let (db, rows) = grouped(dir, &files);
+    db.set_setting("record.auto_merge_quality", "true").unwrap();
+    db.auto_begin("p0").unwrap();
+    db.mark_handover("p0", "p1").unwrap();
+    db.auto_handoff("p0", "p1", true, false).unwrap();
+    db.auto_end("p1", false).unwrap();
+    assert!(!db.auto_eligible("p0").unwrap());
+    db.bind_tail("p0", "p0").unwrap();
+    assert!(db.auto_eligible("p0").unwrap());
+    let preview = prepare(&db, &rows, &files).await.unwrap().preview;
+    assert!(!preview.transcode);
+    let jobs = crate::jobs::Jobs::new();
+    let request = || crate::commands::MergeRequest::Automatic {
+        group: "p0".into(),
+        version: preview.token.clone(),
+    };
+    let result =
+        crate::commands::run_merge_inner(&db, &jobs, dir, rows.clone(), None, None, request())
+            .await
+            .unwrap();
+    assert!(Path::new(&result.path).is_file());
+    assert!(db.auto_rows().unwrap().is_empty());
+    assert!(
+        crate::commands::run_merge_inner(&db, &jobs, dir, rows, None, None, request())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        hashes,
+        files
+            .each_ref()
+            .map(|f| crate::fsutil::file_sha256(f).unwrap())
+    );
+}

@@ -25,7 +25,7 @@ import ImportFollowsDialog from "./ImportFollowsDialog";
 import RoomRules from "./RoomRules";
 import InlineNote from "./InlineNote";
 import InlineTags from "./InlineTags";
-import { parseTags } from "./roomRuleInput";
+import { parseTags, type GlobalSplitDefaults } from "./roomRuleInput";
 import {
   douyinPoolList,
   isTauri,
@@ -115,7 +115,7 @@ type ActiveRecording = NonNullable<RoomView["recording"]> & {
   savedLine?: string | null;
   qualityState?: string | null;
 };
-type RecordMenuSettings = {
+type RecordMenuSettings = GlobalSplitDefaults & {
   defaultRecordQn: number;
   recordCodec: string;
   recordSourceFormat: string;
@@ -827,6 +827,8 @@ export default function MonitorPage({
         defaultRecordQn: settings.defaultRecordQn,
         recordCodec: settings.recordCodec,
         recordSourceFormat: settings.recordSourceFormat,
+        splitMaxDurationSec: settings.splitMaxDurationSec,
+        splitMaxSizeMb: settings.splitMaxSizeMb,
       };
       const nextSignature = recordSettingsSignature(next);
       const previousSignature = previousSettingsSignature.current;
@@ -2907,7 +2909,7 @@ export default function MonitorPage({
               <span className="mt-2 block text-caption text-faint">{t("monitor.lineEmpty")}</span>
             ) : null}
 
-            <RoomRules key={room.id} room={room} busy={busy} />
+            <RoomRules key={room.id} room={room} busy={busy} globalSplit={recordSettings} />
           </div>
         </aside>
       </div>,

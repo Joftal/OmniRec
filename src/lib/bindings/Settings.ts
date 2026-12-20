@@ -186,4 +186,12 @@ proxyUrl: string,
 /**
  * 启用代理的平台 ID 列表（排序去重）
  */
-proxyPlatforms: Array<string>, };
+proxyPlatforms: Array<string>,
+/**
+ * 同场连播（默认关闭）：看完当前段后自动播放同一场的下一段。仅影响本地录像回放，不修改录像文件。
+ */
+autoPlaySameGroup: boolean,
+/**
+ * 自动无损合并跨画质录像（默认关闭）：整场结束后把兼容分段另存为成片，原段保留；启用时长或大小分割的录像只支持手动合并。
+ */
+autoMergeQuality: boolean, };

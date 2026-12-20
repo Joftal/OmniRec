@@ -35,6 +35,7 @@ import {
 import { formatDroppedFrames, type PlayerStats } from "./playerStats";
 import {
   ClipContinuityTracker,
+  isInitialFrameAlignment,
   type ClipFinishedInfo,
   type ClipWatchUpdate,
 } from "../media/clipContinuity";
@@ -49,6 +50,9 @@ type Props = {
   /** 0..1；0 表示静音。音量由外层持有，每个格子独立。 */
   volume: number;
   onVolumeChange: (volume: number) => void;
+  /** 本地回放跨片段/版本保留的倍速；不传按 1 播放。 */
+  playbackRate?: number;
+  onPlaybackRateChange?: (rate: number) => void;
   onFatal?: (detail: string) => void;
   /** 叠在画面上的弹幕层（由外部注入，播放器本身不关心实现）。 */
   overlay?: ReactNode | ((readPositionMs: () => number | undefined) => ReactNode);
@@ -255,6 +259,8 @@ export default function Player({
   url,
   volume,
   onVolumeChange,
+  playbackRate = 1,
+  onPlaybackRateChange,
   onFatal,
   overlay,
   danmakuEnabled = true,
@@ -460,6 +466,8 @@ export default function Player({
 
   const playingChangeRef = useRef(onPlayingChange);
   playingChangeRef.current = onPlayingChange;
+  const playbackRateChangeRef = useRef(onPlaybackRateChange);
+  playbackRateChangeRef.current = onPlaybackRateChange;
 
   const startPausedRef = useRef(startPaused);
   startPausedRef.current = startPaused;
@@ -742,6 +750,9 @@ export default function Player({
         } catch {
           // 已销毁的实例无需再停流。
         }
+        if (localMetaRef.current.vod) {
+          emitWatchUpdate(continuityRef.current!.interrupt());
+        }
         fatalRef.current?.(detail);
       };
       hlsRef.current = hls;
@@ -868,6 +879,9 @@ export default function Player({
         hlsRef.current?.stopLoad();
       } catch {
         // 无 HLS 实例时无需停流。
+      }
+      if (localMetaRef.current.vod) {
+        emitWatchUpdate(continuityRef.current!.interrupt());
       }
       fatalRef.current?.(detail);
     };
@@ -1007,6 +1021,9 @@ export default function Player({
       }),
     );
     if (Math.abs(video.currentTime - target) < 0.5) {
+      if (!video.paused && !video.seeking && !video.ended) {
+        emitWatchUpdate(continuityRef.current!.play(localMetaRef.current.startMs + video.currentTime * 1000));
+      }
       if (!startPausedRef.current && video.paused) startPlayback(video);
       return;
     }
@@ -1107,6 +1124,18 @@ export default function Player({
     // 恢复；此处在起播阶段只同步 volume，不抢先把 muted 打开。
     if (!startingRef.current) video.muted = volume === 0;
   }, [volume, url, reloadKey]);
+
+  // 新片段/新窗口/换源后的 <video> 会回到默认倍速；沿用外层持有的倍速偏好。
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || !Number.isFinite(playbackRate) || playbackRate <= 0) return;
+    if (Math.abs(video.playbackRate - playbackRate) <= 1e-6) return;
+    try {
+      video.playbackRate = playbackRate;
+    } catch {
+      // 浏览器拒绝的倍速保持原值，下一次 ratechange 会回传实际倍速。
+    }
+  }, [playbackRate, url, reloadKey]);
 
   const clock = (value: number) => {
     const total = Math.max(0, Math.round(value / 1000));
@@ -1400,7 +1429,12 @@ export default function Player({
             const isProgrammatic =
               programmaticTarget !== null &&
               Math.abs(event.currentTarget.currentTime - programmaticTarget) < 0.75;
-            if (!isProgrammatic) {
+            if (isInitialFrameAlignment(
+              event.currentTarget.currentTime, seekFloorRef.current, localSeekTargetRef.current,
+            )) {
+              // 部分直播首帧有音画偏移，WebView 会在 playing 之后补发小幅定位。
+              programmaticSeekTargetRef.current = event.currentTarget.currentTime;
+            } else if (!isProgrammatic) {
               programmaticSeekTargetRef.current = null;
               if (!initialSeekGuardRef.current) {
                 emitWatchUpdate(continuityRef.current!.seekStart());
@@ -1421,14 +1455,7 @@ export default function Player({
           if (Number.isFinite(current) && current + 0.25 < seekFloorRef.current) {
             seekFloorRef.current = current;
           }
-          if (
-            localSeekTargetRef.current !== null &&
-            Number.isFinite(current) &&
-            Math.abs(current - localSeekTargetRef.current) < 0.5
-          ) {
-            localSeekTargetRef.current = null;
-            skipRevisionSeekRef.current = true;
-          }
+          localSeekTargetRef.current = null;
           const binding = clockBindingRef.current;
           if (binding) {
             const info = rememberVideoSample(event.currentTarget);
@@ -1465,7 +1492,12 @@ export default function Player({
               );
             }
           }
-          onSeeked?.();
+          // 本次定位已经在视频元素完成。回调会更新弹幕游标，不能再次定位，
+          // 否则会重置观看进度，导致正常播完第一段也无法连播。
+          if (onSeeked) {
+            skipRevisionSeekRef.current = true;
+            onSeeked();
+          }
         }}
         onPause={(event) => {
           if (event.currentTarget !== videoRef.current) return;
@@ -1481,9 +1513,10 @@ export default function Player({
         }}
         onRateChange={(event) => {
           if (event.currentTarget !== videoRef.current) return;
+          const info = rememberVideoSample(event.currentTarget);
+          if (localMetaRef.current.vod) playbackRateChangeRef.current?.(info.rate);
           const binding = clockBindingRef.current;
           if (!binding) return;
-          const info = rememberVideoSample(event.currentTarget);
           binding.rateChange(clockNow(), info.mediaSec, info.rate);
           syncLiveElapsedDisplay();
         }}

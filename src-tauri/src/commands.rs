@@ -28,6 +28,7 @@ use crate::stream::demo;
 #[cfg(debug_assertions)]
 use omnirec_ipc::StreamDescriptor;
 
+pub(crate) mod auto_merge;
 mod title_rules;
 
 #[tauri::command]
@@ -2632,6 +2633,7 @@ pub async fn finalize_retry(
     match crate::recorder::retry_finalize_with_lease(&state.db, &owner, lease).await {
         Ok(()) => {
             job.finish("done", Some("收尾完成"));
+            auto_merge::schedule(&app, Some(owner));
             let _ = app.emit(EVENT_ROOMS_CHANGED, ());
             Ok(())
         }
@@ -3062,6 +3064,9 @@ async fn finish_merge_registration(
     if pending.sidecars.iter().any(|s| s.ext == "chat.map.json") {
         crate::chat_archive::register(db, &session.id, path)?;
     }
+    if let Some(edit) = &pending.edit {
+        db.auto_manual_done(&edit.ids)?;
+    }
     if let Err(err) = std::fs::remove_file(receipt) {
         tracing::warn!(
             file = %receipt.display(),
@@ -3351,6 +3356,32 @@ pub(crate) async fn run_merge_confirmed(
     external_cancel: Option<tokio::sync::watch::Receiver<bool>>,
     token: Option<String>,
 ) -> Result<PostResult, AppError> {
+    run_merge_inner(
+        db,
+        jobs,
+        data_dir,
+        sessions,
+        app,
+        external_cancel,
+        MergeRequest::Manual(token),
+    )
+    .await
+}
+
+pub(crate) enum MergeRequest {
+    Manual(Option<String>),
+    Automatic { group: String, version: String },
+}
+
+pub(crate) async fn run_merge_inner(
+    db: &crate::db::Db,
+    jobs: &std::sync::Arc<crate::jobs::Jobs>,
+    data_dir: &Path,
+    sessions: Vec<RecordSession>,
+    app: Option<&AppHandle>,
+    external_cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    request: MergeRequest,
+) -> Result<PostResult, AppError> {
     if crate::process::shutting_down() {
         return Err(AppError::User("应用正在退出".into()));
     }
@@ -3371,6 +3402,10 @@ pub(crate) async fn run_merge_confirmed(
     lock.try_lock()
         .map_err(|_| AppError::User("合并任务正忙，请稍后重试".into()))?;
     let receipt = dir.join(format!("{key}.json"));
+    // 正在等锁时用户可能已经手动合并、撤销，或替换了原片。
+    if let MergeRequest::Automatic { group, version } = &request {
+        auto_merge::claim(db, group, version)?;
+    }
     let plan = merge_plan(sessions);
     let room_id = plan.room_id.clone();
     let title = plan
@@ -3395,15 +3430,8 @@ pub(crate) async fn run_merge_confirmed(
         Option<String>,
     ) -> crate::jobs::JobGuard = crate::jobs::Jobs::begin;
     let job = jobs.begin_for("merge", title, None, Some(merge_cancel_id.clone()), room_id);
-    let result = execute_merge_with_cancel(
-        db,
-        &receipt,
-        plan,
-        app,
-        Some(cancel_rx.clone()),
-        token.as_deref(),
-    )
-    .await;
+    let result =
+        execute_merge_with_cancel(db, &receipt, plan, app, Some(cancel_rx.clone()), &request).await;
     // 登记成功后到达的取消请求不能把已保存的成片标成取消。
     let cancelled = result
         .as_ref()
@@ -3413,8 +3441,21 @@ pub(crate) async fn run_merge_confirmed(
     } else {
         match &result {
             Ok((merged, merged_session_id)) => {
-                let messages = merge_task_message(merged);
-                job.finish_merge_success(merged_session_id, messages.as_deref())
+                let mut messages = merge_task_message(merged);
+                if matches!(request, MergeRequest::Automatic { .. }) {
+                    append_merge_message(
+                        &mut messages,
+                        crate::i18n::text(
+                            "已另存合并成片，原段已保留",
+                            "Saved a separate merged copy. Original clips kept.",
+                        ),
+                    );
+                }
+                job.finish_merge_success(merged_session_id, messages.as_deref());
+                if let Some(app) = app {
+                    let _ = app.emit(auto_merge::CHANGED, ());
+                    let _ = app.emit(crate::recorder::EVENT_MEDIA_CHANGED, ());
+                }
             }
             Err(e) => job.finish("failed", Some(&e.localized_message())),
         }
@@ -3483,7 +3524,7 @@ async fn execute_merge(
     plan: MergePlan,
     app: Option<&AppHandle>,
 ) -> Result<PostResult, AppError> {
-    execute_merge_with_cancel(db, receipt, plan, app, None, None)
+    execute_merge_with_cancel(db, receipt, plan, app, None, &MergeRequest::Manual(None))
         .await
         .map(|(merged, _)| merged)
 }
@@ -3494,7 +3535,7 @@ async fn execute_merge_with_cancel(
     plan: MergePlan,
     app: Option<&AppHandle>,
     cancel: Option<tokio::sync::watch::Receiver<bool>>,
-    token: Option<&str>,
+    request: &MergeRequest,
 ) -> Result<(PostResult, String), AppError> {
     if merge_cancel_requested(cancel.as_ref()) {
         return Err(AppError::User("合并已取消".into()));
@@ -3554,7 +3595,12 @@ async fn execute_merge_with_cancel(
         return Err(AppError::User("合并已取消".into()));
     }
     let mut edit = crate::cross_clip::prepare(db, &plan.rows, &plan.files).await?;
-    if let Err(err) = edit.confirm(token) {
+    let authorization = match request {
+        MergeRequest::Manual(token) => edit.confirm(token.as_deref()),
+        // 后台指纹只用于比较输入是否变化，绝不作为转码授权。
+        MergeRequest::Automatic { version, .. } => auto_merge::authorize(&edit.preview, version),
+    };
+    if let Err(err) = authorization {
         discard_merge_work(receipt, parent, &work_id);
         return Err(err);
     }
@@ -3668,6 +3714,30 @@ async fn execute_merge_with_cancel(
     if merge_cancel_requested(cancel.as_ref()) {
         discard_merge_work(receipt, parent, &pending.session.id);
         return Err(AppError::User("合并已取消".into()));
+    }
+    if let MergeRequest::Automatic { group, .. } = request {
+        let bytes = pending
+            .sidecars
+            .iter()
+            .fold(pending.result.size.max(0) as u64, |sum, file| {
+                sum.saturating_add(file.size)
+            });
+        if let Err(err) = auto_merge::before_publish(db, parent, bytes).and_then(|()| {
+            if db.auto_eligible(group)? {
+                Ok(())
+            } else {
+                Err(AppError::User(
+                    crate::i18n::text(
+                        "原片已变化，已停止自动合并",
+                        "Originals changed. Automatic merge stopped.",
+                    )
+                    .into(),
+                ))
+            }
+        }) {
+            discard_merge_work(receipt, parent, &pending.session.id);
+            return Err(err);
+        }
     }
     finish_merge_registration(db, receipt, parent, pending).await
 }

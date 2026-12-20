@@ -19,6 +19,7 @@ export const RESTORE_REASONS = [
   "unsafe",
   "limit",
   "unstable",
+  "quick_fallback",
   "credential",
 ] as const;
 
@@ -122,8 +123,15 @@ export function restoreView(info: RestoreInfo | null | undefined): RestoreView |
           ? "monitor.restoreState.detailCheckedOnceCredential"
           : effectiveReason === "unsafe"
             ? "monitor.restoreState.detailCheckedOnceUnsafe"
-            : "monitor.restoreState.detailCheckedOnce";
-      tone = effectiveReason === "unsafe" || effectiveReason === "credential" ? "warn" : "info";
+            : effectiveReason === "quick_fallback"
+              ? "monitor.restoreState.detailQuickFallback"
+              : "monitor.restoreState.detailCheckedOnce";
+      tone =
+        effectiveReason === "unsafe" ||
+        effectiveReason === "credential" ||
+        effectiveReason === "quick_fallback"
+          ? "warn"
+          : "info";
       // 登录后仅检查一次：不显示剩余次数或倒计时。
       break;
     case "paused":
@@ -138,6 +146,10 @@ export function restoreView(info: RestoreInfo | null | undefined): RestoreView |
           break;
         case "unstable":
           detailKey = "monitor.restoreState.detailUnstable";
+          tone = "warn";
+          break;
+        case "quick_fallback":
+          detailKey = "monitor.restoreState.detailQuickFallback";
           tone = "warn";
           break;
         case "credential":
@@ -163,6 +175,10 @@ export function restoreView(info: RestoreInfo | null | undefined): RestoreView |
           break;
         case "unstable":
           detailKey = "monitor.restoreState.detailUnstable";
+          tone = "warn";
+          break;
+        case "quick_fallback":
+          detailKey = "monitor.restoreState.detailQuickFallback";
           tone = "warn";
           break;
         case "credential":

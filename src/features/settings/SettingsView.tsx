@@ -215,6 +215,8 @@ const SEARCH_INDEX: SearchEntry[] = [
   { page: "record", id: "set-split-duration", titleKey: "settings.splitMaxDuration", descKey: "settings.splitMaxDurationHint", extra: "分割 时长 duration split" },
   { page: "record", id: "set-split-size", titleKey: "settings.splitMaxSize", descKey: "settings.splitMaxSizeHint", extra: "分割 大小 体积 size split" },
   { page: "record", id: "set-view-quality", titleKey: "settings.viewQuality", descKey: "settings.viewQualityHint", extra: "观看 画质 quality qn view" },
+  { page: "record", id: "set-auto-play-same-group", titleKey: "settings.autoPlaySameGroup", descKey: "settings.autoPlaySameGroupHint", extra: "同场连播 连播 自动播放 下一段 分段 回放 playback autoplay next clip session continuous" },
+  { page: "record", id: "set-auto-merge-quality", titleKey: "settings.autoMergeQuality", descKey: "settings.autoMergeQualityHint", extra: "自动合并 无损合并 跨画质 录像合并 转码 merge lossless auto quality transcode" },
   { page: "danmaku", id: "set-danmaku-master", titleKey: "settings.danmakuRecord", descKey: "settings.danmakuRecordHint", extra: "弹幕 录制 danmaku record chat" },
   { page: "danmaku", id: "set-danmaku-auto-ass", titleKey: "settings.danmakuAutoAss", descKey: "settings.danmakuAutoAssHint", extra: "弹幕 ASS 字幕 自动导出 subtitle auto export" },
   { page: "danmaku", id: "set-danmaku-gift", titleKey: "settings.danmakuGift", descKey: "settings.danmakuGiftHint", extra: "礼物 gift 辣条 免费 连击" },
@@ -1210,6 +1212,24 @@ export default function SettingsView({
             </Row>
           </Section>
 
+          <Section title={t("settings.sectionPlayback")}>
+            <Row
+              id="set-auto-play-same-group"
+              focus={focusId === "set-auto-play-same-group"}
+              title={t("settings.autoPlaySameGroup")}
+              tip={t("settings.autoPlaySameGroupHint")}
+            >
+              <Switch
+                checked={settings.autoPlaySameGroup}
+                onChange={(next) => patch({ autoPlaySameGroup: next })}
+                label={t("settings.autoPlaySameGroup")}
+              />
+            </Row>
+            <StatusStrip>
+              <p>{t("settings.autoPlaySameGroupHint")}</p>
+            </StatusStrip>
+          </Section>
+
           <Section title={t("settings.sectionSplit")} tip={t("settings.sectionSplitDesc")}>
             <Row
               id="set-split-title"
@@ -1512,6 +1532,21 @@ export default function SettingsView({
                 </span>
               </div>
             </Row>
+            <Row
+              id="set-auto-merge-quality"
+              focus={focusId === "set-auto-merge-quality"}
+              title={t("settings.autoMergeQuality")}
+              tip={t("settings.autoMergeQualityHint")}
+            >
+              <Switch
+                checked={settings.autoMergeQuality}
+                onChange={(next) => patch({ autoMergeQuality: next })}
+                label={t("settings.autoMergeQuality")}
+              />
+            </Row>
+            <StatusStrip>
+              <p>{t("settings.autoMergeQualityHint")}</p>
+            </StatusStrip>
           </Section>
 
           <Section title={t("settings.sectionBurn")} tip={t("settings.sectionBurnDesc")}>

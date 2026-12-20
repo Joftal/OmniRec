@@ -24,6 +24,10 @@ const KEY_RECORD_CODEC: &str = "record.codec";
 const KEY_SPLIT_ON_TITLE: &str = "record.split_on_title";
 const KEY_SPLIT_MAX_DURATION: &str = "record.split_max_duration_sec";
 const KEY_SPLIT_MAX_SIZE_MB: &str = "record.split_max_size_mb";
+/// 同场连播（本地回放，默认关闭）。
+const KEY_AUTO_PLAY_SAME_GROUP: &str = "playback.auto_play_same_group";
+/// 跨画质自动无损合并（默认关闭）。
+pub(crate) const KEY_AUTO_MERGE_QUALITY: &str = "record.auto_merge_quality";
 pub(crate) const KEY_MEDIA_ROOT: &str = "media.root";
 /// 手动指定的 ffmpeg；空串表示自动检测（PATH + 平台常见安装位置）。
 pub const KEY_FFMPEG_PATH: &str = "ffmpeg.path";
@@ -137,6 +141,8 @@ fn base_defaults() -> Settings {
         split_on_title: false,
         split_max_duration_sec: 0,
         split_max_size_mb: 0,
+        auto_play_same_group: false,
+        auto_merge_quality: false,
         media_root: String::new(),
         ffmpeg_path: String::new(),
         notify_enabled: true,
@@ -287,6 +293,12 @@ fn settings_from_stored(stored: &std::collections::HashMap<String, String>) -> S
     }
     if let Some(value) = read(KEY_SPLIT_MAX_SIZE_MB).and_then(|v| v.parse::<u32>().ok()) {
         settings.split_max_size_mb = sanitize_split_size(value);
+    }
+    if let Some(value) = read(KEY_AUTO_PLAY_SAME_GROUP).and_then(|v| parse_bool(&v)) {
+        settings.auto_play_same_group = value;
+    }
+    if let Some(value) = read(KEY_AUTO_MERGE_QUALITY).and_then(|v| parse_bool(&v)) {
+        settings.auto_merge_quality = value;
     }
     if let Some(value) = read(KEY_MEDIA_ROOT).filter(|v| !v.trim().is_empty()) {
         settings.media_root = absolute_media_root(&value);
@@ -830,6 +842,14 @@ fn save_values(settings: &Settings) -> Vec<(&'static str, String)> {
         (
             KEY_SPLIT_MAX_SIZE_MB,
             settings.split_max_size_mb.to_string(),
+        ),
+        (
+            KEY_AUTO_PLAY_SAME_GROUP,
+            settings.auto_play_same_group.to_string(),
+        ),
+        (
+            KEY_AUTO_MERGE_QUALITY,
+            settings.auto_merge_quality.to_string(),
         ),
         (KEY_MEDIA_ROOT, settings.media_root.clone()),
         (KEY_FFMPEG_PATH, settings.ffmpeg_path.clone()),
@@ -1408,6 +1428,75 @@ mod tests {
         assert!(loaded.record_danmaku_guard);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_group_playback_and_auto_merge_default_off_and_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("settings-298.db")).unwrap();
+        let cache = dir.path().join("cache");
+        let media = dir.path().join("media");
+
+        let loaded = load(&db);
+        assert!(!loaded.auto_play_same_group, "旧库缺少同场连播键时默认关闭");
+        assert!(!loaded.auto_merge_quality, "旧库缺少自动合并键时默认关闭");
+
+        // 非布尔值按关闭回落；兼容手工写入的 1/0。
+        db.set_setting(KEY_AUTO_PLAY_SAME_GROUP, "broken").unwrap();
+        db.set_setting(KEY_AUTO_MERGE_QUALITY, "1").unwrap();
+        let loaded = load(&db);
+        assert!(!loaded.auto_play_same_group);
+        assert!(loaded.auto_merge_quality);
+
+        let saved = save(
+            &db,
+            &Settings {
+                media_root: media.display().to_string(),
+                auto_play_same_group: true,
+                auto_merge_quality: true,
+                ..defaults()
+            },
+            &cache,
+        )
+        .expect("save settings");
+        assert!(saved.auto_play_same_group);
+        assert!(saved.auto_merge_quality);
+        assert_eq!(
+            db.get_setting(KEY_AUTO_PLAY_SAME_GROUP).unwrap().as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            db.get_setting(KEY_AUTO_MERGE_QUALITY).unwrap().as_deref(),
+            Some("true")
+        );
+        let loaded = load(&db);
+        assert!(loaded.auto_play_same_group);
+        assert!(loaded.auto_merge_quality);
+
+        // 关闭后也必须完整落库，且部分字段更新不能覆盖另一开关的最新值。
+        let mut stale = loaded;
+        stale.auto_play_same_group = false;
+        stale.auto_merge_quality = false;
+        let saved = save_update(
+            &db,
+            &stale,
+            &cache,
+            Some(&changed(&["autoPlaySameGroup"])),
+            None,
+        )
+        .unwrap();
+        assert!(!saved.auto_play_same_group);
+        assert!(
+            saved.auto_merge_quality,
+            "未列出的自动合并字段保留库中最新值"
+        );
+        let loaded = load(&db);
+        assert!(!loaded.auto_play_same_group);
+        assert!(loaded.auto_merge_quality);
+        assert_eq!(
+            db.get_setting(KEY_AUTO_PLAY_SAME_GROUP).unwrap().as_deref(),
+            Some("false")
+        );
     }
 
     #[test]

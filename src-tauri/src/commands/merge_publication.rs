@@ -249,7 +249,7 @@ pub(super) fn prepare(dir: &Path) -> Result<PathBuf, AppError> {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Sidecar {
     pub(super) ext: String,
-    size: u64,
+    pub(super) size: u64,
     #[serde(default)]
     sha256: Option<String>,
 }

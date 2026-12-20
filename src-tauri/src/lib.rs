@@ -449,6 +449,8 @@ pub fn run() {
             commands::media_clip_summary,
             commands::media_overlap,
             commands::merge_preview,
+            commands::auto_merge::auto_merge_items,
+            commands::auto_merge::auto_merge_dismiss,
             commands::media_delete_group,
             commands::media_reveal,
             commands::media_reveal_source,

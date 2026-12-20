@@ -149,6 +149,12 @@ export default function App() {
   const [immersive, setImmersive] = useState(false);
   const persistSeq = useRef(0);
   const [theme, setTheme] = useState<ThemeMode>("light");
+  // 同场连播在设置页与录像播放器共用同一份持久设置；播放器切换只写该字段。
+  const [autoPlaySameGroup, setAutoPlaySameGroup] = useState(false);
+  const autoPlaySameGroupRef = useRef(false);
+  autoPlaySameGroupRef.current = autoPlaySameGroup;
+  const autoPlaySaveSeqRef = useRef(0);
+  const autoPlayWriteRef = useRef(Promise.resolve());
   // 实际生效的明暗（theme=system 时取系统值），顶栏的 ThemeSwitch 只看这个。
   const [appearance, setAppearance] = useState<Theme>("light");
   const themeTimer = useRef<number | null>(null);
@@ -288,6 +294,42 @@ export default function App() {
     return () => window.clearTimeout(handle);
   }, []);
 
+  // 播放器里的同场连播开关：只提交这一个字段，由 settings_update 在最新值上合并，
+  // 不覆盖设置页草稿或其他入口刚写入的字段；快速连点时只让最后一次回包生效。
+  const changeAutoPlaySameGroup = useCallback(
+    async (next: boolean) => {
+      const seq = ++autoPlaySaveSeqRef.current;
+      const previous = autoPlaySameGroupRef.current;
+      setAutoPlaySameGroup(next);
+      settingsSyncRef.current?.({ autoPlaySameGroup: next });
+      if (!isTauri()) return;
+      try {
+        // 保证连续点击按用户操作顺序写库，前一次失败不阻断下一次。
+        const write = autoPlayWriteRef.current.then(() =>
+          settingsUpdate({ autoPlaySameGroup: next }, { changedKeys: ["autoPlaySameGroup"] }),
+        );
+        autoPlayWriteRef.current = write.then(() => undefined, () => undefined);
+        const { settings } = await write;
+        if (seq !== autoPlaySaveSeqRef.current) return;
+        setAutoPlaySameGroup(settings.autoPlaySameGroup === true);
+      } catch (err) {
+        if (seq !== autoPlaySaveSeqRef.current) return;
+        let restored = previous;
+        try {
+          const fresh = await settingsGet();
+          restored = fresh.autoPlaySameGroup === true;
+        } catch {
+          // 读取失败时退回点击前的值，避免界面与保存结果相反。
+        }
+        if (seq !== autoPlaySaveSeqRef.current) return;
+        setAutoPlaySameGroup(restored);
+        settingsSyncRef.current?.({ autoPlaySameGroup: restored });
+        reportError(err);
+      }
+    },
+    [reportError],
+  );
+
   // 保存、撤销或同步回包都是更新后的权威偏好：标记就绪并让仍在途的旧读取失效。
   const acceptNoticePreferences = useCallback((settings: Settings) => {
     notifyRef.current = settings;
@@ -305,6 +347,8 @@ export default function App() {
     if (!request) return;
     try {
       const { settings: result } = await settingsUpdate(request.patch, request.options);
+      autoPlaySaveSeqRef.current += 1;
+      setAutoPlaySameGroup(result.autoPlaySameGroup === true);
       acceptNoticePreferences(result);
       const mode = (result.theme as ThemeMode) ?? "light";
       if (mode !== theme) {
@@ -358,6 +402,9 @@ export default function App() {
       onLoaded: (settings) => {
         notifyRef.current = settings;
         proxyPrefsReadyRef.current = true;
+        if (autoPlaySaveSeqRef.current === 0) {
+          setAutoPlaySameGroup(settings.autoPlaySameGroup === true);
+        }
         setLanguagePreference(settings.language === "system" ? "system" : (settings.language as Language));
         const mode = (settings.theme as ThemeMode) ?? "light";
         setTheme(mode);
@@ -722,6 +769,8 @@ export default function App() {
                 key={roomFiles.id}
                 room={roomFiles}
                 onClose={() => setRoomFiles(null)}
+                autoPlaySameGroup={autoPlaySameGroup}
+                onAutoPlaySameGroupChange={changeAutoPlaySameGroup}
               />
             </Suspense>
           ) : (
@@ -786,6 +835,8 @@ export default function App() {
               onRegisterSave={registerSettingsSave}
               onRegisterSync={registerSettingsSync}
               onSaved={(settings) => {
+                autoPlaySaveSeqRef.current += 1;
+                setAutoPlaySameGroup(settings.autoPlaySameGroup === true);
                 acceptNoticePreferences(settings);
                 const mode = (settings.theme as ThemeMode) ?? "light";
                 // 保存其他字段时不要重放主题：只在主题真的变化时应用，避免整页闪一下。

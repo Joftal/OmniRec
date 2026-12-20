@@ -2,13 +2,13 @@ import { mergeNotice } from "./mergeNotice";
 import { resolveRetainNotice, type OverlapRetainNotice } from "./overlapNotice";
 import { layerHandlesKey } from "../../lib/keyboard";
 import { activateFocusTrap } from "../../lib/focusTrap";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import Player from "../watch/Player";
 import DanmakuCanvas from "../watch/DanmakuCanvas";
 import WindowControls from "../../components/WindowControls";
-import { Button, Segmented, cx } from "../../components/ui/Controls";
+import { Button, Segmented, Switch, cx } from "../../components/ui/Controls";
 import { SelectMenu } from "../../components/ui/SelectMenu";
 import PageEmpty from "../../components/ui/PageEmpty";
 import EmptyArt from "../../components/ui/EmptyArt";
@@ -68,6 +68,17 @@ import {
   type ClipFinishedInfo,
   type ClipWatchUpdate,
 } from "./clipContinuity";
+import {
+  SameGroupAutoNextGate,
+  autoNextClipVersion,
+  isAutoNextClipReady,
+  pickAutoNextVariant,
+  requestSameGroupAutoNext,
+  sortAutoNextClips,
+  type AutoNextCurrent,
+  type AutoNextNotice,
+  type AutoNextSwitchContext,
+} from "./sameGroupAutoNext";
 
 const PAGE_SIZE = 60;
 const VOLUME_KEY = "omnirec.mediaVolume";
@@ -494,9 +505,13 @@ function PlatformChip({ platform, dark }: { platform: string; dark?: boolean }) 
 export default function RoomRecordingsPage({
   room,
   onClose,
+  autoPlaySameGroup = false,
+  onAutoPlaySameGroupChange,
 }: {
   room: RoomRecord;
   onClose: () => void;
+  autoPlaySameGroup?: boolean;
+  onAutoPlaySameGroupChange?: (next: boolean) => void | Promise<void>;
 }) {
   const [failedAvatar, setFailedAvatar] = useState<string | null>(null);
   const avatarSrc = usePlatformImage(room.platform, room.avatarUrl);
@@ -514,6 +529,8 @@ export default function RoomRecordingsPage({
   // —— 这个房间的录像 ——
   const [items, setItems] = useState<MediaItem[]>([]);
   const [theaterGroup, setTheaterGroup] = useState<{ id: string; clips: MediaItem[] } | null>(null);
+  const theaterGroupRef = useRef<{ id: string; clips: MediaItem[] } | null>(null);
+  theaterGroupRef.current = theaterGroup;
   const [libraryRevision, setLibraryRevision] = useState(0);
   const [total, setTotal] = useState(0);
   // 已从服务端消费的片段数。点「+N」补组会往 items 里塞额外片段，
@@ -573,12 +590,20 @@ export default function RoomRecordingsPage({
   }, [playing]);
   const [playBusy, setPlayBusy] = useState<string | null>(null);
   const [playbackSuspended, setPlaybackSuspended] = useState(false);
+  const [autoNextNotice, setAutoNextNotice] = useState<AutoNextNotice | null>(null);
+  const [autoPlaySaving, setAutoPlaySaving] = useState(false);
+  const autoPlayRef = useRef(autoPlaySameGroup);
+  autoPlayRef.current = autoPlaySameGroup;
+  const autoNextGateRef = useRef<SameGroupAutoNextGate | null>(null);
+  if (!autoNextGateRef.current) autoNextGateRef.current = new SameGroupAutoNextGate();
+  const autoNextRequestRef = useRef<() => void>(() => undefined);
   const theaterWriteRef = useRef(false);
   const playRequestsRef = useRef(new Set<Promise<Playback>>());
   // 剧院右侧详情面板：默认收起，把画面留给视频；顶栏的「详情」随时拉出。
   const [infoOpen, setInfoOpen] = useState(false);
   const [confirmGroupDelete, setConfirmGroupDelete] = useState(false);
   const [volume, setVolume] = useState(loadVolume);
+  const [playbackRate, setPlaybackRate] = useState(1);
   // 录像弹幕轨：从 JSONL 读进内存，由播放位置驱动，不订阅直播流。
   const [danmakuTrack, setDanmakuTrack] = useState<DanmakuMessage[] | null>(null);
   const [danmakuWindow, setDanmakuWindow] = useState<{
@@ -615,10 +640,15 @@ export default function RoomRecordingsPage({
   // 否则后端回放槽位会一直被占着（文档 196-12）。
   const mountedRef = useRef(true);
   const playSeqRef = useRef(0);
-  const desiredPlayRef = useRef<{ id: string; variant: PlaybackVariant } | null>(null);
+  const desiredPlayRef = useRef<{ id: string; variant: PlaybackVariant; seq: number } | null>(null);
   const finishedWatchRef = useRef<
     (ClipFinishedInfo & { itemId: string; variant: PlaybackVariant }) | null
   >(null);
+
+  const invalidateAutoNext = useCallback(() => {
+    autoNextGateRef.current?.invalidate();
+    setAutoNextNotice((prev) => (prev ? null : prev));
+  }, []);
 
   // 只接受当前播放会话的连续观看事件；旧媒体/旧片段迟到的事件按 playbackId 丢弃。
   const handleWatchRange = useCallback((update: ClipWatchUpdate) => {
@@ -627,14 +657,23 @@ export default function RoomRecordingsPage({
     const finished = finishedWatchRef.current;
     if (finished && finished.playbackId === update.playbackId && (!update.range || !update.range.completed)) {
       finishedWatchRef.current = null;
+      invalidateAutoNext();
     }
-  }, []);
+  }, [invalidateAutoNext]);
 
   const handleClipFinished = useCallback((info: ClipFinishedInfo) => {
     const current = playingRef.current;
     if (!current || info.playbackId !== current.playbackId) return;
     if (!info.completed || info.tailStartMs === null || info.tailEndMs === null) {
       if (finishedWatchRef.current?.playbackId === info.playbackId) finishedWatchRef.current = null;
+      invalidateAutoNext();
+      return;
+    }
+    // 同一次连续看完只受理一次完成事件；回拖/重播/错误会先清掉完成态，重新看完才再触发。
+    if (
+      finishedWatchRef.current?.playbackId === info.playbackId &&
+      finishedWatchRef.current.completed
+    ) {
       return;
     }
     finishedWatchRef.current = {
@@ -642,7 +681,9 @@ export default function RoomRecordingsPage({
       itemId: current.item.id,
       variant: current.variant,
     };
-  }, []);
+    setAutoNextNotice(null);
+    autoNextRequestRef.current();
+  }, [invalidateAutoNext]);
 
   const handlePlayPositionChange = useCallback((positionMs: number) => {
     setPlayPosition(positionMs);
@@ -653,10 +694,17 @@ export default function RoomRecordingsPage({
     }
   }, []);
 
-  // 新播放会话开始时清掉上一次的完成资格。
+  // 新播放会话开始时清掉上一次的完成资格与自动切段提示。
   useEffect(() => {
     finishedWatchRef.current = null;
+    autoNextGateRef.current?.invalidate();
+    setAutoNextNotice(null);
   }, [playing?.playbackId]);
+
+  // 关闭连播立即废弃在途请求；重新打开不追溯已经播完的段。
+  useEffect(() => {
+    if (!autoPlaySameGroup) invalidateAutoNext();
+  }, [autoPlaySameGroup, invalidateAutoNext]);
 
   // 整场交界检测结果按组缓存；只在展开整组或打开回放时请求，不在列表自动触发。
   const [clipSummaries, setClipSummaries] = useState<Record<string, ClipSummaryState>>({});
@@ -806,10 +854,6 @@ export default function RoomRecordingsPage({
     }
   }, [playing?.playback.startMs, playing?.playback.offsetMs]);
 
-  useEffect(() => {
-    if (!playing) return;
-    setDanmakuOn(playing.variant !== "burn");
-  }, [playing?.item.id, playing?.variant]);
 
   // 接近当前窗口的边缘才换窗口；注意 from=0 时不能再用 from+margin
   // 判断，否则开场前 30 秒每一帧都会重载同一段。
@@ -1075,6 +1119,7 @@ export default function RoomRecordingsPage({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      autoNextGateRef.current?.invalidate();
       desiredPlayRef.current = null;
       playSeqRef.current += 1;
       const current = playingRef.current;
@@ -1142,6 +1187,26 @@ export default function RoomRecordingsPage({
       playClipIndex >= 0 &&
       playGroup.clips[playClipIndex + 1]?.id === nextClip.id,
   );
+  const autoNextNoticeForPlaying =
+    playing && autoNextNotice?.playbackId === playing.playbackId ? autoNextNotice : null;
+  // 自动切段停在本段后的手动入口：失败时仍可手动重试下一段；缺件/未就绪时
+  // 手动选择其他可用分段（不替用户自动跳过，只作为明确点击的目标）。
+  const autoNextManualTarget = (() => {
+    if (!autoNextNoticeForPlaying || !playing || !playGroup || playClipIndex < 0) return null;
+    if (autoNextNoticeForPlaying.kind === "failed") return nextClip;
+    for (let index = playClipIndex + 1; index < playGroup.clips.length; index += 1) {
+      const clip = playGroup.clips[index];
+      if (clip.clipIndex > playing.item.clipIndex && isAutoNextClipReady(clip)) return clip;
+    }
+    return null;
+  })();
+  const autoNextManualDirect = Boolean(
+    autoNextManualTarget &&
+      playing &&
+      autoNextManualTarget.clipIndex === playing.item.clipIndex + 1 &&
+      (autoNextManualTarget.groupId || autoNextManualTarget.id) ===
+        (playing.item.groupId || playing.item.id),
+  );
   // 只有同组多段原片才提供「整场」汇总；合并成片与单段录像只展示自身的归档。
   const playingCanWhole = Boolean(
     playing &&
@@ -1205,6 +1270,7 @@ export default function RoomRecordingsPage({
     playSeqRef.current += 1;
     desiredPlayRef.current = null;
     finishedWatchRef.current = null;
+    invalidateAutoNext();
     setPlaying(null);
     setConfirmSourceDelete(false);
     if (current) await stopPlayback(current.item.id);
@@ -1251,6 +1317,7 @@ export default function RoomRecordingsPage({
     trigger?: HTMLElement | null,
   ) => {
     if (theaterWriteRef.current) return;
+    invalidateAutoNext();
     if (!playing) {
       const active = document.activeElement;
       const candidate =
@@ -1272,7 +1339,7 @@ export default function RoomRecordingsPage({
     setPlayBusy(item.id);
     setConfirmSourceDelete(false);
     const seq = ++playSeqRef.current;
-    desiredPlayRef.current = { id: item.id, variant };
+    desiredPlayRef.current = { id: item.id, variant, seq };
     try {
       const playback = await requestPlayback(item.id, null, variant);
       if (!acceptPlayback(item, variant, seq)) return;
@@ -1310,11 +1377,40 @@ export default function RoomRecordingsPage({
   // 剧院上/下一段：不先 setPlaying(null)。保持播放器与 theaterGroup 挂载，
   // 新一段准备好后再替换，避免中间闪空、二次拉库和“点到缺文件片段就关播放”。
   // 只有显式标为 allowOverlap 的手动相邻下一段，才消费已看完的连续尾部范围。
-  const switchClip = async (item: MediaItem, options?: { allowOverlap?: boolean; manualNext?: boolean }) => {
-    if (theaterWriteRef.current) return;
+  const switchClip = async (
+    item: MediaItem,
+    options?: {
+      allowOverlap?: boolean;
+      manualNext?: boolean;
+      autoNext?: AutoNextSwitchContext;
+    },
+  ) => {
+    const auto = options?.autoNext;
+    const autoStillActive = (): boolean =>
+      !auto || (auto.isActive() && autoNextClipVersion(item) === auto.nextVersion);
+    if (theaterWriteRef.current) {
+      if (auto && auto.isActive()) {
+        setAutoNextNotice({ kind: "failed", playbackId: auto.token.playbackId });
+      }
+      return;
+    }
+    if (auto) {
+      if (!autoStillActive()) return;
+    } else {
+      invalidateAutoNext();
+    }
     const previous = playingRef.current;
     if (!previous || previous.item.id === item.id) {
+      if (auto) return;
       await openPlay(item, variantForClip(item));
+      return;
+    }
+    if (
+      auto &&
+      (previous.playbackId !== auto.token.playbackId ||
+        previous.item.id !== auto.token.previousItemId ||
+        previous.variant !== auto.token.previousVariant)
+    ) {
       return;
     }
     const previousId = previous.item.id;
@@ -1324,6 +1420,12 @@ export default function RoomRecordingsPage({
       Boolean(options?.allowOverlap) &&
       item.clipIndex === previous.item.clipIndex + 1 &&
       (item.groupId || item.id) === (previous.item.groupId || previous.item.id);
+    if (auto && !adjacent) {
+      if (autoStillActive()) {
+        setAutoNextNotice({ kind: "failed", playbackId: auto.token.playbackId });
+      }
+      return;
+    }
     const finished = finishedWatchRef.current;
     const canUseFinished =
       adjacent &&
@@ -1331,7 +1433,8 @@ export default function RoomRecordingsPage({
       finished.completed &&
       finished.playbackId === previous.playbackId &&
       finished.itemId === previousId &&
-      finished.variant === previous.variant;
+      finished.variant === previous.variant &&
+      (!auto || finished === auto.token.finished);
     const watched =
       canUseFinished && finished && finished.tailStartMs !== null && finished.tailEndMs !== null
         ? {
@@ -1344,32 +1447,55 @@ export default function RoomRecordingsPage({
     setPlayBusy(item.id);
     setConfirmSourceDelete(false);
     const seq = ++playSeqRef.current;
-    desiredPlayRef.current = { id: item.id, variant };
+    desiredPlayRef.current = { id: item.id, variant, seq };
+    const restoreOwnDesired = () => {
+      if (desiredPlayRef.current?.seq === seq) desiredPlayRef.current = prevDesired;
+    };
+    const stopUnusedAutoPlayback = (playback: Playback | null | undefined) => {
+      if (playback) void mediaStopVariant(item.id, variant).catch(() => undefined);
+      restoreOwnDesired();
+    };
     try {
+      if (auto && !autoStillActive()) {
+        restoreOwnDesired();
+        return;
+      }
       let skipMs = 0;
       let overlapZero = false;
       if (watched) {
-        try {
-          const candidate = await mediaOverlap(previousId, item.id, previous.variant, variant);
-          if (seq !== playSeqRef.current || !mountedRef.current) return;
-          overlapZero = !(candidate > 0);
-          // 等待后端确认期间若用户回拖、重播或换段，旧资格立即作废。
-          const still = finishedWatchRef.current;
-          if (
-            still &&
-            still.playbackId === watched.playbackId &&
-            still.itemId === previousId &&
-            still.variant === previous.variant &&
-            still.tailStartMs === watched.tailStartMs &&
-            still.tailEndMs === watched.tailEndMs
-          ) {
-            skipMs = resolveSafeOverlapMs(candidate, watched, item.durationMs);
+        // 只有两边都是已核验的主文件，才允许后端核对重合并跳过；
+        // 源封装/烧录版不借用主文件偏移，直接从下一段开头播放。
+        if (previous.variant === "main" && variant === "main") {
+          try {
+            const candidate = await mediaOverlap(previousId, item.id, previous.variant, variant);
+            if (seq !== playSeqRef.current || !mountedRef.current) return;
+            if (auto && !autoStillActive()) {
+              restoreOwnDesired();
+              return;
+            }
+            overlapZero = !(candidate > 0);
+            // 等待后端确认期间若用户回拖、重播或换段，旧资格立即作废。
+            const still = finishedWatchRef.current;
+            if (
+              still &&
+              still.playbackId === watched.playbackId &&
+              still.itemId === previousId &&
+              still.variant === previous.variant &&
+              still.tailStartMs === watched.tailStartMs &&
+              still.tailEndMs === watched.tailEndMs
+            ) {
+              skipMs = resolveSafeOverlapMs(candidate, watched, item.durationMs);
+            }
+          } catch {
+            // 确认失败按无重合处理，从下一段开头播放。
+            skipMs = 0;
           }
-        } catch {
-          // 确认失败按无重合处理，从下一段开头播放。
-          skipMs = 0;
+          if (seq !== playSeqRef.current || !mountedRef.current) return;
+          if (auto && !autoStillActive()) {
+            restoreOwnDesired();
+            return;
+          }
         }
-        if (seq !== playSeqRef.current || !mountedRef.current) return;
       }
 
       let retainNotice: RetainNotice | null = null;
@@ -1427,8 +1553,15 @@ export default function RoomRecordingsPage({
         }
         if (playback && !acceptPlayback(item, variant, seq)) return;
         if (seq !== playSeqRef.current || !mountedRef.current) return;
-        if (playback && Math.abs(playback.startMs + playback.offsetMs - skipMs) <= 1 &&
-            finishedWatchRef.current === finished && playback.durationMs > skipMs) {
+        if (auto && !autoStillActive()) {
+          stopUnusedAutoPlayback(playback);
+          return;
+        }
+        if (playback &&
+            playback.sessionId === item.id &&
+            Math.abs(playback.startMs + playback.offsetMs - skipMs) <= 1 &&
+            finishedWatchRef.current === finished &&
+            playback.durationMs > skipMs) {
           appliedSkipMs = skipMs;
         } else {
           playback = null;
@@ -1437,6 +1570,19 @@ export default function RoomRecordingsPage({
       if (!playback) {
         playback = await requestPlayback(item.id, null, variant);
         if (!acceptPlayback(item, variant, seq)) return;
+        if (auto && !autoStillActive()) {
+          stopUnusedAutoPlayback(playback);
+          return;
+        }
+      }
+      if (seq !== playSeqRef.current || !mountedRef.current) {
+        if (playback) void mediaStopVariant(item.id, variant).catch(() => undefined);
+        restoreOwnDesired();
+        return;
+      }
+      if (auto && (!autoStillActive() || finishedWatchRef.current !== finished)) {
+        stopUnusedAutoPlayback(playback);
+        return;
       }
       const resolved: Playback = playback;
       const syncedItem =
@@ -1460,20 +1606,86 @@ export default function RoomRecordingsPage({
             : prev,
         );
       }
+      const newPlaybackId = nextPlaybackSessionId();
       finishedWatchRef.current = null;
+      setAutoNextNotice(null);
       setPlaying({
         item: syncedItem,
         playback: resolved,
         variant,
-        playbackId: nextPlaybackSessionId(),
+        playbackId: newPlaybackId,
         skipNotice: appliedSkipMs > 0 ? { skippedMs: appliedSkipMs } : null,
         retainNotice: appliedSkipMs > 0 ? null : retainNotice,
       });
+      // 自动切段不阻塞下一段起播：已确认重合但未跳过时，稍后在后台核对
+      // 是否确因弹幕保护保留，只更新本段的保留说明，不再改变播放位置。
+      if (
+        auto &&
+        watched &&
+        appliedSkipMs === 0 &&
+        variant === "main" &&
+        previous.variant === "main" &&
+        overlapZero
+      ) {
+        const groupId = previous.item.groupId || previous.item.id;
+        const prevClipNumber = previous.item.clipIndex + 1;
+        const nextClipNumber = item.clipIndex + 1;
+        void (async () => {
+          let summary: Awaited<ReturnType<typeof mediaClipSummary>> | null = null;
+          try {
+            summary = await mediaClipSummary(groupId);
+          } catch {
+            return;
+          }
+          if (!summary || !summary.complete || summary.confirmed <= 0 || summary.overlapMs <= 0) {
+            return;
+          }
+          let protectedBoundary = false;
+          try {
+            protectedBoundary = await mediaChatProtected(previousId, item.id);
+          } catch {
+            return;
+          }
+          if (!mountedRef.current) return;
+          const live = playingRef.current;
+          if (
+            !live ||
+            live.playbackId !== newPlaybackId ||
+            live.item.id !== item.id ||
+            live.variant !== variant ||
+            live.skipNotice
+          ) {
+            return;
+          }
+          const notice = resolveRetainNotice({
+            manualNext: false,
+            autoNext: true,
+            variant,
+            skippedMs: 0,
+            confirmedOverlap: true,
+            chatProtected: protectedBoundary,
+            prevClip: prevClipNumber,
+            nextClip: nextClipNumber,
+          });
+          if (!notice) return;
+          setPlaying((prev) =>
+            prev && prev.playbackId === newPlaybackId
+              ? { ...prev, retainNotice: prev.retainNotice ?? notice }
+              : prev,
+          );
+        })();
+      }
       await mediaStop(previousId).catch(() => undefined);
     } catch (err) {
       if (seq === playSeqRef.current) {
-        desiredPlayRef.current = prevDesired;
-        notify.error(err, t("media.playFailed"));
+        restoreOwnDesired();
+        if (auto) {
+          if (mountedRef.current && autoStillActive()) {
+            setAutoNextNotice({ kind: "failed", playbackId: auto.token.playbackId });
+          }
+        } else {
+          notify.error(err, t("media.playFailed"));
+        }
       }
     } finally {
       if (seq === playSeqRef.current) setPlayBusy(null);
@@ -1484,6 +1696,7 @@ export default function RoomRecordingsPage({
   // 目标文件缺失时保留当前画面，不能把用户正在看的流先拆掉。
   const switchVariant = async (variant: PlaybackVariant) => {
     if (theaterWriteRef.current || !playing || playing.variant === variant) return;
+    invalidateAutoNext();
     const item = playing.item;
     const previousVariant = playing.variant;
     const prevDesired = desiredPlayRef.current;
@@ -1492,7 +1705,7 @@ export default function RoomRecordingsPage({
     setPlayBusy(item.id);
     setConfirmSourceDelete(false);
     const seq = ++playSeqRef.current;
-    desiredPlayRef.current = { id: item.id, variant };
+    desiredPlayRef.current = { id: item.id, variant, seq };
     try {
       const playback = await requestPlayback(item.id, Math.round(positionMs), variant);
       if (!acceptPlayback(item, variant, seq)) return;
@@ -1527,10 +1740,78 @@ export default function RoomRecordingsPage({
 
   /** 切片段时尽量保持当前版本；片段没有该版本则回落到主文件。 */
   const variantForClip = (item: MediaItem): PlaybackVariant => {
-    const current = playing?.variant ?? "main";
-    if (current === "burn" && item.hasBurn) return "burn";
-    if (current === "source" && item.hasSource) return "source";
-    return "main";
+    const current = playingRef.current?.variant ?? "main";
+    return pickAutoNextVariant(current, item);
+  };
+
+  // 自然播完后由 handleClipFinished 调用一次明确的同场自动切段请求；
+  // 请求校验完整分组和最新操作后，再交给 switchClip 在提交前复核并替换画面。
+  autoNextRequestRef.current = () => {
+    const gate = autoNextGateRef.current;
+    if (!gate) return;
+    void requestSameGroupAutoNext<MediaItem>({
+      gate,
+      isEnabled: () => autoPlayRef.current,
+      getCurrent: () => {
+        const current = playingRef.current;
+        if (!current) return null;
+        return {
+          playbackId: current.playbackId,
+          itemId: current.item.id,
+          variant: current.variant,
+          version: autoNextClipVersion(current.item),
+          item: current.item,
+        } satisfies AutoNextCurrent<MediaItem>;
+      },
+      getFinished: (playbackId) => {
+        const finished = finishedWatchRef.current;
+        return finished && finished.playbackId === playbackId ? finished : null;
+      },
+      loadGroup: (groupId) => mediaGroupClips(groupId),
+      onGroupLoaded: (groupId, clips) => {
+        if (!mountedRef.current) return;
+        const live = playingRef.current;
+        if (!live || (live.item.groupId || live.item.id) !== groupId) return;
+        const fresh = { id: groupId, clips: sortAutoNextClips(clips) };
+        theaterGroupRef.current = fresh;
+        setTheaterGroup(fresh);
+      },
+      openNext: (next, context) => {
+        const nextId = next.id;
+        const expectedVersion = context.nextVersion;
+        const stillSameNext = () => {
+          const group = theaterGroupRef.current;
+          if (!group || group.id !== context.token.groupId) return false;
+          const liveNext = group.clips.find((clip) => clip.id === nextId);
+          return Boolean(liveNext && autoNextClipVersion(liveNext) === expectedVersion);
+        };
+        return switchClip(next, {
+          allowOverlap: true,
+          autoNext: {
+            ...context,
+            isActive: () => context.isActive() && stillSameNext(),
+          },
+        });
+      },
+      onNotice: (notice) => {
+        if (mountedRef.current) setAutoNextNotice(notice);
+      },
+    });
+  };
+
+  const changeAutoPlayPreference = (next: boolean) => {
+    if (!onAutoPlaySameGroupChange || autoPlaySaving || next === autoPlayRef.current) return;
+    autoPlayRef.current = next;
+    if (!next) invalidateAutoNext();
+    setAutoPlaySaving(true);
+    void Promise.resolve()
+      .then(() => onAutoPlaySameGroupChange(next))
+      .catch((err) => {
+        if (mountedRef.current) notify.error(err);
+      })
+      .finally(() => {
+        if (mountedRef.current) setAutoPlaySaving(false);
+      });
   };
 
   const revealFile = async (file: MediaFile) => {
@@ -1548,6 +1829,7 @@ export default function RoomRecordingsPage({
     options?: { startPaused?: boolean },
   ) => {
     if (theaterWriteRef.current) return;
+    invalidateAutoNext();
     const seq = ++playSeqRef.current;
     const current = playingRef.current;
     // 跨窗手拖/从头重看都会打断上一次“已看完”资格；同片跨窗续播沿用 playbackId 与提示。
@@ -1557,7 +1839,7 @@ export default function RoomRecordingsPage({
       const startPaused = options?.startPaused ?? !videoPlayingRef.current;
       const sameSession = current?.item.id === item.id && current.variant === variant;
       const playbackId = sameSession ? current.playbackId : nextPlaybackSessionId();
-      desiredPlayRef.current = { id: item.id, variant };
+      desiredPlayRef.current = { id: item.id, variant, seq };
       // IPC 的 positionMs 是 i64；播放器上报的是毫秒浮点数，直接传会被拒绝。
       const playback = await requestPlayback(item.id, Math.round(positionMs), variant);
       if (!acceptPlayback(item, variant, seq)) return;
@@ -1590,8 +1872,9 @@ export default function RoomRecordingsPage({
   /** 再次烧录时如果正在看旧烧录版，需要停旧 HLS 并按当前位置打开新产物。 */
   const reloadBurnAfterBurn = async (item: MediaItem, positionMs: number) => {
     if (!mountedRef.current) return false;
+    invalidateAutoNext();
     const seq = ++playSeqRef.current;
-    desiredPlayRef.current = { id: item.id, variant: "burn" };
+    desiredPlayRef.current = { id: item.id, variant: "burn", seq };
     try {
       // local.open 对同一 session + 同一窗口会复用旧转封装，必须先停。
       await stopPlayback(item.id);
@@ -1625,6 +1908,7 @@ export default function RoomRecordingsPage({
         playSeqRef.current += 1;
         desiredPlayRef.current = null;
         finishedWatchRef.current = null;
+        invalidateAutoNext();
         void mediaStop(playingRef.current.item.id).catch(() => undefined);
         setPlaying(null);
         setConfirmSourceDelete(false);
@@ -1697,6 +1981,7 @@ export default function RoomRecordingsPage({
     const current = playingRef.current;
     if (current?.item.id !== item.id) return operation();
 
+    invalidateAutoNext();
     const position = Math.round(playPositionRef.current);
     const startPaused = !videoPlaying;
     const seq = ++playSeqRef.current;
@@ -1721,7 +2006,7 @@ export default function RoomRecordingsPage({
             const variant = current.variant === "source" && (!fresh.hasSource || (deletingSource && succeeded))
               ? "main"
               : current.variant;
-            desiredPlayRef.current = { id: fresh.id, variant };
+            desiredPlayRef.current = { id: fresh.id, variant, seq };
             const playback = await requestPlayback(fresh.id, position, variant);
             if (acceptPlayback(fresh, variant, seq)) {
               finishedWatchRef.current = null;
@@ -2443,6 +2728,29 @@ export default function RoomRecordingsPage({
                 </div>
 
                 <div className="flex shrink-0 items-center gap-1">
+                  <div
+                    className="mr-1 flex h-8 shrink-0 items-center gap-1.5 rounded-ctl px-1.5 text-caption text-white/70"
+                    style={
+                      {
+                        "--control-track": "rgba(255, 255, 255, 0.22)",
+                        "--control-track-hover": "rgba(255, 255, 255, 0.32)",
+                        "--control-thumb": "#ffffff",
+                        "--foreground": "#ffffff",
+                      } as CSSProperties
+                    }
+                    title={t("settings.autoPlaySameGroupHint")}
+                  >
+                    <Switch
+                      checked={autoPlaySameGroup}
+                      onChange={changeAutoPlayPreference}
+                      label={t("settings.autoPlaySameGroup")}
+                      disabled={autoPlaySaving || !onAutoPlaySameGroupChange}
+                    />
+                    <span className="hidden select-none whitespace-nowrap sm:inline">
+                      {t("settings.autoPlaySameGroup")}
+                    </span>
+                    <span className="sr-only">{t("settings.autoPlaySameGroupHint")}</span>
+                  </div>
                   {playGroup && playClipIndex >= 0 && playGroup.clips.length > 1 ? (
                     <div className="mr-1 flex h-8 items-center rounded-panel border border-white/10 bg-white/[0.06]">
                       <button
@@ -2515,7 +2823,7 @@ export default function RoomRecordingsPage({
 
               <div className="flex min-h-0 flex-1">
                 <div className="relative min-w-0 flex-1 bg-black">
-                  {playing.skipNotice || playing.retainNotice ? (
+                  {playing.skipNotice || playing.retainNotice || autoNextNoticeForPlaying ? (
                     <div
                       role="status"
                       className="absolute left-3 top-3 z-20 flex max-w-[calc(100%_-_1.5rem)] flex-wrap items-center gap-x-2 gap-y-1 rounded-badge border border-white/10 bg-black/70 px-3 py-1.5 text-caption leading-5 text-white/85 shadow-[var(--shadow-media)] backdrop-blur-sm"
@@ -2551,6 +2859,32 @@ export default function RoomRecordingsPage({
                           })}
                         </span>
                       ) : null}
+                      {(playing.skipNotice || playing.retainNotice) && autoNextNoticeForPlaying ? (
+                        <span aria-hidden className="text-white/35">·</span>
+                      ) : null}
+                      {autoNextNoticeForPlaying ? (
+                        <>
+                          <span className="min-w-0 break-words">
+                            {autoNextNoticeForPlaying.kind === "missing"
+                              ? t("media.autoNextMissing")
+                              : t("media.autoNextFailed")}
+                          </span>
+                          {autoNextManualTarget ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void switchClip(autoNextManualTarget, {
+                                  allowOverlap: autoNextManualDirect,
+                                  manualNext: true,
+                                })
+                              }
+                              className="focus-ring rounded-badge font-medium text-accent-text transition-colors hover:text-white hover:underline"
+                            >
+                              {t("media.clipIndex", { n: autoNextManualTarget.clipIndex + 1 })}
+                            </button>
+                          ) : null}
+                        </>
+                      ) : null}
                     </div>
                   ) : null}
                   {playbackSuspended ? (
@@ -2565,6 +2899,8 @@ export default function RoomRecordingsPage({
                       watchedPrefixMs={playing.skipNotice?.skippedMs}
                       volume={volume}
                       onVolumeChange={changeVolume}
+                      playbackRate={playbackRate}
+                      onPlaybackRateChange={setPlaybackRate}
                       onFatal={(detail) => notify.error(detail, t("media.playFailed"))}
                       durationMs={playingDurationMs}
                       startMs={playing.playback.startMs}

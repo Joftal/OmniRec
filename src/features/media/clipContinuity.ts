@@ -14,6 +14,14 @@ export const END_GAP_TOLERANCE_MS = 600;
 const PROGRESS_BACK_TOLERANCE_MS = 500;
 const PLAY_JUMP_TOLERANCE_MS = 500;
 
+/** HLS 有时先从 0 起播，再自行对齐到第一帧。只接受窗口开头的微调。 */
+export function isInitialFrameAlignment(
+  positionSec: number, previousSec: number, requestedSec: number | null,
+): boolean {
+  return requestedSec === null && previousSec >= 0 && previousSec <= positionSec &&
+    positionSec * 1000 <= PLAY_JUMP_TOLERANCE_MS;
+}
+
 export type ContinuousWatchRange = {
   /** 当前连续播放段起点（整段毫秒）。 */
   startMs: number;

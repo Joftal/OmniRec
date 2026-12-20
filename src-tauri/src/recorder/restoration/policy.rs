@@ -3,10 +3,14 @@
 //! 本子模块不持有运行中的连接或文件句柄，便于对两类限制和公平出队做纯函数回归。
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub(super) const MAX_TRIAL_FAILURES: u32 = 3;
 pub(super) const MAX_PROMOTION_UNSTABLE: u32 = 2;
+/// 主动接管后观察一次真实退档的时间窗（含边界）。
+pub(super) const QUICK_FALLBACK_WINDOW: Duration = Duration::from_secs(10 * 60);
+/// 同场同目标两次有效短时退档触发暂停的时间窗（含边界）。
+pub(super) const QUICK_FALLBACK_PAUSE_WINDOW: Duration = Duration::from_secs(60 * 60);
 
 /// 对外输出的恢复阶段（`RecordingInfo.restore_stage`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +45,7 @@ pub(super) enum RestoreReason {
     Unsafe,
     Limit,
     Unstable,
+    QuickFallback,
     Credential,
 }
 
@@ -53,7 +58,24 @@ impl RestoreReason {
             Self::Unsafe => "unsafe",
             Self::Limit => "limit",
             Self::Unstable => "unstable",
+            Self::QuickFallback => "quick_fallback",
             Self::Credential => "credential",
+        }
+    }
+}
+
+/// 同场同目标暂停的首次触发来源；两类规则独立记账，不合并计数。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PromotionPause {
+    Unstable,
+    QuickFallback,
+}
+
+impl PromotionPause {
+    pub(super) fn restore_reason(self) -> RestoreReason {
+        match self {
+            Self::Unstable => RestoreReason::Unstable,
+            Self::QuickFallback => RestoreReason::QuickFallback,
         }
     }
 }
@@ -125,6 +147,10 @@ impl PromotionKey {
 struct PromotionEntry {
     unstable: u32,
     paused: bool,
+    /// 已触发暂停的首次原因；两类限制各记各的，不混合原因。
+    pause_reason: Option<PromotionPause>,
+    /// 本场本目标上一次有效短时退档对应的断流时刻。
+    quick_fallback_at: Option<Instant>,
 }
 
 #[derive(Clone, Debug)]
@@ -136,11 +162,20 @@ struct PendingPromotion {
 pub(super) struct PromotionFailure {
     pub(super) unstable: u32,
     pub(super) paused: bool,
+    pub(super) pause_reason: Option<PromotionPause>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PromotionStable {
     pub(super) paused: bool,
+    pub(super) pause_reason: Option<PromotionPause>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct QuickFallbackOutcome {
+    pub(super) recorded: bool,
+    pub(super) paused: bool,
+    pub(super) pause_reason: Option<PromotionPause>,
 }
 
 /// Recorder 级跨任务状态：同场同目标连续主动升档未录稳记录与待观察交接。
@@ -174,10 +209,14 @@ impl PromotionHistory {
         entry.unstable = entry.unstable.saturating_add(1);
         if entry.unstable >= MAX_PROMOTION_UNSTABLE {
             entry.paused = true;
+            if entry.pause_reason.is_none() {
+                entry.pause_reason = Some(PromotionPause::Unstable);
+            }
         }
         Some(PromotionFailure {
             unstable: entry.unstable,
             paused: entry.paused,
+            pause_reason: entry.pause_reason,
         })
     }
 
@@ -188,13 +227,57 @@ impl PromotionHistory {
         entry.unstable = 0;
         Some(PromotionStable {
             paused: entry.paused,
+            pause_reason: entry.pause_reason,
         })
+    }
+
+    /// 记一次已经满足全部条件的短时退档。以断流时刻比较 60 分钟窗口（含边界），
+    /// 记录时刻晚于重连完成不影响判断；同一场次目标最多触发一次暂停且不覆盖首次原因。
+    pub(super) fn record_quick_fallback(
+        &mut self,
+        key: PromotionKey,
+        disconnected_at: Instant,
+    ) -> QuickFallbackOutcome {
+        let entry = self.entries.entry(key).or_default();
+        if entry
+            .quick_fallback_at
+            .is_some_and(|previous| disconnected_at < previous)
+        {
+            return QuickFallbackOutcome {
+                recorded: false,
+                paused: entry.paused,
+                pause_reason: entry.pause_reason,
+            };
+        }
+        let repeated = entry.quick_fallback_at.is_some_and(|previous| {
+            disconnected_at.saturating_duration_since(previous) <= QUICK_FALLBACK_PAUSE_WINDOW
+        });
+        entry.quick_fallback_at = Some(disconnected_at);
+        if repeated {
+            entry.paused = true;
+            if entry.pause_reason.is_none() {
+                entry.pause_reason = Some(PromotionPause::QuickFallback);
+            }
+        }
+        QuickFallbackOutcome {
+            recorded: true,
+            paused: entry.paused,
+            pause_reason: entry.pause_reason,
+        }
     }
 
     /// 当前场次身份与目标是否处于暂停。无法确认同场的新任务使用不同 scope，
     /// 因此不会靠房号或标题沿用上一任务的暂停状态。
     pub(super) fn is_paused(&self, key: &PromotionKey) -> bool {
         self.entries.get(key).is_some_and(|entry| entry.paused)
+    }
+
+    /// 已暂停时对外展示的首次触发原因；未暂停返回 None。
+    pub(super) fn pause_reason(&self, key: &PromotionKey) -> Option<PromotionPause> {
+        self.entries
+            .get(key)
+            .filter(|entry| entry.paused)
+            .and_then(|entry| entry.pause_reason)
     }
 
     /// 确认下播或换场：独立新场丢弃旧场暂停与待观察记录。
@@ -212,6 +295,13 @@ impl PromotionHistory {
     #[cfg(test)]
     pub(super) fn unstable(&self, key: &PromotionKey) -> u32 {
         self.entries.get(key).map_or(0, |entry| entry.unstable)
+    }
+
+    #[cfg(test)]
+    pub(super) fn quick_fallback_at(&self, key: &PromotionKey) -> Option<Instant> {
+        self.entries
+            .get(key)
+            .and_then(|entry| entry.quick_fallback_at)
     }
 }
 
@@ -338,6 +428,132 @@ mod tests {
         let b = history.start(confirmed.clone());
         assert!(history.fail(b).unwrap().paused);
         assert!(history.is_paused(&confirmed));
+    }
+
+    #[test]
+    fn quick_fallback_two_valid_fallbacks_within_sixty_minutes_pause_first_reason() {
+        let mut history = PromotionHistory::default();
+        let target = key("r1", 10_000);
+        let base = Instant::now();
+        let first = history.record_quick_fallback(target.clone(), base);
+        assert!(first.recorded);
+        assert!(!first.paused);
+        assert!(first.pause_reason.is_none());
+        assert!(!history.is_paused(&target));
+        assert_eq!(history.quick_fallback_at(&target), Some(base));
+
+        let second_at = base + Duration::from_secs(59 * 60);
+        let second = history.record_quick_fallback(target.clone(), second_at);
+        assert!(second.recorded);
+        assert!(second.paused);
+        assert_eq!(second.pause_reason, Some(PromotionPause::QuickFallback));
+        assert!(history.is_paused(&target));
+        assert_eq!(
+            history.pause_reason(&target),
+            Some(PromotionPause::QuickFallback)
+        );
+        assert_eq!(history.quick_fallback_at(&target), Some(second_at));
+
+        // 不同目标独立，旧目标暂停不影响新目标。
+        let other_target = key("r1", 250);
+        assert!(!history.is_paused(&other_target));
+        // 确认下播/换场清空暂停与退档时刻。
+        history.end_room("r1");
+        assert!(!history.is_paused(&target));
+        assert_eq!(history.quick_fallback_at(&target), None);
+    }
+
+    #[test]
+    fn quick_fallback_sixty_minute_boundary_is_inclusive_and_old_record_expires() {
+        let mut exact = PromotionHistory::default();
+        let target = key("r1", 10_000);
+        let base = Instant::now();
+        assert!(exact.record_quick_fallback(target.clone(), base).recorded);
+        let edge = base + Duration::from_secs(60 * 60);
+        let second = exact.record_quick_fallback(target.clone(), edge);
+        assert!(second.paused, "恰好 60 分钟应计入同一次暂停窗口");
+        assert_eq!(second.pause_reason, Some(PromotionPause::QuickFallback));
+
+        let mut late = PromotionHistory::default();
+        assert!(late.record_quick_fallback(target.clone(), base).recorded);
+        let too_late = edge + Duration::from_millis(1);
+        let second = late.record_quick_fallback(target.clone(), too_late);
+        assert!(second.recorded);
+        assert!(!second.paused, "超过 60 分钟应丢弃旧记录");
+        assert_eq!(late.quick_fallback_at(&target), Some(too_late));
+        assert!(!late.is_paused(&target));
+        // 新记录重新作为下一次比较基准。
+        let third =
+            late.record_quick_fallback(target.clone(), too_late + Duration::from_secs(60 * 60));
+        assert!(third.paused);
+    }
+
+    #[test]
+    fn unstable_and_quick_fallback_counts_stay_independent() {
+        let mut history = PromotionHistory::default();
+        let target = key("r1", 10_000);
+        let base = Instant::now();
+        // 一次未录稳 + 一次短时退档不得相加触发暂停。
+        let first = history.start(target.clone());
+        let fail = history.fail(first).unwrap();
+        assert_eq!(fail.unstable, 1);
+        assert!(!fail.paused);
+        assert_eq!(history.unstable(&target), 1);
+        let quick = history.record_quick_fallback(target.clone(), base);
+        assert!(!quick.paused);
+        assert!(!history.is_paused(&target));
+        assert_eq!(history.unstable(&target), 1);
+
+        // 后续连接录稳只清未录稳连续次数，不清有效退档记录。
+        let second = history.start(target.clone());
+        let stable = history.stable(second).unwrap();
+        assert!(!stable.paused);
+        assert_eq!(history.unstable(&target), 0);
+        assert_eq!(history.quick_fallback_at(&target), Some(base));
+
+        // 第二次有效短时退档触发暂停并展示 quick_fallback 原因。
+        let quick =
+            history.record_quick_fallback(target.clone(), base + Duration::from_secs(15 * 60));
+        assert!(quick.paused);
+        assert_eq!(quick.pause_reason, Some(PromotionPause::QuickFallback));
+        assert_eq!(
+            history.pause_reason(&target),
+            Some(PromotionPause::QuickFallback)
+        );
+        assert_eq!(history.unstable(&target), 0);
+
+        // 295 自身达到两次仍单独记账，且不覆盖首次暂停原因。
+        let third = history.start(target.clone());
+        assert_eq!(history.fail(third).unwrap().unstable, 1);
+        let fourth = history.start(target.clone());
+        let fail = history.fail(fourth).unwrap();
+        assert_eq!(fail.unstable, 2);
+        assert!(fail.paused);
+        assert_eq!(fail.pause_reason, Some(PromotionPause::QuickFallback));
+        assert_eq!(
+            history.pause_reason(&target),
+            Some(PromotionPause::QuickFallback)
+        );
+    }
+
+    #[test]
+    fn unstable_pause_reason_is_preserved_when_quick_fallback_also_records() {
+        let mut history = PromotionHistory::default();
+        let target = key("r1", 10_000);
+        let base = Instant::now();
+        let first = history.start(target.clone());
+        history.fail(first).unwrap();
+        let second = history.start(target.clone());
+        let fail = history.fail(second).unwrap();
+        assert!(fail.paused);
+        assert_eq!(fail.pause_reason, Some(PromotionPause::Unstable));
+        let quick = history.record_quick_fallback(target.clone(), base);
+        assert!(quick.paused);
+        assert_eq!(quick.pause_reason, Some(PromotionPause::Unstable));
+        assert_eq!(
+            history.pause_reason(&target),
+            Some(PromotionPause::Unstable)
+        );
     }
 
     #[test]

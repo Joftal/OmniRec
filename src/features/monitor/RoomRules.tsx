@@ -10,7 +10,9 @@ import {
   toRulesInput,
   diffRoomRules,
   isExcludeOnlyTitleRules,
+  resolveEffectiveRoomSplit,
   MAX_ROOM_TAGS,
+  type GlobalSplitDefaults,
 } from "./roomRuleInput";
 import { observeRoomRules, patchRoomRules } from "./roomRulesSync";
 
@@ -31,7 +33,16 @@ function toOptionalNumber(value: string): number | null {
   return Math.max(0, Math.round(parsed));
 }
 
-export default function RoomRules({ room, busy }: { room: RoomRecord; busy: boolean }) {
+export default function RoomRules({
+  room,
+  busy,
+  globalSplit,
+}: {
+  room: RoomRecord;
+  busy: boolean;
+  /** 全局时长/大小默认值；未知时只保留静态提示，不猜测实际生效规则。 */
+  globalSplit?: GlobalSplitDefaults | null;
+}) {
   const { t } = useTranslation();
   const notify = useNotify();
   const [note, setNote] = useState(room.note);
@@ -93,6 +104,25 @@ export default function RoomRules({ room, busy }: { room: RoomRecord; busy: bool
     { value: "off", label: t("monitor.disabled") },
   ];
   const excludeOnly = isExcludeOnlyTitleRules({ titleInclude, titleExclude });
+  const effectiveSplit = globalSplit
+    ? resolveEffectiveRoomSplit(
+        {
+          splitMaxDurationSec: toOptionalNumber(splitDuration),
+          splitMaxSizeMb: toOptionalNumber(splitSize),
+        },
+        globalSplit,
+      )
+    : null;
+  const splitDurationLabel = effectiveSplit
+    ? effectiveSplit.durationSec > 0
+      ? t("monitor.splitEffectiveSeconds", { n: effectiveSplit.durationSec })
+      : t("monitor.splitEffectiveUnlimited")
+    : "";
+  const splitSizeLabel = effectiveSplit
+    ? effectiveSplit.sizeMb > 0
+      ? t("monitor.splitEffectiveSize", { n: effectiveSplit.sizeMb })
+      : t("monitor.splitEffectiveUnlimited")
+    : "";
 
   return (
     <details
@@ -223,6 +253,24 @@ export default function RoomRules({ room, busy }: { room: RoomRecord; busy: bool
             />
           </label>
         </div>
+
+        {effectiveSplit ? (
+          <div className="space-y-1 rounded-ctl border border-line bg-canvas/60 px-2.5 py-2 text-caption leading-4">
+            <p className="text-muted">
+              {t("monitor.splitEffectiveSummary", {
+                duration: splitDurationLabel,
+                size: splitSizeLabel,
+              })}
+            </p>
+            <p className={effectiveSplit.blocksAutoMerge ? "text-warn" : "text-faint"}>
+              {t(
+                effectiveSplit.blocksAutoMerge
+                  ? "monitor.splitAutoMergeManual"
+                  : "monitor.splitAutoMergeEligible",
+              )}
+            </p>
+          </div>
+        ) : null}
 
         <div className="grid grid-cols-2 gap-2">
           <div>

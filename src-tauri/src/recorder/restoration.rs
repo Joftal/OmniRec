@@ -5,8 +5,8 @@ use std::cmp::Ordering as CmpOrdering;
 mod policy;
 pub(super) use policy::PromotionHistory;
 use policy::{
-    head_of_queue, merge_room_work, PromotionKey, QueuedWork, RestoreReason, RestoreStage,
-    SceneIdentity, MAX_TRIAL_FAILURES,
+    head_of_queue, merge_room_work, PromotionKey, PromotionPause, QueuedWork, RestoreReason,
+    RestoreStage, SceneIdentity, MAX_TRIAL_FAILURES, QUICK_FALLBACK_WINDOW,
 };
 
 static NEXT_RESTORATION_INSTANCE: std::sync::atomic::AtomicU64 =
@@ -57,6 +57,40 @@ struct PendingCredential {
     since: Instant,
 }
 
+/// 同一次短时退档观察对应的重连身份：同一任务、接管编号与重连编号必须同时匹配。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QuickBinding {
+    reconnect_id: u64,
+    connection: ConnectionKey,
+}
+
+#[derive(Clone, Debug)]
+enum QuickPhase {
+    /// 接管后尚未确认可能计入的断流；超过 10 分钟窗口即结束观察。
+    Observing,
+    /// 已在窗口内确认断流，等待本次中断接上的第一路有效媒体。
+    AwaitingReconnect {
+        reconnect_id: u64,
+        disconnected_at: Instant,
+        bound: Option<QuickBinding>,
+    },
+}
+
+/// 当前任务内仍在观察的一次正式主动升档；只随本任务及同场换文件继承，
+/// 不写入持久化状态，迟到回调须同时匹配任务、接管与重连身份。
+#[derive(Clone, Debug)]
+struct QuickObservation {
+    id: u64,
+    key: PromotionKey,
+    takeover_at: Instant,
+    takeover_qn: u32,
+    target_qn: u32,
+    required_qn: u32,
+    prefs: StreamPrefs,
+    configured_line: Option<String>,
+    phase: QuickPhase,
+}
+
 /// 单个活动录像的恢复状态。随 `Active` 重建由协调器在兼容换段时克隆，
 /// 因此本场内已确认的最高档会随同场继承；目标改变时在 `on_media` 中重置。
 /// 试录失败次数、凭据单次检查与待办等属于当前正式连接，换连接后重新计算。
@@ -80,9 +114,14 @@ pub(super) struct Restoration {
     credential_fingerprint: Option<u64>,
     credential_pending: Option<PendingCredential>,
     credential_inflight: Option<ConnectionKey>,
-    /// 当前连接的拿手主动接管待观察记录。
+    /// 当前连接的主动接管观察记录。
     promotion_pending: Option<u64>,
     promotion_paused: bool,
+    /// 当前任务主动接管后的短时退档观察（独立于 295 未录稳计数）。
+    quick_observation: Option<QuickObservation>,
+    /// 当前有效连接刚确认的原始中断时刻，待同场复核后消费。
+    quick_exit_at: Option<Instant>,
+    quick_reconnect_seq: u64,
     /// 本连接的场次身份（跨任务暂停继承只在有确认依据时使用）。
     scene: Option<SceneIdentity>,
     stage: Option<RestoreStage>,
@@ -111,6 +150,9 @@ impl Default for Restoration {
             credential_inflight: None,
             promotion_pending: None,
             promotion_paused: false,
+            quick_observation: None,
+            quick_exit_at: None,
+            quick_reconnect_seq: 0,
             scene: None,
             stage: None,
             reason: None,
@@ -125,7 +167,10 @@ impl Clone for Restoration {
         // 同场另存继承最高档依据与场次身份；新连接重新计算试录次数、
         // 凭据待办和未结算的短时状态，但保留同场暂停与已恢复提示。
         let keep_status = matches!(self.stage, Some(RestoreStage::Restored))
-            || self.reason == Some(RestoreReason::Unstable);
+            || matches!(
+                self.reason,
+                Some(RestoreReason::Unstable | RestoreReason::QuickFallback)
+            );
         Self {
             scene_target: self.scene_target,
             scene_platform: self.scene_platform.clone(),
@@ -144,6 +189,9 @@ impl Clone for Restoration {
             credential_inflight: None,
             promotion_pending: self.promotion_pending,
             promotion_paused: self.promotion_paused,
+            quick_observation: self.quick_observation.clone(),
+            quick_exit_at: None,
+            quick_reconnect_seq: self.quick_reconnect_seq,
             scene: self.scene.clone(),
             stage: if keep_status { self.stage } else { None },
             reason: if keep_status { self.reason } else { None },
@@ -196,6 +244,9 @@ impl Restoration {
         self.credential_inflight = None;
         self.promotion_pending = None;
         self.promotion_paused = false;
+        self.quick_observation = None;
+        self.quick_exit_at = None;
+        self.quick_reconnect_seq = 0;
         self.stage = None;
         self.reason = None;
     }
@@ -230,7 +281,7 @@ impl Restoration {
                 self.stage = None;
                 self.reason = None;
             }
-            Some(RestoreReason::Unstable) => {
+            Some(RestoreReason::Unstable | RestoreReason::QuickFallback) => {
                 if self.stage == Some(RestoreStage::Checking) {
                     self.stage = None;
                     self.reason = None;
@@ -270,13 +321,15 @@ impl Restoration {
         self.next_check = None;
         self.promotion_pending = None;
         self.promotion_paused = false;
+        self.quick_observation = None;
+        self.quick_exit_at = None;
         self.stage = None;
         self.reason = None;
         before != (self.attempts, self.stage, self.reason)
     }
 
-    fn apply_history_pause(&mut self) -> bool {
-        let mut changed = self.set_stage(Some(RestoreStage::Paused), Some(RestoreReason::Unstable));
+    fn apply_history_pause(&mut self, reason: RestoreReason) -> bool {
+        let mut changed = self.set_stage(Some(RestoreStage::Paused), Some(reason));
         if self.next_check.take().is_some() {
             changed = true;
         }
@@ -293,7 +346,11 @@ impl Restoration {
             self.promotion_paused = false;
             changed = true;
         }
-        if self.stage == Some(RestoreStage::Paused) && self.reason == Some(RestoreReason::Unstable)
+        if self.stage == Some(RestoreStage::Paused)
+            && matches!(
+                self.reason,
+                Some(RestoreReason::Unstable | RestoreReason::QuickFallback)
+            )
         {
             self.stage = None;
             self.reason = None;
@@ -791,17 +848,22 @@ pub(super) fn promotion_started(rec: &Recorder, active: &mut Active) {
     active.restore.sync_target(active.target_qn);
     let instance = active.restore.task_instance;
     let target = active.target_qn;
+    let now = Instant::now();
     let scene = ensure_scene(active);
     let history_key = PromotionKey::for_instance(scene, target, instance);
     let old = active.restore.promotion_pending.take();
-    let (id, paused) = {
+    let (id, pause_reason) = {
         let mut history = rec.promotion_history.lock().expect("恢复历史状态被污染");
         if let Some(old) = old {
             history.abandon(old);
         }
-        let paused = history.is_paused(&history_key);
-        let id = history.start(history_key);
-        (id, paused)
+        let pause_reason = history.is_paused(&history_key).then(|| {
+            history
+                .pause_reason(&history_key)
+                .unwrap_or(PromotionPause::Unstable)
+        });
+        let id = history.start(history_key.clone());
+        (id, pause_reason)
     };
     active.restore.promotion_pending = Some(id);
     active.restore.attempts = 0;
@@ -810,14 +872,37 @@ pub(super) fn promotion_started(rec: &Recorder, active: &mut Active) {
     active.restore.credential_inflight = None;
     active.restore.deferred = None;
     active.restore.next_check = None;
-    active.restore.promotion_paused = paused;
-    if paused {
+    active.restore.promotion_paused = pause_reason.is_some();
+    if let Some(pause) = pause_reason {
         active
             .restore
-            .set_stage(Some(RestoreStage::Paused), Some(RestoreReason::Unstable));
+            .set_stage(Some(RestoreStage::Paused), Some(pause.restore_reason()));
     } else {
         active.restore.set_stage(Some(RestoreStage::Restored), None);
     }
+    let required_qn = if is_highest_marker(target) {
+        active
+            .restore
+            .highest_seen_qn
+            .filter(|qn| *qn > 0 && !is_highest_marker(*qn))
+            .unwrap_or(active.qn)
+    } else {
+        target
+    };
+    // 295 未录稳与 298 短时退档各自观察；正式接管只在这里登记一次接管身份。
+    active.restore.quick_observation = Some(QuickObservation {
+        id,
+        key: history_key,
+        takeover_at: now,
+        takeover_qn: active.qn,
+        target_qn: target,
+        required_qn,
+        prefs: active.prefs,
+        configured_line: active.line.clone(),
+        phase: QuickPhase::Observing,
+    });
+    active.restore.quick_exit_at = None;
+    active.restore.quick_reconnect_seq = 0;
     publish_restore_status(&active.restore, &mut active.recording);
 }
 
@@ -837,9 +922,13 @@ pub(super) fn promotion_failed(rec: &Recorder, active: &mut Active) {
     active.restore.next_check = None;
     active.restore.promotion_paused = result.paused;
     if result.paused {
+        let reason = result
+            .pause_reason
+            .unwrap_or(PromotionPause::Unstable)
+            .restore_reason();
         active
             .restore
-            .set_stage(Some(RestoreStage::Paused), Some(RestoreReason::Unstable));
+            .set_stage(Some(RestoreStage::Paused), Some(reason));
     } else {
         active
             .restore
@@ -862,13 +951,230 @@ pub(super) fn promotion_stable(rec: &Recorder, active: &mut Active) {
     };
     active.restore.promotion_paused = result.paused;
     if result.paused {
+        let reason = result
+            .pause_reason
+            .unwrap_or(PromotionPause::Unstable)
+            .restore_reason();
         active
             .restore
-            .set_stage(Some(RestoreStage::Paused), Some(RestoreReason::Unstable));
+            .set_stage(Some(RestoreStage::Paused), Some(reason));
     } else {
         active.restore.set_stage(Some(RestoreStage::Restored), None);
     }
     publish_restore_status(&active.restore, &mut active.recording);
+}
+
+/// 当前有效正式连接刚确认中断时记录时刻；待同场复核流程决定是否进入
+/// 本次接管的短时退档观察。没有正式接管观察、未录出媒体或已有待定记录时忽略。
+pub(super) fn note_interruption(active: &mut Active, at: Instant) {
+    if active.stop_reason.is_some() || !active.process_media || !active.confirmed_media {
+        return;
+    }
+    let Some(obs) = active.restore.quick_observation.as_ref() else {
+        return;
+    };
+    if !matches!(obs.phase, QuickPhase::Observing) {
+        return;
+    }
+    if active.restore.quick_exit_at.is_none() {
+        active.restore.quick_exit_at = Some(at);
+    }
+}
+
+/// 明确的排除原因（代理阻断、代理切换、权限拒绝、磁盘故障等）不把本次中断算作退档。
+pub(super) fn clear_interruption(active: &mut Active) {
+    active.restore.quick_exit_at = None;
+}
+
+/// 当前场次/目标不再满足观察条件或任务终止：结束本次观察且不计退档。
+pub(super) fn cancel_quick_observation(active: &mut Active) {
+    active.restore.quick_observation = None;
+    active.restore.quick_exit_at = None;
+}
+
+/// 同场复核确认后把窗口内的原始中断登记为待定退档，等待本次中断的第一路有效媒体。
+/// 已处于等待重连或重复回调时不重复记账；超出 10 分钟窗口则结束观察。
+pub(super) fn quick_fallback_disconnect(active: &mut Active) {
+    let Some(disconnect_at) = active.restore.quick_exit_at.take() else {
+        return;
+    };
+    if active.stop_reason.is_some() {
+        return;
+    }
+    let Some(obs) = active.restore.quick_observation.as_ref() else {
+        return;
+    };
+    if matches!(obs.phase, QuickPhase::AwaitingReconnect { .. }) {
+        return;
+    }
+    let current_key = PromotionKey::for_instance(
+        capture_scene(active),
+        active.target_qn,
+        active.restore.task_instance,
+    );
+    if current_key != obs.key
+        || obs.target_qn != active.target_qn
+        || obs.prefs != active.prefs
+        || obs.configured_line != active.line
+    {
+        cancel_quick_observation(active);
+        return;
+    }
+    if disconnect_at < obs.takeover_at
+        || disconnect_at.saturating_duration_since(obs.takeover_at) > QUICK_FALLBACK_WINDOW
+    {
+        cancel_quick_observation(active);
+        return;
+    }
+    let reconnect_id = active.restore.quick_reconnect_seq.wrapping_add(1).max(1);
+    active.restore.quick_reconnect_seq = reconnect_id;
+    if let Some(obs) = active.restore.quick_observation.as_mut() {
+        obs.phase = QuickPhase::AwaitingReconnect {
+            reconnect_id,
+            disconnected_at: disconnect_at,
+            bound: None,
+        };
+    }
+}
+
+fn bind_quick_reconnect(active: &mut Active, connection: ConnectionKey) {
+    let Some(obs) = active.restore.quick_observation.as_mut() else {
+        return;
+    };
+    if let QuickPhase::AwaitingReconnect {
+        reconnect_id,
+        bound,
+        ..
+    } = &mut obs.phase
+    {
+        *bound = Some(QuickBinding {
+            reconnect_id: *reconnect_id,
+            connection,
+        });
+    }
+}
+
+/// 兼容续写拉起新进程成功后登记本次重连身份（同一任务/接管/重连编号）。
+pub(super) fn bind_reconnect_connection(active: &mut Active) {
+    let connection = ConnectionKey::of(active);
+    bind_quick_reconnect(active, connection);
+}
+
+/// 另存下一段试录创建成功后预绑定新会话的首个连接身份，提交时再核对。
+pub(super) fn bind_reconnect_session(active: &mut Active, session_id: &str) {
+    bind_quick_reconnect(
+        active,
+        ConnectionKey {
+            session_id: session_id.to_string(),
+            process_seq: 1,
+        },
+    );
+}
+
+fn quality_order(active: &Active, actual_qn: u32, reference_qn: u32) -> Option<CmpOrdering> {
+    if actual_qn == 0
+        || is_highest_marker(actual_qn)
+        || reference_qn == 0
+        || is_highest_marker(reference_qn)
+    {
+        return None;
+    }
+    crate::platform::compare_quality(
+        &active.platform,
+        &active.quality_ranks,
+        actual_qn,
+        reference_qn,
+    )
+}
+
+/// 本次断流接上的第一路有效媒体正式生效时调用。仅当同一任务、接管与重连身份匹配，
+/// 且实际档位按平台顺序同时低于接管档和恢复目标时记一次短时退档；同档接回在
+/// 原窗口内继续观察，其余情况结束观察。迟到/重复回调不修改当前场次状态。
+pub(super) fn quick_formal_media(rec: &Recorder, active: &mut Active, now: Instant) {
+    if active.stop_reason.is_some() {
+        return;
+    }
+    let Some(obs) = active.restore.quick_observation.take() else {
+        return;
+    };
+    let current_key = PromotionKey::for_instance(
+        capture_scene(active),
+        active.target_qn,
+        active.restore.task_instance,
+    );
+    if current_key != obs.key
+        || obs.target_qn != active.target_qn
+        || obs.prefs != active.prefs
+        || obs.configured_line != active.line
+    {
+        active.restore.quick_exit_at = None;
+        return;
+    }
+    let compare_takeover = quality_order(active, active.qn, obs.takeover_qn);
+    let compare_required = quality_order(active, active.qn, obs.required_qn);
+    let lower_both = matches!(compare_takeover, Some(CmpOrdering::Less))
+        && matches!(compare_required, Some(CmpOrdering::Less));
+    let within_window = now.saturating_duration_since(obs.takeover_at) <= QUICK_FALLBACK_WINDOW;
+    match &obs.phase {
+        QuickPhase::Observing => {
+            // 没有可计入的待定断流（排除原因/等待/凭据恢复等）：不记退档；
+            // 同档且仍在原窗口内保持观察，降档或窗口过期则结束。
+            if within_window && matches!(compare_takeover, Some(CmpOrdering::Equal)) {
+                active.restore.quick_observation = Some(obs);
+            } else {
+                active.restore.quick_exit_at = None;
+            }
+        }
+        QuickPhase::AwaitingReconnect {
+            reconnect_id,
+            disconnected_at,
+            bound,
+        } => {
+            let connection = ConnectionKey::of(active);
+            let bound_ok = bound.as_ref().is_some_and(|binding| {
+                binding.reconnect_id == *reconnect_id && binding.connection == connection
+            });
+            if !bound_ok {
+                active.restore.quick_observation = Some(obs);
+                return;
+            }
+            if lower_both {
+                active.restore.quick_exit_at = None;
+                let outcome = {
+                    let mut history = rec.promotion_history.lock().expect("恢复历史状态被污染");
+                    history.record_quick_fallback(obs.key.clone(), *disconnected_at)
+                };
+                if outcome.recorded {
+                    tracing::info!(
+                        platform = %active.platform,
+                        room_id = %active.recording.room_id,
+                        session_id = %active.recording.session_id,
+                        takeover_id = obs.id,
+                        reconnect_id,
+                        takeover_qn = obs.takeover_qn,
+                        actual_qn = active.qn,
+                        paused = outcome.paused,
+                        "主动升档后短时退档已结算"
+                    );
+                }
+                if outcome.recorded && outcome.paused {
+                    let reason = outcome
+                        .pause_reason
+                        .unwrap_or(PromotionPause::QuickFallback)
+                        .restore_reason();
+                    active.restore.apply_history_pause(reason);
+                    publish_restore_status(&active.restore, &mut active.recording);
+                }
+            } else if matches!(compare_takeover, Some(CmpOrdering::Equal)) && within_window {
+                // 同档接回且仍在原观察窗口内：保留原截止时间，等待后续真实退档。
+                active.restore.quick_observation = Some(QuickObservation {
+                    phase: QuickPhase::Observing,
+                    ..obs
+                });
+            }
+            // 其余情况（更高/无法比较/窗口已过）：结束观察，不记退档。
+        }
+    }
 }
 
 /// 确认下播或换场：该房间旧场的暂停与待观察记录全部作废。
@@ -884,12 +1190,18 @@ pub(super) fn inherit_scene_limits(rec: &Recorder, active: &mut Active) {
     let target = active.target_qn;
     let scene = ensure_scene(active);
     let key = PromotionKey::for_instance(scene, target, instance);
-    let paused = {
+    let pause_reason = {
         let history = rec.promotion_history.lock().expect("恢复历史状态被污染");
-        history.is_paused(&key)
+        history.is_paused(&key).then(|| {
+            history
+                .pause_reason(&key)
+                .unwrap_or(PromotionPause::Unstable)
+        })
     };
-    if paused && active.restore.apply_history_pause() {
-        publish_restore_status(&active.restore, &mut active.recording);
+    if let Some(pause) = pause_reason {
+        if active.restore.apply_history_pause(pause.restore_reason()) {
+            publish_restore_status(&active.restore, &mut active.recording);
+        }
     }
 }
 
@@ -1010,15 +1322,23 @@ impl Recorder {
             let scene = ensure_scene(a);
             let instance = a.restore.task_instance;
             let promotion_key = PromotionKey::for_instance(scene, a.target_qn, instance);
-            let paused = {
+            let pause_reason = {
                 let history = self.promotion_history.lock().expect("恢复历史状态被污染");
-                history.is_paused(&promotion_key)
+                history.is_paused(&promotion_key).then(|| {
+                    history
+                        .pause_reason(&promotion_key)
+                        .unwrap_or(PromotionPause::Unstable)
+                })
             };
-            if paused {
-                changed |= a.restore.apply_history_pause();
+            let paused = pause_reason.is_some();
+            if let Some(pause) = pause_reason {
+                changed |= a.restore.apply_history_pause(pause.restore_reason());
             } else if a.restore.promotion_paused
                 && a.restore.stage == Some(RestoreStage::Paused)
-                && a.restore.reason == Some(RestoreReason::Unstable)
+                && matches!(
+                    a.restore.reason,
+                    Some(RestoreReason::Unstable | RestoreReason::QuickFallback)
+                )
             {
                 changed |= a.restore.clear_history_pause();
             }
@@ -1288,18 +1608,25 @@ impl Recorder {
         let instance = a.restore.task_instance;
         let scene = ensure_scene(a);
         let promotion_key = PromotionKey::for_instance(scene, a.target_qn, instance);
-        let paused = {
+        let pause_reason = {
             let history = self.promotion_history.lock().expect("恢复历史状态被污染");
-            history.is_paused(&promotion_key)
+            history.is_paused(&promotion_key).then(|| {
+                history
+                    .pause_reason(&promotion_key)
+                    .unwrap_or(PromotionPause::Unstable)
+            })
         };
-        if paused {
-            a.restore.apply_history_pause();
+        if let Some(pause) = pause_reason {
+            a.restore.apply_history_pause(pause.restore_reason());
             let broadcast = publish_restore_status(&a.restore, &mut a.recording);
             return AttemptPrep::Skip { broadcast };
         }
         if a.restore.promotion_paused
             && a.restore.stage == Some(RestoreStage::Paused)
-            && a.restore.reason == Some(RestoreReason::Unstable)
+            && matches!(
+                a.restore.reason,
+                Some(RestoreReason::Unstable | RestoreReason::QuickFallback)
+            )
         {
             a.restore.clear_history_pause();
         }
@@ -2343,5 +2670,656 @@ mod tests {
         assert!(rec.restore_slot.try_acquire().is_err());
         drop(permit);
         assert!(rec.restore_slot.try_acquire().is_ok());
+    }
+
+    fn quick_quality(qn: u32, label: &str) -> omnirec_ipc::QualityInfo {
+        omnirec_ipc::QualityInfo {
+            qn,
+            label: label.to_string(),
+            hint: None,
+            available: true,
+            codec: Some("h264".to_string()),
+        }
+    }
+
+    fn quick_ranks() -> Vec<omnirec_ipc::QualityInfo> {
+        vec![
+            quick_quality(10_000, "原画"),
+            quick_quality(400, "蓝光"),
+            quick_quality(250, "超清"),
+            quick_quality(150, "高清"),
+            quick_quality(80, "标清"),
+        ]
+    }
+
+    fn quick_label(qn: u32) -> &'static str {
+        match qn {
+            10_000 => "原画",
+            400 => "蓝光",
+            250 => "超清",
+            150 => "高清",
+            80 => "标清",
+            _ => "自定义",
+        }
+    }
+
+    fn quick_active(room: &str, session: &str, qn: u32, target: u32) -> Active {
+        let mut active = super::super::tests::test_active(
+            room,
+            session,
+            std::path::Path::new("quick-fallback-test.flv"),
+            super::super::tests::dummy_child(),
+            "标题",
+        );
+        active.platform = "bilibili".into();
+        active.quality_ranks = quick_ranks();
+        active.qn = qn;
+        active.target_qn = target;
+        active.plan_qn = target;
+        active.prefs = StreamPrefs {
+            qn: target,
+            codec: None,
+            format: None,
+        };
+        active.line = Some("A".into());
+        active.recording.line = "线路A".into();
+        active.recording.quality = quick_label(qn).into();
+        active.recording.target_qn = target;
+        active.live_started_at = Some(100);
+        active.process_media = true;
+        active.confirmed_media = true;
+        active
+    }
+
+    fn start_quick_takeover(rec: &Recorder, active: &mut Active) -> (Instant, PromotionKey) {
+        let now = Instant::now();
+        restoration::on_media(active, now);
+        restoration::promotion_started(rec, active);
+        let obs = active.restore.quick_observation.as_ref().unwrap();
+        (obs.takeover_at, obs.key.clone())
+    }
+
+    fn finish_compatible_reconnect(
+        rec: &Recorder,
+        active: &mut Active,
+        actual_qn: u32,
+        now: Instant,
+    ) {
+        active.process_seq = active.process_seq.saturating_add(1);
+        active.qn = actual_qn;
+        active.recording.quality = quick_label(actual_qn).into();
+        restoration::bind_reconnect_connection(active);
+        restoration::on_media(active, now);
+        restoration::quick_formal_media(rec, active, now);
+    }
+
+    fn history_quick_at(rec: &Recorder, key: &PromotionKey) -> Option<Instant> {
+        rec.promotion_history
+            .lock()
+            .expect("恢复历史状态被污染")
+            .quick_fallback_at(key)
+    }
+
+    fn history_paused(rec: &Recorder, key: &PromotionKey) -> (bool, Option<PromotionPause>) {
+        let history = rec.promotion_history.lock().expect("恢复历史状态被污染");
+        (history.is_paused(key), history.pause_reason(key))
+    }
+
+    #[tokio::test]
+    async fn a03_two_twenty_second_exits_pause_unstable_and_do_not_double_count_quick() {
+        let rec = super::super::tests::test_recorder("quick-a03-short");
+        let mut active = quick_active("quick-a03-short", "s1", 10_000, 10_000);
+        let (t0, key) = start_quick_takeover(&rec, &mut active);
+
+        // 第一次 20 秒即断：295 未录稳计 1 次；低档正式接回只记一次短时退档，不暂停。
+        restoration::note_interruption(&mut active, t0 + Duration::from_secs(20));
+        restoration::promotion_failed(&rec, &mut active);
+        restoration::quick_fallback_disconnect(&mut active);
+        assert_eq!(rec.promotion_history.lock().unwrap().unstable(&key), 1);
+        finish_compatible_reconnect(&rec, &mut active, 400, t0 + Duration::from_secs(25));
+        assert_eq!(
+            history_quick_at(&rec, &key),
+            Some(t0 + Duration::from_secs(20))
+        );
+        assert!(!history_paused(&rec, &key).0);
+
+        // 第二次主动接管后再次 20 秒即断：两套规则各记一次，295 未录稳触发暂停。
+        active.qn = 10_000;
+        active.recording.quality = "原画".into();
+        let (t1, key2) = start_quick_takeover(&rec, &mut active);
+        assert_eq!(key2, key);
+        restoration::note_interruption(&mut active, t1 + Duration::from_secs(20));
+        restoration::promotion_failed(&rec, &mut active);
+        restoration::quick_fallback_disconnect(&mut active);
+        assert_eq!(active.restore.stage, Some(RestoreStage::Paused));
+        assert_eq!(active.restore.reason, Some(RestoreReason::Unstable));
+        assert_eq!(active.recording.restore_reason.as_deref(), Some("unstable"));
+        assert!(active.restore.promotion_paused);
+        assert_eq!(rec.promotion_history.lock().unwrap().unstable(&key), 2);
+
+        // 即使重连低档也再次满足短时退档，只更新记录不覆盖首次暂停原因，也不追加为第 3 次未录稳。
+        finish_compatible_reconnect(&rec, &mut active, 400, t1 + Duration::from_secs(25));
+        assert_eq!(
+            history_quick_at(&rec, &key),
+            Some(t1 + Duration::from_secs(20))
+        );
+        assert_eq!(
+            history_paused(&rec, &key),
+            (true, Some(PromotionPause::Unstable))
+        );
+        assert_eq!(active.restore.reason, Some(RestoreReason::Unstable));
+        assert_eq!(rec.promotion_history.lock().unwrap().unstable(&key), 2);
+        super::super::tests::stop_test_active(&mut active).await;
+    }
+
+    #[tokio::test]
+    async fn a03_two_three_minute_fallbacks_pause_quick_fallback_even_after_stable_connection() {
+        let rec = super::super::tests::test_recorder("quick-a03-three-min");
+        let mut active = quick_active("quick-a03-three-min", "s1", 10_000, 10_000);
+        let (t0, key) = start_quick_takeover(&rec, &mut active);
+
+        // 旧连接录稳：295 待观察编号被取走并清零，但 10 分钟观察必须保留。
+        restoration::promotion_stable(&rec, &mut active);
+        assert!(active.restore.promotion_pending.is_none());
+        assert!(matches!(
+            active
+                .restore
+                .quick_observation
+                .as_ref()
+                .map(|obs| &obs.phase),
+            Some(QuickPhase::Observing)
+        ));
+        assert_eq!(rec.promotion_history.lock().unwrap().unstable(&key), 0);
+
+        restoration::note_interruption(&mut active, t0 + Duration::from_secs(180));
+        restoration::quick_fallback_disconnect(&mut active);
+        assert!(
+            history_quick_at(&rec, &key).is_none(),
+            "正式媒体接入前不结算"
+        );
+        finish_compatible_reconnect(&rec, &mut active, 400, t0 + Duration::from_secs(185));
+        assert_eq!(
+            history_quick_at(&rec, &key),
+            Some(t0 + Duration::from_secs(180))
+        );
+        assert!(!history_paused(&rec, &key).0);
+        assert_eq!(rec.promotion_history.lock().unwrap().unstable(&key), 0);
+
+        // 第二次主动升档并录稳 3 分钟后再次退回低档：短时退档累计 2 次触发暂停。
+        active.qn = 10_000;
+        active.recording.quality = "原画".into();
+        let (t1, key2) = start_quick_takeover(&rec, &mut active);
+        assert_eq!(key2, key);
+        restoration::promotion_stable(&rec, &mut active);
+        restoration::note_interruption(&mut active, t1 + Duration::from_secs(180));
+        restoration::quick_fallback_disconnect(&mut active);
+        finish_compatible_reconnect(&rec, &mut active, 400, t1 + Duration::from_secs(185));
+        assert_eq!(
+            history_paused(&rec, &key),
+            (true, Some(PromotionPause::QuickFallback))
+        );
+        assert_eq!(rec.promotion_history.lock().unwrap().unstable(&key), 0);
+        assert_eq!(active.restore.stage, Some(RestoreStage::Paused));
+        assert_eq!(active.restore.reason, Some(RestoreReason::QuickFallback));
+        assert_eq!(
+            active.recording.restore_reason.as_deref(),
+            Some("quick_fallback")
+        );
+        assert!(active.restore.promotion_paused);
+        super::super::tests::stop_test_active(&mut active).await;
+    }
+
+    #[tokio::test]
+    async fn a03_same_quality_line_switch_keeps_original_deadline_and_natural_media_never_starts_observation(
+    ) {
+        let rec = super::super::tests::test_recorder("quick-a03-line");
+        let mut active = quick_active("quick-a03-line", "s1", 10_000, 10_000);
+        let (t0, key) = start_quick_takeover(&rec, &mut active);
+
+        restoration::note_interruption(&mut active, t0 + Duration::from_secs(180));
+        restoration::quick_fallback_disconnect(&mut active);
+        // 同档换线接回：不记退档，不重置原截止时间，继续等待后续真实退档。
+        active.process_seq += 1;
+        active.recording.line = "线路B".into();
+        restoration::bind_reconnect_connection(&mut active);
+        restoration::on_media(&mut active, t0 + Duration::from_secs(185));
+        restoration::quick_formal_media(&rec, &mut active, t0 + Duration::from_secs(185));
+        assert!(history_quick_at(&rec, &key).is_none());
+        let obs = active
+            .restore
+            .quick_observation
+            .as_ref()
+            .expect("同档接回仍观察");
+        assert_eq!(obs.takeover_at, t0);
+        assert!(matches!(obs.phase, QuickPhase::Observing));
+
+        // 换线没有重新给 10 分钟：原窗口 +1ms 的断流结束观察，之后低档接回也不记。
+        restoration::note_interruption(
+            &mut active,
+            t0 + Duration::from_secs(600) + Duration::from_millis(1),
+        );
+        restoration::quick_fallback_disconnect(&mut active);
+        assert!(active.restore.quick_observation.is_none());
+        finish_compatible_reconnect(&rec, &mut active, 400, t0 + Duration::from_secs(610));
+        assert!(history_quick_at(&rec, &key).is_none());
+
+        // 被动自然重连到高档不启动新的主动观察。
+        let mut natural = quick_active("quick-a03-line", "s2", 400, 10_000);
+        natural.qn = 10_000;
+        restoration::on_media(&mut natural, Instant::now());
+        restoration::quick_formal_media(&rec, &mut natural, Instant::now());
+        assert!(natural.restore.quick_observation.is_none());
+        super::super::tests::stop_test_active(&mut active).await;
+        super::super::tests::stop_test_active(&mut natural).await;
+    }
+
+    #[tokio::test]
+    async fn a04_ten_minute_disconnect_window_is_inclusive_and_late_reconnect_uses_disconnect_time()
+    {
+        let rec = super::super::tests::test_recorder("quick-a04-window");
+        let mut active = quick_active("quick-a04-window", "s1", 10_000, 10_000);
+        let (t0, key) = start_quick_takeover(&rec, &mut active);
+        let disconnect = t0 + Duration::from_secs(600);
+        restoration::note_interruption(&mut active, disconnect);
+        restoration::quick_fallback_disconnect(&mut active);
+        let obs = active.restore.quick_observation.as_ref().unwrap();
+        match &obs.phase {
+            QuickPhase::AwaitingReconnect {
+                disconnected_at,
+                reconnect_id,
+                ..
+            } => {
+                assert_eq!(*disconnected_at, disconnect);
+                assert_eq!(*reconnect_id, 1);
+            }
+            _ => panic!("恰好 10 分钟断流应进入待定观察"),
+        }
+        assert!(
+            history_quick_at(&rec, &key).is_none(),
+            "尚未正式接回有效媒体"
+        );
+        // 第 11 分钟才接上低档仍按 9:59? 此处断开恰为 10:00，以断流时刻判断并只记一次。
+        let formal = t0 + Duration::from_secs(660);
+        finish_compatible_reconnect(&rec, &mut active, 400, formal);
+        assert_eq!(history_quick_at(&rec, &key), Some(disconnect));
+        // 重复正式回调不重复记账。
+        restoration::quick_formal_media(&rec, &mut active, formal + Duration::from_secs(1));
+        assert_eq!(history_quick_at(&rec, &key), Some(disconnect));
+
+        let rec_late = super::super::tests::test_recorder("quick-a04-window-late");
+        let mut late = quick_active("quick-a04-window-late", "s1", 10_000, 10_000);
+        let (late_takeover, late_key) = start_quick_takeover(&rec_late, &mut late);
+        restoration::note_interruption(
+            &mut late,
+            late_takeover + Duration::from_secs(600) + Duration::from_millis(1),
+        );
+        restoration::quick_fallback_disconnect(&mut late);
+        assert!(late.restore.quick_observation.is_none());
+        finish_compatible_reconnect(
+            &rec_late,
+            &mut late,
+            400,
+            late_takeover + Duration::from_secs(610),
+        );
+        assert!(history_quick_at(&rec_late, &late_key).is_none());
+        super::super::tests::stop_test_active(&mut active).await;
+        super::super::tests::stop_test_active(&mut late).await;
+    }
+
+    #[tokio::test]
+    async fn a04_sixty_minute_repeat_window_uses_disconnect_moments() {
+        let rec = super::super::tests::test_recorder("quick-a04-repeat");
+        let mut active = quick_active("quick-a04-repeat", "s1", 10_000, 10_000);
+        let (base, key) = start_quick_takeover(&rec, &mut active);
+        let first_disconnect = base + Duration::from_secs(10);
+        restoration::note_interruption(&mut active, first_disconnect);
+        restoration::quick_fallback_disconnect(&mut active);
+        finish_compatible_reconnect(&rec, &mut active, 400, base + Duration::from_secs(15));
+        assert_eq!(history_quick_at(&rec, &key), Some(first_disconnect));
+
+        active.qn = 10_000;
+        active.recording.quality = "原画".into();
+        let (t1, key2) = start_quick_takeover(&rec, &mut active);
+        assert_eq!(key2, key);
+        // 第二次断流时刻与第一次恰好相差 60 分钟（含边界），且在第二次接管 10 分钟内。
+        let second_disconnect = first_disconnect + Duration::from_secs(60 * 60);
+        active
+            .restore
+            .quick_observation
+            .as_mut()
+            .unwrap()
+            .takeover_at = second_disconnect - Duration::from_secs(60);
+        let _ = t1;
+        restoration::note_interruption(&mut active, second_disconnect);
+        restoration::quick_fallback_disconnect(&mut active);
+        finish_compatible_reconnect(
+            &rec,
+            &mut active,
+            400,
+            second_disconnect + Duration::from_secs(10),
+        );
+        assert_eq!(
+            history_paused(&rec, &key),
+            (true, Some(PromotionPause::QuickFallback))
+        );
+
+        // 超过 60 分钟 1 毫秒不累计；旧记录由新退档替换。
+        let rec_late = super::super::tests::test_recorder("quick-a04-repeat-late");
+        let mut late = quick_active("quick-a04-repeat-late", "s1", 10_000, 10_000);
+        let (late_base, late_key) = start_quick_takeover(&rec_late, &mut late);
+        let first_disconnect = late_base + Duration::from_secs(10);
+        restoration::note_interruption(&mut late, first_disconnect);
+        restoration::quick_fallback_disconnect(&mut late);
+        finish_compatible_reconnect(
+            &rec_late,
+            &mut late,
+            400,
+            late_base + Duration::from_secs(15),
+        );
+        late.qn = 10_000;
+        late.recording.quality = "原画".into();
+        start_quick_takeover(&rec_late, &mut late);
+        let second_disconnect =
+            first_disconnect + Duration::from_secs(60 * 60) + Duration::from_millis(1);
+        late.restore.quick_observation.as_mut().unwrap().takeover_at =
+            second_disconnect - Duration::from_secs(60);
+        restoration::note_interruption(&mut late, second_disconnect);
+        restoration::quick_fallback_disconnect(&mut late);
+        finish_compatible_reconnect(
+            &rec_late,
+            &mut late,
+            400,
+            second_disconnect + Duration::from_secs(10),
+        );
+        assert!(!history_paused(&rec_late, &late_key).0);
+        assert_eq!(
+            history_quick_at(&rec_late, &late_key),
+            Some(second_disconnect)
+        );
+        super::super::tests::stop_test_active(&mut active).await;
+        super::super::tests::stop_test_active(&mut late).await;
+    }
+
+    #[tokio::test]
+    async fn a04_empty_retry_late_callback_and_segment_commit_record_once_with_matching_identity() {
+        let rec = super::super::tests::test_recorder("quick-a04-retry");
+        let mut active = quick_active("quick-a04-retry", "s1", 10_000, 10_000);
+        let (t0, key) = start_quick_takeover(&rec, &mut active);
+        let disconnect = t0 + Duration::from_secs(50);
+        restoration::note_interruption(&mut active, disconnect);
+        restoration::quick_fallback_disconnect(&mut active);
+        // 重复退出/复核回调与空试片重试不重复登记，也不改变原断流时刻。
+        restoration::quick_fallback_disconnect(&mut active);
+        let pending = active.restore.quick_observation.as_ref().unwrap();
+        match &pending.phase {
+            QuickPhase::AwaitingReconnect {
+                disconnected_at,
+                reconnect_id,
+                ..
+            } => {
+                assert_eq!(*disconnected_at, disconnect);
+                assert_eq!(*reconnect_id, 1);
+            }
+            _ => panic!("应保持第一次待定断流"),
+        }
+        active.process_seq = 2;
+        restoration::bind_reconnect_connection(&mut active);
+        // 第一次重连是空试片/失败重试，第二次才成功接管并绑定新连接身份。
+        active.process_seq = 3;
+        restoration::bind_reconnect_connection(&mut active);
+        // 旧连接身份迟到的正式回调不能结算当前观察。
+        active.process_seq = 2;
+        active.qn = 400;
+        active.recording.quality = "蓝光".into();
+        restoration::on_media(&mut active, disconnect + Duration::from_secs(30));
+        restoration::quick_formal_media(&rec, &mut active, disconnect + Duration::from_secs(30));
+        assert!(history_quick_at(&rec, &key).is_none());
+        assert!(active.restore.quick_observation.is_some());
+        // 当前重连身份的有效媒体正式生效后才记一次。
+        active.process_seq = 3;
+        restoration::on_media(&mut active, disconnect + Duration::from_secs(35));
+        restoration::quick_formal_media(&rec, &mut active, disconnect + Duration::from_secs(35));
+        assert_eq!(history_quick_at(&rec, &key), Some(disconnect));
+        assert!(active.restore.quick_observation.is_none());
+        restoration::quick_formal_media(&rec, &mut active, disconnect + Duration::from_secs(40));
+        assert_eq!(history_quick_at(&rec, &key), Some(disconnect));
+
+        // 兼容续写（install_respawn_child 绑定连接）之外的另存段路径：begin_segment_trial_mode
+        // 绑定新会话，commit_segment_trial 克隆同任务观察并核对身份后结算一次。
+        let rec_seg = super::super::tests::test_recorder("quick-a04-segment");
+        let mut old = quick_active("quick-a04-segment", "s1", 10_000, 10_000);
+        let (seg_t0, seg_key) = start_quick_takeover(&rec_seg, &mut old);
+        let seg_disconnect = seg_t0 + Duration::from_secs(30);
+        restoration::note_interruption(&mut old, seg_disconnect);
+        restoration::quick_fallback_disconnect(&mut old);
+        restoration::bind_reconnect_session(&mut old, "s-new");
+        let mut entry = quick_active("quick-a04-segment", "s-new", 400, 10_000);
+        entry.recording.quality = "蓝光".into();
+        entry.restore = old.restore.clone();
+        let commit_now = seg_disconnect + Duration::from_secs(5);
+        restoration::on_media(&mut entry, commit_now);
+        restoration::quick_formal_media(&rec_seg, &mut entry, commit_now);
+        assert_eq!(history_quick_at(&rec_seg, &seg_key), Some(seg_disconnect));
+        assert!(entry.restore.quick_observation.is_none());
+        assert_eq!(history_paused(&rec_seg, &seg_key), (false, None));
+        super::super::tests::stop_test_active(&mut active).await;
+        super::super::tests::stop_test_active(&mut old).await;
+        super::super::tests::stop_test_active(&mut entry).await;
+    }
+
+    #[tokio::test]
+    async fn a05_quick_pause_blocks_periodic_and_credential_but_keeps_recording_and_new_scene_clear(
+    ) {
+        let rec = super::super::tests::test_recorder("quick-a05-pause");
+        let room = "quick-a05-room";
+        let mut active = quick_active(room, "s1", 400, 10_000);
+        let now = Instant::now();
+        restoration::on_media(&mut active, now);
+        active.retry.begin_connection(0);
+        assert!(!active.retry.note_new_growth_with_progress(0, 10_000));
+        assert!(!active.retry.note_new_growth_with_progress(30_000, 40_000));
+        assert!(active.retry.note_new_growth_with_progress(60_000, 60_000));
+        let key = ConnectionKey::of(&active);
+        active.restore.credential_pending = Some(PendingCredential {
+            key: key.clone(),
+            since: now,
+        });
+        active
+            .restore
+            .apply_history_pause(RestoreReason::QuickFallback);
+        publish_restore_status(&active.restore, &mut active.recording);
+        assert_eq!(active.recording.restore_stage.as_deref(), Some("paused"));
+        assert_eq!(
+            active.recording.restore_reason.as_deref(),
+            Some("quick_fallback")
+        );
+        assert_eq!(credential_ready_at(&active, &key), None);
+        active.restore.next_check = Some(now);
+        assert_eq!(periodic_ready_at(&active, &key, now), None);
+        // 暂停只影响主动升档：健康录像、目标与当前线路保持正常。
+        assert!(active.stop_reason.is_none());
+        assert!(active.child.is_some());
+        assert!(active.process_media);
+        assert_eq!(active.target_qn, 10_000);
+        assert_eq!(active.qn, 400);
+        // 重登/新连接和同场任务克隆不解除 quick_fallback 暂停。
+        let next_key = ConnectionKey {
+            session_id: "s1".into(),
+            process_seq: u64::from(active.process_seq) + 1,
+        };
+        // 返回值只表示需要刷新展示，换线本身不应改变暂停提示。
+        assert!(!active.restore.sync_connection(next_key.clone()));
+        assert_eq!(active.restore.connection.as_ref(), Some(&next_key));
+        assert_eq!(active.restore.stage, Some(RestoreStage::Paused));
+        assert_eq!(active.restore.reason, Some(RestoreReason::QuickFallback));
+        assert!(active.restore.promotion_paused);
+        let cloned = active.restore.clone();
+        assert_eq!(cloned.stage, Some(RestoreStage::Paused));
+        assert_eq!(cloned.reason, Some(RestoreReason::QuickFallback));
+
+        // 同场同目标历史：可确认同场的新任务继承暂停；无法确认的新任务不误伤；
+        // 改目标后按各目标独立；确认换场/下播清空。
+        let promotion_key = PromotionKey::for_instance(
+            capture_scene(&active),
+            10_000,
+            active.restore.task_instance,
+        );
+        {
+            let mut history = rec.promotion_history.lock().unwrap();
+            history.record_quick_fallback(promotion_key.clone(), now);
+            let repeat =
+                history.record_quick_fallback(promotion_key.clone(), now + Duration::from_secs(60));
+            assert!(repeat.paused);
+            assert_eq!(repeat.pause_reason, Some(PromotionPause::QuickFallback));
+            let other_target = PromotionKey::for_instance(
+                capture_scene(&active),
+                400,
+                active.restore.task_instance,
+            );
+            assert!(!history.is_paused(&other_target));
+        }
+        let mut reopened = quick_active(room, "s-manual", 400, 10_000);
+        let reopened_key = PromotionKey::for_instance(
+            capture_scene(&reopened),
+            10_000,
+            reopened.restore.task_instance,
+        );
+        assert_eq!(reopened_key, promotion_key);
+        assert!(history_paused(&rec, &reopened_key).0);
+        // 改回原目标仍受原目标历史限制。
+        assert_eq!(
+            PromotionKey::for_instance(
+                capture_scene(&reopened),
+                10_000,
+                reopened.restore.task_instance,
+            ),
+            promotion_key
+        );
+
+        let mut unconfirmed = quick_active(room, "s-unconfirmed", 400, 10_000);
+        unconfirmed.live_started_at = None;
+        let unconfirmed_scene = capture_scene(&unconfirmed);
+        assert!(!unconfirmed_scene.confirmable());
+        let unconfirmed_new_task = PromotionKey::for_instance(
+            unconfirmed_scene.clone(),
+            10_000,
+            unconfirmed.restore.task_instance,
+        );
+        let unconfirmed_old_task = PromotionKey::for_instance(
+            unconfirmed_scene,
+            10_000,
+            unconfirmed.restore.task_instance.wrapping_add(1),
+        );
+        assert_ne!(unconfirmed_new_task, unconfirmed_old_task);
+        assert!(!history_paused(&rec, &unconfirmed_new_task).0);
+
+        restoration::scene_ended(&rec, room);
+        assert!(!history_paused(&rec, &promotion_key).0);
+        assert!(!history_paused(&rec, &reopened_key).0);
+        super::super::tests::stop_test_active(&mut active).await;
+        super::super::tests::stop_test_active(&mut reopened).await;
+        super::super::tests::stop_test_active(&mut unconfirmed).await;
+    }
+
+    #[tokio::test]
+    async fn a05_stop_proxy_and_config_change_do_not_record_quick_fallback() {
+        let rec = super::super::tests::test_recorder("quick-a05-exclude");
+        let mut stopped = quick_active("quick-a05-stop", "s1", 10_000, 10_000);
+        let (t0, key) = start_quick_takeover(&rec, &mut stopped);
+        stopped.stop_reason = Some("stopped".into());
+        restoration::note_interruption(&mut stopped, t0 + Duration::from_secs(20));
+        assert!(stopped.restore.quick_exit_at.is_none());
+        restoration::promotion_failed(&rec, &mut stopped);
+        restoration::quick_fallback_disconnect(&mut stopped);
+        finish_compatible_reconnect(&rec, &mut stopped, 400, t0 + Duration::from_secs(25));
+        assert!(history_quick_at(&rec, &key).is_none());
+
+        let mut proxied = quick_active("quick-a05-proxy", "s1", 10_000, 10_000);
+        let (t1, key1) = start_quick_takeover(&rec, &mut proxied);
+        restoration::note_interruption(&mut proxied, t1 + Duration::from_secs(20));
+        restoration::clear_interruption(&mut proxied);
+        restoration::quick_fallback_disconnect(&mut proxied);
+        assert!(matches!(
+            proxied
+                .restore
+                .quick_observation
+                .as_ref()
+                .map(|obs| &obs.phase),
+            Some(QuickPhase::Observing)
+        ));
+        finish_compatible_reconnect(&rec, &mut proxied, 400, t1 + Duration::from_secs(25));
+        assert!(history_quick_at(&rec, &key1).is_none());
+
+        let mut config = quick_active("quick-a05-config", "s1", 10_000, 10_000);
+        let (t2, key2) = start_quick_takeover(&rec, &mut config);
+        restoration::note_interruption(&mut config, t2 + Duration::from_secs(20));
+        restoration::quick_fallback_disconnect(&mut config);
+        config.target_qn = 400;
+        config.recording.target_qn = 400;
+        config.prefs.qn = 400;
+        restoration::on_media(&mut config, t2 + Duration::from_secs(25));
+        restoration::quick_formal_media(&rec, &mut config, t2 + Duration::from_secs(25));
+        assert!(history_quick_at(&rec, &key2).is_none());
+        assert!(config.restore.quick_observation.is_none());
+        super::super::tests::stop_test_active(&mut stopped).await;
+        super::super::tests::stop_test_active(&mut proxied).await;
+        super::super::tests::stop_test_active(&mut config).await;
+    }
+
+    #[tokio::test]
+    async fn quick_fallback_uses_highest_recorded_target_and_platform_quality_order() {
+        let rec = super::super::tests::test_recorder("quick-target-order");
+        let mut highest = quick_active("quick-target-highest", "s1", 10_000, 40_000);
+        let now = Instant::now();
+        restoration::on_media(&mut highest, now);
+        restoration::promotion_started(&rec, &mut highest);
+        let key = highest
+            .restore
+            .quick_observation
+            .as_ref()
+            .unwrap()
+            .key
+            .clone();
+        assert_eq!(
+            highest
+                .restore
+                .quick_observation
+                .as_ref()
+                .unwrap()
+                .required_qn,
+            10_000
+        );
+        let t0 = highest
+            .restore
+            .quick_observation
+            .as_ref()
+            .unwrap()
+            .takeover_at;
+        restoration::note_interruption(&mut highest, t0 + Duration::from_secs(30));
+        restoration::quick_fallback_disconnect(&mut highest);
+        finish_compatible_reconnect(&rec, &mut highest, 400, t0 + Duration::from_secs(35));
+        assert_eq!(
+            history_quick_at(&rec, &key),
+            Some(t0 + Duration::from_secs(30))
+        );
+
+        // 虎牙档位按码率顺序：101500（1.5M）编号大于 250（2M），实际仍是降档。
+        let mut huya = quick_active("quick-target-huya", "s1", 250, 250);
+        huya.platform = "huya".into();
+        huya.quality_ranks = vec![quick_quality(250, "2M"), quick_quality(101500, "1.5M")];
+        let now = Instant::now();
+        restoration::on_media(&mut huya, now);
+        restoration::promotion_started(&rec, &mut huya);
+        let huya_key = huya.restore.quick_observation.as_ref().unwrap().key.clone();
+        let t0 = huya.restore.quick_observation.as_ref().unwrap().takeover_at;
+        restoration::note_interruption(&mut huya, t0 + Duration::from_secs(30));
+        restoration::quick_fallback_disconnect(&mut huya);
+        finish_compatible_reconnect(&rec, &mut huya, 101500, t0 + Duration::from_secs(35));
+        assert_eq!(
+            history_quick_at(&rec, &huya_key),
+            Some(t0 + Duration::from_secs(30))
+        );
+        super::super::tests::stop_test_active(&mut highest).await;
+        super::super::tests::stop_test_active(&mut huya).await;
     }
 }

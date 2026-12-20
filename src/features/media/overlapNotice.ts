@@ -8,6 +8,8 @@ export type OverlapRetainNotice =
  */
 export function resolveRetainNotice(input: {
   manualNext: boolean;
+  /** 自动切段后同样只依据后端结构化复核解释保留原因。 */
+  autoNext?: boolean;
   variant: "main" | "source" | "burn";
   skippedMs: number;
   confirmedOverlap: boolean;
@@ -15,7 +17,7 @@ export function resolveRetainNotice(input: {
   prevClip: number;
   nextClip: number;
 }): OverlapRetainNotice | null {
-  if (!input.manualNext || input.variant !== "main" || input.skippedMs > 0) return null;
+  if ((!input.manualNext && !input.autoNext) || input.variant !== "main" || input.skippedMs > 0) return null;
   if (!input.confirmedOverlap) return null;
   return {
     kind: input.chatProtected ? "protected" : "unsafe",

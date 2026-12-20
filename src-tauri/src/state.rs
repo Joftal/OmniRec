@@ -145,6 +145,7 @@ impl AppState {
                 db.relocate_portable_library(&root)?;
             }
         }
+        db.auto_abandon_unfinished()?;
         db.reseal_credentials()?;
         let mut settings = crate::settings::load(&db);
         // 后续错误序列化、系统通知都按这个语言输出。
@@ -225,6 +226,7 @@ impl AppState {
             }
             crate::cross_clip::schedule(&recovery_db, None);
             let _ = recovery_done_tx.send(());
+            crate::commands::auto_merge::schedule(&recovery_app, None);
         });
 
         // 账号凭据先灌进内存，之后所有 HTTP 请求按域名自动带上。

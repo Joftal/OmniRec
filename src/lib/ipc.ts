@@ -427,6 +427,32 @@ export async function sessionsMerge(sessionIds: string[], token?: string): Promi
   return invoke<PostResult>("sessions_merge", { sessionIds, token });
 }
 
+/** 298 自动无损合并待办：confirm 需要用户确认转码，failed 保留原片等待忽略。 */
+export type AutoMergeItem = {
+  roomId: string;
+  platform: string | null;
+  groupId: string;
+  title: string;
+  sessionIds: string[];
+  state: "confirm" | "failed";
+  message: string | null;
+};
+
+export async function autoMergeItems(): Promise<AutoMergeItem[]> {
+  return invoke<AutoMergeItem[]>("auto_merge_items");
+}
+
+export async function autoMergeDismiss(groupId: string): Promise<void> {
+  return invoke<void>("auto_merge_dismiss", { groupId });
+}
+
+/** 自动合并待办变化：任务页只在前台合并刷新待办与已有任务快照。 */
+export const EVENT_AUTO_MERGE_CHANGED = "auto-merge://changed";
+
+export function onAutoMergeChanged(handler: () => void): Promise<UnlistenFn> {
+  return listen(EVENT_AUTO_MERGE_CHANGED, () => handler());
+}
+
 // 后端在任何房间状态变化（开播/下播/开录/停录/出错）时广播，前端只刷新列表。
 export const EVENT_APP_NOTICE = "app://notice";
 

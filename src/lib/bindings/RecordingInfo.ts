@@ -49,7 +49,8 @@ mediaDurationMs: number | null,
  */
 restoreStage: string | null,
 /**
- * 最近一次未能恢复的原因：unavailable | lag | temporary | unsafe | limit | unstable | credential。
+ * 最近一次未能恢复或暂停主动升档的原因：unavailable | lag | temporary | unsafe | limit | unstable | credential | quick_fallback。
+ * quick_fallback 表示主动升档后短时间内两次退档，本场已暂停该目标的主动升档。
  */
 restoreReason: string | null,
 /**

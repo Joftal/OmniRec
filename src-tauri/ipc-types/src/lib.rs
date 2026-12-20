@@ -192,7 +192,8 @@ pub struct RecordingInfo {
     /// 主动恢复阶段：checking | retrying | deferred | paused | restored | checked_once。
     #[serde(default)]
     pub restore_stage: Option<String>,
-    /// 最近一次未能恢复的原因：unavailable | lag | temporary | unsafe | limit | unstable | credential。
+    /// 最近一次未能恢复或暂停主动升档的原因：unavailable | lag | temporary | unsafe | limit | unstable | credential | quick_fallback。
+    /// quick_fallback 表示主动升档后短时间内两次退档，本场已暂停该目标的主动升档。
     #[serde(default)]
     pub restore_reason: Option<String>,
     /// 当前连接已尝试的试录次数（含首次，最多 3 次）。
@@ -1134,6 +1135,12 @@ pub struct Settings {
     pub proxy_url: String,
     /// 启用代理的平台 ID 列表（排序去重）
     pub proxy_platforms: Vec<String>,
+    /// 同场连播（默认关闭）：看完当前段后自动播放同一场的下一段。仅影响本地录像回放，不修改录像文件。
+    #[serde(default)]
+    pub auto_play_same_group: bool,
+    /// 自动无损合并跨画质录像（默认关闭）：整场结束后把兼容分段另存为成片，原段保留；启用时长或大小分割的录像只支持手动合并。
+    #[serde(default)]
+    pub auto_merge_quality: bool,
 }
 
 /// 代理草稿：测试连接或保存前由前端提交的地址与平台，不改动生效配置。

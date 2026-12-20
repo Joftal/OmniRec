@@ -20,6 +20,51 @@ export function parseTitleKeywords(raw: string): string[] {
   return parseTags(raw);
 }
 
+export type GlobalSplitDefaults = {
+  splitMaxDurationSec: number;
+  splitMaxSizeMb: number;
+};
+
+export type EffectiveRoomSplit = {
+  /** 实际生效的时长上限（秒）；0 表示不按时长分割。 */
+  durationSec: number;
+  /** 实际生效的大小上限（MB）；0 表示不按大小分割。 */
+  sizeMb: number;
+  /** 房间明确填写了覆盖值（包括 0）；false 表示跟随全局。 */
+  durationOverridden: boolean;
+  sizeOverridden: boolean;
+  /** 启用时长或大小分割的录像只支持手动合并，不进入自动无损合并。 */
+  blocksAutoMerge: boolean;
+};
+
+function nonNegativeSplitValue(value: number | null | undefined): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  return Math.max(0, Math.round(value));
+}
+
+/**
+ * 按开录设置相同的规则解析房间实际生效的时长/大小分割：
+ * 房间 null 跟随全局，房间 0 明确关闭；任一项大于 0 都会阻止自动无损合并。
+ */
+export function resolveEffectiveRoomSplit(
+  room: { splitMaxDurationSec: number | null; splitMaxSizeMb: number | null },
+  globalSplit: GlobalSplitDefaults | null | undefined,
+): EffectiveRoomSplit {
+  const roomDuration = nonNegativeSplitValue(room.splitMaxDurationSec);
+  const roomSize = nonNegativeSplitValue(room.splitMaxSizeMb);
+  const globalDuration = nonNegativeSplitValue(globalSplit?.splitMaxDurationSec) ?? 0;
+  const globalSize = nonNegativeSplitValue(globalSplit?.splitMaxSizeMb) ?? 0;
+  const durationSec = roomDuration ?? globalDuration;
+  const sizeMb = roomSize ?? globalSize;
+  return {
+    durationSec,
+    sizeMb,
+    durationOverridden: roomDuration !== null,
+    sizeOverridden: roomSize !== null,
+    blocksAutoMerge: durationSec > 0 || sizeMb > 0,
+  };
+}
+
 /** 只有有效排除词时才需要在规则编辑区提示无标题误录后的自动清理。 */
 export function isExcludeOnlyTitleRules(input: {
   titleInclude?: string | null;

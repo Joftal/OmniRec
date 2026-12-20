@@ -794,6 +794,13 @@ impl Recorder {
                     Some(&committed.new_quality),
                 );
                 let previous_session = committed.previous.recording.session_id.clone();
+                self.note_auto_handoff(
+                    &committed.previous,
+                    &new_session_id,
+                    committed.actual_qn,
+                    &committed.new_quality,
+                    false,
+                );
                 self.spawn_old_segment_finalize(
                     app,
                     room_id,

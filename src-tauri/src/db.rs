@@ -18,6 +18,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use crate::error::AppError;
 use crate::platform::RoomInfo;
 
+pub(crate) mod auto_merge;
 mod burn_output;
 pub(crate) mod chat_archives;
 mod clip_links;
@@ -380,6 +381,7 @@ impl Db {
             fts_ready: std::sync::atomic::AtomicBool::new(false),
         };
         db.init_clip_links()?;
+        db.init_auto_merge()?;
         db.init_chat_archives()?;
         db.init_quality_trials()?;
         // 老库没有 media_file 表：启动时按 file_path/source_path 回填一次。
@@ -2071,6 +2073,12 @@ impl Db {
         tx: &rusqlite::Transaction<'_>,
         values: &[(&str, String)],
     ) -> Result<(), AppError> {
+        if values
+            .iter()
+            .any(|(key, value)| *key == crate::settings::KEY_AUTO_MERGE_QUALITY && value == "false")
+        {
+            Self::auto_disable_in(tx)?;
+        }
         if let Some((_, root)) = values
             .iter()
             .find(|(key, _)| *key == crate::settings::KEY_MEDIA_ROOT)

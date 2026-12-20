@@ -14,7 +14,9 @@ import InlineEmpty from "../../components/ui/InlineEmpty";
 import PageEmpty from "../../components/ui/PageEmpty";
 import { PageBody, PageChip, PageShell, PageToolbar } from "../../components/ui/PageShell";
 import {
+  autoMergeItems,
   isTauri,
+  onAutoMergeChanged,
   postCancel,
   postRetry,
   finalizeRetry,
@@ -25,6 +27,7 @@ import {
   taskEventSearch,
   taskEventsExport,
   taskRunEvents,
+  type AutoMergeItem,
   type Incident,
   type PlatformHealth,
   type RunRoom,
@@ -54,6 +57,8 @@ import {
   type TaskMessageTranslate,
 } from "./taskEventText";
 import { mergedSelection, mergeRunKind } from "./mergePresentation";
+import AutoMergeTodos from "./AutoMergeTodos";
+import { createAutoMergeRefresh } from "./autoMergePlan";
 
 const HISTORY_PAGE = 100;
 const HISTORY_MAX = 1_000;
@@ -820,7 +825,9 @@ function IncidentRow({
               { host: run.room.hostName },
             )
           : t(INCIDENT_KEYS[incident.code] ?? "tasks.incidentUnknown")
-        : t(INCIDENT_KEYS[incident.code] ?? "tasks.incidentUnknown");
+        : incident.code === "task_failed" && task?.kind === "merge"
+          ? t("tasks.incidentMergeFailed")
+          : t(INCIDENT_KEYS[incident.code] ?? "tasks.incidentUnknown");
   // last_outcome 是内部枚举（failed/retry/throttled），不是给用户看的文案。
   const backoffDetail =
     incident.detail && !["failed", "retry", "throttled"].includes(incident.detail)
@@ -1586,6 +1593,7 @@ export default function TasksPage({
   const { t } = useTranslation();
   const notify = useNotify();
   const [center, setCenter] = useState<TaskCenter>(EMPTY_CENTER);
+  const [allAutoMergeTodos, setAutoMergeTodos] = useState<AutoMergeItem[]>([]);
   const [recordings, setRecordings] = useState<Record<string, RecordingInfo>>({});
   const [loaded, setLoaded] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
@@ -1637,13 +1645,15 @@ export default function TasksPage({
     // 轮询可能跑得比查询快。先展示已完成的快照，只拒绝比已展示结果旧的响应。
     const seq = ++loadSeq.current;
     try {
-      const [next, roomViews] = await Promise.all([
+      const [next, roomViews, mergeTodos] = await Promise.all([
         taskCenter(limit),
         roomsList().catch(() => null),
+        autoMergeItems().catch(() => null),
       ]);
       if (!mountedRef.current || seq <= appliedLoadSeq.current) return { ok: false, stale: true };
       appliedLoadSeq.current = seq;
       setCenter(next);
+      if (mergeTodos) setAutoMergeTodos(mergeTodos);
       setSelectedId((current) => mergedSelection(current, next.history));
       if (roomViews) {
         const map: Record<string, RecordingInfo> = {};
@@ -1676,6 +1686,61 @@ export default function TasksPage({
     if (!isTauri()) return;
     const stopPolling = pollWhileVisible(load, 2000, onWindowVisibility);
     return () => stopPolling();
+  }, [load]);
+
+  // 自动合并事件只在前台合并成一次刷新；后台不反复补刷，回到前台由可见性轮询刷新。
+  const autoMergeRefreshRef = useRef<ReturnType<typeof createAutoMergeRefresh> | null>(null);
+  const windowVisibleRef = useRef(true);
+  useEffect(() => {
+    if (!isTauri()) return;
+    let disposed = false;
+    let offEvent: (() => void) | undefined;
+    let offVisibility: (() => void) | undefined;
+    windowVisibleRef.current = true;
+    const refresher = createAutoMergeRefresh(
+      () => {
+        if (!disposed) void load();
+      },
+      {
+        isBackground: () => document.hidden || !windowVisibleRef.current,
+        timers: {
+          setTimeout: (handler, ms) => window.setTimeout(handler, ms),
+          clearTimeout: (handle) => window.clearTimeout(handle),
+        },
+      },
+    );
+    autoMergeRefreshRef.current = refresher;
+    void onWindowVisibility((visible) => {
+      if (disposed) return;
+      windowVisibleRef.current = visible;
+      refresher.setBackground(!visible);
+    })
+      .then((off) => {
+        if (disposed) off();
+        else offVisibility = off;
+      })
+      .catch(() => undefined);
+    void onAutoMergeChanged(() => {
+      if (!disposed) refresher.trigger();
+    })
+      .then((off) => {
+        if (disposed) off();
+        else offEvent = off;
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+      if (autoMergeRefreshRef.current === refresher) autoMergeRefreshRef.current = null;
+      refresher.dispose();
+      offEvent?.();
+      offVisibility?.();
+    };
+  }, [load]);
+
+  const refreshAutoMerge = useCallback(() => {
+    const current = autoMergeRefreshRef.current;
+    if (current) current.triggerNow();
+    else void load();
   }, [load]);
 
   // 历史分页：先拿 100 场，按钮每次多取 100 场；轮询始终沿用当前已展开的数量，
@@ -1863,6 +1928,13 @@ export default function TasksPage({
       }),
     [center.incidents, platformFilter, roomFilter],
   );
+  const autoMergeTodos = useMemo(
+    () => allAutoMergeTodos.filter((item) =>
+      (!platformFilter || item.platform === platformFilter) &&
+      (!roomFilter || item.roomId === roomFilter),
+    ),
+    [allAutoMergeTodos, platformFilter, roomFilter],
+  );
   const queuedCount = queuedRuns.length;
   const runCount = activeRuns.length + queuedCount;
   // 失败 Run 同时出现在「需要处理」和历史里，不能把两张卡算成两条记录。
@@ -2020,6 +2092,7 @@ export default function TasksPage({
   const showRunning = filter === "all" || filter === "running";
   const showQueued = filter === "all" || filter === "queued";
   const showIncidents = filter === "all" || filter === "incidents";
+  const showAutoMerge = filter === "all" || filter === "incidents";
   const showHistory = filter === "all";
 
   return (
@@ -2027,7 +2100,7 @@ export default function TasksPage({
       <PageToolbar className="pt-4">
         <PageChip active={filter === "all"} onClick={() => setFilter("all")}>
           {t("tasks.filterAll")}
-          <span className="tnum ml-1.5 text-caption opacity-60">{runCount + historyRuns.length + orphanIncidentCount}</span>
+          <span className="tnum ml-1.5 text-caption opacity-60">{runCount + historyRuns.length + orphanIncidentCount + autoMergeTodos.length}</span>
         </PageChip>
         <PageChip active={filter === "running"} onClick={() => setFilter("running")}>
           {t("tasks.filterRunning")}
@@ -2039,7 +2112,7 @@ export default function TasksPage({
         </PageChip>
         <PageChip active={filter === "incidents"} onClick={() => setFilter("incidents")}>
           {t("tasks.filterIncidents")}
-          <span className="tnum ml-1.5 text-caption opacity-60">{incidents.length}</span>
+          <span className="tnum ml-1.5 text-caption opacity-60">{incidents.length + autoMergeTodos.length}</span>
         </PageChip>
         {platformFilter ? (
           <PageChip active onClick={() => setPlatformFilter(null)}>
@@ -2082,7 +2155,10 @@ export default function TasksPage({
               </Button>
             }
           />
-        ) : center.summary.rooms === 0 && allRuns.length === 0 && center.incidents.length === 0 ? (
+        ) : center.summary.rooms === 0 &&
+          allRuns.length === 0 &&
+          center.incidents.length === 0 &&
+          autoMergeTodos.length === 0 ? (
           <PageEmpty
             className="flex-1"
             title={t("tasks.emptyTitle")}
@@ -2147,6 +2223,10 @@ export default function TasksPage({
               </div>
             </section>
 
+            {showAutoMerge && autoMergeTodos.length > 0 ? (
+              <AutoMergeTodos items={autoMergeTodos} onRefresh={refreshAutoMerge} />
+            ) : null}
+
             {showIncidents && incidents.length > 0 ? (
               <section className="mt-5">
                 <div className="mb-2 flex items-baseline gap-2">
@@ -2171,7 +2251,10 @@ export default function TasksPage({
               </section>
             ) : null}
 
-            {showIncidents && filter === "incidents" && incidents.length === 0 ? (
+            {showIncidents &&
+            filter === "incidents" &&
+            incidents.length === 0 &&
+            autoMergeTodos.length === 0 ? (
               <section className="mt-5">
                 <div className="mb-2 flex items-baseline gap-2">
                   <h2 className="text-body font-semibold text-ink">{t("tasks.incidentsTitle")}</h2>
