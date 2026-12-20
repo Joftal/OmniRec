@@ -9,7 +9,7 @@
 
 use std::{
     collections::HashMap,
-    fs::{self, File},
+    fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -317,7 +317,7 @@ struct FileIdentity {
 #[cfg(unix)]
 fn file_identity_and_len(path: &Path) -> io::Result<(FileIdentity, u64)> {
     use std::os::unix::fs::MetadataExt;
-    let meta = fs::metadata(path)?;
+    let meta = std::fs::metadata(path)?;
     if !meta.is_file() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -339,7 +339,7 @@ fn file_identity_and_len(path: &Path) -> io::Result<(FileIdentity, u64)> {
 #[cfg(not(any(unix, windows)))]
 fn file_identity_and_len(path: &Path) -> io::Result<(FileIdentity, u64)> {
     use std::time::UNIX_EPOCH;
-    let meta = fs::metadata(path)?;
+    let meta = std::fs::metadata(path)?;
     if !meta.is_file() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -1124,9 +1124,13 @@ async fn decode_prepared(
         "-sn",
         "-dn",
         "-vf",
-        VIDEO_FILTER,
+        // 只输出实际解码出的画面。首帧时间差由 align_decoded_tracks 用原始 PTS
+        // 核对，不能让输出封装器先填充一遍首帧、再对齐一次。
+        &format!("setpts=PTS-STARTPTS,{VIDEO_FILTER}"),
         "-pix_fmt",
         "gray",
+        "-fps_mode",
+        "passthrough",
         "-frames:v",
         if old {
             OLD_VIDEO_FRAMES
@@ -1591,7 +1595,7 @@ fn latest_pts_in_tail(path: &Path, complete_len: u64) -> Option<(i64, i64)> {
     }
     let start = (complete_len.saturating_sub(TAIL_SCAN_BYTES) / TS_PACKET) * TS_PACKET;
     let info = scan_range(path, start, complete_len, None, false, false).ok()?;
-    if info.sync_bad || info.ambiguous_pid {
+    if info.sync_bad || info.ambiguous_pid || info.discontinuity {
         return None;
     }
     Some((info.latest_video_pts?, info.latest_audio_pts?))
