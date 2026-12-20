@@ -2093,7 +2093,7 @@ fn cleanup_orphan_temp_dir(
 }
 
 /// 启动恢复完成后清理已知媒体目录里崩溃遗留的隐藏临时产物。
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn cleanup_orphan_temp_files(dirs: &[PathBuf]) {
     cleanup_orphan_temp_files_with_pending_dir(dirs, None, None);
 }

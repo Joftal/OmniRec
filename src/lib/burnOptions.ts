@@ -58,15 +58,3 @@ export function sanitizeBurnOptions(options: BurnOptions): BurnOptions {
     : DEFAULT_BURN_OPTIONS.crf;
   return { resolution, crf, preset, audio };
 }
-
-export function burnResolutionLabel(t: (key: string) => string, value: string): string {
-  return t(BURN_RESOLUTION_OPTIONS.find((item) => item.value === value)?.labelKey ?? "burn.resolutionSource");
-}
-
-export function burnPresetLabel(t: (key: string) => string, value: string): string {
-  return t(BURN_PRESET_OPTIONS.find((item) => item.value === value)?.labelKey ?? "burn.presetMedium");
-}
-
-export function burnAudioLabel(t: (key: string) => string, value: string): string {
-  return t(BURN_AUDIO_OPTIONS.find((item) => item.value === value)?.labelKey ?? "burn.audioAac192");
-}

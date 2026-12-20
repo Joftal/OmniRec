@@ -1,0 +1,45 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { checkReferences } from "../check-dead-code.mjs";
+
+test("CI、发布流程和本地依赖检查共用测试入口", () => {
+  for (const file of [".github/workflows/ci.yml", ".github/workflows/build-release.yml", "scripts/check-deps.sh"]) {
+    const source = readFileSync(new URL("../../" + file, import.meta.url), "utf8");
+    assert.match(source, /^\s*pnpm test\s*$/m, file);
+    assert.doesNotMatch(source, /node --test scripts\//, file);
+  }
+});
+
+test("识别依赖子路径、动态导入、样式、invoke 别名和仅调试注册的命令", t => {
+  const root = mkdtempSync(join(tmpdir(), "omnirec-refs-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const write = (file, source) => writeFileSync(join(root, file), source);
+  mkdirSync(join(root, "src/lib"), { recursive: true });
+  mkdirSync(join(root, "src-tauri/src"), { recursive: true });
+  write("package.json", JSON.stringify({ dependencies: { "@scope/ui": "1", player: "1", style: "1", unused: "1" } }));
+  write("src/app.tsx", [
+    'import { open } from "./lib/ipc";',
+    'export { Button } from "@scope/ui/button";',
+    'const player = import("player");',
+    '// import "unused";',
+  ].join("\n"));
+  write("src/app.css", '@import "style/base";');
+  write("src/lib/ipc.ts", [
+    'import { invoke as call } from "./invoke";',
+    'export function open() { return call<string>("open"); }',
+    'export function orphan() { return call("missing"); }',
+    '// call("legacy");',
+  ].join("\n"));
+  write("src-tauri/src/lib.rs", [
+    '.invoke_handler(tauri::generate_handler![',
+    '  commands::open, commands::legacy, // commands::missing,',
+    '  #[cfg(debug_assertions)] commands::demo,',
+    '])',
+  ].join("\n"));
+  assert.deepEqual(checkReferences(root).issues.sort(), [
+    "未引用的运行时依赖 unused", "后端未注册 missing", "前端未调用 legacy", "未使用的 IPC 导出 orphan",
+  ].sort());
+});

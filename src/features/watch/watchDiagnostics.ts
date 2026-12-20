@@ -51,16 +51,6 @@ export type WatchDiagnosticsOptions = {
   maxEvents?: number;
 };
 
-export type WatchDiagnosticRecordInput = {
-  roomId: string;
-  openGeneration: number;
-  mediaGeneration: number;
-  cause: WatchReloadCause | "state-change";
-  state: WatchPlaybackState;
-  mediaPosMs?: number;
-  elapsedMs?: number;
-};
-
 const FNV_OFFSET = 0x811c9dc5;
 const FNV_PRIME = 0x01000193;
 

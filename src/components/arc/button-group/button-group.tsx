@@ -339,5 +339,3 @@ export function ButtonGroup({ items, menu, label, variant = "outline", size = "m
     </DropdownPrimitive.Portal>
   </DropdownPrimitive.Root>;
 }
-
-export default ButtonGroup;

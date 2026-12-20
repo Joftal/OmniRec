@@ -11,7 +11,7 @@ use omnirec_ipc::{
     ImportRoomInput, LineInfo, LiveStatus, LogStatus, MediaFile, MediaItem, MediaPage,
     MonitorStatus, Playback, PostResult, QrPoll, QrTicket, RecordSession, RecordingUsage,
     RefreshStatus, RemovedRoom, RoomRecord, RoomView, SessionSummary, Settings, StreamOptions,
-    TaskBoard, TaskCenter, TaskEventSearch, TaskRecord, TrashInfo, UpdateCheckResult, ViewSlotInfo,
+    TaskCenter, TaskEventSearch, TrashInfo, UpdateCheckResult, ViewSlotInfo,
 };
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_notification::NotificationExt;
@@ -1694,31 +1694,6 @@ pub async fn room_set_rules(
     Ok(())
 }
 
-/// 列出某房间当前可用的线路组（需要触网解析，所以只在用户展开选择器时调）。
-#[tauri::command]
-pub async fn room_lines(
-    state: State<'_, AppState>,
-    id: String,
-    qn: Option<u32>,
-) -> Result<Vec<LineInfo>, AppError> {
-    let room = state
-        .db
-        .get_room(&id)?
-        .ok_or_else(|| AppError::Internal("房间不存在".into()))?;
-    // 房间画质为 0 表示跟随全局；线路列表也要用真正会用于录制的档位，
-    // 否则用户看到的是 qn=0 对应的平台默认档，和实际开录画质对不上。
-    let settings = crate::settings::load(&state.db);
-    let requested_qn = crate::settings::effective_record_qn(
-        settings.default_record_qn,
-        qn.unwrap_or(room.record_qn),
-    );
-    let prefs = crate::recorder::StreamPrefs::from_settings(&settings, requested_qn);
-    let plan =
-        crate::platform::for_recording(state.broker.plan(&room_ref(&room), requested_qn)).await?;
-    tracing::debug!(target: "omnirec_lib::commands", room_id = %id, groups = plan.groups.len(), "查询房间线路");
-    Ok(line_infos(&room.platform, &plan, Some(prefs)))
-}
-
 /// 当前房间的画质与线路能力：线路与画质来自同一次解析，前端不再维护平台映射表。
 #[tauri::command]
 pub async fn room_stream_options(
@@ -1794,13 +1769,13 @@ fn line_infos(
                 quality: selected
                     .map(|c| c.name.clone())
                     .unwrap_or_else(|| "—".into()),
-                codec: recording.and_then(|_| selected).and_then(|c| {
+                codec: recording.and(selected).and_then(|c| {
                     c.codec
                         .filter(|codec| *codec != crate::platform::Codec::Unknown)
                         .map(|codec| codec.as_str().to_string())
                 }),
                 source_format: recording
-                    .and_then(|_| selected)
+                    .and(selected)
                     .map(|c| c.format.as_str().to_string()),
                 unavailable_reason: unavailable_reason.map(str::to_string),
                 candidates: group.candidates.iter().filter(|c| c.url.is_some()).count(),
@@ -1906,24 +1881,6 @@ pub async fn record_stop(
     tracing::info!(target: "omnirec_lib::commands", room_id = %id, "手动停止录制");
     state.recorder.stop(&app, &id, "stopped").await?;
     Ok(())
-}
-
-#[tauri::command]
-pub async fn sessions_list(
-    state: State<'_, AppState>,
-    room_id: Option<String>,
-    limit: Option<u32>,
-    offset: Option<u32>,
-) -> Result<Vec<RecordSession>, AppError> {
-    let mut sessions = state.db.list_sessions(
-        room_id.as_deref(),
-        limit.unwrap_or(100) as usize,
-        offset.unwrap_or(0) as usize,
-    )?;
-    for session in &mut sessions {
-        crate::i18n::localize_task_message(&mut session.burn_error);
-    }
-    Ok(sessions)
 }
 
 #[tauri::command]
@@ -2842,6 +2799,7 @@ pub async fn media_delete_source(
     Ok(())
 }
 
+#[cfg(test)]
 fn room_merge_candidate(session: &RecordSession) -> bool {
     if session.status == "recording" {
         return false;
@@ -2879,6 +2837,7 @@ fn room_merge_candidate(session: &RecordSession) -> bool {
     }
 }
 
+#[cfg(test)]
 fn list_room_merge_candidates(
     db: &crate::db::Db,
     room_id: &str,
@@ -2900,6 +2859,7 @@ fn list_room_merge_candidates(
     Ok(all_sessions)
 }
 
+#[cfg(test)]
 fn verify_locked_room_merge_snapshot(
     db: &crate::db::Db,
     room_id: &str,
@@ -2986,39 +2946,6 @@ pub async fn merge_preview(
             .await?
             .preview,
     )
-}
-
-/// 把某个房间已完成的分段按时间顺序合并成一个 mp4。
-#[tauri::command]
-pub async fn room_merge_sessions(
-    state: State<'_, AppState>,
-    room_id: String,
-    token: Option<String>,
-) -> Result<PostResult, AppError> {
-    let _command = state.admit_media_command().await?;
-    let mut candidate_ids: Vec<String> = list_room_merge_candidates(&state.db, &room_id)?
-        .into_iter()
-        .map(|session| session.id)
-        .collect();
-    candidate_ids.sort();
-    let mut _media = Vec::with_capacity(candidate_ids.len());
-    for id in &candidate_ids {
-        _media.push(state.db.use_media(id)?);
-    }
-    // 加锁后重新扫描整场候选集并比对 ID 集合：初读与加锁之间若新增已完成片段
-    // 或既有片段状态变化，直接拒绝并提示刷新，避免静默少合并或漏锁（R-03）。
-    let sessions = verify_locked_room_merge_snapshot(&state.db, &room_id, &candidate_ids)?;
-    ensure_merge_finalized(&state.db, &sessions)?;
-    run_merge_confirmed(
-        &state.db,
-        &state.jobs,
-        Path::new(&state.info.data_dir),
-        sessions,
-        None,
-        None,
-        token,
-    )
-    .await
 }
 
 /// 合并选中的多段录像（按开录时间排序），跨房间也可以。
@@ -3549,7 +3476,7 @@ fn apply_merged_chat(merged: &mut PostResult, chat: &postprocess::MergedChat, ra
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 async fn execute_merge(
     db: &crate::db::Db,
     receipt: &Path,
@@ -7844,50 +7771,6 @@ fn require_recording_files_removable(db: &crate::db::Db, id: &str) -> Result<(),
     Ok(())
 }
 
-/// 删除一条录像：先停掉可能正在回放的它，再按需删文件，最后删库。
-#[tauri::command]
-pub async fn media_delete(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    session_id: String,
-    delete_file: bool,
-) -> Result<(), AppError> {
-    let _command = state.admit_media_command().await?;
-    // 回放 Active 持有会话读锁；必须先停播放释放句柄，再拿写锁删文件。
-    // Windows 上 FFmpeg 还开着视频时直接删除会失败并留下“删不掉的录像”。
-    state.local.stop(&session_id).await;
-    let _media = state
-        .db
-        .session_media_lock(&session_id)?
-        .try_write_owned()
-        .map_err(|_| AppError::User("这场录像还有媒体任务，先结束任务再删除".into()))?;
-    let session = state
-        .db
-        .get_session(&session_id)?
-        .ok_or_else(|| AppError::User("录像不存在".into()))?;
-    if session.status == "recording" {
-        return Err(AppError::User("这段还在录制，先停下再删除".into()));
-    }
-    ensure_session_idle(&session)?;
-    // 分割录像是一个整体：单删首段会把其余片段的 group_id 指向不存在的行。
-    if state.db.session_group_size(&session_id)? > 1 {
-        return Err(AppError::User("这段录像包含多个片段，请删除整场".into()));
-    }
-
-    if delete_file {
-        // 仅删库记录时不能访问外置盘点待登记成品：外置盘离线仍应允许清掉失效行。
-        require_recording_files_removable(&state.db, &session_id)?;
-        state.db.recover_burn_output(&session_id)?;
-        delete_recording_files(&state.db, &session).await?;
-    }
-
-    tracing::info!(target: "omnirec_lib::commands", session_id = %session_id, delete_file, "删除录像");
-    state.thumbs.remove(&session_id);
-    state.db.delete_session(&session_id)?;
-    let _ = app.emit(EVENT_ROOMS_CHANGED, ());
-    Ok(())
-}
-
 /// 删除一整场直播（同一 group 下的所有片段）。
 #[tauri::command]
 pub async fn media_delete_group(
@@ -8412,66 +8295,6 @@ fn write_task_events_csv(
         written: result.hits.len() as i64,
         total: result.total,
     })
-}
-
-/// 任务中心的运行中列表 = 录制（含开录中）+ 后处理/合并/弹幕导出；历史来自 task_history。
-#[tauri::command]
-pub fn task_board(state: State<'_, AppState>, limit: Option<usize>) -> TaskBoard {
-    let mut board = state.jobs.board(limit.unwrap_or(100).clamp(1, 500));
-    let mut live = Vec::new();
-    for recording in state.recorder.active_all() {
-        let room = state.db.get_room(&recording.room_id).ok().flatten();
-        let title = room
-            .as_ref()
-            .map(|room| room.title.clone())
-            .filter(|title| !title.trim().is_empty())
-            .unwrap_or_else(|| recording.room_id.clone());
-        live.push(TaskRecord {
-            id: format!("record:{}", recording.session_id),
-            kind: "record".into(),
-            title,
-            detail: Some(recording.quality),
-            state: "running".into(),
-            percent: 0,
-            stage: Some("recording".into()),
-            message: None,
-            session_id: Some(recording.session_id),
-            room_id: Some(recording.room_id),
-            started_at: recording.started_at,
-            queued_at: Some(recording.started_at),
-            started_running_at: Some(recording.started_at),
-            finished_at: None,
-        });
-    }
-    for room_id in state.recorder.starting_rooms() {
-        let title = state
-            .db
-            .get_room(&room_id)
-            .ok()
-            .flatten()
-            .map(|room| room.title)
-            .filter(|title| !title.trim().is_empty())
-            .unwrap_or_else(|| room_id.clone());
-        live.push(TaskRecord {
-            id: format!("record:starting:{room_id}"),
-            kind: "record".into(),
-            title,
-            detail: Some(crate::i18n::text("开录中", "Starting recording").into()),
-            state: "running".into(),
-            percent: 0,
-            stage: Some("starting".into()),
-            message: None,
-            session_id: None,
-            room_id: Some(room_id),
-            started_at: now_ts(),
-            queued_at: Some(now_ts()),
-            started_running_at: None,
-            finished_at: None,
-        });
-    }
-    live.append(&mut board.running);
-    board.running = live;
-    board
 }
 
 /// 一条录像登记过的全部文件（主文件、源封装、历史派生）。

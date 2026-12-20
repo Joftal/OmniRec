@@ -433,10 +433,10 @@ impl Recorder {
         if !info.is_live {
             return false;
         }
-        match self.confirm_pending_scene_inner(broker, room, info, false, true) {
-            SceneConfirmOutcome::Confirmed(_) => true,
-            _ => false,
-        }
+        matches!(
+            self.confirm_pending_scene_inner(broker, room, info, false, true),
+            SceneConfirmOutcome::Confirmed(_)
+        )
     }
 
     /// 手动开录已实时核实房态：只推进证据/清理旧场状态，不创建自动待启动请求。

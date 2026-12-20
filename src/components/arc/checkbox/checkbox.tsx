@@ -47,5 +47,3 @@ export const Checkbox = forwardRef<ElementRef<typeof CheckboxPrimitive.Root>, Ch
 });
 
 Checkbox.displayName = "Checkbox";
-
-export default Checkbox;

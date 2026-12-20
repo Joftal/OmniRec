@@ -372,10 +372,6 @@ impl PlatformAdapter for DouyuAdapter {
         "douyu"
     }
 
-    fn display_name(&self) -> &'static str {
-        "斗鱼"
-    }
-
     fn matches(&self, url: &Url) -> bool {
         url.host_str()
             .map(|host| host == "douyu.com" || host.ends_with(".douyu.com"))

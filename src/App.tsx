@@ -7,9 +7,7 @@ import { ToastStack } from "./components/arc/toast-stack/toast-stack";
 import { UndoToast } from "./components/arc/undo-toast/undo-toast";
 import ResizeHandles from "./components/ResizeHandles";
 import MonitorPage from "./features/monitor/MonitorPage";
-import TasksPage from "./features/tasks/TasksPage";
-import RoomRecordingsPage from "./features/media/RoomRecordingsPage";
-import SettingsView, { type PageKey } from "./features/settings/SettingsView";
+import type { PageKey } from "./features/settings/SettingsView";
 import type { WatchSeed } from "./features/watch/WatchPage";
 import WatchSkeleton from "./features/watch/WatchSkeleton";
 import { detectSystemLanguage, setLanguage, setLanguagePreference, type Language } from "./i18n";
@@ -33,7 +31,6 @@ import {
   type ProxyNoticeCoordinator,
   type ProxyPreferenceLoader,
 } from "./lib/appNotices";
-import { invoke } from "./lib/invoke";
 import { qualityText } from "./lib/platformText";
 import BrandWordmark from "./components/BrandWordmark";
 import CloseDialog from "./features/close/CloseDialog";
@@ -45,6 +42,7 @@ import {
   ffmpegStatus,
   isTauri,
   onAppNotice,
+  proxyClaimNotice,
   roomsList,
   onCloseBlocked,
   settingsGet,
@@ -69,9 +67,44 @@ import { ThemeSwitch, type Theme, type ThemeSwitchVariant } from "@/components/a
 
 const loadWatchPage = () => import("./features/watch/WatchPage");
 const WatchPage = lazy(loadWatchPage);
+const loadTasksPage = () => import("./features/tasks/TasksPage");
+const TasksPage = lazy(loadTasksPage);
+const loadRoomRecordingsPage = () => import("./features/media/RoomRecordingsPage");
+const RoomRecordingsPage = lazy(loadRoomRecordingsPage);
+const loadSettingsView = () => import("./features/settings/SettingsView");
+const SettingsView = lazy(loadSettingsView);
 
 function preloadWatchPage() {
   void loadWatchPage().catch(() => undefined);
+}
+
+function preloadTasksPage() {
+  void loadTasksPage().catch(() => undefined);
+}
+
+function preloadRoomRecordingsPage() {
+  void loadRoomRecordingsPage().catch(() => undefined);
+}
+
+function preloadSettingsView() {
+  void loadSettingsView().catch(() => undefined);
+}
+
+function PageLoadingFallback() {
+  const { t } = useTranslation();
+  return (
+    <div
+      className="flex min-h-0 flex-1 items-center justify-center p-6"
+      role="status"
+      aria-live="polite"
+    >
+      <span className="sr-only">{t("common.loading")}</span>
+      <span
+        aria-hidden="true"
+        className="h-5 w-5 animate-spin rounded-full border-2 border-line border-t-accent motion-reduce:animate-none"
+      />
+    </div>
+  );
 }
 
 type TabKey = "monitor" | "watch" | "tasks" | "settings";
@@ -532,7 +565,7 @@ export default function App() {
     const translate = (key: string, params?: Record<string, string>) =>
       params ? tRef.current(key, params) : tRef.current(key);
     controller = createProxyNoticeCoordinator<AppNotice>({
-      claim: () => invoke<AppNotice | null>("proxy_claim_notice"),
+      claim: proxyClaimNotice,
       getPreferences: () => (proxyPrefsReadyRef.current ? notifyRef.current : null),
       isBackground: () =>
         typeof document !== "undefined" && isAppInBackground(document.visibilityState),
@@ -607,28 +640,31 @@ export default function App() {
               { key: "watch", label: t("tab.watch") },
               { key: "tasks", label: t("tab.tasks") },
             ] as Array<{ key: TabKey; label: string }>
-          ).map((item) => (
-            <button
-              key={item.key}
-              type="button"
-              onClick={() => void requestTab(item.key)}
-              onPointerEnter={item.key === "watch" ? preloadWatchPage : undefined}
-              onFocus={item.key === "watch" ? preloadWatchPage : undefined}
-              className={cx(
-                "focus-ring relative px-3 text-body font-medium transition-colors",
-                tab === item.key ? "text-ink" : "text-muted hover:text-ink-soft",
-              )}
-            >
-              {item.label}
-              {tab === item.key ? (
-                <motion.span
-                  layoutId="tab-underline"
-                  className="absolute inset-x-2 bottom-0 h-[2px] rounded-t-badge bg-accent"
-                  transition={reduceMotion ? { duration: 0 } : { type: "spring", stiffness: 420, damping: 36 }}
-                />
-              ) : null}
-            </button>
-          ))}
+          ).map((item) => {
+            const preload = item.key === "watch" ? preloadWatchPage : item.key === "tasks" ? preloadTasksPage : undefined;
+            return (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => void requestTab(item.key)}
+                onPointerEnter={preload}
+                onFocus={preload}
+                className={cx(
+                  "focus-ring relative px-3 text-body font-medium transition-colors",
+                  tab === item.key ? "text-ink" : "text-muted hover:text-ink-soft",
+                )}
+              >
+                {item.label}
+                {tab === item.key ? (
+                  <motion.span
+                    layoutId="tab-underline"
+                    className="absolute inset-x-2 bottom-0 h-[2px] rounded-t-badge bg-accent"
+                    transition={reduceMotion ? { duration: 0 } : { type: "spring", stiffness: 420, damping: 36 }}
+                  />
+                ) : null}
+              </button>
+            );
+          })}
         </nav>
 
         <div className="ml-auto flex items-center gap-1">
@@ -650,19 +686,21 @@ export default function App() {
             label={dark ? t("app.themeSwitchLight") : t("app.themeSwitchDark")}
             onThemeChange={changeTheme}
           />
-          <IconButton
-            label={t("settings.title")}
-            active={tab === "settings"}
-            onClick={() => {
-              if (tab === "settings") void requestTab(lastTab.current);
-              else openSettings(null);
-            }}
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden>
-              <circle cx="12" cy="12" r="3" />
-              <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6h.09A1.7 1.7 0 0 0 10 3.05V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15 4.6a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9v.09a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1Z" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
-          </IconButton>
+          <span className="inline-flex" onPointerEnter={preloadSettingsView} onFocus={preloadSettingsView}>
+            <IconButton
+              label={t("settings.title")}
+              active={tab === "settings"}
+              onClick={() => {
+                if (tab === "settings") void requestTab(lastTab.current);
+                else openSettings(null);
+              }}
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden>
+                <circle cx="12" cy="12" r="3" />
+                <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6h.09A1.7 1.7 0 0 0 10 3.05V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15 4.6a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9v.09a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1Z" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            </IconButton>
+          </span>
           {isWin ? <WindowControls /> : null}
         </div>
       </header>
@@ -679,11 +717,13 @@ export default function App() {
       >
         {tab === "monitor" ? (
           roomFiles ? (
-            <RoomRecordingsPage
-              key={roomFiles.id}
-              room={roomFiles}
-              onClose={() => setRoomFiles(null)}
-            />
+            <Suspense fallback={<PageLoadingFallback />}>
+              <RoomRecordingsPage
+                key={roomFiles.id}
+                room={roomFiles}
+                onClose={() => setRoomFiles(null)}
+              />
+            </Suspense>
           ) : (
             <MonitorPage
               seed={monitorSeed}
@@ -692,7 +732,10 @@ export default function App() {
                 if (ids && ids.length > 0) setWatchSeed({ ids, nonce: Date.now(), kind });
                 setTab("watch");
               }}
-              onOpenRoomFiles={(room) => setRoomFiles(room)}
+              onOpenRoomFiles={(room) => {
+                preloadRoomRecordingsPage();
+                setRoomFiles(room);
+              }}
               onOpenTasks={(roomId) => {
                 setTaskSeed({ roomId, nonce: Date.now() });
                 setTab("tasks");
@@ -708,47 +751,52 @@ export default function App() {
             />
           </Suspense>
         ) : tab === "tasks" ? (
-          <TasksPage
-            seed={taskSeed}
-            onSeedApplied={() => setTaskSeed(null)}
-            onOpenSettings={(page) => openSettings(page)}
-            onOpenMonitor={() => setTab("monitor")}
-            onOpenRoom={(roomId) => {
-              setRoomFiles(null);
-              setMonitorSeed({ roomId, nonce: Date.now() });
-              setTab("monitor");
-            }}
-            onOpenRoomFiles={async (roomId) => {
-              try {
-                const view = (await roomsList()).find((item) => item.room.id === roomId);
-                if (!view) {
-                  notify.error(t("tasks.openFilesMissing"));
-                  return;
-                }
-                setRoomFiles(view.room);
+          <Suspense fallback={<PageLoadingFallback />}>
+            <TasksPage
+              seed={taskSeed}
+              onSeedApplied={() => setTaskSeed(null)}
+              onOpenSettings={(page) => openSettings(page)}
+              onOpenMonitor={() => setTab("monitor")}
+              onOpenRoom={(roomId) => {
+                setRoomFiles(null);
+                setMonitorSeed({ roomId, nonce: Date.now() });
                 setTab("monitor");
-              } catch (err) {
-                reportError(err);
-              }
-            }}
-          />
+              }}
+              onOpenRoomFiles={async (roomId) => {
+                preloadRoomRecordingsPage();
+                try {
+                  const view = (await roomsList()).find((item) => item.room.id === roomId);
+                  if (!view) {
+                    notify.error(t("tasks.openFilesMissing"));
+                    return;
+                  }
+                  setRoomFiles(view.room);
+                  setTab("monitor");
+                } catch (err) {
+                  reportError(err);
+                }
+              }}
+            />
+          </Suspense>
         ) : (
-          <SettingsView
-            initialPage={settingsPage ?? undefined}
-            onDirtyChange={markSettingsDirty}
-            onRegisterSave={registerSettingsSave}
-            onRegisterSync={registerSettingsSync}
-            onSaved={(settings) => {
-              acceptNoticePreferences(settings);
-              const mode = (settings.theme as ThemeMode) ?? "light";
-              // 保存其他字段时不要重放主题：只在主题真的变化时应用，避免整页闪一下。
-              if (mode !== theme) {
-                setTheme(mode);
-                setAppearance(applyTheme(mode));
-              }
-              refreshFfmpeg();
-            }}
-          />
+          <Suspense fallback={<PageLoadingFallback />}>
+            <SettingsView
+              initialPage={settingsPage ?? undefined}
+              onDirtyChange={markSettingsDirty}
+              onRegisterSave={registerSettingsSave}
+              onRegisterSync={registerSettingsSync}
+              onSaved={(settings) => {
+                acceptNoticePreferences(settings);
+                const mode = (settings.theme as ThemeMode) ?? "light";
+                // 保存其他字段时不要重放主题：只在主题真的变化时应用，避免整页闪一下。
+                if (mode !== theme) {
+                  setTheme(mode);
+                  setAppearance(applyTheme(mode));
+                }
+                refreshFfmpeg();
+              }}
+            />
+          </Suspense>
         )}
       </motion.main>
       </div>

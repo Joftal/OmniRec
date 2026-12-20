@@ -973,7 +973,10 @@ test("proxy notice path recovers after failed preference reads and transient cla
 
 test("App.tsx wires proxy claim, preference gating, single channel and proxy settings entry", () => {
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
-  assert.match(app, /invoke<AppNotice \| null>\("proxy_claim_notice"\)/);
+  const ipc = readFileSync(new URL("../src/lib/ipc.ts", import.meta.url), "utf8");
+  assert.match(app, /claim:\s*proxyClaimNotice\b/);
+  assert.doesNotMatch(app, /["']proxy_claim_notice["']/);
+  assert.match(ipc, /function proxyClaimNotice\(\)[^{]+\{\s*return invoke<AppNotice \| null>\("proxy_claim_notice"\)/);
   assert.match(app, /connectNoticeBridge<AppNotice>/);
   assert.match(app, /resolveNoticePreferences\(notifyRef\.current\)/);
   assert.match(app, /createProxyNoticeCoordinator<AppNotice>/);

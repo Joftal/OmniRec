@@ -309,5 +309,3 @@ export function FloatingButtonGroup({ items, label, variant = "muted", size = "m
 
   return side === "left" || side === "right" ? <TooltipPrimitive.Provider delayDuration={250} skipDelayDuration={300} disableHoverableContent>{group}</TooltipPrimitive.Provider> : group;
 }
-
-export default FloatingButtonGroup;

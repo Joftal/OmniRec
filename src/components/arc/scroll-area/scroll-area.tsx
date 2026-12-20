@@ -193,5 +193,3 @@ export const ScrollArea = forwardRef<HTMLDivElement, ScrollAreaProps>(function S
     {horizontal && bar("x")}
   </div>;
 });
-
-export default ScrollArea;

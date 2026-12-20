@@ -609,7 +609,7 @@ async fn windows_recording_stop_flushes_the_live_segment_before_strict_decoding(
         }
     });
     let output = dir.path().join("room.flv");
-    let mut child = build_command(&output, &url, &[], 0, 300)
+    let mut child = build_command(&output, &url, &[], None, 0, 300)
         .kill_on_drop(true)
         .spawn()
         .unwrap();
@@ -685,6 +685,137 @@ async fn windows_recording_stop_reaps_a_process_that_ignores_the_request() {
     .unwrap();
     assert!(!status.success());
     assert!(Instant::now() >= deadline.unwrap());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_active_request_stop_uses_shared_timeout_and_stdin_q() {
+    use super::tests::{dummy_child, stop_test_active, test_active};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("live.flv");
+    let mut active = test_active("r1", "s1", &path, dummy_child(), "标题");
+    assert_eq!(RECORD_STOP_TIMEOUT, Duration::from_secs(4));
+    let started = Instant::now();
+    active.request_stop();
+    let deadline = active.stop.deadline.expect("停止请求应设置共享的 4 秒截止");
+    let delta = deadline.saturating_duration_since(started);
+    assert!(
+        delta >= Duration::from_millis(3900) && delta <= Duration::from_millis(4100),
+        "Windows 停止截止应复用 RECORD_STOP_TIMEOUT: {delta:?}"
+    );
+    let status = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(status) = active.poll_child() {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("stdin q 应让等待输入的子进程及时退出");
+    assert!(
+        status.success(),
+        "stdin q 应正常收尾而不是直接强杀: {status}"
+    );
+    stop_test_active(&mut active).await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_room_removal_graceful_stop_uses_stdin_q_and_cleans_reconnect_state() {
+    use super::tests::{dummy_child, test_active, test_recorder};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("live.flv");
+    let rec = test_recorder("win-room-removal-stop");
+    rec.inner.lock().unwrap().insert(
+        "r1".into(),
+        test_active("r1", "s1", &path, dummy_child(), "标题"),
+    );
+    let status = tokio::time::timeout(Duration::from_secs(3), rec.graceful_stop_and_wait("r1"))
+        .await
+        .expect("删房停止应有界")
+        .expect("应拿到退出码");
+    assert!(
+        status.success(),
+        "Windows 删房应通过 stdin q 正常收尾: {status}"
+    );
+    rec.detach_dead_child("r1");
+    let inner = rec.inner.lock().unwrap();
+    let active = inner.get("r1").expect("仍保留会话状态");
+    assert!(active.child.is_none());
+    assert!(
+        active.stop.deadline.is_none(),
+        "回收旧进程后必须清理停止状态，避免重连误用旧截止"
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_confirm_capture_exit_requests_q_before_reaping() {
+    use super::tests::{test_active, test_recorder};
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("live.flv");
+    let marker = dir.path().join("graceful-q.txt");
+    let marker_text = marker.display().to_string().replace('\'', "''");
+    let script = format!(
+        "$line = [Console]::In.ReadLine(); if ($line -eq 'q') {{ Set-Content -LiteralPath '{marker_text}' -Value 'q'; exit 0 }}; exit 3"
+    );
+    let child = crate::process::background_async("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script.as_str()])
+        .stdin(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut active = test_active("r1", "s1", &source, child, "标题");
+    let rec = test_recorder("win-confirm-q");
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        rec.confirm_capture_exit(&mut active),
+    )
+    .await
+    .expect("交接确认退出应有界")
+    .expect("子进程应已确认退出");
+    assert!(
+        marker.is_file(),
+        "Windows 交接确认必须通过 stdin q 请求 FFmpeg 正常收尾，不能直接强杀"
+    );
+    assert!(active.child.is_none());
+    assert!(active.stop.deadline.is_none());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_confirm_capture_exit_reaps_process_that_ignores_q() {
+    use super::tests::{test_active, test_recorder};
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("live.flv");
+    let child = crate::process::background_async("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Sleep -Seconds 30",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut active = test_active("r1", "s1", &source, child, "标题");
+    let rec = test_recorder("win-confirm-reap");
+    active.request_stop();
+    // 模拟交接前已经用掉大部分停止窗口，不能再等完整的 4 秒。
+    let deadline = Instant::now() + Duration::from_millis(300);
+    active.stop.deadline = Some(deadline);
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        rec.confirm_capture_exit(&mut active),
+    )
+    .await
+    .expect("交接确认退出应有界")
+    .expect("忽略 q 的进程也应在超时强杀后回收");
+    assert!(Instant::now() >= deadline, "交接不能提前强杀");
+    assert!(active.child.is_none());
+    assert!(active.stop.deadline.is_none());
 }
 
 #[tokio::test]

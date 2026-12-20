@@ -92,7 +92,6 @@ struct RoomConn {
     closed: AtomicBool,
     writers: Mutex<Vec<Arc<RecordWriter>>>,
     dropped: AtomicU32,
-    last_error: Mutex<Option<String>>,
     batch_log: Mutex<BatchMeter>,
     status: Mutex<RoomStatus>,
     /// 手动重试/重检/恢复唤醒同一连接任务；只保存一个许可，避免空转。
@@ -173,7 +172,6 @@ impl RoomConn {
             closed: AtomicBool::new(false),
             writers: Mutex::new(Vec::new()),
             dropped: AtomicU32::new(0),
-            last_error: Mutex::new(None),
             batch_log: Mutex::new(BatchMeter::new(now)),
             status: Mutex::new(RoomStatus {
                 state: "connecting".into(),
@@ -282,10 +280,6 @@ impl RoomConn {
                 "弹幕批量下发汇总（60 秒）"
             );
         }
-    }
-
-    fn set_error(&self, message: impl Into<String>) {
-        *self.last_error.lock().expect("弹幕错误状态被污染") = Some(message.into());
     }
 
     /// 每次实际接收分配唯一 rid 和同一 rx，同一事件分给所有写入器时保持一致。
@@ -465,7 +459,7 @@ impl DanmakuHub {
             };
             {
                 let mut writers = conn.writers.lock().expect("弹幕写入器被污染");
-                writer.bind_connection(&conn);
+                writer.bind_connection(conn);
                 conn.track_writer(&writer);
                 writers.push(writer.clone());
             }
@@ -531,28 +525,7 @@ impl DanmakuHub {
         }
     }
 
-    /// 诊断用：连接错误与丢弃计数暂时只在日志/调试里看。
-    #[allow(dead_code)]
-    pub fn last_error(&self, room_id: &str) -> Option<String> {
-        self.rooms
-            .lock()
-            .expect("弹幕房间表被污染")
-            .get(room_id)
-            .and_then(|conn| conn.last_error.lock().expect("弹幕错误状态被污染").clone())
-    }
-
-    #[allow(dead_code)]
-    pub fn dropped(&self, room_id: &str) -> u32 {
-        self.rooms
-            .lock()
-            .expect("弹幕房间表被污染")
-            .get(room_id)
-            .map(|conn| conn.dropped.load(Ordering::Relaxed))
-            .unwrap_or(0)
-    }
-
     /// 查询一个房间当前的弹幕连接状态；未接入或引用归零后返回 None。
-    #[allow(dead_code)]
     pub fn status(&self, room_id: &str) -> Option<DanmakuStatus> {
         let conn = self
             .rooms
@@ -561,44 +534,6 @@ impl DanmakuHub {
             .get(room_id)
             .cloned()?;
         Some(conn.snapshot())
-    }
-
-    /// 列出所有活动房间的弹幕连接状态，供任务中心/设置页聚合展示。
-    #[allow(dead_code)]
-    pub fn statuses(&self) -> Vec<DanmakuStatus> {
-        let conns: Vec<Arc<RoomConn>> = self
-            .rooms
-            .lock()
-            .expect("弹幕房间表被污染")
-            .values()
-            .cloned()
-            .collect();
-        conns.iter().map(|conn| conn.snapshot()).collect()
-    }
-
-    /// 手动重试/用户重检后唤醒同一房间的弹幕任务，不新建第二条连接。
-    /// 返回 false 表示该房间当前没有活动弹幕连接。
-    #[allow(dead_code)]
-    pub fn retry(&self, room_id: &str) -> bool {
-        let conn = self
-            .rooms
-            .lock()
-            .expect("弹幕房间表被污染")
-            .get(room_id)
-            .cloned();
-        match conn {
-            Some(conn) => {
-                conn.wake.notify_one();
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// 与 [`Self::retry`] 同义，供代理恢复/重检回调按 room_id 唤醒原任务。
-    #[allow(dead_code)]
-    pub fn wake(&self, room_id: &str) -> bool {
-        self.retry(room_id)
     }
 
     /// 退出应用：断开所有连接并保证 JSONL 落盘。
@@ -912,7 +847,6 @@ impl RecordWriter {
     }
 
     /// 本场写入失败次数；finish/detach 后仍可查询。
-    #[allow(dead_code)]
     pub(crate) fn write_errors(&self) -> u64 {
         self.inner
             .lock()
@@ -921,7 +855,6 @@ impl RecordWriter {
     }
 
     /// 本场弹幕连接累计中断毫秒；finish 后冻结。
-    #[allow(dead_code)]
     pub(crate) fn interrupted_ms(&self) -> u64 {
         self.inner
             .lock()
@@ -1356,7 +1289,6 @@ async fn park_blocked(
         code = %blocked.code,
         "弹幕连接暂停，等待代理恢复或用户重检"
     );
-    conn.set_error(format!("{}：{message}", blocked.code));
     conn.set_status(app, "blocked", Some(&blocked.code), Some(message));
     wait_blocked(conn, proxy_rx, seen_rev).await;
     !conn.closed.load(Ordering::SeqCst)
@@ -1382,7 +1314,6 @@ async fn schedule_retry(
         %message,
         "弹幕连接中断"
     );
-    conn.set_error(message.clone());
     conn.set_status(app, "reconnecting", Some(error.code()), Some(&message));
     let delay = if jitter {
         retry_delay(*backoff, &conn.room.room_key)

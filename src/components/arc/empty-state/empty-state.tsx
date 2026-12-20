@@ -84,6 +84,3 @@ export function EmptyState({ title, description, action, icon, className, label 
     {action && <div className={styles.action}>{action}</div>}
   </section>;
 }
-
-export default EmptyState;
-

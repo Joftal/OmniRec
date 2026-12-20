@@ -30,10 +30,6 @@ const REFERER: &str = "https://live.bilibili.com/";
 pub const QN_ORIGIN: u32 = 10000;
 /// B 站接口能接受的最大 qn（杜比 30000）；应用层的 40000 只是“最高可用”哨兵。
 const QN_MAX: u32 = 30_000;
-#[allow(dead_code)]
-pub const QN_BLURAY: u32 = 400;
-#[allow(dead_code)]
-pub const QN_SUPER: u32 = 250;
 
 pub struct BilibiliAdapter;
 
@@ -352,10 +348,6 @@ struct QnDesc {
 impl PlatformAdapter for BilibiliAdapter {
     fn id(&self) -> PlatformId {
         "bilibili"
-    }
-
-    fn display_name(&self) -> &'static str {
-        "哔哩哔哩"
     }
 
     fn matches(&self, url: &Url) -> bool {

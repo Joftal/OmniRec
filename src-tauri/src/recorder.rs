@@ -1756,11 +1756,12 @@ struct WindowsRecordingStop {
 
 #[cfg(windows)]
 impl WindowsRecordingStop {
-    fn request(&mut self, child: &mut Child) {
-        if self.deadline.is_some() {
-            return;
+    fn request(&mut self, child: &mut Child) -> Instant {
+        if let Some(deadline) = self.deadline {
+            return deadline;
         }
-        self.deadline = Some(Instant::now() + Duration::from_secs(4));
+        let deadline = Instant::now() + RECORD_STOP_TIMEOUT;
+        self.deadline = Some(deadline);
         if let Some(mut input) = child.stdin.take() {
             tokio::spawn(async move {
                 use tokio::io::AsyncWriteExt;
@@ -1769,6 +1770,7 @@ impl WindowsRecordingStop {
                 }
             });
         }
+        deadline
     }
 
     fn poll(&mut self, child: &mut Child) -> Option<std::process::ExitStatus> {
@@ -1782,12 +1784,33 @@ impl WindowsRecordingStop {
     }
 }
 
-#[cfg(not(windows))]
+/// 优雅停录窗口：Unix 为 SIGINT 后写完尾帧的时间，Windows 为 stdin `q` 的响应窗口；
+/// 超时后强制结束并回收子进程，交接确认与删房收尾共用同一上限。
 const RECORD_STOP_TIMEOUT: Duration = Duration::from_secs(4);
 /// SIGINT 后先给 FFmpeg 正常收尾的时间；仍阻塞时提前关闭这一路受控 HLS 连接，
 /// 让剩余窗口用于写完完整尾包，不改变原有 4 秒强杀超时。
 #[cfg(not(windows))]
 const RECORD_STOP_HLS_CLOSE_AFTER: Duration = Duration::from_secs(1);
+
+/// SIGINT 宽限已过而子进程仍阻塞时，提前关闭当前受控 HLS 会话以促成正常收尾。
+#[cfg(not(windows))]
+fn close_controlled_hls_before_stop(
+    media_input: Option<&crate::proxy::media::MediaInput>,
+    deadline: Instant,
+    now: Instant,
+) {
+    if deadline.saturating_duration_since(now)
+        > RECORD_STOP_TIMEOUT.saturating_sub(RECORD_STOP_HLS_CLOSE_AFTER)
+    {
+        return;
+    }
+    let Some(input) = media_input else {
+        return;
+    };
+    if input.close_controlled_hls_for_stop() {
+        tracing::info!("录制 FFmpeg 停止请求后仍阻塞，提前关闭这一路受控 HLS 连接");
+    }
+}
 
 /// 续录子进程安装成功后刷新增长观察基线：以当前已落盘分片为起点重新计时。
 fn apply_respawn_growth_baseline(active: &mut Active, baseline_bytes: u64, now: Instant) {
@@ -1898,16 +1921,8 @@ impl Active {
                         self.stop_deadline = None;
                         tracing::warn!("录制 FFmpeg 未及时响应停止请求，强制结束");
                         let _ = child.start_kill();
-                    } else if deadline.saturating_duration_since(now)
-                        <= RECORD_STOP_TIMEOUT.saturating_sub(RECORD_STOP_HLS_CLOSE_AFTER)
-                    {
-                        if let Some(input) = self.media_input.as_ref() {
-                            if input.close_controlled_hls_for_stop() {
-                                tracing::info!(
-                                    "录制 FFmpeg 停止请求后仍阻塞，提前关闭这一路受控 HLS 连接"
-                                );
-                            }
-                        }
+                    } else {
+                        close_controlled_hls_before_stop(self.media_input.as_ref(), deadline, now);
                     }
                 }
             }
@@ -2198,7 +2213,7 @@ enum PendingCaptureState {
     },
     /// 进程已确认退出且弹幕已摘除，但 capture_closed_at 登记暂时失败。
     Database {
-        handoff: CaptureHandoff,
+        handoff: Box<CaptureHandoff>,
         evidence_path: PathBuf,
         last_error: String,
         attempts: u32,
@@ -5605,7 +5620,10 @@ impl Recorder {
         active.child = None;
         active.media_input = None;
         active.process_media = false;
-        active.stop_deadline = None;
+        #[cfg(not(windows))]
+        {
+            active.stop_deadline = None;
+        }
         #[cfg(windows)]
         {
             active.stop = WindowsRecordingStop::default();
@@ -7891,9 +7909,8 @@ impl Recorder {
         active.stalls
     }
 
-    /// Unix 删房兜底：先 SIGINT 让 FFmpeg 写完尾帧，4 秒后再强杀。
-    /// Windows 的 request_stop 已经带同样超时，走原分支。
-    #[cfg(not(windows))]
+    /// 删房兜底：Unix 先 SIGINT、Windows 先经 stdin 写入 `q`，共用 4 秒窗口让 FFmpeg
+    /// 写完尾帧；仍不退出再强杀并有限等待回收。
     async fn graceful_stop_and_wait(&self, room_id: &str) -> Option<std::process::ExitStatus> {
         {
             let mut inner = self.inner.lock().expect("录制状态被污染");
@@ -8995,17 +9012,8 @@ impl Recorder {
                 session_id: session_id.clone(),
             };
             let call_stop = stop_reason.clone();
-            let handoff_status = status.clone();
             match rec
-                .handoff_capture(
-                    &room,
-                    active,
-                    handoff_status,
-                    call_stop,
-                    confirmed_end,
-                    false,
-                    None,
-                )
+                .handoff_capture(&room, active, status, call_stop, confirmed_end, false, None)
                 .await
             {
                 Ok(handoff) => {
@@ -9094,12 +9102,11 @@ impl Recorder {
                 } => {
                     let room_id = active.recording.room_id.clone();
                     let call_stop = stop_reason.clone();
-                    let handoff_status = status.clone();
                     match self
                         .handoff_capture(
                             &room_id,
                             *active,
-                            handoff_status,
+                            status,
                             call_stop,
                             confirmed_end,
                             owns_capture,
@@ -9148,11 +9155,12 @@ impl Recorder {
                     }
                 }
                 PendingCaptureState::Database {
-                    mut handoff,
+                    handoff,
                     evidence_path,
                     last_error: _,
                     attempts,
                 } => {
+                    let mut handoff = *handoff;
                     let room_id = handoff.active.recording.room_id.clone();
                     let session_id = handoff.active.recording.session_id.clone();
                     match self
@@ -9184,7 +9192,7 @@ impl Recorder {
                                     key,
                                     PendingCaptureClose {
                                         state: PendingCaptureState::Database {
-                                            handoff,
+                                            handoff: Box::new(handoff),
                                             evidence_path,
                                             last_error: message,
                                             attempts: attempts.saturating_add(1),
@@ -9280,8 +9288,15 @@ impl Recorder {
                 }
             };
             if !exited {
-                crate::process::send_graceful(&mut child);
-                let deadline = Instant::now() + RECORD_STOP_TIMEOUT.max(Duration::from_secs(4));
+                // Windows 没有可用的控制台 Ctrl+C：沿用录制停止的非阻塞 stdin `q`，
+                // 与 Unix 的 SIGINT 共用同一个优雅收尾窗口，超时后再强杀并回收。
+                #[cfg(windows)]
+                let deadline = active.stop.request(&mut child);
+                #[cfg(not(windows))]
+                let deadline = *active.stop_deadline.get_or_insert_with(|| {
+                    crate::process::send_graceful(&mut child);
+                    Instant::now() + RECORD_STOP_TIMEOUT
+                });
                 loop {
                     match child.try_wait() {
                         Ok(Some(_)) => {
@@ -9294,6 +9309,12 @@ impl Recorder {
                             return Err(format!("无法确认录制进程状态：{err}"));
                         }
                     }
+                    #[cfg(not(windows))]
+                    close_controlled_hls_before_stop(
+                        active.media_input.as_ref(),
+                        deadline,
+                        Instant::now(),
+                    );
                     if Instant::now() >= deadline {
                         break;
                     }
@@ -9330,8 +9351,8 @@ impl Recorder {
                 return Err(message);
             }
             drop(child);
-        } else if let Err(message) = verify_capture_pid_marker(&source_path, None).await {
-            return Err(message);
+        } else {
+            verify_capture_pid_marker(&source_path, None).await?;
         }
         active.child = None;
         active.media_input = None;
@@ -9495,7 +9516,7 @@ impl Recorder {
                 Err(HandoffFailure::DbPending {
                     pending: Box::new(PendingCaptureClose {
                         state: PendingCaptureState::Database {
-                            handoff,
+                            handoff: Box::new(handoff),
                             evidence_path,
                             last_error: err.to_string(),
                             attempts: 1,
@@ -11467,15 +11488,15 @@ fn capture_notice_for(
     error: Option<&str>,
 ) -> Option<CaptureNotice> {
     match final_notice_kind(final_status, reason, confirmed_end, failed_streak)? {
-        "ended" => active.notify_live.then(|| CaptureNotice {
+        "ended" => active.notify_live.then_some(CaptureNotice {
             kind: "ended",
             detail: None,
         }),
-        "disk_full" => active.notify_error.then(|| CaptureNotice {
+        "disk_full" => active.notify_error.then_some(CaptureNotice {
             kind: "disk_full",
             detail: None,
         }),
-        "disk_lost" => active.notify_error.then(|| CaptureNotice {
+        "disk_lost" => active.notify_error.then_some(CaptureNotice {
             kind: "disk_lost",
             detail: None,
         }),

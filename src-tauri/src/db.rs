@@ -14,7 +14,6 @@ use omnirec_ipc::{
 };
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, Connection, OptionalExtension, Row};
-use serde_json::Value;
 
 use crate::error::AppError;
 use crate::platform::RoomInfo;
@@ -345,6 +344,8 @@ pub struct Db {
     fts_ready: std::sync::atomic::AtomicBool,
 }
 
+type OrphanSessionRow = (String, Option<String>, i64, String, Option<i64>);
+
 impl Db {
     pub fn open(path: &Path) -> Result<Self, AppError> {
         tracing::debug!(path = %path.display(), "打开数据库");
@@ -439,7 +440,7 @@ impl Db {
         deferred: &std::collections::HashSet<String>,
     ) -> Result<usize, AppError> {
         let now = now_ts();
-        let rows: Vec<(String, Option<String>, i64, String, Option<i64>)> = {
+        let rows: Vec<OrphanSessionRow> = {
             let conn = self.lock();
             let mut stmt = conn
                 .prepare(
@@ -2393,6 +2394,7 @@ impl Db {
     }
 
     /// 这条录像所属场次一共有几个片段。老数据没有 group_id 时算 1。
+    #[cfg(test)]
     pub fn session_group_size(&self, id: &str) -> Result<i64, AppError> {
         let conn = self.lock();
         conn.query_row(
@@ -3435,6 +3437,7 @@ impl Db {
         Ok((sessions, tasks))
     }
 
+    #[cfg(test)]
     pub fn task_history(&self, limit: usize) -> Result<Vec<TaskRecord>, AppError> {
         let conn = self.lock();
         let mut stmt = conn
@@ -4960,13 +4963,6 @@ fn map_session(row: &Row<'_>) -> rusqlite::Result<RecordSession> {
         burn_state: row.get(23)?,
         burn_error: row.get(24)?,
     })
-}
-
-/// 供未来扩展读取平台原始字段（当前未被调用，保留反序列化入口）。
-#[allow(dead_code)]
-pub fn extra_value(raw: Option<&str>) -> Value {
-    raw.and_then(|text| serde_json::from_str(text).ok())
-        .unwrap_or(Value::Null)
 }
 
 #[cfg(test)]

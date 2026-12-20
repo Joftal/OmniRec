@@ -377,10 +377,6 @@ impl PlatformAdapter for DouyinAdapter {
         "douyin"
     }
 
-    fn display_name(&self) -> &'static str {
-        "抖音"
-    }
-
     fn matches(&self, url: &Url) -> bool {
         url.host_str()
             .map(|host| {

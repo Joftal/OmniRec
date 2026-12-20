@@ -603,7 +603,7 @@ async fn merge(
     merge_into(out, sources, expected, progress).await
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) async fn merge_into(
     out: PathBuf,
     sources: &[PathBuf],
@@ -633,7 +633,7 @@ pub(crate) async fn merge_into_with_cancel(
     .await
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 async fn merge_into_until(
     binary: &str,
     out: PathBuf,
@@ -1462,7 +1462,7 @@ fn render_sc_card(
     out
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn danmaku_to_ass(jsonl: &Path) -> Result<PostResult, AppError> {
     danmaku_to_ass_for_canvas(jsonl, AssCanvas::default())
 }

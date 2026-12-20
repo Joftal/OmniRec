@@ -2,10 +2,9 @@ import type { ReactNode } from "react";
 import { Loader2 } from "lucide-react";
 import { Switch as ArcSwitch } from "../arc/switch/switch";
 import { Button as ArcButton, type ButtonVariant as ArcButtonVariant } from "../arc/button/button";
+import { cn as cx } from "../../lib/utils";
 
-export function cx(...parts: Array<string | false | null | undefined>): string {
-  return parts.filter(Boolean).join(" ");
-}
+export { cx };
 
 type ButtonProps = {
   children: ReactNode;
@@ -270,38 +269,5 @@ export function Segmented<T extends string>({
         </button>
       ))}
     </div>
-  );
-}
-
-export function TextField({
-  value,
-  onChange,
-  placeholder,
-  onSubmit,
-  size = "md",
-  className,
-}: {
-  value: string;
-  onChange: (next: string) => void;
-  placeholder?: string;
-  onSubmit?: () => void;
-  size?: "sm" | "md" | "lg";
-  className?: string;
-}) {
-  return (
-    <input
-      value={value}
-      onChange={(event) => onChange(event.target.value)}
-      placeholder={placeholder}
-      spellCheck={false}
-      onKeyDown={(event) => {
-        if (event.key === "Enter" && onSubmit) onSubmit();
-      }}
-      className={cx(
-        fieldClass(size),
-        "w-full",
-        className,
-      )}
-    />
   );
 }

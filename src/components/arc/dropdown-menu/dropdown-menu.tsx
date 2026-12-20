@@ -130,5 +130,3 @@ export function DropdownMenu({ label, items, icon, variant = "default", menuVari
     </DropdownPrimitive.Content></DropdownPrimitive.Portal>
   </DropdownPrimitive.Root>;
 }
-
-export default DropdownMenu;

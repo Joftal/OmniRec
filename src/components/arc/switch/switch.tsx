@@ -70,5 +70,3 @@ export const Switch = forwardRef<ElementRef<typeof SwitchPrimitive.Root>, Switch
 });
 
 Switch.displayName = "Switch";
-
-export default Switch;

@@ -18,7 +18,7 @@ export function Dialog({ open: openProp, defaultOpen = false, onOpenChange, ...p
   const open = openProp ?? uncontrolled;
   const setOpen = useCallback((next: boolean) => { if (openProp === undefined) setUncontrolled(next); onOpenChange?.(next); }, [openProp, onOpenChange]);
 
-  // Radix 只有在使用 DialogTrigger 时才会自动把焦点还给触发器；项目里的弹窗
+  // Radix 只有在使用 Trigger 时才会自动把焦点还给触发器；项目里的弹窗
   // 大多是受控 open + 页面上的普通 Button，所以在这里补一次“打开前焦点”快照。
   // useInsertionEffect 必须早于 Radix 的 onOpenAutoFocus，否则拿到的是弹窗输入框。
   const returnFocus = useRef<HTMLElement | null>(null);
@@ -48,9 +48,6 @@ export function Dialog({ open: openProp, defaultOpen = false, onOpenChange, ...p
 
   return <OpenContext.Provider value={open}><DialogPrimitive.Root {...props} open={open} onOpenChange={setOpen}/></OpenContext.Provider>;
 }
-
-export const DialogTrigger = DialogPrimitive.Trigger;
-export const DialogClose = DialogPrimitive.Close;
 
 export interface DialogContentProps extends ComponentPropsWithoutRef<typeof DialogPrimitive.Content> {
   title: string;

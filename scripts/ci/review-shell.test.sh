@@ -21,11 +21,17 @@ if detach_dmg "/test volume"; then exit 1; fi
 # Record the gate's actual invocations without network, installs, or builds.
 repo_name=${PWD##*/}
 trace=$(mktemp)
-trap 'rm -f "$trace"' EXIT
-pnpm() { :; }
+pnpm_trace=$(mktemp)
+trap 'rm -f "$trace" "$pnpm_trace"' EXIT
+node() { :; }
+rustc() { :; }
+pnpm() { printf '%s\n' "$*" >> "$pnpm_trace"; }
 cargo() { printf '%s|%s\n' "${PWD##*/}" "$*" >> "$trace"; }
 cargo-upgrade() { :; }
 (source scripts/check-deps.sh --audit --outdated >/dev/null)
+for expected in "install --frozen-lockfile" "check:i18n" "check:docs" "check:design:strict" "build" "test" "gen:bindings" "outdated" "audit"; do
+  grep -Fqx "$expected" "$pnpm_trace"
+done
 for dir in src-tauri src-tauri/ipc-types src-tauri/installer-win; do
   name=${dir##*/}
   grep -Fqx "$repo_name|fmt --manifest-path $dir/Cargo.toml --check" "$trace"
@@ -65,7 +71,7 @@ grep -Fq -- '--output-format json' scripts/build-dmg.sh
 grep -Fq 'proc.wait(timeout=15)' scripts/build-dmg.sh
 source scripts/build-dmg.sh
 notary_trace="$(mktemp)"
-trap 'rm -f "$trace" "$notary_trace"' EXIT
+trap 'rm -f "$trace" "$pnpm_trace" "$notary_trace"' EXIT
 xcrun() {
   printf '%s\n' "$*" >> "$notary_trace"
   if [[ "$1" == notarytool && "$2" == submit ]]; then

@@ -1019,18 +1019,6 @@ impl StreamBroker {
         ))
     }
 
-    /// 录制侧反馈线路质量，供后续选线参考（M3 起在 UI 上展示）。
-    #[allow(dead_code)] // M2 线路质量统计接入口
-    pub fn report_line(&self, room: &RoomRef, line: &str, ttfb: Option<Duration>) {
-        tracing::debug!(
-            platform = room.platform,
-            room = %room.room_key,
-            line,
-            ttfb = ?ttfb,
-            "线路反馈"
-        );
-    }
-
     /// 只看播侧重连时用：只丢播放地址与房间信息，保留失败计数。
     ///
     /// 用 invalidate 会把共享的失败退避也清掉：看视频断一次线，录制侧的

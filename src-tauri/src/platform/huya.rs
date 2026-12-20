@@ -52,10 +52,6 @@ impl PlatformAdapter for HuyaAdapter {
         "huya"
     }
 
-    fn display_name(&self) -> &'static str {
-        "虎牙"
-    }
-
     fn matches(&self, url: &Url) -> bool {
         url.host_str()
             .map(|host| host == "huya.com" || host.ends_with(".huya.com"))

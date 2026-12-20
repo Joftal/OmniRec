@@ -210,5 +210,3 @@ export function HoldToConfirm({ label, confirmedLabel = "Done", holdHint, locale
     <span className={styles.srOnly} role="status">{done ? confirmedLabel : ""}</span>
   </>;
 }
-
-export default HoldToConfirm;

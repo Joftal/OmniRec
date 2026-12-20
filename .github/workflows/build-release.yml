@@ -140,10 +140,7 @@ jobs:
           pnpm check:docs
           pnpm check:i18n
           pnpm check:design:strict
-          node --test scripts/ci/release-regression.test.mjs scripts/watch-layout.test.mjs scripts/ui-regression.test.mjs
-          if [[ "${RUNNER_OS:-}" != "Windows" ]]; then
-            bash scripts/ci/review-shell.test.sh
-          fi
+          pnpm test
 
       - name: Test Rust core
         shell: bash

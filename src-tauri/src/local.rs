@@ -537,12 +537,6 @@ impl LocalPlayer {
         }
     }
 
-    /// 只停指定的一条（媒体库删某条录像时用，不能牵连其它正在放的）。
-    #[allow(dead_code)]
-    pub async fn stop_session(&self, session_id: &str) {
-        self.stop(session_id).await;
-    }
-
     /// 停止同一场录制（group）的所有本地回放；分割片段的回放共用一场媒体读锁。
     pub async fn stop_group(&self, group_id: &str) {
         let _shutdown = self.shutdown_gate.read().await;
@@ -621,7 +615,7 @@ impl LocalPlayer {
 }
 
 /// 左闭右开的窗口判定。
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn contains(start_ms: i64, window_ms: i64, position_ms: i64) -> bool {
     position_ms >= start_ms && position_ms < start_ms + window_ms
 }

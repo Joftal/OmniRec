@@ -45,7 +45,6 @@ import type { PlatformHealth } from "./bindings/PlatformHealth";
 import type { RunRoom } from "./bindings/RunRoom";
 import type { RunView } from "./bindings/RunView";
 import type { StageView } from "./bindings/StageView";
-import type { TaskBoard } from "./bindings/TaskBoard";
 import type { TaskCenter } from "./bindings/TaskCenter";
 import type { TaskEvent } from "./bindings/TaskEvent";
 import type { TaskEventHit } from "./bindings/TaskEventHit";
@@ -60,13 +59,11 @@ import type { TrashInfo } from "./bindings/TrashInfo";
 import type { UpdateCheckResult } from "./bindings/UpdateCheckResult";
 import type { PostResult } from "./bindings/PostResult";
 import type { AppNotice } from "./bindings/AppNotice";
-import type { RecordSession } from "./bindings/RecordSession";
 import type { RecordingInfo } from "./bindings/RecordingInfo";
 import type { SessionSummary } from "./bindings/SessionSummary";
 import type { MonitorStatus } from "./bindings/MonitorStatus";
 import type { RecordingUsage } from "./bindings/RecordingUsage";
 import type { RoomView } from "./bindings/RoomView";
-import type { StreamDescriptor } from "./bindings/StreamDescriptor";
 import type { StreamOptions } from "./bindings/StreamOptions";
 import type { ViewSlotInfo } from "./bindings/ViewSlotInfo";
 import type { ProxyDraft } from "./bindings/ProxyDraft";
@@ -109,7 +106,6 @@ export type {
   PostProgress,
   PostResult,
   QualityInfo,
-  TaskBoard,
   TaskCenter,
   TaskEvent,
   TaskEventHit,
@@ -127,14 +123,12 @@ export type {
   Incident,
   TrashInfo,
   AppNotice,
-  RecordSession,
   RecordingInfo,
   RoomView,
   SessionSummary,
   MonitorStatus,
   RecordingUsage,
   Settings,
-  StreamDescriptor,
   StreamOptions,
   ChangelogNote,
   ReleaseEntry,
@@ -161,11 +155,6 @@ export async function appOpenDataDir(): Promise<void> {
 
 export async function appCheckUpdate(): Promise<UpdateCheckResult> {
   return invoke<UpdateCheckResult>("app_check_update");
-}
-
-// M0 演示流：本机 ffmpeg 生成 HLS，经本地 HTTP 服务交给 hls.js。
-export async function openDemoStream(): Promise<StreamDescriptor> {
-  return invoke<StreamDescriptor>("demo_stream");
 }
 
 export { describeError } from "./describeError";
@@ -325,11 +314,6 @@ export async function roomSetQuality(id: string, patch: RoomQualityPatch): Promi
   return invoke("room_set_quality", args);
 }
 
-/** 列出当前可用线路（需要触网解析，展开选择器时才调）。 */
-export async function roomLines(id: string, qn?: number): Promise<LineInfo[]> {
-  return invoke<LineInfo[]>("room_lines", { id, qn: qn ?? null });
-}
-
 /**
  * 当前房间的画质与线路能力：平台真实档位 + 线路，菜单直接渲染。
  * recording=true 时按录制设置解析；录制跟随全局（房间 recordQn=0）应省略 qn，让后端使用当前全局目标。
@@ -357,10 +341,6 @@ export async function recordStart(id: string): Promise<void> {
 
 export async function recordStop(id: string): Promise<void> {
   return invoke("record_stop", { id });
-}
-
-export async function sessionsList(roomId?: string, limit = 50, offset = 0): Promise<RecordSession[]> {
-  return invoke<RecordSession[]>("sessions_list", { roomId, limit, offset });
 }
 
 export async function sessionSummary(roomId: string): Promise<SessionSummary> {
@@ -415,10 +395,6 @@ export async function finalizeRetry(sessionId: string): Promise<void> {
 /** 取消一条排队/执行中的后处理，返回命中的任务数。 */
 export async function postCancel(sessionId: string): Promise<number> {
   return invoke<number>("post_cancel", { sessionId });
-}
-
-export async function roomMergeSessions(roomId: string, token?: string): Promise<PostResult> {
-  return invoke<PostResult>("room_merge_sessions", { roomId, token });
 }
 
 /// 合并选中的多段录像（后端按开录时间排序，跨房间也可以）。
@@ -821,15 +797,10 @@ export async function mediaDeleteSource(sessionId: string): Promise<void> {
   return invoke("media_delete_source", { sessionId });
 }
 
-export async function mediaDelete(sessionId: string, deleteFile: boolean): Promise<void> {
-  return invoke("media_delete", { sessionId, deleteFile });
-}
-
 /** 删除一整场直播的所有片段，返回删掉的片段数。 */
 export async function mediaDeleteGroup(groupId: string, deleteFile: boolean): Promise<number> {
   return invoke<number>("media_delete_group", { groupId, deleteFile });
 }
-
 
 /** 当前平台的回收站能力与位置。 */
 export async function trashInfo(): Promise<TrashInfo> {
@@ -945,11 +916,6 @@ export function onWindowVisibility(handler: (visible: boolean) => void): Promise
 /** 还没结束的录制与后处理任务。 */
 export async function activeTasks(): Promise<ActiveTask[]> {
   return invoke<ActiveTask[]>("active_tasks");
-}
-
-/** 任务中心：运行中 + 历史任务。 */
-export async function taskBoard(limit = 100): Promise<TaskBoard> {
-  return invoke<TaskBoard>("task_board", { limit });
 }
 
 /// 任务中心全链路快照：Run、平台态势、异常与最近完成。

@@ -120,7 +120,7 @@ pub const MIN_BACKOFF_CAP: u32 = 60;
 pub const MAX_BACKOFF_CAP: u32 = 3_600;
 
 /// 首次启动的默认值（生产路径用 load；测试构造完整设置时用）。
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn defaults() -> Settings {
     let mut settings = base_defaults();
     settings.media_root = default_media_root().display().to_string();

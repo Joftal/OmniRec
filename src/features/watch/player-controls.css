@@ -59,27 +59,6 @@
   background: #fff;
 }
 
-.hv-range__ticks {
-  position: absolute;
-  right: 1px;
-  bottom: 5px;
-  left: 1px;
-  display: flex;
-  height: 4px;
-  align-items: center;
-  justify-content: space-between;
-  pointer-events: none;
-}
-.hv-range__ticks span {
-  width: 2px;
-  height: 2px;
-  border-radius: 50%;
-  background: color-mix(in oklab, var(--c-ink) 35%, transparent);
-}
-.hv-range__ticks span:nth-child(3) {
-  background: transparent;
-}
-
 .hv-volume {
   position: relative;
   width: 12px;

@@ -6,7 +6,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use omnirec_ipc::{ActiveTask, TaskBoard, TaskEvent, TaskRecord};
+#[cfg(test)]
+use omnirec_ipc::TaskBoard;
+use omnirec_ipc::{ActiveTask, TaskEvent, TaskRecord};
 
 use crate::db::Db;
 
@@ -390,6 +392,7 @@ impl Jobs {
     }
 
     /// 运行中 + 最近历史。运行中来自内存，历史来自数据库。
+    #[cfg(test)]
     pub fn board(&self, history: usize) -> TaskBoard {
         let mut running = self.running_records();
         let mut history = self

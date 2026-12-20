@@ -40,5 +40,3 @@ export function SelectMenu({ value, options, onChange, placeholder, icon, ariaLa
     />
   );
 }
-
-export default SelectMenu;

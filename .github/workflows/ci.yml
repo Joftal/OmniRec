@@ -78,10 +78,7 @@ jobs:
           pnpm check:i18n
           pnpm check:design:strict
           pnpm build
-          node --test scripts/ci/release-regression.test.mjs scripts/watch-layout.test.mjs scripts/ui-regression.test.mjs scripts/proxy-*.test.mjs
-          if [[ "${RUNNER_OS:-}" != "Windows" ]]; then
-            bash scripts/ci/review-shell.test.sh
-          fi
+          pnpm test
 
       - name: Check Rust crates
         shell: bash
@@ -95,6 +92,26 @@ jobs:
           cargo fmt --manifest-path installer-win/Cargo.toml --check
           cargo clippy --manifest-path installer-win/Cargo.toml --all-targets --locked -- -D warnings
           cargo test --manifest-path installer-win/Cargo.toml --locked
+
+      - name: Verify Windows FFmpeg recording and graceful stop
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'ffmpeg.zip'
+          $build = 'ffmpeg-9.1-essentials_build'
+          curl.exe --fail --location --retry 3 --silent --show-error "https://github.com/GyanD/codexffmpeg/releases/download/9.1/$build.zip" -o $zip
+          if ($LASTEXITCODE -ne 0) { throw "FFmpeg download failed" }
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne 'b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd') {
+            throw "FFmpeg archive checksum mismatch"
+          }
+          Expand-Archive -LiteralPath $zip -DestinationPath $env:RUNNER_TEMP
+          $env:Path = "$env:RUNNER_TEMP\$build\bin;$env:Path"
+          ffmpeg -version
+          $result = cargo test --manifest-path src-tauri/Cargo.toml --locked --lib -- --ignored --exact `
+            recorder::recovery_tests::ffmpeg_private_segments_keep_audio_and_video_through_the_recording_command `
+            recorder::recovery_tests::windows_recording_stop_flushes_the_live_segment_before_strict_decoding
+          $result
+          if ($LASTEXITCODE -ne 0 -or !($result -match '2 passed; 0 failed')) { throw "Windows recording tests failed or skipped" }
 
   audit:
     name: Dependency audit
@@ -138,7 +155,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for dir in src-tauri src-tauri/installer-win; do
+          for dir in src-tauri src-tauri/ipc-types src-tauri/installer-win; do
             for target_os in macos windows; do
               echo "cargo audit: $dir (--target-os $target_os)"
               (cd "$dir" && cargo audit --target-os "$target_os")

@@ -307,8 +307,6 @@ impl PlatformError {
 #[async_trait]
 pub trait PlatformAdapter: Send + Sync {
     fn id(&self) -> PlatformId;
-    #[allow(dead_code)]
-    fn display_name(&self) -> &'static str;
     /// 域名/URL 是否属于本平台
     fn matches(&self, url: &Url) -> bool;
     /// 纯本地解析：观众可零网络把房间加进列表

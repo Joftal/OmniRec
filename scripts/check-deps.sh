@@ -16,7 +16,7 @@ usage() {
   --release   额外构建 macOS .app 与 DMG
   -h, --help  显示本帮助
 
-默认检查：冻结安装、前端 i18n/docs/build、Rust fmt/clippy/test。
+默认检查：冻结安装、前端 i18n/docs/build/pnpm test（含无用代码静态检查与 shell 回归）、Rust fmt/clippy/test。
 EOF
 }
 
@@ -46,7 +46,7 @@ pnpm check:i18n
 pnpm check:docs
 pnpm check:design:strict
 pnpm build
-node --test scripts/ci/release-regression.test.mjs scripts/watch-layout.test.mjs scripts/ui-regression.test.mjs scripts/proxy-*.test.mjs
+pnpm test
 
 for manifest in src-tauri/Cargo.toml src-tauri/ipc-types/Cargo.toml src-tauri/installer-win/Cargo.toml; do
   step "Rust $manifest"

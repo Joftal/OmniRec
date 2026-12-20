@@ -187,6 +187,7 @@ pub fn localize_task_message(message: &mut Option<String>) {
 
 /// A read-side projection for legacy burn callers. All task types share the
 /// same localization rules now; keep the entry point for existing callers.
+#[cfg(test)]
 pub fn localize_burn_message(_kind: &str, message: &mut Option<String>) {
     localize_task_message(message);
 }

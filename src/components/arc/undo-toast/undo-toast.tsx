@@ -147,5 +147,3 @@ export function UndoToast({
     </AnimatePresence>
   );
 }
-
-export default UndoToast;

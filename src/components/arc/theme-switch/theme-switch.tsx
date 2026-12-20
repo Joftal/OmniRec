@@ -80,5 +80,3 @@ export function ThemeSwitch({ theme, variant = "reveal", onThemeChange, label, i
     </Button>
   );
 }
-
-export default ThemeSwitch;

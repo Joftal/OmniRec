@@ -488,5 +488,3 @@ export function ToastStack({ label = "Notifications", position = "bottom-right",
     </ol>
   </section>;
 }
-
-export default ToastStack;

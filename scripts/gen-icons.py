@@ -28,13 +28,14 @@ def build_icns():
 def main():
     build_icns()
 
-    for favicon in (ICONS / "web_favicon").iterdir():
-        if favicon.suffix in {".png", ".ico"}:
-            copyfile(favicon, PUBLIC / favicon.name)
-
-    # Keep the existing Vite public URLs on the same icon suite.
-    copyfile(ICONS / "app_icon/png/omnirec-app-icon-64x64.png", PUBLIC / "favicon.png")
-    copyfile(ICONS / "web_favicon/android-chrome-512x512.png", PUBLIC / "icon.png")
+    # index.html only references these four web favicon files.
+    for name in (
+        "favicon.ico",
+        "favicon-16x16.png",
+        "favicon-32x32.png",
+        "apple-touch-icon.png",
+    ):
+        copyfile(ICONS / "web_favicon" / name, PUBLIC / name)
 
 
 if __name__ == "__main__":

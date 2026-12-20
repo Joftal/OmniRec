@@ -174,9 +174,6 @@ body {
   transition: background-color 200ms var(--ease-spring), color 200ms var(--ease-spring);
 }
 
-.drag-region { -webkit-app-region: drag; }
-.no-drag { -webkit-app-region: no-drag; }
-
 .card {
   background: var(--c-surface);
   border: 1px solid var(--c-line);
@@ -213,43 +210,11 @@ body {
   border-color: color-mix(in oklab, var(--brand-dark, var(--brand)) 32%, var(--c-line));
   color: var(--brand-dark, var(--brand));
 }
-.account-brand-bar {
-  background: var(--brand);
-}
-[data-theme="dark"] .account-brand-bar {
-  background: var(--brand-dark, var(--brand));
-}
 .platform-tile:hover {
   border-color: color-mix(in oklab, var(--brand) 42%, var(--c-line-strong));
 }
 [data-theme="dark"] .platform-tile:hover {
   border-color: color-mix(in oklab, var(--brand-dark, var(--brand)) 42%, var(--c-line-strong));
-}
-
-/* 播放器浮层统一玻璃材质：半透明主题面 + 背景模糊 + 细高光/描边，浅/深色主题自适应。 */
-.player-glass {
-  background: color-mix(in oklab, var(--c-surface) 62%, transparent);
-  border: 1px solid color-mix(in oklab, var(--c-line) 55%, transparent);
-  backdrop-filter: blur(22px) saturate(1.45);
-  -webkit-backdrop-filter: blur(22px) saturate(1.45);
-  box-shadow:
-    0 22px 60px -24px color-mix(in oklab, var(--c-ink) 45%, transparent),
-    inset 0 1px 0 color-mix(in oklab, #fff 48%, transparent),
-    0 0 0 1px color-mix(in oklab, #fff 8%, transparent);
-}
-:root[data-theme="dark"] .player-glass {
-  border-color: color-mix(in oklab, #fff 13%, transparent);
-  box-shadow:
-    0 22px 60px -24px rgba(0, 0, 0, 0.85),
-    inset 0 1px 0 rgba(255, 255, 255, 0.1),
-    0 0 0 1px rgba(255, 255, 255, 0.04);
-}
-@media (prefers-reduced-transparency: reduce) {
-  .player-glass {
-    background: var(--c-surface);
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
-  }
 }
 
 .focus-ring:focus-visible {

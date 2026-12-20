@@ -12,7 +12,8 @@ export default defineConfig({
   build: {
     target: "safari15",
     sourcemap: false,
-    // hls.js 单库约 540 kB 且已按需懒加载，阈值留足单库余量，业务主包仍保持在 300 kB 以下。
+    // hls.js 单库约 540 kB 且按需懒加载；任务、房间录像与设置页同样按需拆包，
+    // 首包保持在 600 kB 阈值以下，阈值不放宽。
     chunkSizeWarningLimit: 600,
     rolldownOptions: {
       output: {

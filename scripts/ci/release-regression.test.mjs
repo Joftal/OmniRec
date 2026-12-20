@@ -4,6 +4,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import { parseReleaseNotes } from "./generate-changelog-site.mjs";
 import { reconcileLabels } from "./issue-labels.mjs";
@@ -14,7 +15,13 @@ function generate(t, releases) {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const input = join(dir, "input.json");
   writeFileSync(input, JSON.stringify(releases));
-  execFileSync(process.execPath, ["scripts/ci/generate-changelog-site.mjs", "--input", input, "--out", dir]);
+  execFileSync(process.execPath, [
+    fileURLToPath(new URL("./generate-changelog-site.mjs", import.meta.url)),
+    "--input",
+    input,
+    "--out",
+    dir,
+  ]);
   const read = name => readFileSync(join(dir, name), "utf8");
   const elements = new Map();
   const document = {
@@ -239,7 +246,10 @@ test("check-docs skips fenced code blocks for tables, links and docs references"
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   mkdirSync(join(dir, "scripts"));
   mkdirSync(join(dir, "docs"));
-  copyFileSync("scripts/check-docs.mjs", join(dir, "scripts/check-docs.mjs"));
+  copyFileSync(
+    fileURLToPath(new URL("../check-docs.mjs", import.meta.url)),
+    join(dir, "scripts/check-docs.mjs"),
+  );
   writeFileSync(
     join(dir, "README.md"),
     ["# Fixture", "", "[Guide](docs/guide.md)", "", "```md", "[fake](docs/missing-example.md)", "```", ""].join("\n"),
