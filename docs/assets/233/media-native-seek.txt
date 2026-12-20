@@ -1,4 +1,0 @@
-995842c | Player.tsx source sha256=7bddb1c1c73b8fd21cfc4b37454f5f3fa75a52dca9e48ddf7c131d13fb99b5f7
-Windows Node v24.18.0 | Native HLS branch of original effect, controlled seekable range, media event target and watchdog clock. No Apple WebView.
-PLAY-005 simulated native seekable 2s->17s; waits and starts exactly once at 17s, floor=17; cleanup left zero timers; native macOS still pending
-PLAY-005 simulated native target unavailable for 8s; starts once at actual 3s, floor=3; cleanup left zero timers; native macOS still pending

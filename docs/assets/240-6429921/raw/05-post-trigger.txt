@@ -1,1 +1,0 @@
-macqa_block_post|CREATE TRIGGER macqa_block_post BEFORE UPDATE OF file_path ON record_session WHEN OLD.id='post-main' AND NEW.file_path LIKE '%.mp4' BEGIN SELECT RAISE(ABORT,'macqa'); END

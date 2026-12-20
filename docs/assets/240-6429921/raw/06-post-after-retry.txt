@@ -1,9 +1,0 @@
-== db after retry ==
-post-main|finished|done|/private/var/folders/0g/ts3ggjj159s53c2mt4wfxfvm0000gn/T/opencode/omnirec-mac-retest.240/media/POST-25.mp4|/private/var/folders/0g/ts3ggjj159s53c2mt4wfxfvm0000gn/T/opencode/omnirec-mac-retest.240/media/POST-25.flv|0|
-0
-1
-== files after retry ==
-/private/var/folders/0g/ts3ggjj159s53c2mt4wfxfvm0000gn/T/opencode/omnirec-mac-retest.240/media/POST-25.mp4
-9426a4b047b9c748b631f916d7d5cf7cba4f800d661d915edbe977f7109573a7  /private/var/folders/0g/ts3ggjj159s53c2mt4wfxfvm0000gn/T/opencode/omnirec-mac-retest.240/media/POST-25.mp4
-== flv reserve ==
-bae7055e59259b6ce39f69ae8859d6554941c9d7ba3a385185cf957aa98776eb  /private/var/folders/0g/ts3ggjj159s53c2mt4wfxfvm0000gn/T/opencode/omnirec-mac-retest.240/media/source-reserve/POST-25.flv

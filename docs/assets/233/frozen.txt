@@ -1,8 +1,0 @@
-[WARN] The store at U:\.pnpm-store\v11 is not used because packages cannot be hard linked from it into this project. Using the store at C:\.pnpm-store\v11 instead. Set storeDir to choose the store.
-✓ Lockfile passes supply-chain policies (verified 9d ago)
-Lockfile is up to date, resolution step is skipped
-Error: ERR_PNPM_NO_OFFLINE_TARBALL
-
-  × installing dependencies
-  ╰─▶ Failed to fetch tarball for undici-types@7.24.6 from https://registry.npmjs.org/undici-types/-/undici-types-7.24.6.tgz in offline mode: snapshot not present in local store
-  help: Drop `--offline` (or `offline=true` in pnpm-workspace.yaml) or run an online install first to populate the store.

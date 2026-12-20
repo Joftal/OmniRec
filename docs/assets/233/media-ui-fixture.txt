@@ -1,8 +1,0 @@
-release=995842c3d7fce3f04b4aa5f855438ac46cfc7b19 scope=frontend product module with in-memory IPC/DOM substitutes, no native WebView
-source src/lib/danmakuPrefs.ts sha256=e22559cd7bc7757fca11c2caef3460294affb9a97fbb008613db65c7042289a5
-DAN-011/012 PASS old cache, empty DB defaults, coalesced saves, error rollback, retry, ephemeral override/reset; backend=simulated
-source src/features/watch/replayEmote.ts sha256=11b052cb929a5b2014ae9b1b0838bc2084cd3118284f7d752f63a8b131852ca6
-DAN-016/017,CR-006 PASS clock at 0/40/120/pause/seek/180/359/360/999, sampled frames=[[0,0],[10,0],[0,20],[0,20],[10,0],[0,0],[0,20],[0,20],[0,20]]; concurrent IPC=3; length limit, shared key, after dispose no redraw
-source src/features/watch/playerStats.ts sha256=5ddfcf245fa857435b8ed4d840e391df42de4e0efa169f229a05f79237536507
-source src/features/watch/Player.tsx sha256=7bddb1c1c73b8fd21cfc4b37454f5f3fa75a52dca9e48ddf7c131d13fb99b5f7
-PLAY-010 comparison: explicit false disables and known method works; both API properties absent: supported=true click throws=TypeError: video.requestPictureInPicture is not a function; pure feature-capability fixture, affected native builds unidentified

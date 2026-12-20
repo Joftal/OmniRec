@@ -1,5 +1,0 @@
--rw-r--r--@ 1 joftal  staff  0 Dec  6 11:54 /private/var/folders/0g/ts3ggjj159s53c2mt4wfxfvm0000gn/T/opencode/omnirec-mac-retest.240/media/哔哩哔哩/macqa-live/哔哩哔哩-macqa-live-MACQA 录制测试-2026-12-06_11-54-29.flv
--rw-r--r--@ 1 joftal  staff  0 Dec  6 11:54 /private/var/folders/0g/ts3ggjj159s53c2mt4wfxfvm0000gn/T/opencode/omnirec-mac-retest.240/media/哔哩哔哩/macqa-live/哔哩哔哩-macqa-live-MACQA 录制测试-2026-12-06_11-54-29.jsonl
--rw-r--r--@ 1 joftal  staff  219 Dec  6 11:54 /private/var/folders/0g/ts3ggjj159s53c2mt4wfxfvm0000gn/T/opencode/omnirec-mac-retest.240/media/哔哩哔哩/macqa-live/哔哩哔哩-macqa-live-MACQA 录制测试-2026-12-06_11-54-29.danmaku.profile.json
--rw-r--r--@ 1 joftal  staff  6029312 Dec  6 11:54 /private/var/folders/0g/ts3ggjj159s53c2mt4wfxfvm0000gn/T/opencode/omnirec-mac-retest.240/media/哔哩哔哩/macqa-live/哔哩哔哩-macqa-live-MACQA 录制测试-2026-12-06_11-54-29.part0000.omnirec-ts
--rw-------@ 1 joftal  staff  4 Dec  6 11:54 /private/var/folders/0g/ts3ggjj159s53c2mt4wfxfvm0000gn/T/opencode/omnirec-mac-retest.240/media/哔哩哔哩/macqa-live/哔哩哔哩-macqa-live-MACQA 录制测试-2026-12-06_11-54-29.ffmpeg.pid

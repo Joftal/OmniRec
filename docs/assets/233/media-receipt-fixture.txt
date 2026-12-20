@@ -1,6 +1,0 @@
-release=995842c3d7fce3f04b4aa5f855438ac46cfc7b19
-scope=actual burn match guard and merge final destination guard extracted into a standalone reader; no real DB operation
-fixture=%TEMP%\omnirec-233-receipt-1bsitjy5
-mbox_expected sha256=095b7616e308fa9626e7cea563abfe71f5ab83a5da48966f3aa6f028e1935f3f bytes=1880
-replacement sha256=96f0492cc5fdcfb34b7112da704170a7f558e2f84e6329298e735c7c6a3a0a15 bytes=1880 mtime_delta_ms=1000 ffprobe_exit=1
-burn_receipt_accepts=true merge_receipt_accepts=true

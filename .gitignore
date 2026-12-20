@@ -67,3 +67,8 @@ Thumbs.db
 
 # 设计稿用的临时封面图（产物图在 docs/assets/design）
 public/__design/
+
+# 本地协作文件与内部设计、测试资料（保留在本地，不上传到 GitHub）
+AGENTS.md
+GEMINI.md
+docs/

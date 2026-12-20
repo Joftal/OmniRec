@@ -1,3 +1,0 @@
-0a5b27aed491e2fa435fbac922f55ac5826ad25f8a0a333f4422dd59fe02c85f  /Users/joftal/Library/Application Support/com.omnirec.desktop/omnirec.db
-30b17c29e41a3914e44e424ed39465c886df401d3d68da41e6ed7a81b6091439  /private/var/folders/0g/ts3ggjj159s53c2mt4wfxfvm0000gn/T/opencode/omnirec-mac-retest.240/backup/omnirec-default-before-240.db
-ok

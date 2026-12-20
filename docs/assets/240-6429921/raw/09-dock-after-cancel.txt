@@ -1,3 +1,0 @@
-== after dock cancel ==
-6ac9261e-227f-48cd-94b1-64961527c719|recording
--rw-r--r--@ 1 joftal  staff  51904512 Dec  6 11:57 /private/var/folders/0g/ts3ggjj159s53c2mt4wfxfvm0000gn/T/opencode/omnirec-mac-retest.240/media/哔哩哔哩/macqa-live/哔哩哔哩-macqa-live-MACQA 录制测试-2026-12-06_11-54-29.part0000.omnirec-ts

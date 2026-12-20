@@ -1,3 +1,0 @@
-Candidate Player.tsx original HLS handlers with controlled error emitter, video clock and timer. No real browser/network in this controlled-order fixture.
-{"mode":"vod","fatalSequence":{"start":2,"recover":1,"reload":0,"clear":1,"destroy":1},"reported":["fourth"],"stalledAtBudget2":["stalled"],"oneReloadAtBudget0":1,"afterTwoStalls":5}
-{"mode":"live","fatalSequence":{"start":2,"recover":1,"reload":0,"clear":1,"destroy":1},"reported":["fourth"],"stalledAtBudget2":["stalled"],"oneReloadAtBudget0":1,"afterTwoStalls":20}

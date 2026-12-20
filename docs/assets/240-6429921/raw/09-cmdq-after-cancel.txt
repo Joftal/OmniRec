@@ -1,9 +1,0 @@
-== after cancel ==
-  PID ELAPSED COMM
- 5792   05:50 /private/var/folders/0g/ts3ggjj159s53c2mt4wfxfvm0000gn/T/opencode/omnirec-mac-retest.240/install/OmniRec.app/Contents/MacOS/omnirec
-6ac9261e-227f-48cd-94b1-64961527c719|recording|/private/var/folders/0g/ts3ggjj159s53c2mt4wfxfvm0000gn/T/opencode/omnirec-mac-retest.240/media/哔哩哔哩/macqa-live/哔哩哔哩-macqa-live-MACQA 录制测试-2026-12-06_11-54-29.flv
--rw-r--r--@ 1 joftal  staff  9699328 Dec  6 11:54 /private/var/folders/0g/ts3ggjj159s53c2mt4wfxfvm0000gn/T/opencode/omnirec-mac-retest.240/media/哔哩哔哩/macqa-live/哔哩哔哩-macqa-live-MACQA 录制测试-2026-12-06_11-54-29.part0000.omnirec-ts
-6279 /opt/homebrew/bin/ffmpeg -nostdin -hide_banner -loglevel warning -y -rw_timeout 30000000 -headers Origin: https://live.bilibili.com
-Referer: https://live.bilibili.com/
-User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36
- -i <redacted-stream-url> -map 0:V:0? -map 0:a:0? -c copy -f segment -segment_time 300 -segment_format mpegts -reset_timestamps 1 /private/var/folders/0g/ts3ggjj159s53c2mt4wfxfvm0000gn/T/opencode/omnirec-mac-retest.240/media/哔哩哔哩/macqa-live/哔哩哔哩-macqa-live-MACQA 录制测试-2026-12-06_11-54-29.part%04d.omnirec-ts

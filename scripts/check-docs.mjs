@@ -6,11 +6,20 @@ import { dirname, join, resolve } from "node:path";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const docsDir = join(root, "docs");
+// 内部设计资料可以保留在开发者本地，但不随公开仓库分发。
+// 本地存在且未被 .gitignore 排除时，继续执行完整文档检查，便于维护内部资料。
+const docsIgnored = existsSync(join(root, ".gitignore")) &&
+  readFileSync(join(root, ".gitignore"), "utf8")
+    .split(/\r?\n/)
+    .some((line) => line.trim() === "docs/");
+const checkLocalDocs = existsSync(docsDir) && !docsIgnored;
 const files = [
   join(root, "README.md"),
-  ...readdirSync(docsDir)
-    .filter((name) => name.endsWith(".md"))
-    .map((name) => join(docsDir, name)),
+  ...(checkLocalDocs
+    ? readdirSync(docsDir)
+        .filter((name) => name.endsWith(".md"))
+        .map((name) => join(docsDir, name))
+    : []),
 ];
 
 let problems = 0;
@@ -98,23 +107,25 @@ for (const file of files) {
     }
   });
 
-  // 反引号里写 docs/xxx.md 时也要求文件存在，避免文档名漂移（跳过围栏代码块）。
-  const codeRefRe = /`(docs\/[^`\s]+\.md)`/g;
-  lines.forEach((line, index) => {
-    if (inFence[index]) return;
-    codeRefRe.lastIndex = 0;
-    let match;
-    while ((match = codeRefRe.exec(line)) !== null) {
-      const path = resolve(root, match[1]);
-      if (!existsSync(path) || !statSync(path).isFile()) {
-        report(file, index + 1, "反引号文档引用不存在: " + match[1]);
+  if (checkLocalDocs) {
+    // 反引号里写 docs/xxx.md 时也要求文件存在，避免文档名漂移（跳过围栏代码块）。
+    const codeRefRe = /`(docs\/[^`\s]+\.md)`/g;
+    lines.forEach((line, index) => {
+      if (inFence[index]) return;
+      codeRefRe.lastIndex = 0;
+      let match;
+      while ((match = codeRefRe.exec(line)) !== null) {
+        const path = resolve(root, match[1]);
+        if (!existsSync(path) || !statSync(path).isFile()) {
+          report(file, index + 1, "反引号文档引用不存在: " + match[1]);
+        }
       }
-    }
-  });
+    });
+  }
 }
 
 // README 必须索引 docs/ 下每一篇 Markdown（围栏代码块里的示例链接不算索引）。
-{
+if (checkLocalDocs) {
   const readme = readFileSync(join(root, "README.md"), "utf8");
   const { mask: inFence } = fenceMask(readme.split("\n"));
   const linked = new Set();
@@ -133,4 +144,6 @@ if (problems) {
   console.log("共 " + problems + " 处问题");
   process.exit(1);
 }
-console.log("docs ok: " + files.length + " files");
+console.log(checkLocalDocs
+  ? "docs ok: " + files.length + " files"
+  : "docs skipped: docs/ is kept as local-only material");

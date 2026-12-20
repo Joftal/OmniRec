@@ -1,7 +1,0 @@
-Candidate updater.rs; only three network endpoints replaced with loopback fixture; default timeout unchanged. No OS or application network settings changed.
-cdn: ['/cdn'] -> ('jsdelivr', '1.2.3', 1), hasUpdate=True, downloadUrl=http://fixture.invalid/release, elapsed=0.02s
-bad: ['/cdn', '/pages'] -> ('gh-pages', '1.2.3', 2), hasUpdate=True, downloadUrl=http://fixture.invalid/release, elapsed=0.02s
-empty: ['/cdn', '/pages'] -> ('gh-pages', '1.2.3', 2), hasUpdate=True, downloadUrl=http://fixture.invalid/release, elapsed=0.00s
-timeout: ['/cdn', '/pages'] -> ('gh-pages', '1.2.3', 2), hasUpdate=True, downloadUrl=http://fixture.invalid/release, elapsed=6.02s
-api: ['/cdn', '/pages', '/api?per_page=100&page=1', '/api?per_page=100&page=2'] -> ('github-api', '2.0.0', 4), hasUpdate=True, downloadUrl=http://fixture.invalid/asset, elapsed=0.02s
-all: ['/cdn', '/pages', '/api?per_page=100&page=1'] -> ('offline', None, 3), hasUpdate=False, downloadUrl=https://github.com/Joftal/OmniRec/releases, elapsed=0.02s

@@ -1,2 +1,0 @@
-framework       : 710
-driver          : 710

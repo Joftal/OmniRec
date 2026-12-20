@@ -1,2 +1,0 @@
-post-main|finished|failed|/private/var/folders/0g/ts3ggjj159s53c2mt4wfxfvm0000gn/T/opencode/omnirec-mac-retest.240/media/POST-25.flv|/private/var/folders/0g/ts3ggjj159s53c2mt4wfxfvm0000gn/T/opencode/omnirec-mac-retest.240/media/POST-25.flv|成品已保存，后处理登记失败：database error: macqa
-post-main|190|{"name":"POST-25.mp4","staged":".POST-25.flv.post-eb4d9598.mp4","beside_source":true,"size":2212253,"sha256":"lCaksEe5x0i2MfkW19XPfLpPgA1mHZFe2+l39xCVc6c=","mode":"convert","action":"Remux"}

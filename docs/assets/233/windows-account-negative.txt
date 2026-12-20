@@ -1,5 +1,0 @@
-虎牙 login dialog remains=True, messages=['Error:操作失败虎牙 Cookie 已失效或未登录', '操作失败']
-哔哩哔哩 login dialog remains=True, messages=['Error:操作失败Cookie 已失效或未登录', '操作失败']
-斗鱼 login dialog remains=True, messages=['Error:操作失败斗鱼 Cookie 已失效或未登录', '操作失败']
-抖音 login dialog remains=True, messages=['Error:操作失败抖音 Cookie 缺少 sessionid，请在抖音网页登录后重新复制完整 Cookie', '操作失败', '抖音 Cookie 缺少 sessionid，请在抖音网页登录后重新复制完整 Cookie']
-After closing test dialogs, candidate account filter shows all 4 / signed in 0 / signed out 4; SQLite credential counts {'credential': 0, 'credential_secret': 0, 'credential_refresh': 0}

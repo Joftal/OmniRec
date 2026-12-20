@@ -1,8 +1,0 @@
-set-version v9.8.7 exit 2 six-file aggregate eb715a07f30687dd
-set-version 09.8.7 exit 2 six-file aggregate eb715a07f30687dd
-set-version 9.8.7-rc.01 exit 2 six-file aggregate eb715a07f30687dd
-set-version 9.8.7 exit 0 six-file aggregate fbc42d07fe896045
-set-version 9.8.7-rc.2 exit 0 six-file aggregate c11eebddfc0f055e
-set-version 9.8.7-rc.2 exit 0 six-file aggregate c11eebddfc0f055e
-registrations 101 documented missing [] frontend literal mentions 99
-12 app events matched in ipc.ts and checklist

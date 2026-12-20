@@ -1,6 +1,0 @@
-   pid 55892(omnirec): [0x0000b50800019e1e] 00:00:00 PreventUserIdleSystemSleep named: "OmniRec is recording or watching"
-   pid 55892(omnirec): [0x0000b50800019e1e] 00:00:01 PreventUserIdleSystemSleep named: "OmniRec is recording or watching"
-   pid 55892(omnirec): [0x0000b50800019e1e] 00:00:02 PreventUserIdleSystemSleep named: "OmniRec is recording or watching"
-   pid 55892(omnirec): [0x0000b50800019e1e] 00:00:03 PreventUserIdleSystemSleep named: "OmniRec is recording or watching"
-   pid 55892(omnirec): [0x0000b50800019e1e] 00:00:04 PreventUserIdleSystemSleep named: "OmniRec is recording or watching"
-   pid 55892(omnirec): [0x0000b50800019e1e] 00:00:05 PreventUserIdleSystemSleep named: "OmniRec is recording or watching"

@@ -1,9 +1,0 @@
-Previously: malformed value invalid-qa233-json{; candidate showed empty watch page and its original invalid string survived leaving the page.
-offline existing room + removed/missing ID UI=[('statictext', '海棠F')] persisted={"version":1,"count":1,"tree":{"kind":"leaf","index":0},"rooms":["qa-room-5"]}
-after leaving persisted={"version":1,"count":1,"tree":{"kind":"leaf","index":0},"rooms":["qa-room-5"]}
-saved empty UI=[('statictext', '还没有正在观看的直播间'), ('statictext', '还没有正在观看的直播间'), ('statictext', '点「添加直播间」粘贴链接，或从右侧直接选择正在直播的房间。每一路独立取流，切换画质不影响录制。')] persisted={"version":1,"count":0,"tree":{"kind":"leaf","index":0},"rooms":[]}
-after empty leave persisted={"version":1,"count":0,"tree":{"kind":"leaf","index":0},"rooms":[]}
-custom four first mount visible slots=['山雨B', '江南C', '琥珀E', '海棠F'] stored input equals expected=True
-after leaving and returning visible slots=['山雨B', '江南C', '琥珀E', '海棠F'] stored input equals expected=True
-cold restart visible slots=['山雨B', '江南C', '琥珀E', '海棠F'] stored input equals expected=True
-Cold restored placeholder bounds {'山雨B': {'height': 17.0, 'width': 33.0, 'x': 1404.0, 'y': 789.0}, '江南C': {'height': 17.0, 'width': 33.0, 'x': 1404.0, 'y': 364.0}, '琥珀E': {'height': 17.0, 'width': 32.0, 'x': 608.0, 'y': 231.0}, '海棠F': {'height': 17.0, 'width': 32.0, 'x': 608.0, 'y': 656.0}}; visible controls [('button', '重新连接'), ('button', '重新连接'), ('button', '重新连接'), ('button', '重新连接')]

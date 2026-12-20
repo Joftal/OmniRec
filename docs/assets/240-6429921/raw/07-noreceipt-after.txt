@@ -1,6 +1,0 @@
-== noreceipt db ==
-post-noreceipt|failed|/private/var/folders/0g/ts3ggjj159s53c2mt4wfxfvm0000gn/T/opencode/omnirec-mac-retest.240/media/POST-25-NORECEIPT.flv|/private/var/folders/0g/ts3ggjj159s53c2mt4wfxfvm0000gn/T/opencode/omnirec-mac-retest.240/media/POST-25-NORECEIPT.flv|模拟后处理失败
-0
-== source missing ==
-absent
-bae7055e59259b6ce39f69ae8859d6554941c9d7ba3a385185cf957aa98776eb  /private/var/folders/0g/ts3ggjj159s53c2mt4wfxfvm0000gn/T/opencode/omnirec-mac-retest.240/source-reserve/NORECEIPT/POST-25-NORECEIPT.flv

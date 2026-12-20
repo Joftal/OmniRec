@@ -1,4 +1,0 @@
-PASS current scanned status renders; two ticks while pending yielded one IPC poll.
-PASS close removed the polling timer; reopening kept the new display after a late scanned status.
-PASS expiry stopped polling and kept the expired display; refresh created one active polling timer.
-RESULT 3/3 passed. Display-only fixtures, no QR confirmation or credential service.

@@ -1,3 +1,0 @@
-2026-12-05 开发 Player Lab，Chromium，现场观察转录。
-MSE player readyState=4，视频 1280×720，连续观测 currentTime 从 0.290 秒到 0.533 秒。
-切换填充得到 object-fit contain → cover。点击弹幕控制后按钮名变为“开启弹幕”；画质选项有 HEVC 能力说明。

@@ -1,8 +1,0 @@
-src-tauri/Cargo.toml fmt exit=0
-src-tauri/Cargo.toml clippy exit=0
-   Compiling omnirec v0.1.0 (U:\OmniRec\src-tauri)
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 25.03s
-src-tauri/installer-win/Cargo.toml fmt exit=0
-src-tauri/installer-win/Cargo.toml clippy exit=0
-   Compiling omnirec-installer v0.1.0 (U:\OmniRec\src-tauri\installer-win)
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.02s

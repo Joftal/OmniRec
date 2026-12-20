@@ -1,9 +1,0 @@
-release=995842c3d7fce3f04b4aa5f855438ac46cfc7b19
-scope=real product publication functions and verbatim update_session_post_file UPDATE in isolated SQLite; orchestration of the two phases via fixture, no IPC/UI
-fixture=%TEMP%\omnirec-233-post-journal-1a1865mb\media
-first registration: fixture write failure
-original=room.flv sha256=0bb92be53fe4e995496c1d7773b1df975c42481f01a93a8661d50dde200f75f2 duration=1.133000
-unregistered_first=room.mp4 sha256=fdf321999ffdac5c7cdf22f027d1a3616b04d2c054cce1da81860114d837820e duration=1.044467
-registered_retry=room.1.mp4 sha256=fdf321999ffdac5c7cdf22f027d1a3616b04d2c054cce1da81860114d837820e duration=1.044467
-DAN-009 real replay_index: inclusive sorted offsets=[10, 12, 15, 15, 20] emote counts=[1, 2, 0, 0, 0]
-after append ordered content=['', 'append', '', 'dup1', 'dup2', 'end'] bytes=155538

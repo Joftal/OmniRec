@@ -1,8 +1,0 @@
-Windows Session 1 / 995842c / 0.1.0
-repository smoke exit=0
-upgrade smoke ok (ownership, rollback, quoted path, retry, preserve data/recording, reinstall, purge-data, moved-dir repair and empty-dir cleanup)
-historical profile and corrupt-upgrade exercise exit=0
-corrupt package rejected; all 9 application/receipt/database/key/media hashes and registered old version unchanged
-0.0.0-fixture.rich -> 0.1.0 same-location upgrade; 6 data/media hashes unchanged, new payload+registry verified
-default uninstall preserved database, key, video, JSONL/ASS and derived MKV; own registration absent
-damaged payload stderr fragment: corrupt gzip stream does not have a matching checksum
