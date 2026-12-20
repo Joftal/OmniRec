@@ -813,6 +813,7 @@
       "detailChecking": "正在确认{{target}}，{{actual}}继续录制。",
       "detailTemporary": "{{target}}暂时没录通，{{actual}}继续录制。",
       "detailDeferred": "稍后再确认{{target}}，{{actual}}继续录制。",
+      "detailUnavailable": "暂未获得可用的{{target}}，{{actual}}继续录制。",
       "detailLag": "{{target}}进度还没赶上{{actual}}，本次未切换。",
       "detailLimit": "{{target}}已试 3 次，暂未录通，{{actual}}继续录制，等下次重连再选画质。",
       "detailUnsafe": "无法确认画面能接上，{{actual}}继续录制，等下次重连再选画质。",

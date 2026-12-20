@@ -49,7 +49,7 @@ mediaDurationMs: number | null,
  */
 restoreStage: string | null,
 /**
- * 最近一次未能恢复的原因：lag | temporary | unsafe | limit | unstable | credential。
+ * 最近一次未能恢复的原因：unavailable | lag | temporary | unsafe | limit | unstable | credential。
  */
 restoreReason: string | null,
 /**

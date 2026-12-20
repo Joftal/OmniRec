@@ -35,6 +35,7 @@ impl RestoreStage {
 /// 对外输出的最近原因（`RecordingInfo.restore_reason`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RestoreReason {
+    Unavailable,
     Lag,
     Temporary,
     Unsafe,
@@ -46,6 +47,7 @@ pub(super) enum RestoreReason {
 impl RestoreReason {
     pub(super) fn as_str(self) -> &'static str {
         match self {
+            Self::Unavailable => "unavailable",
             Self::Lag => "lag",
             Self::Temporary => "temporary",
             Self::Unsafe => "unsafe",

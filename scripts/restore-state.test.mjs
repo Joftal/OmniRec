@@ -170,6 +170,10 @@ test("restore copy matches the zh-CN / en-US product wording with meta only when
   assert.match(retryEn.meta.join(" "), /Attempt 1 of 3/);
   assert.doesNotMatch(retryEn.detail + retryEn.meta.join(" "), CJK);
 
+  const unavailable = render("retrying", "unavailable", 0);
+  assert.match(unavailable.detail, /暂未获得可用的原画，高清继续录制/);
+  assert.deepEqual(unavailable.meta, ["约 10～15 分钟后再查"]);
+  assert.match(render("retrying", "unavailable", 1, "en").detail, /No usable Original stream yet/);
   const lag = render("deferred", "lag", 0);
   assert.match(lag.detail, /原画进度还没赶上高清，本次未切换/);
   assert.deepEqual(lag.meta, ["约 10～15 分钟后再查"]);

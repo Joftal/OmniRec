@@ -13,6 +13,7 @@ export const RESTORE_STAGES = [
 ] as const;
 
 export const RESTORE_REASONS = [
+  "unavailable",
   "lag",
   "temporary",
   "unsafe",
@@ -168,8 +169,11 @@ export function restoreView(info: RestoreInfo | null | undefined): RestoreView |
           detailKey = "monitor.restoreState.detailCredential";
           tone = "warn";
           break;
+        case "unavailable":
         case "lag":
-          detailKey = "monitor.restoreState.detailLag";
+          detailKey = effectiveReason === "lag"
+            ? "monitor.restoreState.detailLag"
+            : "monitor.restoreState.detailUnavailable";
           tone = "info";
           showAttempts = info.attempts > 0;
           showNextCheck = true;

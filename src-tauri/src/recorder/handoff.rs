@@ -1072,7 +1072,9 @@ impl Recorder {
                         }
                     }
                 };
-                if Instant::now() >= deadline {
+                if Instant::now() >= deadline
+                    && !matches!(proof, Err(live_alignment::Failure::Lagging))
+                {
                     break 'run Handoff::Temporary;
                 }
                 let Some(running) = trial.as_mut() else {
@@ -1101,6 +1103,7 @@ impl Recorder {
                         tracing::info!(room_id, "主动画质对齐证据不安全，等自然重连");
                         break 'run Handoff::Deferred;
                     }
+                    Err(live_alignment::Failure::Lagging) => break 'run Handoff::Lagging,
                     Err(live_alignment::Failure::Temporary) => {
                         let remaining = deadline.saturating_duration_since(Instant::now());
                         if remaining.is_zero() {

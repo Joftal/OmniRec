@@ -192,7 +192,7 @@ pub struct RecordingInfo {
     /// 主动恢复阶段：checking | retrying | deferred | paused | restored | checked_once。
     #[serde(default)]
     pub restore_stage: Option<String>,
-    /// 最近一次未能恢复的原因：lag | temporary | unsafe | limit | unstable | credential。
+    /// 最近一次未能恢复的原因：unavailable | lag | temporary | unsafe | limit | unstable | credential。
     #[serde(default)]
     pub restore_reason: Option<String>,
     /// 当前连接已尝试的试录次数（含首次，最多 3 次）。

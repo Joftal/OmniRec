@@ -813,6 +813,7 @@
       "detailChecking": "Checking {{target}}; continuing to record {{actual}}.",
       "detailTemporary": "{{target}} did not connect for now; continuing to record {{actual}}.",
       "detailDeferred": "{{target}} will be checked again later; continuing to record {{actual}}.",
+      "detailUnavailable": "No usable {{target}} stream yet. Recording continues at {{actual}}.",
       "detailLag": "{{target}} has not caught up with {{actual}}; keeping the current recording.",
       "detailLimit": "Tried {{target}} 3 times without success; continuing to record {{actual}} and will retry on the next reconnect.",
       "detailUnsafe": "Could not confirm the picture will connect seamlessly; continuing to record {{actual}} and will retry on the next reconnect.",

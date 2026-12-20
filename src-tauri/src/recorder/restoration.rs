@@ -19,13 +19,14 @@ pub(super) const RESTORE_INTERVAL_SPAN_SECS: u64 = 5 * 60 + 1;
 /// 协调器在完成独立试录、接缝校验与真正交接后返回的结果。
 ///
 /// 本模块绝不主动停止旧流：只有协调器确认能够安全接上并完成交接时才返回
-/// `Switched`；其他结果继续保留当前录像。`Temporary` 仅表示已经真正发起过试录并
+/// `Switched`；其他结果继续保留当前录像。`Temporary` 和 `Lagging` 表示已经真正发起过试录并
 /// 因可重试原因失败；`RetryLater` 表示查询/取流等尚未真正试录，不扣试录次数。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Handoff {
     Switched,
     Deferred,
     RetryLater,
+    Lagging,
     Temporary,
 }
 
@@ -220,6 +221,7 @@ impl Restoration {
         match self.reason {
             Some(
                 RestoreReason::Limit
+                | RestoreReason::Unavailable
                 | RestoreReason::Lag
                 | RestoreReason::Temporary
                 | RestoreReason::Unsafe
@@ -713,7 +715,7 @@ fn pending_settings_change(
     current_target != saved_target || connection_line != saved_line
 }
 
-/// 结算一次主动恢复尝试的结果；`Temporary` 才增加试录失败次数。
+/// 结算一次主动恢复尝试的结果；`Temporary` 和 `Lagging` 才增加试录失败次数。
 fn finish_outcome(
     restore: &mut Restoration,
     outcome: Handoff,
@@ -738,7 +740,10 @@ fn finish_outcome(
         Handoff::RetryLater => {
             if degraded {
                 restore.next_check = Some(now + restore_delay(room_id, restore.pause_epoch));
-                restore.set_stage(Some(RestoreStage::Retrying), Some(RestoreReason::Lag));
+                restore.set_stage(
+                    Some(RestoreStage::Retrying),
+                    Some(RestoreReason::Unavailable),
+                );
             } else {
                 restore.next_check = None;
                 restore.credential_once_checked = true;
@@ -748,7 +753,7 @@ fn finish_outcome(
                 );
             }
         }
-        Handoff::Temporary => {
+        Handoff::Temporary | Handoff::Lagging => {
             restore.attempts = if degraded {
                 restore.attempts.saturating_add(1).min(MAX_TRIAL_FAILURES)
             } else {
@@ -760,7 +765,12 @@ fn finish_outcome(
                     restore.set_stage(Some(RestoreStage::Paused), Some(RestoreReason::Limit));
                 } else {
                     restore.next_check = Some(now + restore_delay(room_id, restore.pause_epoch));
-                    restore.set_stage(Some(RestoreStage::Retrying), Some(RestoreReason::Temporary));
+                    let reason = if outcome == Handoff::Lagging {
+                        RestoreReason::Lag
+                    } else {
+                        RestoreReason::Temporary
+                    };
+                    restore.set_stage(Some(RestoreStage::Retrying), Some(reason));
                 }
             } else {
                 restore.next_check = None;
@@ -1371,7 +1381,10 @@ impl Recorder {
                 {
                     if matches!(
                         outcome,
-                        Handoff::Switched | Handoff::Deferred | Handoff::Temporary
+                        Handoff::Switched
+                            | Handoff::Deferred
+                            | Handoff::Temporary
+                            | Handoff::Lagging
                     ) || trigger == Trigger::Credential
                     {
                         a.restore.credential_pending = None;
@@ -2113,6 +2126,9 @@ mod tests {
         assert!(rescheduled >= now + Duration::from_secs(600));
         assert_eq!(restore.attempts(), 0);
         assert_eq!(restore.stage, Some(RestoreStage::Retrying));
+        assert_eq!(restore.reason, Some(RestoreReason::Unavailable));
+        finish_outcome(&mut restore, Handoff::Lagging, key.clone(), "r1", now, true);
+        assert_eq!(restore.attempts(), 1);
         assert_eq!(restore.reason, Some(RestoreReason::Lag));
         finish_outcome(
             &mut restore,

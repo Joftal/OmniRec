@@ -58,9 +58,10 @@ const SHORT_POLL_MS: u64 = 80;
 
 static WORK_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// 在线验证失败的两类结果：暂时不足/落后/超时，或硬冲突。
+/// 只在音画可对齐、实测领先量不足时报告落后。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Failure {
+    Lagging,
     Temporary,
     Unsafe,
 }
@@ -160,8 +161,12 @@ impl Proof {
 /// 轮询验证旧段（source_path 基名）与试录段（source_path 基名）能否安全衔接。
 /// 只有拿到且最终复查通过的证据才返回 `Ok`；否则在截止前等待后重试。
 pub(super) async fn prove(old: &Path, new: &Path, deadline: Instant) -> Result<Proof, Failure> {
+    let mut timeout = Failure::Temporary;
     loop {
-        if Instant::now() >= deadline || process::shutting_down() || process::probes_stopped() {
+        if Instant::now() >= deadline {
+            return Err(timeout);
+        }
+        if process::shutting_down() || process::probes_stopped() {
             return Err(Failure::Temporary);
         }
         let wait = match attempt(old, new, deadline).await {
@@ -169,18 +174,22 @@ pub(super) async fn prove(old: &Path, new: &Path, deadline: Instant) -> Result<P
                 if proof.still_valid() {
                     return Ok(proof);
                 }
+                timeout = Failure::Temporary;
                 Duration::from_millis(DEFAULT_POLL_MS)
             }
             Err(err) => {
                 if err.kind == Failure::Unsafe {
                     return Err(Failure::Unsafe);
                 }
+                if err.kind == Failure::Lagging {
+                    timeout = Failure::Lagging;
+                }
                 err.wait
             }
         };
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(Failure::Temporary);
+            return Err(timeout);
         }
         tokio::time::sleep(wait.min(remaining)).await;
         if process::shutting_down() || process::probes_stopped() {
@@ -267,7 +276,10 @@ async fn attempt(old_base: &Path, new_base: &Path, deadline: Instant) -> Attempt
     let lead_video = offset_ms + new_latest_video - old_latest_video;
     if lead_audio < MIN_ADVANCE_MS || lead_video < MIN_ADVANCE_MS {
         let deficit = (MIN_ADVANCE_MS - lead_audio.min(lead_video)).max(1);
-        return Err(AttemptError::temp(deficit.clamp(100, 1200) as u64));
+        return Err(AttemptError {
+            kind: Failure::Lagging,
+            wait: Duration::from_millis(deficit.clamp(100, 1200) as u64),
+        });
     }
 
     let Some(baseline_video_pts) = old_win.newest_scan.latest_video_pts else {
