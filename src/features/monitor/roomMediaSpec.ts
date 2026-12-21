@@ -3,6 +3,25 @@ import { safeLineName } from "../recording/recordingReport.ts";
 import { recordingTaskId } from "./liveDuration.ts";
 import { lineChoiceValue } from "./streamChoiceText.ts";
 
+/** 正在录制时，开播与开始录制可能相隔很久。暂停监控后不将旧房态当作当前场次。 */
+export function roomTimeLabel(
+  room: { isLive: boolean; monitorPaused: boolean; startedAt: number | null },
+  recording: { startedAt: number } | null,
+  last: { startedAt: number } | undefined,
+) {
+  const liveStart = room.isLive && !room.monitorPaused ? room.startedAt : null;
+  if (!recording && last) {
+    return { key: "monitor.timeLastStart", seconds: last.startedAt } as const;
+  }
+  if (liveStart && liveStart > 0) {
+    return { key: "monitor.timeLiveStart", seconds: liveStart } as const;
+  }
+  if (recording?.startedAt && recording.startedAt > 0) {
+    return { key: "monitor.timeRecordingStart", seconds: recording.startedAt } as const;
+  }
+  return null;
+}
+
 type RoomSpecFields = {
   lastSessionId: string | null;
   lastSessionStartedAt: number | null;

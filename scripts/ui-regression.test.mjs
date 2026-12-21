@@ -2073,7 +2073,8 @@ test("monitor and task center show frozen media duration, waiting countdown and 
   assert.match(monitor, /function WaitingRemaining\(/);
   assert.match(monitor, /useSecondsLeft\(deadlineMs\)/);
   assert.match(monitor, /monitor\.waitingRemaining/);
-  assert.match(monitor, /recordingWaitKind/);
+  assert.match(monitor, /recordingStatus\(t, view\)/);
+  assert.match(read("../src/features/monitor/roomStatus.ts"), /recordingWaitKind\(recording\)/);
   assert.match(monitor, /toggleRecording\(view\)/);
 
   const tasks = read("../src/features/tasks/TasksPage.tsx");
@@ -2354,8 +2355,9 @@ test("doc 286 exclude-only title rules show the cleanup warning and title split 
   assert.equal((monitor.match(/titleStateText\(view\.titleState\)/g) ?? []).length, 2);
   assert.ok((monitor.match(/t\("monitor\.titleMissing"\)/g) ?? []).length >= 2);
   assert.match(monitor, /error=\{view\.error\}/);
-  assert.match(monitor, /t\("monitor\.statusRecording"\)/);
-  assert.match(monitor, /t\("monitor\.statusIdle"\)/);
+  const status = readFileSync(new URL("../src/features/monitor/roomStatus.ts", import.meta.url), "utf8");
+  assert.match(status, /t\("monitor\.statusRecording"\)/);
+  assert.match(status, /t\("monitor\.statusIdle"\)/);
   assert.match(monitor, /title=\{titleState\.detail\}/);
   assert.match(monitor, /\{titleState\.detail\}/);
   assert.match(monitor, /titleState\.tone === "warn"/);
@@ -2467,7 +2469,7 @@ test("docs 275 §8 monitor separates pending target from live actual and handles
   assert.doesNotMatch(monitor, /activeTargetQuality !== actualQuality/);
 
   // 暂停监控保留当前录像的说明和提示。
-  assert.match(monitor, /monitor\.pausedRecordingHint/);
+  assert.match(read("../src/features/monitor/roomStatus.ts"), /monitor\.pausedRecordingHint/);
   assert.match(monitor, /monitor\.monitorPausedRecording/);
   assert.match(monitor, /toggleMonitor\(view, !room\.monitorPaused\)/);
 

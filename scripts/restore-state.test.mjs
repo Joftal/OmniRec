@@ -295,7 +295,8 @@ test("monitor, task center, and recordings reuse structured restore/overlap stat
   assert.match(monitor, /taskId \?\? recording\.sessionId/);
   // 保留旧画质状态与等待逻辑，恢复状态作为独立结构化提示补充。
   assert.match(monitor, /monitor\.qualityState\.lower/);
-  assert.match(monitor, /recordingWaitKind/);
+  assert.match(monitor, /recordingStatus\(t, view\)/);
+  assert.match(read("../src/features/monitor/roomStatus.ts"), /recordingWaitKind\(recording\)/);
 
   const tasks = read("../src/features/tasks/TasksPage.tsx");
   assert.match(tasks, /useTaskDurationMs\(recording, run\.durationMs\)/);

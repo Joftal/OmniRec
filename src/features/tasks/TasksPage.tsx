@@ -71,6 +71,7 @@ import {
 } from "./mergePresentation";
 import AutoMergeTodos from "./AutoMergeTodos";
 import { createAutoMergeRefresh } from "./autoMergePlan";
+import { recordingWaitKind } from "../recording/recordingWaitKind";
 import { mediaSpecLabel } from "../recording/mediaSpec";
 import { stripQualityMediaSuffix } from "../recording/mediaSpecCore";
 import { formatActualLineLabel } from "../monitor/roomMediaSpec";
@@ -245,20 +246,6 @@ function formatElapsed(seconds: number): string {
   return h > 0
     ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`
     : `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
-}
-
-/** 等待与重连以 deadlineMs 识别；phase=waiting 按原因区分网络等待与等待修复。 */
-function recordingWaitKind(recording: RecordingInfo | null | undefined): "network" | "repair" | null {
-  if (!recording) return null;
-  const reason = recording.waitingReason ?? "";
-  const isRepair = reason === "repair" || reason === "proxy_config" || reason === "proxy_restricted";
-  const isNetwork = reason === "network" || reason === "proxy_unavailable";
-  if (recording.phase === "waiting" || recording.deadlineMs != null) {
-    return isRepair ? "repair" : "network";
-  }
-  if (isRepair) return "repair";
-  if (isNetwork) return "network";
-  return null;
 }
 
 function recordingPhaseLabel(t: TFunction, recording: RecordingInfo): string {

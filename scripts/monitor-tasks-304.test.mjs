@@ -880,7 +880,8 @@ test("304 actual line labels redact internal codes, strip format suffixes, and n
   assert.match(monitor, /formatActualLineLabel\(view\.recording\?\.line, t, lineText\)/);
   assert.match(monitor, /formatActualLineLabel\(recording\?\.line, t, lineText\)/);
   assert.doesNotMatch(monitor, /lineText\((?:view\.)?recording\?\.line\) \|\| t\("monitor\.lineAuto"\)/);
-  assert.match(monitor, /stripQualityMediaSuffix\(view\.recording\.quality\)/);
+  assert.match(monitor, /recordingSpecLines\(resolvedSpec\.spec,.*localizeQuality: qualityText/);
+  assert.match(read("../src/features/recording/mediaSpecCore.ts"), /stripQualityMediaSuffix\(spec\?\.quality\)/);
   assert.match(monitor, /stripQualityMediaSuffix\(recording\?\.quality\)/);
   assert.doesNotMatch(monitor, /activeTargetQuality !== actualQuality/);
 

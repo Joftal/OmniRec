@@ -148,8 +148,8 @@ export function formatMediaSpec(
   translate: MediaSpecTranslate,
   options: MediaSpecFormatOptions = {},
 ): string {
-  const dimensions = formatMediaDimensions(spec?.videoWidth, spec?.videoHeight);
   if (spec?.mediaKind === "merge") {
+    const dimensions = formatMediaDimensions(spec.videoWidth, spec.videoHeight);
     if (!dimensions) return translate("mediaSpec.mergePending");
     return spec.outputMixedDimensions === true
       ? translate("mediaSpec.mergeMixed", { size: dimensions })
@@ -158,13 +158,23 @@ export function formatMediaSpec(
   if (spec?.specsMixed === true) {
     return translate("mediaSpec.mixed");
   }
+  return translate("mediaSpec.pair", recordingSpecLines(spec, translate, options));
+}
+
+/** 分列展示直接使用结构化字段，档名自身也可能含有分隔符。 */
+export function recordingSpecLines(
+  spec: MediaSpecInput | null | undefined,
+  translate: MediaSpecTranslate,
+  options: MediaSpecFormatOptions = {},
+): { quality: string; resolution: string } {
+  const dimensions = formatMediaDimensions(spec?.videoWidth, spec?.videoHeight);
   const cleanedQuality = stripQualityMediaSuffix(spec?.quality);
   const localizeQuality = options.localizeQuality ?? ((value: string) => value);
   const localizedQuality = cleanedQuality
     ? localizeQuality(cleanedQuality).trim() || cleanedQuality
     : null;
-  return translate("mediaSpec.pair", {
+  return {
     quality: localizedQuality ?? translate("mediaSpec.qualityPending"),
     resolution: dimensions ?? translate("mediaSpec.resolutionPending"),
-  });
+  };
 }

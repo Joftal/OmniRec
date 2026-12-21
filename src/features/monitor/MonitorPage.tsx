@@ -5,7 +5,7 @@ import { activateFocusTrap } from "../../lib/focusTrap";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
-import { Button, StatusBadge, Switch, cx } from "../../components/ui/Controls";
+import { Button, Switch, cx } from "../../components/ui/Controls";
 import { Checkbox } from "../../components/arc/checkbox/checkbox";
 import { FloatingButtonGroup } from "../../components/arc/floating-button-group/floating-button-group";
 import { useNotify } from "../../lib/notify";
@@ -88,7 +88,7 @@ import {
 } from "./streamChoiceText";
 import { liveDurationHub, taskDisplayDurationMs } from "./liveDuration";
 import { mediaSpecLabel } from "../recording/mediaSpec";
-import { stripQualityMediaSuffix } from "../recording/mediaSpecCore";
+import { recordingSpecLines, stripQualityMediaSuffix } from "../recording/mediaSpecCore";
 import { formatRecordingReport } from "../recording/recordingReport";
 import { RecordingReportNotice } from "../recording/RecordingReportNotice";
 import { useRecordingReports } from "../recording/useRecordingReports";
@@ -99,8 +99,10 @@ import {
   formatLineOptionLabels,
   monitorReportIdForView,
   resolveRoomMediaSpec,
+  roomTimeLabel,
 } from "./roomMediaSpec";
 import { formatRestore, parseRestoreInfo } from "./restoreState";
+import { liveStatus, recordingStatus, type RoomStatus } from "./roomStatus";
 import { RoomViewSync } from "./roomViewPatch";
 import {
   confirmedRoomTitle,
@@ -121,8 +123,8 @@ const PLATFORM_DOT: Record<string, string> = {
   douyin: "#ff2d6f",
 };
 
-/** 全表只有一套尺寸：行 76、缩略图 120x68；规格列放宽容纳「画质 · 宽 × 高」，不挤压操作列。*/
-const COLUMNS = "120px 58px 80px 58px minmax(0,1fr) 84px 84px 140px 116px 140px";
+// 表头和表格共用列宽，长状态说明可自然折行。
+const STATUS_COLUMNS = { "zh-CN": "68px 96px", "en-US": "58px 132px" };
 // 搜索时把平台中文名与常见别名一起算进去，输入「B站」也能命中。
 const PLATFORM_ALIASES: Record<string, string> = {
   bilibili: "b站 bilibili 哔哩哔哩",
@@ -253,36 +255,28 @@ function LiveDuration({
 /** 等待网络/等待修复共用同一截止时间；倒计时只做本地展示，是否到期由后台决定。 */
 function WaitingRemaining({
   deadlineMs,
-  className,
+  layout,
 }: {
-  deadlineMs: number | null | undefined;
-  className?: string;
+  deadlineMs: number;
+  layout: "row" | "inline";
 }) {
   const { t } = useTranslation();
   const seconds = useSecondsLeft(deadlineMs);
-  if (deadlineMs == null || seconds === null) return null;
+  if (seconds === null) return null;
+  const time = formatCountdown(seconds);
+  if (layout === "row") {
+    return (
+      <div className="flex items-baseline justify-between whitespace-nowrap">
+        <span>{t("monitor.timeWaitRemaining")}</span>
+        <span className="text-warn">{time}</span>
+      </div>
+    );
+  }
   return (
-    <span className={cx("tnum", className)}>
-      {t("monitor.waitingRemaining", { time: formatCountdown(seconds) })}
+    <span className="tnum ml-auto shrink-0 text-caption text-warn">
+      {t("monitor.waitingRemaining", { time })}
     </span>
   );
-}
-
-type WaitKind = "network" | "repair";
-
-function recordingWaitKind(recording: { phase?: string | null; waitingReason?: string | null; deadlineMs?: number | null } | null | undefined): WaitKind | null {
-  if (!recording) return null;
-  const reason = recording.waitingReason ?? "";
-  const isRepair =
-    reason === "repair" || reason === "proxy_config" || reason === "proxy_restricted";
-  const isNetwork = reason === "network" || reason === "proxy_unavailable";
-  // phase=waiting 或存在 deadlineMs（等待与重连中）都表示仍在等待窗口内。
-  if (recording.phase === "waiting" || recording.deadlineMs != null) {
-    return isRepair ? "repair" : "network";
-  }
-  if (isRepair) return "repair";
-  if (isNetwork) return "network";
-  return null;
 }
 
 /** 当前录制占用：独立轮询，避免每秒触发整页/整表重渲染。*/
@@ -678,6 +672,25 @@ function Thumb({
     </div>
   );
 }
+
+const STATUS_TEXT = {
+  live: "text-live",
+  recording: "text-rec",
+  warning: "text-warn",
+  neutral: "text-muted",
+};
+
+function StatusLabel({ status }: { status: RoomStatus }) {
+  return (
+    <span
+      className={cx("min-w-0 wrap-anywhere text-body leading-4.5", STATUS_TEXT[status.tone])}
+      title={status.detail}
+    >
+      {status.label}
+    </span>
+  );
+}
+
 /** 可排序表头：一次升序、再点降序、第三次取消。*/
 function SortHead({
   label,
@@ -735,6 +748,8 @@ export default function MonitorPage({
 }) {
   const { t, i18n } = useTranslation();
   const locale = i18n.resolvedLanguage === "en-US" ? "en-US" : "zh-CN";
+  // 最小窗口先收窄备注与标签，日期和实测分辨率各保留一整行。
+  const columns = `120px ${STATUS_COLUMNS[locale]} 58px minmax(0,1fr) repeat(2,clamp(64px,12vw - 78px,84px)) 144px 192px 140px`;
 
   const [views, setViews] = useState<RoomView[]>([]);
   // 事件回调里要读当前列表，不能依赖闭包里的旧 views。
@@ -1665,21 +1680,6 @@ export default function MonitorPage({
   const platformLabel = platform === "all" ? t("monitor.filterPlatform") : t("platformName." + platform);
   const tagLabel = tag === "all" ? t("monitor.filterTag") : tag;
 
-  const recordingPhaseText = (recording: NonNullable<RoomView["recording"]>) => {
-    const wait = recordingWaitKind(recording);
-    if (wait) return t(wait === "repair" ? "monitor.waitingRepair" : "monitor.waitingNetwork");
-    return t("monitor.phase." + (recording.phase || "recording"), {
-      defaultValue: t("monitor.status.recording"),
-    });
-  };
-  const statusText = (view: RoomView) =>
-    view.recording
-      ? recordingPhaseText(view.recording)
-      : view.room.monitorPaused
-        ? t("monitor.statusPaused")
-        : view.room.isLive
-          ? t("monitor.statusLive")
-          : t("monitor.statusOffline");
   const titleStateText = (value: string | null | undefined) => {
     const info = parseRoomTitleState(value);
     if (!info) return null;
@@ -1785,12 +1785,8 @@ export default function MonitorPage({
     const titleMissing = isLiveTitleMissing(view);
     const pageTitle = displayRoomTitle(view, t("monitor.titleMissing"), room.roomKey);
     const isRecording = Boolean(view.recording);
-    const waitKind = recordingWaitKind(view.recording);
     const titleState = titleStateText(view.titleState);
-    const recordingPhase =
-      view.recording && view.recording.phase !== "recording" && !waitKind
-        ? recordingPhaseText(view.recording)
-        : null;
+    const recordStatus = recordingStatus(t, view);
     const isSelected = selectedId === room.id;
     const isPicked = picked.has(room.id);
     const roomBusy = busyMap[room.id] ?? null;
@@ -1798,24 +1794,23 @@ export default function MonitorPage({
     const watchBusy = roomBusy === "watch";
     const recordBusy = roomBusy === "record";
     const last = lastByRoom.get(room.id);
-    const startedAt = view.recording ? view.recording.startedAt : last?.startedAt;
+    const rowTime = roomTimeLabel(room, view.recording, last);
     // 录制中只看当前正式录制快照，绝不回退或混合 room.lastSession*；
     // 停录后使用最近一场汇总（含 lastSessionSpecsMixed）；从未录制时仅展示目标画质。
     const resolvedSpec = resolveRoomMediaSpec(view);
-    const rowSpecLabel = resolvedSpec.spec ? mediaSpecLabel(resolvedSpec.spec) : null;
-    const cleanedRowQuality = view.recording
-      ? stripQualityMediaSuffix(view.recording.quality)
-      : null;
-    const rowActualQuality = cleanedRowQuality
-      ? (qualityText(cleanedRowQuality) || cleanedRowQuality)
-      : null;
     const rawRowTarget = view.recording
       ? usableQualityName(view.recording.targetQuality)
         ? qualityText(view.recording.targetQuality)
         : qualityLabelForQn(room.platform, room.id, view.recording.targetQn, "record")
       : qualityLabelForQn(room.platform, room.id, room.recordQn, "record");
     const rowTargetQuality = stripQualityMediaSuffix(rawRowTarget) ?? rawRowTarget;
-    const rowSpecDisplay = rowSpecLabel ?? rowTargetQuality;
+    const rowSpec = resolvedSpec.spec && !resolvedSpec.spec.specsMixed
+      ? recordingSpecLines(resolvedSpec.spec, key => t(key), { localizeQuality: qualityText })
+      : null;
+    const rowSpecLabel = rowSpec
+      ? t("mediaSpec.pair", rowSpec)
+      : resolvedSpec.spec ? mediaSpecLabel(resolvedSpec.spec) : null;
+    const rowQuality = rowSpec?.quality ?? rowSpecLabel ?? rowTargetQuality;
     const rowSpecTooltipLabel =
       resolvedSpec.source === "recording" ? t("monitor.actualSpec") : t("monitor.lastSessionSpec");
     const rowSpecTooltipValue = rowSpecLabel ?? t("monitor.notRecordedYet");
@@ -1823,7 +1818,7 @@ export default function MonitorPage({
       parseRestoreInfo(view.recording),
       {
         target: rowTargetQuality,
-        actual: rowActualQuality ?? rowTargetQuality,
+        actual: rowSpec?.quality ?? rowTargetQuality,
         line: formatActualLineLabel(view.recording?.line, t, lineText),
       },
       (key, params) => (params ? t(key, params) : t(key)),
@@ -1832,24 +1827,6 @@ export default function MonitorPage({
       ? [rowRestore.detail, ...rowRestore.meta].join(" ")
       : null;
     const durationMs = last?.durationMs ?? 0;
-    const lastStatus = room.lastSessionStatus;
-    const lastFailed =
-      !isRecording &&
-      (lastStatus === "failed" || lastStatus === "aborted" || lastStatus === "interrupted");
-    const isDiskFailure =
-      room.lastSessionReason === "disk_full" || room.lastSessionReason === "disk_lost";
-    const failureLabel = isDiskFailure
-      ? t("monitor.reason." + room.lastSessionReason)
-      : t("monitor.status." + (lastStatus ?? ""), { defaultValue: lastStatus ?? "" });
-    const failureTitle = [
-      t("monitor.lastResult"),
-      t("monitor.status." + (lastStatus ?? ""), { defaultValue: lastStatus ?? "" }),
-      room.lastSessionReason
-        ? t("monitor.reason." + room.lastSessionReason, { defaultValue: room.lastSessionReason })
-        : null,
-    ]
-      .filter(Boolean)
-      .join(" · ");
     return (
       <div
         key={room.id}
@@ -1859,8 +1836,8 @@ export default function MonitorPage({
         )}
       >
         <div
-          style={{ gridTemplateColumns: COLUMNS, minHeight: ROW_H }}
-          className="grid cursor-default items-center gap-x-3 px-5 text-left"
+          style={{ gridTemplateColumns: columns, minHeight: ROW_H }}
+          className="grid cursor-default items-center gap-x-2 px-5 text-left"
         >
         <div className="relative" style={{ width: THUMB_W, height: THUMB_H }}>
           <Thumb
@@ -1882,64 +1859,28 @@ export default function MonitorPage({
             </div>
           ) : null}
         </div>
-        <span
-          className={cx("truncate text-body", room.isLive && !room.monitorPaused ? "text-ink-soft" : "text-faint")}
-          title={room.monitorPaused && isRecording ? t("monitor.pausedRecordingHint") : undefined}
-        >
-          {room.monitorPaused
-            ? t("monitor.statusPaused")
-            : room.isLive
-              ? t("monitor.statusLive")
-              : t("monitor.statusOffline")}
-        </span>
-        <span className="flex min-w-0 flex-col justify-center gap-0.5">
-          <span
-            className={cx("min-w-0 truncate text-body", isRecording ? "font-medium text-rec" : "text-faint")}
-            title={
-              isRecording
-                ? [
-                    statusText(view),
-                    waitKind ? t(waitKind === "repair" ? "monitor.waitingReasonRepair" : "monitor.waitingReasonNetwork") : null,
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")
-                : lastFailed
-                  ? failureTitle
-                  : undefined
-            }
-          >
-            {isRecording ? (
-              waitKind ? (
-                <StatusBadge tone={waitKind === "repair" ? "warn" : "rec"} size="sm">
-                  {recordingPhaseText(view.recording!)}
-                </StatusBadge>
-              ) : recordingPhase ? (
-                recordingPhase
-              ) : (
-                t("monitor.statusRecording")
-              )
-            ) : lastFailed ? (
-              <span title={failureTitle}>
-                <StatusBadge tone={isDiskFailure ? "warn" : "rec"} size="sm">
-                  {failureLabel}
-                </StatusBadge>
+        <div className="col-span-2 grid items-start gap-x-2" style={{ gridTemplateColumns: STATUS_COLUMNS[locale] }}>
+          <StatusLabel status={liveStatus(t, view)} />
+          <div className="flex min-w-0 flex-col gap-0.5">
+            <StatusLabel status={recordStatus} />
+            {recordStatus.previous ? (
+              <span className="wrap-anywhere text-caption leading-4 text-muted" title={recordStatus.detail}>
+                {recordStatus.previous}
               </span>
-            ) : (
-              t("monitor.statusIdle")
-            )}
-          </span>
-          {titleState ? (
-            <span
-              className={cx(
-                "min-w-0 truncate text-caption leading-4",
-                titleState.tone === "warn" ? "text-warn" : "text-muted",
-              )}
-              title={titleState.detail}
-            >
-              {titleState.short}
-            </span>
-          ) : null}
-        </span>
+            ) : null}
+            {titleState ? (
+              <span
+                className={cx(
+                  "wrap-anywhere text-caption leading-4",
+                  titleState.tone === "warn" ? "text-warn" : "text-muted",
+                )}
+                title={titleState.detail}
+              >
+                {titleState.short}
+              </span>
+            ) : null}
+          </div>
+        </div>
         <span className="truncate text-body text-ink-soft">{t("platformName." + room.platform)}</span>
         <span className="flex min-w-0 items-center gap-2">
           <Avatar room={room} size={26} />
@@ -1976,9 +1917,14 @@ export default function MonitorPage({
               setSelectedId(room.id);
             }}
             title={`${rowSpecTooltipLabel}: ${rowSpecTooltipValue}\n${t("monitor.targetQuality")}: ${rowTargetQuality}${rowRestoreTitle ? `\n${rowRestoreTitle}` : ""}`}
-            className="focus-ring line-clamp-2 break-words rounded-ctl text-left text-caption leading-4 text-muted transition-colors hover:text-ink"
+            className="focus-ring flex min-w-0 flex-col items-start gap-0.5 rounded-ctl text-left leading-4 text-ink-soft transition-colors hover:text-ink"
           >
-            {rowSpecDisplay}
+            <span className={cx("max-w-full truncate", locale === "en-US" ? "text-caption" : "text-body")}>
+              {locale === "en-US" ? rowQuality.replace(t("watch.qualityText.highFrameRate"), "HFR") : rowQuality}
+            </span>
+            {rowSpec ? (
+              <span className="tnum whitespace-nowrap text-caption text-muted">{rowSpec.resolution}</span>
+            ) : null}
           </button>
           {rowRestore ? (
             <span
@@ -1996,28 +1942,37 @@ export default function MonitorPage({
             </span>
           ) : null}
         </span>
-        <span className="tnum text-right text-body leading-4 text-ink-soft">
-          {startedAt ? (
-            <>
-              <span className="block text-caption text-muted">{datetime(startedAt)}</span>
-              <span className={cx("block", waitKind ? "text-warn" : isRecording ? "text-rec" : "")}>
+        <div className="tnum flex min-w-0 flex-col gap-0.5 text-caption leading-4 text-muted">
+          {rowTime ? (
+            <div
+              className="flex items-baseline justify-between whitespace-nowrap"
+              title={
+                view.recording?.startedAt && rowTime.key === "monitor.timeLiveStart"
+                  ? t("monitor.timeRecordingStart") + " " + datetime(view.recording.startedAt)
+                  : undefined
+              }
+            >
+              <span>{t(rowTime.key)}</span>
+              <span className="text-ink-soft">{datetime(rowTime.seconds)}</span>
+            </div>
+          ) : null}
+          {view.recording || last ? (
+            <div className="flex items-baseline justify-between whitespace-nowrap">
+              <span>{t(view.recording ? "monitor.timeRecorded" : "monitor.timeLastDuration")}</span>
+              <span className={cx("text-body", isRecording ? STATUS_TEXT[recordStatus.tone] : "text-ink-soft")}>
                 {view.recording ? (
                   <LiveDuration key={view.recording.taskId ?? view.recording.sessionId} roomId={room.id} sessionId={view.recording.sessionId} mediaDurationMs={view.recording.mediaDurationMs} taskElapsedBaseMs={view.recording.taskElapsedBaseMs} />
                 ) : (
                   recordedClock(durationMs)
                 )}
               </span>
-              {view.recording?.deadlineMs != null ? (
-                <WaitingRemaining
-                  deadlineMs={view.recording.deadlineMs}
-                  className="block text-caption text-warn"
-                />
-              ) : null}
-            </>
-          ) : (
-            "—"
-          )}
-        </span>
+            </div>
+          ) : null}
+          {view.recording?.deadlineMs != null ? (
+            <WaitingRemaining deadlineMs={view.recording.deadlineMs} layout="row" />
+          ) : null}
+          {!rowTime && !view.recording && !last ? <span className="text-right">—</span> : null}
+        </div>
         <span className="relative flex items-center justify-end gap-1.5">
           <FloatingButtonGroup
             label={t("monitor.rowActions")}
@@ -2169,7 +2124,7 @@ export default function MonitorPage({
         localizeLine: (value) => lineText(value),
       },
     ).map((line) => line.text);
-    const panelWaitKind = recordingWaitKind(recording);
+    const panelStatus = recording ? recordingStatus(t, view) : liveStatus(t, view);
     const titleState = titleStateText(view.titleState);
     const recordingFile = recording?.filePath.split(/[\\/]/).pop() ?? "";
     const lastLabel = last
@@ -2444,20 +2399,7 @@ export default function MonitorPage({
             </button>
 
             <div className="mt-3 flex items-center gap-1.5 text-body">
-              <span
-                className={cx(
-                  "h-1.5 w-1.5 shrink-0 rounded-full",
-                  panelWaitKind ? "bg-warn" : isRecording ? "bg-rec" : room.isLive ? "bg-live" : "bg-faint",
-                )}
-              />
-              <span
-                className={cx(
-                  "font-medium",
-                  panelWaitKind ? "text-warn" : isRecording ? "text-rec" : room.isLive ? "text-live" : "text-faint",
-                )}
-              >
-                {statusText(view)}
-              </span>
+              <StatusLabel status={panelStatus} />
               {room.isLive && room.startedAt ? (
                 <span className="tnum text-muted">· {t("monitor.detailStarted")} {hhmm(room.startedAt)}</span>
               ) : null}
@@ -2601,7 +2543,7 @@ export default function MonitorPage({
                     <span
                       className={cx(
                         "mt-1.5 h-2 w-2 shrink-0 rounded-full",
-                        panelWaitKind ? "bg-warn" : "animate-pulse bg-rec",
+                        panelStatus.tone === "warning" ? "bg-warn" : "animate-pulse bg-rec",
                       )}
                     />
                     <div className="min-w-0 flex-1">
@@ -2609,19 +2551,16 @@ export default function MonitorPage({
                         <span className="tnum text-strong font-medium text-ink">
                           <LiveDuration key={recording.taskId ?? recording.sessionId} roomId={room.id} sessionId={recording.sessionId} mediaDurationMs={recording.mediaDurationMs} taskElapsedBaseMs={recording.taskElapsedBaseMs} />
                         </span>
-                        <span className={cx("truncate text-caption", panelWaitKind ? "text-warn" : "text-muted")}>
-                          {recordingPhaseText(recording)}
+                        <span className={cx("wrap-anywhere text-caption", panelStatus.tone === "warning" ? "text-warn" : "text-muted")}>
+                          {panelStatus.label}
                         </span>
                         {recording.deadlineMs != null ? (
-                          <WaitingRemaining
-                            deadlineMs={recording.deadlineMs}
-                            className="ml-auto shrink-0 text-caption text-warn"
-                          />
+                          <WaitingRemaining deadlineMs={recording.deadlineMs} layout="inline" />
                         ) : null}
                       </div>
-                      {panelWaitKind ? (
+                      {panelStatus.detail ? (
                         <div className="mt-0.5 text-caption leading-4 text-warn">
-                          {t(panelWaitKind === "repair" ? "monitor.waitingReasonRepair" : "monitor.waitingReasonNetwork")}
+                          {panelStatus.detail}
                         </div>
                       ) : null}
                       <div className="mt-0.5 break-words text-caption text-faint">
@@ -3124,11 +3063,11 @@ export default function MonitorPage({
       </PageToolbar>
 
       <div className="flex min-h-0 flex-1 flex-col">
-        <div className="flex min-w-0 flex-1 flex-col">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-auto">
           {loaded && views.length > 0 ? (
             <div
-              className="grid shrink-0 items-center gap-x-3 border-b border-line px-5 py-2.5 text-caption font-medium text-muted"
-              style={{ gridTemplateColumns: COLUMNS }}
+              className="sticky top-0 z-10 grid shrink-0 items-center gap-x-2 border-b border-line bg-canvas px-5 py-2.5 text-caption font-medium text-muted"
+              style={{ gridTemplateColumns: columns }}
             >
               <span />
               <SortHead
@@ -3148,12 +3087,12 @@ export default function MonitorPage({
               <span>{t("monitor.colNote")}</span>
               <span>{t("monitor.colTags")}</span>
               <span>{t("monitor.colQuality")}</span>
-              <span className="text-right">{t("monitor.colDuration")}</span>
+              <span>{t("monitor.colDuration")}</span>
               <span className="text-right">{t("monitor.colActions")}</span>
             </div>
           ) : null}
 
-          <div className={cx("min-h-0 flex-1 overflow-auto", picked.size > 0 ? "pb-20" : "")}>
+          <div className={cx("flex-1", picked.size > 0 ? "pb-20" : "")}>
             {!loaded ? (
               <div className="flex h-full items-center justify-center gap-2 text-body text-faint">
                 <span className="h-3.5 w-3.5 animate-spin rounded-full border-[1.5px] border-line-strong border-t-accent" />
