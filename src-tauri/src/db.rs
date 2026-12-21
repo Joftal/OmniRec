@@ -5159,11 +5159,59 @@ pub(crate) fn clip_quality_segments(
     relevant
 }
 
+/// 0 和「最高可用」只表示请求模式。虎牙等平台也有大于 40000 的实际档位。
+pub(crate) fn trusted_quality_qn(qn: u32) -> Option<u32> {
+    (!matches!(qn, 0 | crate::settings::RECORD_QN_HIGHEST)).then_some(qn)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QualityTier {
+    Unnumbered,
+    Known(u32),
+    Mixed,
+}
+
+/// 片段内和跨片段都先检查所有可信编号。缺编号的记录只能凭基础档名匹配，
+/// 允许匹配同一编号改名前后的任一名称。
+fn common_quality_tier<'a>(
+    mut entries: impl Iterator<Item = (QualityTier, &'a str)> + Clone,
+) -> QualityTier {
+    use QualityTier::{Known, Mixed, Unnumbered};
+    let mut known = Unnumbered;
+    let mut fallback_name = None;
+    for (tier, name) in entries.clone() {
+        match tier {
+            Mixed => return Mixed,
+            Known(_) if known != Unnumbered && known != tier => return Mixed,
+            Known(_) => known = tier,
+            Unnumbered => {
+                let key = quality_tier_key(Some(name));
+                if fallback_name.is_some_and(|old| old != key) {
+                    return Mixed;
+                }
+                fallback_name = Some(key);
+            }
+        }
+    }
+    if let (Known(_), Some(key)) = (known, fallback_name) {
+        if !entries.any(|(tier, name)| tier == known && quality_tier_key(Some(name)) == key) {
+            return Mixed;
+        }
+    }
+    known
+}
+
+pub(crate) fn clip_quality_tier(segments: &[&QualitySegment]) -> QualityTier {
+    common_quality_tier(segments.iter().map(|seg| {
+        let tier = trusted_quality_qn(seg.qn).map_or(QualityTier::Unnumbered, QualityTier::Known);
+        (tier, seg.quality.as_str())
+    }))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct QualitySpecIdentity {
-    qn: Option<u32>,
-    qn_conflict: bool,
-    tier: String,
+    tier: QualityTier,
+    label: String,
     video_width: Option<u32>,
     video_height: Option<u32>,
 }
@@ -5177,28 +5225,14 @@ pub(crate) fn clip_quality_identity(
     video_width: Option<u32>,
     video_height: Option<u32>,
 ) -> QualitySpecIdentity {
-    let mut qns: Vec<u32> = clip_quality_segments(history, started_at, ended_at)
-        .into_iter()
-        .filter_map(|segment| {
-            (segment.qn > 0 && segment.qn != crate::settings::RECORD_QN_HIGHEST)
-                .then_some(segment.qn)
-        })
-        .collect();
-    qns.sort_unstable();
-    qns.dedup();
-    let (qn, qn_conflict) = match qns.as_slice() {
-        [] => (None, false),
-        [qn] => (Some(*qn), false),
-        _ => (None, true),
-    };
+    let tier = clip_quality_tier(&clip_quality_segments(history, started_at, ended_at));
     let (video_width, video_height) = match (video_width, video_height) {
         (Some(width), Some(height)) if width > 0 && height > 0 => (Some(width), Some(height)),
         _ => (None, None),
     };
     QualitySpecIdentity {
-        qn,
-        qn_conflict,
-        tier: quality_tier_key(quality).to_owned(),
+        tier,
+        label: quality.unwrap_or_default().to_owned(),
         video_width,
         video_height,
     }
@@ -5214,46 +5248,16 @@ pub(crate) fn quality_specs_mixed(identities: &[QualitySpecIdentity]) -> bool {
         // 单文件内部发生档位变化也不等同于多段规格不一致，分辨率仍按该片段照常展示。
         return false;
     }
-    if identities.iter().any(|identity| identity.qn_conflict) {
-        return true;
-    }
     if identities.iter().skip(1).any(|identity| {
         identity.video_width != first.video_width || identity.video_height != first.video_height
     }) {
         return true;
     }
-    let mut expected_qn = None;
-    for identity in identities {
-        let Some(qn) = identity.qn else {
-            continue;
-        };
-        match expected_qn {
-            Some(expected) if expected != qn => return true,
-            None => expected_qn = Some(qn),
-            _ => {}
-        }
-    }
-    if identities.iter().all(|identity| identity.qn.is_some()) {
-        return false;
-    }
-    let first_unknown = identities
-        .iter()
-        .find(|identity| identity.qn.is_none())
-        .expect("已确认存在缺少可信 qn 的片段");
-    if identities
-        .iter()
-        .filter(|identity| identity.qn.is_none())
-        .any(|identity| identity.tier != first_unknown.tier)
-    {
-        return true;
-    }
-    if expected_qn.is_some() {
-        return !identities
+    common_quality_tier(
+        identities
             .iter()
-            .filter(|identity| identity.qn.is_some())
-            .any(|identity| identity.tier == first_unknown.tier);
-    }
-    false
+            .map(|spec| (spec.tier, spec.label.as_str())),
+    ) == QualityTier::Mixed
 }
 
 struct QualitySpecsMixedAgg;

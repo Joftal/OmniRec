@@ -704,10 +704,10 @@ pub struct ViewSlotInfo {
     pub error_code: Option<String>,
     #[serde(default)]
     pub waiting_reason: Option<String>,
-    /// 源实例唯一标识；未确认时为 None。
+    /// 媒体源发布时分配的唯一标识，未发布或已清除时为空。首帧反馈须匹配此标识。
     #[serde(default)]
     pub source_generation: Option<String>,
-    /// 当前实际档位的完整展示名；首帧确认前为 None。
+    /// 当前媒体源的完整档名，发布源时即可提供。播放器须在确认该源首帧后才显示为当前播放。
     #[serde(default)]
     pub actual_label: Option<String>,
     /// 用户目标档位的展示名；未知时为 None。

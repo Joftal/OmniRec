@@ -130,7 +130,9 @@ fn aligned_quality_names(
 ) -> (Option<String>, Option<String>) {
     let old_quality = old.and_then(|snapshot| snapshot.quality.clone());
     let new_quality = new.quality.clone();
-    if old.is_some_and(|snapshot| snapshot.qn > 0 && snapshot.qn == new.qn) {
+    if old
+        .is_some_and(|snapshot| trusted_quality_qn(snapshot.qn).is_some() && snapshot.qn == new.qn)
+    {
         let display = old_quality.or(new_quality);
         (display.clone(), display)
     } else {
@@ -560,6 +562,21 @@ mod tests {
             "平台标签里的分隔符不能被当成媒体后缀截断"
         );
         stop_test_active(&mut active).await;
+    }
+
+    #[test]
+    fn highest_marker_neither_invents_a_change_nor_hides_a_real_rename() {
+        let old = snap(40_000, "原画", "flv", Some("h264"), "线路A");
+        let same = snap(10_000, "原画", "flv", Some("h264"), "线路B");
+        assert_eq!(classify_change(&old, &same), ChangeReason::Line);
+        assert_eq!(classify_change(&same, &old), ChangeReason::Line);
+        let next = snap(40_000, "蓝光", "flv", Some("h264"), "线路B");
+        assert_eq!(classify_change(&old, &next), ChangeReason::Quality);
+        let (from, to) = aligned_quality_names(Some(&old), &next);
+        assert_eq!(
+            (from.as_deref(), to.as_deref()),
+            (Some("原画"), Some("蓝光"))
+        );
     }
 
     #[test]

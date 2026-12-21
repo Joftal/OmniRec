@@ -24,7 +24,7 @@ use tokio::process::Child;
 
 use crate::broker::StreamBroker;
 use crate::danmaku::{DanmakuHub, RecordWriter};
-use crate::db::Db;
+use crate::db::{trusted_quality_qn, Db};
 use crate::disk;
 use crate::error::AppError;
 use crate::ffmpeg;
@@ -1136,12 +1136,15 @@ fn commit_pending_respawn(active: &mut Active) -> Option<RespawnCommit> {
         &pending.candidate_name,
     );
     let line_changed = active.recording.line != pending.group_name;
+    // 同名续录首次取得真实编号时，只更新后续比较的依据，保留原始历史。
+    if quality_changed || learns_quality_qn(previous_qn, pending.actual_qn) {
+        active.qn = pending.actual_qn;
+    }
     if !quality_changed && !line_changed {
         restoration::on_media(active, Instant::now());
         return None;
     }
     if quality_changed {
-        active.qn = pending.actual_qn;
         active.recording.quality = pending.candidate_name.clone();
         active.quality_history.push(QualitySegment {
             at: crate::db::now_ts(),
@@ -5491,7 +5494,10 @@ impl Recorder {
             if room.notify_live.unwrap_or(true) {
                 emit_notice(app, "started", &room.id, &room.host_name, None);
             }
-            if !matches!(record_qn, 0 | 40000) && actual_qn != record_qn && actual_qn != 0 {
+            if trusted_quality_qn(record_qn).is_some()
+                && actual_qn != record_qn
+                && trusted_quality_qn(actual_qn).is_some()
+            {
                 let order = crate::platform::compare_quality(
                     &room.platform,
                     &acquired.routed.qualities,
@@ -9264,6 +9270,7 @@ impl Recorder {
             .get(room_id)
             .is_some_and(|a| {
                 actual_quality_changed(a.qn, &a.recording.quality, actual_qn, &candidate.name)
+                    || video_dimensions_changed(&a.recording, &candidate)
             });
         if changed_profile || !respawn_media_compatible(codec, format, &candidate, &path).await {
             if self
@@ -9552,7 +9559,8 @@ impl Recorder {
             req.candidate_name,
         );
         let line_changed = active.recording.line != req.group_name;
-        active.pending_respawn = if quality_changed || line_changed {
+        let learned_qn = learns_quality_qn(active.qn, req.actual_qn);
+        active.pending_respawn = if quality_changed || line_changed || learned_qn {
             Some(PendingRespawnChange {
                 actual_qn: req.actual_qn,
                 candidate_name: req.candidate_name.to_string(),
@@ -16712,7 +16720,11 @@ fn emit_quality_switch_notice(
     target_qn: u32,
     new_quality: &str,
 ) {
-    if !notify_live || (previous.qn == actual_qn && previous.target_qn == target_qn) {
+    if !notify_live
+        || trusted_quality_qn(actual_qn).is_none()
+        || trusted_quality_qn(previous.qn).is_none()
+        || (previous.qn == actual_qn && previous.target_qn == target_qn)
+    {
         return;
     }
     let kind = if matches!(target_qn, 0 | 40000) {
@@ -16939,11 +16951,21 @@ async fn respawn_media_compatible(
     matches!(current, Some(codec) if codec == next && !container_changed(Some(codec), Some(next), current_format, candidate.format))
 }
 
-/// 续录的实际档位是否变了：平台 qn 可信时只比 qn；缺少 qn 时按清理格式/编码尾缀后的
-/// 档位名比较，同档更名、标签更新或仅换线路不产生新的画质历史或分段。
+fn learns_quality_qn(previous: u32, next: u32) -> bool {
+    trusted_quality_qn(previous).is_none() && trusted_quality_qn(next).is_some()
+}
+
+/// 同名、缺编号的续录仍须保护已经确认的不同视频尺寸。
+fn video_dimensions_changed(current: &RecordingInfo, next: &StreamCandidate) -> bool {
+    let differs =
+        |a: Option<u32>, b: Option<u32>| a.zip(b).is_some_and(|(a, b)| a > 0 && b > 0 && a != b);
+    differs(current.video_width, next.width) || differs(current.video_height, next.height)
+}
+
+/// 只有两端都有真实编号时才直接比较，否则按去掉格式和编码尾缀的档名判断。
 fn actual_quality_changed(previous_qn: u32, previous: &str, next_qn: u32, next: &str) -> bool {
-    if previous_qn > 0 && next_qn > 0 {
-        return previous_qn != next_qn;
+    if let Some((old, new)) = trusted_quality_qn(previous_qn).zip(trusted_quality_qn(next_qn)) {
+        return old != new;
     }
     let previous_tier = crate::db::quality_tier_key(Some(previous));
     let next_tier = crate::db::quality_tier_key(Some(next));
@@ -16976,16 +16998,7 @@ fn resolve_clip_quality(
     if first_tier.is_empty() {
         return None;
     }
-    let same_tier = if relevant.iter().all(|seg| seg.qn > 0) {
-        let first_qn = relevant[0].qn;
-        relevant.iter().all(|seg| seg.qn == first_qn)
-    } else {
-        relevant
-            .iter()
-            .skip(1)
-            .all(|seg| crate::db::quality_tier_key(Some(&seg.quality)) == first_tier)
-    };
-    if !same_tier {
+    if crate::db::clip_quality_tier(&relevant) == crate::db::QualityTier::Mixed {
         return None;
     }
     let all_same_raw = relevant.iter().all(|seg| seg.quality.trim() == first_raw);
@@ -24510,6 +24523,73 @@ mod capture_handoff_tests {
             plans[0].ended_at, frozen,
             "后台排队/转码耗时不能算入旧场结束时间"
         );
+    }
+
+    #[test]
+    fn clip_quality_ignores_request_markers_without_masking_conflicting_real_qns() {
+        let segment = |at, qn, quality: &str| QualitySegment {
+            at,
+            qn,
+            quality: quality.into(),
+            line: "线路 1".into(),
+        };
+        let resolve =
+            |history: &[QualitySegment]| resolve_clip_quality(history, 100, 250, Some("末段档名"));
+        for marker in [0, 40_000] {
+            for (left, right) in [(marker, 10_000), (10_000, marker), (marker, marker)] {
+                let same = [
+                    segment(100, left, "原画 · FLV"),
+                    segment(150, right, "原画 · HLS"),
+                ];
+                assert_eq!(resolve(&same).as_deref(), Some("原画"));
+                assert!(!actual_quality_changed(
+                    left,
+                    &same[0].quality,
+                    right,
+                    &same[1].quality
+                ));
+                assert!(actual_quality_changed(left, "蓝光", right, "原画"));
+                assert_eq!(
+                    resolve(&[same[0].clone(), segment(150, right, "蓝光")]),
+                    None
+                );
+            }
+            let conflict = [
+                segment(100, 10_000, "原画"),
+                segment(150, marker, "原画"),
+                segment(200, 25_000, "原画"),
+            ];
+            assert_eq!(resolve(&conflict), None);
+            assert_eq!(
+                resolve_clip_quality(&conflict, 100, 200, None).as_deref(),
+                Some("原画")
+            );
+            assert_eq!(
+                resolve_clip_quality(&conflict, 200, 250, None).as_deref(),
+                Some("原画")
+            );
+            let renamed = [
+                segment(100, 100_000, "蓝光30M"),
+                segment(150, marker, "原画 · HLS"),
+                segment(200, 100_000, "原画 · FLV"),
+            ];
+            assert_eq!(resolve(&renamed).as_deref(), Some("蓝光30M"));
+            assert_eq!(
+                resolve(&[
+                    renamed[0].clone(),
+                    renamed[1].clone(),
+                    segment(200, 120_000, "原画")
+                ]),
+                None
+            );
+        }
+        assert!(!actual_quality_changed(
+            qn_from_height(2160),
+            "原画",
+            10_000,
+            "原画"
+        ));
+        assert!(actual_quality_changed(100_000, "原画", 120_000, "原画"));
     }
 
     #[test]

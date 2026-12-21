@@ -1229,6 +1229,64 @@ fn menu_preview_matches_stream_prefs_and_reports_explicit_unrecordable_reason() 
 }
 
 #[tokio::test]
+async fn same_name_respawn_learns_real_qn_only_after_media_and_preserves_history() {
+    let rec = test_recorder("respawn-learns-qn");
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("live.flv");
+    let mut active = test_active("r1", "s1", &source, dummy_child(), "标题");
+    stop_test_active(&mut active).await;
+    active.qn = 40_000;
+    active.recording.quality = "原画 · FLV".into();
+    active.recording.line = "线路A".into();
+    active.recording.video_width = Some(3840);
+    active.recording.video_height = Some(2160);
+    let mut next = candidate("原画", 10_000, Codec::H264, StreamFormat::Flv, 10_000);
+    next.height = Some(1080);
+    assert!(video_dimensions_changed(&active.recording, &next));
+    next.height = Some(2160);
+    assert!(!video_dimensions_changed(&active.recording, &next));
+    active.quality_history = vec![QualitySegment {
+        at: 1,
+        qn: active.qn,
+        quality: active.recording.quality.clone(),
+        line: active.recording.line.clone(),
+    }];
+    let initial = active.quality_history.clone();
+    rec.install_respawn_child(
+        &mut active,
+        dummy_child(),
+        Arc::new(Mutex::new(VecDeque::new())),
+        timeline::Progress::default(),
+        &super::tests::respawn_req(&source, 10_000, "原画", "线路A", false, 40_000),
+        128,
+        Instant::now(),
+    );
+    assert!(active.pending_respawn.is_some());
+    assert_eq!(active.qn, 40_000);
+    assert!(commit_pending_respawn(&mut active).is_none());
+    assert_eq!(active.qn, 10_000);
+    assert_eq!(active.quality_history, initial);
+    assert!(actual_quality_changed(
+        active.qn,
+        &active.recording.quality,
+        25_000,
+        "原画"
+    ));
+    active.pending_respawn = Some(PendingRespawnChange {
+        actual_qn: 40_000,
+        candidate_name: "原画".into(),
+        group_name: "线路B".into(),
+        notice_kind: "quality_fallback",
+    });
+    let commit = commit_pending_respawn(&mut active).expect("记录换线");
+    assert!(!commit.quality_changed);
+    assert_eq!(active.qn, 10_000);
+    assert_eq!(commit.history, initial);
+    assert_eq!(commit.line, "线路B");
+    stop_test_active(&mut active).await;
+}
+
+#[tokio::test]
 async fn same_qn_rename_and_line_only_commit_keeps_quality_history() {
     let mut active = test_active("r1", "s1", Path::new("same-qn.flv"), dummy_child(), "标题");
     active.platform = "bilibili".into();

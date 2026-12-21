@@ -147,6 +147,40 @@ fn clip_quality_segments_uses_half_open_window_and_recording_tail() {
 }
 
 #[test]
+fn partial_history_compares_all_real_qns_in_room_and_paginated_media() {
+    let db = Db::open(Path::new(":memory:")).unwrap();
+    for (room, qns, mixed) in [
+        ("same", [40_000, 0, 10_000], false),
+        ("zero-gap", [10_000, 0, 25_000], true),
+        ("highest-gap", [10_000, 40_000, 25_000], true),
+        ("large-qns", [100_000, 0, 120_000], true),
+    ] {
+        insert_room(&db, room);
+        let history = history_json(&[
+            segment(100, qns[0], "原画 · FLV"),
+            segment(150, qns[1], "原画 · HLS"),
+            segment(200, qns[2], "原画"),
+        ]);
+        for (index, start, end) in [(0, 100, 250), (1, 250, 300)] {
+            insert_clip(
+                &db,
+                &format!("{room}-{index}"),
+                room,
+                room,
+                index,
+                start,
+                end,
+                "原画",
+                Some(&history),
+                (1920, 1080),
+            );
+        }
+        refresh_rooms(&db, &[room]);
+        assert_specs_mixed(&db, room, room, mixed);
+    }
+}
+
+#[test]
 fn group_spec_mixed_uses_history_qn_consistently_across_db_views() {
     let db = Db::open(Path::new(":memory:")).expect("打开内存库失败");
 

@@ -178,9 +178,9 @@ struct SlotState {
     source_failed: bool,
     /// 当前媒体源确证解码失败，等待监督/候选循环消费。
     decode_failure_pending: bool,
-    /// 当前源实际档位的完整平台名（不含格式/编码后缀）。
+    /// 发布源时填写的完整平台名。是否已解码由 source_first_frame 单独记录。
     actual_label: Option<String>,
-    /// 当前选择档位的完整平台名；自动/最高可用或未知时为 None。
+    /// 手选档位的完整平台名，最高可用确认降档时为此前稳定档名。
     target_label: Option<String>,
     /// same / lower / higher / unknown。
     quality_relation: Option<String>,
@@ -4793,6 +4793,21 @@ mod tests {
         assert!(!state.source_first_frame);
         assert!(!state.source_failed);
         assert!(!state.decode_failure_pending);
+
+        // 媒体源发布时已提供档名，只有同代播放器的解码反馈才能确认首帧。
+        let published = serde_json::to_value(state.info(0, "room")).unwrap();
+        assert_eq!(published["sourceGeneration"], "gen-1");
+        assert_eq!(published["actualLabel"], "1080P 高码率（高帧率）");
+        assert!(!state.apply_playback_feedback("bilibili", "room", "gen-0", true));
+        assert!(!state.source_first_frame);
+        assert!(state.apply_playback_feedback("bilibili", "room", "gen-1", true));
+        assert!(state.source_first_frame);
+        assert_eq!(state.info(0, "room").actual_label, state.actual_label);
+        state.clear_source_result();
+        let cleared = state.info(0, "room");
+        assert!(cleared.actual_label.is_none() && cleared.source_generation.is_none());
+        assert!(!state.source_first_frame);
+        assert!(!state.apply_playback_feedback("bilibili", "room", "gen-1", true));
 
         let mut line_state = SlotState::new(10000);
         line_state.qualities = qualities.clone();

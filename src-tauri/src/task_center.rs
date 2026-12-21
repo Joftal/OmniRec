@@ -3939,6 +3939,25 @@ mod tests {
         };
         let draft = RunDraft::new("session:group".into());
 
+        for (qns, mixed) in [
+            ([40_000, 0, 10_000], false),
+            ([10_000, 0, 25_000], true),
+            ([10_000, 40_000, 25_000], true),
+        ] {
+            let history = vec![
+                seg(100, qns[0], "原画"),
+                seg(150, qns[1], "原画"),
+                seg(200, qns[2], "原画"),
+            ];
+            let clips = [
+                make_clip("a", 0, 100, 250, "原画", history.clone(), (1920, 1080)),
+                make_clip("b", 1, 250, 300, "原画", history, (1920, 1080)),
+            ];
+            let specs = resolve_run_media_specs(&draft, &clips, false, None);
+            assert_eq!(specs.specs_mixed, mixed, "{qns:?}");
+            assert_eq!(specs.quality.as_deref(), (!mixed).then_some("原画"));
+        }
+
         // 同 qn 改名、换格式和标签不制造混合。
         let rename_history = vec![
             seg(100, 10_000, "原画 · FLV"),

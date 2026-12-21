@@ -98,6 +98,13 @@ test("306 first-frame confirmation requires a presentable frame and dimensions, 
   assert.equal(hasPresentableFirstFrame({ readyState: 4, videoWidth: 1280, videoHeight: 720 }), true);
 });
 
+test("306 a published source label cannot confirm playback before the current frame", () => {
+  assert.match(player, /const displayedActual = frameConfirmed && actualFullName \? actualFullName : "";/);
+  assert.match(player, /displayedActual \|\| t\("watch\.playback\.checking"\)/);
+  assert.match(player, /const qualityTriggerLabel = displayedActual\s*\? actualShortName\s*: t\("watch\.playback\.quality"\)/);
+  assert.match(player, /qualityRelationPresentation\(\{\s*confirmed: Boolean\(displayedActual\)/);
+});
+
 test("306 lower arrow only appears after confirmation for non-auto selections", () => {
   assert.equal(shouldShowLowerQuality({ confirmed: true, selectedValue: 25000, relation: "lower" }), true);
   assert.equal(shouldShowLowerQuality({ confirmed: true, selectedValue: 40000, relation: "lower" }), true);
