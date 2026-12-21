@@ -9,9 +9,10 @@ use omnirec_ipc::{
     DanmakuProfile, DouyinFollow, DouyinFollowingPage, DouyinPoolAddResult, DouyuFollowingPage,
     FfmpegStatus, FilenamePreview, FollowingPage, HuyaFollowingPage, ImportFailure,
     ImportRoomInput, LineInfo, LiveStatus, LogStatus, MediaFile, MediaItem, MediaPage,
-    MonitorStatus, Playback, PostResult, QrPoll, QrTicket, RecordSession, RecordingUsage,
-    RefreshStatus, RemovedRoom, RoomRecord, RoomView, SessionSummary, Settings, StreamOptions,
-    TaskCenter, TaskEventSearch, TrashInfo, UpdateCheckResult, ViewSlotInfo,
+    MonitorStatus, Playback, PostResult, QrPoll, QrTicket, QualityInfo, RecordSession,
+    RecordingUsage, RefreshStatus, RemovedRoom, RoomRecord, RoomView, SessionSummary, Settings,
+    StreamOptions, TaskCenter, TaskEventSearch, TrashInfo, UpdateCheckResult, ViewCodecSupport,
+    ViewSlotInfo,
 };
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_notification::NotificationExt;
@@ -1708,6 +1709,7 @@ pub async fn room_stream_options(
     id: String,
     recording: Option<bool>,
     qn: Option<u32>,
+    support: Option<ViewCodecSupport>,
 ) -> Result<StreamOptions, AppError> {
     let room = state
         .db
@@ -1744,9 +1746,10 @@ pub async fn room_stream_options(
         qualities = plan.qualities.len(),
         "查询房间画质与线路"
     );
+    let support = support.unwrap_or_default();
     Ok(StreamOptions {
         qualities: plan.qualities.clone(),
-        lines: line_infos(&room.platform, &plan, record_prefs),
+        lines: line_infos(&room.platform, &plan, record_prefs, requested_qn, &support),
     })
 }
 
@@ -1754,41 +1757,195 @@ fn line_infos(
     platform: &str,
     plan: &crate::platform::StreamPlan,
     recording: Option<crate::recorder::StreamPrefs>,
+    watch_target: u32,
+    support: &ViewCodecSupport,
 ) -> Vec<LineInfo> {
     plan.groups
         .iter()
-        .map(|group| {
-            let selected = match recording {
-                Some(prefs) => {
-                    crate::recorder::menu_candidate(platform, group, &plan.qualities, prefs)
+        .map(|group| match recording {
+            Some(prefs) => {
+                let selected =
+                    crate::recorder::menu_candidate(platform, group, &plan.qualities, prefs);
+                let unavailable_reason = crate::recorder::menu_unavailable_reason(
+                    platform,
+                    group,
+                    &plan.qualities,
+                    prefs,
+                );
+                LineInfo {
+                    name: group.name.clone(),
+                    line_id: selected
+                        .or_else(|| group.candidates.first())
+                        .map(|c| crate::platform::line_id(platform, group, c)),
+                    priority: group.priority,
+                    quality: selected
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| "—".into()),
+                    codec: selected.and_then(|c| {
+                        c.codec
+                            .filter(|codec| *codec != crate::platform::Codec::Unknown)
+                            .map(|codec| codec.as_str().to_string())
+                    }),
+                    source_format: selected.map(|c| c.format.as_str().to_string()),
+                    unavailable_reason: unavailable_reason.map(str::to_string),
+                    candidates: group.candidates.iter().filter(|c| c.url.is_some()).count(),
                 }
-                None => group.candidates.iter().find(|c| c.url.is_some()),
-            };
-            let unavailable_reason = recording.and_then(|prefs| {
-                crate::recorder::menu_unavailable_reason(platform, group, &plan.qualities, prefs)
-            });
-            LineInfo {
-                name: group.name.clone(),
-                line_id: recording
-                    .and_then(|_| selected.or_else(|| group.candidates.first()))
-                    .map(|c| crate::platform::line_id(platform, group, c)),
-                priority: group.priority,
-                quality: selected
-                    .map(|c| c.name.clone())
-                    .unwrap_or_else(|| "—".into()),
-                codec: recording.and(selected).and_then(|c| {
-                    c.codec
-                        .filter(|codec| *codec != crate::platform::Codec::Unknown)
-                        .map(|codec| codec.as_str().to_string())
-                }),
-                source_format: recording
-                    .and(selected)
-                    .map(|c| c.format.as_str().to_string()),
-                unavailable_reason: unavailable_reason.map(str::to_string),
-                candidates: group.candidates.iter().filter(|c| c.url.is_some()).count(),
+            }
+            None => {
+                let picked = crate::view::selection::pick(
+                    platform,
+                    &plan.qualities,
+                    std::slice::from_ref(group),
+                    watch_target,
+                    None,
+                    0,
+                    support,
+                );
+                match picked {
+                    Some((selected, _)) => LineInfo {
+                        name: group.name.clone(),
+                        line_id: None,
+                        priority: group.priority,
+                        quality: candidate_quality_name(&selected, &plan.qualities),
+                        codec: selected
+                            .codec
+                            .filter(|codec| *codec != crate::platform::Codec::Unknown)
+                            .map(|codec| codec.as_str().to_string()),
+                        source_format: Some(selected.format.as_str().to_string()),
+                        unavailable_reason: None,
+                        candidates: group.candidates.iter().filter(|c| c.url.is_some()).count(),
+                    },
+                    None => LineInfo {
+                        name: group.name.clone(),
+                        line_id: None,
+                        priority: group.priority,
+                        quality: "—".into(),
+                        codec: None,
+                        source_format: None,
+                        unavailable_reason: Some(
+                            watch_line_unavailable_reason(plan, group, watch_target, support)
+                                .to_string(),
+                        ),
+                        candidates: group.candidates.iter().filter(|c| c.url.is_some()).count(),
+                    },
+                }
             }
         })
         .collect()
+}
+
+fn candidate_quality_name(
+    candidate: &crate::platform::StreamCandidate,
+    qualities: &[QualityInfo],
+) -> String {
+    if let Some(label) = candidate
+        .attrs
+        .get("label")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        return label.to_string();
+    }
+    if let Some(qn) = candidate
+        .attrs
+        .get("qn")
+        .and_then(|value| value.parse::<u32>().ok())
+    {
+        if let Some(quality) = qualities.iter().find(|quality| quality.qn == qn) {
+            let label = quality.label.trim();
+            if !label.is_empty() {
+                return label.to_string();
+            }
+            if let Some(short) = quality
+                .short_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                return short.to_string();
+            }
+        }
+    }
+    strip_candidate_suffix(&candidate.name)
+}
+
+fn strip_candidate_suffix(name: &str) -> String {
+    let mut label = name.trim();
+    while let Some((head, tail)) = label.rsplit_once(" · ") {
+        if !is_candidate_suffix_token(tail.trim()) {
+            break;
+        }
+        label = head.trim_end();
+    }
+    label.to_string()
+}
+
+fn is_candidate_suffix_token(token: &str) -> bool {
+    matches!(
+        token.to_ascii_uppercase().as_str(),
+        "FLV"
+            | "HLS"
+            | "HLS/FMP4"
+            | "HLS/TS"
+            | "HTTP-TS"
+            | "TS"
+            | "DASH"
+            | "AUDIO"
+            | "H264"
+            | "H.264"
+            | "H265"
+            | "H.265"
+            | "HEVC"
+            | "AV1"
+            | "AAC"
+            | "未知编码"
+    )
+}
+
+fn watch_line_unavailable_reason(
+    plan: &crate::platform::StreamPlan,
+    group: &crate::platform::StreamGroup,
+    target: u32,
+    support: &ViewCodecSupport,
+) -> &'static str {
+    let target_quality = if target != 0 && target != crate::settings::RECORD_QN_HIGHEST {
+        plan.qualities.iter().find(|quality| quality.qn == target)
+    } else {
+        None
+    };
+    if target_quality.is_some_and(|quality| crate::view::selection::unsupported(quality, support)) {
+        return "unsupported_codec";
+    }
+    let playable: Vec<&crate::platform::StreamCandidate> = group
+        .candidates
+        .iter()
+        .filter(|candidate| {
+            candidate
+                .url
+                .as_deref()
+                .is_some_and(|url| !url.trim().is_empty())
+        })
+        .collect();
+    if !playable.is_empty()
+        && playable
+            .iter()
+            .all(|candidate| candidate_codec_unsupported(candidate, support))
+    {
+        return "unsupported_codec";
+    }
+    "unavailable"
+}
+
+fn candidate_codec_unsupported(
+    candidate: &crate::platform::StreamCandidate,
+    support: &ViewCodecSupport,
+) -> bool {
+    match candidate.codec {
+        Some(crate::platform::Codec::H264) => support.h264 == Some(false),
+        Some(crate::platform::Codec::H265) => support.h265 == Some(false),
+        Some(crate::platform::Codec::Av1) => support.av1 == Some(false),
+        _ => false,
+    }
 }
 
 /// 指定录制线路；传 None 回到自动选择。只影响下一次开录/续录，不打断当前录制。
@@ -1947,6 +2104,7 @@ pub async fn view_open(
     state: State<'_, AppState>,
     room_id: String,
     qn: Option<u32>,
+    support: Option<ViewCodecSupport>,
 ) -> Result<ViewSlotInfo, AppError> {
     let room = state
         .db
@@ -1966,7 +2124,10 @@ pub async fn view_open(
         .get_room(&room_id)?
         .ok_or_else(|| AppError::Internal("房间不存在".into()))?;
     tracing::info!(target: "omnirec_lib::commands", room_id = %room_id, qn = ?qn, "打开观看");
-    let slot = state.view.open(&app, state.broker.clone(), &room).await?;
+    let slot = state
+        .view
+        .open(&app, state.broker.clone(), &room, support)
+        .await?;
     tracing::info!(target: "omnirec_lib::commands", room_id = %room_id, slot = slot.slot, "观看已打开");
     Ok(slot)
 }
@@ -1988,6 +2149,7 @@ pub async fn view_replace(
     state: State<'_, AppState>,
     slot: u8,
     room_id: String,
+    support: Option<ViewCodecSupport>,
 ) -> Result<ViewSlotInfo, AppError> {
     let room = state
         .db
@@ -2000,7 +2162,7 @@ pub async fn view_replace(
     tracing::info!(target: "omnirec_lib::commands", room_id = %room_id, slot, "替换观看槽位");
     state
         .view
-        .replace(&app, state.broker.clone(), slot, &room)
+        .replace(&app, state.broker.clone(), slot, &room, support)
         .await
 }
 
@@ -2019,9 +2181,12 @@ pub async fn view_set_quality(
     state: State<'_, AppState>,
     slot: u8,
     qn: u32,
+    support: Option<ViewCodecSupport>,
 ) -> Result<ViewSlotInfo, AppError> {
     tracing::info!(target: "omnirec_lib::commands", slot, qn, "切换观看画质");
-    state.view.set_quality(&app, state.broker.clone(), slot, qn)
+    state
+        .view
+        .set_quality(&app, state.broker.clone(), slot, qn, support)
 }
 
 #[tauri::command]
@@ -2030,9 +2195,12 @@ pub fn view_set_line(
     state: State<'_, AppState>,
     slot: u8,
     line: Option<String>,
+    support: Option<ViewCodecSupport>,
 ) -> Result<ViewSlotInfo, AppError> {
     tracing::info!(target: "omnirec_lib::commands", slot, line = ?line, "切换观看线路");
-    state.view.set_line(&app, state.broker.clone(), slot, line)
+    state
+        .view
+        .set_line(&app, state.broker.clone(), slot, line, support)
 }
 
 #[tauri::command]
@@ -2040,9 +2208,37 @@ pub async fn view_retry(
     app: AppHandle,
     state: State<'_, AppState>,
     slot: u8,
+    support: Option<ViewCodecSupport>,
 ) -> Result<ViewSlotInfo, AppError> {
     tracing::info!(target: "omnirec_lib::commands", slot, "重试观看");
-    state.view.retry(&app, state.broker.clone(), slot).await
+    state
+        .view
+        .retry(&app, state.broker.clone(), slot, support)
+        .await
+}
+
+/// 播放器回报当前媒体源已解码首帧或确证解码失败；返回反馈是否被当前槽位接受。
+#[tauri::command]
+pub fn view_playback_feedback(
+    state: State<'_, AppState>,
+    slot: u8,
+    room_id: String,
+    source_generation: String,
+    decoded: bool,
+) -> bool {
+    let accepted = state
+        .view
+        .playback_feedback(slot, &room_id, &source_generation, decoded);
+    tracing::debug!(
+        target: "omnirec_lib::commands",
+        slot,
+        room_id = %room_id,
+        source_generation = %source_generation,
+        decoded,
+        accepted,
+        "观看播放反馈"
+    );
+    accepted
 }
 
 // ---- M5 本地后处理 ----
@@ -7115,24 +7311,29 @@ mod tests {
             bitrate_kbps: Some(2_000),
             url: Some(format!("http://127.0.0.1:9/{name}")),
             headers: Default::default(),
-            attrs: [("qn".to_string(), "250".to_string())]
-                .into_iter()
-                .collect(),
+            attrs: [
+                ("qn".to_string(), "250".to_string()),
+                ("label".to_string(), "超清".to_string()),
+            ]
+            .into_iter()
+            .collect(),
         };
         let qualities = vec![
-            omnirec_ipc::QualityInfo {
+            QualityInfo {
                 qn: 10_000,
                 label: "原画".into(),
                 hint: None,
                 available: true,
                 codec: Some("h264".into()),
+                ..Default::default()
             },
-            omnirec_ipc::QualityInfo {
+            QualityInfo {
                 qn: 250,
                 label: "超清".into(),
                 hint: None,
                 available: true,
                 codec: Some("h264".into()),
+                ..Default::default()
             },
         ];
         let plan = StreamPlan {
@@ -7159,7 +7360,18 @@ mod tests {
             codec: Some(Codec::H265),
             format: Some(StreamFormat::Hls),
         };
-        let recording = line_infos("bilibili", &plan, Some(prefs));
+        // 录制预览不受观看设备能力影响，即使设备明确不支持 HEVC 也按录制偏好选择。
+        let recording = line_infos(
+            "bilibili",
+            &plan,
+            Some(prefs),
+            250,
+            &ViewCodecSupport {
+                h264: Some(true),
+                h265: Some(false),
+                av1: Some(false),
+            },
+        );
         assert_eq!(recording[0].quality, "h265-hls");
         assert_eq!(recording[0].codec.as_deref(), Some("h265"));
         assert_eq!(recording[0].source_format.as_deref(), Some("hls"));
@@ -7169,11 +7381,14 @@ mod tests {
         assert_eq!(recording[1].source_format, None);
         assert_eq!(recording[1].unavailable_reason.as_deref(), Some("av1_only"));
 
-        // 观看查询沿用原行为，不返回录制预计字段。
-        let watch = line_infos("bilibili", &plan, None);
-        assert_eq!(watch[0].quality, "h264-flv");
-        assert_eq!(watch[0].codec, None);
-        assert_eq!(watch[0].source_format, None);
+        // 观看预览调用同一选流函数，展示纯平台名并附带实际编码与封装。
+        let watch = line_infos("bilibili", &plan, None, 250, &ViewCodecSupport::default());
+        assert_eq!(watch[0].quality, "超清");
+        assert_eq!(watch[0].codec.as_deref(), Some("h264"));
+        assert!(matches!(
+            watch[0].source_format.as_deref(),
+            Some("flv" | "hls")
+        ));
         assert_eq!(watch[0].unavailable_reason, None);
 
         // 设置字符串映射到与正式录制一致的偏好。
@@ -7188,6 +7403,277 @@ mod tests {
                 codec: Some(Codec::H265),
                 format: Some(StreamFormat::HttpTs),
             }
+        );
+    }
+
+    #[test]
+    fn line_infos_watch_preview_uses_selection_pick_and_device_support() {
+        use crate::platform::{Codec, StreamCandidate, StreamFormat, StreamGroup, StreamPlan};
+        let candidate =
+            |label: &str, name: &str, codec: Codec, format: StreamFormat, url: Option<&str>| {
+                StreamCandidate {
+                    id: format!("{name}-{codec:?}-{format:?}"),
+                    name: name.into(),
+                    weight: 1.0,
+                    format,
+                    codec: Some(codec),
+                    width: None,
+                    height: None,
+                    fps: None,
+                    bitrate_kbps: Some(2_000),
+                    url: url.map(str::to_string),
+                    headers: Default::default(),
+                    attrs: [
+                        ("qn".to_string(), "250".to_string()),
+                        ("label".to_string(), label.to_string()),
+                    ]
+                    .into_iter()
+                    .collect(),
+                }
+            };
+        let qualities = vec![QualityInfo {
+            qn: 250,
+            label: "1080P 蓝光".into(),
+            hint: Some("H.264 · AV1".into()),
+            available: true,
+            codec: Some("av1".into()),
+            codecs: vec!["av1".into(), "h264".into()],
+            ..Default::default()
+        }];
+        let plan = StreamPlan {
+            qualities,
+            groups: vec![
+                StreamGroup {
+                    name: "线路 A 原名".into(),
+                    priority: 0,
+                    candidates: vec![
+                        candidate(
+                            "1080P 蓝光",
+                            "1080P 蓝光 · HLS · AV1",
+                            Codec::Av1,
+                            StreamFormat::Hls,
+                            Some("http://127.0.0.1:9/a-av1"),
+                        ),
+                        candidate(
+                            "1080P 蓝光",
+                            "1080P 蓝光 · FLV · H.264",
+                            Codec::H264,
+                            StreamFormat::Flv,
+                            Some("http://127.0.0.1:9/a-h264"),
+                        ),
+                    ],
+                },
+                StreamGroup {
+                    name: "仅AV1".into(),
+                    priority: 1,
+                    candidates: vec![candidate(
+                        "1080P 蓝光",
+                        "1080P 蓝光 · HLS · AV1",
+                        Codec::Av1,
+                        StreamFormat::Hls,
+                        Some("http://127.0.0.1:9/b-av1"),
+                    )],
+                },
+                StreamGroup {
+                    name: "无地址".into(),
+                    priority: 2,
+                    candidates: vec![candidate(
+                        "1080P 蓝光",
+                        "1080P 蓝光 · FLV · H.264",
+                        Codec::H264,
+                        StreamFormat::Flv,
+                        None,
+                    )],
+                },
+            ],
+        };
+        let support = ViewCodecSupport {
+            h264: Some(true),
+            h265: None,
+            av1: Some(false),
+        };
+        let lines = line_infos("bilibili", &plan, None, 250, &support);
+
+        assert_eq!(lines[0].name, "线路 A 原名");
+        assert_eq!(lines[0].quality, "1080P 蓝光");
+        assert_eq!(lines[0].codec.as_deref(), Some("h264"));
+        assert_eq!(lines[0].source_format.as_deref(), Some("flv"));
+        assert_eq!(lines[0].unavailable_reason, None);
+
+        assert_eq!(lines[1].name, "仅AV1");
+        assert_eq!(lines[1].quality, "—");
+        assert_eq!(lines[1].codec, None);
+        assert_eq!(lines[1].source_format, None);
+        assert_eq!(
+            lines[1].unavailable_reason.as_deref(),
+            Some("unsupported_codec")
+        );
+
+        assert_eq!(lines[2].name, "无地址");
+        assert_eq!(lines[2].quality, "—");
+        assert_eq!(lines[2].codec, None);
+        assert_eq!(lines[2].source_format, None);
+        assert_eq!(lines[2].unavailable_reason.as_deref(), Some("unavailable"));
+    }
+
+    #[test]
+    fn ipc_contract_quality_info_defaults_and_old_payload_are_compatible() {
+        let default = QualityInfo::default();
+        assert_eq!(default.qn, 0);
+        assert!(default.label.is_empty());
+        assert_eq!(default.hint, None);
+        assert!(!default.available);
+        assert_eq!(default.codec, None);
+        assert_eq!(default.short_label, None);
+        assert!(default.codecs.is_empty());
+        assert_eq!(default.unavailable_reason, None);
+        assert_eq!(default.rank_kbps, None);
+
+        let old: QualityInfo = serde_json::from_value(serde_json::json!({
+            "qn": 10000,
+            "label": "1080P 高码率（高帧率）",
+            "hint": "H.264 · 3000 kbps",
+            "available": true,
+            "codec": "h264"
+        }))
+        .expect("旧 QualityInfo 负载应可反序列化");
+        assert_eq!(old.qn, 10_000);
+        assert_eq!(old.label, "1080P 高码率（高帧率）");
+        assert_eq!(old.hint.as_deref(), Some("H.264 · 3000 kbps"));
+        assert!(old.available);
+        assert_eq!(old.codec.as_deref(), Some("h264"));
+        assert_eq!(old.short_label, None);
+        assert!(old.codecs.is_empty());
+        assert_eq!(old.unavailable_reason, None);
+        assert_eq!(old.rank_kbps, None);
+    }
+
+    #[test]
+    fn ipc_contract_quality_info_accepts_new_camel_case_fields() {
+        let quality: QualityInfo = serde_json::from_value(serde_json::json!({
+            "qn": 25000,
+            "label": "2K 原画（高帧率）",
+            "hint": null,
+            "available": false,
+            "codec": null,
+            "shortLabel": "2K 原画",
+            "codecs": ["h265", "h264"],
+            "unavailableReason": "permission",
+            "rankKbps": 25000
+        }))
+        .expect("新 QualityInfo 字段应可反序列化");
+        assert_eq!(quality.short_label.as_deref(), Some("2K 原画"));
+        assert_eq!(quality.codecs, vec!["h265".to_string(), "h264".into()]);
+        assert_eq!(quality.unavailable_reason.as_deref(), Some("permission"));
+        assert_eq!(quality.rank_kbps, Some(25_000));
+
+        let serialized = serde_json::to_value(&quality).unwrap();
+        assert_eq!(serialized["shortLabel"], "2K 原画");
+        assert_eq!(serialized["codecs"][1], "h264");
+        assert_eq!(serialized["unavailableReason"], "permission");
+        assert_eq!(serialized["rankKbps"], 25_000);
+    }
+
+    #[test]
+    fn ipc_contract_view_slot_info_defaults_new_fields_and_accepts_camel_case() {
+        let old: ViewSlotInfo = serde_json::from_value(serde_json::json!({
+            "slot": 1,
+            "roomId": "room-1",
+            "status": "playing",
+            "url": "http://127.0.0.1/stream.flv",
+            "requestedQn": 25000,
+            "actualQn": 10000,
+            "quality": "1080P 高码率（高帧率）",
+            "line": "线路1",
+            "preferredLine": null,
+            "error": null,
+            "retryAt": null
+        }))
+        .expect("旧 ViewSlotInfo 负载应可反序列化");
+        assert_eq!(old.slot, 1);
+        assert_eq!(old.room_id, "room-1");
+        assert_eq!(old.requested_qn, 25_000);
+        assert_eq!(old.actual_qn, 10_000);
+        assert_eq!(old.error_code, None);
+        assert_eq!(old.waiting_reason, None);
+        assert_eq!(old.source_generation, None);
+        assert_eq!(old.actual_label, None);
+        assert_eq!(old.target_label, None);
+        assert_eq!(old.quality_relation, None);
+        assert_eq!(old.quality_reason, None);
+        assert_eq!(old.actual_codec, None);
+        assert_eq!(old.actual_format, None);
+
+        let fresh: ViewSlotInfo = serde_json::from_value(serde_json::json!({
+            "slot": 0,
+            "roomId": "room-2",
+            "status": "playing",
+            "url": null,
+            "requestedQn": 25000,
+            "actualQn": 10000,
+            "quality": null,
+            "line": null,
+            "preferredLine": null,
+            "error": null,
+            "retryAt": null,
+            "sourceGeneration": "gen-7",
+            "actualLabel": "1080P 高码率（高帧率）",
+            "targetLabel": "2K 原画（高帧率）",
+            "qualityRelation": "lower",
+            "qualityReason": "unsupported_codec",
+            "actualCodec": "h264",
+            "actualFormat": "flv"
+        }))
+        .expect("新 ViewSlotInfo 字段应可反序列化");
+        assert_eq!(fresh.source_generation.as_deref(), Some("gen-7"));
+        assert_eq!(
+            fresh.actual_label.as_deref(),
+            Some("1080P 高码率（高帧率）")
+        );
+        assert_eq!(fresh.target_label.as_deref(), Some("2K 原画（高帧率）"));
+        assert_eq!(fresh.quality_relation.as_deref(), Some("lower"));
+        assert_eq!(fresh.quality_reason.as_deref(), Some("unsupported_codec"));
+        assert_eq!(fresh.actual_codec.as_deref(), Some("h264"));
+        assert_eq!(fresh.actual_format.as_deref(), Some("flv"));
+
+        let serialized = serde_json::to_value(&fresh).unwrap();
+        assert_eq!(serialized["sourceGeneration"], "gen-7");
+        assert_eq!(serialized["actualLabel"], "1080P 高码率（高帧率）");
+        assert_eq!(serialized["targetLabel"], "2K 原画（高帧率）");
+        assert_eq!(serialized["qualityRelation"], "lower");
+        assert_eq!(serialized["qualityReason"], "unsupported_codec");
+        assert_eq!(serialized["actualCodec"], "h264");
+        assert_eq!(serialized["actualFormat"], "flv");
+    }
+
+    #[test]
+    fn ipc_contract_view_codec_support_is_tri_state_and_defaults_unknown() {
+        let default = ViewCodecSupport::default();
+        assert_eq!(
+            (default.h264, default.h265, default.av1),
+            (None, None, None)
+        );
+
+        let empty: ViewCodecSupport =
+            serde_json::from_value(serde_json::json!({})).expect("空能力负载应反序列化为未知");
+        assert_eq!((empty.h264, empty.h265, empty.av1), (None, None, None));
+
+        let partial: ViewCodecSupport =
+            serde_json::from_value(serde_json::json!({"h264": true, "av1": false}))
+                .expect("部分能力负载应可反序列化");
+        assert_eq!(partial.h264, Some(true));
+        assert_eq!(partial.h265, None);
+        assert_eq!(partial.av1, Some(false));
+        assert_eq!(
+            serde_json::to_value(&partial).unwrap(),
+            serde_json::json!({"h264": true, "h265": null, "av1": false})
+        );
+
+        let explicit_null: ViewCodecSupport =
+            serde_json::from_value(serde_json::json!({"h265": null})).unwrap();
+        assert_eq!(
+            (explicit_null.h264, explicit_null.h265, explicit_null.av1),
+            (None, None, None)
         );
     }
 }

@@ -1157,7 +1157,11 @@ fn commit_pending_respawn(active: &mut Active) -> Option<RespawnCommit> {
         actual_qn: pending.actual_qn,
         previous_qn,
         previous_quality,
-        quality: pending.candidate_name,
+        quality: if quality_changed {
+            pending.candidate_name
+        } else {
+            active.recording.quality.clone()
+        },
         line: pending.group_name,
         quality_changed,
         clear_video_size: false,
@@ -16793,14 +16797,15 @@ fn target_quality_label(
     _fallback: &str,
 ) -> String {
     if matches!(record_qn, 0 | crate::settings::RECORD_QN_HIGHEST) {
-        "最高可用".to_string()
-    } else {
-        qualities
-            .iter()
-            .find(|quality| quality.qn == record_qn)
-            .map(|quality| quality.label.clone())
-            .unwrap_or_else(|| format!("#{record_qn}"))
+        return "最高可用".to_string();
     }
+    qualities
+        .iter()
+        .find(|quality| quality.qn == record_qn)
+        .map(|quality| quality.label.trim())
+        .filter(|label| !label.is_empty() && !label.starts_with('#'))
+        .unwrap_or("画质待确认")
+        .to_string()
 }
 
 /// 0 字节的「正常结束」不能算成功：媒体库里留空文件、任务中心显示完成都会误导。
@@ -16934,17 +16939,23 @@ async fn respawn_media_compatible(
     matches!(current, Some(codec) if codec == next && !container_changed(Some(codec), Some(next), current_format, candidate.format))
 }
 
-/// 续录的实际档位是否变了：qn 可用时比 qn，平台没给 qn 时退回画质名。
+/// 续录的实际档位是否变了：平台 qn 可信时只比 qn；缺少 qn 时按清理格式/编码尾缀后的
+/// 档位名比较，同档更名、标签更新或仅换线路不产生新的画质历史或分段。
 fn actual_quality_changed(previous_qn: u32, previous: &str, next_qn: u32, next: &str) -> bool {
     if previous_qn > 0 && next_qn > 0 {
-        previous_qn != next_qn
-    } else {
-        previous != next
+        return previous_qn != next_qn;
     }
+    let previous_tier = crate::db::quality_tier_key(Some(previous));
+    let next_tier = crate::db::quality_tier_key(Some(next));
+    if previous_tier.is_empty() || next_tier.is_empty() {
+        return previous.trim() != next.trim();
+    }
+    previous_tier != next_tier
 }
 
 /// 按半开区间 `[clip_started_at, clip_ended_at)` 从画质变更史解析单段实际画质，
 /// 避免把末段档位套给此前不同档位的分段；段内跨多档时返回 `None` 保持诚实未知。
+/// 可信平台 qn 优先作为同档身份，旧记录没有 qn 时才退回清理格式/编码尾缀后的档位名。
 fn resolve_clip_quality(
     history: &[QualitySegment],
     clip_started_at: i64,
@@ -16958,34 +16969,23 @@ fn resolve_clip_quality(
     if history.is_empty() {
         return fallback_clean;
     }
-    let window_end = clip_ended_at.max(clip_started_at);
-    let initial = history
-        .iter()
-        .filter(|seg| seg.at <= clip_started_at)
-        .max_by_key(|seg| seg.at);
-    let mut relevant: Vec<&QualitySegment> = Vec::new();
-    if let Some(seg) = initial {
-        relevant.push(seg);
-    }
-    for seg in history {
-        if seg.at > clip_started_at && seg.at < window_end {
-            relevant.push(seg);
-        }
-    }
-    if relevant.is_empty() {
-        // 历史时间戳全部晚于本段结束（如时钟回拨/记录异常）：仅当全史同基础档位时才采用。
-        relevant.extend(history.iter());
-    }
-    let first_raw = relevant[0].quality.trim();
+    let relevant = crate::db::clip_quality_segments(history, clip_started_at, Some(clip_ended_at));
+    let first = *relevant.first()?;
+    let first_raw = first.quality.trim();
     let first_tier = crate::db::quality_tier_key(Some(first_raw));
     if first_tier.is_empty() {
         return None;
     }
-    if relevant
-        .iter()
-        .skip(1)
-        .any(|seg| crate::db::quality_tier_key(Some(&seg.quality)) != first_tier)
-    {
+    let same_tier = if relevant.iter().all(|seg| seg.qn > 0) {
+        let first_qn = relevant[0].qn;
+        relevant.iter().all(|seg| seg.qn == first_qn)
+    } else {
+        relevant
+            .iter()
+            .skip(1)
+            .all(|seg| crate::db::quality_tier_key(Some(&seg.quality)) == first_tier)
+    };
+    if !same_tier {
         return None;
     }
     let all_same_raw = relevant.iter().all(|seg| seg.quality.trim() == first_raw);
@@ -17559,6 +17559,7 @@ mod tests {
             hint: None,
             available: true,
             codec: None,
+            ..Default::default()
         };
         let plan = StreamPlan {
             groups: Vec::new(),
@@ -17620,9 +17621,65 @@ mod tests {
         assert!(actual_quality_changed(10_000, "原画", 250, "超清"));
         assert!(actual_quality_changed(250, "超清", 10_000, "原画"));
         assert!(!actual_quality_changed(250, "超清", 250, "超清"));
-        // 平台没给 qn 时退回画质名，避免 0 == 0 掩盖换档。
+        // 平台没给 qn 时退回清理媒体尾缀后的画质名，避免 0 == 0 掩盖换档。
         assert!(actual_quality_changed(0, "高清", 0, "标清"));
         assert!(!actual_quality_changed(0, "高清", 0, "高清"));
+        // 可信 qn 相同则同档：平台改名/标签更新或仅格式尾缀变化都不算换档。
+        assert!(!actual_quality_changed(
+            100_000,
+            "蓝光30M · FLV · H.264",
+            100_000,
+            "蓝光30M（高帧率） · FLV · H.264"
+        ));
+        assert!(!actual_quality_changed(
+            0,
+            "2K 原画（高帧率） · FLV · H.264",
+            0,
+            "2K 原画（高帧率） · HLS · H.265"
+        ));
+        assert!(actual_quality_changed(
+            100_000,
+            "蓝光30M · FLV · H.264",
+            120_000,
+            "蓝光20M · FLV · H.264"
+        ));
+    }
+
+    #[test]
+    fn target_quality_label_uses_trusted_name_and_neutral_pending() {
+        let quality = |qn: u32, label: &str| omnirec_ipc::QualityInfo {
+            qn,
+            label: label.to_string(),
+            ..Default::default()
+        };
+        let qualities = vec![
+            quality(25_000, "2K 原画（高帧率）"),
+            quality(250, "超清"),
+            quality(150, "   "),
+            quality(120, "#120"),
+        ];
+        assert_eq!(target_quality_label(&qualities, 0, "实际档"), "最高可用");
+        assert_eq!(
+            target_quality_label(&qualities, 40_000, "实际档"),
+            "最高可用"
+        );
+        assert_eq!(
+            target_quality_label(&qualities, 25_000, "实际档"),
+            "2K 原画（高帧率）"
+        );
+        assert_eq!(
+            target_quality_label(&qualities, 15_000, "实际档"),
+            "画质待确认",
+            "缺档不能用实际档名冒充目标或露出内部 #编号"
+        );
+        assert_eq!(
+            target_quality_label(&qualities, 150, "实际档"),
+            "画质待确认"
+        );
+        assert_eq!(
+            target_quality_label(&qualities, 120, "实际档"),
+            "画质待确认"
+        );
     }
 
     #[test]
@@ -23248,6 +23305,7 @@ mod tests {
                 hint: None,
                 available: true,
                 codec: Some("h264".into()),
+                ..Default::default()
             })
             .collect::<Vec<_>>();
         let pick = |retry: &huya_retry::SessionRetry, now_ms, egress, qn, manual, count| {
@@ -24507,6 +24565,37 @@ mod capture_handoff_tests {
         assert_eq!(
             resolve_clip_quality(&skewed_same_tier, 100, 160, Some("蓝光 · HLS")),
             Some("蓝光".into())
+        );
+
+        // 相同可信 qn 足以确认同档：标签改名或后缀变化不再判为混合规格。
+        let same_qn_rename = vec![
+            seg(100, 25_000, "原画真彩（高帧率） · FLV"),
+            seg(130, 25_000, "2K 原画（高帧率） · HLS"),
+        ];
+        assert_eq!(
+            resolve_clip_quality(&same_qn_rename, 100, 160, Some("2K 原画（高帧率） · HLS")),
+            Some("原画真彩（高帧率）".into())
+        );
+        // 可信 qn 不同即便显示名相同也保持未知/混合，不能用新标签覆盖正式身份。
+        let same_name_different_qn =
+            vec![seg(100, 400, "蓝光 · FLV"), seg(130, 104_000, "蓝光 · FLV")];
+        assert_eq!(
+            resolve_clip_quality(&same_name_different_qn, 100, 160, Some("蓝光 · FLV")),
+            None
+        );
+        // 旧记录没有可信 qn 时仍按清理格式尾缀后的标签判断。
+        let legacy_no_qn_suffix = vec![
+            seg(100, 0, "2K 原画（高帧率 · HEVC） · FLV · H.264"),
+            seg(130, 0, "2K 原画（高帧率 · HEVC） · HLS · H.265"),
+        ];
+        assert_eq!(
+            resolve_clip_quality(&legacy_no_qn_suffix, 100, 160, None),
+            Some("2K 原画（高帧率 · HEVC）".into())
+        );
+        let legacy_no_qn_mixed = vec![seg(100, 0, "蓝光 · FLV"), seg(130, 0, "超清 · HLS")];
+        assert_eq!(
+            resolve_clip_quality(&legacy_no_qn_mixed, 100, 160, Some("超清 · HLS")),
+            None
         );
     }
 }

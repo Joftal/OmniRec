@@ -46,6 +46,7 @@ fn quality(qn: u32, label: &str) -> omnirec_ipc::QualityInfo {
         hint: None,
         available: true,
         codec: Some("h264".into()),
+        ..Default::default()
     }
 }
 
@@ -1214,6 +1215,53 @@ fn menu_preview_matches_stream_prefs_and_reports_explicit_unrecordable_reason() 
         menu_unavailable_reason("bilibili", &pending, &qs, prefs(250)),
         None
     );
+
+    // 菜单预览与实际共用选择器：同编号的 HDR 候选不能冒充普通档预览。
+    let regular_qs = vec![quality(10_000, "1080P 原画")];
+    let mut hdr = candidate("hdr", 10_000, Codec::H265, StreamFormat::Flv, 5_000);
+    hdr.attrs.insert("videoType".into(), "hdr".into());
+    let only_hdr = group("线路HDR", 0, vec![hdr]);
+    assert!(menu_candidate("bilibili", &only_hdr, &regular_qs, prefs(10_000)).is_none());
+    assert_eq!(
+        menu_unavailable_reason("bilibili", &only_hdr, &regular_qs, prefs(10_000)),
+        Some("quality_unsupported")
+    );
+}
+
+#[tokio::test]
+async fn same_qn_rename_and_line_only_commit_keeps_quality_history() {
+    let mut active = test_active("r1", "s1", Path::new("same-qn.flv"), dummy_child(), "标题");
+    active.platform = "bilibili".into();
+    active.qn = 10_000;
+    active.target_qn = 10_000;
+    active.recording.quality = "1080P 原画 · FLV · H.264".into();
+    active.recording.line = "线路A".into();
+    active.line = Some("线路A".into());
+    active.quality_history = vec![omnirec_ipc::QualitySegment {
+        at: 1,
+        qn: 10_000,
+        quality: "1080P 原画 · FLV · H.264".into(),
+        line: "线路A".into(),
+    }];
+    active.pending_respawn = Some(PendingRespawnChange {
+        actual_qn: 10_000,
+        candidate_name: "1080P 原画（高帧率） · FLV · H.264".into(),
+        group_name: "线路B".into(),
+        notice_kind: "quality_fallback",
+    });
+    let commit = commit_pending_respawn(&mut active).expect("仅线路变化应提交线路");
+    assert!(!commit.quality_changed);
+    assert_eq!(
+        commit.quality, "1080P 原画 · FLV · H.264",
+        "同档更名不能覆盖录像已有档名"
+    );
+    assert_eq!(active.qn, 10_000);
+    assert_eq!(active.recording.quality, "1080P 原画 · FLV · H.264");
+    assert_eq!(active.recording.line, "线路B");
+    assert_eq!(active.quality_history.len(), 1, "同档换线不追加画质历史");
+    assert_ne!(active.recording.quality_state.as_deref(), Some("lower"));
+    assert_ne!(active.recording.quality_state.as_deref(), Some("higher"));
+    stop_test_active(&mut active).await;
 }
 
 #[tokio::test]

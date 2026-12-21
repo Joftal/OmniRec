@@ -1,7 +1,7 @@
 "use client";
 
 import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { CSSProperties, FocusEvent, KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
+import type { CSSProperties, FocusEvent, KeyboardEvent as ReactKeyboardEvent, ReactNode, RefObject } from "react";
 import * as DropdownPrimitive from "@radix-ui/react-dropdown-menu";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { ChevronDown } from "lucide-react";
@@ -35,6 +35,14 @@ export interface DropdownMenuProps {
   /** 指定 Portal 挂载容器；单播放器 DOM 全屏时挂进全屏节点才能进入 Top Layer。 */
   portalContainer?: HTMLElement | null;
   onOpenChange?: (open: boolean) => void;
+  /** 允许长文案在菜单内换行，完整展示平台档名。 */
+  wrapItems?: boolean;
+  /** Esc 优先交给调用方（例如先退出线路子菜单）；preventDefault 可阻止菜单关闭。 */
+  onEscapeKeyDown?: (event: KeyboardEvent) => void;
+  /** 供调用方在切换菜单子视图后恢复焦点。 */
+  contentRef?: RefObject<HTMLDivElement | null>;
+  /** 追加到触发器图标容器的类名，便于调用方设置图标颜色。 */
+  iconClassName?: string;
 }
 
 type Highlight = { top: number; height: number; danger: boolean; glide: boolean };
@@ -61,13 +69,17 @@ function TriggerLabel({ text, morph }: { text: string; morph: boolean }) {
   }, []);
   return <motion.span className={styles.label} initial={false} animate={{ width: size.width }} transition={size.animate && morph && !reduced ? motionTokens.spring.morph : { duration: 0 }}>
     <span ref={measure} className={styles.labelMeasure} aria-hidden="true">{text}</span>
-    <AnimatePresence mode="popLayout" initial={false}>
-      <motion.span key={text} className={styles.labelText} initial={reduced ? false : { opacity: 0, y: "0.3em", filter: `blur(${motionTokens.blur.soft}px)` }} animate={{ opacity: 1, y: 0, filter: "blur(0px)" }} exit={reduced ? { opacity: 0, transition: { duration: 0 } } : { opacity: 0, y: "-0.3em", filter: `blur(${motionTokens.blur.subtle}px)`, transition: { duration: motionTokens.duration.fast, ease: [...motionTokens.ease.standard] } }} transition={{ duration: motionTokens.duration.standard, ease: [...motionTokens.ease.enter] }}>{text}</motion.span>
-    </AnimatePresence>
+    {morph ? (
+      <AnimatePresence mode="popLayout" initial={false}>
+        <motion.span key={text} className={styles.labelText} initial={reduced ? false : { opacity: 0, y: "0.3em", filter: `blur(${motionTokens.blur.soft}px)` }} animate={{ opacity: 1, y: 0, filter: "blur(0px)" }} exit={reduced ? { opacity: 0, transition: { duration: 0 } } : { opacity: 0, y: "-0.3em", filter: `blur(${motionTokens.blur.subtle}px)`, transition: { duration: motionTokens.duration.fast, ease: [...motionTokens.ease.standard] } }} transition={{ duration: motionTokens.duration.standard, ease: [...motionTokens.ease.enter] }}>{text}</motion.span>
+      </AnimatePresence>
+    ) : (
+      <span key={text} className={styles.labelText}>{text}</span>
+    )}
   </motion.span>;
 }
 
-export function DropdownMenu({ label, items, icon, variant = "default", menuVariant, size = "sm", align = "end", side = "bottom", disabled = false, active = false, ariaLabel, iconOnly = false, morphLabel = true, className, footer, portalContainer, onOpenChange }: DropdownMenuProps) {
+export function DropdownMenu({ label, items, icon, variant = "default", menuVariant, size = "sm", align = "end", side = "bottom", disabled = false, active = false, ariaLabel, iconOnly = false, morphLabel = true, className, footer, portalContainer, onOpenChange, wrapItems = false, onEscapeKeyDown, contentRef, iconClassName }: DropdownMenuProps) {
   const reduced = useReducedMotion();
   const [highlight, setHighlight] = useState<Highlight | null>(null);
   const pointer = useRef(false);
@@ -96,7 +108,10 @@ export function DropdownMenu({ label, items, icon, variant = "default", menuVari
     const nextIndex = cycleMenuFocusIndex(index, focusables.length, event.shiftKey);
     if (nextIndex < 0) return;
     event.preventDefault();
-    focusables[nextIndex]?.focus({ preventScroll: true });
+    const next = focusables[nextIndex];
+    if (!next) return;
+    next.focus({ preventScroll: true });
+    next.scrollIntoView({ block: "nearest", inline: "nearest" });
   }
   // Radix focuses the highlighted item (pointer or keyboard) and the content when the pointer leaves an item.
   function onMenuFocus(event: FocusEvent<HTMLDivElement>) {
@@ -121,11 +136,11 @@ export function DropdownMenu({ label, items, icon, variant = "default", menuVari
       disabled={disabled}
       aria-label={ariaLabel ?? label}
       type="button"
-    >{icon && <span className={styles.triggerIcon} aria-hidden="true">{icon}</span>}{iconOnly ? null : <TriggerLabel text={label} morph={morphLabel}/>}{iconOnly ? null : <ChevronDown className={styles.chevron} size={15} strokeWidth={1.8} aria-hidden="true"/>}</DropdownPrimitive.Trigger>
-    <DropdownPrimitive.Portal container={portalContainer ?? undefined}><DropdownPrimitive.Content className={styles.menu} data-variant={menuVariant ?? variant} sideOffset={6} align={align} side={side} collisionPadding={12} loop onFocus={onMenuFocus} onPointerMoveCapture={() => { pointer.current = true; }} onKeyDownCapture={() => { pointer.current = false; }} onKeyDown={onContentKeyDown}>
+    >{icon && <span className={[styles.triggerIcon, iconClassName].filter(Boolean).join(" ")} aria-hidden="true">{icon}</span>}{iconOnly ? null : <TriggerLabel text={label} morph={morphLabel}/>}{iconOnly ? null : <ChevronDown className={styles.chevron} size={15} strokeWidth={1.8} aria-hidden="true"/>}</DropdownPrimitive.Trigger>
+    <DropdownPrimitive.Portal container={portalContainer ?? undefined}><DropdownPrimitive.Content ref={contentRef} className={styles.menu} data-variant={menuVariant ?? variant} sideOffset={6} align={align} side={side} collisionPadding={12} loop onEscapeKeyDown={onEscapeKeyDown} onFocus={onMenuFocus} onPointerMoveCapture={() => { pointer.current = true; }} onKeyDownCapture={() => { pointer.current = false; }} onKeyDown={onContentKeyDown}>
       {/* One highlight glides between items for the pointer and jumps instantly for the keyboard. */}
       <motion.span className={styles.highlight} data-tone={highlight?.danger ? "danger" : undefined} aria-hidden="true" initial={false} animate={highlight ? { y: highlight.top, height: highlight.height, opacity: 1 } : { opacity: 0 }} transition={{ default: highlight?.glide && !reduced ? motionTokens.spring.snappy : { duration: 0 }, opacity: { duration: reduced ? 0 : .08 } }}/>
-      {items.map((item, index) => <Fragment key={item.key ?? item.label}>{item.separatorBefore && <DropdownPrimitive.Separator className={styles.separator}/>}<DropdownPrimitive.Item className={[styles.item, item.destructive ? styles.destructive : ""].filter(Boolean).join(" ")} data-tone={item.destructive ? "danger" : undefined} style={{ "--i": index } as CSSProperties} disabled={item.disabled} onSelect={(event) => { if (item.keepOpen) event.preventDefault(); item.onSelect?.(); }}>{item.icon && <span className={styles.icon} aria-hidden="true">{item.icon}</span>}<span className={styles.itemLabel}>{item.label}</span>{item.hint && <span className={styles.hint}>{item.hint}</span>}</DropdownPrimitive.Item></Fragment>)}
+      {items.map((item, index) => <Fragment key={item.key ?? item.label}>{item.separatorBefore && <DropdownPrimitive.Separator className={styles.separator}/>}<DropdownPrimitive.Item className={[styles.item, item.destructive ? styles.destructive : ""].filter(Boolean).join(" ")} data-tone={item.destructive ? "danger" : undefined} style={{ "--i": index } as CSSProperties} disabled={item.disabled} onSelect={(event) => { if (item.keepOpen) event.preventDefault(); item.onSelect?.(); }}>{item.icon && <span className={styles.icon} aria-hidden="true">{item.icon}</span>}<span className={styles.itemLabel} style={wrapItems ? { whiteSpace: "normal", overflow: "visible", textOverflow: "clip", overflowWrap: "anywhere" } : undefined}>{item.label}</span>{item.hint && <span className={styles.hint} style={wrapItems ? { whiteSpace: "normal", overflow: "visible", textOverflow: "clip", overflowWrap: "anywhere" } : undefined}>{item.hint}</span>}</DropdownPrimitive.Item></Fragment>)}
       {footer ? <div ref={footerRef} className={styles.footer}>{footer}</div> : null}
     </DropdownPrimitive.Content></DropdownPrimitive.Portal>
   </DropdownPrimitive.Root>;

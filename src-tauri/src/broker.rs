@@ -262,6 +262,183 @@ fn egress_fingerprint(route: &Route) -> u64 {
     hasher.finish()
 }
 
+fn current_live_session(inner: &Inner, gate_key: &str) -> u64 {
+    inner
+        .live_sessions
+        .get(gate_key)
+        .copied()
+        .unwrap_or(DEFAULT_LIVE_SESSION)
+}
+
+fn bump_live_session(inner: &mut Inner, gate_key: &str) -> u64 {
+    let next = current_live_session(inner, gate_key).wrapping_add(1).max(1);
+    inner.live_sessions.insert(gate_key.to_owned(), next);
+    next
+}
+
+fn clear_douyu_evidence_for_gate(inner: &mut Inner, gate_key: &str) {
+    inner
+        .douyu_evidence
+        .retain(|key, _| key.gate_key != gate_key);
+}
+
+fn purge_expired_douyu_evidence(inner: &mut Inner) {
+    inner
+        .douyu_evidence
+        .retain(|_, entry| entry.at.elapsed() <= GROUPS_TTL);
+}
+
+/// 直播结束再开视为新场：下播时立即清证据并推进场次，再次在播时再推进一次。
+fn observe_room_live_state(inner: &mut Inner, gate_key: &str, is_live: bool) {
+    if is_live {
+        if inner.offline_rooms.remove(gate_key) {
+            bump_live_session(inner, gate_key);
+            clear_douyu_evidence_for_gate(inner, gate_key);
+        }
+    } else {
+        let newly_offline = inner.offline_rooms.insert(gate_key.to_owned());
+        if newly_offline {
+            bump_live_session(inner, gate_key);
+        }
+        clear_douyu_evidence_for_gate(inner, gate_key);
+    }
+}
+
+fn douyu_evidence_key(
+    inner: &Inner,
+    room: &RoomRef,
+    route: &Route,
+    credential_generation: u64,
+) -> DouyuEvidenceKey {
+    let gate_key = room_gate(room);
+    DouyuEvidenceKey {
+        live_session: current_live_session(inner, &gate_key),
+        gate_key,
+        credential_generation,
+        egress: egress_fingerprint(route),
+    }
+}
+
+fn lookup_douyu_evidence(
+    inner: &Inner,
+    room: &RoomRef,
+    route: &Route,
+    credential_generation: u64,
+) -> Option<crate::platform::douyu::DouyuQualityEvidence> {
+    if room.platform != "douyu" {
+        return None;
+    }
+    let key = douyu_evidence_key(inner, room, route, credential_generation);
+    let entry = inner.douyu_evidence.get(&key)?;
+    (entry.at.elapsed() <= GROUPS_TTL).then(|| entry.evidence.clone())
+}
+
+fn overlay_douyu_evidence(
+    routed: RoutedPlan,
+    evidence: Option<&crate::platform::douyu::DouyuQualityEvidence>,
+    platform: &str,
+) -> RoutedPlan {
+    if platform != "douyu" {
+        return routed;
+    }
+    let Some(evidence) = evidence else {
+        return routed;
+    };
+    let mut plan = (*routed.plan).clone();
+    crate::platform::douyu::apply_quality_evidence(&mut plan.qualities, Some(evidence));
+    RoutedPlan {
+        plan: Arc::new(plan),
+        route: routed.route,
+        credential_generation: routed.credential_generation,
+    }
+}
+
+fn update_douyu_evidence_locked(
+    inner: &mut Inner,
+    room: &RoomRef,
+    route: &Route,
+    credential_generation: u64,
+    observation: crate::platform::douyu::DouyuPlanObservation,
+) {
+    if room.platform != "douyu" {
+        return;
+    }
+    purge_expired_douyu_evidence(inner);
+    let key = douyu_evidence_key(inner, room, route, credential_generation);
+    let existing = inner
+        .douyu_evidence
+        .get(&key)
+        .map(|entry| entry.evidence.clone());
+    match crate::platform::douyu::update_quality_evidence(existing.as_ref(), &observation) {
+        crate::platform::douyu::DouyuEvidenceDecision::Keep => {}
+        crate::platform::douyu::DouyuEvidenceDecision::Update(evidence) => {
+            inner.douyu_evidence.insert(
+                key,
+                StoredDouyuEvidence {
+                    at: Instant::now(),
+                    evidence,
+                },
+            );
+        }
+        crate::platform::douyu::DouyuEvidenceDecision::Clear => {
+            inner.douyu_evidence.remove(&key);
+        }
+    }
+}
+
+/// 取流发出前捕获的斗鱼请求代次与现场场次；返回时两者都必须仍匹配。
+#[derive(Clone, Copy, Debug)]
+struct DouyuRequestContext {
+    request_seq: u64,
+    live_session: u64,
+    epoch: (u64, u64),
+}
+
+fn capture_douyu_request(inner: &mut Inner, gate_key: &str) -> DouyuRequestContext {
+    inner.douyu_request_seq = inner.douyu_request_seq.wrapping_add(1).max(1);
+    DouyuRequestContext {
+        request_seq: inner.douyu_request_seq,
+        live_session: current_live_session(inner, gate_key),
+        epoch: inner.epoch_for("douyu"),
+    }
+}
+
+fn douyu_request_is_current(inner: &Inner, gate_key: &str, context: DouyuRequestContext) -> bool {
+    inner.epoch_for("douyu") == context.epoch
+        && current_live_session(inner, gate_key) == context.live_session
+        && context.request_seq
+            > inner
+                .douyu_last_applied_request
+                .get(gate_key)
+                .copied()
+                .unwrap_or(0)
+}
+
+/// 只有发出时捕获的场次和请求代次仍是最新，成功响应才可更新现场状态与权限证据。
+fn record_douyu_plan_success_locked(
+    inner: &mut Inner,
+    room: &RoomRef,
+    route: &Route,
+    credential_generation: u64,
+    context: DouyuRequestContext,
+    observation: Option<crate::platform::douyu::DouyuPlanObservation>,
+) {
+    if room.platform != "douyu" {
+        return;
+    }
+    let gate_key = room_gate(room);
+    if !douyu_request_is_current(inner, &gate_key, context) {
+        return;
+    }
+    observe_room_live_state(inner, &gate_key, true);
+    inner
+        .douyu_last_applied_request
+        .insert(gate_key, context.request_seq);
+    if let Some(observation) = observation {
+        update_douyu_evidence_locked(inner, room, route, credential_generation, observation);
+    }
+}
+
 /// 丢掉这个房间的播放地址与房间信息缓存，但保留失败退避。
 /// 录制续录、看播侧重连都只该丢地址，不该替监控清冷却（A5/B3）。
 fn drop_address_cache(inner: &mut Inner, room: &RoomRef) {
@@ -313,6 +490,22 @@ struct FreshInfoResult {
     credential_generation: u64,
 }
 
+/// 斗鱼短期权限上限证据的隔离键：房间实际直播场次、凭据代次与出口共同决定是否仍适用。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct DouyuEvidenceKey {
+    gate_key: String,
+    live_session: u64,
+    credential_generation: u64,
+    egress: u64,
+}
+
+struct StoredDouyuEvidence {
+    at: Instant,
+    evidence: crate::platform::douyu::DouyuQualityEvidence,
+}
+
+const DEFAULT_LIVE_SESSION: u64 = 1;
+
 #[derive(Default)]
 struct Inner {
     groups: HashMap<PlanKey, Cached<RoutedPlan>>,
@@ -330,6 +523,15 @@ struct Inner {
     viewing_until: HashMap<String, Instant>,
     /// 录制场次代次：换场时递增，旧录制地址缓存与旧计划结果失效。
     recording_scenes: HashMap<String, u64>,
+    /// 房间实际直播场次代次：下播再开、确认新场与清房间时推进，供短期平台证据失效。
+    live_sessions: HashMap<String, u64>,
+    /// 已观察到下播的房间；再次在播时推进 live_session。
+    offline_rooms: HashSet<String>,
+    /// 斗鱼画质上限短期证据；只由 broker 在取计划返回处合并，不改写平台原始缓存计划。
+    douyu_evidence: HashMap<DouyuEvidenceKey, StoredDouyuEvidence>,
+    /// 斗鱼取流请求发出代次与每房最后采用的响应代次；阻止早发晚到的旧响应回写证据。
+    douyu_request_seq: u64,
+    douyu_last_applied_request: HashMap<String, u64>,
     /// 凭据变更代次：clear_groups 全局递增，clear_platform_groups 仅递增对应平台，用来丢弃在途请求的旧结果
     epoch: u64,
     platform_epochs: HashMap<String, u64>,
@@ -588,6 +790,10 @@ impl StreamBroker {
         });
         inner.infos.remove(&gate_key);
         inner.fresh_info_results.remove(&gate_key);
+        // 确认进入新直播场次：短期平台证据不能跨场沿用，观看与录制分别保留自己的计划缓存。
+        bump_live_session(&mut inner, &gate_key);
+        inner.offline_rooms.remove(&gate_key);
+        clear_douyu_evidence_for_gate(&mut inner, &gate_key);
         tracing::debug!(
             platform = room.platform,
             room_key = room.room_key,
@@ -675,11 +881,16 @@ impl StreamBroker {
                 continue;
             }
 
-            let epoch = self
-                .inner
-                .lock()
-                .expect("broker 状态被污染")
-                .epoch_for(&room.platform);
+            let (epoch, douyu_request) = {
+                let mut inner = self.inner.lock().expect("broker 状态被污染");
+                let epoch = inner.epoch_for(&room.platform);
+                let douyu_request = if room.platform == "douyu" {
+                    Some(capture_douyu_request(&mut inner, &gate_key))
+                } else {
+                    None
+                };
+                (epoch, douyu_request)
+            };
             if !manager.current(&route)
                 || key.base.credential_generation != crate::credential::generation(&room.platform)
             {
@@ -753,63 +964,107 @@ impl StreamBroker {
                         drop(guard);
                         continue;
                     }
+                    let douyu_observation = if room.platform == "douyu" {
+                        crate::platform::douyu::plan_observation(qn, &plan)
+                    } else {
+                        None
+                    };
                     match finalize_plan(room, plan, &actual_route, &manager) {
                         FinalizeOutcome::Ready(routed) => {
                             if !routed.current() {
                                 drop(guard);
                                 continue;
                             }
-                            {
+                            let output = {
                                 let mut inner = self.inner.lock().expect("broker 状态被污染");
                                 if inner.epoch_for(&room.platform) == epoch
                                     && cred_current
                                     && routed.current()
                                 {
-                                    // 探测成功也写入 60 秒地址缓存，但不清退避；普通取流成功才清冷却。
-                                    if !opts.probe {
-                                        inner.failures.remove(&gate_key);
-                                    }
-                                    let insert_route = RouteStamp::from_route(&routed.route);
-                                    let insert_key = PlanKey {
-                                        base: StreamKey {
-                                            recording: key.base.recording,
-                                            platform: room.platform.to_string(),
-                                            room_key: room.room_key.clone(),
-                                            qn,
-                                            credential_generation: routed.credential_generation,
-                                            recording_scene: key.base.recording_scene,
-                                        },
-                                        route: insert_route.clone(),
+                                    let douyu_write_allowed = match douyu_request {
+                                        Some(context) => {
+                                            douyu_request_is_current(&inner, &gate_key, context)
+                                        }
+                                        None => true,
                                     };
-                                    // 同一房间/档位只保留最新出口这一份有效计划，并清掉旧凭据条目。
-                                    inner.groups.retain(|cached_key, _| {
-                                        if cached_key.base.platform != room.platform {
-                                            return true;
+                                    if !douyu_write_allowed {
+                                        None
+                                    } else {
+                                        // 探测成功也写入 60 秒地址缓存，但不清退避；普通取流成功才清冷却。
+                                        if !opts.probe {
+                                            inner.failures.remove(&gate_key);
                                         }
-                                        if cached_key.base.credential_generation
-                                            != routed.credential_generation
-                                        {
-                                            return false;
+                                        if room.platform == "douyu" {
+                                            if let Some(context) = douyu_request {
+                                                // 只有取流发出时捕获的现场与请求代次仍最新，才可
+                                                // 证明当前场次在播并更新当前场次权限证据。
+                                                record_douyu_plan_success_locked(
+                                                    &mut inner,
+                                                    room,
+                                                    &routed.route,
+                                                    routed.credential_generation,
+                                                    context,
+                                                    douyu_observation,
+                                                );
+                                            }
                                         }
-                                        !(cached_key.base.room_key == room.room_key
-                                            && cached_key.base.recording == key.base.recording
-                                            && cached_key.base.qn == qn)
-                                    });
-                                    inner.groups.insert(
-                                        insert_key,
-                                        Cached {
-                                            at: Instant::now(),
-                                            value: Arc::new(routed.clone()),
-                                            route: Some(insert_route),
-                                            credential_generation: Some(
-                                                routed.credential_generation,
-                                            ),
-                                        },
-                                    );
+                                        let insert_route = RouteStamp::from_route(&routed.route);
+                                        let insert_key = PlanKey {
+                                            base: StreamKey {
+                                                recording: key.base.recording,
+                                                platform: room.platform.to_string(),
+                                                room_key: room.room_key.clone(),
+                                                qn,
+                                                credential_generation: routed.credential_generation,
+                                                recording_scene: key.base.recording_scene,
+                                            },
+                                            route: insert_route.clone(),
+                                        };
+                                        // 同一房间/档位只保留最新出口这一份有效计划，并清掉旧凭据条目。
+                                        inner.groups.retain(|cached_key, _| {
+                                            if cached_key.base.platform != room.platform {
+                                                return true;
+                                            }
+                                            if cached_key.base.credential_generation
+                                                != routed.credential_generation
+                                            {
+                                                return false;
+                                            }
+                                            !(cached_key.base.room_key == room.room_key
+                                                && cached_key.base.recording == key.base.recording
+                                                && cached_key.base.qn == qn)
+                                        });
+                                        purge_expired_douyu_evidence(&mut inner);
+                                        // 缓存保留平台原始计划；返回时按当前短期证据叠加，避免旧状态固化。
+                                        inner.groups.insert(
+                                            insert_key,
+                                            Cached {
+                                                at: Instant::now(),
+                                                value: Arc::new(routed.clone()),
+                                                route: Some(insert_route),
+                                                credential_generation: Some(
+                                                    routed.credential_generation,
+                                                ),
+                                            },
+                                        );
+                                        let evidence = lookup_douyu_evidence(
+                                            &inner,
+                                            room,
+                                            &routed.route,
+                                            routed.credential_generation,
+                                        );
+                                        Some(overlay_douyu_evidence(
+                                            routed.clone(),
+                                            evidence.as_ref(),
+                                            &room.platform,
+                                        ))
+                                    }
+                                } else {
+                                    None
                                 }
-                            }
+                            };
                             drop(guard);
-                            return Ok(routed);
+                            return Ok(output.unwrap_or(routed));
                         }
                         FinalizeOutcome::Refetch { route: next } => {
                             if media_refetched || line_switches >= 1 || !manager.current(&next) {
@@ -867,10 +1122,26 @@ impl StreamBroker {
                             continue;
                         }
                     }
-                    if !opts.probe || err.prevents_alternate() {
+                    let observe_not_live =
+                        room.platform == "douyu" && matches!(&err, PlatformError::NotLive);
+                    if !opts.probe || err.prevents_alternate() || observe_not_live {
                         let mut inner = self.inner.lock().expect("broker 状态被污染");
                         if inner.epoch_for(&room.platform) == epoch && cred_current {
-                            self.note_failure_on(&mut inner, &gate_key, &err, Some(&actual_route));
+                            if observe_not_live
+                                && douyu_request.is_some_and(|context| {
+                                    douyu_request_is_current(&inner, &gate_key, context)
+                                })
+                            {
+                                observe_room_live_state(&mut inner, &gate_key, false);
+                            }
+                            if !opts.probe || err.prevents_alternate() {
+                                self.note_failure_on(
+                                    &mut inner,
+                                    &gate_key,
+                                    &err,
+                                    Some(&actual_route),
+                                );
+                            }
                         }
                     }
                     drop(guard);
@@ -1040,6 +1311,9 @@ impl StreamBroker {
                         drop(guard);
                         continue;
                     }
+                    if room.platform == "douyu" {
+                        observe_room_live_state(&mut inner, &gate_key, info.is_live);
+                    }
                     inner.failures.remove(&gate_key);
                     let route_stamp = RouteStamp::from_route(&actual_route);
                     inner.infos.insert(
@@ -1128,6 +1402,11 @@ impl StreamBroker {
         let mut inner = self.inner.lock().expect("broker 状态被污染");
         drop_address_cache(&mut inner, room);
         let gate_key = room_gate(room);
+        clear_douyu_evidence_for_gate(&mut inner, &gate_key);
+        inner.douyu_last_applied_request.remove(&gate_key);
+        if room.platform == "douyu" {
+            bump_live_session(&mut inner, &gate_key);
+        }
         if inner
             .failures
             .get(&gate_key)
@@ -1149,6 +1428,8 @@ impl StreamBroker {
         inner.groups.clear();
         inner.infos.clear();
         inner.fresh_info_results.clear();
+        inner.douyu_evidence.clear();
+        inner.douyu_last_applied_request.clear();
         inner.epoch = inner.epoch.wrapping_add(1);
         tracing::debug!("账号凭据变更，已清空取流与房间信息缓存");
     }
@@ -1176,6 +1457,12 @@ impl StreamBroker {
             .retain(|key, weak| key != &gate_key || weak.strong_count() > 0);
         inner.gates.remove(&gate_key);
         inner.failures.remove(&gate_key);
+        clear_douyu_evidence_for_gate(&mut inner, &gate_key);
+        inner.douyu_last_applied_request.remove(&gate_key);
+        // 保留推进后的场次代次：清理前发出的在途请求返回时必须识别为过期，
+        // 不能因默认值相同而重新命中或回写新状态。
+        bump_live_session(&mut inner, &gate_key);
+        inner.offline_rooms.remove(&gate_key);
         tracing::debug!(platform, room_key, "已清理房间流缓存");
     }
 
@@ -1188,6 +1475,21 @@ impl StreamBroker {
         inner
             .fresh_info_results
             .retain(|key, _| !key.starts_with(&prefix));
+        inner
+            .douyu_evidence
+            .retain(|key, _| !key.gate_key.starts_with(&prefix));
+        inner
+            .douyu_last_applied_request
+            .retain(|key, _| !key.starts_with(&prefix));
+        let live_keys: Vec<String> = inner
+            .live_sessions
+            .keys()
+            .filter(|key| key.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for key in live_keys {
+            bump_live_session(&mut inner, &key);
+        }
         let entry = inner
             .platform_epochs
             .entry(platform.to_string())
@@ -1239,7 +1541,15 @@ impl StreamBroker {
         for key in stale {
             inner.groups.remove(&key);
         }
-        hit
+        let routed = hit?;
+        purge_expired_douyu_evidence(&mut inner);
+        let evidence =
+            lookup_douyu_evidence(&inner, room, &routed.route, routed.credential_generation);
+        Some(overlay_douyu_evidence(
+            routed,
+            evidence.as_ref(),
+            &room.platform,
+        ))
     }
 
     fn cached_info_for(
@@ -3348,5 +3658,551 @@ mod media_candidate_tests {
         assert!(broker
             .check_backoff(&room_gate(&room), &route, true)
             .is_none());
+    }
+
+    fn douyu_room(room_key: &str) -> RoomRef {
+        RoomRef {
+            platform: "douyu".to_string(),
+            room_key: room_key.to_string(),
+            canonical_url: String::new(),
+            input: String::new(),
+        }
+    }
+
+    fn douyu_quality(qn: u32, label: &str, rank_kbps: Option<u32>) -> omnirec_ipc::QualityInfo {
+        omnirec_ipc::QualityInfo {
+            qn,
+            label: label.to_string(),
+            hint: None,
+            available: true,
+            codec: Some("h264".into()),
+            short_label: Some(label.to_string()),
+            codecs: vec!["h264".into()],
+            unavailable_reason: None,
+            rank_kbps,
+        }
+    }
+
+    fn douyu_plan(lines: &[(i64, i64)], total_lines: usize) -> StreamPlan {
+        let qualities = vec![
+            douyu_quality(10_000, "原画2K60", None),
+            douyu_quality(401, "蓝光8M", Some(8000)),
+            douyu_quality(400, "蓝光4M", Some(4000)),
+            douyu_quality(250, "超清", Some(2000)),
+        ];
+        let groups = lines
+            .iter()
+            .enumerate()
+            .map(|(index, (rate, bit))| {
+                let mut attrs = std::collections::BTreeMap::new();
+                attrs.insert("rate".to_string(), rate.to_string());
+                attrs.insert("bit".to_string(), bit.to_string());
+                attrs.insert("lineTotal".to_string(), total_lines.to_string());
+                attrs.insert("qn".to_string(), format!("rate-{rate}"));
+                StreamGroup {
+                    name: format!("line{}", index + 1),
+                    priority: index as u32,
+                    candidates: vec![StreamCandidate {
+                        id: format!("{rate}-{index}"),
+                        name: format!("{rate} · FLV · H.264"),
+                        weight: *rate as f64,
+                        format: crate::platform::StreamFormat::Flv,
+                        codec: Some(crate::platform::Codec::H264),
+                        width: None,
+                        height: None,
+                        fps: None,
+                        bitrate_kbps: (*bit > 0).then_some(*bit as u32),
+                        url: Some(format!("https://cdn.example/{index}.flv")),
+                        headers: std::collections::BTreeMap::new(),
+                        attrs,
+                    }],
+                }
+            })
+            .collect();
+        StreamPlan { groups, qualities }
+    }
+
+    fn douyu_observation(
+        qn: u32,
+        lines: &[(i64, i64)],
+        total_lines: usize,
+    ) -> crate::platform::douyu::DouyuPlanObservation {
+        crate::platform::douyu::plan_observation(qn, &douyu_plan(lines, total_lines))
+            .expect("斗鱼观察应可解析")
+    }
+
+    fn quality_available(qualities: &[omnirec_ipc::QualityInfo], qn: u32) -> bool {
+        qualities
+            .iter()
+            .find(|quality| quality.qn == qn)
+            .expect("画质档位存在")
+            .available
+    }
+
+    #[test]
+    fn douyu_evidence_applies_on_cache_hit_and_expires_without_mutating_cached_plan() {
+        let broker = StreamBroker::new();
+        let target = douyu_room("test-cache-evidence");
+        let manager = crate::proxy::manager();
+        let route = manager
+            .route("douyu", Purpose::Stream, None)
+            .expect("默认出口路由");
+        let credential_generation = crate::credential::generation("douyu");
+        let raw_plan = Arc::new(StreamPlan {
+            groups: Vec::new(),
+            qualities: vec![
+                douyu_quality(10_000, "原画2K60", None),
+                douyu_quality(400, "蓝光4M", Some(4000)),
+            ],
+        });
+        let raw_quality_available = raw_plan.qualities[0].available;
+        let stamp = RouteStamp::from_route(&route);
+        let key = PlanKey {
+            base: StreamKey {
+                recording: false,
+                platform: target.platform.clone(),
+                room_key: target.room_key.clone(),
+                qn: 10_000,
+                credential_generation,
+                recording_scene: 0,
+            },
+            route: stamp.clone(),
+        };
+        {
+            let mut inner = broker.inner.lock().expect("broker 状态被污染");
+            inner.groups.insert(
+                key,
+                Cached {
+                    at: Instant::now(),
+                    value: Arc::new(RoutedPlan {
+                        plan: raw_plan.clone(),
+                        route: route.clone(),
+                        credential_generation,
+                    }),
+                    route: Some(stamp),
+                    credential_generation: Some(credential_generation),
+                },
+            );
+            update_douyu_evidence_locked(
+                &mut inner,
+                &target,
+                &route,
+                credential_generation,
+                douyu_observation(10_000, &[(4, 4000), (4, 4000)], 2),
+            );
+        }
+
+        let hit = broker
+            .cached_routed_plan(&target, 10_000, &manager)
+            .expect("缓存命中");
+        assert!(!quality_available(&hit.qualities, 10_000));
+        assert_eq!(
+            hit.qualities
+                .iter()
+                .find(|quality| quality.qn == 10_000)
+                .unwrap()
+                .unavailable_reason
+                .as_deref(),
+            Some("unavailable")
+        );
+        assert!(quality_available(&hit.qualities, 400));
+        {
+            let inner = broker.inner.lock().expect("broker 状态被污染");
+            let cached = inner.groups.values().next().expect("缓存计划仍在");
+            assert_eq!(
+                cached.value.plan.qualities[0].available, raw_quality_available,
+                "叠加证据不得改写缓存中的平台原始计划"
+            );
+        }
+
+        // 证据超过取流缓存有效期后，同一条缓存命中立即恢复平台原始可用状态。
+        {
+            let mut inner = broker.inner.lock().expect("broker 状态被污染");
+            for entry in inner.douyu_evidence.values_mut() {
+                entry.at = Instant::now() - GROUPS_TTL - Duration::from_secs(1);
+            }
+        }
+        let hit = broker
+            .cached_routed_plan(&target, 10_000, &manager)
+            .expect("过期证据不影响仍有效的地址缓存");
+        assert!(quality_available(&hit.qualities, 10_000));
+        assert_eq!(
+            hit.qualities
+                .iter()
+                .find(|quality| quality.qn == 10_000)
+                .unwrap()
+                .unavailable_reason,
+            None
+        );
+        assert!(
+            broker
+                .inner
+                .lock()
+                .expect("broker 状态被污染")
+                .douyu_evidence
+                .is_empty(),
+            "过期证据应被清理"
+        );
+    }
+
+    #[test]
+    fn douyu_low_tier_success_keeps_cap_and_high_success_unlocks() {
+        let broker = StreamBroker::new();
+        let target = douyu_room("test-evidence-update");
+        let route = crate::proxy::manager()
+            .route("douyu", Purpose::Stream, None)
+            .expect("默认出口路由");
+        let credential_generation = crate::credential::generation("douyu");
+        let gate = room_gate(&target);
+        {
+            let mut inner = broker.inner.lock().expect("broker 状态被污染");
+            update_douyu_evidence_locked(
+                &mut inner,
+                &target,
+                &route,
+                credential_generation,
+                douyu_observation(10_000, &[(4, 4000), (4, 4000)], 2),
+            );
+            broker.note_failure_on(
+                &mut inner,
+                &gate,
+                &PlatformError::Network("fixture".into()),
+                Some(&route),
+            );
+        }
+        let cap_snapshot = {
+            let inner = broker.inner.lock().expect("broker 状态被污染");
+            lookup_douyu_evidence(&inner, &target, &route, credential_generation)
+                .expect("原画回退应有上限证据")
+        };
+
+        // 低档成功不能解除原画限制，也不能改动其它失败退避控制状态。
+        {
+            let mut inner = broker.inner.lock().expect("broker 状态被污染");
+            update_douyu_evidence_locked(
+                &mut inner,
+                &target,
+                &route,
+                credential_generation,
+                douyu_observation(400, &[(4, 4000), (4, 4000)], 2),
+            );
+            assert_eq!(
+                lookup_douyu_evidence(&inner, &target, &route, credential_generation),
+                Some(cap_snapshot)
+            );
+            assert!(inner.failures.contains_key(&gate));
+        }
+        let mut qualities = vec![
+            douyu_quality(10_000, "原画2K60", None),
+            douyu_quality(401, "蓝光8M", Some(8000)),
+            douyu_quality(400, "蓝光4M", Some(4000)),
+        ];
+        {
+            let inner = broker.inner.lock().expect("broker 状态被污染");
+            let evidence = lookup_douyu_evidence(&inner, &target, &route, credential_generation)
+                .expect("低档成功后仍保留上限");
+            crate::platform::douyu::apply_quality_evidence(&mut qualities, Some(&evidence));
+        }
+        assert!(!quality_available(&qualities, 10_000));
+        assert!(!quality_available(&qualities, 401));
+        assert!(quality_available(&qualities, 400));
+
+        // 同场新鲜的高档成功（8M）立即解除旧 4M 上限到 8M。
+        {
+            let mut inner = broker.inner.lock().expect("broker 状态被污染");
+            update_douyu_evidence_locked(
+                &mut inner,
+                &target,
+                &route,
+                credential_generation,
+                douyu_observation(401, &[(8, 8000), (8, 8000)], 2),
+            );
+            let evidence = lookup_douyu_evidence(&inner, &target, &route, credential_generation)
+                .expect("提升后的上限仍在");
+            let mut raised = qualities.clone();
+            crate::platform::douyu::apply_quality_evidence(&mut raised, Some(&evidence));
+            assert!(quality_available(&raised, 401));
+            assert!(!quality_available(&raised, 10_000));
+        }
+        // 原画真实成功立即清除限制。
+        {
+            let mut inner = broker.inner.lock().expect("broker 状态被污染");
+            update_douyu_evidence_locked(
+                &mut inner,
+                &target,
+                &route,
+                credential_generation,
+                douyu_observation(10_000, &[(0, 0), (0, 0)], 2),
+            );
+            assert_eq!(
+                lookup_douyu_evidence(&inner, &target, &route, credential_generation),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn douyu_evidence_invalidates_on_offline_reopen_new_scene_credential_egress_and_purge() {
+        let broker = StreamBroker::new();
+        let platform = "douyu";
+        let target = douyu_room("test-evidence-scope");
+        let gate = room_gate(&target);
+        let route = crate::proxy::manager()
+            .route(platform, Purpose::Stream, None)
+            .expect("默认出口路由");
+        let credential_generation = crate::credential::generation(platform);
+        let seed = |inner: &mut Inner| {
+            update_douyu_evidence_locked(
+                inner,
+                &target,
+                &route,
+                credential_generation,
+                douyu_observation(10_000, &[(4, 4000), (4, 4000)], 2),
+            );
+        };
+        {
+            let mut inner = broker.inner.lock().expect("broker 状态被污染");
+            seed(&mut inner);
+        }
+        let present = |inner: &Inner| {
+            lookup_douyu_evidence(inner, &target, &route, credential_generation).is_some()
+        };
+        {
+            let inner = broker.inner.lock().expect("broker 状态被污染");
+            assert!(present(&inner));
+        }
+
+        // 直播结束立即清证据；再次开播推进场次且不沿用旧限制。
+        {
+            let mut inner = broker.inner.lock().expect("broker 状态被污染");
+            observe_room_live_state(&mut inner, &gate, false);
+            assert!(!present(&inner));
+            seed(&mut inner);
+            observe_room_live_state(&mut inner, &gate, true);
+            assert!(!present(&inner));
+            assert_eq!(
+                inner.live_sessions.get(&gate).copied(),
+                Some(3),
+                "下播与再次开播应推进实际直播场次"
+            );
+        }
+        // 确认换场（录制/观看共享实际场次）也不沿用旧证据。
+        {
+            let mut inner = broker.inner.lock().expect("broker 状态被污染");
+            seed(&mut inner);
+        }
+        let _ = broker.begin_recording_scene(&target);
+        {
+            let inner = broker.inner.lock().expect("broker 状态被污染");
+            assert!(!present(&inner));
+        }
+
+        // 凭据代次与出口变化后原键不再命中。
+        {
+            let mut inner = broker.inner.lock().expect("broker 状态被污染");
+            seed(&mut inner);
+            assert!(lookup_douyu_evidence(
+                &inner,
+                &target,
+                &route,
+                credential_generation.wrapping_add(1)
+            )
+            .is_none());
+            let mut changed_egress = route.clone();
+            changed_egress.revision = changed_egress.revision.wrapping_add(1);
+            assert!(
+                lookup_douyu_evidence(&inner, &target, &changed_egress, credential_generation)
+                    .is_none()
+            );
+        }
+
+        // 手动失效、清平台凭据缓存、清房间都清除证据。
+        broker.invalidate(&target);
+        {
+            let inner = broker.inner.lock().expect("broker 状态被污染");
+            assert!(!present(&inner));
+        }
+        {
+            let mut inner = broker.inner.lock().expect("broker 状态被污染");
+            seed(&mut inner);
+        }
+        broker.clear_platform_groups(platform);
+        {
+            let inner = broker.inner.lock().expect("broker 状态被污染");
+            assert!(!present(&inner));
+        }
+        let session_before_purge = {
+            let mut inner = broker.inner.lock().expect("broker 状态被污染");
+            seed(&mut inner);
+            current_live_session(&inner, &gate)
+        };
+        broker.purge_room(platform, &target.room_key);
+        let inner = broker.inner.lock().expect("broker 状态被污染");
+        assert!(!present(&inner));
+        assert!(
+            current_live_session(&inner, &gate) > session_before_purge,
+            "清理房间必须推进场次代次以拒绝清理前发出的在途响应"
+        );
+        assert!(!inner.offline_rooms.contains(&gate));
+    }
+
+    #[test]
+    fn douyu_stale_scene_success_cannot_mark_live_or_write_new_scene_evidence() {
+        let broker = StreamBroker::new();
+        let target = douyu_room("test-stale-scene");
+        let gate = room_gate(&target);
+        let route = crate::proxy::manager()
+            .route("douyu", Purpose::Stream, None)
+            .expect("默认出口路由");
+        let credential_generation = crate::credential::generation("douyu");
+        let stale_context = {
+            let mut inner = broker.inner.lock().expect("broker 状态被污染");
+            capture_douyu_request(&mut inner, &gate)
+        };
+
+        // 请求发出后才观察到下播；旧响应不能触发虚假开播或写回旧上限。
+        {
+            let mut inner = broker.inner.lock().expect("broker 状态被污染");
+            observe_room_live_state(&mut inner, &gate, false);
+            let session_after_offline = current_live_session(&inner, &gate);
+            record_douyu_plan_success_locked(
+                &mut inner,
+                &target,
+                &route,
+                credential_generation,
+                stale_context,
+                Some(douyu_observation(10_000, &[(4, 4000), (4, 4000)], 2)),
+            );
+            assert!(
+                inner.offline_rooms.contains(&gate),
+                "过期成功响应不能清除下播状态造成虚假开播"
+            );
+            assert_eq!(
+                current_live_session(&inner, &gate),
+                session_after_offline,
+                "过期响应不应推进或改写现场场次"
+            );
+            assert!(
+                lookup_douyu_evidence(&inner, &target, &route, credential_generation).is_none()
+            );
+        }
+
+        // 之后真实下播再开进入新场；旧请求响应仍不能把旧上限写入新场次。
+        {
+            let mut inner = broker.inner.lock().expect("broker 状态被污染");
+            observe_room_live_state(&mut inner, &gate, true);
+            assert!(!inner.offline_rooms.contains(&gate));
+            let session_new_scene = current_live_session(&inner, &gate);
+            record_douyu_plan_success_locked(
+                &mut inner,
+                &target,
+                &route,
+                credential_generation,
+                stale_context,
+                Some(douyu_observation(10_000, &[(4, 4000), (4, 4000)], 2)),
+            );
+            assert_eq!(current_live_session(&inner, &gate), session_new_scene);
+            assert!(
+                lookup_douyu_evidence(&inner, &target, &route, credential_generation).is_none(),
+                "旧场响应不能把旧上限写入新场次"
+            );
+        }
+
+        // 清理房间同样推进场次；清理前发出的请求返回后不能重新写入证据。
+        let purge_context = {
+            let mut inner = broker.inner.lock().expect("broker 状态被污染");
+            capture_douyu_request(&mut inner, &gate)
+        };
+        broker.purge_room("douyu", &target.room_key);
+        {
+            let mut inner = broker.inner.lock().expect("broker 状态被污染");
+            record_douyu_plan_success_locked(
+                &mut inner,
+                &target,
+                &route,
+                credential_generation,
+                purge_context,
+                Some(douyu_observation(10_000, &[(4, 4000), (4, 4000)], 2)),
+            );
+            assert!(
+                lookup_douyu_evidence(&inner, &target, &route, credential_generation).is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn douyu_older_request_response_cannot_overwrite_newer_high_success_evidence() {
+        let broker = StreamBroker::new();
+        let target = douyu_room("test-request-order");
+        let gate = room_gate(&target);
+        let route = crate::proxy::manager()
+            .route("douyu", Purpose::Stream, None)
+            .expect("默认出口路由");
+        let credential_generation = crate::credential::generation("douyu");
+        let (low_context, high_context) = {
+            let mut inner = broker.inner.lock().expect("broker 状态被污染");
+            update_douyu_evidence_locked(
+                &mut inner,
+                &target,
+                &route,
+                credential_generation,
+                douyu_observation(10_000, &[(4, 4000), (4, 4000)], 2),
+            );
+            let low = capture_douyu_request(&mut inner, &gate);
+            let high = capture_douyu_request(&mut inner, &gate);
+            assert!(low.request_seq < high.request_seq);
+            (low, high)
+        };
+
+        {
+            let mut inner = broker.inner.lock().expect("broker 状态被污染");
+            // 低档请求先发出，但高档请求后发先成功：旧上限被解除。
+            record_douyu_plan_success_locked(
+                &mut inner,
+                &target,
+                &route,
+                credential_generation,
+                high_context,
+                Some(douyu_observation(10_000, &[(0, 0), (0, 0)], 2)),
+            );
+            assert!(
+                lookup_douyu_evidence(&inner, &target, &route, credential_generation).is_none()
+            );
+            assert_eq!(
+                inner.douyu_last_applied_request.get(&gate).copied(),
+                Some(high_context.request_seq)
+            );
+
+            // 早发低档请求晚到（即使结果看起来像新的权限上限）也不能回写旧权限。
+            record_douyu_plan_success_locked(
+                &mut inner,
+                &target,
+                &route,
+                credential_generation,
+                low_context,
+                Some(douyu_observation(400, &[(3, 3000), (3, 3000)], 2)),
+            );
+            assert!(
+                lookup_douyu_evidence(&inner, &target, &route, credential_generation).is_none()
+            );
+            assert_eq!(
+                inner.douyu_last_applied_request.get(&gate).copied(),
+                Some(high_context.request_seq)
+            );
+
+            // 后续真正更新的请求仍可建立新的短期证据。
+            let newer = capture_douyu_request(&mut inner, &gate);
+            record_douyu_plan_success_locked(
+                &mut inner,
+                &target,
+                &route,
+                credential_generation,
+                newer,
+                Some(douyu_observation(400, &[(3, 3000), (3, 3000)], 2)),
+            );
+            assert!(
+                lookup_douyu_evidence(&inner, &target, &route, credential_generation).is_some()
+            );
+        }
     }
 }

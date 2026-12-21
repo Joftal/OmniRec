@@ -704,6 +704,40 @@ pub struct ViewSlotInfo {
     pub error_code: Option<String>,
     #[serde(default)]
     pub waiting_reason: Option<String>,
+    /// 源实例唯一标识；未确认时为 None。
+    #[serde(default)]
+    pub source_generation: Option<String>,
+    /// 当前实际档位的完整展示名；首帧确认前为 None。
+    #[serde(default)]
+    pub actual_label: Option<String>,
+    /// 用户目标档位的展示名；未知时为 None。
+    #[serde(default)]
+    pub target_label: Option<String>,
+    /// same / lower / higher / unknown / pending
+    #[serde(default)]
+    pub quality_relation: Option<String>,
+    /// 档位比较原因短码；无依据时为 None。
+    #[serde(default)]
+    pub quality_reason: Option<String>,
+    /// 实际播放编码；未知时为 None。
+    #[serde(default)]
+    pub actual_codec: Option<String>,
+    /// 实际封装格式；未知时为 None。
+    #[serde(default)]
+    pub actual_format: Option<String>,
+}
+
+/// 当前 WebView 可播放的视频编码能力；None 表示缺失或未知。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../src/lib/bindings/")]
+pub struct ViewCodecSupport {
+    #[serde(default)]
+    pub h264: Option<bool>,
+    #[serde(default)]
+    pub h265: Option<bool>,
+    #[serde(default)]
+    pub av1: Option<bool>,
 }
 
 /// 一条可用线路（来自取流结果的分组），用于手动指定录制线路。
@@ -730,19 +764,33 @@ pub struct LineInfo {
     pub candidates: usize,
 }
 
-/// 一档画质：qn 是应用内请求用的统一值，label/hint 是平台真实名称与补充信息。
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+/// 一档画质：qn 是应用内请求用的统一值。
+///
+/// label 是完整平台展示名（含高帧率等标签），hint 只补充编码、码率等，不重复标签。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../../src/lib/bindings/")]
 pub struct QualityInfo {
     pub qn: u32,
     pub label: String,
-    /// 码率、编码或「当前不可用」的原因。
+    /// 补充编码、码率等；不重复 label 里的标签。
     pub hint: Option<String>,
     /// 当前房间 / 账号是否真的可选。
     pub available: bool,
     /// h264 / h265 / av1 / unknown
     pub codec: Option<String>,
+    /// 无标签短名；未知时为 None。
+    #[serde(default)]
+    pub short_label: Option<String>,
+    /// 可播放编码列表：h264 / h265 / av1 / unknown；为空时回看 codec。
+    #[serde(default)]
+    pub codecs: Vec<String>,
+    /// 有具体依据的不可用原因：permission / unavailable；不确定时为 None。
+    #[serde(default)]
+    pub unavailable_reason: Option<String>,
+    /// 明确可比较的码率（kbps）；未知时为 None。
+    #[serde(default)]
+    pub rank_kbps: Option<u32>,
 }
 
 /// 当前房间的画质与线路能力清单。

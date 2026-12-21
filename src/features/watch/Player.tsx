@@ -1,5 +1,5 @@
 import Hls from "hls.js";
-import { Check, ChevronLeft, ChevronRight, Expand, Maximize2, Minimize2, Scan } from "lucide-react";
+import { Check, ChevronDown, ChevronLeft, ChevronRight, Expand, Maximize2, Minimize2, Scan } from "lucide-react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
@@ -33,7 +33,27 @@ import {
   requestDocumentFullscreen,
 } from "../../lib/fullscreenCompat";
 import { formatDroppedFrames, type PlayerStats } from "./playerStats";
-import { mediaSpecLabel } from "../recording/mediaSpec";
+import {
+  buildLineRows,
+  buildQualityMenuRows,
+  clearMediaRecoveryCycle,
+  createMediaRecoveryState,
+  createNativeDecodeAttemptState,
+  hasPresentableFirstFrame,
+  hlsNetworkErrorAction,
+  MEDIA_RECOVERY_DEDUPE_MS,
+  NATIVE_MEDIA_ERR_DECODE,
+  nativeMediaErrorAction,
+  nativeRetryResumeSec,
+  observeMediaRecoveryFailure,
+  playbackInfoRows,
+  prepareNativeDecodeAttempt,
+  qualityRelationPresentation,
+  scheduleNativeDecodeRetry,
+  shouldShowLowerQuality,
+} from "./playerPlayback";
+import { preferNativeHls, videoCodecSupported } from "../../lib/codecSupport";
+import { qualityShortText } from "../../lib/platformText";
 import {
   ClipContinuityTracker,
   isInitialFrameAlignment,
@@ -55,6 +75,8 @@ type Props = {
   playbackRate?: number;
   onPlaybackRateChange?: (rate: number) => void;
   onFatal?: (detail: string) => void;
+  /** 当前媒体源首帧解码成功或局部恢复耗尽确证解码失败时回调；仅当前源事件。 */
+  onPlaybackFeedback?: (decoded: boolean) => void;
   /** 叠在画面上的弹幕层（由外部注入，播放器本身不关心实现）。 */
   overlay?: ReactNode | ((readPositionMs: () => number | undefined) => ReactNode);
   danmakuEnabled?: boolean;
@@ -79,32 +101,34 @@ type Props = {
   /** 播放/暂停状态变化，录像回放用它冻结弹幕动画。 */
   onPlayingChange?: (playing: boolean) => void;
   onSeeked?: () => void;
-  /** 状态角标位置。观看页顶部有槽位信息条，角标要挪到左下角，否则会叠字。 */
-  statsCorner?: "top-right" | "bottom-left";
-  /** 观看页把播放统计放进格子标题栏，不再覆盖在视频左下角。 */
-  showStats?: boolean;
-  /** 统计每秒更新一次；外层只用于标题栏展示，不参与播放器渲染。 */
+  /** 统计每秒更新一次；回放可在需要时接收，直播不在父层订阅以免每秒重绘。 */
   onStatsChange?: (stats: PlayerStats | null) => void;
-  /**
-   * 当前播放媒体的实际规格（不含目标档位与显示区域）。
-   * 视频尺寸始终读取播放器实际解码的 videoWidth / videoHeight。
-   */
-  mediaSpec?: {
-    quality?: string | null;
-    mediaKind?: "recording" | "merge" | null;
-    outputMixedDimensions?: boolean | null;
-  };
   /** 画质菜单（直播才有）。选项由平台能力清单提供。 */
   quality?: {
     value: number;
     options: { value: number; label: string; hint?: string; disabled?: boolean }[];
+    /** 首帧确认后的真实完整档名；不能从目标档位猜测。 */
     actual?: string;
+    /** 底栏使用的无标签短名（已本地化、安全）。 */
+    actualShort?: string;
+    /** 用户所选档位的完整档名。 */
+    target?: string;
+    relation?: string | null;
+    /** 已本地化的回退原因说明。 */
+    reasonText?: string;
+    /** 当前实际播放编码与封装（已本地化、安全）。 */
+    codec?: string;
+    format?: string;
     onChange: (value: number) => void;
   };
   /** 线路菜单：默认画质视图，线路作为二级视图。 */
   lines?: {
     value: string | null;
-    options: { value: string | null; label: string; hint?: string }[];
+    options: { value: string | null; label: string; hint?: string; disabled?: boolean }[];
+    /** 当前实际线路的安全展示名。 */
+    actual?: string;
+    /** 偏好线路退让说明（已本地化、安全）。 */
+    fallbackText?: string;
     onChange: (value: string | null) => void;
   };
   /** 重新解析并重连当前流；不传就只重建播放器。 */
@@ -272,6 +296,7 @@ export default function Player({
   playbackRate = 1,
   onPlaybackRateChange,
   onFatal,
+  onPlaybackFeedback,
   overlay,
   danmakuEnabled = true,
   danmakuIdentityPending = false,
@@ -286,10 +311,7 @@ export default function Player({
   onPositionChange,
   onPlayingChange,
   onSeeked,
-  statsCorner = "top-right",
-  showStats = true,
   onStatsChange,
-  mediaSpec,
   quality,
   lines,
   onReload,
@@ -316,6 +338,38 @@ export default function Player({
   // 回调放在 ref 里：外层每次渲染都会传新函数，不能让它触发 hls 重建。
   const fatalRef = useRef(onFatal);
   fatalRef.current = onFatal;
+  const playbackFeedbackRef = useRef(onPlaybackFeedback);
+  playbackFeedbackRef.current = onPlaybackFeedback;
+
+  // 当前媒体源身份：url 或本地重载次数变化都会生成新 token，旧源的迟到事件直接丢弃。
+  const sourceKey = url + "\u0000" + reloadKey;
+  const sourceRef = useRef<{ key: string; token: number }>({ key: sourceKey, token: 1 });
+  if (sourceRef.current.key !== sourceKey) {
+    sourceRef.current = { key: sourceKey, token: sourceRef.current.token + 1 };
+  }
+  const sourceToken = sourceRef.current.token;
+  const [confirmedSourceToken, setConfirmedSourceToken] = useState<number | null>(null);
+  const frameConfirmed = confirmedSourceToken === sourceToken;
+  const feedbackStateRef = useRef({ token: 0, decodedSent: false, failureSent: false });
+  const qualityMenuRef = useRef<HTMLDivElement | null>(null);
+  const previousLineModeRef = useRef(false);
+  const nativeDecodeAttemptsRef = useRef(createNativeDecodeAttemptState());
+
+  const notifyPlaybackFeedback = useCallback((decoded: boolean, token: number) => {
+    if (sourceRef.current.token !== token) return;
+    if (feedbackStateRef.current.token !== token) {
+      feedbackStateRef.current = { token, decodedSent: false, failureSent: false };
+    }
+    const feedback = feedbackStateRef.current;
+    if (decoded) {
+      if (feedback.decodedSent || feedback.failureSent) return;
+      feedback.decodedSent = true;
+    } else {
+      if (feedback.failureSent) return;
+      feedback.failureSent = true;
+    }
+    playbackFeedbackRef.current?.(decoded);
+  }, []);
 
   const [playing, setPlaying] = useState(false);
   const [stats, setStats] = useState<PlayerStats>(EMPTY_STATS);
@@ -335,6 +389,16 @@ export default function Player({
     setStats(next);
     statsChangeRef.current?.(next);
   }, []);
+  const confirmPresentedFrame = useCallback(
+    (video: HTMLVideoElement | null, token: number) => {
+      if (!video || sourceRef.current.token !== token) return;
+      if (!hasPresentableFirstFrame(video)) return;
+      syncVideoDimensions();
+      setConfirmedSourceToken((prev) => (prev === token ? prev : token));
+      notifyPlaybackFeedback(true, token);
+    },
+    [notifyPlaybackFeedback, syncVideoDimensions],
+  );
   // 丢帧数与总帧数都是累计值；保存上一秒采样，换算成每秒增量与窗口占比。
   const lastQualityRef = useRef<{ dropped: number; total: number; at: number } | null>(null);
   useEffect(() => () => statsChangeRef.current?.(null), []);
@@ -342,6 +406,14 @@ export default function Player({
   const [box, setBox] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
   // 点播（回放）才有进度条；拖动时先用 scrubMs 显示预览位置，松手再决定要不要换窗口。
   const vod = durationMs !== undefined && durationMs > 0;
+  // 仅直播且有明确编码依据时，MSE 不支持而原生 HLS 支持才改走原生路径；放在 ref 里，
+  // 避免语言或菜单刷新触发媒体 effect 重建。回放保持原有 HLS.js / 原生分支。
+  const preferNativeLiveRef = useRef(false);
+  preferNativeLiveRef.current = !vod && preferNativeHls(quality?.codec);
+  // 可验证编码不支持是解码失败的明确证据之一（能力探测仍由 B3 统一负责）。
+  const codecUnsupportedRef = useRef(false);
+  codecUnsupportedRef.current =
+    Boolean(quality?.codec) && !videoCodecSupported(quality?.codec);
   // 本地回放连续观看追踪与事件回调。仅 vod 路径触发，直播逻辑完全不走这里。
   const continuityRef = useRef<ClipContinuityTracker | null>(null);
   if (!continuityRef.current) continuityRef.current = new ClipContinuityTracker();
@@ -397,6 +469,8 @@ export default function Player({
   const [qualityOpen, setQualityOpen] = useState(false);
   // 画质菜单默认展示画质列表，线路作为二级视图单独展开。
   const [lineMode, setLineMode] = useState(false);
+  // 播放信息按需展开，不参与选档也不触发重新取流。
+  const [detailsOpen, setDetailsOpen] = useState(false);
   const [fullscreenActive, setFullscreenActive] = useState(false);
   const chromeTimer = useRef<number | undefined>(undefined);
   const wakeChrome = () => {
@@ -728,9 +802,16 @@ export default function Player({
     playingChangeRef.current?.(false);
     statsRef.current = EMPTY_STATS;
     setStats(EMPTY_STATS);
+    lastQualityRef.current = null;
     statsChangeRef.current?.(null);
+    nativeDecodeAttemptsRef.current = prepareNativeDecodeAttempt(
+      nativeDecodeAttemptsRef.current,
+      url,
+      reloadKey,
+    );
 
-    if (Hls.isSupported()) {
+    const preferNativeLive = preferNativeLiveRef.current;
+    if (Hls.isSupported() && !preferNativeLive) {
       const hls = new Hls({
         // 我们产出的不是 LL-HLS（没有 EXT-X-PART），开低延迟模式只会让 hls.js
         // 一直去蹭直播边缘，切画质后容易卡在分片边界上。
@@ -741,7 +822,9 @@ export default function Player({
         // 点播显式给非负秒数（含 0），避免渐进 EVENT 清单无 ENDLIST 时 -1 跳去直播边缘；直播保持 -1。
         startPosition: initialStartSec,
       });
-      let recovered = 0;
+      let recoveryState = createMediaRecoveryState();
+      let recoveryCycleTimer: number | undefined;
+      let networkRecoveries = 0;
       let manifestRetries = 0;
       let manifestLoaded = false;
       let destroyed = false;
@@ -749,9 +832,16 @@ export default function Player({
       let retryTimer: number | undefined;
       let bootTimeout: number | undefined;
       let wd = 0;
+      const clearRecoveryCycleTimer = () => {
+        if (recoveryCycleTimer !== undefined) {
+          window.clearTimeout(recoveryCycleTimer);
+          recoveryCycleTimer = undefined;
+        }
+      };
       const reportFatal = (detail: string) => {
-        if (destroyed || fatalFired) return;
+        if (destroyed || fatalFired || sourceRef.current.token !== sourceToken) return;
         fatalFired = true;
+        clearRecoveryCycleTimer();
         window.clearInterval(wd);
         window.clearTimeout(retryTimer);
         window.clearTimeout(bootTimeout);
@@ -766,7 +856,60 @@ export default function Player({
         }
         fatalRef.current?.(detail);
       };
+      const reportDecodeFailure = (detail: string) => {
+        if (destroyed || fatalFired) return;
+        notifyPlaybackFeedback(false, sourceToken);
+        reportFatal(detail);
+      };
+      const handleMediaFailure = (details: string | null, fromVideoError = false) => {
+        if (destroyed || fatalFired || sourceRef.current.token !== sourceToken) return;
+        const videoDecodeError =
+          fromVideoError || video.error?.code === NATIVE_MEDIA_ERR_DECODE;
+        const step = observeMediaRecoveryFailure(recoveryState, {
+          source: fromVideoError ? "video" : "hls",
+          details,
+          videoDecodeError,
+          codecUnsupported: codecUnsupportedRef.current,
+        });
+        recoveryState = step.state;
+        if (step.action === "paired") return;
+        if (step.action === "decode-failed") {
+          clearRecoveryCycleTimer();
+          reportDecodeFailure(
+            details ?? (videoDecodeError ? "mediaError:3" : "videoDecodeError"),
+          );
+          return;
+        }
+        if (step.action === "fatal") {
+          clearRecoveryCycleTimer();
+          reportFatal(details ?? "videoError");
+          return;
+        }
+        // 新的媒体恢复周期：配对窗口只在同一失败内合并 HLS 与 video.error。
+        clearRecoveryCycleTimer();
+        recoveryCycleTimer = window.setTimeout(() => {
+          recoveryCycleTimer = undefined;
+          recoveryState = clearMediaRecoveryCycle(recoveryState);
+        }, MEDIA_RECOVERY_DEDUPE_MS);
+        reportClockRecovery("hls-media-recovery", video);
+        hls.recoverMediaError();
+      };
+      const onHlsVideoError = () => {
+        if (video.error?.code !== NATIVE_MEDIA_ERR_DECODE) return;
+        handleMediaFailure(null, true);
+      };
+      const closeRecoveryCycle = () => {
+        clearRecoveryCycleTimer();
+        recoveryState = clearMediaRecoveryCycle(recoveryState);
+      };
+      const onHlsMediaRecovered = () => {
+        clearRecoveryCycleTimer();
+        recoveryState = createMediaRecoveryState();
+      };
       hlsRef.current = hls;
+      video.addEventListener("error", onHlsVideoError);
+      hls.on(Hls.Events.MEDIA_ATTACHED, closeRecoveryCycle);
+      hls.on(Hls.Events.FRAG_BUFFERED, onHlsMediaRecovered);
       hls.attachMedia(video);
       hls.loadSource(url);
       bootTimeout = window.setTimeout(() => {
@@ -780,15 +923,9 @@ export default function Player({
         startPlayback(video);
       });
       hls.on(Hls.Events.ERROR, (_event, data) => {
-        if (!data.fatal || destroyed || fatalFired) return;
+        if (!data.fatal || destroyed || fatalFired || sourceRef.current.token !== sourceToken) return;
         if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-          if (recovered < 3) {
-            recovered += 1;
-            reportClockRecovery("hls-media-recovery", video);
-            hls.recoverMediaError();
-            return;
-          }
-          reportFatal(data.details);
+          handleMediaFailure(data.details ?? null);
           return;
         }
         if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
@@ -809,8 +946,8 @@ export default function Player({
             reportFatal(data.details);
             return;
           }
-          if (recovered < 3) {
-            recovered += 1;
+          if (hlsNetworkErrorAction(networkRecoveries) === "retry") {
+            networkRecoveries += 1;
             reportClockRecovery("hls-network-recovery", video);
             hls.startLoad();
             return;
@@ -836,7 +973,9 @@ export default function Player({
         });
         watchdog = step.state;
         if (step.healthy) {
-          recovered = 0;
+          clearRecoveryCycleTimer();
+          recoveryState = createMediaRecoveryState();
+          networkRecoveries = 0;
           reloadsRef.current = 0;
         }
         if (step.action === "nudge") {
@@ -864,9 +1003,11 @@ export default function Player({
       return () => {
         destroyed = true;
         playGenRef.current += 1;
+        clearRecoveryCycleTimer();
         window.clearInterval(wd);
         window.clearTimeout(retryTimer);
         window.clearTimeout(bootTimeout);
+        video.removeEventListener("error", onHlsVideoError);
         hls.destroy();
         hlsRef.current = null;
       };
@@ -879,9 +1020,10 @@ export default function Player({
     let destroyed = false;
     let fatalFired = false;
     let metadataLoaded = false;
+    let recoveryScheduled = false;
     let wd = 0;
     const reportFatal = (detail: string) => {
-      if (destroyed || fatalFired) return;
+      if (destroyed || fatalFired || sourceRef.current.token !== sourceToken) return;
       fatalFired = true;
       window.clearInterval(wd);
       window.clearTimeout(bootTimeout);
@@ -896,11 +1038,39 @@ export default function Player({
       }
       fatalRef.current?.(detail);
     };
+    const reportDecodeFailure = (detail: string) => {
+      if (destroyed || fatalFired) return;
+      notifyPlaybackFeedback(false, sourceToken);
+      reportFatal(detail);
+    };
     const bootTimeout = window.setTimeout(() => {
       if (!metadataLoaded) reportFatal("manifestLoadTimeOut");
     }, MANIFEST_BOOT_TIMEOUT_MS);
     const onNativeError = () => {
-      const code = video.error?.code;
+      if (destroyed || fatalFired || sourceRef.current.token !== sourceToken) return;
+      const code = video.error?.code ?? null;
+      const attemptsUsed =
+        nativeDecodeAttemptsRef.current.url === url ? nativeDecodeAttemptsRef.current.attempts : 0;
+      const action = nativeMediaErrorAction(code, attemptsUsed);
+      if (action === "retry") {
+        if (recoveryScheduled) return;
+        recoveryScheduled = true;
+        const resumeAt = nativeRetryResumeSec(vod, video.currentTime);
+        if (resumeAt !== null) resumeAtSecRef.current = resumeAt;
+        nativeDecodeAttemptsRef.current = scheduleNativeDecodeRetry(
+          url,
+          reloadKey,
+          attemptsUsed,
+        );
+        reportClockRecovery("watchdog-reload", video);
+        pendingReloadCauseRef.current = "watchdog-reload";
+        setReloadKey((value) => value + 1);
+        return;
+      }
+      if (action === "decode-failed") {
+        reportDecodeFailure(code ? `mediaError:${code}` : "mediaError");
+        return;
+      }
       reportFatal(code ? `mediaError:${code}` : "mediaError");
     };
     const onLoaded = () => {
@@ -998,7 +1168,7 @@ export default function Player({
       video.removeAttribute("src");
       video.load();
     };
-  }, [url, reloadKey, vod]);
+  }, [url, reloadKey, vod, sourceToken, notifyPlaybackFeedback]);
 
   // 同窗复用：后端可能返回同一个 url、只更新 offsetMs。此时 hls 不会重建，
   // 必须由 startAtSec 变化把 local currentTime 拉到新位置。
@@ -1126,6 +1296,24 @@ export default function Player({
       for (const name of events) video.removeEventListener(name, onEvent);
     };
   }, [url, reloadKey, syncVideoDimensions]);
+
+  // 首帧确认：必须已有可呈现帧和解码尺寸，loadedmetadata 不算；只认当前媒体源。
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    let confirmed = false;
+    const events = ["loadeddata", "canplay", "playing", "resize"] as const;
+    const checkFirstFrame = () => {
+      if (confirmed || sourceRef.current.token !== sourceToken) return;
+      if (!hasPresentableFirstFrame(video)) return;
+      confirmed = true;
+      confirmPresentedFrame(video, sourceToken);
+    };
+    for (const name of events) video.addEventListener(name, checkFirstFrame);
+    return () => {
+      for (const name of events) video.removeEventListener(name, checkFirstFrame);
+    };
+  }, [sourceToken, confirmPresentedFrame]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -1321,96 +1509,113 @@ export default function Player({
 
   const playbackPct = durationMs && durationMs > 0 ? Math.min(100, ((scrubMs ?? positionMs) / durationMs) * 100) : 0;
   const droppedText = formatDroppedFrames(stats);
-  const hasVideoDims = stats.width > 0 && stats.height > 0;
-  const statsSpecLabel = hasVideoDims
-    ? mediaSpecLabel({
-        quality: mediaSpec?.mediaKind === "merge" ? null : (mediaSpec?.quality ?? null),
-        videoWidth: stats.width,
-        videoHeight: stats.height,
-        mediaKind: mediaSpec?.mediaKind ?? null,
-        outputMixedDimensions:
-          mediaSpec?.mediaKind === "merge" ? (mediaSpec?.outputMixedDimensions ?? null) : null,
+  const qualityRows = quality
+    ? buildQualityMenuRows(quality.options, quality.value, t("watch.qn.auto"))
+    : [];
+  const lineRows = lines ? buildLineRows(lines.options, lines.value) : [];
+  const selectedQualityRow = qualityRows.find((row) => row.selected) ?? null;
+  const selectedLineRow = lineRows.find((row) => row.selected) ?? null;
+  const actualFullName = quality?.actual?.trim() ?? "";
+  const displayedActual = frameConfirmed && actualFullName ? actualFullName : "";
+  const actualShortName = displayedActual
+    ? quality?.actualShort?.trim() || qualityShortText(displayedActual) || displayedActual
+    : "";
+  const lowerQuality = Boolean(
+    quality &&
+      displayedActual &&
+      shouldShowLowerQuality({
+        confirmed: frameConfirmed,
+        selectedValue: quality.value,
+        relation: quality.relation,
+      }),
+  );
+  const lowerTargetName =
+    quality?.target?.trim() ||
+    (quality && quality.value !== 0 && selectedQualityRow && !selectedQualityRow.auto
+      ? selectedQualityRow.label.trim()
+      : "");
+  const qualityTriggerLabel = displayedActual
+    ? actualShortName
+    : t("watch.playback.quality");
+  const qualityAriaLabel = displayedActual
+    ? lowerQuality && lowerTargetName
+      ? t("watch.playback.lowerAria", { actual: displayedActual, target: lowerTargetName })
+      : t("watch.playback.qualityAria", { actual: displayedActual })
+    : t("watch.playback.qualityPending");
+  const relationNotice = quality
+    ? qualityRelationPresentation({
+        confirmed: Boolean(displayedActual),
+        selectedValue: quality.value,
+        relation: quality.relation,
+        reasonText: quality.reasonText,
+        differentText: t("watch.playback.different"),
+        higherText: t("watch.playback.higher"),
       })
-    : "";
-  const statsLabel = statsSpecLabel
-    ? [
-        statsSpecLabel,
-        stats.kbps > 0 ? stats.kbps + " kbps" : null,
-        droppedText ? t("watch.stats.dropped") + " " + droppedText : null,
-      ]
-        .filter(Boolean)
-        .join(" · ")
-    : "";
-
-  const autoLabel = quality?.actual
-    ? t("watch.autoQuality", { q: quality.actual })
-    : t("watch.qn.auto");
-  const qualityLabel =
-    quality?.value === 0
-      ? autoLabel
-      : (quality?.options.find((option) => option.value === quality.value)?.label ??
-        t("watch.qn.auto"));
-  const lineLabel =
-    lines?.options.find((option) => (option.value ?? null) === (lines.value ?? null))?.label ??
-    t("watch.lineAuto");
+    : null;
+  const infoRows = playbackInfoRows({
+    confirmed: frameConfirmed,
+    width: stats.width,
+    height: stats.height,
+    kbps: stats.kbps,
+    droppedText,
+    codec: quality?.codec,
+    format: quality?.format,
+  });
+  const resolutionRow = infoRows.find((row) => row.key === "resolution") ?? null;
+  const detailRows = infoRows.filter((row) => row.key !== "resolution");
+  const preferredLineLabel = selectedLineRow
+    ? selectedLineRow.label.trim() ||
+      (selectedLineRow.value === null
+        ? t("watch.lineAuto")
+        : t("watch.playback.lineUnavailable"))
+    : lines?.value == null
+      ? t("watch.lineAuto")
+      : t("watch.playback.lineUnavailable");
+  const actualLineLabel = lines?.actual?.trim() ?? "";
+  const lineFallbackNotice = lines?.fallbackText?.trim() ?? "";
+  const menuQuality = quality && !vod ? quality : null;
+  const menuLines = menuQuality && lines ? lines : null;
   const qualityItems: DropdownItem[] = [];
-  if (quality) {
-    if (lineMode && lines) {
+  if (menuQuality) {
+    if (lineMode && menuLines) {
       qualityItems.push({
         key: "quality:back",
-        label: t("watch.quality"),
+        label: t("watch.playback.quality"),
         icon: <ChevronLeft size={15} strokeWidth={1.8} />,
         keepOpen: true,
         onSelect: () => setLineMode(false),
       });
-      let lineNumber = 0;
-      for (const option of lines.options) {
-        const selected = (lines.value ?? null) === option.value;
-        if (option.value != null) lineNumber += 1;
+      for (const row of lineRows) {
         qualityItems.push({
-          key: "line:" + (option.value ?? "auto"),
-          label: option.value == null ? option.label : t("watch.lineN", { n: lineNumber }),
-          hint: option.hint,
-          separatorBefore: qualityItems.length === 1,
-          icon: selected ? <Check size={15} className="text-accent-text" /> : <span />,
-          onSelect: () => {
-            lines.onChange(option.value);
-            setLineMode(false);
-          },
+          key: row.key,
+          label: row.label,
+          hint: row.hint,
+          disabled: row.disabled,
+          icon: row.selected ? <Check size={15} className="text-accent-text" /> : <span />,
+          onSelect: row.disabled
+            ? undefined
+            : () => {
+                menuLines.onChange(row.value);
+                setLineMode(false);
+              },
         });
       }
     } else {
-      let firstQuality = true;
-      for (const option of quality.options) {
-        if (option.value === 0) continue;
+      for (const row of qualityRows) {
         qualityItems.push({
-          key: "qn:" + option.value,
-          label: option.label,
-          hint: option.hint,
-          disabled: option.disabled,
-          separatorBefore: firstQuality && qualityItems.length > 0,
-          icon:
-            quality.value === option.value ? (
-              <Check size={15} className="text-accent-text" />
-            ) : (
-              <span />
-            ),
-          onSelect: () => quality.onChange(option.value),
+          key: row.key,
+          label: row.label,
+          hint: row.hint,
+          disabled: row.disabled,
+          icon: row.selected ? <Check size={15} className="text-accent-text" /> : <span />,
+          onSelect: row.disabled ? undefined : () => menuQuality.onChange(row.value),
         });
-        firstQuality = false;
       }
-      qualityItems.push({
-        key: "qn:auto",
-        label: autoLabel,
-        separatorBefore: true,
-        icon: quality.value === 0 ? <Check size={15} className="text-accent-text" /> : <span />,
-        onSelect: () => quality.onChange(0),
-      });
-      if (lines && lines.options.length > 0) {
+      if (menuLines && menuLines.options.length > 0) {
         qualityItems.push({
           key: "line",
           label: t("watch.line"),
-          hint: lineLabel,
+          hint: preferredLineLabel,
           separatorBefore: true,
           icon: <ChevronRight size={15} strokeWidth={1.8} />,
           keepOpen: true,
@@ -1419,6 +1624,94 @@ export default function Player({
       }
     }
   }
+
+  const qualityFooter = menuQuality ? (
+    lineMode && menuLines ? (
+      <div className="player-quality-footer">
+        <div className="player-quality-row">
+          <span className="player-quality-row__label">{t("watch.playback.linePreferred")}</span>
+          <span className="player-quality-row__value">{preferredLineLabel}</span>
+        </div>
+        {actualLineLabel ? (
+          <div className="player-quality-row">
+            <span className="player-quality-row__label">{t("watch.playback.lineActual")}</span>
+            <span className="player-quality-row__value">{actualLineLabel}</span>
+          </div>
+        ) : null}
+        {lineFallbackNotice ? <p className="player-quality-note">{lineFallbackNotice}</p> : null}
+      </div>
+    ) : (
+      <div className="player-quality-footer">
+        <div className="player-quality-row">
+          <span className="player-quality-row__label">{t("watch.playback.nowPlaying")}</span>
+          <span className="player-quality-row__value">
+            {displayedActual || t("watch.playback.checking")}
+          </span>
+        </div>
+        {relationNotice?.kind === "lower" ? (
+          <div className="player-quality-row player-quality-row--lower">
+            <span className="player-quality-row__label">{t("watch.playback.lower")}</span>
+            <span className="player-quality-row__value">{relationNotice.text}</span>
+          </div>
+        ) : relationNotice?.kind === "note" ? (
+          <p className="player-quality-note">{relationNotice.text}</p>
+        ) : null}
+        {resolutionRow ? (
+          <div className="player-quality-row">
+            <span className="player-quality-row__label">{t("watch.playback.resolution")}</span>
+            <span className="player-quality-row__value">{resolutionRow.value}</span>
+          </div>
+        ) : null}
+        {detailRows.length > 0 ? (
+          <>
+            <button
+              type="button"
+              className="player-quality-details-toggle"
+              aria-expanded={detailsOpen}
+              onClick={() => setDetailsOpen((value) => !value)}
+            >
+              <span>{t("watch.playback.info")}</span>
+              <ChevronDown
+                size={14}
+                strokeWidth={1.8}
+                aria-hidden
+                className={cx("transition-transform duration-150", detailsOpen && "rotate-180")}
+              />
+            </button>
+            {detailsOpen ? (
+              <div className="player-quality-details">
+                {detailRows.map((row) => (
+                  <div key={row.key} className="player-quality-row">
+                    <span className="player-quality-row__label">
+                      {t(`watch.playback.${row.key}`)}
+                    </span>
+                    <span className="player-quality-row__value">{row.value}</span>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </>
+        ) : null}
+      </div>
+    )
+  ) : null;
+
+  // 切换画质/线路子视图后把焦点拉回菜单首项，Esc 退回/关闭由菜单与 WatchPage 逐级处理。
+  useEffect(() => {
+    if (!qualityOpen) {
+      previousLineModeRef.current = false;
+      return;
+    }
+    if (previousLineModeRef.current === lineMode) return;
+    previousLineModeRef.current = lineMode;
+    const menu = qualityMenuRef.current;
+    const target = menu?.querySelector<HTMLElement>(
+      '[role="menuitem"]:not([aria-disabled="true"])',
+    );
+    if (!target) return;
+    target.focus({ preventScroll: true });
+    target.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [lineMode, qualityOpen]);
 
   return (
     <div ref={shellRef} onPointerEnter={wakeChrome} onPointerMove={wakeChrome} onPointerLeave={hideChrome} className="relative h-full w-full overflow-hidden bg-black">
@@ -1656,22 +1949,6 @@ export default function Player({
         </button>
       ) : null}
 
-      {showStats && hasVideoDims && chromeShown ? (
-        <div
-          title={statsLabel}
-          className={[
-            "pointer-events-none absolute z-10 max-w-[calc(100%-1.25rem)] truncate rounded-badge bg-black/40 px-1.5 py-0.5 font-mono text-micro leading-4 text-white/55 backdrop-blur-[2px]",
-            statsCorner === "bottom-left"
-              ? vod
-                ? "bottom-[62px] left-2.5"
-                : "bottom-[46px] left-2.5"
-              : "right-2 top-2",
-          ].join(" ")}
-        >
-          {statsLabel}
-        </div>
-      ) : null}
-
       {stats.width === 0 ? (
         <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/30">
           <span className="h-5 w-5 animate-spin rounded-full border-2 border-white/20 border-t-accent" />
@@ -1824,21 +2101,39 @@ export default function Player({
           </span>
 
           <div className="player-controls__right">
-            {quality ? (
+            {menuQuality ? (
               <DropdownMenu
                 variant="video"
                 size="sm"
                 side="top"
                 align="end"
-                label={qualityLabel}
-                ariaLabel={t("watch.quality")}
+                label={qualityTriggerLabel}
+                ariaLabel={qualityAriaLabel}
                 items={qualityItems}
+                icon={
+                  lowerQuality ? (
+                    <span className="player-controls__quality-arrow" aria-hidden="true">
+                      ↓
+                    </span>
+                  ) : undefined
+                }
+                iconClassName="player-controls__quality-icon"
+                active={lowerQuality}
+                wrapItems
+                footer={qualityFooter}
+                contentRef={qualityMenuRef}
+                onEscapeKeyDown={(event) => {
+                  if (!lineMode) return;
+                  event.preventDefault();
+                  setLineMode(false);
+                }}
                 portalContainer={portalContainer}
                 morphLabel={false}
                 className="player-controls__quality"
                 onOpenChange={(open) => {
                   setQualityOpen(open);
                   setLineMode(false);
+                  if (!open) setDetailsOpen(false);
                   if (open) {
                     setPrefsOpen(false);
                     onMenuOpen?.();

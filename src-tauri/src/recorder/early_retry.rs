@@ -447,6 +447,7 @@ mod tests {
             hint: None,
             available: true,
             codec: Some("h264".into()),
+            ..Default::default()
         }
     }
 

@@ -1425,6 +1425,7 @@ fn resolve_run_media_specs(
             .then_with(|| a.id.cmp(&b.id))
     });
     let mut clips = Vec::with_capacity(ordered.len());
+    let mut clip_identities = Vec::with_capacity(ordered.len());
     for member in ordered {
         let active = live_member_id == Some(member.id.as_str());
         let quality = if active {
@@ -1446,6 +1447,14 @@ fn resolve_run_media_specs(
                 .filter(|&(w, h)| w > 0 && h > 0)
                 .unzip()
         };
+        clip_identities.push(crate::db::clip_quality_identity(
+            member.started_at,
+            member.ended_at,
+            quality.as_deref(),
+            &member.quality_history,
+            video_width,
+            video_height,
+        ));
         clips.push(RunClipSpec {
             session_id: member.id.clone(),
             clip_index: member.clip_index.max(0) as u32 + 1,
@@ -1458,11 +1467,7 @@ fn resolve_run_media_specs(
     }
     let first = &clips[0];
     let first_tier = crate::db::quality_tier_key(first.quality.as_deref());
-    let specs_mixed = clips.iter().skip(1).any(|clip| {
-        crate::db::quality_tier_key(clip.quality.as_deref()) != first_tier
-            || clip.video_width != first.video_width
-            || clip.video_height != first.video_height
-    });
+    let specs_mixed = crate::db::quality_specs_mixed(&clip_identities);
     let (quality, video_width, video_height) =
         if let Some(active_clip) = clips.iter().find(|clip| clip.active) {
             // 进行中 RunView 始终展示当前活动片段的实际规格，同时保留整组 specsMixed 与 clips。
@@ -3902,5 +3907,201 @@ mod tests {
         let standalone = RunDraft::new("task:export-1".into());
         let task_specs = resolve_run_media_specs(&standalone, &[], false, None);
         assert_eq!(task_specs.media_kind, None);
+    }
+
+    #[test]
+    fn run_media_specs_use_history_qn_identity_for_mixed_detection() {
+        use omnirec_ipc::QualitySegment;
+
+        let seg = |at: i64, qn: u32, quality: &str| QualitySegment {
+            at,
+            qn,
+            quality: quality.into(),
+            line: "l1".into(),
+        };
+        let make_clip = |id: &str,
+                         clip_index: i64,
+                         started_at: i64,
+                         ended_at: i64,
+                         quality: &str,
+                         history: Vec<QualitySegment>,
+                         size: (u32, u32)| {
+            let mut clip = recorded_session("done");
+            clip.id = id.into();
+            clip.clip_index = clip_index;
+            clip.started_at = started_at;
+            clip.ended_at = Some(ended_at);
+            clip.quality = Some(quality.into());
+            clip.quality_history = history;
+            clip.video_width = Some(size.0);
+            clip.video_height = Some(size.1);
+            clip
+        };
+        let draft = RunDraft::new("session:group".into());
+
+        // 同 qn 改名、换格式和标签不制造混合。
+        let rename_history = vec![
+            seg(100, 10_000, "原画 · FLV"),
+            seg(160, 10_000, "2K 原画（高帧率） · HLS"),
+        ];
+        let rename_0 = make_clip(
+            "r0",
+            0,
+            100,
+            150,
+            "原画 · FLV · H.264",
+            rename_history.clone(),
+            (1920, 1080),
+        );
+        let rename_1 = make_clip(
+            "r1",
+            1,
+            150,
+            200,
+            "2K 原画（高帧率） · HLS · H.265",
+            rename_history,
+            (1920, 1080),
+        );
+        let renamed = resolve_run_media_specs(&draft, &[rename_1, rename_0], false, None);
+        assert!(!renamed.specs_mixed);
+        assert_eq!(renamed.quality.as_deref(), Some("原画"));
+
+        // 复用整场 history；按当前片段窗口取到不同 qn，同名同尺寸也必须判混合。
+        let qn_diff_history = vec![seg(100, 10_000, "原画"), seg(150, 25_000, "原画")];
+        let qn_0 = make_clip(
+            "q0",
+            0,
+            100,
+            150,
+            "原画 · FLV",
+            qn_diff_history.clone(),
+            (1920, 1080),
+        );
+        let qn_1 = make_clip(
+            "q1",
+            1,
+            150,
+            200,
+            "原画 · HLS",
+            qn_diff_history,
+            (1920, 1080),
+        );
+        let qn_mixed = resolve_run_media_specs(&draft, &[qn_0, qn_1], false, None);
+        assert!(qn_mixed.specs_mixed);
+        assert_eq!(qn_mixed.quality, None);
+        assert_eq!(qn_mixed.video_width, None);
+        assert_eq!(qn_mixed.video_height, None);
+
+        // 部分片段有 qn、部分为空或 qn=0：展示档位相同则不算混合；档位不一致才保守判混合。
+        let present_history = vec![seg(100, 10_000, "原画")];
+        let zero_history = vec![seg(150, 0, "原画")];
+        let partial_0 = make_clip(
+            "p0",
+            0,
+            100,
+            150,
+            "原画 · FLV",
+            present_history.clone(),
+            (1920, 1080),
+        );
+        let partial_1 = make_clip("p1", 1, 150, 200, "原画 · HLS", zero_history, (1920, 1080));
+        let partial_2 = make_clip("p2", 2, 200, 250, "原画", Vec::new(), (1920, 1080));
+        let partial =
+            resolve_run_media_specs(&draft, &[partial_0, partial_1, partial_2], false, None);
+        assert!(!partial.specs_mixed);
+
+        let partial_other = make_clip("p3", 1, 150, 200, "超清", Vec::new(), (1920, 1080));
+        let partial_mismatch = resolve_run_media_specs(
+            &draft,
+            &[
+                make_clip(
+                    "p4",
+                    0,
+                    100,
+                    150,
+                    "原画",
+                    present_history.clone(),
+                    (1920, 1080),
+                ),
+                partial_other,
+            ],
+            false,
+            None,
+        );
+        assert!(partial_mismatch.specs_mixed);
+
+        // 即使 qn 相同，实测尺寸不同仍算混合。
+        let dims_a = make_clip(
+            "d0",
+            0,
+            100,
+            150,
+            "原画",
+            present_history.clone(),
+            (1920, 1080),
+        );
+        let dims_b = make_clip("d1", 1, 150, 200, "原画", present_history, (1280, 720));
+        let dims_mixed = resolve_run_media_specs(&draft, &[dims_a, dims_b], false, None);
+        assert!(dims_mixed.specs_mixed);
+
+        // 单文件内部多档不做“多段规格不一致”，实际档名与分辨率照常展示。
+        let single = make_clip(
+            "single",
+            0,
+            100,
+            200,
+            "原画 · FLV",
+            vec![seg(100, 10_000, "原画"), seg(150, 25_000, "2K 原画")],
+            (2560, 1440),
+        );
+        let single_specs = resolve_run_media_specs(&draft, &[single], false, None);
+        assert!(!single_specs.specs_mixed);
+        assert_eq!(single_specs.quality.as_deref(), Some("原画 · FLV"));
+        assert_eq!(single_specs.video_width, Some(2560));
+        assert_eq!(single_specs.video_height, Some(1440));
+
+        // 多片段组内某段自身跨档仍保留跨档判断；40000 哨兵不作为真实 qn。
+        let conflict_0 = make_clip(
+            "c0",
+            0,
+            100,
+            200,
+            "原画 · FLV",
+            vec![seg(100, 10_000, "原画"), seg(150, 25_000, "2K 原画")],
+            (2560, 1440),
+        );
+        let conflict_1 = make_clip(
+            "c1",
+            1,
+            200,
+            250,
+            "原画 · FLV",
+            vec![seg(100, 10_000, "原画")],
+            (2560, 1440),
+        );
+        let conflict_mixed =
+            resolve_run_media_specs(&draft, &[conflict_0, conflict_1], false, None);
+        assert!(conflict_mixed.specs_mixed);
+
+        let sentinel = make_clip(
+            "s0",
+            0,
+            100,
+            150,
+            "原画",
+            vec![seg(100, 40_000, "原画")],
+            (1920, 1080),
+        );
+        let real_qn = make_clip(
+            "s1",
+            1,
+            150,
+            200,
+            "原画",
+            vec![seg(150, 10_000, "原画")],
+            (1920, 1080),
+        );
+        let sentinel_specs = resolve_run_media_specs(&draft, &[sentinel, real_qn], false, None);
+        assert!(!sentinel_specs.specs_mixed);
     }
 }

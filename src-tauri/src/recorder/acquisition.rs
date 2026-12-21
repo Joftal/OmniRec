@@ -691,6 +691,7 @@ mod tests {
                 hint: None,
                 available: true,
                 codec: Some("h264".into()),
+                ..Default::default()
             }],
         };
         let routed = crate::broker::RoutedPlan::for_test(plan, route);

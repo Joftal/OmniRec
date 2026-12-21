@@ -5,13 +5,16 @@
 //! - 观看与录制是两条独立租约：本模块从不触碰 recorder；
 //! - 每次（重）启动都用新的 session 目录，前端拿新 URL 重挂 hls，旧目录立刻删除。
 
+pub(crate) mod selection;
+
+use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use omnirec_ipc::{RoomRecord, ViewSlotInfo};
+use omnirec_ipc::{QualityInfo, RoomRecord, ViewCodecSupport, ViewSlotInfo};
 use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Child;
@@ -94,6 +97,43 @@ fn view_revision(manager: &crate::proxy::ProxyManager, platform: &str) -> (u64, 
     )
 }
 
+/// 观看「最高可用」与「自动」共用的最高档哨兵；具体档位必须按当场清单解释。
+const VIEW_QN_HIGHEST: u32 = crate::settings::RECORD_QN_HIGHEST;
+
+/// 同场稳定基线与档位解释绑定的场次标记。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SceneStamp {
+    generation: u64,
+    started_at: Option<i64>,
+}
+
+/// 同场最高可用基线档位已经出现的确证失败；原因未知时为 Other。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BaselineFailure {
+    Decode,
+    UnsupportedCodec,
+    Permission,
+    Other,
+}
+
+impl BaselineFailure {
+    fn rank(self) -> u8 {
+        match self {
+            Self::Decode => 3,
+            Self::UnsupportedCodec => 2,
+            Self::Permission => 1,
+            Self::Other => 0,
+        }
+    }
+}
+
+fn scene_stamp(room_id: &str, started_at: Option<i64>) -> SceneStamp {
+    SceneStamp {
+        generation: crate::monitor::evidence::scene_generation(room_id),
+        started_at,
+    }
+}
+
 struct SlotState {
     status: String,
     session_id: Option<String>,
@@ -122,6 +162,38 @@ struct SlotState {
     closed: bool,
     /// 监督循环是否还在跑；retry 用它判断要不要另起一个。
     alive: bool,
+    /// 最近一次已取到计划的当场画质清单；只保存在本槽位内存中。
+    qualities: Vec<QualityInfo>,
+    /// 当前 WebView 可播放编码能力；None/未知均按允许尝试处理。
+    support: ViewCodecSupport,
+    /// 最近一次显式带入的房间开播时间，用于识别换场。
+    scene_started_at: Option<i64>,
+    /// 当前媒体源唯一标识；没有已发布的源时为 None。
+    source_generation: Option<String>,
+    /// 当前媒体源建立时的场次标记；换场后的旧源不能参与新场基线。
+    source_scene: Option<SceneStamp>,
+    /// 当前媒体源首帧已由播放器确认解码。
+    source_first_frame: bool,
+    /// 当前媒体源已经收到一次确证解码失败。
+    source_failed: bool,
+    /// 当前媒体源确证解码失败，等待监督/候选循环消费。
+    decode_failure_pending: bool,
+    /// 当前源实际档位的完整平台名（不含格式/编码后缀）。
+    actual_label: Option<String>,
+    /// 当前选择档位的完整平台名；自动/最高可用或未知时为 None。
+    target_label: Option<String>,
+    /// same / lower / higher / unknown。
+    quality_relation: Option<String>,
+    /// unsupported_codec / unavailable / permission / decode_failed / line_fallback。
+    quality_reason: Option<String>,
+    actual_codec: Option<String>,
+    actual_format: Option<String>,
+    /// 最高可用模式在同场、同一观看目标下已稳定播放的最高档位。
+    baseline_qn: Option<u32>,
+    /// 该稳定基线档位当时的完整平台名；仅在确有首帧确认的稳定记录时保存。
+    baseline_label: Option<String>,
+    baseline_scene: Option<SceneStamp>,
+    baseline_failure: Option<BaselineFailure>,
 }
 
 impl SlotState {
@@ -146,6 +218,24 @@ impl SlotState {
             generation: 0,
             closed: false,
             alive: false,
+            qualities: Vec::new(),
+            support: ViewCodecSupport::default(),
+            scene_started_at: None,
+            source_generation: None,
+            source_scene: None,
+            source_first_frame: false,
+            source_failed: false,
+            decode_failure_pending: false,
+            actual_label: None,
+            target_label: None,
+            quality_relation: None,
+            quality_reason: None,
+            actual_codec: None,
+            actual_format: None,
+            baseline_qn: None,
+            baseline_label: None,
+            baseline_scene: None,
+            baseline_failure: None,
         }
     }
 
@@ -168,6 +258,7 @@ impl SlotState {
         self.error_code = None;
         self.waiting_reason = None;
         self.retry_at = None;
+        self.clear_source_result();
         true
     }
 
@@ -228,7 +319,315 @@ impl SlotState {
             retry_at: self.retry_at,
             error_code: self.error_code.clone(),
             waiting_reason: self.waiting_reason.clone(),
+            source_generation: self.source_generation.clone(),
+            actual_label: self.actual_label.clone(),
+            target_label: self.target_label.clone(),
+            quality_relation: self.quality_relation.clone(),
+            quality_reason: self.quality_reason.clone(),
+            actual_codec: self.actual_codec.clone(),
+            actual_format: self.actual_format.clone(),
         }
+    }
+
+    fn clear_source_result(&mut self) {
+        self.source_generation = None;
+        self.source_scene = None;
+        self.source_first_frame = false;
+        self.source_failed = false;
+        self.decode_failure_pending = false;
+        self.actual_qn = 0;
+        self.quality = None;
+        self.line = None;
+        self.actual_label = None;
+        self.quality_relation = None;
+        self.quality_reason = None;
+        self.actual_codec = None;
+        self.actual_format = None;
+    }
+
+    fn reset_baseline(&mut self) {
+        self.baseline_qn = None;
+        self.baseline_label = None;
+        self.baseline_scene = None;
+        self.baseline_failure = None;
+    }
+
+    fn can_continue(&self, generation: u64) -> bool {
+        !self.closed && self.generation == generation
+    }
+
+    fn scene_stamp(&self, room_id: &str) -> SceneStamp {
+        scene_stamp(room_id, self.scene_started_at)
+    }
+
+    fn observe_scene(&mut self, room_id: &str, started_at: Option<i64>) -> SceneStamp {
+        if let Some(started_at) = started_at {
+            self.scene_started_at = Some(match self.scene_started_at {
+                Some(current) => current.max(started_at),
+                None => started_at,
+            });
+        }
+        let scene = self.scene_stamp(room_id);
+        self.refresh_baseline_scene(scene);
+        scene
+    }
+
+    fn refresh_baseline_scene(&mut self, scene: SceneStamp) {
+        if (self.baseline_qn.is_some()
+            || self.baseline_label.is_some()
+            || self.baseline_scene.is_some()
+            || self.baseline_failure.is_some())
+            && self.baseline_scene != Some(scene)
+        {
+            self.reset_baseline();
+        }
+    }
+
+    fn mark_baseline_failure(&mut self, failure: BaselineFailure) {
+        let next = match self.baseline_failure {
+            Some(current) if current.rank() >= failure.rank() => current,
+            _ => failure,
+        };
+        self.baseline_failure = Some(next);
+    }
+
+    fn record_stable_playback(
+        &mut self,
+        platform: &str,
+        qualities: &[QualityInfo],
+        qn: u32,
+        scene: SceneStamp,
+    ) {
+        if self
+            .source_scene
+            .or(self.baseline_scene)
+            .is_some_and(|source_scene| source_scene != scene)
+        {
+            self.refresh_baseline_scene(scene);
+            return;
+        }
+        if self.requested_qn != VIEW_QN_HIGHEST || qn == 0 || qn == VIEW_QN_HIGHEST {
+            return;
+        }
+        self.refresh_baseline_scene(scene);
+        let label = self
+            .actual_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .map(str::to_string);
+        let Some(baseline) = self.baseline_qn else {
+            self.baseline_qn = Some(qn);
+            self.baseline_label = label;
+            self.baseline_scene = Some(scene);
+            self.baseline_failure = None;
+            return;
+        };
+        match crate::platform::compare_quality(platform, qualities, qn, baseline) {
+            Some(Ordering::Greater) => {
+                self.baseline_qn = Some(qn);
+                self.baseline_label = label;
+                self.baseline_scene = Some(scene);
+                self.baseline_failure = None;
+            }
+            Some(Ordering::Equal) => {
+                self.baseline_scene = Some(scene);
+                if label.is_some() {
+                    self.baseline_label = label;
+                }
+                self.baseline_failure = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn note_baseline_candidate_failure(
+        &mut self,
+        platform: &str,
+        qualities: &[QualityInfo],
+        qn: u32,
+        failure: BaselineFailure,
+        scene: SceneStamp,
+    ) {
+        if self
+            .source_scene
+            .is_some_and(|source_scene| source_scene != scene)
+        {
+            self.refresh_baseline_scene(scene);
+            return;
+        }
+        if self.requested_qn != VIEW_QN_HIGHEST {
+            return;
+        }
+        self.refresh_baseline_scene(scene);
+        let Some(baseline) = self.baseline_qn else {
+            return;
+        };
+        if same_quality_tier(platform, qualities, baseline, qn) {
+            self.mark_baseline_failure(failure);
+        }
+    }
+
+    fn relation_for(&self, platform: &str, qualities: &[QualityInfo], actual_qn: u32) -> String {
+        if actual_qn == 0 {
+            return "unknown".into();
+        }
+        if self.requested_qn == 0 || self.requested_qn == VIEW_QN_HIGHEST {
+            if self.requested_qn == VIEW_QN_HIGHEST && self.baseline_failure.is_some() {
+                if let Some(baseline) = self.baseline_qn {
+                    if crate::platform::compare_quality(platform, qualities, baseline, actual_qn)
+                        == Some(Ordering::Greater)
+                    {
+                        return "lower".into();
+                    }
+                }
+            }
+            return "same".into();
+        }
+        selection::relation(platform, qualities, self.requested_qn, actual_qn).to_string()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_source(
+        &mut self,
+        platform: &str,
+        candidate: &StreamCandidate,
+        group: &StreamGroup,
+        qualities: &[QualityInfo],
+        support: &ViewCodecSupport,
+        decode_failed_qns: &[u32],
+        scene: SceneStamp,
+        source_generation: String,
+        url: String,
+    ) {
+        self.url = Some(url);
+        self.status = "playing".into();
+        self.error = None;
+        self.error_code = None;
+        self.waiting_reason = None;
+        self.retry_at = None;
+        self.source_generation = Some(source_generation);
+        self.source_scene = Some(scene);
+        self.source_first_frame = false;
+        self.source_failed = false;
+        self.decode_failure_pending = false;
+        let actual_qn = actual_qn(candidate);
+        self.actual_qn = actual_qn;
+        self.quality = Some(candidate.name.clone());
+        self.line = Some(group.name.clone());
+        self.refresh_baseline_scene(scene);
+        if self.requested_qn == VIEW_QN_HIGHEST {
+            if let Some(baseline) = self.baseline_qn {
+                if let Some(quality) = qualities.iter().find(|quality| quality.qn == baseline) {
+                    if selection::unsupported(quality, support) {
+                        self.mark_baseline_failure(BaselineFailure::UnsupportedCodec);
+                    } else if quality.unavailable_reason.as_deref() == Some("permission") {
+                        self.mark_baseline_failure(BaselineFailure::Permission);
+                    }
+                }
+                if matches!(
+                    crate::platform::compare_quality(platform, qualities, actual_qn, baseline),
+                    Some(Ordering::Greater | Ordering::Equal)
+                ) {
+                    self.baseline_failure = None;
+                }
+            }
+        }
+        let relation = self.relation_for(platform, qualities, actual_qn);
+        let target_quality = if self.requested_qn == 0 || self.requested_qn == VIEW_QN_HIGHEST {
+            None
+        } else {
+            qualities
+                .iter()
+                .find(|quality| quality.qn == self.requested_qn)
+        };
+        let target_label = if self.requested_qn == VIEW_QN_HIGHEST && relation == "lower" {
+            self.baseline_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|label| !label.is_empty())
+                .map(str::to_string)
+        } else {
+            target_quality.and_then(quality_display_name)
+        };
+        self.target_label = target_label;
+        let reason = quality_reason(
+            platform,
+            qualities,
+            support,
+            &QualityReasonContext {
+                target: self.requested_qn,
+                actual_qn,
+                relation: &relation,
+                preferred_line: self.preferred_line.as_deref(),
+                actual_line: &group.name,
+                decode_failed_qns,
+                baseline_failure: self.baseline_failure,
+            },
+        );
+        self.actual_label = Some(candidate_label(candidate));
+        self.actual_codec = candidate_codec_short(candidate);
+        self.actual_format = Some(candidate.format.as_str().to_string());
+        self.quality_relation = Some(relation);
+        self.quality_reason = reason.map(str::to_string);
+    }
+
+    fn apply_playback_feedback(
+        &mut self,
+        platform: &str,
+        room_id: &str,
+        source_generation: &str,
+        decoded: bool,
+    ) -> bool {
+        if self.closed || self.source_generation.as_deref() != Some(source_generation) {
+            return false;
+        }
+        if decoded {
+            if self.source_failed || self.source_first_frame {
+                return false;
+            }
+            self.source_first_frame = true;
+            return true;
+        }
+        if self.source_failed {
+            return false;
+        }
+        self.source_failed = true;
+        self.decode_failure_pending = true;
+        let scene = self.scene_stamp(room_id);
+        let same_scene = self
+            .source_scene
+            .is_none_or(|source_scene| source_scene == scene);
+        self.refresh_baseline_scene(scene);
+        let source_qn = self.actual_qn;
+        let baseline_failed = same_scene
+            && self.requested_qn == VIEW_QN_HIGHEST
+            && self.baseline_qn.is_some_and(|baseline| {
+                same_quality_tier(platform, &self.qualities, baseline, source_qn)
+            });
+        if baseline_failed {
+            self.mark_baseline_failure(BaselineFailure::Decode);
+        }
+        true
+    }
+
+    fn publish_terminal_failure(
+        &mut self,
+        generation: u64,
+        code: Option<&'static str>,
+        message: &str,
+    ) -> bool {
+        if self.closed || !self.alive || self.generation != generation {
+            return false;
+        }
+        self.clear_source_result();
+        self.status = "error".into();
+        self.error = Some(message.to_string());
+        self.error_code = code.map(str::to_string);
+        self.waiting_reason = None;
+        self.retry_at = None;
+        self.alive = false;
+        true
     }
 }
 
@@ -250,6 +649,8 @@ fn prepare_line_update(state: &mut SlotState, line: Option<String>) -> Option<bo
     state.error_code = None;
     state.waiting_reason = None;
     state.retry_at = None;
+    state.clear_source_result();
+    state.reset_baseline();
     Some(!state.alive)
 }
 
@@ -262,8 +663,10 @@ struct Slot {
 
 impl Slot {
     fn new(room: RoomRecord) -> Self {
+        let mut state = SlotState::new(room.view_qn);
+        state.scene_started_at = room.started_at;
         Self {
-            state: Mutex::new(SlotState::new(room.view_qn)),
+            state: Mutex::new(state),
             changed: tokio::sync::Notify::new(),
             cleanup: tokio::sync::Mutex::new(()),
             room,
@@ -304,7 +707,14 @@ enum Cycle {
     Closed,
     /// 画质/线路变了，立刻用新参数重启
     Restart,
+    /// 播放器确认当前候选无法解码，需要回收后在同一候选预算内换下一个
+    DecodeFailed,
     /// ffmpeg 自己退出了，需要重连；`stable` 表示实际连续输出媒体已满足稳定门槛
+    Exited { stable: bool },
+}
+
+/// 一次成功起播的媒体最后正常退出，交回外层沿用原断流处理路径。
+enum StartOutcome {
     Exited { stable: bool },
 }
 
@@ -319,6 +729,8 @@ enum RoundResult {
 struct RoundFailure {
     code: Option<&'static str>,
     message: String,
+    /// 确证本地无法解码或没有兼容编码：直接进入手动重试/换档终态，不自动重试。
+    terminal: bool,
 }
 
 impl RoundFailure {
@@ -330,6 +742,7 @@ impl RoundFailure {
         Self {
             code,
             message: sanitize_log_line(&err.localized_message()),
+            terminal: false,
         }
     }
 
@@ -356,6 +769,7 @@ impl RoundFailure {
                 "The media route changed; a new stream request is required.",
             )
             .to_owned(),
+            terminal: false,
         }
     }
 
@@ -364,6 +778,7 @@ impl RoundFailure {
             code: Some("stream_interrupted"),
             message: crate::i18n::text("直播流已中断", "The live stream was interrupted.")
                 .to_owned(),
+            terminal: false,
         }
     }
 }
@@ -541,12 +956,21 @@ impl ViewManager {
         app: &AppHandle,
         broker: Arc<StreamBroker>,
         room: &RoomRecord,
+        support: Option<ViewCodecSupport>,
     ) -> Result<ViewSlotInfo, AppError> {
         let _gate = self.admit_open().await?;
         if let Some((slot, handle)) = self.find_by_room(&room.id) {
-            if handle.lock().alive {
-                tracing::debug!(room_id = %room.id, slot, "观看已在运行，复用现有槽位");
-                return Ok(handle.info(slot));
+            {
+                let mut state = handle.lock();
+                if let Some(support) = &support {
+                    state.support = support.clone();
+                }
+                state.observe_scene(&handle.room.id, room.started_at);
+                if state.alive {
+                    tracing::debug!(room_id = %room.id, slot, "观看已在运行，复用现有槽位");
+                    return Ok(state.info(slot, &handle.room.id));
+                }
+                state.clear_source_result();
             }
             tracing::info!(room_id = %room.id, slot, "观看槽位已退出，重新拉起监督循环");
             // 上次失败的槽位：重新拉起，而不是再占一个格子。
@@ -563,6 +987,9 @@ impl ViewManager {
                     AppError::User("观看槽位已满（最多同时看 4 路）".into())
                 })?;
             let handle = Arc::new(Slot::new(room.clone()));
+            if let Some(support) = &support {
+                handle.lock().support = support.clone();
+            }
             slots.insert(slot, handle.clone());
             (slot, handle)
         };
@@ -582,6 +1009,7 @@ impl ViewManager {
         broker: Arc<StreamBroker>,
         slot: u8,
         room: &RoomRecord,
+        support: Option<ViewCodecSupport>,
     ) -> Result<ViewSlotInfo, AppError> {
         if slot >= MAX_SLOTS {
             return Err(AppError::User(format!(
@@ -607,6 +1035,10 @@ impl ViewManager {
                     .insert(slot, old.clone());
                 let needs_spawn = {
                     let mut state = old.lock();
+                    if let Some(support) = &support {
+                        state.support = support.clone();
+                    }
+                    state.observe_scene(&old.room.id, room.started_at);
                     if !prepare_same_room_replace(&mut state) {
                         tracing::debug!(room_id = %room.id, slot, "观看替换目标与当前一致，保持原槽位");
                         return Ok(state.info(slot, &old.room.id));
@@ -626,6 +1058,9 @@ impl ViewManager {
         }
 
         let handle = Arc::new(Slot::new(room.clone()));
+        if let Some(support) = &support {
+            handle.lock().support = support.clone();
+        }
         self.slots
             .lock()
             .expect("观看槽位被污染")
@@ -690,10 +1125,14 @@ impl ViewManager {
         broker: Arc<StreamBroker>,
         slot: u8,
         qn: u32,
+        support: Option<ViewCodecSupport>,
     ) -> Result<ViewSlotInfo, AppError> {
         let handle = self.handle(slot)?;
         let needs_spawn = {
             let mut state = handle.lock();
+            if let Some(support) = &support {
+                state.support = support.clone();
+            }
             if state.requested_qn == qn {
                 // 监督循环已经退出时允许用同一个档位重新拉起，不再静默返回错误态。
                 if state.alive || state.closed {
@@ -706,6 +1145,7 @@ impl ViewManager {
                 state.error_code = None;
                 state.waiting_reason = None;
                 state.retry_at = None;
+                state.clear_source_result();
                 true
             } else {
                 tracing::info!(slot, room_id = %handle.room.id, from = state.requested_qn, to = qn, "切换观看画质");
@@ -717,6 +1157,10 @@ impl ViewManager {
                 state.error_code = None;
                 state.waiting_reason = None;
                 state.retry_at = None;
+                state.clear_source_result();
+                state.reset_baseline();
+                let target_label = target_label_for(&state.qualities, qn);
+                state.target_label = target_label;
                 !state.alive
             }
         };
@@ -734,10 +1178,14 @@ impl ViewManager {
         broker: Arc<StreamBroker>,
         slot: u8,
         line: Option<String>,
+        support: Option<ViewCodecSupport>,
     ) -> Result<ViewSlotInfo, AppError> {
         let handle = self.handle(slot)?;
         let needs_spawn = {
             let mut state = handle.lock();
+            if let Some(support) = &support {
+                state.support = support.clone();
+            }
             let changed = state.preferred_line != line;
             match prepare_line_update(&mut state, line) {
                 None => return Ok(state.info(slot, &handle.room.id)),
@@ -765,11 +1213,15 @@ impl ViewManager {
         app: &AppHandle,
         broker: Arc<StreamBroker>,
         slot: u8,
+        support: Option<ViewCodecSupport>,
     ) -> Result<ViewSlotInfo, AppError> {
         let handle = self.handle(slot)?;
         tracing::info!(slot, room_id = %handle.room.id, "手动重试观看");
         let needs_spawn = {
             let mut state = handle.lock();
+            if let Some(support) = &support {
+                state.support = support.clone();
+            }
             state.generation += 1;
             handle.changed.notify_one();
             state.error = None;
@@ -777,6 +1229,7 @@ impl ViewManager {
             state.waiting_reason = None;
             state.retry_at = None;
             state.status = "starting".into();
+            state.clear_source_result();
             !state.alive
         };
         self.emit(app);
@@ -784,6 +1237,38 @@ impl ViewManager {
             self.restart_supervisor(app, broker, slot, handle.clone(), handle.room.clone());
         }
         Ok(handle.info(slot))
+    }
+
+    /// 播放器首帧确认或确证解码失败反馈：绑定槽位、房间和当前媒体源代次，过期与重复返回 false。
+    pub fn playback_feedback(
+        &self,
+        slot: u8,
+        room_id: &str,
+        source_generation: &str,
+        decoded: bool,
+    ) -> bool {
+        if source_generation.trim().is_empty() {
+            return false;
+        }
+        let handle = {
+            let slots = self.slots.lock().expect("观看槽位被污染");
+            slots.get(&slot).cloned()
+        };
+        let Some(handle) = handle else {
+            return false;
+        };
+        if handle.room.id != room_id {
+            return false;
+        }
+        let accepted = {
+            let mut state = handle.lock();
+            let platform = handle.room.platform.clone();
+            state.apply_playback_feedback(&platform, room_id, source_generation, decoded)
+        };
+        if accepted && !decoded {
+            handle.changed.notify_one();
+        }
+        accepted
     }
 
     /// 房间被删除时，把占用它的槽位一起关掉。
@@ -997,6 +1482,26 @@ impl ViewManager {
                 RoundResult::Restart => continue,
                 RoundResult::Failed(failure) => failure,
             };
+            if failure.terminal {
+                let published = {
+                    let mut state = handle.lock();
+                    state.publish_terminal_failure(generation, failure.code, &failure.message)
+                };
+                if !published {
+                    continue;
+                }
+                self.emit(&app);
+                if !is_proxy_error(failure.code) {
+                    notify_failure(&app, &room, &failure.message, failure.code);
+                }
+                tracing::warn!(
+                    slot,
+                    code = ?failure.code,
+                    error = %failure.message,
+                    "观看进入手动重试/换档终态，不再自动重试"
+                );
+                return;
+            }
             let mode = broker
                 .view_backoff(&room.id)
                 .map_or_else(|| wait_mode_for(failure.code), WaitMode::Source);
@@ -1078,22 +1583,14 @@ impl ViewManager {
                 .await;
             let mut diagnose_direct_rejection = false;
             let mut failure = match outcome {
-                Ok(()) => {
+                Ok(StartOutcome::Exited { stable }) => {
                     // 首片 ready 只用于起播，不在这里清空失败次数；只有持续有效播放才恢复预算。
-                    match self.wait_cycle(handle, generation).await {
-                        Cycle::Closed | Cycle::Restart => {
-                            let _ = self.teardown(handle).await;
-                            return RoundResult::Restart;
-                        }
-                        Cycle::Exited { stable } => {
-                            if stable {
-                                tracker.note_stable_playback();
-                            } else {
-                                diagnose_direct_rejection = true;
-                            }
-                            RoundFailure::interrupted()
-                        }
+                    if stable {
+                        tracker.note_stable_playback();
+                    } else {
+                        diagnose_direct_rejection = true;
                     }
+                    RoundFailure::interrupted()
                 }
                 Err(StartFailure::Cancelled) => {
                     let _ = self.teardown(handle).await;
@@ -1108,7 +1605,7 @@ impl ViewManager {
                 return RoundResult::Failed(source_rejection_with_status(Some(status), seconds));
             }
             if let Some(code) = report.failure {
-                failure.code = Some(code);
+                failure = media_failure(code);
             }
             if should_switch_round(failure.code, switched) {
                 let (closed, stale) = {
@@ -1133,7 +1630,7 @@ impl ViewManager {
         }
     }
 
-    // 单次起播尝试：取计划 → 核验 → 准备媒体输入 → 启动 ffmpeg → 等首个分片。
+    // 单次起播尝试：取计划 → 核验 → 准备媒体输入 → 启动 ffmpeg → 等首个分片 → 等播放结束/解码反馈。
     #[allow(clippy::too_many_arguments)]
     async fn start_once(
         &self,
@@ -1146,7 +1643,7 @@ impl ViewManager {
         generation: u64,
         fresh: bool,
         stream_ends: usize,
-    ) -> Result<(), StartFailure> {
+    ) -> Result<StartOutcome, StartFailure> {
         {
             let mut state = handle.lock();
             state.retry_at = None;
@@ -1178,16 +1675,78 @@ impl ViewManager {
                 );
                 StartFailure::Failed(failure)
             })?;
+        {
+            let mut state = handle.lock();
+            if state.closed || state.generation != generation {
+                return Err(StartFailure::Cancelled);
+            }
+            state.qualities = routed.qualities.clone();
+            let target_label = target_label_for(&state.qualities, qn);
+            state.target_label = target_label;
+            state.observe_scene(&room.id, room.started_at);
+        }
         // 候选预算只绑定这一份已成功取到的 routed 计划；等待下一轮或 fresh 重新取流会新建 run。
         let mut candidates = crate::broker::MediaCandidateRun::new();
+        let mut decode_failed_qns: Vec<u32> = Vec::new();
+        let mut last_candidate_failure: Option<RoundFailure> = None;
         // 预读成功后的实际起播（例如 FFmpeg Range 重取）若失败，继续在同一路由内
         // 有界尝试剩余合规候选；每次失败都先回收旧进程、缓存目录与媒体输入。
         loop {
+            let can_continue = {
+                let state = handle.lock();
+                state.can_continue(generation)
+            };
+            if !can_continue {
+                return Err(StartFailure::Cancelled);
+            }
+            if !decode_failed_qns.is_empty() && !candidates.has_budget() {
+                let failure = exhausted_failure(true, last_candidate_failure.as_ref())
+                    .unwrap_or_else(decode_exhausted_failure);
+                return Err(StartFailure::Failed(failure));
+            }
+            let available = candidates.available(&routed.groups);
+            let support = {
+                let state = handle.lock();
+                state.support.clone()
+            };
+            let picked = selection::pick(
+                &room.platform,
+                &routed.qualities,
+                &available,
+                qn,
+                preferred,
+                stream_ends,
+                &support,
+            );
+            let Some((picked_candidate, picked_group)) = picked else {
+                if let Some(failure) = exhausted_failure(
+                    !decode_failed_qns.is_empty(),
+                    last_candidate_failure.as_ref(),
+                ) {
+                    tracing::warn!(
+                        room_id = %room.id,
+                        qn,
+                        code = ?failure.code,
+                        "观看候选耗尽"
+                    );
+                    return Err(StartFailure::Failed(failure));
+                }
+                if no_compatible_codecs(&routed.qualities, &available, &support) {
+                    tracing::warn!(room_id = %room.id, qn, "观看没有设备可解码的兼容编码");
+                    return Err(StartFailure::Failed(no_compatible_codec_failure()));
+                }
+                tracing::warn!(room_id = %room.id, qn, "观看没有可用线路");
+                return Err(StartFailure::Failed(RoundFailure::from_error(
+                    &AppError::User("没有可用的线路".into()),
+                )));
+            };
+            let chosen_qn = actual_qn(&picked_candidate);
+            let mut choice = Some((picked_candidate, picked_group));
             let prepare_rejection = Mutex::new(None);
             let prepared = candidates
                 .prepare_next(
                     &routed,
-                    |groups| pick_view_candidate(groups, preferred, stream_ends),
+                    |_| choice.take(),
                     |candidate| {
                         let route = &routed.route;
                         let prepare_rejection = &prepare_rejection;
@@ -1212,12 +1771,24 @@ impl ViewManager {
                 group,
                 value: input,
             } = match prepared {
-                Ok(Some(prepared)) => prepared,
+                Ok(Some(prepared)) => {
+                    last_candidate_failure = None;
+                    prepared
+                }
                 Ok(None) => {
+                    let failure = exhausted_failure(
+                        !decode_failed_qns.is_empty(),
+                        last_candidate_failure.as_ref(),
+                    )
+                    .or_else(|| {
+                        no_compatible_codecs(&routed.qualities, &available, &support)
+                            .then(no_compatible_codec_failure)
+                    })
+                    .unwrap_or_else(|| {
+                        RoundFailure::from_error(&AppError::User("没有可用的线路".into()))
+                    });
                     tracing::warn!(room_id = %room.id, qn, groups = routed.groups.len(), "观看没有可用线路");
-                    return Err(StartFailure::Failed(RoundFailure::from_error(
-                        &AppError::User("没有可用的线路".into()),
-                    )));
+                    return Err(StartFailure::Failed(failure));
                 }
                 Err(err) => {
                     let rejection = prepare_rejection
@@ -1235,9 +1806,43 @@ impl ViewManager {
                         error = %failure.message,
                         "观看准备媒体输入失败"
                     );
+                    let retry_candidate = matches!(
+                        failure.code,
+                        Some("proxy_restricted" | "media_incompatible")
+                    );
+                    if retry_candidate && candidates.has_budget() {
+                        if !routed.current() {
+                            return Err(StartFailure::Failed(RoundFailure::stale()));
+                        }
+                        if failure.code == Some("media_incompatible") {
+                            record_candidate_failure(
+                                handle,
+                                &room.id,
+                                &room.platform,
+                                &routed.qualities,
+                                chosen_qn,
+                                BaselineFailure::Other,
+                            );
+                        }
+                        last_candidate_failure = Some(failure);
+                        continue;
+                    }
+                    if !decode_failed_qns.is_empty() && failure.code == Some("media_timeout") {
+                        let failure = exhausted_failure(true, last_candidate_failure.as_ref())
+                            .unwrap_or_else(decode_exhausted_failure);
+                        return Err(StartFailure::Failed(failure));
+                    }
                     return Err(StartFailure::Failed(failure));
                 }
             };
+            let can_continue = {
+                let state = handle.lock();
+                state.can_continue(generation)
+            };
+            if !can_continue {
+                drop(input);
+                return Err(StartFailure::Cancelled);
+            }
             if !routed.current() || !input.current() {
                 tracing::info!(room_id = %room.id, qn, "观看媒体输入或路由已过期，丢弃旧签名");
                 return Err(StartFailure::Failed(RoundFailure::stale()));
@@ -1340,26 +1945,43 @@ impl ViewManager {
                 state.quality = Some(candidate.name.clone());
                 state.line = Some(group.name.clone());
                 state.url = None;
+                state.source_generation = None;
+                state.source_first_frame = false;
+                state.source_failed = false;
+                state.decode_failure_pending = false;
+                state.actual_label = None;
+                state.quality_relation = None;
+                state.quality_reason = None;
+                state.actual_codec = None;
+                state.actual_format = None;
             }
             self.emit(app);
 
             // 等第一个分片落盘再交给播放器，否则前端会拿到 404 的 m3u8 直接报错。
             let mut early_exit_without_media = false;
             let mut diagnose_direct_rejection = false;
-            let mut failure = match self.wait_ready(handle, &dir, generation).await {
+            let failure = match self.wait_ready(handle, &dir, generation).await {
                 Ready::Ok => {
                     let url = self.server.playlist_url(&session_id);
+                    let source_generation = uuid::Uuid::new_v4().simple().to_string();
                     {
                         let mut state = handle.lock();
                         if state.closed || state.generation != generation {
                             return Err(StartFailure::Cancelled);
                         }
-                        state.url = Some(url);
-                        state.status = "playing".into();
-                        state.error = None;
-                        state.error_code = None;
-                        state.waiting_reason = None;
-                        state.retry_at = None;
+                        let scene = state.observe_scene(&room.id, room.started_at);
+                        let support_now = state.support.clone();
+                        state.publish_source(
+                            &room.platform,
+                            &candidate,
+                            &group,
+                            &routed.qualities,
+                            &support_now,
+                            &decode_failed_qns,
+                            scene,
+                            source_generation,
+                            url,
+                        );
                     }
                     self.emit(app);
                     tracing::info!(
@@ -1368,7 +1990,67 @@ impl ViewManager {
                         line = %group.name,
                         "观看起播"
                     );
-                    return Ok(());
+                    match self
+                        .wait_cycle(handle, generation, room, &routed.qualities)
+                        .await
+                    {
+                        Cycle::Closed | Cycle::Restart => {
+                            return Err(StartFailure::Cancelled);
+                        }
+                        Cycle::Exited { stable } => {
+                            return Ok(StartOutcome::Exited { stable });
+                        }
+                        Cycle::DecodeFailed => {
+                            let source_qn = { handle.lock().actual_qn };
+                            decode_failed_qns.push(source_qn);
+                            let report = self.teardown_with(handle, false).await;
+                            if let Some((status, seconds)) = report.rejection {
+                                broker.note_view_rejection(&room.id, status, seconds);
+                                return Err(StartFailure::Failed(source_rejection_with_status(
+                                    Some(status),
+                                    seconds,
+                                )));
+                            }
+                            if let Some(code) = report.failure {
+                                let failure = media_failure(code);
+                                tracing::warn!(
+                                    room_id = %room.id,
+                                    qn,
+                                    code = ?failure.code,
+                                    error = %failure.message,
+                                    "观看解码失败回收时保留最新媒体阻断"
+                                );
+                                return Err(StartFailure::Failed(failure));
+                            }
+                            record_candidate_failure(
+                                handle,
+                                &room.id,
+                                &room.platform,
+                                &routed.qualities,
+                                source_qn,
+                                BaselineFailure::Decode,
+                            );
+                            let (closed, stale) = {
+                                let state = handle.lock();
+                                (state.closed, state.generation != generation)
+                            };
+                            if closed || stale {
+                                return Err(StartFailure::Cancelled);
+                            }
+                            if !routed.current() {
+                                return Err(StartFailure::Failed(RoundFailure::stale()));
+                            }
+                            {
+                                let mut state = handle.lock();
+                                if !state.can_continue(generation) {
+                                    return Err(StartFailure::Cancelled);
+                                }
+                                state.status = "starting".into();
+                            }
+                            self.emit(app);
+                            continue;
+                        }
+                    }
                 }
                 Ready::Closed => return Err(StartFailure::Cancelled),
                 Ready::Timeout => {
@@ -1420,12 +2102,32 @@ impl ViewManager {
                     seconds,
                 )));
             }
+            let mut failure = failure;
             let retry = failure.start_candidate_failure(
                 report.failure,
                 routed.route.endpoint.is_some(),
                 early_exit_without_media,
             );
+            if failure.code.is_some_and(|code| {
+                !code.starts_with("proxy_") && code != "ffmpeg_missing" && code != "proxy_stale"
+            }) {
+                record_candidate_failure(
+                    handle,
+                    &room.id,
+                    &room.platform,
+                    &routed.qualities,
+                    actual_qn(&candidate),
+                    BaselineFailure::Other,
+                );
+            }
             if !retry {
+                if !decode_failed_qns.is_empty()
+                    && !failure.code.is_some_and(is_latest_media_rejection)
+                {
+                    let failure = exhausted_failure(true, last_candidate_failure.as_ref())
+                        .unwrap_or_else(decode_exhausted_failure);
+                    return Err(StartFailure::Failed(failure));
+                }
                 return Err(StartFailure::Failed(failure));
             }
             if !routed.current() {
@@ -1433,6 +2135,7 @@ impl ViewManager {
             }
             let code = failure.code.unwrap_or("media_start_failed");
             candidates.record_start_failure(code);
+            last_candidate_failure = Some(failure);
             tracing::warn!(room_id = %room.id, qn, code, "观看起播候选失败，尝试同路由剩余合规候选");
         }
     }
@@ -1466,19 +2169,38 @@ impl ViewManager {
         }
     }
 
-    async fn wait_cycle(&self, handle: &Arc<Slot>, generation: u64) -> Cycle {
+    async fn wait_cycle(
+        &self,
+        handle: &Arc<Slot>,
+        generation: u64,
+        room: &RoomRecord,
+        qualities: &[QualityInfo],
+    ) -> Cycle {
         let dir = { handle.lock().dir.clone() };
         let mut stability = PlaybackStability::default();
         let mut next_stability_read = Instant::now();
+        let mut recorded_stable = false;
         loop {
-            tokio::time::sleep(POLL).await;
-            let (closed, restart, exited) = {
+            tokio::select! {
+                _ = tokio::time::sleep(POLL) => {}
+                _ = handle.changed.notified() => {}
+            }
+            let (closed, restart, exited, decode_failed) = {
                 let mut state = handle.lock();
                 let exited = match state.child.as_mut() {
                     Some(child) => matches!(child.try_wait(), Ok(Some(_))),
                     None => true,
                 };
-                (state.closed, state.generation != generation, exited)
+                let decode_failed = state.decode_failure_pending;
+                if decode_failed {
+                    state.decode_failure_pending = false;
+                }
+                (
+                    state.closed,
+                    state.generation != generation,
+                    exited,
+                    decode_failed,
+                )
             };
             if closed {
                 return Cycle::Closed;
@@ -1494,9 +2216,32 @@ impl ViewManager {
                 }
                 next_stability_read = Instant::now() + STABILITY_READ_INTERVAL;
             }
+            if !recorded_stable && stability.is_stable() {
+                let mut state = handle.lock();
+                let scene = state.scene_stamp(&room.id);
+                state.refresh_baseline_scene(scene);
+                if !state.closed
+                    && state.generation == generation
+                    && state.source_generation.is_some()
+                    && state.source_scene == Some(scene)
+                    && state.source_first_frame
+                    && !state.source_failed
+                {
+                    let actual_qn = state.actual_qn;
+                    state.record_stable_playback(&room.platform, qualities, actual_qn, scene);
+                    recorded_stable = true;
+                }
+            }
+            if decode_failed {
+                return Cycle::DecodeFailed;
+            }
             if exited {
+                let first_frame_confirmed = {
+                    let state = handle.lock();
+                    state.source_first_frame && !state.source_failed
+                };
                 return Cycle::Exited {
-                    stable: stability.is_stable(),
+                    stable: exit_is_stable(stability.is_stable(), first_frame_confirmed),
                 };
             }
         }
@@ -1524,6 +2269,7 @@ impl ViewManager {
         let _cleanup = handle.cleanup.lock().await;
         let (session, dir, mut child) = {
             let mut state = handle.lock();
+            state.clear_source_result();
             (
                 state.session_id.take(),
                 state.dir.take(),
@@ -1619,6 +2365,7 @@ fn source_rejection_with_status(status: Option<u16>, retry_after: u64) -> RoundF
     RoundFailure {
         code: Some("platform_throttled"),
         message: rejection_message(crate::i18n::is_english(), status, retry_after.max(1)),
+        terminal: false,
     }
 }
 
@@ -2209,60 +2956,350 @@ fn backoff(attempts: u32) -> Duration {
     (RETRY_BASE * factor).min(RETRY_MAX)
 }
 
-/// 每个线路组内优先 H.264（hls.js 兼容性最好），其次是 FLV（断流最稳）。
-fn pick_view_candidate(
-    groups: &[StreamGroup],
-    preferred: Option<&str>,
-    stream_ends: usize,
-) -> Option<(StreamCandidate, StreamGroup)> {
-    if let Some(name) = preferred {
-        match groups.iter().find(|group| group.name == name) {
-            Some(group) if group.candidates.iter().any(|item| item.url.is_some()) => {
-                if let Some(candidate) = best_in_group(group) {
-                    return Some((candidate, group.clone()));
-                }
-            }
-            Some(_) => {
-                tracing::warn!(line = name, "指定线路没有可用地址，改用其它线路")
-            }
-            None => tracing::warn!(line = name, "指定线路不存在，改用其它线路"),
-        }
-    }
-    let mut choices = groups
-        .iter()
-        .filter_map(|group| best_in_group(group).map(|c| (c, group)));
-    let (first, group) = choices.next()?;
-    // 首次断流仍按原顺序重试。连续两次未播稳后，用下一轮原有预算试同档其它线路。
-    // 不额外请求，不改变手选线路、编解码偏好或用户画质。
-    if preferred.is_none() && stream_ends >= 2 && actual_qn(&first) != 0 {
-        let alternatives: Vec<_> = choices
-            .filter(|(c, g)| {
-                g.name != group.name && actual_qn(c) == actual_qn(&first) && c.codec == first.codec
-            })
-            .collect();
-        if !alternatives.is_empty() {
-            let index = (stream_ends - 1) % (alternatives.len() + 1);
-            if index > 0 {
-                let (candidate, line) = &alternatives[index - 1];
-                return Some((candidate.clone(), (*line).clone()));
-            }
-        }
-    }
-    Some((first, group.clone()))
+fn same_quality_tier(platform: &str, qualities: &[QualityInfo], left: u32, right: u32) -> bool {
+    left == right
+        || crate::platform::compare_quality(platform, qualities, left, right)
+            == Some(Ordering::Equal)
 }
 
-fn best_in_group(group: &StreamGroup) -> Option<StreamCandidate> {
-    let mut best: Option<&StreamCandidate> = None;
-    for candidate in &group.candidates {
-        if candidate.url.is_none() {
-            continue;
+fn target_label_for(qualities: &[QualityInfo], target: u32) -> Option<String> {
+    if target == 0 || target == VIEW_QN_HIGHEST {
+        return None;
+    }
+    qualities
+        .iter()
+        .find(|quality| quality.qn == target)
+        .and_then(quality_display_name)
+}
+
+fn quality_display_name(quality: &QualityInfo) -> Option<String> {
+    let label = quality.label.trim();
+    if !label.is_empty() {
+        return Some(label.to_string());
+    }
+    let short = quality
+        .short_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    Some(short.to_string())
+}
+
+fn candidate_label(candidate: &StreamCandidate) -> String {
+    if let Some(label) = candidate
+        .attrs
+        .get("label")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        return label.to_string();
+    }
+    strip_candidate_suffix(&candidate.name)
+}
+
+fn strip_candidate_suffix(name: &str) -> String {
+    let mut label = name.trim();
+    while let Some((head, tail)) = label.rsplit_once(" · ") {
+        if !is_candidate_suffix_token(tail.trim()) {
+            break;
         }
-        match best {
-            Some(current) if candidate_rank(current) >= candidate_rank(candidate) => {}
-            _ => best = Some(candidate),
+        label = head.trim_end();
+    }
+    label.to_string()
+}
+
+fn is_candidate_suffix_token(token: &str) -> bool {
+    matches!(
+        token.to_ascii_uppercase().as_str(),
+        "FLV"
+            | "HLS"
+            | "HLS/FMP4"
+            | "HLS/TS"
+            | "HTTP-TS"
+            | "TS"
+            | "DASH"
+            | "AUDIO"
+            | "H264"
+            | "H.264"
+            | "H265"
+            | "H.265"
+            | "HEVC"
+            | "AV1"
+            | "AAC"
+            | "未知编码"
+    )
+}
+
+fn candidate_codec_short(candidate: &StreamCandidate) -> Option<String> {
+    match candidate.codec {
+        Some(Codec::H264) => Some("h264".into()),
+        Some(Codec::H265) => Some("h265".into()),
+        Some(Codec::Av1) => Some("av1".into()),
+        _ => None,
+    }
+}
+
+/// 档位比较与原因码判定所需的当次播放上下文。
+#[derive(Clone, Copy)]
+struct QualityReasonContext<'a> {
+    target: u32,
+    actual_qn: u32,
+    relation: &'a str,
+    preferred_line: Option<&'a str>,
+    actual_line: &'a str,
+    decode_failed_qns: &'a [u32],
+    baseline_failure: Option<BaselineFailure>,
+}
+
+fn quality_reason(
+    platform: &str,
+    qualities: &[QualityInfo],
+    support: &ViewCodecSupport,
+    context: &QualityReasonContext<'_>,
+) -> Option<&'static str> {
+    let QualityReasonContext {
+        target,
+        actual_qn,
+        relation,
+        preferred_line,
+        actual_line,
+        decode_failed_qns,
+        baseline_failure,
+    } = *context;
+    let sentinel = target == 0 || target == VIEW_QN_HIGHEST;
+    let target_quality = if sentinel {
+        None
+    } else {
+        qualities.iter().find(|quality| quality.qn == target)
+    };
+    let differs = relation != "same";
+    let line_fallback = preferred_line
+        .map(str::trim)
+        .filter(|preferred| !preferred.is_empty())
+        .is_some_and(|preferred| preferred != actual_line);
+    if target_quality.is_some_and(|quality| selection::unsupported(quality, support)) && differs {
+        return Some("unsupported_codec");
+    }
+    if target_quality.and_then(|quality| quality.unavailable_reason.as_deref())
+        == Some("permission")
+        && differs
+    {
+        return Some("permission");
+    }
+    if relation == "lower" {
+        match baseline_failure {
+            Some(BaselineFailure::UnsupportedCodec) => return Some("unsupported_codec"),
+            Some(BaselineFailure::Permission) => return Some("permission"),
+            _ => {}
         }
     }
-    best.cloned()
+    let decode_failed = decode_failed_qns.iter().any(|failed| {
+        if sentinel {
+            true
+        } else {
+            same_quality_tier(platform, qualities, target, *failed)
+                || same_quality_tier(platform, qualities, *failed, actual_qn)
+        }
+    }) || (relation == "lower"
+        && baseline_failure == Some(BaselineFailure::Decode));
+    if decode_failed {
+        return Some("decode_failed");
+    }
+    if sentinel {
+        if relation == "same" && line_fallback {
+            return Some("line_fallback");
+        }
+        return None;
+    }
+    if relation == "same" {
+        return line_fallback.then_some("line_fallback");
+    }
+    if line_fallback && target_quality.is_some_and(|quality| quality.available) {
+        return Some("line_fallback");
+    }
+    Some("unavailable")
+}
+
+fn decode_exhausted_failure() -> RoundFailure {
+    RoundFailure {
+        code: Some("decode_failed"),
+        message: crate::i18n::text(
+            "所选画质的视频无法解码，请重试或切换其他画质。",
+            "The selected quality could not be decoded. Retry or choose another quality.",
+        )
+        .to_owned(),
+        terminal: true,
+    }
+}
+
+fn no_compatible_codec_failure() -> RoundFailure {
+    RoundFailure {
+        code: Some("unsupported_codec"),
+        message: crate::i18n::text(
+            "当前设备没有兼容的视频编码，请切换画质或重试。",
+            "No compatible video codec can be played on this device. Choose another quality or retry.",
+        )
+        .to_owned(),
+        terminal: true,
+    }
+}
+
+/// 最新媒体阻断/拒绝的本地化文案；保留原错误码，不归入解码终态。
+fn media_failure(code: &'static str) -> RoundFailure {
+    if code.starts_with("proxy_") {
+        return RoundFailure::from_error(&AppError::Platform {
+            code,
+            message: String::new(),
+        });
+    }
+    let message = match code {
+        "media_incompatible" => crate::i18n::text(
+            "媒体线路不兼容或目标不在允许范围",
+            "The media route is incompatible or the target is not allowed.",
+        ),
+        "media_upstream" => {
+            crate::i18n::text("媒体源返回错误", "The media source returned an error.")
+        }
+        "media_tls" => crate::i18n::text(
+            "媒体目标 TLS 证书校验失败",
+            "Media target TLS certificate verification failed.",
+        ),
+        "media_busy" => crate::i18n::text("本机媒体中转繁忙", "The local media relay is busy."),
+        "media_timeout" => crate::i18n::text(
+            "媒体线路准备超时，请稍后重试",
+            "Preparing the media route timed out. Try again shortly.",
+        ),
+        "media_start_failed" => crate::i18n::text(
+            "媒体起播失败，未产生有效媒体",
+            "The media failed to start and produced no valid media.",
+        ),
+        _ => crate::i18n::text(
+            "媒体传输暂时失败，请稍后重试",
+            "The media transfer failed temporarily. Please try again shortly.",
+        ),
+    };
+    RoundFailure {
+        code: Some(code),
+        message: message.to_owned(),
+        terminal: false,
+    }
+}
+
+/// 最新媒体拒绝/传输阻断不能被 decode_failed 覆盖，继续走既有退避或保护。
+fn is_latest_media_rejection(code: &str) -> bool {
+    code.starts_with("proxy_")
+        || code == "platform_throttled"
+        || matches!(
+            code,
+            "media_incompatible" | "media_upstream" | "media_tls" | "media_busy"
+        )
+}
+
+fn exhausted_failure(
+    decode_failed: bool,
+    last_candidate_failure: Option<&RoundFailure>,
+) -> Option<RoundFailure> {
+    if let Some(failure) = last_candidate_failure {
+        if failure.code.is_some_and(is_latest_media_rejection) {
+            return Some(failure.clone());
+        }
+    }
+    if decode_failed {
+        return Some(decode_exhausted_failure());
+    }
+    last_candidate_failure.cloned()
+}
+
+fn candidate_quality_for<'a>(
+    qualities: &'a [QualityInfo],
+    candidate: &StreamCandidate,
+) -> Option<&'a QualityInfo> {
+    let qn = actual_qn(candidate);
+    if qn == 0 {
+        return None;
+    }
+    qualities.iter().find(|quality| quality.qn == qn)
+}
+
+fn candidate_structurally_available(
+    qualities: &[QualityInfo],
+    candidate: &StreamCandidate,
+) -> bool {
+    let Some(url) = candidate.url.as_deref() else {
+        return false;
+    };
+    if url.trim().is_empty() {
+        return false;
+    }
+    if matches!(
+        candidate.format,
+        StreamFormat::Dash | StreamFormat::AudioOnly
+    ) {
+        return false;
+    }
+    if candidate_quality_for(qualities, candidate).is_some_and(|quality| {
+        quality
+            .unavailable_reason
+            .as_deref()
+            .is_some_and(|reason| !reason.trim().is_empty())
+    }) {
+        return false;
+    }
+    true
+}
+
+fn candidate_explicitly_unsupported(
+    qualities: &[QualityInfo],
+    candidate: &StreamCandidate,
+    support: &ViewCodecSupport,
+) -> bool {
+    match candidate.codec {
+        Some(Codec::H264) => support.h264 == Some(false),
+        Some(Codec::H265) => support.h265 == Some(false),
+        Some(Codec::Av1) => support.av1 == Some(false),
+        Some(Codec::Aac) => true,
+        Some(Codec::Unknown) | None => candidate_quality_for(qualities, candidate)
+            .is_some_and(|quality| selection::unsupported(quality, support)),
+    }
+}
+
+/// 存在结构上可尝试的候选，但全部被本机明确不支持的编码排除时返回 true。
+fn no_compatible_codecs(
+    qualities: &[QualityInfo],
+    groups: &[StreamGroup],
+    support: &ViewCodecSupport,
+) -> bool {
+    let mut saw_available = false;
+    for group in groups {
+        for candidate in &group.candidates {
+            if !candidate_structurally_available(qualities, candidate) {
+                continue;
+            }
+            saw_available = true;
+            if !candidate_explicitly_unsupported(qualities, candidate, support) {
+                return false;
+            }
+        }
+    }
+    saw_available
+}
+
+/// 只有播放器确认过当前源首帧的稳定清单才恢复重试预算；仅出清单后退出不能无限续命。
+fn exit_is_stable(playlist_stable: bool, first_frame_confirmed: bool) -> bool {
+    playlist_stable && first_frame_confirmed
+}
+
+fn record_candidate_failure(
+    handle: &Slot,
+    room_id: &str,
+    platform: &str,
+    qualities: &[QualityInfo],
+    qn: u32,
+    failure: BaselineFailure,
+) {
+    let mut state = handle.lock();
+    let scene = state.scene_stamp(room_id);
+    state.note_baseline_candidate_failure(platform, qualities, qn, failure, scene);
 }
 
 /// `-i` 之后的转封装输出参数。网络输入（URL、请求头、本机中转参数）全部由 MediaInput 提供，
@@ -2308,17 +3345,6 @@ fn view_ffmpeg_args(candidate: &StreamCandidate) -> Vec<String> {
     args
 }
 
-fn candidate_rank(candidate: &StreamCandidate) -> (u8, u8, u64) {
-    let codec = u8::from(candidate.codec == Some(Codec::H264));
-    let format = match candidate.format {
-        StreamFormat::Flv => 3,
-        StreamFormat::Hls => 2,
-        StreamFormat::HttpTs => 1,
-        _ => 0,
-    };
-    (codec, format, candidate.weight as u64)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2343,19 +3369,118 @@ mod tests {
         }
     }
 
+    fn quality_info(qn: u32, label: &str, available: bool, codecs: &[&str]) -> QualityInfo {
+        QualityInfo {
+            qn,
+            label: label.to_string(),
+            available,
+            codec: codecs.first().map(|codec| (*codec).to_string()),
+            codecs: codecs.iter().map(|codec| (*codec).to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn codec_support(
+        h264: Option<bool>,
+        h265: Option<bool>,
+        av1: Option<bool>,
+    ) -> ViewCodecSupport {
+        ViewCodecSupport { h264, h265, av1 }
+    }
+
+    fn reason_context<'a>(
+        target: u32,
+        actual_qn: u32,
+        relation: &'a str,
+        preferred_line: Option<&'a str>,
+        actual_line: &'a str,
+        decode_failed_qns: &'a [u32],
+        baseline_failure: Option<BaselineFailure>,
+    ) -> QualityReasonContext<'a> {
+        QualityReasonContext {
+            target,
+            actual_qn,
+            relation,
+            preferred_line,
+            actual_line,
+            decode_failed_qns,
+            baseline_failure,
+        }
+    }
+
     #[test]
     fn prefers_h264_flv_over_hevc() {
-        let group = StreamGroup {
+        let same_tier = StreamGroup {
             name: "line".into(),
             priority: 0,
             candidates: vec![
                 candidate(StreamFormat::Flv, Codec::H265, 10000),
-                candidate(StreamFormat::Flv, Codec::H264, 250),
+                candidate(StreamFormat::Flv, Codec::H264, 10000),
             ],
         };
-        let (picked, _) = pick_view_candidate(&[group], None, 0).expect("有候选");
+        let qualities = vec![quality_info(10000, "1080P 高码率", true, &["h264", "h265"])];
+        let support = codec_support(None, Some(true), None);
+        let (picked, _) = selection::pick(
+            "bilibili",
+            &qualities,
+            &[same_tier],
+            10000,
+            None,
+            0,
+            &support,
+        )
+        .expect("同档有候选");
         assert_eq!(picked.codec, Some(Codec::H264));
-        assert_eq!(actual_qn(&picked), 250);
+
+        let cross = StreamGroup {
+            name: "line".into(),
+            priority: 0,
+            candidates: vec![
+                candidate(StreamFormat::Flv, Codec::H265, 25000),
+                candidate(StreamFormat::Flv, Codec::H264, 10000),
+            ],
+        };
+        let qualities = vec![
+            quality_info(25000, "2K 原画（高帧率）", true, &["h265"]),
+            quality_info(10000, "1080P 高码率（高帧率）", true, &["h264"]),
+        ];
+        let hevc_supported = codec_support(Some(true), Some(true), None);
+        let (picked, _) = selection::pick(
+            "bilibili",
+            &qualities,
+            std::slice::from_ref(&cross),
+            VIEW_QN_HIGHEST,
+            None,
+            0,
+            &hevc_supported,
+        )
+        .expect("最高可用应有候选");
+        assert_eq!(actual_qn(&picked), 25000);
+
+        let hevc_unsupported = codec_support(Some(true), Some(false), None);
+        let (picked, _) = selection::pick(
+            "bilibili",
+            &qualities,
+            std::slice::from_ref(&cross),
+            VIEW_QN_HIGHEST,
+            None,
+            0,
+            &hevc_unsupported,
+        )
+        .expect("应回退到可播放的 H.264");
+        assert_eq!(actual_qn(&picked), 10000);
+
+        let (picked, _) = selection::pick(
+            "bilibili",
+            &qualities,
+            std::slice::from_ref(&cross),
+            10000,
+            None,
+            0,
+            &hevc_supported,
+        )
+        .expect("手选 1080P 不应跳到更高档");
+        assert_eq!(actual_qn(&picked), 10000);
     }
 
     #[test]
@@ -2367,7 +3492,16 @@ mod tests {
             priority: 0,
             candidates: vec![broken],
         };
-        assert!(pick_view_candidate(&[group], None, 0).is_none());
+        assert!(selection::pick(
+            "bilibili",
+            &[quality_info(10000, "1080P", true, &["h264"])],
+            &[group],
+            10000,
+            None,
+            0,
+            &ViewCodecSupport::default(),
+        )
+        .is_none());
     }
 
     #[tokio::test]
@@ -2581,7 +3715,17 @@ mod tests {
             line_group("empty", None),
         ];
         groups[1].candidates[0] = candidate(StreamFormat::Flv, Codec::H264, 250);
-        let line = |preferred, n| pick_view_candidate(&groups, preferred, n).unwrap().1.name;
+        let qualities = vec![
+            quality_info(10000, "蓝光", true, &["h264"]),
+            quality_info(250, "超清", true, &["h264"]),
+        ];
+        let support = ViewCodecSupport::default();
+        let line = |preferred, n| {
+            selection::pick("huya", &qualities, &groups, 0, preferred, n, &support)
+                .unwrap()
+                .1
+                .name
+        };
         let mut t = RetryTracker::default();
         t.enter_round(1);
         for code in ["ffmpeg_failed", "stream_interrupted"] {
@@ -2592,7 +3736,10 @@ mod tests {
         assert_eq!(line(Some("A"), t.consecutive_stream_ends), "A");
         assert_eq!(line(None, 3), "A");
         assert_eq!(
-            pick_view_candidate(&groups[..2], None, 2).unwrap().1.name,
+            selection::pick("huya", &qualities, &groups[..2], 0, None, 2, &support,)
+                .unwrap()
+                .1
+                .name,
             "A"
         );
         for code in [
@@ -2621,7 +3768,11 @@ mod tests {
             line_group("A", Some("https://a/1.flv")),
             line_group("B", Some("https://b/1.flv")),
         ];
-        let (picked, group) = pick_view_candidate(&groups, Some("B"), 0).expect("应该挑到候选");
+        let qualities = [quality_info(10000, "原画", true, &["h264"])];
+        let support = ViewCodecSupport::default();
+        let (picked, group) =
+            selection::pick("bilibili", &qualities, &groups, 0, Some("B"), 0, &support)
+                .expect("应该挑到候选");
         assert_eq!(group.name, "B");
         assert_eq!(picked.url.as_deref(), Some("https://b/1.flv"));
     }
@@ -2645,14 +3796,22 @@ mod tests {
             line_group("A", Some("https://a/1.flv")),
             line_group("C", None),
         ];
-        let (_, group) = pick_view_candidate(&groups, Some("C"), 0).expect("应该回退到可用线路");
+        let qualities = [quality_info(10000, "原画", true, &["h264"])];
+        let support = ViewCodecSupport::default();
+        let (_, group) =
+            selection::pick("bilibili", &qualities, &groups, 0, Some("C"), 0, &support)
+                .expect("应该回退到可用线路");
         assert_eq!(group.name, "A");
     }
 
     #[test]
     fn unknown_preferred_line_falls_back() {
         let groups = vec![line_group("A", Some("https://a/1.flv"))];
-        let (_, group) = pick_view_candidate(&groups, Some("Z"), 0).expect("应该回退到可用线路");
+        let qualities = [quality_info(10000, "原画", true, &["h264"])];
+        let support = ViewCodecSupport::default();
+        let (_, group) =
+            selection::pick("bilibili", &qualities, &groups, 0, Some("Z"), 0, &support)
+                .expect("应该回退到可用线路");
         assert_eq!(group.name, "A");
     }
 
@@ -3364,5 +4523,743 @@ mod tests {
         )
         .await;
         assert!(!empty_path.exists());
+    }
+
+    #[test]
+    fn labels_use_full_platform_name_and_strip_format_codec_suffixes() {
+        let mut item = candidate(StreamFormat::Flv, Codec::H264, 10000);
+        item.name = "1080P 高码率（高帧率） · FLV · H.264".into();
+        assert_eq!(candidate_label(&item), "1080P 高码率（高帧率）");
+        item.attrs
+            .insert("label".into(), "1080P 高码率（高帧率）".into());
+        assert_eq!(candidate_label(&item), "1080P 高码率（高帧率）");
+        assert_eq!(candidate_codec_short(&item).as_deref(), Some("h264"));
+        assert_eq!(item.format.as_str(), "flv");
+
+        let hevc = candidate(StreamFormat::Hls, Codec::H265, 25000);
+        assert_eq!(candidate_codec_short(&hevc).as_deref(), Some("h265"));
+        assert_eq!(hevc.format.as_str(), "hls");
+
+        let unknown = candidate(StreamFormat::Flv, Codec::Unknown, 1);
+        assert_eq!(candidate_codec_short(&unknown), None);
+        assert_eq!(
+            strip_candidate_suffix("2K 原画（高帧率） · HLS/fMP4 · HEVC"),
+            "2K 原画（高帧率）"
+        );
+
+        let qualities = vec![
+            quality_info(25000, "2K 原画（高帧率）", true, &["h265"]),
+            quality_info(10000, "1080P 高码率（高帧率）", true, &["h264"]),
+        ];
+        assert_eq!(
+            target_label_for(&qualities, 25000).as_deref(),
+            Some("2K 原画（高帧率）")
+        );
+        assert_eq!(target_label_for(&qualities, 0), None);
+        assert_eq!(target_label_for(&qualities, VIEW_QN_HIGHEST), None);
+        assert_eq!(target_label_for(&qualities, 999), None);
+    }
+
+    #[test]
+    fn quality_reason_reports_only_confirmed_factors_in_priority_order() {
+        let mut permission = quality_info(400, "蓝光", false, &["h264"]);
+        permission.unavailable_reason = Some("permission".into());
+        let qualities = vec![
+            quality_info(25000, "2K 原画（高帧率）", true, &["h265"]),
+            quality_info(10000, "1080P 高码率（高帧率）", true, &["h264"]),
+            permission,
+        ];
+        let default_support = ViewCodecSupport::default();
+        let unsupported_hevc = codec_support(Some(true), Some(false), None);
+
+        assert_eq!(
+            quality_reason(
+                "bilibili",
+                &qualities,
+                &unsupported_hevc,
+                &reason_context(25000, 10000, "lower", None, "线路1", &[], None,),
+            ),
+            Some("unsupported_codec")
+        );
+        assert_eq!(
+            quality_reason(
+                "bilibili",
+                &qualities,
+                &default_support,
+                &reason_context(400, 10000, "lower", None, "线路1", &[], None,),
+            ),
+            Some("permission")
+        );
+        assert_eq!(
+            quality_reason(
+                "bilibili",
+                &qualities,
+                &default_support,
+                &reason_context(25000, 10000, "lower", None, "线路1", &[25000], None,),
+            ),
+            Some("decode_failed")
+        );
+        assert_eq!(
+            quality_reason(
+                "bilibili",
+                &qualities,
+                &default_support,
+                &reason_context(15000, 10000, "lower", None, "线路1", &[], None,),
+            ),
+            Some("unavailable")
+        );
+        assert_eq!(
+            quality_reason(
+                "bilibili",
+                &qualities,
+                &default_support,
+                &reason_context(10000, 10000, "same", Some("线路2"), "线路1", &[], None,),
+            ),
+            Some("line_fallback")
+        );
+        assert_eq!(
+            quality_reason(
+                "bilibili",
+                &qualities,
+                &default_support,
+                &reason_context(10000, 10000, "same", None, "线路1", &[], None,),
+            ),
+            None
+        );
+        assert_eq!(
+            quality_reason(
+                "bilibili",
+                &qualities,
+                &default_support,
+                &reason_context(
+                    VIEW_QN_HIGHEST,
+                    10000,
+                    "lower",
+                    None,
+                    "线路1",
+                    &[],
+                    Some(BaselineFailure::Decode),
+                ),
+            ),
+            Some("decode_failed")
+        );
+        assert_eq!(
+            quality_reason(
+                "bilibili",
+                &qualities,
+                &default_support,
+                &reason_context(
+                    VIEW_QN_HIGHEST,
+                    10000,
+                    "lower",
+                    None,
+                    "线路1",
+                    &[],
+                    Some(BaselineFailure::UnsupportedCodec),
+                ),
+            ),
+            Some("unsupported_codec")
+        );
+        assert_eq!(
+            quality_reason(
+                "bilibili",
+                &qualities,
+                &default_support,
+                &reason_context(VIEW_QN_HIGHEST, 10000, "same", None, "线路1", &[], None,),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn stable_highest_baseline_only_lowers_after_confirmed_failure_in_same_scene() {
+        let qualities = vec![
+            quality_info(25000, "2K 原画（高帧率）", true, &["h265"]),
+            quality_info(10000, "1080P 高码率（高帧率）", true, &["h264"]),
+        ];
+        let mut state = SlotState::new(VIEW_QN_HIGHEST);
+        state.scene_started_at = Some(100);
+        state.qualities = qualities.clone();
+        let scene = state.scene_stamp("room");
+        state.record_stable_playback("bilibili", &qualities, 25000, scene);
+        assert_eq!(state.baseline_qn, Some(25000));
+        assert_eq!(state.baseline_scene, Some(scene));
+        assert_eq!(
+            state.relation_for("bilibili", &qualities, 10000),
+            "same",
+            "只有列表或更高档声明不能当成降档依据"
+        );
+        state.note_baseline_candidate_failure(
+            "bilibili",
+            &qualities,
+            25000,
+            BaselineFailure::Decode,
+            scene,
+        );
+        assert_eq!(state.baseline_failure, Some(BaselineFailure::Decode));
+        assert_eq!(state.relation_for("bilibili", &qualities, 10000), "lower");
+        assert_eq!(
+            state.relation_for("bilibili", &qualities, 25000),
+            "same",
+            "恢复到原档即清除降档关系"
+        );
+        assert_eq!(
+            quality_reason(
+                "bilibili",
+                &qualities,
+                &ViewCodecSupport::default(),
+                &reason_context(
+                    VIEW_QN_HIGHEST,
+                    10000,
+                    "lower",
+                    None,
+                    "线路1",
+                    &[],
+                    state.baseline_failure,
+                ),
+            ),
+            Some("decode_failed")
+        );
+
+        let new_scene = SceneStamp {
+            generation: scene.generation.wrapping_add(1),
+            started_at: Some(200),
+        };
+        state.refresh_baseline_scene(new_scene);
+        assert_eq!(state.baseline_qn, None);
+        assert_eq!(state.baseline_failure, None);
+        assert_eq!(
+            state.relation_for("bilibili", &qualities, 10000),
+            "same",
+            "换场不继承上一次比较基准"
+        );
+
+        let mut concrete = SlotState::new(10000);
+        concrete.record_stable_playback("bilibili", &qualities, 25000, scene);
+        assert_eq!(concrete.baseline_qn, None, "普通手选档位不走最高可用基线");
+        assert_eq!(
+            concrete
+                .relation_for("bilibili", &qualities, 25000)
+                .as_str(),
+            selection::relation("bilibili", &qualities, 10000, 25000)
+        );
+    }
+
+    #[test]
+    fn publish_source_clears_stale_fields_and_reports_candidate_metadata() {
+        let qualities = vec![
+            quality_info(25000, "2K 原画（高帧率）", true, &["h265"]),
+            quality_info(10000, "1080P 高码率（高帧率）", true, &["h264"]),
+        ];
+        let mut state = SlotState::new(25000);
+        state.qualities = qualities.clone();
+        state.scene_started_at = Some(100);
+        state.preferred_line = Some("线路2".into());
+        let mut picked = candidate(StreamFormat::Flv, Codec::H264, 10000);
+        picked
+            .attrs
+            .insert("label".into(), "1080P 高码率（高帧率）".into());
+        let group = StreamGroup {
+            name: "线路1".into(),
+            priority: 0,
+            candidates: vec![picked.clone()],
+        };
+        let support = codec_support(Some(true), Some(false), None);
+        let scene = state.scene_stamp("room");
+        state.publish_source(
+            "bilibili",
+            &picked,
+            &group,
+            &qualities,
+            &support,
+            &[],
+            scene,
+            "gen-1".into(),
+            "http://127.0.0.1/session/index.m3u8".into(),
+        );
+        assert_eq!(state.status, "playing");
+        assert_eq!(state.source_generation.as_deref(), Some("gen-1"));
+        assert_eq!(
+            state.actual_label.as_deref(),
+            Some("1080P 高码率（高帧率）")
+        );
+        assert_eq!(state.target_label.as_deref(), Some("2K 原画（高帧率）"));
+        assert_eq!(state.actual_qn, 10000);
+        assert_eq!(state.actual_codec.as_deref(), Some("h264"));
+        assert_eq!(state.actual_format.as_deref(), Some("flv"));
+        assert_eq!(state.line.as_deref(), Some("线路1"));
+        assert_eq!(state.quality_relation.as_deref(), Some("lower"));
+        assert_eq!(state.quality_reason.as_deref(), Some("unsupported_codec"));
+        assert!(!state.source_first_frame);
+        assert!(!state.source_failed);
+        assert!(!state.decode_failure_pending);
+
+        let mut line_state = SlotState::new(10000);
+        line_state.qualities = qualities.clone();
+        line_state.scene_started_at = Some(100);
+        line_state.preferred_line = Some("线路2".into());
+        let mut h264 = candidate(StreamFormat::Flv, Codec::H264, 10000);
+        h264.attrs.insert("label".into(), "1080P 高码率".into());
+        let h264_group = StreamGroup {
+            name: "线路1".into(),
+            priority: 0,
+            candidates: vec![h264.clone()],
+        };
+        let scene = line_state.scene_stamp("room");
+        line_state.publish_source(
+            "bilibili",
+            &h264,
+            &h264_group,
+            &qualities,
+            &ViewCodecSupport::default(),
+            &[],
+            scene,
+            "gen-2".into(),
+            "http://127.0.0.1/session/index.m3u8".into(),
+        );
+        assert_eq!(line_state.quality_relation.as_deref(), Some("same"));
+        assert_eq!(line_state.quality_reason.as_deref(), Some("line_fallback"));
+    }
+
+    #[test]
+    fn playback_feedback_accepts_first_frame_and_one_decode_failure_per_source() {
+        let qualities = vec![
+            quality_info(25000, "2K 原画（高帧率）", true, &["h265"]),
+            quality_info(10000, "1080P 高码率（高帧率）", true, &["h264"]),
+        ];
+        let mut state = SlotState::new(VIEW_QN_HIGHEST);
+        state.scene_started_at = Some(100);
+        state.qualities = qualities.clone();
+        state.source_generation = Some("gen-1".into());
+        state.actual_qn = 25000;
+        let scene = state.scene_stamp("room");
+        state.record_stable_playback("bilibili", &qualities, 25000, scene);
+
+        assert!(state.apply_playback_feedback("bilibili", "room", "gen-1", true));
+        assert!(!state.apply_playback_feedback("bilibili", "room", "gen-1", true));
+        assert!(state.source_first_frame);
+        assert!(
+            state.apply_playback_feedback("bilibili", "room", "gen-1", false),
+            "首帧后仍可报一次确证解码失败"
+        );
+        assert_eq!(state.baseline_failure, Some(BaselineFailure::Decode));
+        assert!(!state.apply_playback_feedback("bilibili", "room", "gen-1", false));
+        assert!(!state.apply_playback_feedback("bilibili", "room", "gen-1", true));
+        assert!(!state.apply_playback_feedback("bilibili", "room", "gen-old", true));
+        assert!(state.decode_failure_pending);
+
+        let mut before_frame = SlotState::new(10000);
+        before_frame.source_generation = Some("gen-2".into());
+        before_frame.actual_qn = 10000;
+        assert!(before_frame.apply_playback_feedback("bilibili", "room", "gen-2", false));
+        assert!(before_frame.decode_failure_pending);
+        assert!(!before_frame.apply_playback_feedback("bilibili", "room", "gen-2", false));
+        assert!(!before_frame.apply_playback_feedback("bilibili", "room", "gen-2", true));
+        before_frame.closed = true;
+        assert!(!before_frame.apply_playback_feedback("bilibili", "room", "gen-2", true));
+    }
+
+    #[test]
+    fn switching_target_or_line_clears_old_playback_results() {
+        let mut state = SlotState::new(10000);
+        state.preferred_line = Some("A".into());
+        state.alive = true;
+        state.generation = 1;
+        state.source_generation = Some("gen-1".into());
+        state.source_first_frame = true;
+        state.source_failed = true;
+        state.decode_failure_pending = true;
+        state.actual_qn = 10000;
+        state.quality = Some("1080P · FLV · H.264".into());
+        state.line = Some("A".into());
+        state.actual_label = Some("1080P 高码率".into());
+        state.target_label = Some("1080P 高码率".into());
+        state.quality_relation = Some("lower".into());
+        state.quality_reason = Some("decode_failed".into());
+        state.actual_codec = Some("h264".into());
+        state.actual_format = Some("flv".into());
+
+        assert_eq!(
+            prepare_line_update(&mut state, Some("B".into())),
+            Some(false),
+            "活槽换线重启"
+        );
+        assert_eq!(state.generation, 2);
+        assert_eq!(state.status, "starting");
+        assert_eq!(state.preferred_line.as_deref(), Some("B"));
+        assert_eq!(state.source_generation, None);
+        assert!(!state.source_first_frame);
+        assert!(!state.source_failed);
+        assert!(!state.decode_failure_pending);
+        assert_eq!(state.actual_qn, 0);
+        assert_eq!(state.quality, None);
+        assert_eq!(state.line, None);
+        assert_eq!(state.actual_label, None);
+        assert_eq!(state.quality_relation, None);
+        assert_eq!(state.quality_reason, None);
+        assert_eq!(state.actual_codec, None);
+        assert_eq!(state.actual_format, None);
+    }
+
+    #[test]
+    fn decode_failure_exhaustion_preserves_proxy_and_platform_protection() {
+        let proxy = RoundFailure {
+            code: Some("proxy_restricted"),
+            message: "restricted".into(),
+            terminal: false,
+        };
+        let chosen = exhausted_failure(true, Some(&proxy)).expect("应保留代理限制");
+        assert_eq!(chosen.code, Some("proxy_restricted"));
+        assert!(!chosen.terminal);
+
+        let throttled = RoundFailure {
+            code: Some("platform_throttled"),
+            message: "throttled".into(),
+            terminal: false,
+        };
+        let chosen = exhausted_failure(true, Some(&throttled)).expect("应保留限流保护");
+        assert_eq!(chosen.code, Some("platform_throttled"));
+        assert!(!chosen.terminal);
+
+        let media = RoundFailure {
+            code: Some("media_incompatible"),
+            message: "incompatible".into(),
+            terminal: false,
+        };
+        let chosen = exhausted_failure(true, Some(&media)).expect("最新媒体拒绝不能被解码终态覆盖");
+        assert_eq!(chosen.code, Some("media_incompatible"));
+        assert!(!chosen.terminal);
+        let chosen = exhausted_failure(false, Some(&media)).expect("传递候选级失败");
+        assert_eq!(chosen.code, Some("media_incompatible"));
+        assert!(exhausted_failure(false, None).is_none());
+
+        let chosen = exhausted_failure(true, None).expect("解码失败耗尽进入终态");
+        assert_eq!(chosen.code, Some("decode_failed"));
+        assert!(chosen.terminal);
+        assert!(
+            chosen.message.contains("无法解码") || chosen.message.contains("could not be decoded"),
+            "{}",
+            chosen.message
+        );
+        assert!(!chosen.message.contains("已尝试"), "{}", chosen.message);
+        assert!(
+            !chosen.message.contains("tried other"),
+            "{}",
+            chosen.message
+        );
+
+        let no_codec = no_compatible_codec_failure();
+        assert_eq!(no_codec.code, Some("unsupported_codec"));
+        assert!(no_codec.terminal);
+        assert!(
+            no_codec.message.contains("兼容") || no_codec.message.contains("compatible"),
+            "{}",
+            no_codec.message
+        );
+        assert!(!no_codec.message.contains("已尝试"), "{}", no_codec.message);
+        assert!(
+            !no_codec.message.contains("tried other"),
+            "{}",
+            no_codec.message
+        );
+
+        let latest = media_failure("media_upstream");
+        assert_eq!(latest.code, Some("media_upstream"));
+        assert!(!latest.terminal);
+        let proxy_media = media_failure("proxy_config");
+        assert_eq!(proxy_media.code, Some("proxy_config"));
+        assert!(!proxy_media.terminal);
+        assert!(!proxy_media.message.is_empty());
+    }
+
+    #[test]
+    fn no_compatible_codecs_requires_explicit_device_codec_rejection() {
+        let qualities = vec![
+            quality_info(25000, "2K 原画（高帧率）", true, &["h265"]),
+            quality_info(10000, "1080P 高码率（高帧率）", true, &["h264"]),
+        ];
+        let no_hevc = codec_support(Some(true), Some(false), None);
+        let unknown_hevc = codec_support(Some(true), None, None);
+        let hevc = candidate(StreamFormat::Flv, Codec::H265, 25000);
+        let h264 = candidate(StreamFormat::Flv, Codec::H264, 10000);
+        let group = |candidates: Vec<StreamCandidate>| StreamGroup {
+            name: "线路1".into(),
+            priority: 0,
+            candidates,
+        };
+
+        assert!(no_compatible_codecs(
+            &qualities,
+            &[group(vec![hevc.clone()])],
+            &no_hevc
+        ));
+        assert!(!no_compatible_codecs(
+            &qualities,
+            &[group(vec![hevc.clone()])],
+            &unknown_hevc
+        ));
+        assert!(!no_compatible_codecs(
+            &qualities,
+            &[group(vec![hevc.clone(), h264])],
+            &no_hevc
+        ));
+
+        let mut broken = hevc.clone();
+        broken.url = None;
+        assert!(!no_compatible_codecs(
+            &qualities,
+            &[group(vec![broken])],
+            &no_hevc
+        ));
+
+        let mut permission = qualities.clone();
+        permission[0].unavailable_reason = Some("permission".into());
+        assert!(!no_compatible_codecs(
+            &permission,
+            &[group(vec![hevc.clone()])],
+            &no_hevc
+        ));
+
+        let mut unknown_codec = hevc.clone();
+        unknown_codec.codec = Some(Codec::Unknown);
+        assert!(no_compatible_codecs(
+            &qualities,
+            &[group(vec![unknown_codec])],
+            &no_hevc
+        ));
+
+        let mut dash = hevc.clone();
+        dash.format = StreamFormat::Dash;
+        assert!(!no_compatible_codecs(
+            &qualities,
+            &[group(vec![dash])],
+            &no_hevc
+        ));
+    }
+
+    #[test]
+    fn stable_exit_requires_confirmed_first_frame() {
+        assert!(exit_is_stable(true, true));
+        assert!(!exit_is_stable(true, false));
+        assert!(!exit_is_stable(false, true));
+        assert!(!exit_is_stable(false, false));
+    }
+
+    #[test]
+    fn terminal_failure_preserves_target_and_allows_manual_retry() {
+        let mut state = SlotState::new(25000);
+        state.alive = true;
+        state.generation = 3;
+        state.status = "playing".into();
+        state.source_generation = Some("gen-1".into());
+        state.actual_label = Some("2K 原画（高帧率）".into());
+        state.target_label = Some("2K 原画（高帧率）".into());
+        state.preferred_line = Some("A".into());
+        assert!(!state.can_continue(2));
+        assert!(state.can_continue(3));
+
+        assert!(!state.publish_terminal_failure(2, Some("decode_failed"), "failed"));
+        assert!(state.publish_terminal_failure(3, Some("decode_failed"), "failed"));
+        assert_eq!(state.status, "error");
+        assert!(!state.alive);
+        assert_eq!(state.error_code.as_deref(), Some("decode_failed"));
+        assert_eq!(state.error.as_deref(), Some("failed"));
+        assert!(state.retry_at.is_none());
+        assert!(state.waiting_reason.is_none());
+        assert_eq!(state.source_generation, None);
+        assert_eq!(state.actual_label, None);
+        assert_eq!(state.requested_qn, 25000);
+        assert_eq!(state.target_label.as_deref(), Some("2K 原画（高帧率）"));
+        assert_eq!(state.preferred_line.as_deref(), Some("A"));
+        assert!(state.revive_dead_slot());
+        assert_eq!(state.generation, 4);
+        assert_eq!(state.status, "starting");
+        assert!(state.claim_supervisor());
+        assert!(!state.can_continue(3));
+
+        state.closed = true;
+        assert!(!state.publish_terminal_failure(4, None, "closed"));
+    }
+
+    #[test]
+    fn highest_baseline_label_is_returned_only_for_reliable_confirmed_fallback() {
+        let qualities = vec![
+            quality_info(25000, "2K 原画（高帧率）", true, &["h265"]),
+            quality_info(10000, "1080P 高码率（高帧率）", true, &["h264"]),
+        ];
+        let mut state = SlotState::new(VIEW_QN_HIGHEST);
+        state.qualities = qualities.clone();
+        state.scene_started_at = Some(100);
+        let scene = state.observe_scene("room", Some(100));
+
+        let mut baseline = candidate(StreamFormat::Flv, Codec::H265, 25000);
+        baseline
+            .attrs
+            .insert("label".into(), "2K 原画（高帧率）".into());
+        let baseline_group = StreamGroup {
+            name: "线路1".into(),
+            priority: 0,
+            candidates: vec![baseline.clone()],
+        };
+        state.publish_source(
+            "bilibili",
+            &baseline,
+            &baseline_group,
+            &qualities,
+            &codec_support(Some(true), Some(true), None),
+            &[],
+            scene,
+            "gen-1".into(),
+            "http://127.0.0.1/baseline.m3u8".into(),
+        );
+        assert!(state.apply_playback_feedback("bilibili", "room", "gen-1", true));
+        state.record_stable_playback("bilibili", &qualities, 25000, scene);
+        assert_eq!(state.baseline_qn, Some(25000));
+        assert_eq!(state.baseline_label.as_deref(), Some("2K 原画（高帧率）"));
+
+        assert!(state.apply_playback_feedback("bilibili", "room", "gen-1", false));
+        let mut fallback = candidate(StreamFormat::Flv, Codec::H264, 10000);
+        fallback
+            .attrs
+            .insert("label".into(), "1080P 高码率（高帧率）".into());
+        let fallback_group = StreamGroup {
+            name: "线路1".into(),
+            priority: 0,
+            candidates: vec![fallback.clone()],
+        };
+        state.publish_source(
+            "bilibili",
+            &fallback,
+            &fallback_group,
+            &qualities,
+            &ViewCodecSupport::default(),
+            &[25000],
+            scene,
+            "gen-2".into(),
+            "http://127.0.0.1/fallback.m3u8".into(),
+        );
+        assert_eq!(state.quality_relation.as_deref(), Some("lower"));
+        assert_eq!(state.quality_reason.as_deref(), Some("decode_failed"));
+        assert_eq!(state.requested_qn, VIEW_QN_HIGHEST);
+        assert_eq!(
+            state.target_label.as_deref(),
+            Some("2K 原画（高帧率）"),
+            "最高可用降档时以稳定首帧原档名作为无障碍目标"
+        );
+        let info = state.info(0, "room");
+        assert_eq!(info.requested_qn, VIEW_QN_HIGHEST);
+        assert_eq!(info.target_label.as_deref(), Some("2K 原画（高帧率）"));
+        assert_eq!(
+            state.actual_label.as_deref(),
+            Some("1080P 高码率（高帧率）")
+        );
+
+        state.publish_source(
+            "bilibili",
+            &baseline,
+            &baseline_group,
+            &qualities,
+            &codec_support(Some(true), Some(true), None),
+            &[],
+            scene,
+            "gen-3".into(),
+            "http://127.0.0.1/restored.m3u8".into(),
+        );
+        assert_eq!(state.quality_relation.as_deref(), Some("same"));
+        assert_eq!(state.target_label, None, "恢复原档后不再使用降档目标名");
+        assert_eq!(state.info(0, "room").target_label, None);
+        assert_eq!(state.baseline_qn, Some(25000));
+        assert_eq!(state.baseline_failure, None);
+
+        let mut unknown_label = SlotState::new(VIEW_QN_HIGHEST);
+        unknown_label.qualities = qualities.clone();
+        unknown_label.scene_started_at = Some(100);
+        unknown_label.baseline_qn = Some(25000);
+        unknown_label.baseline_label = None;
+        unknown_label.baseline_scene = Some(scene);
+        unknown_label.baseline_failure = Some(BaselineFailure::Other);
+        unknown_label.source_scene = Some(scene);
+        unknown_label.publish_source(
+            "bilibili",
+            &fallback,
+            &fallback_group,
+            &qualities,
+            &ViewCodecSupport::default(),
+            &[],
+            scene,
+            "gen-4".into(),
+            "http://127.0.0.1/unknown.m3u8".into(),
+        );
+        assert_eq!(unknown_label.quality_relation.as_deref(), Some("lower"));
+        assert_eq!(unknown_label.target_label, None, "没有可靠完整档名不编造");
+    }
+
+    #[test]
+    fn scene_change_prevents_old_source_from_reestablishing_new_scene_baseline() {
+        let qualities = vec![
+            quality_info(25000, "2K 原画（高帧率）", true, &["h265"]),
+            quality_info(10000, "1080P 高码率（高帧率）", true, &["h264"]),
+        ];
+        let mut state = SlotState::new(VIEW_QN_HIGHEST);
+        state.qualities = qualities.clone();
+        state.scene_started_at = Some(100);
+        let scene1 = state.scene_stamp("room");
+        let mut baseline = candidate(StreamFormat::Flv, Codec::H265, 25000);
+        baseline
+            .attrs
+            .insert("label".into(), "2K 原画（高帧率）".into());
+        let group = StreamGroup {
+            name: "线路1".into(),
+            priority: 0,
+            candidates: vec![baseline.clone()],
+        };
+        state.publish_source(
+            "bilibili",
+            &baseline,
+            &group,
+            &qualities,
+            &codec_support(Some(true), Some(true), None),
+            &[],
+            scene1,
+            "gen-1".into(),
+            "http://127.0.0.1/old.m3u8".into(),
+        );
+        assert!(state.apply_playback_feedback("bilibili", "room", "gen-1", true));
+        state.record_stable_playback("bilibili", &qualities, 25000, scene1);
+        assert_eq!(state.baseline_qn, Some(25000));
+        assert_eq!(state.baseline_label.as_deref(), Some("2K 原画（高帧率）"));
+
+        let scene2 = state.observe_scene("room", Some(200));
+        assert_ne!(scene1, scene2);
+        assert_eq!(state.baseline_qn, None);
+        assert_eq!(state.baseline_label, None);
+        state.record_stable_playback("bilibili", &qualities, 25000, scene2);
+        assert_eq!(state.baseline_qn, None, "换场后的旧源不得重新建立新场基线");
+        assert_eq!(state.baseline_label, None);
+
+        let mut new_source = candidate(StreamFormat::Flv, Codec::H265, 25000);
+        new_source
+            .attrs
+            .insert("label".into(), "2K 原画（高帧率）".into());
+        let new_group = StreamGroup {
+            name: "线路1".into(),
+            priority: 0,
+            candidates: vec![new_source.clone()],
+        };
+        state.publish_source(
+            "bilibili",
+            &new_source,
+            &new_group,
+            &qualities,
+            &codec_support(Some(true), Some(true), None),
+            &[],
+            scene2,
+            "gen-2".into(),
+            "http://127.0.0.1/new.m3u8".into(),
+        );
+        assert!(state.apply_playback_feedback("bilibili", "room", "gen-2", true));
+        state.record_stable_playback("bilibili", &qualities, 25000, scene2);
+        assert_eq!(state.baseline_qn, Some(25000));
+        assert_eq!(state.baseline_scene, Some(scene2));
     }
 }

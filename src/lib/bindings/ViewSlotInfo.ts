@@ -33,4 +33,32 @@ preferredLine: string | null, error: string | null,
 /**
  * 断线重连的锚点（epoch 毫秒）；None 表示当前不在等待重连
  */
-retryAt: number | null, errorCode: string | null, waitingReason: string | null, };
+retryAt: number | null, errorCode: string | null, waitingReason: string | null,
+/**
+ * 源实例唯一标识；未确认时为 None。
+ */
+sourceGeneration: string | null,
+/**
+ * 当前实际档位的完整展示名；首帧确认前为 None。
+ */
+actualLabel: string | null,
+/**
+ * 用户目标档位的展示名；未知时为 None。
+ */
+targetLabel: string | null,
+/**
+ * same / lower / higher / unknown / pending
+ */
+qualityRelation: string | null,
+/**
+ * 档位比较原因短码；无依据时为 None。
+ */
+qualityReason: string | null,
+/**
+ * 实际播放编码；未知时为 None。
+ */
+actualCodec: string | null,
+/**
+ * 实际封装格式；未知时为 None。
+ */
+actualFormat: string | null, };

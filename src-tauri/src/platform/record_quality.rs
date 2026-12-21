@@ -62,7 +62,10 @@ fn find_quality(list: &[QualityInfo], qn: u32) -> Option<&QualityInfo> {
 
 fn quality_bitrate(list: &[QualityInfo], qn: u32) -> Option<u32> {
     let entry = find_quality(list, qn)?;
-    parse_kbps(entry.hint.as_deref().unwrap_or("")).or_else(|| parse_kbps(&entry.label))
+    entry
+        .rank_kbps
+        .or_else(|| parse_kbps(entry.hint.as_deref().unwrap_or("")))
+        .or_else(|| parse_kbps(&entry.label))
 }
 
 /// Extract an explicit kbps value from platform hints or labels.
@@ -190,55 +193,98 @@ fn compare_bilibili(list: &[QualityInfo], a: u32, b: u32) -> Option<Ordering> {
 // Huya
 // ---------------------------------------------------------------------------
 
-/// Effective H.264 bitrate in kbps. New H.264 tiers encode their real rate in
-/// the qn (`100000 + bitrate_kbps`), while legacy `400` is always 4M.
-fn huya_effective_bitrate(list: &[QualityInfo], qn: u32) -> Option<u32> {
-    if let Some(encoded) = qn.checked_sub(100_000) {
-        // 100000 + 0 is the source/原画 H.264 tier.
-        return Some(if encoded == 0 { 10_000 } else { encoded });
+fn huya_known_tier_bitrate(qn: u32) -> Option<u32> {
+    match qn {
+        80 => Some(500),
+        150 => Some(1_000),
+        250 => Some(2_000),
+        400 => Some(4_000),
+        15_000 => Some(14_000),
+        15_100 => Some(14_100),
+        20_000 => Some(20_000),
+        30_000 => Some(20_100),
+        _ => None,
     }
-    let fallback = match qn {
-        80 => 500,
-        150 => 1_000,
-        250 => 2_000,
-        400 => 4_000,
-        10_000 => 10_000, // original/source; hint "源码率" means bitrate 0.
-        15_000 => 14_000,
-        15_100 => 14_100,
-        20_000 => 20_000,
-        30_000 => 20_100,
-        _ => {
-            return quality_bitrate(list, qn);
+}
+
+/// 旧版蓝光只有一项，按当前最低普通蓝光处理；新选的 4M 使用 104000。
+fn huya_legacy_blue_bitrate(list: &[QualityInfo], entry: Option<&QualityInfo>) -> Option<u32> {
+    if let Some(entry) = entry {
+        if let Some(rank) = entry.rank_kbps {
+            return Some(rank);
         }
-    };
+        if let Some(kbps) = parse_kbps(entry.hint.as_deref().unwrap_or("")) {
+            return Some(kbps);
+        }
+    }
+    let lowest = list
+        .iter()
+        .filter(|q| {
+            q.available
+                && (104_000..110_000).contains(&q.qn)
+                && special_kind_from_entry(q).is_none()
+        })
+        .filter_map(|q| {
+            q.rank_kbps
+                .or_else(|| q.qn.checked_sub(100_000))
+                .filter(|kbps| *kbps > 0)
+        })
+        .min();
+    Some(lowest.unwrap_or(4_000))
+}
+
+/// 虎牙档位的可比较码率：优先使用同场证据确认的 `rank_kbps`，其次才是提示里的
+/// 明确码率和兼容的编号编码。源码率 0 不再固定换算成 10M。
+fn huya_rank_kbps(list: &[QualityInfo], qn: u32) -> Option<u32> {
+    if let Some(entry) = find_quality(list, qn) {
+        if let Some(rank) = entry.rank_kbps {
+            return Some(rank);
+        }
+        if qn == 400 {
+            return huya_legacy_blue_bitrate(list, Some(entry));
+        }
+        if let Some(kbps) = parse_kbps(entry.hint.as_deref().unwrap_or("")) {
+            return Some(kbps);
+        }
+        if qn == 10_000 || qn == 100_000 {
+            return None;
+        }
+        if let Some(encoded) = qn.checked_sub(100_000).filter(|encoded| *encoded > 0) {
+            return Some(encoded);
+        }
+        return huya_known_tier_bitrate(qn);
+    }
     if qn == 400 {
-        // 旧版蓝光只有一项，按当前最低普通蓝光处理。新选的 4M 始终使用 104000。
-        return Some(
-            list.iter()
-                .filter(|q| {
-                    q.available
-                        && (104_000..110_000).contains(&q.qn)
-                        && special_kind_from_entry(q).is_none()
-                })
-                .map(|q| q.qn - 100_000)
-                .min()
-                .unwrap_or(4_000),
-        );
+        return huya_legacy_blue_bitrate(list, None);
     }
-    if qn == 10_000 {
-        return Some(
-            quality_bitrate(list, qn)
-                .map(|bitrate| bitrate.max(10_000))
-                .unwrap_or(10_000),
-        );
+    if qn == 10_000 || qn == 100_000 {
+        return None;
     }
-    Some(quality_bitrate(list, qn).unwrap_or(fallback))
+    if let Some(encoded) = qn.checked_sub(100_000).filter(|encoded| *encoded > 0) {
+        return Some(encoded);
+    }
+    huya_known_tier_bitrate(qn)
 }
 
 fn compare_huya(list: &[QualityInfo], a: u32, b: u32) -> Option<Ordering> {
-    let a_bitrate = huya_effective_bitrate(list, a)?;
-    let b_bitrate = huya_effective_bitrate(list, b)?;
-    Some(a_bitrate.cmp(&b_bitrate))
+    let a_bitrate = huya_rank_kbps(list, a);
+    let b_bitrate = huya_rank_kbps(list, b);
+    // 同码率的等价档（含旧版 400 蓝光偏好与最低可用普通蓝光）保持同档，
+    // 不让同码率跨编码普通档仅靠平台位置被提升为高档。
+    if a_bitrate.is_some() && a_bitrate == b_bitrate {
+        return Some(Ordering::Equal);
+    }
+    if find_quality(list, a).is_some() && find_quality(list, b).is_some() {
+        // 已按同场依据排好序的目录（含跨编码特殊版本/源档与明确码率档）以目录顺序为准，
+        // 避免再按跨编码名义码率重新判定高低。
+        return compare_by_list_order(list, a, b);
+    }
+    match (a_bitrate, b_bitrate) {
+        (Some(a_bitrate), Some(b_bitrate)) => Some(a_bitrate.cmp(&b_bitrate)),
+        // 源码率等没有可比较码率的档位只能回退到已确认的平台清单顺序；
+        // 不在清单中的未知档位不凭名称数字或内部编号宣布高低。
+        _ => compare_by_list_order(list, a, b),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -577,6 +623,28 @@ mod tests {
             hint: hint.map(str::to_string),
             available: true,
             codec: Some("h264".to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn ranked_quality(qn: u32, label: &str, hint: Option<&str>, rank_kbps: u32) -> QualityInfo {
+        QualityInfo {
+            rank_kbps: Some(rank_kbps),
+            ..quality(qn, label, hint)
+        }
+    }
+
+    fn ranked_codec_quality(
+        qn: u32,
+        label: &str,
+        hint: Option<&str>,
+        codec: &str,
+        rank_kbps: u32,
+    ) -> QualityInfo {
+        QualityInfo {
+            codec: Some(codec.to_string()),
+            rank_kbps: Some(rank_kbps),
+            ..quality(qn, label, hint)
         }
     }
 
@@ -780,7 +848,7 @@ mod tests {
             quality(20_000, "4K", Some("HEVC · 20000 kbps")),
             quality(15_100, "2K HDR", Some("HEVC · 14100 kbps")),
             quality(15_000, "2K", Some("HEVC · 14000 kbps")),
-            quality(10_000, "原画", Some("源码率")),
+            quality(110_000, "蓝光10M", Some("10000 kbps")),
             quality(108_000, "蓝光8M", Some("8000 kbps")),
             quality(106_000, "蓝光6M", Some("6000 kbps")),
             quality(104_000, "蓝光4M", Some("4000 kbps")),
@@ -790,7 +858,7 @@ mod tests {
             quality(80, "流畅", Some("500 kbps")),
         ];
         let ordered = [
-            30_000, 20_000, 15_100, 15_000, 10_000, 108_000, 106_000, 104_000, 250, 150, 80,
+            30_000, 20_000, 15_100, 15_000, 110_000, 108_000, 106_000, 104_000, 250, 150, 80,
         ];
         for pair in ordered.windows(2) {
             assert_eq!(
@@ -839,6 +907,155 @@ mod tests {
             compare_quality("huya", &empty, 400, 102_000),
             Some(Ordering::Greater),
             "legacy 4M is above custom 2M"
+        );
+    }
+
+    #[test]
+    fn huya_source_session_rank_and_catalog_order_share_one_ordering() {
+        let list = vec![
+            ranked_quality(100_000, "蓝光30M", Some("源码率"), 30_000),
+            ranked_quality(120_000, "蓝光20M", Some("20000 kbps"), 20_000),
+            ranked_quality(104_000, "蓝光4M", Some("4000 kbps"), 4_000),
+            ranked_quality(250, "超清", Some("2000 kbps"), 2_000),
+        ];
+        for pair in [
+            (100_000, 120_000),
+            (120_000, 104_000),
+            (104_000, 250),
+            (100_000, 250),
+        ] {
+            assert_eq!(
+                compare_quality("huya", &list, pair.0, pair.1),
+                Some(Ordering::Greater),
+                "expected {} > {}",
+                pair.0,
+                pair.1
+            );
+            assert_eq!(
+                compare_quality("huya", &list, pair.1, pair.0),
+                Some(Ordering::Less)
+            );
+        }
+        assert_eq!(
+            compare_quality("huya", &list, 40_000, 100_000),
+            Some(Ordering::Greater),
+            "highest-available sentinel stays above the concrete source tier"
+        );
+        let empty: Vec<QualityInfo> = Vec::new();
+        assert_eq!(
+            compare_quality("huya", &empty, 120_000, 104_000),
+            Some(Ordering::Greater),
+            "explicit custom qn still encodes its real bitrate"
+        );
+        assert_eq!(
+            compare_quality("huya", &empty, 100_000, 120_000),
+            None,
+            "source 0 must not fall back to a fixed 10M rank"
+        );
+        assert_eq!(compare_quality("huya", &empty, 100_000, 104_000), None);
+    }
+
+    #[test]
+    fn huya_unknown_source_uses_catalog_order_without_fabricated_10m() {
+        let list = vec![
+            quality(100_000, "原画", Some("源码率")),
+            ranked_quality(120_000, "蓝光20M", Some("20000 kbps"), 20_000),
+            ranked_quality(104_000, "蓝光4M", Some("4000 kbps"), 4_000),
+        ];
+        assert_eq!(
+            compare_quality("huya", &list, 100_000, 120_000),
+            Some(Ordering::Greater),
+            "unknown source placed first by platform order ranks above 20M"
+        );
+        assert_eq!(
+            compare_quality("huya", &list, 120_000, 100_000),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare_quality("huya", &list, 120_000, 104_000),
+            Some(Ordering::Greater)
+        );
+        let empty: Vec<QualityInfo> = Vec::new();
+        assert_eq!(compare_quality("huya", &empty, 100_000, 120_000), None);
+        assert_eq!(compare_quality("huya", &empty, 10_000, 120_000), None);
+        // A numeric-looking display name alone is not comparable bitrate proof.
+        let label_only = vec![quality(100_000, "蓝光30M", None)];
+        assert_eq!(compare_quality("huya", &label_only, 100_000, 120_000), None);
+
+        let reversed = vec![
+            ranked_quality(120_000, "蓝光20M", Some("20000 kbps"), 20_000),
+            quality(100_000, "原画", Some("源码率")),
+            ranked_quality(104_000, "蓝光4M", Some("4000 kbps"), 4_000),
+        ];
+        assert_eq!(
+            compare_quality("huya", &reversed, 120_000, 100_000),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(
+            compare_quality("huya", &reversed, 100_000, 104_000),
+            Some(Ordering::Greater)
+        );
+    }
+
+    #[test]
+    fn huya_cross_codec_catalog_order_governs_special_and_source() {
+        let list = vec![
+            ranked_codec_quality(30_000, "4K HDR", Some("HEVC · 20100 kbps"), "h265", 20_100),
+            ranked_codec_quality(15_100, "2K HDR", Some("HEVC · 14100 kbps"), "h265", 14_100),
+            ranked_codec_quality(100_000, "蓝光30M", Some("源码率"), "h264", 30_000),
+            ranked_codec_quality(120_000, "蓝光20M", Some("20000 kbps"), "h264", 20_000),
+            ranked_codec_quality(20_000, "4K", Some("HEVC · 20000 kbps"), "h265", 20_000),
+        ];
+        assert_eq!(
+            compare_quality("huya", &list, 30_000, 100_000),
+            Some(Ordering::Greater),
+            "special HEVC 4K HDR follows trusted catalog order above source 30M"
+        );
+        assert_eq!(
+            compare_quality("huya", &list, 15_100, 100_000),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(
+            compare_quality("huya", &list, 100_000, 120_000),
+            Some(Ordering::Greater),
+            "source 30M stays above 20M"
+        );
+        assert_eq!(
+            compare_quality("huya", &list, 100_000, 20_000),
+            Some(Ordering::Greater),
+            "ordinary HEVC 4K is not promoted above source 30M"
+        );
+        assert_eq!(
+            compare_quality("huya", &list, 120_000, 20_000),
+            Some(Ordering::Equal),
+            "同码率 H.264 20M 与普通 HEVC 4K 等价，不提升为高档"
+        );
+        let empty: Vec<QualityInfo> = Vec::new();
+        assert_eq!(
+            compare_quality("huya", &empty, 30_000, 20_000),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(compare_quality("huya", &empty, 100_000, 120_000), None);
+    }
+
+    #[test]
+    fn huya_source_session_keeps_dynamic_range_guards() {
+        let catalog = vec![
+            ranked_quality(100_000, "蓝光30M", Some("源码率"), 30_000),
+            ranked_quality(120_000, "蓝光20M", Some("20000 kbps"), 20_000),
+            ranked_quality(104_000, "蓝光4M", Some("4000 kbps"), 4_000),
+            quality(15_100, "2K HDR", Some("HEVC · 14100 kbps")),
+        ];
+        assert!(allowed_quality("huya", &catalog, 120_000, 100_000));
+        assert!(allowed_quality("huya", &catalog, 40_000, 100_000));
+        assert!(allowed_quality("huya", &catalog, 100_000, 100_000));
+        assert!(
+            !allowed_quality("huya", &catalog, 120_000, 15_100),
+            "ordinary 20M target still never falls into 2K HDR"
+        );
+        assert!(
+            !allowed_quality("huya", &catalog, 15_100, 100_000),
+            "HDR target does not switch to a higher ordinary tier"
         );
     }
 
@@ -948,8 +1165,11 @@ mod tests {
         // Exact HDR target: own HDR or ordinary same/lower only.
         assert!(allowed_quality("huya", &empty, 15_100, 15_100));
         assert!(allowed_quality("huya", &empty, 15_100, 15_000));
-        assert!(allowed_quality("huya", &empty, 15_100, 10_000));
         assert!(allowed_quality("huya", &empty, 15_100, 400));
+        assert!(
+            !allowed_quality("huya", &empty, 15_100, 10_000),
+            "unranked legacy source tier is not assumed to be a lower 10M tier"
+        );
         assert!(!allowed_quality("huya", &empty, 15_100, 20_000));
         assert!(!allowed_quality("huya", &empty, 15_100, 30_000));
         assert!(allowed_quality("huya", &empty, 30_000, 30_000));

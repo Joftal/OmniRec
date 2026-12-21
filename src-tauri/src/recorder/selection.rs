@@ -16,6 +16,87 @@ fn is_highest_target(target: u32) -> bool {
     target == 0 || target == crate::settings::RECORD_QN_HIGHEST
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VideoTypeKind {
+    Regular,
+    Hdr,
+    Dolby,
+    Unknown,
+}
+
+fn parse_video_type(value: &str) -> VideoTypeKind {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "regular" | "sdr" => VideoTypeKind::Regular,
+        "hdr" => VideoTypeKind::Hdr,
+        "dolby" => VideoTypeKind::Dolby,
+        _ => VideoTypeKind::Unknown,
+    }
+}
+
+fn candidate_video_type(candidate: &StreamCandidate) -> Option<String> {
+    candidate
+        .attrs
+        .get("videoType")
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+}
+
+fn text_video_type(text: &str) -> Option<VideoTypeKind> {
+    let lower = text.to_ascii_lowercase();
+    if text.contains("杜比") || lower.contains("dolby") {
+        Some(VideoTypeKind::Dolby)
+    } else if text.contains("高动态") || lower.contains("hdr") {
+        Some(VideoTypeKind::Hdr)
+    } else {
+        None
+    }
+}
+
+/// 目标画质是否声明为特殊版本（HDR/杜比）。同编号同时存在普通/HDR 时，
+/// 菜单条目通常只代表可回选的普通版本，不能被候选的实际 HDR 流改写。
+fn target_video_type(
+    platform: &str,
+    qualities: &[omnirec_ipc::QualityInfo],
+    target: u32,
+) -> VideoTypeKind {
+    if platform.eq_ignore_ascii_case("bilibili") && target == 30_000 {
+        return VideoTypeKind::Dolby;
+    }
+    let Some(entry) = qualities.iter().find(|quality| quality.qn == target) else {
+        return VideoTypeKind::Unknown;
+    };
+    if let Some(kind) = text_video_type(&entry.label) {
+        return kind;
+    }
+    if let Some(kind) = entry.hint.as_deref().and_then(text_video_type) {
+        return kind;
+    }
+    VideoTypeKind::Regular
+}
+
+/// 候选实际视频类型必须符合目标：手选普通/未知档不能升到同编号 HDR/杜比；
+/// 自动与最高可用保留平台策略，可选取明确支持的特殊版本。
+fn target_allows_video_type(
+    platform: &str,
+    qualities: &[omnirec_ipc::QualityInfo],
+    target: u32,
+    candidate_type: Option<&str>,
+) -> bool {
+    if is_highest_target(target) {
+        return true;
+    }
+    let Some(candidate_type) = candidate_type else {
+        return true;
+    };
+    match parse_video_type(candidate_type) {
+        VideoTypeKind::Regular | VideoTypeKind::Unknown => true,
+        VideoTypeKind::Hdr => target_video_type(platform, qualities, target) == VideoTypeKind::Hdr,
+        VideoTypeKind::Dolby => {
+            target_video_type(platform, qualities, target) == VideoTypeKind::Dolby
+        }
+    }
+}
+
 /// 已取得录制计划的无地址快照。只保留首次提前重试复核必需的选择元数据，
 /// 不保存真实媒体地址、请求头或凭据。
 #[derive(Clone, Debug)]
@@ -39,6 +120,7 @@ pub(crate) struct SnapshotCandidate {
     pub(crate) codec: Option<Codec>,
     pub(crate) qn: u32,
     pub(crate) bitrate_kbps: Option<u32>,
+    pub(crate) video_type: Option<String>,
     pub(crate) line_id: String,
     pub(crate) target: Option<crate::proxy::Target>,
 }
@@ -65,6 +147,7 @@ pub(crate) fn snapshot_plan(platform: &str, groups: &[StreamGroup]) -> PlanSnaps
                 codec: candidate.codec,
                 qn: super::candidate_qn(candidate),
                 bitrate_kbps: candidate.bitrate_kbps,
+                video_type: candidate_video_type(candidate),
                 line_id: crate::platform::line_id(platform, group, candidate),
                 target,
             });
@@ -387,6 +470,14 @@ pub(super) fn choose_for_run<'a>(
             if !highest && !crate::platform::allowed_quality(platform, qualities, prefs.qn, qn) {
                 continue;
             }
+            if !target_allows_video_type(
+                platform,
+                qualities,
+                prefs.qn,
+                candidate_video_type(candidate).as_deref(),
+            ) {
+                continue;
+            }
             let line_id = lookup[group_index].1[candidate_index].clone();
             let demoted = demoted(platform, group, candidate, context);
             let compatible =
@@ -458,6 +549,14 @@ pub(super) fn choose_snapshot<'a>(
         for (candidate_index, candidate) in group.candidates.iter().enumerate() {
             let qn = candidate.qn;
             if !highest && !crate::platform::allowed_quality(platform, qualities, prefs.qn, qn) {
+                continue;
+            }
+            if !target_allows_video_type(
+                platform,
+                qualities,
+                prefs.qn,
+                candidate.video_type.as_deref(),
+            ) {
                 continue;
             }
             let demoted = context.is_some_and(|(selection, egress)| {
@@ -576,7 +675,158 @@ mod tests {
             hint: None,
             available: true,
             codec: Some("h264".into()),
+            ..Default::default()
         }
+    }
+
+    fn ranked_quality(
+        qn: u32,
+        label: &str,
+        hint: &str,
+        rank_kbps: u32,
+    ) -> omnirec_ipc::QualityInfo {
+        omnirec_ipc::QualityInfo {
+            hint: Some(hint.to_string()),
+            rank_kbps: Some(rank_kbps),
+            ..quality(qn, label)
+        }
+    }
+
+    #[test]
+    fn bilibili_manual_regular_never_upgrades_to_same_qn_hdr() {
+        let qs = vec![quality(10_000, "1080P 原画")];
+        let mut regular = candidate(
+            "regular-hevc",
+            10_000,
+            Codec::H265,
+            StreamFormat::Flv,
+            5_000,
+        );
+        regular.attrs.insert("videoType".into(), "regular".into());
+        let mut hdr = candidate("hdr-hevc", 10_000, Codec::H265, StreamFormat::Flv, 5_000);
+        hdr.attrs.insert("videoType".into(), "hdr".into());
+        hdr.weight = 2.0;
+        let groups = vec![group("A", 0, vec![hdr.clone(), regular.clone()])];
+        let manual = StreamPrefs {
+            qn: 10_000,
+            codec: None,
+            format: None,
+        };
+        assert_eq!(
+            choose("bilibili", &groups, &qs, None, manual, None)
+                .unwrap()
+                .0
+                .name,
+            regular.name,
+            "同编号普通档不能被平台权重更高的 HDR 候选顶替"
+        );
+        let only_hdr = vec![group("A", 0, vec![hdr.clone()])];
+        assert!(
+            choose("bilibili", &only_hdr, &qs, None, manual, None).is_none(),
+            "手选普通档只剩同编号 HDR 时必须保持未命中，不能升到 HDR"
+        );
+        let highest = StreamPrefs {
+            qn: 40_000,
+            codec: None,
+            format: None,
+        };
+        assert_eq!(
+            choose("bilibili", &only_hdr, &qs, None, highest, None)
+                .unwrap()
+                .0
+                .name,
+            hdr.name,
+            "最高可用仍允许明确可用的特殊版本"
+        );
+
+        let plan = snapshot_plan("bilibili", &groups);
+        assert_eq!(
+            choose_snapshot("bilibili", &plan, &qs, None, manual, None, &[])
+                .unwrap()
+                .0
+                .name,
+            regular.name
+        );
+        let plan_only_hdr = snapshot_plan("bilibili", &only_hdr);
+        assert!(
+            choose_snapshot("bilibili", &plan_only_hdr, &qs, None, manual, None, &[]).is_none(),
+            "提前重试快照必须保留视频类型约束"
+        );
+    }
+
+    #[test]
+    fn huya_source_30m_and_20m_selection_uses_shared_ranker() {
+        let qs = vec![
+            ranked_quality(100_000, "蓝光30M", "源码率", 30_000),
+            ranked_quality(120_000, "蓝光20M", "20000 kbps", 20_000),
+            ranked_quality(104_000, "蓝光4M", "4000 kbps", 4_000),
+            ranked_quality(250, "超清", "2000 kbps", 2_000),
+        ];
+        let mut source = candidate(
+            "source-30m",
+            100_000,
+            Codec::H264,
+            StreamFormat::Flv,
+            30_000,
+        );
+        source.attrs.insert("cdn".into(), "B".into());
+        source.weight = 0.5;
+        let mut twenty = candidate("blue-20m", 120_000, Codec::H264, StreamFormat::Flv, 20_000);
+        twenty.attrs.insert("cdn".into(), "A".into());
+        twenty.weight = 50.0;
+        let mut low = candidate("blue-4m", 104_000, Codec::H264, StreamFormat::Flv, 4_000);
+        low.attrs.insert("cdn".into(), "C".into());
+        let groups = vec![
+            group("A 20M", 0, vec![twenty.clone()]),
+            group("B 源流", 1, vec![source.clone()]),
+            group("C 4M", 2, vec![low.clone()]),
+        ];
+        let any = |prefs: StreamPrefs| {
+            choose("huya", &groups, &qs, None, prefs, None)
+                .unwrap()
+                .0
+                .name
+                .clone()
+        };
+        let prefs_for = |qn: u32| StreamPrefs {
+            qn,
+            codec: Some(Codec::H264),
+            format: Some(StreamFormat::Flv),
+        };
+        // 自动/最高可用按新比较器选源码率 30M，不被低优先级与 20M 的更高权重影响。
+        assert_eq!(any(prefs_for(0)), source.name);
+        assert_eq!(any(prefs_for(40_000)), source.name);
+        // 手选 30M 命中源码率，手选 20M 精确命中 20M，不被并列存在的 30M 越档。
+        assert_eq!(any(prefs_for(100_000)), source.name);
+        assert_eq!(any(prefs_for(120_000)), twenty.name);
+        // 手选 20M 缺档但仍有 30M 与更低 4M 时先选较低档，不越到更高档。
+        let no_twenty = vec![
+            group("B 源流", 0, vec![source.clone()]),
+            group("C 4M", 1, vec![low.clone()]),
+        ];
+        assert_eq!(
+            choose("huya", &no_twenty, &qs, None, prefs_for(120_000), None)
+                .unwrap()
+                .0
+                .name,
+            low.name
+        );
+        // 提前重试快照与正式选择遵循同一顺序。
+        let plan = snapshot_plan("huya", &groups);
+        assert_eq!(
+            choose_snapshot("huya", &plan, &qs, None, prefs_for(40_000), None, &[])
+                .unwrap()
+                .0
+                .qn,
+            100_000
+        );
+        assert_eq!(
+            choose_snapshot("huya", &plan, &qs, None, prefs_for(120_000), None, &[])
+                .unwrap()
+                .0
+                .qn,
+            120_000
+        );
     }
 
     fn qualities(platform: &str) -> Vec<omnirec_ipc::QualityInfo> {

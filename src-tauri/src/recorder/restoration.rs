@@ -1418,9 +1418,10 @@ impl Recorder {
                 || a.quality_ranks.iter().any(|q| {
                     q.qn == a.target_qn
                         && !q.available
-                        && q.hint.as_deref().is_some_and(|s| {
-                            s.contains("登录") || s.contains("权限") || s.contains("会员")
-                        })
+                        && (q.unavailable_reason.as_deref() == Some("permission")
+                            || q.hint.as_deref().is_some_and(|s| {
+                                s.contains("登录") || s.contains("权限") || s.contains("会员")
+                            }))
                 });
             if a.restore.set_periodic_paused(pause) {
                 a.restore.next_check = Some(now + restore_delay(room_id, a.restore.pause_epoch));
@@ -1950,6 +1951,20 @@ mod tests {
             hint: None,
             available: true,
             codec: Some("h264".to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn ranked_quality(
+        qn: u32,
+        label: &str,
+        hint: &str,
+        rank_kbps: u32,
+    ) -> omnirec_ipc::QualityInfo {
+        omnirec_ipc::QualityInfo {
+            hint: Some(hint.to_string()),
+            rank_kbps: Some(rank_kbps),
+            ..quality(qn, label)
         }
     }
 
@@ -2376,6 +2391,155 @@ mod tests {
     }
 
     #[test]
+    fn huya_source_30m_recovery_uses_shared_ranker_without_restarting_healthy_recording() {
+        let ranks = vec![
+            ranked_quality(100_000, "蓝光30M", "源码率", 30_000),
+            ranked_quality(120_000, "蓝光20M", "20000 kbps", 20_000),
+            ranked_quality(104_000, "蓝光4M", "4000 kbps", 4_000),
+            ranked_quality(250, "超清", "2000 kbps", 2_000),
+        ];
+        let now = Instant::now();
+        // 健康录 20M 且目标为最高可用：即使清单能排出更高 30M，也不能仅因排序收紧要主动重启。
+        let mut healthy = Restoration::default();
+        observe_media_with(
+            &mut healthy,
+            &PlatformRules,
+            "huya",
+            "h1",
+            "s1",
+            1,
+            40_000,
+            120_000,
+            None,
+            &ranks,
+            now,
+        );
+        assert_eq!(healthy.highest_seen(), Some(120_000));
+        assert!(healthy.pending_check_at().is_none());
+        assert!(
+            plan_restore_with(
+                &PlatformRules,
+                "huya",
+                &ranks,
+                40_000,
+                120_000,
+                Some(120_000),
+                None,
+                Trigger::Periodic,
+            )
+            .is_none(),
+            "排序变化本身不产生周期恢复请求"
+        );
+
+        // 明确手选 30M 而实际只有 20M：按新比较器排期并只接受完整 30M 恢复。
+        let mut explicit = Restoration::default();
+        observe_media_with(
+            &mut explicit,
+            &PlatformRules,
+            "huya",
+            "h1",
+            "s1",
+            1,
+            100_000,
+            120_000,
+            Some("lower"),
+            &ranks,
+            now,
+        );
+        assert!(explicit.pending_check_at().is_some());
+        let request = plan_restore_with(
+            &PlatformRules,
+            "huya",
+            &ranks,
+            100_000,
+            120_000,
+            Some(100_000),
+            Some("lower"),
+            Trigger::Periodic,
+        )
+        .unwrap();
+        assert_eq!(request.mode, RecoveryMode::Explicit);
+        assert_eq!(request.request_qn, 100_000);
+        assert_eq!(request.required_qn, 100_000);
+        assert!(candidate_allowed_with(
+            &PlatformRules,
+            "huya",
+            &ranks,
+            &request,
+            100_000
+        ));
+        assert!(!candidate_allowed_with(
+            &PlatformRules,
+            "huya",
+            &ranks,
+            &request,
+            104_000
+        ));
+
+        // 最高可用曾确认 30M 后掉到 20M：恢复到本场已确认 30M，4M 中间尝试不接受。
+        let highest = plan_restore_with(
+            &PlatformRules,
+            "huya",
+            &ranks,
+            40_000,
+            120_000,
+            Some(100_000),
+            Some("lower"),
+            Trigger::Periodic,
+        )
+        .unwrap();
+        assert_eq!(highest.mode, RecoveryMode::Highest);
+        assert_eq!(highest.required_qn, 100_000);
+        assert!(highest.degraded);
+        assert!(candidate_allowed_with(
+            &PlatformRules,
+            "huya",
+            &ranks,
+            &highest,
+            100_000
+        ));
+        assert!(!candidate_allowed_with(
+            &PlatformRules,
+            "huya",
+            &ranks,
+            &highest,
+            104_000
+        ));
+
+        // 从 30M 自然掉到 20M 时保留已确认最高 30M，并产生恢复排期。
+        let mut dropped = Restoration::default();
+        observe_media_with(
+            &mut dropped,
+            &PlatformRules,
+            "huya",
+            "h1",
+            "s1",
+            1,
+            40_000,
+            100_000,
+            None,
+            &ranks,
+            now,
+        );
+        assert!(dropped.pending_check_at().is_none());
+        observe_media_with(
+            &mut dropped,
+            &PlatformRules,
+            "huya",
+            "h1",
+            "s1",
+            1,
+            40_000,
+            120_000,
+            Some("lower"),
+            &ranks,
+            now + Duration::from_secs(1),
+        );
+        assert_eq!(dropped.highest_seen(), Some(100_000));
+        assert!(dropped.pending_check_at().is_some());
+    }
+
+    #[test]
     fn paused_periodic_checks_drop_schedule_and_restagger_on_resume() {
         let ranks = ranks();
         let now = Instant::now();
@@ -2679,6 +2843,7 @@ mod tests {
             hint: None,
             available: true,
             codec: Some("h264".to_string()),
+            ..Default::default()
         }
     }
 

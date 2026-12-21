@@ -898,15 +898,98 @@ fn is_reserved_quality_qn(qn: u32) -> bool {
     matches!(qn, 0 | 79 | 80 | 150 | 250 | 400 | 10_000 | 40_000)
 }
 
-fn name_for_key(key: &str) -> &'static str {
-    match key {
-        "origin" => "原画",
-        "uhd" => "蓝光",
-        "hd" => "超清",
-        "sd" => "高清",
-        "ld" => "标清",
-        "md" => "极速",
-        _ => "未知",
+/// 未取得同场可信平台名称时只给中性文案，禁止用通用编号表或内部 sdk_key 改名。
+fn neutral_quality_label() -> String {
+    "画质待确认".to_string()
+}
+
+fn codec_display_name(codec: Codec) -> &'static str {
+    match codec {
+        Codec::H264 => "H.264",
+        Codec::H265 => "H.265",
+        Codec::Av1 => "AV1",
+        Codec::Aac => "AAC",
+        Codec::Unknown => "未知编码",
+    }
+}
+
+fn codec_label_present(label: &str, codec: Codec) -> bool {
+    let lower = label.to_ascii_lowercase();
+    match codec {
+        Codec::H264 => lower.contains("h.264") || lower.contains("h264") || lower.contains("avc"),
+        Codec::H265 => lower.contains("h.265") || lower.contains("h265") || lower.contains("hevc"),
+        Codec::Av1 => lower.contains("av1"),
+        Codec::Aac => lower.contains("aac"),
+        Codec::Unknown => false,
+    }
+}
+
+fn quality_hint(label: &str, codec: Codec, bitrate_kbps: u32) -> Option<String> {
+    let lower = label.to_ascii_lowercase();
+    let mut parts = Vec::new();
+    if !codec_label_present(label, codec) {
+        parts.push(codec_display_name(codec).to_string());
+    }
+    if bitrate_kbps > 0 {
+        let bitrate = format!("{bitrate_kbps} kbps");
+        if !lower.contains(&bitrate) {
+            parts.push(bitrate);
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// 去掉括号标签和分辨率/帧率尾缀，保留「蓝光4M」等码率关键字。
+fn short_quality_label(label: &str) -> String {
+    let mut text = label.trim();
+    loop {
+        let candidate = text
+            .strip_suffix('）')
+            .and_then(|rest| rest.rfind('（').map(|index| &rest[..index]))
+            .or_else(|| {
+                text.strip_suffix(')')
+                    .and_then(|rest| rest.rfind('(').map(|index| &rest[..index]))
+            });
+        match candidate.map(str::trim_end) {
+            Some(prefix) if !prefix.is_empty() => text = prefix,
+            _ => break,
+        }
+    }
+    let trimmed = text.trim_end();
+    for suffix in ["帧", "fps", "FPS"] {
+        if let Some(before) = trimmed.strip_suffix(suffix) {
+            let before = before.trim_end();
+            let bare = before.trim_end_matches(|ch: char| ch.is_ascii_digit());
+            if bare.len() < before.len() && !bare.trim().is_empty() {
+                return bare.trim_end().to_string();
+            }
+        }
+    }
+    let token_start = trimmed
+        .char_indices()
+        .rev()
+        .take_while(|(_, ch)| ch.is_ascii_alphanumeric() || *ch == '.')
+        .last()
+        .map(|(index, _)| index)
+        .unwrap_or(trimmed.len());
+    let token = &trimmed[token_start..];
+    if token.len() >= 2
+        && token.chars().next().is_some_and(|ch| ch.is_ascii_digit())
+        && token.chars().any(|ch| matches!(ch, 'k' | 'K' | 'p' | 'P'))
+        && token
+            .chars()
+            .all(|ch| ch.is_ascii_digit() || matches!(ch, 'k' | 'K' | 'p' | 'P' | '.'))
+    {
+        let prefix = trimmed[..token_start].trim_end();
+        if !prefix.is_empty() {
+            return prefix.to_string();
+        }
+    }
+    let trimmed = trimmed.trim();
+    if trimmed.is_empty() {
+        label.trim().to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -966,8 +1049,9 @@ fn collect_qualities(stream: &StreamUrl) -> Vec<Quality> {
     {
         if let Some(options) = &pull.options {
             for option in &options.qualities {
-                if !option.sdk_key.is_empty() && !option.name.is_empty() {
-                    names.insert(option.sdk_key.clone(), option.name.clone());
+                let name = option.name.trim();
+                if !option.sdk_key.is_empty() && !name.is_empty() {
+                    names.insert(option.sdk_key.clone(), name.to_string());
                 }
             }
         }
@@ -996,7 +1080,7 @@ fn collect_qualities(stream: &StreamUrl) -> Vec<Quality> {
                         name: names
                             .get(&key)
                             .cloned()
-                            .unwrap_or_else(|| name_for_key(&key).to_string()),
+                            .unwrap_or_else(neutral_quality_label),
                         qn: qn_for_key(&key),
                         bitrate_kbps: (params.vbitrate.max(0) / 1000) as u32,
                         width,
@@ -1032,12 +1116,14 @@ fn collect_qualities(stream: &StreamUrl) -> Vec<Quality> {
                 continue;
             }
             let qn = qn_for_legacy(&key);
+            let trusted_name = stream
+                .resolution_name
+                .get(&key)
+                .map(|name| name.trim())
+                .filter(|name| !name.is_empty())
+                .map(str::to_string);
             qualities.push(Quality {
-                name: stream
-                    .resolution_name
-                    .get(&key)
-                    .cloned()
-                    .unwrap_or_else(|| name_for_key(&key).to_string()),
+                name: trusted_name.unwrap_or_else(neutral_quality_label),
                 key,
                 qn,
                 bitrate_kbps: 0,
@@ -1124,7 +1210,7 @@ fn ensure_unique_quality_qns(qualities: &mut [Quality]) {
 
 fn quality_infos(qualities: &[Quality]) -> Vec<QualityInfo> {
     // 同一 qn 可能有 ld/md 等多个平台键，保留码率更高的展示项。
-    let mut map: BTreeMap<u32, (u32, QualityInfo)> = BTreeMap::new();
+    let mut map: BTreeMap<u32, (u32, String, QualityInfo)> = BTreeMap::new();
     let max_known_bitrate = qualities
         .iter()
         .filter(|quality| known_quality_rank(quality.qn).is_some())
@@ -1135,22 +1221,26 @@ fn quality_infos(qualities: &[Quality]) -> Vec<QualityInfo> {
         if quality.qn == 0 {
             continue;
         }
-        let mut parts = Vec::new();
-        if quality.bitrate_kbps > 0 {
-            parts.push(format!("{} kbps", quality.bitrate_kbps));
-        }
-        parts.push(quality.codec.as_str().to_uppercase());
+        let label = quality.name.clone();
+        let available = quality.flv.is_some() || quality.hls.is_some();
         let info = QualityInfo {
             qn: quality.qn,
-            label: quality.name.clone(),
-            hint: (!parts.is_empty()).then(|| parts.join(" · ")),
-            available: quality.flv.is_some() || quality.hls.is_some(),
+            short_label: Some(short_quality_label(&label)),
+            hint: quality_hint(&label, quality.codec, quality.bitrate_kbps),
+            label,
+            available,
             codec: Some(quality.codec.as_str().to_string()),
+            codecs: vec![quality.codec.as_str().to_string()],
+            unavailable_reason: (!available).then(|| "unavailable".to_string()),
+            rank_kbps: (quality.bitrate_kbps > 0).then_some(quality.bitrate_kbps),
         };
         match map.get(&quality.qn) {
-            Some((current, _)) if *current >= quality.bitrate_kbps => {}
+            Some((current, _, _)) if *current >= quality.bitrate_kbps => {}
             _ => {
-                map.insert(quality.qn, (quality.bitrate_kbps, info));
+                map.insert(
+                    quality.qn,
+                    (quality.bitrate_kbps, quality.key.clone(), info),
+                );
             }
         }
     }
@@ -1163,16 +1253,18 @@ fn quality_infos(qualities: &[Quality]) -> Vec<QualityInfo> {
             }
         })
     };
-    let mut infos: Vec<(u32, QualityInfo)> = map.into_values().collect();
-    infos.sort_by(|(left_bit, left), (right_bit, right)| {
-        let left_rank = rank_of(left.qn, *left_bit);
-        let right_rank = rank_of(right.qn, *right_bit);
-        right_rank
-            .cmp(&left_rank)
-            .then_with(|| right_bit.cmp(left_bit))
-            .then_with(|| right.qn.cmp(&left.qn))
-    });
-    infos.into_iter().map(|(_, info)| info).collect()
+    let mut infos: Vec<(u32, String, QualityInfo)> = map.into_values().collect();
+    infos.sort_by(
+        |(left_bit, left_key, left), (right_bit, right_key, right)| {
+            let left_rank = rank_of(left.qn, *left_bit);
+            let right_rank = rank_of(right.qn, *right_bit);
+            right_rank
+                .cmp(&left_rank)
+                .then_with(|| right_bit.cmp(left_bit))
+                .then_with(|| left_key.cmp(right_key))
+        },
+    );
+    infos.into_iter().map(|(_, _, info)| info).collect()
 }
 
 fn parse_resolution(text: &str) -> (Option<u32>, Option<u32>) {
@@ -1246,8 +1338,57 @@ fn highest_quality(qualities: &[Quality]) -> Option<&Quality> {
     }
 }
 
-/// 观看选档：qn=0 或 40000（最高可用哨兵）按已知清晰度序/真实码率选最高，
-/// 其余保持旧行为取 qn 最接近的档位（显式选中的未知档先精确命中）。
+/// 缺档回退：按已知层级优先最近较低档，其次最低较高档；未知 key 不按合成 qn
+/// 距离猜测，按当场可信层级/可比较码率与稳定标识回退。
+fn pick_missing_quality(qualities: &[Quality], qn: u32, recording: bool) -> Option<&Quality> {
+    let Some(target_rank) = known_quality_rank(qn) else {
+        // 目标未知档不在本次清单里：不做编号差猜测。
+        if recording {
+            let known = qualities
+                .iter()
+                .filter(|quality| known_quality_rank(quality.qn).is_some())
+                .max_by_key(|quality| {
+                    (
+                        known_quality_rank(quality.qn).unwrap_or(0),
+                        quality.bitrate_kbps,
+                        std::cmp::Reverse(quality.key.as_str()),
+                    )
+                });
+            return known.or_else(|| highest_quality(qualities));
+        }
+        return highest_quality(qualities);
+    };
+    let mut lower: Option<&Quality> = None;
+    let mut higher: Option<&Quality> = None;
+    for quality in qualities {
+        let Some(rank) = known_quality_rank(quality.qn) else {
+            continue;
+        };
+        if rank < target_rank {
+            let replace = lower.is_none_or(|current| {
+                let current_rank = known_quality_rank(current.qn).unwrap_or(0);
+                rank > current_rank
+                    || (rank == current_rank && quality.bitrate_kbps > current.bitrate_kbps)
+            });
+            if replace {
+                lower = Some(quality);
+            }
+        } else if rank > target_rank {
+            let replace = higher.is_none_or(|current| {
+                let current_rank = known_quality_rank(current.qn).unwrap_or(0);
+                rank < current_rank
+                    || (rank == current_rank && quality.bitrate_kbps < current.bitrate_kbps)
+            });
+            if replace {
+                higher = Some(quality);
+            }
+        }
+    }
+    lower.or(higher).or_else(|| highest_quality(qualities))
+}
+
+/// 观看选档：qn=0 或 40000（最高可用哨兵）按已知清晰度序/真实码率选最高；
+/// 其余优先精确匹配平台键，缺档按已知层级/可比较码率回退。
 fn pick_quality(qualities: &[Quality], qn: u32) -> Option<&Quality> {
     if qualities.is_empty() {
         return None;
@@ -1258,28 +1399,10 @@ fn pick_quality(qualities: &[Quality], qn: u32) -> Option<&Quality> {
     if let Some(exact) = qualities.iter().find(|quality| quality.qn == qn) {
         return Some(exact);
     }
-    let mut best: Option<&Quality> = None;
-    for quality in qualities {
-        best = match best {
-            None => Some(quality),
-            Some(current) => {
-                let next_gap = quality.qn.abs_diff(qn);
-                let current_gap = current.qn.abs_diff(qn);
-                if next_gap < current_gap
-                    || (next_gap == current_gap && quality.bitrate_kbps > current.bitrate_kbps)
-                {
-                    Some(quality)
-                } else {
-                    Some(current)
-                }
-            }
-        };
-    }
-    best
+    pick_missing_quality(qualities, qn, false)
 }
 
-/// 录制选档（D1/D2）：先精确命中目标；缺失时先找较低已知档（从高到低），
-/// 再找最低的较高已知档。未知档不参与普通档回退，避免无法区分 HDR/普通时误选。
+/// 录制选档（D1/D2）：与观看共用精确匹配和缺档回退，不再按 qn 绝对差选档。
 fn pick_quality_recording(qualities: &[Quality], qn: u32) -> Option<&Quality> {
     if qualities.is_empty() {
         return None;
@@ -1290,49 +1413,7 @@ fn pick_quality_recording(qualities: &[Quality], qn: u32) -> Option<&Quality> {
     if let Some(exact) = qualities.iter().find(|quality| quality.qn == qn) {
         return Some(exact);
     }
-    let known: Vec<&Quality> = qualities
-        .iter()
-        .filter(|quality| known_quality_rank(quality.qn).is_some())
-        .collect();
-    let Some(target_rank) = known_quality_rank(qn) else {
-        // 目标未知档不在本次清单里：不做编号差猜测，退到已确认的最高已知档。
-        return known
-            .into_iter()
-            .max_by_key(|quality| {
-                (
-                    known_quality_rank(quality.qn).unwrap_or(0),
-                    quality.bitrate_kbps,
-                    std::cmp::Reverse(quality.key.as_str()),
-                )
-            })
-            .or_else(|| highest_quality(qualities));
-    };
-    let lower = known
-        .iter()
-        .copied()
-        .filter(|quality| known_quality_rank(quality.qn).unwrap_or(0) < target_rank)
-        .max_by_key(|quality| {
-            (
-                known_quality_rank(quality.qn).unwrap_or(0),
-                quality.bitrate_kbps,
-                std::cmp::Reverse(quality.key.as_str()),
-            )
-        });
-    if lower.is_some() {
-        return lower;
-    }
-    known
-        .iter()
-        .copied()
-        .filter(|quality| known_quality_rank(quality.qn).unwrap_or(0) > target_rank)
-        .min_by_key(|quality| {
-            (
-                known_quality_rank(quality.qn).unwrap_or(0),
-                quality.bitrate_kbps,
-                std::cmp::Reverse(quality.key.as_str()),
-            )
-        })
-        .or_else(|| highest_quality(qualities))
+    pick_missing_quality(qualities, qn, true)
 }
 
 #[cfg(test)]
@@ -1393,6 +1474,42 @@ fn empty_groups_error(payload: &RoomPayload) -> PlatformError {
     }
 }
 
+fn append_quality_url(
+    groups: &mut Vec<StreamGroup>,
+    quality: &Quality,
+    url: Option<&str>,
+    format: StreamFormat,
+    fixed_priority: Option<u32>,
+    next_priority: &mut u32,
+) {
+    let Some(url) = url.map(str::trim).filter(|url| !url.is_empty()) else {
+        return;
+    };
+    let group_name = format!("{} {}", cdn_tag(url), format.as_str().to_uppercase());
+    let weight = match format {
+        StreamFormat::Hls => (quality.bitrate_kbps.max(1) as f64) - 0.5,
+        _ => quality.bitrate_kbps.max(1) as f64,
+    };
+    let item = candidate(quality, url, format, weight);
+    if let Some(group) = groups.iter_mut().find(|group| group.name == group_name) {
+        group.candidates.push(item);
+        return;
+    }
+    let priority = match fixed_priority {
+        Some(priority) => priority,
+        None => {
+            let priority = *next_priority;
+            *next_priority = (*next_priority).saturating_add(1);
+            priority
+        }
+    };
+    groups.push(StreamGroup {
+        name: group_name,
+        priority,
+        candidates: vec![item],
+    });
+}
+
 fn groups_for_quality_with(qualities: &[Quality], qn: u32, recording: bool) -> Vec<StreamGroup> {
     let picked = if recording {
         pick_quality_recording(qualities, qn)
@@ -1404,29 +1521,49 @@ fn groups_for_quality_with(qualities: &[Quality], qn: u32, recording: bool) -> V
     };
 
     let mut groups = Vec::new();
-    if let Some(url) = &quality.flv {
-        groups.push(StreamGroup {
-            name: format!("{} FLV", cdn_tag(url)),
-            priority: 0,
-            candidates: vec![candidate(
-                quality,
-                url,
-                StreamFormat::Flv,
-                quality.bitrate_kbps.max(1) as f64,
-            )],
-        });
+    let mut next_priority = 2u32;
+    // 选中档保持原始线路/封装优先级，自动模式仍优先本轮选择；录制只返回选中档。
+    append_quality_url(
+        &mut groups,
+        quality,
+        quality.flv.as_deref(),
+        StreamFormat::Flv,
+        Some(0),
+        &mut next_priority,
+    );
+    append_quality_url(
+        &mut groups,
+        quality,
+        quality.hls.as_deref(),
+        StreamFormat::Hls,
+        Some(1),
+        &mut next_priority,
+    );
+    if recording {
+        return groups;
     }
-    if let Some(url) = &quality.hls {
-        groups.push(StreamGroup {
-            name: format!("{} HLS", cdn_tag(url)),
-            priority: 1,
-            candidates: vec![candidate(
-                quality,
-                url,
-                StreamFormat::Hls,
-                (quality.bitrate_kbps.max(1) as f64) - 0.5,
-            )],
-        });
+    // 观看时同一轮清单里其他可用档位也作为后备候选，供共用选择器按设备编码能力
+    // 过滤回退；不发起新请求，候选始终归入自身 CDN 线路组，不贴到选中档线路。
+    for other in qualities {
+        if std::ptr::eq(other, quality) {
+            continue;
+        }
+        append_quality_url(
+            &mut groups,
+            other,
+            other.flv.as_deref(),
+            StreamFormat::Flv,
+            None,
+            &mut next_priority,
+        );
+        append_quality_url(
+            &mut groups,
+            other,
+            other.hls.as_deref(),
+            StreamFormat::Hls,
+            None,
+            &mut next_priority,
+        );
     }
     groups
 }
@@ -1445,7 +1582,12 @@ fn candidate(quality: &Quality, url: &str, format: StreamFormat, weight: f64) ->
 
     StreamCandidate {
         id: format!("{}-{}", quality.key, format.as_str()),
-        name: format!("{} · {}", quality.name, format.as_str().to_uppercase()),
+        name: format!(
+            "{} · {} · {}",
+            quality.name,
+            format.as_str().to_uppercase(),
+            codec_display_name(quality.codec)
+        ),
         weight,
         format,
         codec: Some(quality.codec),
@@ -1506,6 +1648,55 @@ mod tests {
     }
 
     use super::*;
+
+    fn sdk_stream_with_codecs(
+        options: &[(&str, &str)],
+        entries: &[(&str, u32, &str, &str)],
+    ) -> StreamUrl {
+        let qualities: Vec<serde_json::Value> = options
+            .iter()
+            .map(|(key, name)| json!({ "sdk_key": key, "name": name }))
+            .collect();
+        let data: serde_json::Map<String, serde_json::Value> = entries
+            .iter()
+            .map(|(key, bitrate, codec, cdn)| {
+                let sdk_params = json!({
+                    "VCodec": codec,
+                    "vbitrate": bitrate * 1000,
+                    "resolution": "1920x1080",
+                    "fps": 25
+                })
+                .to_string();
+                (
+                    (*key).to_string(),
+                    json!({
+                        "main": {
+                            "flv": format!("https://pull-flv-{cdn}.douyincdn.com/{key}.flv"),
+                            "sdk_params": sdk_params
+                        }
+                    }),
+                )
+            })
+            .collect();
+        let stream_data = json!({ "data": data }).to_string();
+        serde_json::from_value(json!({
+            "live_core_sdk_data": {
+                "pull_data": {
+                    "options": { "qualities": qualities },
+                    "stream_data": stream_data
+                }
+            }
+        }))
+        .expect("sdk stream fixture")
+    }
+
+    fn sdk_stream(options: &[(&str, &str)], entries: &[(&str, u32)]) -> StreamUrl {
+        let with_codecs: Vec<(&str, u32, &str, &str)> = entries
+            .iter()
+            .map(|(key, bitrate)| (*key, *bitrate, "h264", "c13"))
+            .collect();
+        sdk_stream_with_codecs(options, &with_codecs)
+    }
 
     #[test]
     fn resolves_room_ids_and_urls() {
@@ -1602,7 +1793,9 @@ mod tests {
         assert_eq!(qn_for_key("ao"), 0);
         assert_eq!(qn_for_legacy("FULL_HD1"), 400);
         assert_eq!(qn_for_legacy("SD1"), 80);
-        assert_eq!(name_for_key("uhd"), "蓝光");
+        assert_eq!(neutral_quality_label(), "画质待确认");
+        assert_eq!(short_quality_label("蓝光60帧"), "蓝光");
+        assert_eq!(short_quality_label("蓝光4M"), "蓝光4M");
     }
 
     #[test]
@@ -1772,7 +1965,7 @@ mod tests {
     }
 
     #[test]
-    fn picks_quality_closest_to_qn() {
+    fn picks_exact_quality_and_falls_back_by_known_hierarchy() {
         let (payload, _) = fixture_room();
         let stream = payload.stream_url.expect("stream_url");
 
@@ -1780,12 +1973,16 @@ mod tests {
         assert_eq!(groups.len(), 2, "FLV 与 HLS 各一组");
         let candidate = &groups[0].candidates[0];
         assert_eq!(candidate.attrs.get("qn").map(String::as_str), Some("10000"));
-        assert_eq!(candidate.name, "原画 · FLV");
+        assert_eq!(candidate.name, "原画 · FLV · H.264");
+        assert_eq!(
+            candidate.attrs.get("label").map(String::as_str),
+            Some("原画")
+        );
         assert_eq!(candidate.format, StreamFormat::Flv);
         assert_eq!(groups[0].name, "c13 FLV");
         assert_eq!(candidate.width, Some(1920));
 
-        // 请求 80：没有 ld 档，最接近的是 sd（150）
+        // 请求 ld(80)：没有 ld 档，只有更高的 sd(150)，取最低较高档 sd。
         let groups = build_groups(&stream, 80);
         assert_eq!(
             groups[0].candidates[0].attrs.get("qn").map(String::as_str),
@@ -1815,7 +2012,14 @@ mod tests {
 
         let groups = build_groups(&stream, 400);
         assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].candidates[0].name, "蓝光 · FLV");
+        assert_eq!(groups[0].candidates[0].name, "蓝光 · FLV · 未知编码");
+        assert_eq!(
+            groups[0].candidates[0]
+                .attrs
+                .get("label")
+                .map(String::as_str),
+            Some("蓝光")
+        );
         assert_eq!(groups[0].name, "t5 FLV");
     }
 
@@ -1890,6 +2094,324 @@ mod tests {
             quality("low_test", synthetic, 12_000),
         ];
         assert_eq!(pick_quality(&high_unknown, 40_000).unwrap().key, "low_test");
+    }
+
+    #[test]
+    fn same_session_platform_names_win_and_missing_names_stay_neutral() {
+        // 同场把 250 命名为「蓝光」，原画与蓝光同为 1920x1080，仍保留独立档位。
+        let stream = sdk_stream(
+            &[("origin", "原画"), ("hd", "蓝光"), ("sd", "高清")],
+            &[("origin", 8000), ("hd", 4000), ("sd", 2000)],
+        );
+        let qualities = collect_qualities(&stream);
+        assert_eq!(qualities.len(), 3);
+        assert!(qualities
+            .iter()
+            .all(|quality| quality.width == Some(1920) && quality.height == Some(1080)));
+        let infos = quality_infos(&qualities);
+        assert_eq!(infos.len(), 3, "同尺寸的不同平台档位必须保留为独立选项");
+        let hd = infos.iter().find(|info| info.qn == 250).unwrap();
+        assert_eq!(hd.label, "蓝光");
+        assert_eq!(hd.short_label.as_deref(), Some("蓝光"));
+        assert_eq!(hd.hint.as_deref(), Some("H.264 · 4000 kbps"));
+        assert_eq!(hd.codec.as_deref(), Some("h264"));
+        assert_eq!(hd.codecs, vec!["h264"]);
+        assert_eq!(hd.rank_kbps, Some(4000));
+        assert!(hd.available);
+        assert_eq!(hd.unavailable_reason, None);
+        assert!(infos.iter().all(|info| info.label != "超清"));
+        let origin = infos.iter().find(|info| info.qn == 10_000).unwrap();
+        assert_eq!(origin.label, "原画");
+        assert_eq!(origin.rank_kbps, Some(8000));
+        assert_eq!(origin.hint.as_deref(), Some("H.264 · 8000 kbps"));
+
+        // 未提供可信名称时使用中性文案，不拼 sdk_key；同名档用已核实码率提示区分。
+        let unnamed = sdk_stream(&[], &[("hd", 4000), ("new_key", 3000)]);
+        let collected = collect_qualities(&unnamed);
+        let keys: Vec<&str> = collected
+            .iter()
+            .map(|quality| quality.key.as_str())
+            .collect();
+        assert!(keys.contains(&"hd") && keys.contains(&"new_key"));
+        let infos = quality_infos(&collected);
+        assert_eq!(infos.len(), 2);
+        assert!(infos.iter().all(|info| info.label == "画质待确认"));
+        assert!(infos
+            .iter()
+            .all(|info| !info.label.contains("hd") && !info.label.contains("new_key")));
+        assert_eq!(
+            infos
+                .iter()
+                .find(|info| info.qn == 250)
+                .unwrap()
+                .hint
+                .as_deref(),
+            Some("H.264 · 4000 kbps")
+        );
+        let new_key = infos
+            .iter()
+            .find(|info| info.qn == qn_for_key("new_key"))
+            .unwrap();
+        assert_eq!(new_key.hint.as_deref(), Some("H.264 · 3000 kbps"));
+        assert!(infos.iter().all(|info| !matches!(
+            info.label.as_str(),
+            "原画" | "蓝光" | "超清" | "高清" | "标清" | "极速"
+        )));
+        let unnamed_groups = groups_for_quality_with(&collected, 250, false);
+        let hd_candidate = unnamed_groups
+            .iter()
+            .flat_map(|group| &group.candidates)
+            .find(|candidate| candidate.attrs.get("sdkKey").map(String::as_str) == Some("hd"))
+            .unwrap();
+        assert_eq!(
+            hd_candidate.attrs.get("label").map(String::as_str),
+            Some("画质待确认")
+        );
+        assert!(hd_candidate.name.starts_with("画质待确认 · FLV"));
+        assert_eq!(
+            hd_candidate.attrs.get("sdkKey").map(String::as_str),
+            Some("hd"),
+            "sdk_key 本身不能因显示名缺失而改写"
+        );
+
+        // 只有旧地址表时保留明确 key 映射；缺少 resolution_name 也不能猜通用名或拼 key。
+        let legacy: StreamUrl = serde_json::from_value(json!({
+            "flv_pull_url": { "FULL_HD1": "https://pull-flv-t5.douyincdn.com/a.flv" }
+        }))
+        .expect("legacy");
+        let legacy_qualities = collect_qualities(&legacy);
+        assert_eq!(legacy_qualities[0].qn, 400);
+        assert_eq!(legacy_qualities[0].name, "画质待确认");
+        assert_eq!(legacy_qualities[0].key, "FULL_HD1");
+        let infos = quality_infos(&legacy_qualities);
+        assert_eq!(infos[0].label, "画质待确认");
+        assert_eq!(infos[0].rank_kbps, None);
+        assert_eq!(infos[0].codecs, vec!["unknown"]);
+        assert_eq!(infos[0].hint.as_deref(), Some("未知编码"));
+    }
+
+    #[test]
+    fn four_and_six_tier_rooms_show_their_own_catalogs() {
+        let four = sdk_stream(
+            &[
+                ("origin", "原画"),
+                ("uhd", "蓝光"),
+                ("sd", "高清"),
+                ("ld", "标清"),
+            ],
+            &[("origin", 8000), ("uhd", 4000), ("sd", 2000), ("ld", 1000)],
+        );
+        let six = sdk_stream(
+            &[
+                ("origin", "原画"),
+                ("uhd", "蓝光"),
+                ("hd", "超清"),
+                ("sd", "高清"),
+                ("ld", "标清"),
+                ("md", "极速"),
+            ],
+            &[
+                ("origin", 8000),
+                ("uhd", 4000),
+                ("hd", 3000),
+                ("sd", 2000),
+                ("ld", 1000),
+                ("md", 500),
+            ],
+        );
+        let four_infos = quality_infos(&collect_qualities(&four));
+        let six_infos = quality_infos(&collect_qualities(&six));
+        assert_eq!(
+            four_infos
+                .iter()
+                .map(|info| info.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["原画", "蓝光", "高清", "标清"]
+        );
+        assert_eq!(
+            six_infos
+                .iter()
+                .map(|info| info.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["原画", "蓝光", "超清", "高清", "标清", "极速"]
+        );
+        assert_eq!(four_infos.len(), 4);
+        assert_eq!(six_infos.len(), 6);
+    }
+
+    #[test]
+    fn missing_tier_fallback_never_uses_absolute_qn_distance() {
+        let quality = |key: &str, qn: u32, bitrate: u32| Quality {
+            key: key.to_string(),
+            name: neutral_quality_label(),
+            qn,
+            bitrate_kbps: bitrate,
+            width: Some(1920),
+            height: Some(1080),
+            fps: Some(25.0),
+            codec: Codec::H264,
+            flv: Some(format!("https://example.com/{key}.flv")),
+            hls: None,
+        };
+        // 目标 250 缺档：未知 key 的合成 qn 恰好是 251，旧绝对差会选它；新规则应选已知较低档 sd。
+        let with_neighbor = vec![quality("neighbor", 251, 9000), quality("sd", 150, 1000)];
+        assert_eq!(
+            pick_quality(&with_neighbor, 250).unwrap().key,
+            "sd",
+            "缺档不能按编号绝对差选择未知合成档"
+        );
+        assert_eq!(
+            pick_quality_recording(&with_neighbor, 250).unwrap().key,
+            "sd"
+        );
+
+        // 未知目标 key 不在清单：合成 qn 数值接近某个未知档时，也不能按距离选它。
+        let missing_key = "missing_key";
+        let target_qn = qn_for_key(missing_key);
+        let neighbor_key = "neighbor_key";
+        let neighbor_qn = target_qn.wrapping_add(1);
+        let absent = vec![
+            quality("origin", 10_000, 8000),
+            quality("sd", 150, 1000),
+            quality(neighbor_key, neighbor_qn, 1000),
+        ];
+        let picked = pick_quality(&absent, target_qn).expect("未知目标应回退");
+        assert_eq!(picked.key, "origin", "未知目标不能按合成 qn 距离选档");
+        assert_eq!(
+            pick_quality_recording(&absent, target_qn).unwrap().key,
+            "origin"
+        );
+
+        // 精确命中平台键仍优先于任何更高档。
+        let present = vec![
+            quality("origin", 10_000, 8000),
+            quality(neighbor_key, neighbor_qn, 1000),
+        ];
+        assert_eq!(
+            pick_quality(&present, neighbor_qn).unwrap().key,
+            neighbor_key
+        );
+        assert_eq!(
+            pick_quality(&present, neighbor_qn).unwrap().key,
+            pick_quality(&present, neighbor_qn).unwrap().key
+        );
+    }
+
+    #[test]
+    fn viewing_candidates_include_same_catalog_fallback_without_touching_recording_or_lines() {
+        let stream = sdk_stream_with_codecs(
+            &[("origin", "原画"), ("hd", "蓝光"), ("sd", "高清")],
+            &[
+                ("origin", 6000, "h264", "c13"),
+                ("hd", 4000, "h265", "t5"),
+                ("sd", 2000, "h264", "c13"),
+            ],
+        );
+        let qualities = collect_qualities(&stream);
+        let infos = quality_infos(&qualities);
+
+        let view_groups = groups_for_quality_with(&qualities, 250, false);
+        let primary = view_groups
+            .iter()
+            .find(|group| group.name == "t5 FLV")
+            .expect("选中档原线路");
+        assert_eq!(primary.priority, 0);
+        assert!(primary.candidates.iter().all(|candidate| candidate
+            .attrs
+            .get("qn")
+            .map(String::as_str)
+            == Some("250")));
+        assert!(primary.candidates.iter().all(|candidate| {
+            candidate
+                .url
+                .as_deref()
+                .is_some_and(|url| url.contains("pull-flv-t5"))
+        }));
+
+        let fallback = view_groups
+            .iter()
+            .find(|group| group.name == "c13 FLV")
+            .expect("其他档位的自身 CDN 线路组");
+        assert!(fallback.priority > primary.priority);
+        let fallback_qns: Vec<&str> = fallback
+            .candidates
+            .iter()
+            .map(|candidate| candidate.attrs.get("qn").map(String::as_str).unwrap())
+            .collect();
+        assert!(fallback_qns.contains(&"10000") && fallback_qns.contains(&"150"));
+        assert!(fallback.candidates.iter().all(|candidate| {
+            candidate.codec == Some(Codec::H264)
+                && candidate
+                    .url
+                    .as_deref()
+                    .is_some_and(|url| url.contains("pull-flv-c13"))
+        }));
+
+        // 录制选流不附加任何其他档位后备候选。
+        let recording_groups = groups_for_quality_with(&qualities, 250, true);
+        assert_eq!(recording_groups.len(), 1);
+        assert_eq!(recording_groups[0].name, "t5 FLV");
+        assert_eq!(recording_groups[0].candidates.len(), 1);
+        assert_eq!(
+            recording_groups[0].candidates[0]
+                .attrs
+                .get("qn")
+                .map(String::as_str),
+            Some("250")
+        );
+
+        // 自动模式优先本轮平台选中的首选档，不因后备候选改变起播优先。
+        let support_all = omnirec_ipc::ViewCodecSupport {
+            h264: Some(true),
+            h265: Some(true),
+            av1: Some(true),
+        };
+        let auto_groups = groups_for_quality_with(&qualities, 0, false);
+        let auto =
+            crate::view::selection::pick("douyin", &infos, &auto_groups, 0, None, 0, &support_all)
+                .expect("自动模式应选出首选档");
+        assert_eq!(auto.0.attrs.get("qn").map(String::as_str), Some("10000"));
+
+        // 设备不支持选中的 H265 档时，共用观看选择器从同一清单取得 H264 合法后备，
+        // 且返回的是后备档自己的 c13 线路，而不是被选中的 t5 线路。
+        let support_h264_only = omnirec_ipc::ViewCodecSupport {
+            h264: Some(true),
+            h265: Some(false),
+            av1: Some(false),
+        };
+        let picked = crate::view::selection::pick(
+            "douyin",
+            &infos,
+            &view_groups,
+            250,
+            None,
+            0,
+            &support_h264_only,
+        )
+        .expect("应有兼容编码后备候选");
+        assert_eq!(picked.0.codec, Some(Codec::H264));
+        assert_eq!(picked.0.attrs.get("qn").map(String::as_str), Some("150"));
+        assert_eq!(picked.1.name, "c13 FLV");
+        assert!(picked
+            .0
+            .url
+            .as_deref()
+            .is_some_and(|url| url.contains("pull-flv-c13")));
+
+        // 设备支持选中档时仍精确命中该档及其原线路。
+        let picked = crate::view::selection::pick(
+            "douyin",
+            &infos,
+            &view_groups,
+            250,
+            None,
+            0,
+            &support_all,
+        )
+        .expect("支持编码时应命中选中档");
+        assert_eq!(picked.0.codec, Some(Codec::H265));
+        assert_eq!(picked.0.attrs.get("qn").map(String::as_str), Some("250"));
+        assert_eq!(picked.1.name, "t5 FLV");
     }
 
     #[test]

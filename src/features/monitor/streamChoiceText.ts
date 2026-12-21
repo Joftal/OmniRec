@@ -1,85 +1,40 @@
 /**
  * Pure label/state helpers for the monitor quality and line selectors.
  *
- * The backend qn is only an internal id. Platform catalogs can rename a tier
- * per room (for example Douyin qn=250 is shown as 蓝光 by the platform menu),
- * so loaded room-scoped names win, then the active recording's target name,
- * then a platform-aware fallback table, and only then the generic qn copy.
+ * 一档画质的展示名只信任当前房间/场次清单与本次目标快照。
+ * 平台编号不能跨房间固定映射为档名：同一编号在不同场次可能改名，
+ * 未取得可信名称时返回中性待确认，而不是套用静态词典或旧 qn 文案。
  */
 
 export type StreamOptionsLoadState = "idle" | "loading" | "success" | "error";
 export type LineLoadState = StreamOptionsLoadState;
 
-const HIGHEST_QUALITY_QN = 40_000;
+export const HIGHEST_QUALITY_QN = 40_000;
 
-const PLATFORM_QUALITY_NAMES: Record<string, Record<number, string>> = {
-  bilibili: {
-    80: "流畅",
-    150: "高清",
-    250: "超清",
-    400: "蓝光",
-    10_000: "原画",
-    15_000: "2K",
-    20_000: "4K",
-    25_000: "原画真彩",
-    30_000: "杜比",
-  },
-  douyu: {
-    80: "流畅",
-    150: "高清",
-    250: "超清",
-    400: "蓝光4M",
-    401: "蓝光8M",
-    10_000: "原画",
-  },
-  huya: {
-    80: "流畅",
-    150: "高清",
-    250: "超清",
-    400: "蓝光",
-    10_000: "原画",
-    15_000: "2K",
-    15_100: "2K HDR",
-    20_000: "4K",
-    30_000: "4K HDR",
-  },
-  douyin: {
-    79: "极速",
-    80: "标清",
-    150: "高清",
-    250: "超清",
-    400: "蓝光",
-    10_000: "原画",
-  },
-};
+const NEUTRAL_QUALITY_NAMES = new Set([
+  "画质待确认",
+  "待确认",
+  "未知",
+  "未知画质",
+  "未知档",
+  "—",
+  "-",
+]);
+const NEUTRAL_QUALITY_PREFIX = /^画质(?:\s+[^\s·（(]+)?$/;
 
 function normalizePlatform(platform: string | null | undefined): string {
   return (platform ?? "").trim().toLowerCase();
 }
 
-/** Backend target fallback like "#250" is not a platform display name. */
+/**
+ * 平台展示名必须可读：拒绝空串、`#qn` 占位与“画质 hd/画质待确认”等内部中性占位；
+ * 未知平台名不使用内部编号数字兜底。
+ */
 export function usableQualityName(value: string | null | undefined): string | null {
   const text = (value ?? "").trim();
   if (!text || text.startsWith("#")) return null;
+  if (NEUTRAL_QUALITY_NAMES.has(text) || NEUTRAL_QUALITY_PREFIX.test(text)) return null;
   return text;
-}
-
-export function platformQualityName(
-  platform: string | null | undefined,
-  qn: number,
-): string | null {
-  if (!Number.isInteger(qn) || qn <= 0 || qn === HIGHEST_QUALITY_QN) return null;
-  const normalized = normalizePlatform(platform);
-  const table = PLATFORM_QUALITY_NAMES[normalized];
-  const known = table?.[qn];
-  if (known) return known;
-  // Huya encodes newer H.264 bitrate tiers as 100000 + kbps.
-  if (normalized === "huya" && qn >= 100_000) {
-    const kbps = qn - 100_000;
-    if (kbps === 0) return "原画";
-    if (kbps >= 1_000 && kbps % 1_000 === 0) return `蓝光${kbps / 1_000}M`;
-  }
-  return null;
 }
 
 export type ScopedQualityName = {
@@ -103,8 +58,8 @@ export type ResolveQualityLabelInput = {
 export type QualityLabelResolution =
   | { kind: "auto"; key: "monitor.qn.0" | "watch.qn.auto"; source: "auto" }
   | { kind: "highest"; key: "monitor.qn.40000" | "watch.qn.40000"; source: "highest" }
-  | { kind: "label"; label: string; source: "loaded" | "target" | "platform" }
-  | { kind: "generic"; keys: string[]; source: "generic" };
+  | { kind: "label"; label: string; source: "loaded" | "target" }
+  | { kind: "pending"; source: "pending" };
 
 function scopedQualityName(
   source: ScopedQualityName | null | undefined,
@@ -138,13 +93,29 @@ export function resolveQualityLabel(input: ResolveQualityLabelInput): QualityLab
   if (loadedLabel) return { kind: "label", label: loadedLabel, source: "loaded" };
   const targetLabel = scopedQualityName(input.target, input);
   if (targetLabel) return { kind: "label", label: targetLabel, source: "target" };
-  const platformLabel = platformQualityName(input.platform, input.qn);
-  if (platformLabel) return { kind: "label", label: platformLabel, source: "platform" };
-  const keys =
-    input.mode === "record"
-      ? [`monitor.qn.${input.qn}`]
-      : [`watch.qn.${input.qn}`, `monitor.qn.${input.qn}`];
-  return { kind: "generic", keys, source: "generic" };
+  return { kind: "pending", source: "pending" };
+}
+
+/** 菜单始终只保留一个最高可用项，加载中、失败或旧手选值都不得重复或覆盖它。 */
+export function withSingleHighestQualityOption<T extends { value: string }>(
+  options: readonly T[],
+  highest: T,
+): T[] {
+  const highestValue = String(HIGHEST_QUALITY_QN);
+  return options.filter((option) => option.value !== highestValue).concat(highest);
+}
+
+/** 线路估计至少有一项真实信息（档名、编码或格式）才展示，全部缺失才用能力待确认。 */
+export function lineEstimateHasDetails(input: {
+  labelQuality?: string | null;
+  codec?: string | null;
+  format?: string | null;
+}): boolean {
+  return Boolean(
+    (input.labelQuality ?? "").trim() ||
+      (input.codec ?? "").trim() ||
+      (input.format ?? "").trim(),
+  );
 }
 
 export type LineLike = {

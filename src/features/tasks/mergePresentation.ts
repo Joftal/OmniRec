@@ -1,7 +1,11 @@
 import type { RecordingInfo } from "../../lib/bindings/RecordingInfo";
 import type { RunClipSpec } from "../../lib/bindings/RunClipSpec";
 import type { RunView } from "../../lib/bindings/RunView";
-import { stripQualityMediaSuffix, type MediaSpecInput } from "../recording/mediaSpecCore.ts";
+import {
+  qualityIdentityKey,
+  stripQualityMediaSuffix,
+  type MediaSpecInput,
+} from "../recording/mediaSpecCore.ts";
 import { reportIdForRun, safeLineName } from "../recording/recordingReport.ts";
 
 export type MergeRunKind = "output" | "task";
@@ -74,14 +78,15 @@ function validDimPair(
 }
 
 function comparableQualityKey(value: string | null | undefined): string | null {
-  const cleaned = stripQualityMediaSuffix(value);
-  return cleaned ? cleaned.trim().toLowerCase() : null;
+  return qualityIdentityKey(value);
 }
 
 /**
  * 把任务中心的 RunView（含可选的实时录制快照）映射为统一的 `mediaSpecLabel` 输入：
  * - 合并成片始终走 `mediaKind: "merge"`，映射 `outputMixedDimensions`，绝不冒充录制档位；
  * - 多段规格不一致时仅传 `specsMixed: true`，绝不用当前活动段代表整组；
+ * - 后端 `specsMixed: false` 且实时录制值与同 session 的 activeClip 一致时，不因其它片段
+ *   的展示名差异（同档改名）重新判成混合；已确认的实测尺寸差异仍保留，旧字段缺失时保守重算；
  * - 独立非录制任务（如排队中的合并任务）且无媒体规格时返回 null。
  */
 export function resolveRunMediaSpec(
@@ -136,18 +141,33 @@ export function resolveRunMediaSpec(
     } else {
       const activeClip = clips.find((clip) => clip.sessionId === recording.sessionId) ?? null;
       if (activeClip) {
-        const activeQuality = recQuality ?? trimmedOrNull(activeClip.quality);
-        const activeDims = recDims ?? validDimPair(activeClip.videoWidth, activeClip.videoHeight);
+        const activeClipQuality = trimmedOrNull(activeClip.quality);
+        const activeQuality = recQuality ?? activeClipQuality;
+        const activeClipDims = validDimPair(activeClip.videoWidth, activeClip.videoHeight);
+        const activeDims = recDims ?? activeClipDims;
         const activeQualityKey = comparableQualityKey(activeQuality);
+        const liveMatchesActiveClip =
+          (recQuality === null ||
+            (activeClipQuality !== null &&
+              comparableQualityKey(recQuality) === comparableQualityKey(activeClipQuality))) &&
+          (recDims === null ||
+            (activeClipDims !== null &&
+              recDims[0] === activeClipDims[0] &&
+              recDims[1] === activeClipDims[1]));
+        // 后端已按真实 qn 判定 specsMixed；仅当显式为 false 且录制实时值与 activeClip
+        // 一致时，信任后端忽略其它片段的展示名差异（同档可完全改名）。
+        // 实测尺寸差异仍保留；旧数据缺少该字段时保持保守重算。
+        const trustBackendSpecsMixed =
+          run.specsMixed === false && liveMatchesActiveClip;
         const liveDiffers = clips.some((clip) => {
           if (clip.sessionId === recording.sessionId) return false;
           const clipQualityKey = comparableQualityKey(clip.quality);
           const clipDims = validDimPair(clip.videoWidth, clip.videoHeight);
-          return (
-            clipQualityKey !== activeQualityKey ||
+          const dimensionsDiffer =
             (clipDims ? clipDims[0] : null) !== (activeDims ? activeDims[0] : null) ||
-            (clipDims ? clipDims[1] : null) !== (activeDims ? activeDims[1] : null)
-          );
+            (clipDims ? clipDims[1] : null) !== (activeDims ? activeDims[1] : null);
+          if (dimensionsDiffer) return true;
+          return !trustBackendSpecsMixed && clipQualityKey !== activeQualityKey;
         });
         if (liveDiffers) {
           return {
@@ -294,8 +314,90 @@ const MEDIA_TOKEN_LABELS: Record<string, string> = {
 
 const UNKNOWN_CODEC_TOKENS = new Set(["未知编码", "unknown codec"]);
 
-const QUALITY_TOKEN_RE =
-  /^(?:(?:杜比全景声|原画真彩|源码率|最高可用|原画|蓝光|超清|高清|流畅|极速|标清|杜比|Dolby Atmos|Original(?:\s*·\s*True color)?|Source bitrate|Best available|Blu-ray|Ultra HD|HD|Smooth|Fastest|SD|Dolby)(?:\s*(?:\d+K(?:\d+)?|\d+p(?:\d+)?|\d+(?:\.\d+)?[KM]?|HDR|SDR|\d+\s*(?:fps|帧)))*|\d+K(?:\s*(?:HDR|SDR|\d+\s*(?:fps|帧)))*|\d+p(?:\d+)?(?:\s*(?:HDR|SDR))?)$/i;
+const QUALITY_WORD_PATTERN = [
+  "杜比全景声",
+  "原画真彩",
+  "源码率",
+  "最高可用",
+  "高码率",
+  "高帧率",
+  "高帧数",
+  "原画",
+  "蓝光",
+  "超清",
+  "高清",
+  "流畅",
+  "极速",
+  "标清",
+  "杜比",
+  "画质待确认",
+  "画质(?:\\s+[A-Za-z0-9_-]+)?",
+  "未知(?:画质|档)?",
+  "High frame count",
+  "High frame rate",
+  "High bitrate",
+  "Dolby Atmos",
+  "Original(?:\\s*·\\s*True color)?",
+  "Source bitrate",
+  "Best available",
+  "Blu-ray",
+  "Ultra HD",
+  "HD",
+  "Smooth",
+  "Fastest",
+  "SD",
+  "Dolby",
+].join("|");
+
+const QUALITY_TAG_PATTERN = [
+  "High frame count",
+  "High frame rate",
+  "High bitrate",
+  "高帧率",
+  "高帧数",
+  "高码率",
+  "HEVC",
+  "H\\.264",
+  "H\\.265",
+  "H264",
+  "H265",
+  "AV1",
+  "AVC",
+  "HDR",
+  "SDR",
+  "\\d+\\s*(?:帧|fps)",
+].join("|");
+
+const QUALITY_TAG_GROUP = `[（(]\\s*(?:${QUALITY_TAG_PATTERN})(?:\\s*(?:·|,|，|/)\\s*(?:${QUALITY_TAG_PATTERN}))*\\s*[）)]`;
+const QUALITY_RESOLUTION_PATTERN = "(?:[248]K(?:\\d+)?|\\d{3,4}[pP](?:\\d+)?)";
+const QUALITY_SUFFIX_ITEM = `(?:\\d+K(?:\\d+)?|\\d+[pP](?:\\d+)?|\\d+(?:\\.\\d+)?[KM]?|\\d+\\s*(?:fps|帧)|HDR|SDR|(?:${QUALITY_TAG_PATTERN})|${QUALITY_TAG_GROUP})`;
+
+// 完整档名可带分辨率前缀与括号附加标签，例如
+// “2K 原画（高帧率）”“1080P 高码率（高帧率）”“蓝光30M（高帧率 · HEVC）”。
+const QUALITY_TOKEN_RE = new RegExp(
+  `^(?:(?:${QUALITY_RESOLUTION_PATTERN})\\s*)?(?:${QUALITY_WORD_PATTERN})(?:\\s*(?:${QUALITY_SUFFIX_ITEM}))*$` +
+    `|^(?:${QUALITY_RESOLUTION_PATTERN})(?:\\s*(?:${QUALITY_SUFFIX_ITEM}))*$` +
+    `|^${QUALITY_TAG_GROUP}(?:\\s*${QUALITY_TAG_GROUP})*$`,
+  "i",
+);
+
+/** 只在括号外按分隔点切分，保留“（高帧率 · HEVC）”这类完整附加标签。 */
+function splitDetailParts(text: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (char === "（" || char === "(") depth += 1;
+    else if (char === "）" || char === ")") depth = Math.max(0, depth - 1);
+    else if (char === "·" && depth === 0) {
+      parts.push(text.slice(start, index));
+      start = index + 1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts.map((part) => part.trim()).filter(Boolean);
+}
 
 export type TaskDetailContext = {
   kind?: string | null;
@@ -362,10 +464,7 @@ export function formatTaskDetailText(
   }
 
   if (kind === "record" || stage === "record" || stage === "recording") {
-    const parts = trimmed
-      .split(/\s*·\s*/)
-      .map((part) => part.trim())
-      .filter(Boolean);
+    const parts = splitDetailParts(trimmed);
     if (parts.length === 0) return raw;
     const mediaStart = parts.length;
     let suffixIndex = mediaStart;

@@ -389,6 +389,7 @@ pub fn run() {
             commands::view_set_quality,
             commands::view_set_line,
             commands::view_retry,
+            commands::view_playback_feedback,
             commands::session_remux,
             commands::session_burn_preflight,
             commands::session_burn_danmaku,

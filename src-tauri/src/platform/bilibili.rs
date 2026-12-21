@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use async_trait::async_trait;
 use omnirec_ipc::{FollowingPage, FollowingUser, LiveStatus, QualityInfo};
 use serde::{Deserialize, Deserializer};
-use serde_json::json;
+use serde_json::{json, Value};
 use url::Url;
 
 use crate::proxy::Purpose;
@@ -253,6 +253,10 @@ struct StreamDef {
     protocol_name: String,
     #[serde(default)]
     format: Vec<FormatDef>,
+    #[serde(default)]
+    hdr_desc: Option<Value>,
+    #[serde(default)]
+    attr_desc: Option<Value>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -261,6 +265,10 @@ struct FormatDef {
     format_name: String,
     #[serde(default)]
     codec: Vec<CodecDef>,
+    #[serde(default)]
+    hdr_desc: Option<Value>,
+    #[serde(default)]
+    attr_desc: Option<Value>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -277,6 +285,10 @@ struct CodecDef {
     url_info: Option<Vec<UrlInfo>>,
     #[serde(default)]
     media_info: Option<MediaInfo>,
+    #[serde(default)]
+    hdr_desc: Option<Value>,
+    #[serde(default)]
+    attr_desc: Option<Value>,
 }
 
 impl CodecDef {
@@ -340,8 +352,16 @@ struct UrlInfo {
 #[derive(Debug, Deserialize, Clone)]
 struct QnDesc {
     qn: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_empty")]
     desc: String,
+    #[serde(default)]
+    hdr_desc: Option<Value>,
+    #[serde(default)]
+    attr_desc: Option<Value>,
+    #[serde(default)]
+    media_base_desc: Option<Value>,
+    #[serde(default)]
+    extra: Option<Value>,
 }
 
 #[async_trait]
@@ -448,170 +468,178 @@ impl PlatformAdapter for BilibiliAdapter {
             (base.clone(), true)
         };
 
-        let qn_desc: BTreeMap<i64, String> = quality_playurl
-            .g_qn_desc
-            .iter()
-            .map(|item| (item.qn, item.desc.clone()))
-            .collect();
-        let accepted: BTreeSet<i64> = quality_playurl
-            .streams()
-            .iter()
-            .flat_map(|stream| stream.format.iter())
-            .flat_map(|format| format.codec.iter())
-            .flat_map(|codec| codec.accept_qn.iter().copied())
-            .collect();
-        // 高档探测响应的 current_qn 才是账号真实上限；未登录会回 250。
-        let granted_qn = quality_playurl
-            .streams()
-            .iter()
-            .flat_map(|stream| stream.format.iter())
-            .flat_map(|format| format.codec.iter())
-            .map(|codec| codec.current_qn)
-            .max()
-            .unwrap_or(0);
-
-        // accept_qn 是按编码列出的，用并集反推每档画质实际支持哪些视频编码。
-        let mut qn_codecs: BTreeMap<i64, BTreeSet<&'static str>> = BTreeMap::new();
-        for stream in quality_playurl.streams() {
-            for format in &stream.format {
-                for codec in &format.codec {
-                    let codec_kind = map_codec(&codec.codec_name).as_str();
-                    for qn in &codec.accept_qn {
-                        qn_codecs.entry(*qn).or_default().insert(codec_kind);
-                    }
-                }
-            }
-        }
-
-        // key = CDN 主机；保持首次出现顺序作为线路优先级。
-        let mut grouped: Vec<(String, Vec<StreamCandidate>)> = Vec::new();
-        for stream in base.streams() {
-            for format in &stream.format {
-                for codec in &format.codec {
-                    let format_kind = map_format(&format.format_name);
-                    let codec_kind = map_codec(&codec.codec_name);
-                    let qn_name = qn_desc
-                        .get(&codec.current_qn)
-                        .cloned()
-                        .unwrap_or_else(|| format!("qn{}", codec.current_qn));
-
-                    for (host_index, info) in codec.url_infos().iter().enumerate() {
-                        let Some(url) = build_url(&info.host, &codec.base_url, &info.extra) else {
-                            continue;
-                        };
-
-                        let mut attrs = BTreeMap::new();
-                        attrs.insert("qn".to_string(), codec.current_qn.to_string());
-                        attrs.insert("qnDesc".to_string(), qn_name.clone());
-                        attrs.insert("protocol".to_string(), stream.protocol_name.clone());
-                        attrs.insert("format".to_string(), format.format_name.clone());
-                        attrs.insert("codec".to_string(), codec.codec_name.clone());
-                        attrs.insert(
-                            "acceptQn".to_string(),
-                            codec
-                                .accept_qn
-                                .iter()
-                                .map(|value| value.to_string())
-                                .collect::<Vec<_>>()
-                                .join(","),
-                        );
-                        attrs.insert("label".to_string(), qn_name.clone());
-                        if let Some(info) = codec.media_info.as_ref() {
-                            let kbps = info.realtime_avg_bw * 8 / 1000;
-                            if kbps > 0 {
-                                attrs.insert("bitrateKbps".to_string(), kbps.to_string());
-                            }
-                        }
-
-                        let mut headers = BTreeMap::new();
-                        headers.insert("Referer".to_string(), REFERER.to_string());
-                        headers.insert(
-                            "Origin".to_string(),
-                            "https://live.bilibili.com".to_string(),
-                        );
-                        headers.insert("User-Agent".to_string(), http::USER_AGENT.to_string());
-
-                        let candidate = StreamCandidate {
-                            id: format!(
-                                "{}-{}-{}-{}",
-                                codec.current_qn, format.format_name, codec.codec_name, host_index
-                            ),
-                            name: format!(
-                                "{} · {} · {}",
-                                qn_name,
-                                display_format(format_kind, &format.format_name),
-                                codec_label(codec_kind)
-                            ),
-                            weight: codec.current_qn as f64,
-                            format: format_kind,
-                            codec: Some(codec_kind),
-                            width: codec
-                                .media_info
-                                .as_ref()
-                                .map(|info| info.width)
-                                .filter(|w| *w > 0),
-                            height: codec
-                                .media_info
-                                .as_ref()
-                                .map(|info| info.height)
-                                .filter(|h| *h > 0),
-                            fps: None,
-                            bitrate_kbps: codec
-                                .media_info
-                                .as_ref()
-                                .map(|info| (info.realtime_avg_bw * 8 / 1000) as u32)
-                                .filter(|kbps| *kbps > 0),
-                            url: Some(url),
-                            headers,
-                            attrs,
-                        };
-
-                        let host_key = host_label(&info.host);
-                        match grouped.iter_mut().find(|(name, _)| name == &host_key) {
-                            Some((_, list)) => list.push(candidate),
-                            None => grouped.push((host_key, vec![candidate])),
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut groups: Vec<StreamGroup> = grouped
-            .into_iter()
-            .enumerate()
-            .map(|(index, (name, mut candidates))| {
-                // 组内：先按清晰度降序，同清晰度优先 H.264（兼容性最好，录制可直接 copy）。
-                candidates.sort_by(|a, b| {
-                    b.weight
-                        .partial_cmp(&a.weight)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| codec_rank(a.codec).cmp(&codec_rank(b.codec)))
-                });
-                StreamGroup {
-                    name,
-                    priority: index as u32,
-                    candidates,
-                }
-            })
-            .collect();
-
-        if groups.is_empty() {
-            return Err(empty_stream_plan_error(live_status, &base));
-        }
-        // 组间：FLV 线路优先（录制最稳），其次按平台给的顺序。
-        groups.sort_by(|a, b| {
-            group_rank(a)
-                .cmp(&group_rank(b))
-                .then_with(|| a.priority.cmp(&b.priority))
-        });
-        for (index, group) in groups.iter_mut().enumerate() {
-            group.priority = index as u32;
-        }
-
-        let qualities = build_qualities(&qn_desc, &accepted, &qn_codecs, granted_qn, probed_high);
-
-        Ok(StreamPlan { groups, qualities })
+        // 0 自动/跟随和 40000 最高可用是哨兵，不当作已保存的具体档位保留。
+        let requested_retain = (qn != 0 && qn != 40_000).then_some(qn);
+        build_stream_plan(
+            &base,
+            &quality_playurl,
+            probed_high,
+            requested_retain,
+            live_status,
+        )
     }
+}
+
+fn build_stream_plan(
+    base: &PlayUrl,
+    quality_playurl: &PlayUrl,
+    probed_high: bool,
+    requested_retain: Option<u32>,
+    live_status: i64,
+) -> Result<StreamPlan, PlatformError> {
+    let mut catalog = QualityCatalog::default();
+    // 高档与基础响应合并本场档名：同编号同类型优先详细描述，不能用另一版本的名字。
+    catalog.add_from_playurl(quality_playurl);
+    catalog.add_from_playurl(base);
+
+    let mut caps = StreamCapabilities::default();
+    caps.collect_playurl(base);
+    caps.collect_playurl(quality_playurl);
+
+    // 只有带可用地址的 current_qn 才能作为实授上限；未登录会回 250。
+    // 探测响应有档位但缺少可用地址时仍按探测成功处理，避免把无地址高档当作实授；
+    // 只有探测响应完全没有档位时才退回基础响应，不能抹掉已经取得的普通档。
+    let high_has_current = has_current_qn(quality_playurl);
+    let high_granted = max_current_qn(quality_playurl);
+    let base_granted = max_current_qn(base);
+    let (granted_qn, probed_high) = if probed_high && high_has_current {
+        (high_granted.max(base_granted), true)
+    } else {
+        (base_granted, false)
+    };
+
+    // key = CDN 主机；保持首次出现顺序作为线路优先级。
+    let mut grouped: Vec<(String, Vec<StreamCandidate>)> = Vec::new();
+    for stream in base.streams() {
+        for format in &stream.format {
+            for codec in &format.codec {
+                let format_kind = map_format(&format.format_name);
+                let codec_kind = map_codec(&codec.codec_name);
+                let stream_type = stream_video_type(stream, format, codec);
+                let resolved_name = catalog.resolve(codec.current_qn, stream_type);
+                let candidate_video_type = stream_type.unwrap_or(resolved_name.video_type);
+                let qn_name = resolved_name.label;
+
+                for (host_index, info) in codec.url_infos().iter().enumerate() {
+                    let Some(url) = build_url(&info.host, &codec.base_url, &info.extra) else {
+                        continue;
+                    };
+
+                    let mut attrs = BTreeMap::new();
+                    attrs.insert("qn".to_string(), codec.current_qn.to_string());
+                    attrs.insert("qnDesc".to_string(), qn_name.clone());
+                    attrs.insert("protocol".to_string(), stream.protocol_name.clone());
+                    attrs.insert("format".to_string(), format.format_name.clone());
+                    attrs.insert("codec".to_string(), codec.codec_name.clone());
+                    attrs.insert(
+                        "acceptQn".to_string(),
+                        codec
+                            .accept_qn
+                            .iter()
+                            .map(|value| value.to_string())
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    );
+                    attrs.insert("label".to_string(), qn_name.clone());
+                    attrs.insert(
+                        "videoType".to_string(),
+                        candidate_video_type.as_str().to_string(),
+                    );
+                    if let Some(info) = codec.media_info.as_ref() {
+                        let kbps = info.realtime_avg_bw * 8 / 1000;
+                        if kbps > 0 {
+                            attrs.insert("bitrateKbps".to_string(), kbps.to_string());
+                        }
+                    }
+
+                    let mut headers = BTreeMap::new();
+                    headers.insert("Referer".to_string(), REFERER.to_string());
+                    headers.insert(
+                        "Origin".to_string(),
+                        "https://live.bilibili.com".to_string(),
+                    );
+                    headers.insert("User-Agent".to_string(), http::USER_AGENT.to_string());
+
+                    let candidate = StreamCandidate {
+                        id: format!(
+                            "{}-{}-{}-{}",
+                            codec.current_qn, format.format_name, codec.codec_name, host_index
+                        ),
+                        name: format!(
+                            "{} · {} · {}",
+                            qn_name,
+                            display_format(format_kind, &format.format_name),
+                            codec_label(codec_kind)
+                        ),
+                        weight: codec.current_qn as f64,
+                        format: format_kind,
+                        codec: Some(codec_kind),
+                        width: codec
+                            .media_info
+                            .as_ref()
+                            .map(|info| info.width)
+                            .filter(|w| *w > 0),
+                        height: codec
+                            .media_info
+                            .as_ref()
+                            .map(|info| info.height)
+                            .filter(|h| *h > 0),
+                        fps: None,
+                        bitrate_kbps: codec
+                            .media_info
+                            .as_ref()
+                            .map(|info| (info.realtime_avg_bw * 8 / 1000) as u32)
+                            .filter(|kbps| *kbps > 0),
+                        url: Some(url),
+                        headers,
+                        attrs,
+                    };
+
+                    let host_key = host_label(&info.host);
+                    match grouped.iter_mut().find(|(name, _)| name == &host_key) {
+                        Some((_, list)) => list.push(candidate),
+                        None => grouped.push((host_key, vec![candidate])),
+                    }
+                }
+            }
+        }
+    }
+
+    let mut groups: Vec<StreamGroup> = grouped
+        .into_iter()
+        .enumerate()
+        .map(|(index, (name, mut candidates))| {
+            // 组内：先按清晰度降序，同清晰度优先 H.264（兼容性最好，录制可直接 copy）。
+            candidates.sort_by(|a, b| {
+                b.weight
+                    .partial_cmp(&a.weight)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| codec_rank(a.codec).cmp(&codec_rank(b.codec)))
+            });
+            StreamGroup {
+                name,
+                priority: index as u32,
+                candidates,
+            }
+        })
+        .collect();
+
+    if groups.is_empty() {
+        return Err(empty_stream_plan_error(live_status, base));
+    }
+    // 组间：FLV 线路优先（录制最稳），其次按平台给的顺序。
+    groups.sort_by(|a, b| {
+        group_rank(a)
+            .cmp(&group_rank(b))
+            .then_with(|| a.priority.cmp(&b.priority))
+    });
+    for (index, group) in groups.iter_mut().enumerate() {
+        group.priority = index as u32;
+    }
+
+    let qualities = build_qualities(&catalog, &caps, granted_qn, probed_high, requested_retain);
+
+    Ok(StreamPlan { groups, qualities })
 }
 
 async fn fetch_playinfo(
@@ -627,84 +655,546 @@ async fn fetch_playinfo(
     unwrap_envelope(envelope, room_key)
 }
 
-/// 从能力清单构造房间级画质列表。
-///
-/// `probed_high` 为 true 时，`granted_qn` 来自 qn=30000 的探测响应，
-/// 可以直接用 `qn <= granted` 判断；探测失败时退回旧规则，避免把未知档位误标成不可用。
-fn build_qualities(
-    qn_desc: &BTreeMap<i64, String>,
-    accepted: &BTreeSet<i64>,
-    qn_codecs: &BTreeMap<i64, BTreeSet<&'static str>>,
-    granted_qn: i64,
-    probed_high: bool,
-) -> Vec<QualityInfo> {
-    let codec_for = |qn: &i64| -> Option<String> {
-        qn_codecs
-            .get(qn)
-            .and_then(|set| {
-                if set.contains("h264") {
-                    Some("h264")
-                } else if set.contains("h265") {
-                    Some("h265")
-                } else if set.contains("av1") {
-                    Some("av1")
-                } else {
-                    None
-                }
-            })
-            .map(str::to_string)
-    };
-    let mut qualities: Vec<QualityInfo> = qn_desc
-        .iter()
-        .filter(|(qn, _)| **qn > 0)
-        .map(|(qn, desc)| {
-            let codec = codec_for(qn);
-            QualityInfo {
-                qn: *qn as u32,
-                label: desc.clone(),
-                hint: quality_hint(desc, codec.as_deref()),
-                available: quality_available(*qn, accepted, granted_qn, probed_high),
-                codec,
-            }
-        })
-        .collect();
-    // 平台有时只把新档位放进 accept_qn、不补 g_qn_desc；合并两份数据避免漏档。
-    let known: BTreeSet<u32> = qualities.iter().map(|quality| quality.qn).collect();
-    for qn in accepted.iter().filter(|qn| **qn > 0) {
-        let value = *qn as u32;
-        if known.contains(&value) {
-            continue;
-        }
-        let codec = codec_for(qn);
-        qualities.push(QualityInfo {
-            qn: value,
-            label: format!("qn{qn}"),
-            hint: quality_hint("", codec.as_deref()),
-            available: quality_available(*qn, accepted, granted_qn, probed_high),
-            codec,
-        });
-    }
-    qualities.sort_by_key(|quality| std::cmp::Reverse(quality.qn));
-    qualities
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VideoType {
+    Regular,
+    Hdr,
+    Dolby,
 }
 
-fn quality_hint(desc: &str, codec: Option<&str>) -> Option<String> {
-    // 杜比是画质语义，优先于编码；否则 30000 会被标成 HEVC，用户看不出是杜比。
-    if desc.contains("杜比") {
-        return Some("杜比".to_string());
+impl VideoType {
+    fn as_str(self) -> &'static str {
+        match self {
+            VideoType::Regular => "regular",
+            VideoType::Hdr => "hdr",
+            VideoType::Dolby => "dolby",
+        }
     }
-    match codec {
-        Some("h265") => Some("HEVC".to_string()),
-        Some("av1") => Some("AV1".to_string()),
+}
+
+#[derive(Debug, Clone)]
+struct ParsedQualityName {
+    label: String,
+    short_label: Option<String>,
+    video_type: VideoType,
+    /// 名称来源等级：0 占位，1 平台简名，2 详细描述。
+    source_rank: u8,
+}
+
+impl ParsedQualityName {
+    fn placeholder() -> Self {
+        Self {
+            label: "画质待确认".to_string(),
+            short_label: None,
+            video_type: VideoType::Regular,
+            source_rank: 0,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct QualityCatalog {
+    variants: BTreeMap<i64, Vec<ParsedQualityName>>,
+}
+
+impl QualityCatalog {
+    fn add_from_playurl(&mut self, playurl: &PlayUrl) {
+        for item in &playurl.g_qn_desc {
+            self.add_qn_desc(item);
+        }
+    }
+
+    fn add_qn_desc(&mut self, item: &QnDesc) {
+        if item.qn <= 0 {
+            return;
+        }
+        let parsed = parse_quality_name(item);
+        let variants = self.variants.entry(item.qn).or_default();
+        if let Some(existing) = variants
+            .iter_mut()
+            .find(|variant| variant.video_type == parsed.video_type)
+        {
+            // 同编号同视频类型只允许更详细的名称替换简名；同等详细程度保留先出现项，
+            // 不用另一版本的名字覆盖。
+            if parsed.source_rank > existing.source_rank {
+                *existing = parsed;
+            }
+            return;
+        }
+        variants.push(parsed);
+    }
+
+    /// 按实际流的视频类型解析候选名称；没有类型信号时优先普通版本。
+    fn resolve(&self, qn: i64, actual_type: Option<VideoType>) -> ParsedQualityName {
+        let Some(variants) = self.variants.get(&qn) else {
+            return ParsedQualityName::placeholder();
+        };
+        if let Some(actual_type) = actual_type {
+            if let Some(found) = variants
+                .iter()
+                .find(|variant| variant.video_type == actual_type)
+            {
+                return found.clone();
+            }
+        }
+        if let Some(found) = variants
+            .iter()
+            .find(|variant| variant.video_type == VideoType::Regular)
+        {
+            return found.clone();
+        }
+        variants
+            .first()
+            .cloned()
+            .unwrap_or_else(ParsedQualityName::placeholder)
+    }
+
+    /// 菜单只能回选平台编号，同编号同时有普通和特殊版本时优先展示普通档，
+    /// 不能因为某条实际 HDR 流把整档标成 HDR。
+    fn resolve_for_menu(&self, qn: i64) -> ParsedQualityName {
+        let Some(variants) = self.variants.get(&qn) else {
+            return ParsedQualityName::placeholder();
+        };
+        if let Some(found) = variants
+            .iter()
+            .find(|variant| variant.video_type == VideoType::Regular)
+        {
+            return found.clone();
+        }
+        variants
+            .first()
+            .cloned()
+            .unwrap_or_else(ParsedQualityName::placeholder)
+    }
+}
+
+fn media_base_desc_for(item: &QnDesc) -> Option<Value> {
+    if let Some(value) = item.media_base_desc.as_ref() {
+        return Some(value.clone());
+    }
+    match item.extra.as_ref()? {
+        Value::Object(map) => map.get("media_base_desc").cloned(),
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.starts_with('{') {
+                serde_json::from_str::<Value>(trimmed)
+                    .ok()
+                    .and_then(|parsed| parsed.get("media_base_desc").cloned())
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
 
+fn detail_desc_for(media: &Value) -> Option<Value> {
+    match media {
+        Value::Object(map) => map
+            .get("detail_desc")
+            .or_else(|| map.get("detailDesc"))
+            .cloned(),
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.starts_with('{') {
+                serde_json::from_str::<Value>(trimmed)
+                    .ok()
+                    .and_then(|parsed| {
+                        parsed
+                            .get("detail_desc")
+                            .or_else(|| parsed.get("detailDesc"))
+                            .cloned()
+                    })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_quality_name(item: &QnDesc) -> ParsedQualityName {
+    let media = media_base_desc_for(item);
+    let detail = media.as_ref().and_then(detail_desc_for);
+
+    let mut detail_descs = Vec::new();
+    let mut raw_tags = Vec::new();
+    if let Some(detail) = detail.as_ref() {
+        collect_detail_descs(detail, &mut detail_descs, &mut raw_tags);
+    }
+    let detail_desc = detail_descs.into_iter().find(|text| !text.is_empty());
+    let has_detail_desc = detail_desc.is_some();
+    let simple_desc = item.desc.trim();
+    let base = detail_desc
+        .or_else(|| (!simple_desc.is_empty()).then(|| simple_desc.to_string()))
+        .unwrap_or_default();
+
+    let mut dolby = false;
+    let mut hdr = false;
+    scan_video_type_text(&base, &mut dolby, &mut hdr);
+    scan_video_type_text(&item.desc, &mut dolby, &mut hdr);
+    for tag in &raw_tags {
+        scan_video_type_text(tag, &mut dolby, &mut hdr);
+    }
+    apply_explicit_video_type(
+        item.hdr_desc.as_ref(),
+        item.attr_desc.as_ref(),
+        &mut dolby,
+        &mut hdr,
+    );
+    let video_type = if dolby {
+        VideoType::Dolby
+    } else if hdr {
+        VideoType::Hdr
+    } else {
+        VideoType::Regular
+    };
+
+    if base.is_empty() {
+        return ParsedQualityName {
+            label: "画质待确认".to_string(),
+            short_label: None,
+            video_type,
+            source_rank: 0,
+        };
+    }
+    let tags = if has_detail_desc {
+        dedup_tags(&base, raw_tags)
+    } else {
+        Vec::new()
+    };
+    let label = if tags.is_empty() {
+        base.clone()
+    } else {
+        format!("{base}（{}）", tags.join(" · "))
+    };
+    ParsedQualityName {
+        label,
+        short_label: Some(base),
+        video_type,
+        source_rank: if has_detail_desc { 2 } else { 1 },
+    }
+}
+
+fn collect_detail_descs(value: &Value, descs: &mut Vec<String>, tags: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(desc) = map.get("desc").and_then(Value::as_str) {
+                let desc = desc.trim();
+                if !desc.is_empty() {
+                    descs.push(desc.to_string());
+                }
+            }
+            if let Some(tag) = map.get("tag").or_else(|| map.get("tags")) {
+                collect_tags(tag, tags);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_detail_descs(item, descs, tags);
+            }
+        }
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                descs.push(trimmed.to_string());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_tags(value: &Value, tags: &mut Vec<String>) {
+    match value {
+        Value::String(text) => {
+            for part in text.split(['，', ',', '、', ';', '；', '|', '/']) {
+                let part = part.trim();
+                if !part.is_empty() {
+                    tags.push(part.to_string());
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_tags(item, tags);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn dedup_tags(base: &str, raw_tags: Vec<String>) -> Vec<String> {
+    let base_lower = base.to_lowercase();
+    let mut tags: Vec<String> = Vec::new();
+    for tag in raw_tags {
+        let tag = tag.trim();
+        if tag.is_empty() {
+            continue;
+        }
+        let lower = tag.to_lowercase();
+        if base_lower.contains(lower.as_str()) {
+            continue;
+        }
+        if tags
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(tag))
+        {
+            continue;
+        }
+        tags.push(tag.to_string());
+    }
+    tags
+}
+
+fn scan_video_type_text(text: &str, dolby: &mut bool, hdr: &mut bool) {
+    let lower = text.to_ascii_lowercase();
+    if text.contains("杜比") || lower.contains("dolby") {
+        *dolby = true;
+    }
+    if lower.contains("hdr") || text.contains("高动态") {
+        *hdr = true;
+    }
+}
+
+fn truthy_flag(value: &Value) -> bool {
+    match value {
+        Value::Bool(value) => *value,
+        Value::Number(number) => number.as_f64().is_some_and(|value| value != 0.0),
+        Value::String(text) => {
+            let trimmed = text.trim();
+            !trimmed.is_empty()
+                && !matches!(
+                    trimmed.to_ascii_lowercase().as_str(),
+                    "0" | "false" | "null" | "none"
+                )
+        }
+        _ => false,
+    }
+}
+
+fn apply_explicit_video_type(
+    hdr_desc: Option<&Value>,
+    attr_desc: Option<&Value>,
+    dolby: &mut bool,
+    hdr: &mut bool,
+) {
+    if let Some(value) = hdr_desc {
+        if truthy_flag(value) {
+            *hdr = true;
+        }
+        if let Some(text) = value.as_str() {
+            scan_video_type_text(text, dolby, hdr);
+        }
+    }
+    if let Some(text) = attr_desc.and_then(Value::as_str) {
+        scan_video_type_text(text, dolby, hdr);
+    }
+}
+
+fn stream_video_type(
+    stream: &StreamDef,
+    format: &FormatDef,
+    codec: &CodecDef,
+) -> Option<VideoType> {
+    let mut dolby = false;
+    let mut hdr = false;
+    scan_video_type_text(&stream.protocol_name, &mut dolby, &mut hdr);
+    scan_video_type_text(&format.format_name, &mut dolby, &mut hdr);
+    scan_video_type_text(&codec.codec_name, &mut dolby, &mut hdr);
+    apply_explicit_video_type(
+        stream.hdr_desc.as_ref(),
+        stream.attr_desc.as_ref(),
+        &mut dolby,
+        &mut hdr,
+    );
+    apply_explicit_video_type(
+        format.hdr_desc.as_ref(),
+        format.attr_desc.as_ref(),
+        &mut dolby,
+        &mut hdr,
+    );
+    apply_explicit_video_type(
+        codec.hdr_desc.as_ref(),
+        codec.attr_desc.as_ref(),
+        &mut dolby,
+        &mut hdr,
+    );
+    if dolby {
+        Some(VideoType::Dolby)
+    } else if hdr {
+        Some(VideoType::Hdr)
+    } else {
+        None
+    }
+}
+
+fn codec_has_usable_address(codec: &CodecDef) -> bool {
+    codec
+        .url_infos()
+        .iter()
+        .any(|info| build_url(&info.host, &codec.base_url, &info.extra).is_some())
+}
+
+#[derive(Debug, Default)]
+struct StreamCapabilities {
+    accepted: BTreeSet<i64>,
+    actual: BTreeSet<i64>,
+    qn_codecs: BTreeMap<i64, BTreeSet<&'static str>>,
+}
+
+impl StreamCapabilities {
+    fn collect_playurl(&mut self, playurl: &PlayUrl) {
+        for stream in playurl.streams() {
+            for format in &stream.format {
+                for codec in &format.codec {
+                    let codec_kind = map_codec(&codec.codec_name).as_str();
+                    // 只有确实带可用地址的 current_qn 才算本轮实授证据。
+                    if codec.current_qn > 0 && codec_has_usable_address(codec) {
+                        let qn = codec.current_qn;
+                        self.actual.insert(qn);
+                        self.qn_codecs.entry(qn).or_default().insert(codec_kind);
+                    }
+                    for qn in &codec.accept_qn {
+                        if *qn > 0 {
+                            self.accepted.insert(*qn);
+                            self.qn_codecs.entry(*qn).or_default().insert(codec_kind);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn has_current_qn(playurl: &PlayUrl) -> bool {
+    playurl
+        .streams()
+        .iter()
+        .flat_map(|stream| stream.format.iter())
+        .flat_map(|format| format.codec.iter())
+        .any(|codec| codec.current_qn > 0)
+}
+
+fn max_current_qn(playurl: &PlayUrl) -> i64 {
+    playurl
+        .streams()
+        .iter()
+        .flat_map(|stream| stream.format.iter())
+        .flat_map(|format| format.codec.iter())
+        .filter(|codec| codec.current_qn > 0 && codec_has_usable_address(codec))
+        .map(|codec| codec.current_qn)
+        .max()
+        .unwrap_or(0)
+}
+
+fn codec_names(codecs: Option<&BTreeSet<&'static str>>) -> Vec<String> {
+    let Some(codecs) = codecs else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for name in ["h264", "h265", "av1", "unknown"] {
+        if codecs.iter().any(|codec| *codec == name) {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
+/// 从能力清单构造房间级画质列表。
+///
+/// 默认只展示本房间提供的档位；明确请求的缺失档保留为禁用项。
+/// `probed_high` 为 true 时，`granted_qn` 来自 qn=30000 的探测响应，
+/// 可以直接用 `qn <= granted` 判断；探测失败或证据不足时退回旧规则。
+fn build_qualities(
+    catalog: &QualityCatalog,
+    caps: &StreamCapabilities,
+    granted_qn: i64,
+    probed_high: bool,
+    requested_qn: Option<u32>,
+) -> Vec<QualityInfo> {
+    let mut qns: BTreeSet<i64> = BTreeSet::new();
+    qns.extend(caps.accepted.iter().copied().filter(|qn| *qn > 0));
+    qns.extend(caps.actual.iter().copied().filter(|qn| *qn > 0));
+    if granted_qn > 0 {
+        qns.insert(granted_qn);
+    }
+    if let Some(requested) = requested_qn {
+        if requested > 0 {
+            qns.insert(requested as i64);
+        }
+    }
+
+    let mut qualities: Vec<QualityInfo> = qns
+        .into_iter()
+        .map(|qn| {
+            let codecs = codec_names(caps.qn_codecs.get(&qn));
+            let codec = codecs.first().cloned();
+            let name = catalog.resolve_for_menu(qn);
+            let available =
+                quality_available(qn, &caps.accepted, &caps.actual, granted_qn, probed_high);
+            let unavailable_reason =
+                unavailable_reason(qn, available, &caps.accepted, &caps.actual, probed_high);
+            let hint = quality_hint(&name, &codecs);
+            QualityInfo {
+                qn: qn as u32,
+                label: name.label,
+                hint,
+                available,
+                codec,
+                short_label: name.short_label,
+                codecs,
+                unavailable_reason,
+                rank_kbps: None,
+            }
+        })
+        .collect();
+    qualities.sort_by_key(|quality| std::cmp::Reverse(quality.qn));
+    qualities
+}
+
+fn quality_hint(name: &ParsedQualityName, codecs: &[String]) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let label_lower = name.label.to_lowercase();
+    if name.video_type == VideoType::Dolby
+        && !label_lower.contains("杜比")
+        && !label_lower.contains("dolby")
+    {
+        parts.push("杜比".to_string());
+    }
+    for codec in codecs {
+        let (display, needles): (&str, &[&str]) = match codec.as_str() {
+            "h265" => ("HEVC", &["hevc", "h.265", "h265"]),
+            "av1" => ("AV1", &["av1"]),
+            // H.264 是默认兼容编码，沿用原有提示不重复；未知编码不提供错误暗示。
+            "h264" | "unknown" => continue,
+            _ => continue,
+        };
+        if needles.iter().any(|needle| label_lower.contains(*needle)) {
+            continue;
+        }
+        if parts.iter().any(|part| part.eq_ignore_ascii_case(display)) {
+            continue;
+        }
+        parts.push(display.to_string());
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
 /// 画质是否真的可选。
 ///
-/// `accept_qn` 是平台给的编码能力清单，未登录时也会列出 4K/原画；
-/// 高档探测的 `current_qn` 才是账号当前的实际上限。
-fn quality_available(qn: i64, accepted: &BTreeSet<i64>, granted: i64, probed_high: bool) -> bool {
+/// 本轮实际返回且带可用地址的档位一定有依据；`accept_qn` 是平台给的编码能力清单，
+/// 未登录时也会列出 4K/原画；高档探测中带地址的 `current_qn` 才作为实授上限，
+/// 但探测只返回较低档不一定是账号权限问题。
+fn quality_available(
+    qn: i64,
+    accepted: &BTreeSet<i64>,
+    actual: &BTreeSet<i64>,
+    granted: i64,
+    probed_high: bool,
+) -> bool {
+    if actual.contains(&qn) {
+        return true;
+    }
     if !accepted.contains(&qn) {
         return false;
     }
@@ -713,6 +1203,27 @@ fn quality_available(qn: i64, accepted: &BTreeSet<i64>, granted: i64, probed_hig
     } else {
         granted >= QN_ORIGIN as i64 || qn <= granted
     }
+}
+
+fn unavailable_reason(
+    qn: i64,
+    available: bool,
+    accepted: &BTreeSet<i64>,
+    actual: &BTreeSet<i64>,
+    probed_high: bool,
+) -> Option<String> {
+    if available {
+        return None;
+    }
+    if !accepted.contains(&qn) && !actual.contains(&qn) {
+        return Some("unavailable".to_string());
+    }
+    if probed_high {
+        // 高档探测只返回较低档可能来自账号、房间或平台限制，不能直接断言权限问题。
+        return Some("unavailable".to_string());
+    }
+    // 探测失败或证据不足时保持未知原因，交由上层中性提示。
+    None
 }
 
 /// b23.tv 分享短链需要先跟随 302 才能拿到真实房间号。
@@ -1312,46 +1823,92 @@ mod tests {
         assert_eq!(request_qn(40_000), QN_MAX);
     }
 
+    fn qn_desc_item(value: serde_json::Value) -> QnDesc {
+        serde_json::from_value(value).expect("qn desc fixture")
+    }
+
     #[test]
     fn av1_only_tier_keeps_av1_codec_and_reason() {
-        let qn_desc = BTreeMap::from([(15_000, "2K".to_string())]);
-        let accepted = BTreeSet::from([15_000]);
-        let codecs = BTreeMap::from([(15_000, BTreeSet::from(["av1"]))]);
-        let qualities = build_qualities(&qn_desc, &accepted, &codecs, 15_000, true);
+        let mut catalog = QualityCatalog::default();
+        catalog.add_qn_desc(&qn_desc_item(
+            serde_json::json!({"qn": 15000, "desc": "2K"}),
+        ));
+        let mut caps = StreamCapabilities::default();
+        caps.accepted.insert(15_000);
+        caps.qn_codecs.insert(15_000, BTreeSet::from(["av1"]));
+        let qualities = build_qualities(&catalog, &caps, 15_000, true, None);
         let tier = qualities
             .iter()
             .find(|quality| quality.qn == 15_000)
             .expect("2K 档应保留");
         assert_eq!(tier.codec.as_deref(), Some("av1"));
+        assert_eq!(tier.codecs, vec!["av1".to_string()]);
+        assert_eq!(tier.short_label.as_deref(), Some("2K"));
         assert_eq!(tier.hint.as_deref(), Some("AV1"));
         assert!(tier.available);
+        assert_eq!(tier.unavailable_reason, None);
+        assert_eq!(tier.rank_kbps, None);
     }
 
     #[test]
     fn failed_high_probe_fallback_keeps_known_quality_menu_and_grant() {
         let accepted = BTreeSet::from([10_000, 400, 250]);
-        assert!(!quality_available(400, &accepted, 250, true));
-        assert!(quality_available(400, &accepted, 10_000, false));
-        assert!(quality_available(10_000, &accepted, 10_000, false));
+        let actual = BTreeSet::new();
+        assert!(!quality_available(400, &accepted, &actual, 250, true));
+        assert!(quality_available(400, &accepted, &actual, 10_000, false));
+        assert!(quality_available(10_000, &accepted, &actual, 10_000, false));
+        // 探测失败时不能断言权限限制，原因保持未知。
+        assert_eq!(
+            unavailable_reason(400, false, &accepted, &actual, false),
+            None
+        );
     }
 
     #[test]
     fn caps_quality_availability_to_high_probe_grant() {
         let accepted = BTreeSet::from([25_000, 15_000, 10_000, 400, 250, 150]);
-        assert!(quality_available(25_000, &accepted, 25_000, true));
-        assert!(quality_available(15_000, &accepted, 25_000, true));
-        assert!(quality_available(10_000, &accepted, 10_000, true));
-        assert!(!quality_available(15_000, &accepted, 10_000, true));
-        assert!(!quality_available(15_000, &accepted, 250, true));
-        assert!(!quality_available(400, &accepted, 250, true));
-        assert!(quality_available(250, &accepted, 250, true));
+        let actual = BTreeSet::new();
+        assert!(quality_available(25_000, &accepted, &actual, 25_000, true));
+        assert!(quality_available(15_000, &accepted, &actual, 25_000, true));
+        assert!(quality_available(10_000, &accepted, &actual, 10_000, true));
+        assert!(!quality_available(15_000, &accepted, &actual, 10_000, true));
+        assert!(!quality_available(15_000, &accepted, &actual, 250, true));
+        assert!(!quality_available(400, &accepted, &actual, 250, true));
+        assert!(quality_available(250, &accepted, &actual, 250, true));
+        // 实际返回的档位有地址依据，即使 accept_qn 未列出也应可选。
+        let actual_returned = BTreeSet::from([10_000]);
+        assert!(quality_available(
+            10_000,
+            &accepted,
+            &actual_returned,
+            250,
+            true
+        ));
+        assert_eq!(
+            unavailable_reason(15_000, false, &accepted, &actual, true),
+            Some("unavailable".to_string())
+        );
         // 高档探测失败时退回旧规则，不能把未知的高档直接标灰。
-        assert!(quality_available(15_000, &accepted, 10_000, false));
-        assert!(!quality_available(15_000, &accepted, 250, false));
+        assert!(quality_available(15_000, &accepted, &actual, 10_000, false));
+        assert!(!quality_available(15_000, &accepted, &actual, 250, false));
+        assert_eq!(
+            unavailable_reason(15_000, false, &accepted, &actual, false),
+            None
+        );
     }
 
     fn playinfo(raw: &str) -> (i64, PlayUrl) {
         let data: PlayInfoData = serde_json::from_str(raw).expect("playinfo fixture");
+        let live_status = data.live_status;
+        let playurl = data
+            .playurl_info
+            .expect("fixture 应带 playurl_info")
+            .playurl;
+        (live_status, playurl)
+    }
+
+    fn playurl_from_value(value: serde_json::Value) -> (i64, PlayUrl) {
+        let data: PlayInfoData = serde_json::from_value(value).expect("playinfo fixture");
         let live_status = data.live_status;
         let playurl = data
             .playurl_info
@@ -1427,29 +1984,733 @@ mod tests {
 
     #[test]
     fn builds_room_catalog_from_high_probe() {
-        let qn_desc = BTreeMap::from([
-            (30_000, "杜比".to_string()),
-            (25_000, "原画真彩".to_string()),
-            (15_000, "2K".to_string()),
-            (10_000, "原画".to_string()),
-            (250, "超清".to_string()),
-        ]);
-        let accepted = BTreeSet::from([30_000, 25_000, 15_000, 10_000, 250]);
-        let codecs = BTreeMap::from([
-            (30_000, BTreeSet::from(["h265"])),
-            (25_000, BTreeSet::from(["h265"])),
-            (15_000, BTreeSet::from(["h264"])),
-            (10_000, BTreeSet::from(["h264", "h265", "av1"])),
-            (250, BTreeSet::from(["h264"])),
-        ]);
-        let qualities = build_qualities(&qn_desc, &accepted, &codecs, 25_000, true);
+        let mut catalog = QualityCatalog::default();
+        for (qn, desc) in [
+            (30_000, "杜比"),
+            (25_000, "原画真彩"),
+            (15_000, "2K"),
+            (10_000, "原画"),
+            (250, "超清"),
+        ] {
+            catalog.add_qn_desc(&qn_desc_item(serde_json::json!({"qn": qn, "desc": desc})));
+        }
+        let caps = StreamCapabilities {
+            accepted: BTreeSet::from([30_000, 25_000, 15_000, 10_000, 250]),
+            qn_codecs: BTreeMap::from([
+                (30_000, BTreeSet::from(["h265"])),
+                (25_000, BTreeSet::from(["h265"])),
+                (15_000, BTreeSet::from(["h264"])),
+                (10_000, BTreeSet::from(["h264", "h265", "av1"])),
+                (250, BTreeSet::from(["h264"])),
+            ]),
+            ..Default::default()
+        };
+        let qualities = build_qualities(&catalog, &caps, 25_000, true, None);
         assert_eq!(qualities.first().map(|q| q.qn), Some(30_000));
         let by_qn = |qn: u32| qualities.iter().find(|q| q.qn == qn).expect("档位应存在");
-        assert_eq!(by_qn(30_000).hint.as_deref(), Some("杜比"));
+        assert_eq!(by_qn(30_000).hint.as_deref(), Some("HEVC"));
+        assert!(!by_qn(30_000).hint.as_deref().unwrap_or("").contains("杜比"));
         assert!(!by_qn(30_000).available, "超过探测到的 25000 上限");
+        assert_eq!(
+            by_qn(30_000).unavailable_reason.as_deref(),
+            Some("unavailable")
+        );
         assert!(by_qn(25_000).available);
         assert!(by_qn(15_000).available);
         assert_eq!(by_qn(10_000).codec.as_deref(), Some("h264"));
+        assert_eq!(
+            by_qn(10_000).codecs,
+            vec!["h264".to_string(), "h265".to_string(), "av1".to_string()]
+        );
+        assert_eq!(by_qn(10_000).hint.as_deref(), Some("HEVC · AV1"));
+    }
+
+    #[test]
+    fn bilibili_27183290_detailed_names_candidates_and_catalog_filter() {
+        let fixture = serde_json::json!({
+            "live_status": 1,
+            "playurl_info": {"playurl": {
+                "g_qn_desc": [
+                    {
+                        "qn": 30000,
+                        "desc": "杜比",
+                        "media_base_desc": {"detail_desc": {"desc": "杜比全景声", "tag": "杜比"}}
+                    },
+                    {
+                        "qn": 25000,
+                        "desc": "原画真彩",
+                        "extra": {"media_base_desc": {"detail_desc": {"desc": "2K 原画", "tag": "高帧率"}}}
+                    },
+                    {"qn": 15000, "desc": "2K"},
+                    {
+                        "qn": 10000,
+                        "desc": "原画",
+                        "media_base_desc": {"detail_desc": {"desc": "1080P 高码率", "tag": "高帧率"}}
+                    },
+                    {
+                        "qn": 400,
+                        "desc": "蓝光",
+                        "media_base_desc": {"detail_desc": {"desc": "1080P 蓝光", "tag": ""}}
+                    },
+                    {
+                        "qn": 250,
+                        "desc": "超清",
+                        "media_base_desc": {"detail_desc": {"desc": "720P 超清", "tag": ""}}
+                    }
+                ],
+                "stream": [{
+                    "protocol_name": "http_stream",
+                    "format": [
+                        {
+                            "format_name": "flv",
+                            "codec": [
+                                {
+                                    "codec_name": "hevc",
+                                    "current_qn": 25000,
+                                    "accept_qn": [30000, 25000, 10000, 400, 250],
+                                    "base_url": "/live/25000-hevc.flv",
+                                    "url_info": [{"host": "https://cdn1.example", "extra": "?a=1"}],
+                                    "media_info": {"width": 2560, "height": 1440, "realtime_avg_bw": 1000000}
+                                },
+                                {
+                                    "codec_name": "avc",
+                                    "current_qn": 10000,
+                                    "accept_qn": [10000, 400, 250],
+                                    "base_url": "/live/10000-avc.flv",
+                                    "url_info": [{"host": "https://cdn1.example", "extra": "?a=2"}],
+                                    "media_info": {"width": 1920, "height": 1080, "realtime_avg_bw": 500000}
+                                },
+                                {
+                                    "codec_name": "av1",
+                                    "current_qn": 10000,
+                                    "accept_qn": [10000, 400, 250],
+                                    "base_url": "/live/10000-av1.flv",
+                                    "url_info": [{"host": "https://cdn1.example", "extra": "?a=3"}],
+                                    "media_info": {"width": 1920, "height": 1080, "realtime_avg_bw": 450000}
+                                }
+                            ]
+                        },
+                        {
+                            "format_name": "fmp4",
+                            "codec": [{
+                                "codec_name": "hevc",
+                                "current_qn": 25000,
+                                "accept_qn": [30000, 25000, 10000, 400, 250],
+                                "base_url": "/live/25000-hevc.m4s",
+                                "url_info": [{"host": "https://cdn1.example", "extra": "?a=4"}],
+                                "media_info": {"width": 2560, "height": 1440, "realtime_avg_bw": 1000000}
+                            }]
+                        }
+                    ]
+                }]
+            }}
+        });
+        let (_, base) = playurl_from_value(fixture.clone());
+        let (_, quality) = playurl_from_value(fixture);
+        let plan = build_stream_plan(&base, &quality, true, None, 1).expect("27183290 plan");
+
+        let qns: Vec<u32> = plan.qualities.iter().map(|q| q.qn).collect();
+        assert_eq!(qns, vec![30_000, 25_000, 10_000, 400, 250]);
+        assert!(
+            !plan.qualities.iter().any(|q| q.qn == 15_000),
+            "房间字典外或未提供的 15000 应默认隐藏"
+        );
+        let by_qn = |qn: u32| {
+            plan.qualities
+                .iter()
+                .find(|q| q.qn == qn)
+                .expect("档位应存在")
+        };
+
+        let tier_2k = by_qn(25_000);
+        assert_eq!(tier_2k.label, "2K 原画（高帧率）");
+        assert_eq!(tier_2k.short_label.as_deref(), Some("2K 原画"));
+        assert_eq!(tier_2k.hint.as_deref(), Some("HEVC"));
+        assert_eq!(tier_2k.codec.as_deref(), Some("h265"));
+        assert_eq!(tier_2k.codecs, vec!["h265".to_string()]);
+        assert!(tier_2k.available);
+        assert_eq!(tier_2k.unavailable_reason, None);
+        assert_eq!(tier_2k.rank_kbps, None);
+
+        let tier_1080 = by_qn(10_000);
+        assert_eq!(tier_1080.label, "1080P 高码率（高帧率）");
+        assert_eq!(tier_1080.short_label.as_deref(), Some("1080P 高码率"));
+        assert_eq!(tier_1080.codec.as_deref(), Some("h264"));
+        assert!(tier_1080.codecs.iter().any(|codec| codec == "h264"));
+        assert!(tier_1080.codecs.iter().any(|codec| codec == "av1"));
+        let hint_1080 = tier_1080.hint.as_deref().unwrap_or("");
+        assert!(!hint_1080.contains("高帧率"), "hint 不重复 label 标签");
+        assert!(!hint_1080.is_empty());
+        assert!(tier_1080.available);
+
+        assert_eq!(by_qn(400).label, "1080P 蓝光");
+        assert_eq!(by_qn(400).short_label.as_deref(), Some("1080P 蓝光"));
+        assert_eq!(by_qn(250).label, "720P 超清");
+        assert_eq!(by_qn(250).short_label.as_deref(), Some("720P 超清"));
+
+        let dolby = by_qn(30_000);
+        assert_eq!(dolby.label, "杜比全景声");
+        assert!(!dolby.available);
+        assert_eq!(dolby.unavailable_reason.as_deref(), Some("unavailable"));
+        assert!(!dolby.hint.as_deref().unwrap_or("").contains("杜比"));
+        assert!(dolby.hint.as_deref().unwrap_or("").contains("HEVC"));
+
+        let candidates: Vec<_> = plan
+            .groups
+            .iter()
+            .flat_map(|group| group.candidates.iter())
+            .collect();
+        let hevc_flv = candidates
+            .iter()
+            .find(|candidate| {
+                candidate.attrs.get("qn").map(String::as_str) == Some("25000")
+                    && candidate.attrs.get("format").map(String::as_str) == Some("flv")
+                    && candidate.attrs.get("codec").map(String::as_str) == Some("hevc")
+            })
+            .expect("25000 HEVC FLV 候选应存在");
+        assert_eq!(hevc_flv.name, "2K 原画（高帧率） · FLV · HEVC");
+        assert_eq!(hevc_flv.format, StreamFormat::Flv);
+        assert_eq!(hevc_flv.codec, Some(Codec::H265));
+        assert_eq!(hevc_flv.weight, 25_000.0);
+        assert_eq!(
+            hevc_flv.attrs.get("label").map(String::as_str),
+            Some("2K 原画（高帧率）")
+        );
+        assert_eq!(
+            hevc_flv.attrs.get("qnDesc").map(String::as_str),
+            Some("2K 原画（高帧率）")
+        );
+        assert_eq!(
+            hevc_flv.attrs.get("protocol").map(String::as_str),
+            Some("http_stream")
+        );
+        assert_eq!(
+            hevc_flv.attrs.get("videoType").map(String::as_str),
+            Some("regular")
+        );
+        assert!(hevc_flv
+            .attrs
+            .get("acceptQn")
+            .is_some_and(|value| value.contains("25000")));
+
+        let avc_flv = candidates
+            .iter()
+            .find(|candidate| {
+                candidate.attrs.get("qn").map(String::as_str) == Some("10000")
+                    && candidate.attrs.get("codec").map(String::as_str) == Some("avc")
+            })
+            .expect("10000 H.264 候选应存在");
+        assert_eq!(avc_flv.name, "1080P 高码率（高帧率） · FLV · H.264");
+        assert_eq!(avc_flv.codec, Some(Codec::H264));
+        assert_eq!(
+            avc_flv.attrs.get("label").map(String::as_str),
+            Some("1080P 高码率（高帧率）")
+        );
+        assert_eq!(
+            avc_flv.attrs.get("videoType").map(String::as_str),
+            Some("regular")
+        );
+
+        let av1_flv = candidates
+            .iter()
+            .find(|candidate| {
+                candidate.attrs.get("qn").map(String::as_str) == Some("10000")
+                    && candidate.attrs.get("codec").map(String::as_str) == Some("av1")
+            })
+            .expect("10000 AV1 候选应存在");
+        assert_eq!(av1_flv.name, "1080P 高码率（高帧率） · FLV · AV1");
+        assert_eq!(av1_flv.codec, Some(Codec::Av1));
+
+        let hevc_hls = candidates
+            .iter()
+            .find(|candidate| {
+                candidate.attrs.get("qn").map(String::as_str) == Some("25000")
+                    && candidate.attrs.get("format").map(String::as_str) == Some("fmp4")
+            })
+            .expect("25000 HEVC fMP4 候选应存在");
+        assert_eq!(hevc_hls.name, "2K 原画（高帧率） · HLS/fMP4 · HEVC");
+    }
+
+    #[test]
+    fn retains_requested_missing_tier_as_disabled() {
+        let fixture = serde_json::json!({
+            "live_status": 1,
+            "playurl_info": {"playurl": {
+                "g_qn_desc": [
+                    {"qn": 15000, "desc": "2K"},
+                    {"qn": 10000, "desc": "原画"},
+                    {"qn": 250, "desc": "超清"}
+                ],
+                "stream": [{
+                    "protocol_name": "http_stream",
+                    "format": [{
+                        "format_name": "flv",
+                        "codec": [{
+                            "codec_name": "avc",
+                            "current_qn": 250,
+                            "accept_qn": [10000, 250],
+                            "base_url": "/live/250.flv",
+                            "url_info": [{"host": "https://cdn1.example", "extra": ""}]
+                        }]
+                    }]
+                }]
+            }}
+        });
+        let (_, base) = playurl_from_value(fixture.clone());
+        let (_, quality) = playurl_from_value(fixture);
+        let default_plan = build_stream_plan(&base, &quality, true, None, 1).unwrap();
+        assert!(!default_plan.qualities.iter().any(|q| q.qn == 15_000));
+
+        let plan = build_stream_plan(&base, &quality, true, Some(15_000), 1).unwrap();
+        let missing = plan
+            .qualities
+            .iter()
+            .find(|quality| quality.qn == 15_000)
+            .expect("请求中的缺失档应保留为禁用项");
+        assert_eq!(missing.label, "2K");
+        assert_eq!(missing.short_label.as_deref(), Some("2K"));
+        assert!(!missing.available);
+        assert_eq!(missing.unavailable_reason.as_deref(), Some("unavailable"));
+        assert!(missing.codecs.is_empty());
+        assert_eq!(missing.codec, None);
+
+        let unknown_plan = build_stream_plan(&base, &quality, true, Some(88_888), 1).unwrap();
+        let unknown = unknown_plan
+            .qualities
+            .iter()
+            .find(|quality| quality.qn == 88_888)
+            .expect("请求的未知档应保留");
+        assert_eq!(unknown.label, "画质待确认");
+        assert_eq!(unknown.short_label, None);
+        assert!(!unknown.available);
+        assert_eq!(unknown.unavailable_reason.as_deref(), Some("unavailable"));
+    }
+
+    #[test]
+    fn falls_back_to_simple_name_and_placeholder_without_detail_desc() {
+        let fixture = serde_json::json!({
+            "live_status": 1,
+            "playurl_info": {"playurl": {
+                "g_qn_desc": [{"qn": 25000, "desc": "原画真彩"}],
+                "stream": [{
+                    "protocol_name": "http_stream",
+                    "format": [{
+                        "format_name": "flv",
+                        "codec": [
+                            {
+                                "codec_name": "hevc",
+                                "current_qn": 25000,
+                                "accept_qn": [25000, 20000],
+                                "base_url": "/live/25000.flv",
+                                "url_info": [{"host": "https://cdn1.example", "extra": ""}]
+                            },
+                            {
+                                "codec_name": "hevc",
+                                "current_qn": 20000,
+                                "accept_qn": [25000, 20000],
+                                "base_url": "/live/20000.flv",
+                                "url_info": [{"host": "https://cdn1.example", "extra": ""}]
+                            }
+                        ]
+                    }]
+                }]
+            }}
+        });
+        let (_, base) = playurl_from_value(fixture.clone());
+        let (_, quality) = playurl_from_value(fixture);
+        let plan = build_stream_plan(&base, &quality, true, None, 1).unwrap();
+        let named = plan.qualities.iter().find(|q| q.qn == 25_000).unwrap();
+        assert_eq!(named.label, "原画真彩");
+        assert_eq!(named.short_label.as_deref(), Some("原画真彩"));
+        let unnamed = plan.qualities.iter().find(|q| q.qn == 20_000).unwrap();
+        assert_eq!(unnamed.label, "画质待确认");
+        assert_eq!(unnamed.short_label, None);
+        let unknown_candidate = plan
+            .groups
+            .iter()
+            .flat_map(|group| group.candidates.iter())
+            .find(|candidate| candidate.attrs.get("qn").map(String::as_str) == Some("20000"))
+            .expect("20000 候选应存在");
+        assert_eq!(unknown_candidate.name, "画质待确认 · FLV · HEVC");
+        assert_eq!(
+            unknown_candidate.attrs.get("label").map(String::as_str),
+            Some("画质待确认")
+        );
+        assert_eq!(
+            unknown_candidate.attrs.get("qn").map(String::as_str),
+            Some("20000"),
+            "平台原始 qn 仅保留在内部属性"
+        );
+    }
+
+    #[test]
+    fn deduplicates_tags_and_never_repeats_label_in_hint() {
+        let fixture = serde_json::json!({
+            "live_status": 1,
+            "playurl_info": {"playurl": {
+                "g_qn_desc": [{
+                    "qn": 25000,
+                    "desc": "原画真彩",
+                    "media_base_desc": {
+                        "detail_desc": {"desc": "2K 原画", "tag": "高帧率, 高帧率, HEVC"}
+                    }
+                }],
+                "stream": [{
+                    "protocol_name": "http_stream",
+                    "format": [{
+                        "format_name": "flv",
+                        "codec": [{
+                            "codec_name": "hevc",
+                            "current_qn": 25000,
+                            "accept_qn": [25000],
+                            "base_url": "/live/25000.flv",
+                            "url_info": [{"host": "https://cdn1.example", "extra": ""}]
+                        }]
+                    }]
+                }]
+            }}
+        });
+        let (_, base) = playurl_from_value(fixture.clone());
+        let (_, quality) = playurl_from_value(fixture);
+        let plan = build_stream_plan(&base, &quality, true, None, 1).unwrap();
+        let tier = plan.qualities.iter().find(|q| q.qn == 25_000).unwrap();
+        assert_eq!(tier.label, "2K 原画（高帧率 · HEVC）");
+        assert_eq!(tier.label.matches("高帧率").count(), 1);
+        assert_eq!(tier.short_label.as_deref(), Some("2K 原画"));
+        assert_eq!(tier.hint, None, "HEVC 已在 label 中，不再重复");
+    }
+
+    #[test]
+    fn duplicate_qn_matches_video_type_and_never_overwrites_first_name() {
+        let fixture = serde_json::json!({
+            "live_status": 1,
+            "playurl_info": {"playurl": {
+                "g_qn_desc": [
+                    {
+                        "qn": 10000,
+                        "desc": "原画",
+                        "support_hdr": true,
+                        "media_base_desc": {"detail_desc": {"desc": "1080P 原画", "tag": ""}}
+                    },
+                    {
+                        "qn": 10000,
+                        "desc": "HDR 原画",
+                        "hdr_desc": "HDR",
+                        "media_base_desc": {"detail_desc": {"desc": "1080P HDR", "tag": "HDR"}}
+                    },
+                    {
+                        "qn": 10000,
+                        "desc": "同编号覆盖项",
+                        "media_base_desc": {"detail_desc": {"desc": "错误覆盖名称", "tag": ""}}
+                    }
+                ],
+                "stream": [{
+                    "protocol_name": "http_stream",
+                    "format": [{
+                        "format_name": "flv",
+                        "codec": [
+                            {
+                                "codec_name": "avc",
+                                "current_qn": 10000,
+                                "accept_qn": [10000],
+                                "base_url": "/live/sdr.flv",
+                                "url_info": [{"host": "https://cdn1.example", "extra": ""}],
+                                "support_hdr": true
+                            },
+                            {
+                                "codec_name": "hevc",
+                                "current_qn": 10000,
+                                "accept_qn": [10000],
+                                "base_url": "/live/hdr.flv",
+                                "url_info": [{"host": "https://cdn1.example", "extra": ""}],
+                                "hdr_desc": "HDR"
+                            }
+                        ]
+                    }]
+                }]
+            }}
+        });
+        let (_, base) = playurl_from_value(fixture.clone());
+        let (_, quality) = playurl_from_value(fixture.clone());
+        let plan = build_stream_plan(&base, &quality, true, None, 1).unwrap();
+        assert_eq!(plan.qualities.len(), 1, "同 qn 只展示一个可回选档位");
+        let tier = &plan.qualities[0];
+        // 同编号不能分别请求两个版本时，菜单优先代表能回选的普通档。
+        assert_eq!(tier.label, "1080P 原画");
+        assert!(!tier.label.contains("错误覆盖"));
+        assert!(!tier.label.contains("HDR"));
+        let candidates: Vec<_> = plan
+            .groups
+            .iter()
+            .flat_map(|group| group.candidates.iter())
+            .collect();
+        let sdr = candidates
+            .iter()
+            .find(|candidate| candidate.attrs.get("codec").map(String::as_str) == Some("avc"))
+            .expect("SDR 候选应存在");
+        assert_eq!(sdr.name, "1080P 原画 · FLV · H.264");
+        assert_eq!(
+            sdr.attrs.get("label").map(String::as_str),
+            Some("1080P 原画")
+        );
+        assert_eq!(
+            sdr.attrs.get("videoType").map(String::as_str),
+            Some("regular")
+        );
+        let hdr = candidates
+            .iter()
+            .find(|candidate| candidate.attrs.get("codec").map(String::as_str) == Some("hevc"))
+            .expect("HDR 候选应存在");
+        assert_eq!(hdr.name, "1080P HDR · FLV · HEVC");
+        assert_eq!(
+            hdr.attrs.get("label").map(String::as_str),
+            Some("1080P HDR")
+        );
+        assert_eq!(hdr.attrs.get("videoType").map(String::as_str), Some("hdr"));
+
+        // 没有 HDR 实际流时，菜单稳定保留先出现的普通版本，不被后出现的同编号覆盖。
+        let mut regular_fixture = fixture.clone();
+        regular_fixture["playurl_info"]["playurl"]["stream"][0]["format"][0]["codec"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        let (_, regular_base) = playurl_from_value(regular_fixture.clone());
+        let (_, regular_quality) = playurl_from_value(regular_fixture);
+        let regular_plan =
+            build_stream_plan(&regular_base, &regular_quality, true, None, 1).unwrap();
+        let regular_tier = regular_plan
+            .qualities
+            .iter()
+            .find(|quality| quality.qn == 10_000)
+            .unwrap();
+        assert_eq!(regular_tier.label, "1080P 原画");
+    }
+
+    #[test]
+    fn detailed_base_name_wins_over_simple_high_name_and_never_crosses_video_type() {
+        let base_fixture = serde_json::json!({
+            "live_status": 1,
+            "playurl_info": {"playurl": {
+                "g_qn_desc": [
+                    {
+                        "qn": 25000,
+                        "desc": "原画真彩",
+                        "media_base_desc": {"detail_desc": {"desc": "2K 原画", "tag": "高帧率"}}
+                    },
+                    {
+                        "qn": 10000,
+                        "desc": "HDR 原画",
+                        "hdr_desc": "HDR",
+                        "media_base_desc": {"detail_desc": {"desc": "1080P HDR", "tag": "HDR"}}
+                    }
+                ],
+                "stream": [{
+                    "protocol_name": "http_stream",
+                    "format": [{
+                        "format_name": "flv",
+                        "codec": [
+                            {
+                                "codec_name": "hevc",
+                                "current_qn": 25000,
+                                "accept_qn": [25000],
+                                "base_url": "/live/25000.flv",
+                                "url_info": [{"host": "https://cdn1.example", "extra": ""}]
+                            },
+                            {
+                                "codec_name": "avc",
+                                "current_qn": 10000,
+                                "accept_qn": [25000, 10000],
+                                "base_url": "/live/10000.flv",
+                                "url_info": [{"host": "https://cdn1.example", "extra": ""}]
+                            }
+                        ]
+                    }]
+                }]
+            }}
+        });
+        let high_fixture = serde_json::json!({
+            "live_status": 1,
+            "playurl_info": {"playurl": {
+                "g_qn_desc": [
+                    {"qn": 25000, "desc": "原画真彩"},
+                    {"qn": 10000, "desc": "原画"}
+                ],
+                "stream": [{
+                    "protocol_name": "http_stream",
+                    "format": [{
+                        "format_name": "flv",
+                        "codec": [{
+                            "codec_name": "hevc",
+                            "current_qn": 25000,
+                            "accept_qn": [25000, 10000],
+                            "base_url": "/live/25000-high.flv",
+                            "url_info": [{"host": "https://cdn1.example", "extra": ""}]
+                        }]
+                    }]
+                }]
+            }}
+        });
+        let (_, base) = playurl_from_value(base_fixture);
+        let (_, high) = playurl_from_value(high_fixture);
+        let plan = build_stream_plan(&base, &high, true, None, 1).unwrap();
+        let by_qn = |qn: u32| plan.qualities.iter().find(|q| q.qn == qn).unwrap();
+        // 高档响应只有简名时，同类型普通档采用基础响应的详细名。
+        assert_eq!(by_qn(25_000).label, "2K 原画（高帧率）");
+        assert_eq!(by_qn(25_000).short_label.as_deref(), Some("2K 原画"));
+        // 同编号另一版本（HDR）的详细名不能拿来命名普通 10000 档。
+        assert_eq!(by_qn(10_000).label, "原画");
+        assert_eq!(by_qn(10_000).short_label.as_deref(), Some("原画"));
+        let candidates: Vec<_> = plan
+            .groups
+            .iter()
+            .flat_map(|group| group.candidates.iter())
+            .collect();
+        let two_k = candidates
+            .iter()
+            .find(|candidate| candidate.attrs.get("qn").map(String::as_str) == Some("25000"))
+            .expect("25000 候选应存在");
+        assert_eq!(two_k.name, "2K 原画（高帧率） · FLV · HEVC");
+        assert_eq!(
+            two_k.attrs.get("videoType").map(String::as_str),
+            Some("regular")
+        );
+        let regular_1080 = candidates
+            .iter()
+            .find(|candidate| candidate.attrs.get("qn").map(String::as_str) == Some("10000"))
+            .expect("10000 候选应存在");
+        assert_eq!(regular_1080.name, "原画 · FLV · H.264");
+        assert_eq!(
+            regular_1080.attrs.get("videoType").map(String::as_str),
+            Some("regular")
+        );
+    }
+
+    #[test]
+    fn high_probe_current_qn_without_address_is_not_grant_evidence() {
+        let base_fixture = serde_json::json!({
+            "live_status": 1,
+            "playurl_info": {"playurl": {
+                "g_qn_desc": [
+                    {
+                        "qn": 25000,
+                        "desc": "原画真彩",
+                        "media_base_desc": {"detail_desc": {"desc": "2K 原画", "tag": "高帧率"}}
+                    },
+                    {
+                        "qn": 10000,
+                        "desc": "原画",
+                        "media_base_desc": {"detail_desc": {"desc": "1080P 原画", "tag": ""}}
+                    }
+                ],
+                "stream": [{
+                    "protocol_name": "http_stream",
+                    "format": [{
+                        "format_name": "flv",
+                        "codec": [{
+                            "codec_name": "avc",
+                            "current_qn": 10000,
+                            "accept_qn": [25000, 10000],
+                            "base_url": "/live/10000.flv",
+                            "url_info": [{"host": "https://cdn1.example", "extra": ""}]
+                        }]
+                    }]
+                }]
+            }}
+        });
+        let high_fixture = serde_json::json!({
+            "live_status": 1,
+            "playurl_info": {"playurl": {
+                "g_qn_desc": [
+                    {"qn": 25000, "desc": "原画真彩"},
+                    {"qn": 10000, "desc": "原画"}
+                ],
+                "stream": [{
+                    "protocol_name": "http_stream",
+                    "format": [{
+                        "format_name": "flv",
+                        "codec": [{
+                            "codec_name": "hevc",
+                            "current_qn": 25000,
+                            "accept_qn": [25000, 10000],
+                            "base_url": "/live/25000-no-url.flv",
+                            "url_info": []
+                        }]
+                    }]
+                }]
+            }}
+        });
+        let (_, base) = playurl_from_value(base_fixture);
+        let (_, high) = playurl_from_value(high_fixture);
+        let plan = build_stream_plan(&base, &high, true, None, 1).unwrap();
+        let by_qn = |qn: u32| plan.qualities.iter().find(|q| q.qn == qn).unwrap();
+        assert_eq!(by_qn(25_000).label, "2K 原画（高帧率）");
+        assert!(
+            !by_qn(25_000).available,
+            "无可用地址的 current_qn 不能把实授上限抬到 25000"
+        );
+        assert_eq!(
+            by_qn(25_000).unavailable_reason.as_deref(),
+            Some("unavailable")
+        );
+        assert!(by_qn(10_000).available);
+        assert_eq!(by_qn(10_000).unavailable_reason, None);
+        assert!(plan.qualities.iter().all(|quality| matches!(
+            quality.unavailable_reason.as_deref(),
+            None | Some("unavailable")
+        )));
+    }
+
+    #[test]
+    fn failed_or_empty_high_probe_keeps_base_qualities_without_unverified_reason() {
+        let base_fixture = serde_json::json!({
+            "live_status": 1,
+            "playurl_info": {"playurl": {
+                "g_qn_desc": [
+                    {"qn": 30000, "desc": "杜比"},
+                    {"qn": 25000, "desc": "原画真彩"},
+                    {"qn": 10000, "desc": "原画"},
+                    {"qn": 400, "desc": "蓝光"},
+                    {"qn": 250, "desc": "超清"}
+                ],
+                "stream": [{
+                    "protocol_name": "http_stream",
+                    "format": [{
+                        "format_name": "flv",
+                        "codec": [{
+                            "codec_name": "avc",
+                            "current_qn": 250,
+                            "accept_qn": [30000, 25000, 10000, 400, 250],
+                            "base_url": "/live/250.flv",
+                            "url_info": [{"host": "https://cdn1.example", "extra": ""}]
+                        }]
+                    }]
+                }]
+            }}
+        });
+        let empty_high = serde_json::json!({
+            "live_status": 1,
+            "playurl_info": {"playurl": {"stream": [], "g_qn_desc": []}}
+        });
+        let (_, base) = playurl_from_value(base_fixture);
+        let (_, high) = playurl_from_value(empty_high);
+        let plan = build_stream_plan(&base, &high, true, None, 1)
+            .expect("高档探测为空时应安全退回基础响应");
+        let qns: Vec<u32> = plan.qualities.iter().map(|q| q.qn).collect();
+        assert_eq!(qns, vec![30_000, 25_000, 10_000, 400, 250]);
+        let by_qn = |qn: u32| plan.qualities.iter().find(|q| q.qn == qn).unwrap();
+        assert_eq!(by_qn(250).label, "超清");
+        assert!(by_qn(250).available);
+        for qn in [30_000, 25_000, 10_000, 400] {
+            assert!(!by_qn(qn).available);
+            assert_eq!(by_qn(qn).unavailable_reason, None, "探测失败不推断权限限制");
+        }
+        let candidate = plan
+            .groups
+            .iter()
+            .flat_map(|group| group.candidates.iter())
+            .find(|candidate| candidate.attrs.get("qn").map(String::as_str) == Some("250"))
+            .expect("基础响应普通档候选应保留");
+        assert_eq!(candidate.name, "超清 · FLV · H.264");
     }
 
     #[test]

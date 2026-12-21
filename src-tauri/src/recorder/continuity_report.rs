@@ -61,7 +61,9 @@ impl SourceSnapshot {
             .or_else(|| Some(active.format.as_str().to_owned()));
         Self {
             qn: active.qn,
-            quality: clean(active.recording.quality.split(" · ").next()),
+            quality: clean(Some(crate::db::quality_tier_key(Some(
+                &active.recording.quality,
+            )))),
             format,
             codec,
             line: normalize_line_key(&active.recording.line),
@@ -117,6 +119,23 @@ pub(super) fn classify_change(old: &SourceSnapshot, new: &SourceSnapshot) -> Cha
         }
     }
     ChangeReason::Unknown
+}
+
+/// 已有两端可信 qn 且相等时，平台仅改名/标签变化不能把报告里的质量展示名写成两端不同；
+/// 优先保留旧段录制时原名，避免同档换线/换编码/换封装被前端额外展示为画质变化。
+/// 不同 qn 即使同名也保持各自原记录与真实变化原因。
+fn aligned_quality_names(
+    old: Option<&SourceSnapshot>,
+    new: &SourceSnapshot,
+) -> (Option<String>, Option<String>) {
+    let old_quality = old.and_then(|snapshot| snapshot.quality.clone());
+    let new_quality = new.quality.clone();
+    if old.is_some_and(|snapshot| snapshot.qn > 0 && snapshot.qn == new.qn) {
+        let display = old_quality.or(new_quality);
+        (display.clone(), display)
+    } else {
+        (old_quality, new_quality)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -197,6 +216,8 @@ pub(super) fn take_media_recovery(active: &mut Active) -> Option<RecordingRecove
             )
         };
         let session_id = active.recording.session_id.clone();
+        let (from_quality, to_quality) =
+            aligned_quality_names(old_snapshot.as_ref(), &new_snapshot);
         Some(RecordingChange {
             group_id: group_id.clone(),
             change_key: format!(
@@ -206,8 +227,8 @@ pub(super) fn take_media_recovery(active: &mut Active) -> Option<RecordingRecove
             old_id: session_id.clone(),
             new_id: session_id,
             reason: ChangeReason::Line.as_str().to_string(),
-            from_quality: old_snapshot.as_ref().and_then(|snap| snap.quality.clone()),
-            to_quality: new_snapshot.quality,
+            from_quality,
+            to_quality,
             from_format: old_snapshot.as_ref().and_then(|snap| snap.format.clone()),
             to_format: new_snapshot.format,
             from_codec: old_snapshot.as_ref().and_then(|snap| snap.codec.clone()),
@@ -370,6 +391,7 @@ impl Recorder {
         };
         let old_snapshot = SourceSnapshot::from_active(previous);
         let reason = classify_change(&old_snapshot, new_snapshot);
+        let (from_quality, to_quality) = aligned_quality_names(Some(&old_snapshot), new_snapshot);
         let line_changed = old_snapshot
             .line
             .as_ref()
@@ -381,8 +403,8 @@ impl Recorder {
             old_id: old_id.to_string(),
             new_id: new_session_id.to_string(),
             reason: reason.as_str().to_string(),
-            from_quality: old_snapshot.quality,
-            to_quality: new_snapshot.quality.clone(),
+            from_quality,
+            to_quality,
             from_format: old_snapshot.format,
             to_format: new_snapshot.format.clone(),
             from_codec: old_snapshot.codec,
@@ -507,6 +529,107 @@ mod tests {
             ),
             ChangeReason::Format
         );
+        // 同 qn 仅改名/标签变化且换线时是线路变化，不能按显示文字误报换档。
+        assert_eq!(
+            classify_change(
+                &snap(10_000, "原画", "flv", Some("h264"), "线路A"),
+                &snap(10_000, "2K 原画（高帧率）", "flv", Some("h264"), "线路B")
+            ),
+            ChangeReason::Line
+        );
+    }
+
+    #[tokio::test]
+    async fn source_snapshot_strips_only_media_suffix_and_preserves_platform_tags() {
+        let mut active = test_active(
+            "r1",
+            "s1",
+            std::path::Path::new("x.flv"),
+            dummy_child(),
+            "标题",
+        );
+        active.qn = 25_000;
+        active.recording.quality = "2K 原画（高帧率 · HEVC） · FLV · H.264".into();
+        active.recording.codec = Some("h264".into());
+        active.recording.source_format = Some("flv".into());
+        active.recording.line = "线路A".into();
+        let snapshot = SourceSnapshot::from_active(&active);
+        assert_eq!(
+            snapshot.quality.as_deref(),
+            Some("2K 原画（高帧率 · HEVC）"),
+            "平台标签里的分隔符不能被当成媒体后缀截断"
+        );
+        stop_test_active(&mut active).await;
+    }
+
+    #[test]
+    fn aligned_quality_names_keep_same_qn_rename_consistent_and_real_changes() {
+        let old = snap(10_000, "1080P 原画", "flv", Some("h264"), "线路A");
+        let renamed_line = snap(10_000, "1080P 原画（高帧率）", "flv", Some("h264"), "线路B");
+        assert_eq!(classify_change(&old, &renamed_line), ChangeReason::Line);
+        let (from, to) = aligned_quality_names(Some(&old), &renamed_line);
+        assert_eq!(from.as_deref(), Some("1080P 原画"));
+        assert_eq!(to.as_deref(), Some("1080P 原画"));
+
+        let renamed_codec = snap(10_000, "2K 原画（高帧率）", "flv", Some("h265"), "线路A");
+        assert_eq!(classify_change(&old, &renamed_codec), ChangeReason::Codec);
+        let (from, to) = aligned_quality_names(Some(&old), &renamed_codec);
+        assert_eq!(
+            (from.as_deref(), to.as_deref()),
+            (Some("1080P 原画"), Some("1080P 原画"))
+        );
+
+        let renamed_format = snap(10_000, "2K 原画（高帧率）", "ts", Some("h264"), "线路A");
+        assert_eq!(classify_change(&old, &renamed_format), ChangeReason::Format);
+        let (from, to) = aligned_quality_names(Some(&old), &renamed_format);
+        assert_eq!(
+            (from.as_deref(), to.as_deref()),
+            (Some("1080P 原画"), Some("1080P 原画"))
+        );
+
+        // 不同可信 qn 即使显示名相同也必须保留真实换档原因与两端原记录。
+        let old_blue = snap(400, "蓝光", "flv", Some("h264"), "线路A");
+        let new_blue = snap(104_000, "蓝光", "flv", Some("h264"), "线路A");
+        assert_eq!(classify_change(&old_blue, &new_blue), ChangeReason::Quality);
+        let (from, to) = aligned_quality_names(Some(&old_blue), &new_blue);
+        assert_eq!(
+            (from.as_deref(), to.as_deref()),
+            (Some("蓝光"), Some("蓝光"))
+        );
+    }
+
+    #[tokio::test]
+    async fn same_session_line_change_aligns_same_qn_renamed_quality_name() {
+        let mut active = test_active(
+            "r1",
+            "s1",
+            std::path::Path::new("x.flv"),
+            dummy_child(),
+            "标题",
+        );
+        active.confirmed_media = true;
+        active.qn = 10_000;
+        active.recording.quality = "1080P 原画（高帧率）".into();
+        active.recording.codec = Some("h264".into());
+        active.recording.source_format = Some("flv".into());
+        active.recording.line = "线路B".into();
+        active.format = crate::platform::StreamFormat::Flv;
+        active.continuity.interruption_open = true;
+        active.continuity.event_start_line = Some("线路A".into());
+        active.continuity.event_start_snapshot = Some(SourceSnapshot::new(
+            10_000,
+            Some("1080P 原画"),
+            Some("flv"),
+            Some("h264"),
+            Some("线路A"),
+        ));
+        let recovery = super::take_media_recovery(&mut active).expect("应记录同会话换线");
+        assert!(recovery.line_changed);
+        let change = recovery.line_change.expect("应生成换线变化");
+        assert_eq!(change.reason, "line");
+        assert_eq!(change.from_quality.as_deref(), Some("1080P 原画"));
+        assert_eq!(change.to_quality.as_deref(), Some("1080P 原画"));
+        stop_test_active(&mut active).await;
     }
 
     #[tokio::test]

@@ -12,6 +12,7 @@ use omnirec_ipc::{
     BurnOptions, DouyinFollow, MediaFile, MediaItem, MediaKind, PlatformCount, QualitySegment,
     RecordSession, RemovedRoom, RoomRecord, SessionSummary, TaskRecord,
 };
+use rusqlite::functions::{Aggregate, Context, FunctionFlags};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
@@ -26,6 +27,8 @@ mod delivery_journal;
 #[cfg(test)]
 mod last_recording_tests;
 mod post_output;
+#[cfg(test)]
+mod quality_spec_tests;
 mod quality_trial;
 pub(crate) mod recording_report;
 mod source_delivery;
@@ -362,15 +365,11 @@ impl Db {
         tracing::debug!(path = %path.display(), "打开数据库");
         let conn = Connection::open(path).map_err(db_err)?;
         // 房间、任务和媒体库共用一个档位解析器，避免在每条分组 SQL 中展开多层后缀判断。
-        use rusqlite::functions::FunctionFlags;
-        conn.create_scalar_function(
-            "quality_tier",
-            1,
-            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-            |ctx| {
-                let quality = ctx.get::<Option<String>>(0)?;
-                Ok(quality_tier_key(quality.as_deref()).to_owned())
-            },
+        conn.create_aggregate_function(
+            "quality_specs_mixed",
+            6,
+            FunctionFlags::SQLITE_UTF8,
+            QualitySpecsMixedAgg,
         )
         .map_err(db_err)?;
         conn.pragma_update(None, "journal_mode", "WAL")
@@ -2266,7 +2265,6 @@ impl Db {
             .and_then(|value| (!value.trim().is_empty()).then_some(value));
         let (video_width, video_height) = read_dim_pair(row.get(26)?, row.get(27)?);
         let output_mixed_dimensions = row.get::<_, Option<i64>>(28)?.map(|value| value != 0);
-        let group_spec_mixed = row.get::<_, i64>(29)? != 0;
         let source_path: Option<String> = row.get(16)?;
         let source_deleted = row.get::<_, i64>(19)? != 0;
         let burn_path: Option<String> = row.get(21)?;
@@ -2286,7 +2284,7 @@ impl Db {
             video_width,
             video_height,
             output_mixed_dimensions,
-            group_spec_mixed,
+            group_spec_mixed: false,
             danmaku_count: row.get(10)?,
             danmaku_path: row.get(11)?,
             has_file: false,
@@ -2306,6 +2304,38 @@ impl Db {
             burn_error: row.get(23)?,
             has_burn: false,
         })
+    }
+
+    /// 一次查询汇总本页涉及的整组规格状态，避免每段重复反序列化同组历史。
+    fn fill_group_spec_mixed(conn: &Connection, items: &mut [MediaItem]) -> rusqlite::Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut group_ids: Vec<String> = items.iter().map(|item| item.group_id.clone()).collect();
+        group_ids.sort();
+        group_ids.dedup();
+        let placeholders = vec!["?"; group_ids.len()].join(",");
+        let sql = format!(
+            "SELECT COALESCE(group_id, id), quality_specs_mixed(
+                    started_at, ended_at, quality, quality_history, video_width, video_height)
+               FROM record_session
+              WHERE status <> 'absorbed'
+                AND COALESCE(group_id, id) IN ({placeholders})
+              GROUP BY COALESCE(group_id, id)"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(group_ids.iter()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
+        })?;
+        let mut mixed_by_group = HashMap::with_capacity(group_ids.len());
+        for row in rows {
+            let (group_id, mixed) = row?;
+            mixed_by_group.insert(group_id, mixed);
+        }
+        for item in items {
+            item.group_spec_mixed = mixed_by_group.get(&item.group_id).copied().unwrap_or(false);
+        }
+        Ok(())
     }
 
     /// 在释放 SQLite 全局锁后再做文件 stat，避免慢磁盘/外置盘阻塞其它库读写。
@@ -2355,14 +2385,7 @@ impl Db {
                             AND x.status <> 'absorbed'),
                         s.source_path, s.post_mode, s.post_state, s.source_deleted, s.post_error,
                         s.burn_path, s.burn_state, s.burn_error,
-                        s.reason, s.quality, s.video_width, s.video_height, s.output_mixed_dimensions,
-                        (SELECT COUNT(DISTINCT json_array(
-                            quality_tier(x.quality),
-                            CASE WHEN x.video_width > 0 AND x.video_height > 0 THEN x.video_width ELSE NULL END,
-                            CASE WHEN x.video_width > 0 AND x.video_height > 0 THEN x.video_height ELSE NULL END
-                        )) FROM record_session x
-                          WHERE COALESCE(x.group_id, x.id) = COALESCE(s.group_id, s.id)
-                            AND x.status <> 'absorbed') > 1
+                        s.reason, s.quality, s.video_width, s.video_height, s.output_mixed_dimensions
                    FROM record_session s
                    JOIN room r ON r.id = s.room_id{where_sql}
                   ORDER BY {}
@@ -2376,7 +2399,8 @@ impl Db {
                     Self::media_item_from_row,
                 )
                 .map_err(db_err)?;
-            let items = rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?;
+            let mut items = rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?;
+            Self::fill_group_spec_mixed(&conn, &mut items).map_err(db_err)?;
             (items, total)
         };
         Self::populate_media_presence(&mut items);
@@ -2398,14 +2422,7 @@ impl Db {
                             AND x.status <> 'absorbed'),
                         s.source_path, s.post_mode, s.post_state, s.source_deleted, s.post_error,
                         s.burn_path, s.burn_state, s.burn_error,
-                        s.reason, s.quality, s.video_width, s.video_height, s.output_mixed_dimensions,
-                        (SELECT COUNT(DISTINCT json_array(
-                            quality_tier(x.quality),
-                            CASE WHEN x.video_width > 0 AND x.video_height > 0 THEN x.video_width ELSE NULL END,
-                            CASE WHEN x.video_width > 0 AND x.video_height > 0 THEN x.video_height ELSE NULL END
-                        )) FROM record_session x
-                          WHERE COALESCE(x.group_id, x.id) = COALESCE(s.group_id, s.id)
-                            AND x.status <> 'absorbed') > 1
+                        s.reason, s.quality, s.video_width, s.video_height, s.output_mixed_dimensions
                    FROM record_session s
                    JOIN room r ON r.id = s.room_id
                   WHERE COALESCE(s.group_id, s.id) = ?1 AND s.status <> 'absorbed'
@@ -2414,7 +2431,9 @@ impl Db {
             let rows = stmt
                 .query_map([group_id], Self::media_item_from_row)
                 .map_err(db_err)?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?
+            let mut items = rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?;
+            Self::fill_group_spec_mixed(&conn, &mut items).map_err(db_err)?;
+            items
         };
         Self::populate_media_presence(&mut items);
         Ok(items)
@@ -5109,6 +5128,197 @@ pub(crate) fn quality_tier_key(quality: Option<&str>) -> &str {
     current
 }
 
+/// 按半开区间 `[started_at, ended_at)` 从整场画质变更史筛出当前片段相关条目。
+/// `ended_at` 为 None 表示仍在录制，保留起点之后的全部变更；时钟回拨等导致空集时按原逻辑回退全史。
+pub(crate) fn clip_quality_segments(
+    history: &[QualitySegment],
+    started_at: i64,
+    ended_at: Option<i64>,
+) -> Vec<&QualitySegment> {
+    if history.is_empty() {
+        return Vec::new();
+    }
+    let window_end = ended_at.map(|end| end.max(started_at));
+    let initial = history
+        .iter()
+        .filter(|seg| seg.at <= started_at)
+        .max_by_key(|seg| seg.at);
+    let mut relevant = Vec::new();
+    if let Some(seg) = initial {
+        relevant.push(seg);
+    }
+    for seg in history {
+        let in_window = seg.at > started_at && window_end.is_none_or(|end| seg.at < end);
+        if in_window {
+            relevant.push(seg);
+        }
+    }
+    if relevant.is_empty() {
+        relevant.extend(history.iter());
+    }
+    relevant
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QualitySpecIdentity {
+    qn: Option<u32>,
+    qn_conflict: bool,
+    tier: String,
+    video_width: Option<u32>,
+    video_height: Option<u32>,
+}
+
+/// 单片段的规格身份：有可信 qn 时优先 qn，同时保留展示档位供部分缺 qn 的组对照。
+pub(crate) fn clip_quality_identity(
+    started_at: i64,
+    ended_at: Option<i64>,
+    quality: Option<&str>,
+    history: &[QualitySegment],
+    video_width: Option<u32>,
+    video_height: Option<u32>,
+) -> QualitySpecIdentity {
+    let mut qns: Vec<u32> = clip_quality_segments(history, started_at, ended_at)
+        .into_iter()
+        .filter_map(|segment| {
+            (segment.qn > 0 && segment.qn != crate::settings::RECORD_QN_HIGHEST)
+                .then_some(segment.qn)
+        })
+        .collect();
+    qns.sort_unstable();
+    qns.dedup();
+    let (qn, qn_conflict) = match qns.as_slice() {
+        [] => (None, false),
+        [qn] => (Some(*qn), false),
+        _ => (None, true),
+    };
+    let (video_width, video_height) = match (video_width, video_height) {
+        (Some(width), Some(height)) if width > 0 && height > 0 => (Some(width), Some(height)),
+        _ => (None, None),
+    };
+    QualitySpecIdentity {
+        qn,
+        qn_conflict,
+        tier: quality_tier_key(quality).to_owned(),
+        video_width,
+        video_height,
+    }
+}
+
+/// 组内规格是否混合。全段可用 qn 时只比 qn 与实测尺寸；部分缺 qn 时缺省片段回退展示档位，
+/// 且其档位须与至少一个已带 qn 的片段一致，避免仅因历史格式不同误报。
+pub(crate) fn quality_specs_mixed(identities: &[QualitySpecIdentity]) -> bool {
+    let Some(first) = identities.first() else {
+        return false;
+    };
+    if identities.len() == 1 {
+        // 单文件内部发生档位变化也不等同于多段规格不一致，分辨率仍按该片段照常展示。
+        return false;
+    }
+    if identities.iter().any(|identity| identity.qn_conflict) {
+        return true;
+    }
+    if identities.iter().skip(1).any(|identity| {
+        identity.video_width != first.video_width || identity.video_height != first.video_height
+    }) {
+        return true;
+    }
+    let mut expected_qn = None;
+    for identity in identities {
+        let Some(qn) = identity.qn else {
+            continue;
+        };
+        match expected_qn {
+            Some(expected) if expected != qn => return true,
+            None => expected_qn = Some(qn),
+            _ => {}
+        }
+    }
+    if identities.iter().all(|identity| identity.qn.is_some()) {
+        return false;
+    }
+    let first_unknown = identities
+        .iter()
+        .find(|identity| identity.qn.is_none())
+        .expect("已确认存在缺少可信 qn 的片段");
+    if identities
+        .iter()
+        .filter(|identity| identity.qn.is_none())
+        .any(|identity| identity.tier != first_unknown.tier)
+    {
+        return true;
+    }
+    if expected_qn.is_some() {
+        return !identities
+            .iter()
+            .filter(|identity| identity.qn.is_some())
+            .any(|identity| identity.tier == first_unknown.tier);
+    }
+    false
+}
+
+struct QualitySpecsMixedAgg;
+
+#[cfg(test)]
+thread_local! {
+    static QUALITY_SPEC_AGG_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_quality_spec_agg_steps() {
+    QUALITY_SPEC_AGG_STEPS.with(|steps| steps.set(0));
+}
+
+#[cfg(test)]
+fn quality_spec_agg_steps() -> usize {
+    QUALITY_SPEC_AGG_STEPS.with(|steps| steps.get())
+}
+
+impl Aggregate<Vec<QualitySpecIdentity>, i64> for QualitySpecsMixedAgg {
+    fn init(&self, _ctx: &mut Context<'_>) -> rusqlite::Result<Vec<QualitySpecIdentity>> {
+        Ok(Vec::new())
+    }
+
+    fn step(
+        &self,
+        ctx: &mut Context<'_>,
+        acc: &mut Vec<QualitySpecIdentity>,
+    ) -> rusqlite::Result<()> {
+        #[cfg(test)]
+        QUALITY_SPEC_AGG_STEPS.with(|steps| steps.set(steps.get() + 1));
+        let started_at = ctx.get::<i64>(0)?;
+        let ended_at = ctx.get::<Option<i64>>(1)?;
+        let quality = ctx.get::<Option<String>>(2)?;
+        let raw_history = ctx.get::<Option<String>>(3)?;
+        let history: Vec<QualitySegment> = raw_history
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default();
+        let video_width = ctx
+            .get::<Option<i64>>(4)?
+            .and_then(|value| u32::try_from(value).ok());
+        let video_height = ctx
+            .get::<Option<i64>>(5)?
+            .and_then(|value| u32::try_from(value).ok());
+        acc.push(clip_quality_identity(
+            started_at,
+            ended_at,
+            quality.as_deref(),
+            &history,
+            video_width,
+            video_height,
+        ));
+        Ok(())
+    }
+
+    fn finalize(
+        &self,
+        _ctx: &mut Context<'_>,
+        acc: Option<Vec<QualitySpecIdentity>>,
+    ) -> rusqlite::Result<i64> {
+        Ok(i64::from(acc.as_deref().is_some_and(quality_specs_mixed)))
+    }
+}
+
 fn room_select_sql() -> &'static str {
     "SELECT
     room.id, room.platform, room.room_key, room.canonical_url, room.title, room.host_name,
@@ -5123,11 +5333,10 @@ fn room_select_sql() -> &'static str {
     CASE WHEN room.last_session_id IS NULL THEN NULL ELSE (
         SELECT CASE
             WHEN COUNT(*) = 0 THEN NULL
-            WHEN COUNT(DISTINCT json_array(
-                quality_tier(x.quality),
-                CASE WHEN x.video_width > 0 AND x.video_height > 0 THEN x.video_width ELSE NULL END,
-                CASE WHEN x.video_width > 0 AND x.video_height > 0 THEN x.video_height ELSE NULL END
-            )) > 1 THEN '1||'
+            WHEN quality_specs_mixed(
+                x.started_at, x.ended_at, x.quality, x.quality_history,
+                x.video_width, x.video_height
+            ) != 0 THEN '1||'
             ELSE '0|'
                  || COALESCE(CAST(MAX(CASE WHEN x.video_width > 0 AND x.video_height > 0 THEN x.video_width ELSE NULL END) AS TEXT), '')
                  || '|'

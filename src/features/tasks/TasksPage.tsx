@@ -40,7 +40,7 @@ import {
   type TaskView,
 } from "../../lib/ipc";
 import { useNotify } from "../../lib/notify";
-import { lineText, qualityText } from "../../lib/platformText";
+import { lineText, qualityPendingText, qualityText } from "../../lib/platformText";
 import { recordingCodecLabel, sourceFormatLabel } from "../../lib/codecSupport";
 import type { RecordingInfo } from "../../lib/bindings/RecordingInfo";
 import { formatCountdown, useSecondsLeft } from "../../lib/countdown";
@@ -269,11 +269,11 @@ function recordingPhaseLabel(t: TFunction, recording: RecordingInfo): string {
   });
 }
 
-function recordingQualityName(t: TFunction, recording: RecordingInfo, target: boolean): string {
+function recordingQualityName(recording: RecordingInfo, target: boolean): string {
   const raw = target ? recording.targetQuality : recording.quality;
   const cleaned = stripQualityMediaSuffix(raw);
   const label = usableQualityName(cleaned);
-  return (label ? qualityText(label) || label : "") || t("monitor.pendingValue");
+  return (label ? qualityText(label) || label : "") || qualityPendingText();
 }
 
 function taskRestoreCopy(t: TFunction, recording: RecordingInfo | null | undefined) {
@@ -282,8 +282,8 @@ function taskRestoreCopy(t: TFunction, recording: RecordingInfo | null | undefin
   return formatRestore(
     info,
     {
-      target: recordingQualityName(t, recording, true),
-      actual: recordingQualityName(t, recording, false),
+      target: recordingQualityName(recording, true),
+      actual: recordingQualityName(recording, false),
       line: formatActualLineLabel(recording.line, t, lineText),
     },
     (key, params) => (params ? t(key, params) : t(key)),
@@ -1196,7 +1196,7 @@ function DetailDrawer({
                   <div className={cx("flex items-start gap-3 px-3 py-2", runSpecLabel && "border-t border-line")}>
                     <span className="w-[96px] shrink-0 text-meta text-faint">{t("tasks.detailTargetQuality")}</span>
                     <span className="min-w-0 flex-1 break-words text-right text-caption text-ink-soft">
-                      {recordingQualityName(t, recording, true)}
+                      {recordingQualityName(recording, true)}
                     </span>
                   </div>
                   <div className="flex items-start gap-3 border-t border-line px-3 py-2">

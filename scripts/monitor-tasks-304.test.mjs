@@ -524,7 +524,7 @@ test("304 MonitorPage and TasksPage reuse shared report/spec components and keep
   assert.match(monitor, /report: rowReport \?\? null/);
   assert.doesNotMatch(monitor, /view\.recording\?\.quality \|\| room\.lastSessionQuality/);
   assert.doesNotMatch(monitor, /recording\?\.quality \|\| room\.lastSessionQuality/);
-  assert.match(monitor, /activeTargetQuality !== actualQuality/);
+  assert.doesNotMatch(monitor, /activeTargetQuality !== actualQuality/);
 
   assert.match(tasks, /useRecordingReports\(/);
   assert.match(tasks, /<RecordingReportNotice/);
@@ -882,7 +882,7 @@ test("304 actual line labels redact internal codes, strip format suffixes, and n
   assert.doesNotMatch(monitor, /lineText\((?:view\.)?recording\?\.line\) \|\| t\("monitor\.lineAuto"\)/);
   assert.match(monitor, /stripQualityMediaSuffix\(view\.recording\.quality\)/);
   assert.match(monitor, /stripQualityMediaSuffix\(recording\?\.quality\)/);
-  assert.match(monitor, /activeTargetQuality !== actualQuality/);
+  assert.doesNotMatch(monitor, /activeTargetQuality !== actualQuality/);
 
   assert.match(tasks, /formatActualLineLabel\(recording\.line, t, lineText\)/);
   assert.doesNotMatch(tasks, /lineText\(recording\.line\) \|\| t\("monitor\.lineAuto"\)/);

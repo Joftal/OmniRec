@@ -15,7 +15,7 @@ import { activateFocusTrap } from "../../lib/focusTrap";
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
-import Player from "../watch/Player";
+import Player, { type PlayerStats } from "../watch/Player";
 import DanmakuCanvas from "../watch/DanmakuCanvas";
 import WindowControls from "../../components/WindowControls";
 import { Button, Segmented, Switch, cx } from "../../components/ui/Controls";
@@ -89,6 +89,12 @@ import {
   type AutoNextNotice,
   type AutoNextSwitchContext,
 } from "./sameGroupAutoNext";
+import {
+  replayPlaybackInfoRows,
+  replayPlaybackSourceKey,
+  replayPlaybackSourceMatches,
+  type ReplayPlaybackInfoRowKey,
+} from "./replayPlaybackInfo";
 
 const PAGE_SIZE = 60;
 const VOLUME_KEY = "omnirec.mediaVolume";
@@ -115,6 +121,12 @@ const VARIANT_LABEL: Record<PlaybackVariant, string> = {
   main: "media.mainFile",
   source: "media.sourceFile",
   burn: "media.burnVariant",
+};
+
+const PLAYBACK_INFO_LABEL: Record<ReplayPlaybackInfoRowKey, string> = {
+  resolution: "watch.playback.resolution",
+  bitrate: "watch.playback.bitrate",
+  dropped: "watch.playback.dropped",
 };
 
 type SortKey = "recent" | "duration" | "size";
@@ -238,6 +250,14 @@ function IconChevron({ direction }: { direction: "left" | "right" }) {
       className={direction === "right" ? "rotate-180" : undefined}
     >
       <path d="M8.4 3 4.4 7l4 4" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+function IconChevronDown() {
+  return (
+    <svg width="12" height="12" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden>
+      <path d="m3 5.2 4 4 4-4" strokeLinecap="round" strokeLinejoin="round" />
     </svg>
   );
 }
@@ -669,6 +689,12 @@ export default function RoomRecordingsPage({
   const playRequestsRef = useRef(new Set<Promise<Playback>>());
   // 剧院右侧详情面板：默认收起，把画面留给视频；顶栏的「详情」随时拉出。
   const [infoOpen, setInfoOpen] = useState(false);
+  // 概览里的「播放信息」默认收起；展开后才按需订阅播放器每秒统计。
+  const [playbackInfoOpen, setPlaybackInfoOpen] = useState(false);
+  const [playbackStats, setPlaybackStats] = useState<{
+    sourceKey: string;
+    stats: PlayerStats;
+  } | null>(null);
   const [confirmGroupDelete, setConfirmGroupDelete] = useState(false);
   const [volume, setVolume] = useState(loadVolume);
   const [playbackRate, setPlaybackRate] = useState(1);
@@ -698,6 +724,10 @@ export default function RoomRecordingsPage({
   const loadSeq = useRef(0);
   const playingRef = useRef(playing);
   playingRef.current = playing;
+  const playingSource = playing
+    ? { playbackId: playing.playbackId, url: playing.playback.url }
+    : null;
+  const playingSourceKey = replayPlaybackSourceKey(playingSource);
   const theaterRef = useRef<HTMLDivElement | null>(null);
   // 剧院是自定义覆盖层，不是 Radix Dialog；记录打开前的触发按钮，关闭后还焦点。
   const playTriggerRef = useRef<HTMLElement | null>(null);
@@ -762,12 +792,38 @@ export default function RoomRecordingsPage({
     }
   }, []);
 
+  // 只接受当前媒体源（片段/版本/滑窗流）的统计；旧 Player 的迟到回调按源标识丢弃。
+  const handlePlaybackStats = useCallback((sourceKey: string, next: PlayerStats | null) => {
+    if (!mountedRef.current) return;
+    const current = playingRef.current;
+    const currentSource = current
+      ? { playbackId: current.playbackId, url: current.playback.url }
+      : null;
+    if (!replayPlaybackSourceMatches(currentSource, sourceKey)) return;
+    setPlaybackStats(next ? { sourceKey, stats: next } : null);
+  }, []);
+
   // 新播放会话开始时清掉上一次的完成资格与自动切段提示。
   useEffect(() => {
     finishedWatchRef.current = null;
     autoNextGateRef.current?.invalidate();
     setAutoNextNotice(null);
   }, [playing?.playbackId]);
+
+  // 换段、换版本或换流窗口后立即清空旧统计；旧回调晚到也不能污染新源。
+  useEffect(() => {
+    setPlaybackStats(null);
+  }, [playing?.playbackId, playing?.playback.url]);
+
+  // 详情面板关闭时一并收起播放信息；未展开/已收起时不保留或订阅每秒统计。
+  useEffect(() => {
+    if (!infoOpen) setPlaybackInfoOpen(false);
+  }, [infoOpen]);
+
+  useEffect(() => {
+    if (infoOpen && playbackInfoOpen) return;
+    setPlaybackStats((prev) => (prev === null ? prev : null));
+  }, [infoOpen, playbackInfoOpen]);
 
   // 关闭连播立即废弃在途请求；重新打开不追溯已经播完的段。
   useEffect(() => {
@@ -1336,23 +1392,12 @@ export default function RoomRecordingsPage({
   const playingHeaderSpecLabel = burnedVariant
     ? t("media.originalSpecInline", { spec: playingSpecLabel })
     : playingSpecLabel;
-  const playingPlayerSpec = playing
-    ? burnedVariant
-      ? // 烧录派生文件可能已缩放到更低分辨率，不冒充源录制档位或混分辨率标记。
-        { mediaKind: "merge" as const, outputMixedDimensions: null }
-      : playing.item.mediaKind === "merge"
-        ? {
-            mediaKind: "merge" as const,
-            outputMixedDimensions:
-              typeof playing.item.outputMixedDimensions === "boolean"
-                ? playing.item.outputMixedDimensions
-                : null,
-          }
-        : {
-            mediaKind: "recording" as const,
-            quality: playing.item.quality ?? null,
-          }
-    : undefined;
+  // 播放信息只展示当前媒体源已确认的统计；换段/换版本/换流后旧快照不再匹配。
+  const displayedPlaybackStats =
+    playbackInfoOpen && playbackStats && playbackStats.sourceKey === playingSourceKey
+      ? playbackStats.stats
+      : null;
+  const playbackInfoRows = replayPlaybackInfoRows(displayedPlaybackStats);
   const playingDurationMs = playing
     ? playing.playback.durationMs > 0
       ? playing.playback.durationMs
@@ -3073,11 +3118,15 @@ export default function RoomRecordingsPage({
                       key={playing.playbackId}
                       playbackId={playing.playbackId}
                       watchedPrefixMs={playing.skipNotice?.skippedMs}
-                      mediaSpec={playingPlayerSpec}
                       volume={volume}
                       onVolumeChange={changeVolume}
                       playbackRate={playbackRate}
                       onPlaybackRateChange={setPlaybackRate}
+                      onStatsChange={
+                        infoOpen && playbackInfoOpen && playingSourceKey
+                          ? (next) => handlePlaybackStats(playingSourceKey, next)
+                          : undefined
+                      }
                       onFatal={(detail) => notify.error(detail, t("media.playFailed"))}
                       durationMs={playingDurationMs}
                       startMs={playing.playback.startMs}
@@ -3167,6 +3216,45 @@ export default function RoomRecordingsPage({
                           />
                         ) : null}
                       </dl>
+                      <div className="mt-3 border-t border-white/10 pt-2.5">
+                        <button
+                          type="button"
+                          aria-expanded={playbackInfoOpen}
+                          onClick={() => setPlaybackInfoOpen((value) => !value)}
+                          className="focus-ring flex h-7 w-full items-center justify-between rounded-ctl text-caption text-white/60 transition-colors hover:text-white"
+                        >
+                          <span>{t("watch.playback.info")}</span>
+                          <span
+                            aria-hidden
+                            className={cx(
+                              "inline-flex transition-transform duration-150",
+                              playbackInfoOpen && "rotate-180",
+                            )}
+                          >
+                            <IconChevronDown />
+                          </span>
+                        </button>
+                        {playbackInfoOpen ? (
+                          <div className="mt-1.5">
+                            {playbackInfoRows.length > 0 ? (
+                              <dl className="space-y-1.5">
+                                {playbackInfoRows.map((row) => (
+                                  <DetailRow
+                                    key={row.key}
+                                    label={t(PLAYBACK_INFO_LABEL[row.key])}
+                                    value={row.value}
+                                    mono
+                                  />
+                                ))}
+                              </dl>
+                            ) : (
+                              <p className="text-caption text-white/40">
+                                {t("mediaSpec.resolutionPending")}
+                              </p>
+                            )}
+                          </div>
+                        ) : null}
+                      </div>
                     </section>
 
                     {theaterClipCount > 1 || theaterReport ? (

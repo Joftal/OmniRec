@@ -473,20 +473,10 @@ impl PlatformAdapter for DouyuAdapter {
             lines.insert(0, (data.rtmp_cdn.clone(), label("", &data.rtmp_cdn)));
         }
 
-        // 平台返回的 rate 才是当前账号真正拿到的档位；未登录请求原画时
-        // 斗鱼会把 rate 降成 4（蓝光 4M），但 multirates 仍列出原画。
-        // 用实际档位限制可选画质，避免 UI 让用户选一个会静默降级的档位。
-        //
-        // 登录态不能按本次响应的 rate 限制：用户从原画切到蓝光后再拉流，
-        // 平台返回的 rate 就是 4，若据此封顶会把原画永久标成不可用，
-        // 反而把用户锁在低画质。登录态只信任账号能力表。
-        let authed = crate::credential::is_ok("douyu");
-        let capped = anonymous_cap_with_multirates(authed, rate, data.rate, &data.multirates);
-        let mut best_cap_bit = if capped {
-            rate_effective_bit_with(data.rate, &data.multirates)
-        } else {
-            0
-        };
+        // 每条线路实际返回的 rate 决定本轮真实授予。短期的权限上限证据由 broker
+        // 按房间场次、权限代次与出口合并，并在计划返回（含缓存命中）时统一应用；
+        // 这里保留平台原始的 multirates 清单，不把单次响应固化成菜单状态。
+        let line_total = lines.len();
         let mut groups: Vec<StreamGroup> = Vec::new();
         for (cdn, line_name) in lines {
             let payload = if cdn == data.rtmp_cdn {
@@ -527,28 +517,9 @@ impl PlatformAdapter for DouyuAdapter {
             let Some(url) = join_url(&payload.rtmp_url, &payload.rtmp_live) else {
                 continue;
             };
-            if capped {
-                let payload_bit = payload
-                    .multirates
-                    .iter()
-                    .find(|item| item.rate == payload.rate)
-                    .map(|item| item.bit)
-                    .unwrap_or(0);
-                best_cap_bit = best_cap_bit.max(effective_rate_bit(payload.rate, payload_bit));
-            }
-            let rate_name = payload
-                .multirates
-                .iter()
-                .find(|item| item.rate == payload.rate)
-                .map(|item| item.name.clone())
-                .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| format!("rate{}", payload.rate));
-            let bit = payload
-                .multirates
-                .iter()
-                .find(|item| item.rate == payload.rate)
-                .map(|item| item.bit)
-                .unwrap_or(0);
+            let rate_name =
+                candidate_rate_name(&payload.multirates, &data.multirates, payload.rate);
+            let bit = candidate_rate_bit(&payload.multirates, &data.multirates, payload.rate);
 
             let headers = candidate_headers(&referer, &did);
             let target_rate = select_multirate_for_qn(&data.multirates, qn, recording)
@@ -577,6 +548,7 @@ impl PlatformAdapter for DouyuAdapter {
             attrs.insert("cdn".to_string(), actual_cdn.clone());
             attrs.insert("bit".to_string(), bit.to_string());
             attrs.insert("label".to_string(), rate_name.clone());
+            attrs.insert("lineTotal".to_string(), line_total.to_string());
             attrs.insert(
                 "bitrateKbps".to_string(),
                 effective_rate_bit(payload.rate, bit).to_string(),
@@ -584,7 +556,7 @@ impl PlatformAdapter for DouyuAdapter {
 
             let candidate = StreamCandidate {
                 id: format!("{}-{}-{}", payload.rate, actual_cdn, "flv"),
-                name: format!("{rate_name} · FLV"),
+                name: format!("{rate_name} · FLV · H.264"),
                 weight: rate_rank_key(payload.rate, bit).0 as f64,
                 format: StreamFormat::Flv,
                 codec: Some(Codec::H264),
@@ -608,7 +580,7 @@ impl PlatformAdapter for DouyuAdapter {
             return Err(PlatformError::Parse("斗鱼没有可用线路".into()));
         }
 
-        let qualities = quality_infos_from_multirates(&data.multirates, capped, best_cap_bit);
+        let qualities = quality_infos_from_multirates(&data.multirates);
         Ok(StreamPlan { groups, qualities })
     }
 }
@@ -758,20 +730,6 @@ fn known_rate_priority(rate: i64) -> u8 {
     }
 }
 
-/// 没有真实码率时用于匿名封顶比较的安全档位：未知 rate 不得高于蓝光 8M/4M。
-fn rate_safe_rank(rate: i64) -> u32 {
-    match rate {
-        0 => 10_000,
-        8 => 800,
-        4 => 400,
-        3 => 300,
-        2 => 200,
-        1 => 100,
-        value if value > 0 => 10,
-        _ => 0,
-    }
-}
-
 fn effective_rate_bit(rate: i64, bit: i64) -> i64 {
     if bit > 0 {
         return bit;
@@ -792,82 +750,292 @@ fn rate_rank_key(rate: i64, bit: i64) -> (i64, u8) {
     (effective_rate_bit(rate, bit), known_rate_priority(rate))
 }
 
-fn multirate_bit(multirates: &[MultiRate], rate: i64) -> i64 {
+/// 斗鱼短期权限证据只比较明确档位；原画恒为最高档，其他按有效码率与已知顺序比较。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct DouyuTierRank(i64, u8);
+
+fn evidence_tier_rank(rate: i64, bit: i64) -> DouyuTierRank {
+    if rate == 0 {
+        return DouyuTierRank(i64::MAX, u8::MAX);
+    }
+    let (bit, priority) = rate_rank_key(rate, bit);
+    DouyuTierRank(bit, priority)
+}
+
+/// 同一房间、场次、权限状态与出口下观察到的短期上限。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DouyuQualityEvidence {
+    cap: DouyuTierRank,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DouyuPlanObservation {
+    requested: DouyuTierRank,
+    granted: DouyuTierRank,
+    returned_lines: usize,
+    total_lines: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DouyuEvidenceDecision {
+    Keep,
+    Update(DouyuQualityEvidence),
+    Clear,
+}
+
+/// 从计划里的实际线路候选提取本轮请求与授予档位；只认已返回地址的线路。
+pub(crate) fn plan_observation(qn: u32, plan: &StreamPlan) -> Option<DouyuPlanObservation> {
+    let requested = requested_tier_rank(qn, &plan.qualities)?;
+    let mut granted: Option<DouyuTierRank> = None;
+    let mut returned_lines = 0usize;
+    let mut declared_total = 0usize;
+    for group in &plan.groups {
+        let mut line_rank: Option<DouyuTierRank> = None;
+        for candidate in &group.candidates {
+            if let Some(total) = candidate
+                .attrs
+                .get("lineTotal")
+                .and_then(|value| value.parse::<usize>().ok())
+            {
+                declared_total = declared_total.max(total);
+            }
+            // 空地址候选不是本轮实际可授予线路，不能参与上限判断。
+            if !candidate
+                .url
+                .as_deref()
+                .is_some_and(|url| !url.trim().is_empty())
+            {
+                continue;
+            }
+            let Some(rate) = candidate
+                .attrs
+                .get("rate")
+                .and_then(|value| value.parse::<i64>().ok())
+            else {
+                continue;
+            };
+            let bit = candidate
+                .attrs
+                .get("bit")
+                .and_then(|value| value.parse::<i64>().ok())
+                .unwrap_or(0);
+            let rank = evidence_tier_rank(rate, bit);
+            line_rank = Some(line_rank.map_or(rank, |current| current.max(rank)));
+        }
+        if let Some(rank) = line_rank {
+            returned_lines += 1;
+            granted = Some(granted.map_or(rank, |current| current.max(rank)));
+        }
+    }
+    let granted = granted?;
+    Some(DouyuPlanObservation {
+        requested,
+        granted,
+        returned_lines,
+        total_lines: declared_total.max(returned_lines),
+    })
+}
+
+fn requested_tier_rank(qn: u32, qualities: &[QualityInfo]) -> Option<DouyuTierRank> {
+    let rate = rate_for_qn(qn);
+    if !matches!(qn, 0 | 10_000 | 40_000) && rate == 0 && !(1_000..=9_999).contains(&qn) {
+        return None;
+    }
+    let target_qn = qn_for_rate(rate);
+    if let Some(quality) = qualities.iter().find(|quality| quality.qn == target_qn) {
+        let bit = quality.rank_kbps.map(i64::from).unwrap_or(0);
+        return Some(evidence_tier_rank(rate, bit));
+    }
+    matches!(rate, 0 | 1 | 2 | 3 | 4 | 8).then(|| evidence_tier_rank(rate, 0))
+}
+
+/// 低档成功只保留原上限；只有新鲜的高档成功才提高/解除限制。
+pub(crate) fn update_quality_evidence(
+    existing: Option<&DouyuQualityEvidence>,
+    observation: &DouyuPlanObservation,
+) -> DouyuEvidenceDecision {
+    if observation.requested > observation.granted {
+        // 单条线路回退或部分线路未返回地址，不能证明全线路受限；但实际授予若
+        // 已高于旧上限，仍是可立即采信的高档成功证据。
+        if observation.returned_lines < 2 || observation.returned_lines != observation.total_lines {
+            let Some(old) = existing else {
+                return DouyuEvidenceDecision::Keep;
+            };
+            return if observation.granted > old.cap {
+                if observation.granted >= evidence_tier_rank(0, 0) {
+                    DouyuEvidenceDecision::Clear
+                } else {
+                    DouyuEvidenceDecision::Update(DouyuQualityEvidence {
+                        cap: observation.granted,
+                    })
+                }
+            } else {
+                DouyuEvidenceDecision::Keep
+            };
+        }
+        return DouyuEvidenceDecision::Update(DouyuQualityEvidence {
+            cap: observation.granted,
+        });
+    }
+    let Some(old) = existing else {
+        return DouyuEvidenceDecision::Keep;
+    };
+    if observation.granted > old.cap {
+        if observation.granted >= evidence_tier_rank(0, 0) {
+            return DouyuEvidenceDecision::Clear;
+        }
+        return DouyuEvidenceDecision::Update(DouyuQualityEvidence {
+            cap: observation.granted,
+        });
+    }
+    DouyuEvidenceDecision::Keep
+}
+
+/// 菜单可用性始终由当前证据重算；证据过期或清除后恢复平台清单原状。
+pub(crate) fn apply_quality_evidence(
+    qualities: &mut [QualityInfo],
+    evidence: Option<&DouyuQualityEvidence>,
+) {
+    for quality in qualities {
+        let rank = evidence_tier_rank(
+            rate_for_qn(quality.qn),
+            quality.rank_kbps.map(i64::from).unwrap_or(0),
+        );
+        let available = evidence.is_none_or(|evidence| rank <= evidence.cap);
+        quality.available = available;
+        quality.unavailable_reason = if available {
+            None
+        } else {
+            Some("unavailable".to_string())
+        };
+    }
+}
+
+/// 去掉括号标签和分辨率/帧率尾缀，保留「蓝光4M」等码率关键字。
+fn short_quality_label(label: &str) -> String {
+    let mut text = label.trim();
+    loop {
+        let candidate = text
+            .strip_suffix('）')
+            .and_then(|rest| rest.rfind('（').map(|index| &rest[..index]))
+            .or_else(|| {
+                text.strip_suffix(')')
+                    .and_then(|rest| rest.rfind('(').map(|index| &rest[..index]))
+            });
+        match candidate.map(str::trim_end) {
+            Some(prefix) if !prefix.is_empty() => text = prefix,
+            _ => break,
+        }
+    }
+    let trimmed = text.trim_end();
+    for suffix in ["帧", "fps", "FPS"] {
+        if let Some(before) = trimmed.strip_suffix(suffix) {
+            let before = before.trim_end();
+            let bare = before.trim_end_matches(|ch: char| ch.is_ascii_digit());
+            if bare.len() < before.len() && !bare.trim().is_empty() {
+                return bare.trim_end().to_string();
+            }
+        }
+    }
+    let token_start = trimmed
+        .char_indices()
+        .rev()
+        .take_while(|(_, ch)| ch.is_ascii_alphanumeric() || *ch == '.')
+        .last()
+        .map(|(index, _)| index)
+        .unwrap_or(trimmed.len());
+    let token = &trimmed[token_start..];
+    if token.len() >= 2
+        && token.chars().next().is_some_and(|ch| ch.is_ascii_digit())
+        && token.chars().any(|ch| matches!(ch, 'k' | 'K' | 'p' | 'P'))
+        && token
+            .chars()
+            .all(|ch| ch.is_ascii_digit() || matches!(ch, 'k' | 'K' | 'p' | 'P' | '.'))
+    {
+        let prefix = trimmed[..token_start].trim_end();
+        if !prefix.is_empty() {
+            return prefix.to_string();
+        }
+    }
+    let trimmed = trimmed.trim();
+    if trimmed.is_empty() {
+        label.trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+const UNKNOWN_QUALITY_LABEL: &str = "画质待确认";
+
+fn multirate_name(multirates: &[MultiRate], rate: i64) -> Option<&str> {
     multirates
+        .iter()
+        .filter(|item| item.rate == rate)
+        .find_map(|item| {
+            let name = item.name.trim();
+            (!name.is_empty()).then_some(name)
+        })
+}
+
+/// 候选优先使用该线路自身 multirates 名称；缺失时回看同场响应清单的同一 rate，
+/// 仍缺失则给中性文案，不把内部 rate 编号直接显示给用户。
+fn candidate_rate_name(own: &[MultiRate], shared: &[MultiRate], rate: i64) -> String {
+    multirate_name(own, rate)
+        .or_else(|| multirate_name(shared, rate))
+        .unwrap_or(UNKNOWN_QUALITY_LABEL)
+        .to_string()
+}
+
+fn candidate_rate_bit(own: &[MultiRate], shared: &[MultiRate], rate: i64) -> i64 {
+    if let Some(item) = own.iter().find(|item| item.rate == rate) {
+        return item.bit;
+    }
+    shared
         .iter()
         .find(|item| item.rate == rate)
         .map(|item| item.bit)
         .unwrap_or(0)
 }
 
-fn rate_effective_bit_with(rate: i64, multirates: &[MultiRate]) -> i64 {
-    effective_rate_bit(rate, multirate_bit(multirates, rate))
+fn quality_hint(label: &str, bit_kbps: Option<u32>) -> Option<String> {
+    let lower = label.to_ascii_lowercase();
+    let mut parts = Vec::new();
+    if !lower.contains("h.264") && !lower.contains("h264") && !lower.contains("avc") {
+        parts.push("H.264".to_string());
+    }
+    if let Some(bit) = bit_kbps {
+        let bitrate = format!("{bit} kbps");
+        if !lower.contains(&bitrate) {
+            parts.push(bitrate);
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
-/// 实际返回的档位低于请求档位时判定匿名封顶；未知 rate 按安全档位比较。
-fn anonymous_cap(authed: bool, requested: i64, received: i64) -> bool {
-    !authed && (requested == 0 || rate_safe_rank(received) < rate_safe_rank(requested))
-}
-
-/// 优先用 multirates 里的真实码率比较请求/实际档位，避免未知 rate 的 1005 qn 被误判成高于蓝光。
-fn anonymous_cap_with_multirates(
-    authed: bool,
-    requested: i64,
-    received: i64,
-    multirates: &[MultiRate],
-) -> bool {
-    if authed {
-        return false;
-    }
-    if requested == 0 {
-        return true;
-    }
-    if requested == received {
-        return false;
-    }
-    let requested_bit = rate_effective_bit_with(requested, multirates);
-    let received_bit = rate_effective_bit_with(received, multirates);
-    if requested_bit > 0 && received_bit > 0 && requested_bit != received_bit {
-        return received_bit < requested_bit;
-    }
-    anonymous_cap(authed, requested, received)
-}
-
-fn quality_item_available(capped: bool, rate: i64, bit: i64, cap_bit: i64) -> bool {
-    !capped || effective_rate_bit(rate, bit) <= cap_bit
-}
-
-/// 从 multirates 构造画质菜单：原画恒置顶，其余按真实码率降序；封顶按真实码率判断。
-fn quality_infos_from_multirates(
-    multirates: &[MultiRate],
-    capped: bool,
-    cap_bit: i64,
-) -> Vec<QualityInfo> {
+/// 从 multirates 构造原始画质菜单：原画恒置顶，其余按真实码率降序。
+/// 可用性由 broker 合并短期证据后重算，避免把单次响应固化进缓存计划。
+fn quality_infos_from_multirates(multirates: &[MultiRate]) -> Vec<QualityInfo> {
     let mut quality_map: BTreeMap<u32, (i64, QualityInfo)> = BTreeMap::new();
     for item in multirates {
         let qn = qn_for_rate(item.rate);
         if qn == 0 {
             continue;
         }
-        let label = if item.name.is_empty() {
-            format!("rate{}", item.rate)
-        } else {
-            item.name.clone()
+        let label = match multirate_name(multirates, item.rate) {
+            Some(name) => name.to_string(),
+            None => UNKNOWN_QUALITY_LABEL.to_string(),
         };
-        let available = quality_item_available(capped, item.rate, item.bit, cap_bit);
-        // 不可用时不再展示码率，交给前端统一显示「当前不可用」；
-        // 否则用户只会看到「20176 kbps」而不知道这一档拿不到。
-        let hint = if available {
-            (item.bit > 0).then(|| format!("{} kbps", item.bit))
-        } else {
-            None
-        };
+        let rank_kbps = u32::try_from(item.bit).ok().filter(|bit| *bit > 0);
         let info = QualityInfo {
             qn,
+            short_label: Some(short_quality_label(&label)),
+            hint: quality_hint(&label, rank_kbps),
             label,
-            hint,
-            available,
+            available: true,
             codec: Some("h264".into()),
+            codecs: vec!["h264".into()],
+            unavailable_reason: None,
+            rank_kbps,
         };
         match quality_map.get(&qn) {
             Some((bit, _)) if *bit >= item.bit => {}
@@ -952,13 +1120,6 @@ fn select_multirate_for_qn(
             .filter(|item| rate_rank_key(item.rate, item.bit) > target_key)
             .min_by_key(|item| rate_rank_key(item.rate, item.bit))
     })
-}
-
-/// 画质是否真的可选：平台实际返回的档位才是上限。
-/// `best_qn == 0` 表示平台没有给出可判定档位，此时不要误伤全部画质。
-#[cfg(test)]
-fn quality_available(qn: u32, best_qn: u32) -> bool {
-    best_qn == 0 || qn <= best_qn
 }
 
 fn map_play_error(code: i64, message: &str) -> PlatformError {
@@ -1294,11 +1455,51 @@ mod tests {
         );
     }
 
-    #[test]
-    fn multirate_display_keeps_unknown_low_rate_below_bluray_and_caps_by_bit() {
-        let multirates = vec![
+    fn test_plan(
+        multirates: &[MultiRate],
+        line_rates: &[(i64, i64)],
+        total_lines: usize,
+    ) -> StreamPlan {
+        let qualities = quality_infos_from_multirates(multirates);
+        let groups = line_rates
+            .iter()
+            .enumerate()
+            .map(|(index, (rate, bit))| {
+                let mut attrs = BTreeMap::new();
+                attrs.insert("rate".to_string(), rate.to_string());
+                attrs.insert("bit".to_string(), bit.to_string());
+                attrs.insert(
+                    "lineTotal".to_string(),
+                    total_lines.max(line_rates.len()).to_string(),
+                );
+                attrs.insert("qn".to_string(), qn_for_rate(*rate).to_string());
+                StreamGroup {
+                    name: format!("line{}", index + 1),
+                    priority: index as u32,
+                    candidates: vec![StreamCandidate {
+                        id: format!("{rate}-{index}"),
+                        name: "测试候选".into(),
+                        weight: *rate as f64,
+                        format: StreamFormat::Flv,
+                        codec: Some(Codec::H264),
+                        width: None,
+                        height: None,
+                        fps: None,
+                        bitrate_kbps: (*bit > 0).then_some(*bit as u32),
+                        url: Some(format!("https://cdn.example/{index}.flv")),
+                        headers: BTreeMap::new(),
+                        attrs,
+                    }],
+                }
+            })
+            .collect();
+        StreamPlan { groups, qualities }
+    }
+
+    fn sample_multirates() -> Vec<MultiRate> {
+        vec![
             MultiRate {
-                name: "原画".into(),
+                name: "原画2K60".into(),
                 rate: 0,
                 bit: 0,
             },
@@ -1313,69 +1514,188 @@ mod tests {
                 bit: 4000,
             },
             MultiRate {
+                name: "超清".into(),
+                rate: 3,
+                bit: 2000,
+            },
+            MultiRate {
                 name: "未知".into(),
                 rate: 5,
                 bit: 1500,
             },
-        ];
-        let qualities = quality_infos_from_multirates(&multirates, false, 0);
+        ]
+    }
+
+    #[test]
+    fn multirate_display_keeps_unknown_low_rate_below_bluray_and_fills_quality_contract() {
+        let multirates = sample_multirates();
+        let qualities = quality_infos_from_multirates(&multirates);
         let rates: Vec<i64> = qualities
             .iter()
             .map(|quality| rate_for_qn(quality.qn))
             .collect();
         assert_eq!(
             rates,
-            vec![0, 8, 4, 5],
+            vec![0, 8, 4, 3, 5],
             "未知低码率 rate=5 不能靠 qn=1005 排到蓝光 8M/4M 上面"
         );
         assert_eq!(qualities[0].qn, 10000);
+        assert_eq!(qualities[0].label, "原画2K60");
+        assert_eq!(qualities[0].short_label.as_deref(), Some("原画"));
+        assert_eq!(qualities[0].hint.as_deref(), Some("H.264"));
+        assert_eq!(qualities[0].codec.as_deref(), Some("h264"));
+        assert_eq!(qualities[0].codecs, vec!["h264"]);
+        assert!(qualities[0].available);
+        assert_eq!(qualities[0].unavailable_reason, None);
+        assert_eq!(qualities[0].rank_kbps, None);
 
-        // 匿名请求原画只拿到未知 rate=5(1500k) 时，封顶必须按码率而非伪编号 1005 判断。
-        assert!(anonymous_cap_with_multirates(false, 0, 5, &multirates));
-        assert!(anonymous_cap_with_multirates(false, 8, 5, &multirates));
-        assert!(!anonymous_cap_with_multirates(false, 5, 8, &multirates));
-        let cap_bit = rate_effective_bit_with(5, &multirates);
-        let capped = quality_infos_from_multirates(&multirates, true, cap_bit);
+        let blue8 = qualities
+            .iter()
+            .find(|quality| rate_for_qn(quality.qn) == 8)
+            .unwrap();
+        assert_eq!(blue8.label, "蓝光8M");
+        assert_eq!(blue8.short_label.as_deref(), Some("蓝光8M"));
+        assert_eq!(blue8.hint.as_deref(), Some("H.264 · 8000 kbps"));
+        assert_eq!(blue8.rank_kbps, Some(8000));
+
+        let unknown = qualities
+            .iter()
+            .find(|quality| rate_for_qn(quality.qn) == 5)
+            .unwrap();
+        assert_eq!(unknown.label, "未知");
+        assert_eq!(unknown.rank_kbps, Some(1500));
+
+        // 证据按真实码率比较，未知低码率 rate=5(1500k) 低于 4M，不能靠 qn 大小冒充高档。
+        let observation =
+            plan_observation(10_000, &test_plan(&multirates, &[(5, 1500), (5, 1500)], 2))
+                .expect("观察记录");
+        let DouyuEvidenceDecision::Update(evidence) = update_quality_evidence(None, &observation)
+        else {
+            panic!("两条线路均回退应记录上限");
+        };
+        let mut capped = qualities;
+        apply_quality_evidence(&mut capped, Some(&evidence));
         let available: Vec<i64> = capped
             .iter()
             .filter(|quality| quality.available)
             .map(|quality| rate_for_qn(quality.qn))
             .collect();
         assert!(available.contains(&5));
+        assert!(!available.contains(&3));
         assert!(!available.contains(&4));
         assert!(!available.contains(&8));
         assert!(!available.contains(&0));
+        let origin = capped.iter().find(|quality| quality.qn == 10_000).unwrap();
+        assert_eq!(origin.unavailable_reason.as_deref(), Some("unavailable"));
+    }
+
+    #[test]
+    fn short_label_drops_tags_but_keeps_bitrate_keywords() {
+        assert_eq!(short_quality_label("原画1080P60"), "原画");
+        assert_eq!(short_quality_label("蓝光60帧"), "蓝光");
+        assert_eq!(short_quality_label("蓝光4M"), "蓝光4M");
+        assert_eq!(short_quality_label("蓝光8M"), "蓝光8M");
+        assert_eq!(short_quality_label("2K 原画（高帧率）"), "2K 原画");
+        assert_eq!(short_quality_label("超清"), "超清");
+        assert_eq!(
+            quality_hint("蓝光8M H.264", Some(8000)).as_deref(),
+            Some("8000 kbps")
+        );
+    }
+
+    #[test]
+    fn candidate_name_prefers_own_multirates_then_shared_and_never_shows_rate_id() {
+        let own = vec![MultiRate {
+            name: "蓝光4M".into(),
+            rate: 4,
+            bit: 4000,
+        }];
+        let shared = vec![MultiRate {
+            name: "同场回看4M".into(),
+            rate: 4,
+            bit: 4000,
+        }];
+        assert_eq!(
+            candidate_rate_name(&own, &shared, 4),
+            "蓝光4M",
+            "候选自身 multirates 名称优先"
+        );
+        let unnamed = vec![MultiRate {
+            name: "  ".into(),
+            rate: 4,
+            bit: 4000,
+        }];
+        assert_eq!(
+            candidate_rate_name(&unnamed, &shared, 4),
+            "同场回看4M",
+            "自身缺名时回看同场 data.multirates 匹配项"
+        );
+        assert_eq!(candidate_rate_name(&[], &shared, 4), "同场回看4M");
+        assert_eq!(candidate_rate_bit(&[], &shared, 4), 4000);
+        let missing = candidate_rate_name(&[], &[], 123);
+        assert_eq!(missing, "画质待确认");
+        assert!(!missing.contains("rate123"));
+
+        let multirates = vec![MultiRate {
+            name: "   ".into(),
+            rate: 123,
+            bit: 1200,
+        }];
+        let qualities = quality_infos_from_multirates(&multirates);
+        assert_eq!(qualities[0].label, "画质待确认");
+        assert!(!qualities[0].label.contains("rate123"));
+        assert_eq!(qualities[0].rank_kbps, Some(1200));
+    }
+
+    #[test]
+    fn plan_observation_ignores_empty_address_candidates() {
+        let multirates = sample_multirates();
+        let mut plan = test_plan(&multirates, &[(4, 4000), (0, 0)], 2);
+        plan.groups[0].candidates[0].url = Some("https://cdn.example/0.flv".into());
+        plan.groups[1].candidates[0].url = None;
+        let observation = plan_observation(10_000, &plan).expect("仍有有效线路");
+        assert_eq!(observation.returned_lines, 1);
+        assert_eq!(observation.granted, evidence_tier_rank(4, 4000));
+        assert_eq!(
+            observation.total_lines, 2,
+            "其他线路存在但地址为空，不能算作已授予的有效线路"
+        );
+
+        let fallback =
+            plan_observation(10_000, &test_plan(&multirates, &[(4, 4000), (4, 4000)], 2))
+                .expect("双线路回退");
+        let DouyuEvidenceDecision::Update(evidence) = update_quality_evidence(None, &fallback)
+        else {
+            panic!("应建立上限证据");
+        };
+        assert_eq!(
+            update_quality_evidence(Some(&evidence), &observation),
+            DouyuEvidenceDecision::Keep,
+            "空地址线路不能解除旧上限，也不能作为高档成功证据"
+        );
+
+        let mut empty = test_plan(&multirates, &[(4, 4000), (0, 0)], 2);
+        empty.groups[0].candidates[0].url = None;
+        empty.groups[1].candidates[0].url = Some("   ".into());
+        assert!(
+            plan_observation(10_000, &empty).is_none(),
+            "全部候选地址为空时不能产生观察结果"
+        );
     }
 
     #[test]
     fn highest_available_picks_8m_over_new_1_5m_by_platform_rank() {
-        let multirates = vec![
-            MultiRate {
-                name: "原画".into(),
-                rate: 0,
-                bit: 0,
-            },
-            MultiRate {
-                name: "蓝光8M".into(),
-                rate: 8,
-                bit: 8000,
-            },
-            MultiRate {
-                name: "新增1.5M".into(),
-                rate: 5,
-                bit: 1500,
-            },
-        ];
+        let multirates = sample_multirates();
         let with_origin = select_multirate_for_qn(&multirates, 40_000, true).expect("最高可用");
         assert_eq!(with_origin.rate, 0, "原画可用时最高可用仍选原画");
         let picked = select_multirate_for_qn(&multirates[1..], 40_000, true).expect("最高可用");
         assert_eq!(picked.rate, 8, "1.5M 与 8M 同时可用时最高可用必须选 8M");
-        let qualities = quality_infos_from_multirates(&multirates, false, 0);
+        let qualities = quality_infos_from_multirates(&multirates);
         let rates: Vec<i64> = qualities
             .iter()
             .map(|quality| rate_for_qn(quality.qn))
             .collect();
-        assert_eq!(rates, vec![0, 8, 5], "1.5M 新增档不能排到 8M 前");
+        assert_eq!(rates, vec![0, 8, 4, 3, 5], "1.5M 新增档不能排到 8M 前");
         // 最高可用不应让自定义编号 1005 盖过 401。
         let highest_without_origin =
             select_multirate_for_qn(&multirates[1..], 0, true).expect("最高可用");
@@ -1383,25 +1703,107 @@ mod tests {
     }
 
     #[test]
-    fn requested_origin_only_granted_4m_is_reported_as_bluray_4m() {
-        let multirates = vec![
-            MultiRate {
-                name: "原画".into(),
-                rate: 0,
-                bit: 0,
-            },
-            MultiRate {
-                name: "蓝光4M".into(),
-                rate: 4,
-                bit: 4000,
-            },
-        ];
-        // 申请原画(rate0)实际只给 rate4 时，菜单封顶和候选属性都必须按实授 4M 处理。
-        assert!(anonymous_cap_with_multirates(false, 0, 4, &multirates));
-        let qn = qn_for_rate(4);
-        assert_eq!(qn, 400);
-        assert!(quality_available(qn, qn_for_rate(4)));
-        assert!(!quality_available(10_000, qn_for_rate(4)));
+    fn origin_fallback_cap_survives_low_tier_success_and_clears_on_high_success() {
+        let multirates = sample_multirates();
+        let qualities = quality_infos_from_multirates(&multirates);
+
+        let fallback =
+            plan_observation(10_000, &test_plan(&multirates, &[(4, 4000), (4, 4000)], 2))
+                .expect("原画请求实际只授予 4M");
+        let DouyuEvidenceDecision::Update(evidence) = update_quality_evidence(None, &fallback)
+        else {
+            panic!("请求原画仅得到 4M 应建立上限");
+        };
+        let mut capped = qualities.clone();
+        apply_quality_evidence(&mut capped, Some(&evidence));
+        let available: Vec<i64> = capped
+            .iter()
+            .filter(|quality| quality.available)
+            .map(|quality| rate_for_qn(quality.qn))
+            .collect();
+        assert!(available.contains(&4));
+        assert!(!available.contains(&0));
+        assert!(!available.contains(&8));
+
+        // 低档成功（4M 请求得到 4M）不能解除之前观察到的原画上限。
+        let low_success =
+            plan_observation(400, &test_plan(&multirates, &[(4, 4000), (4, 4000)], 2))
+                .expect("低档成功");
+        assert_eq!(
+            update_quality_evidence(Some(&evidence), &low_success),
+            DouyuEvidenceDecision::Keep
+        );
+        let mut after_low = qualities.clone();
+        apply_quality_evidence(&mut after_low, Some(&evidence));
+        assert!(!after_low.iter().find(|q| q.qn == 10_000).unwrap().available);
+
+        // 同场新的高档成功（8M）可立即解除旧上限到已证实档位。
+        let high_success =
+            plan_observation(401, &test_plan(&multirates, &[(8, 8000), (8, 8000)], 2))
+                .expect("8M 成功");
+        let DouyuEvidenceDecision::Update(evidence) =
+            update_quality_evidence(Some(&evidence), &high_success)
+        else {
+            panic!("8M 成功应提升上限");
+        };
+        let mut unlocked_8m = qualities.clone();
+        apply_quality_evidence(&mut unlocked_8m, Some(&evidence));
+        assert!(
+            unlocked_8m
+                .iter()
+                .find(|q| rate_for_qn(q.qn) == 8)
+                .unwrap()
+                .available
+        );
+        assert!(
+            !unlocked_8m
+                .iter()
+                .find(|q| q.qn == 10_000)
+                .unwrap()
+                .available
+        );
+
+        // 原画真实成功立即清除限制，恢复全部可选。
+        let origin_success =
+            plan_observation(10_000, &test_plan(&multirates, &[(0, 0), (0, 0)], 2))
+                .expect("原画成功");
+        assert_eq!(
+            update_quality_evidence(Some(&evidence), &origin_success),
+            DouyuEvidenceDecision::Clear
+        );
+        let mut cleared = qualities.clone();
+        apply_quality_evidence(&mut cleared, None);
+        assert!(cleared.iter().all(|quality| quality.available));
+        assert!(cleared
+            .iter()
+            .all(|quality| quality.unavailable_reason.is_none()));
+    }
+
+    #[test]
+    fn single_line_or_incomplete_fallback_does_not_cap_all_lines() {
+        let multirates = sample_multirates();
+        let single = plan_observation(10_000, &test_plan(&multirates, &[(4, 4000)], 1))
+            .expect("单线路回退观察");
+        assert_eq!(
+            update_quality_evidence(None, &single),
+            DouyuEvidenceDecision::Keep,
+            "仅有单条线路回退不能证明所有线路都受限"
+        );
+
+        let incomplete = plan_observation(10_000, &test_plan(&multirates, &[(4, 4000)], 2))
+            .expect("另一线路未返回地址");
+        assert_eq!(
+            update_quality_evidence(None, &incomplete),
+            DouyuEvidenceDecision::Keep
+        );
+
+        let mixed = plan_observation(10_000, &test_plan(&multirates, &[(4, 4000), (0, 0)], 2))
+            .expect("一条线路仍授予原画");
+        assert_eq!(
+            update_quality_evidence(None, &mixed),
+            DouyuEvidenceDecision::Keep,
+            "一条线路回退、另一条线路原画成功时不能认为全线路受限"
+        );
     }
 
     #[test]
@@ -1473,26 +1875,6 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].rtmp_cdn, "primary");
     }
-    #[test]
-    fn quality_available_follows_actual_rate() {
-        // 登录态拿到原画时，全档可选。
-        assert!(quality_available(10000, qn_for_rate(0)));
-        assert!(quality_available(401, qn_for_rate(0)));
-        // 未登录请求原画只拿到蓝光 4M 时，原画/蓝光 8M 必须不可选。
-        assert!(!anonymous_cap(false, 4, 4));
-        assert!(!anonymous_cap(false, 4, 0));
-        assert!(anonymous_cap(false, 0, 4));
-        assert!(!anonymous_cap(true, 0, 4));
-        let anon = qn_for_rate(4);
-        assert!(!quality_available(10000, anon));
-        assert!(!quality_available(401, anon));
-        assert!(quality_available(400, anon));
-        assert!(quality_available(250, anon));
-        assert!(quality_available(80, anon));
-        // 平台没有给出可判定档位时，不能把所有画质都判死。
-        assert!(quality_available(10000, 0));
-    }
-
     #[test]
     fn missing_alias_only_matches_not_found_status() {
         assert!(missing_alias(&PlatformError::Network(

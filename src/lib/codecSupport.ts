@@ -1,47 +1,238 @@
-/** 当前 WebView 原生 HLS 能否播放 HEVC（无 MSE 的 WKWebView 环境）。 */
-function nativeHlsHevcSupported(): boolean {
-  if (typeof document === "undefined" || typeof document.createElement !== "function") {
-    return false;
-  }
+import type { QualityInfo } from "./bindings/QualityInfo";
+import type { ViewCodecSupport } from "./bindings/ViewCodecSupport";
+
+type ViewCodecKey = "h264" | "h265" | "av1";
+
+const VIEW_CODEC_KEYS: readonly ViewCodecKey[] = ["h264", "h265", "av1"];
+
+/** MSE 与原生 HLS 共用同一组编码探测类型串。 */
+const VIEW_CODEC_TYPES: Record<ViewCodecKey, readonly string[]> = {
+  h264: ['video/mp4; codecs="avc1.42E01E"', 'video/mp4; codecs="avc1.64001F"'],
+  h265: ['video/mp4; codecs="hvc1.1.6.L123.B0"', 'video/mp4; codecs="hev1.1.6.L123.B0"'],
+  av1: ['video/mp4; codecs="av01.0.05M.08"'],
+};
+
+function normalizeViewCodec(codec: string | null | undefined): ViewCodecKey | null {
+  if (typeof codec !== "string") return null;
+  const normalized = codec.trim().toLowerCase();
+  if (normalized === "h264" || normalized === "h.264") return "h264";
+  if (normalized === "h265" || normalized === "h.265" || normalized === "hevc") return "h265";
+  if (normalized === "av1") return "av1";
+  return null;
+}
+
+type ProbeEnvironment = {
+  mse: unknown;
+  mseIsTypeSupported: unknown;
+  document: unknown;
+  createElement: unknown;
+};
+
+type ProbeCache = {
+  environment: ProbeEnvironment;
+  mse: Partial<Record<ViewCodecKey, boolean>>;
+  nativeHls: Partial<Record<ViewCodecKey, boolean>>;
+};
+
+type CodecPath = {
+  mse: boolean | null;
+  nativeHls: boolean | null;
+};
+
+type NativeHlsProbe = {
+  manifest: boolean | null;
+  canPlayType: ((mime: string) => string) | null;
+};
+
+let probeCache: ProbeCache | null = null;
+
+function currentProbeEnvironment(): ProbeEnvironment {
+  const mse = typeof MediaSource !== "undefined" ? MediaSource : null;
+  const mseIsTypeSupported =
+    mse && typeof (mse as { isTypeSupported?: unknown }).isTypeSupported === "function"
+      ? (mse as { isTypeSupported: unknown }).isTypeSupported
+      : null;
+  const doc = typeof document !== "undefined" ? document : null;
+  const createElement =
+    doc && typeof (doc as { createElement?: unknown }).createElement === "function"
+      ? (doc as { createElement: unknown }).createElement
+      : null;
+  return { mse, mseIsTypeSupported, document: doc, createElement };
+}
+
+function sameProbeEnvironment(left: ProbeEnvironment, right: ProbeEnvironment): boolean {
+  return (
+    left.mse === right.mse &&
+    left.mseIsTypeSupported === right.mseIsTypeSupported &&
+    left.document === right.document &&
+    left.createElement === right.createElement
+  );
+}
+
+function hasDomProbe(environment: ProbeEnvironment): boolean {
+  return environment.document !== null && environment.createElement !== null;
+}
+
+function probeMse(environment: ProbeEnvironment, codec: ViewCodecKey): boolean | null {
+  const mse = environment.mse as { isTypeSupported?: (type: string) => boolean } | null;
+  if (!mse) return hasDomProbe(environment) ? false : null;
+  if (typeof mse.isTypeSupported !== "function") return null;
   try {
-    const video = document.createElement("video");
-    if (!video || typeof video.canPlayType !== "function") return false;
-    const hls = video.canPlayType("application/vnd.apple.mpegurl");
-    if (!hls) return false;
-    const hevc = video.canPlayType('video/mp4; codecs="hvc1.1.6.L123.B0"') ||
-      video.canPlayType('video/mp4; codecs="hev1.1.6.L123.B0"');
-    return Boolean(hevc);
+    return VIEW_CODEC_TYPES[codec].some((type) => mse.isTypeSupported!(type));
   } catch {
-    return false;
+    return null;
   }
 }
 
-/** 当前 WebView 是否能通过 MSE 播放该视频编码；未知编码按兼容处理。 */
-export function videoCodecSupported(codec: string | null | undefined): boolean {
-  if (!codec || codec === "h264" || codec === "unknown") return true;
-  const types =
-    codec === "h265"
-      ? ['video/mp4; codecs="hvc1.1.6.L123.B0"', 'video/mp4; codecs="hev1.1.6.L123.B0"']
-      : codec === "av1"
-        ? ['video/mp4; codecs="av01.0.05M.08"']
-        : null;
-  if (types === null) return true;
-  const mse = typeof MediaSource !== "undefined" ? MediaSource : null;
-  if (!mse || typeof mse.isTypeSupported !== "function") {
-    // 部分仅支持原生 HLS 的 WKWebView 没有 MSE：HEVC 仍可能由原生 HLS 播放。
-    return codec === "h265" ? nativeHlsHevcSupported() : false;
-  }
+function createNativeHlsProbe(environment: ProbeEnvironment): NativeHlsProbe {
+  if (!hasDomProbe(environment)) return { manifest: false, canPlayType: null };
   try {
-    const isSupported = mse.isTypeSupported.bind(mse);
-    return types.some((type) => isSupported(type));
+    const video = (environment.document as Document).createElement("video") as unknown as
+      | { canPlayType?: unknown }
+      | null;
+    if (!video || typeof video.canPlayType !== "function") {
+      return { manifest: null, canPlayType: null };
+    }
+    const canPlayType = (video.canPlayType as (mime: string) => string).bind(video);
+    const manifest = Boolean(canPlayType("application/vnd.apple.mpegurl"));
+    return { manifest, canPlayType };
   } catch {
-    return codec === "h265" ? nativeHlsHevcSupported() : false;
+    return { manifest: null, canPlayType: null };
   }
+}
+
+function probeNativeHls(
+  probe: NativeHlsProbe,
+  environment: ProbeEnvironment,
+  codec: ViewCodecKey,
+): boolean | null {
+  if (!hasDomProbe(environment)) return false;
+  if (!probe.canPlayType) return null;
+  if (!probe.manifest) return false;
+  try {
+    return VIEW_CODEC_TYPES[codec].some((type) => Boolean(probe.canPlayType!(type)));
+  } catch {
+    return null;
+  }
+}
+
+function detectCodecPaths(): Record<ViewCodecKey, CodecPath> {
+  const environment = currentProbeEnvironment();
+  if (!probeCache || !sameProbeEnvironment(probeCache.environment, environment)) {
+    probeCache = { environment, mse: {}, nativeHls: {} };
+  }
+  const cache = probeCache;
+  let nativeProbe: NativeHlsProbe | null = null;
+  const getNativeProbe = () => {
+    if (!nativeProbe) nativeProbe = createNativeHlsProbe(environment);
+    return nativeProbe;
+  };
+  const result = {} as Record<ViewCodecKey, CodecPath>;
+  for (const codec of VIEW_CODEC_KEYS) {
+    let mse: boolean | null = cache.mse[codec] ?? null;
+    if (mse === null) {
+      const probed = probeMse(environment, codec);
+      mse = probed;
+      if (probed !== null) {
+        cache.mse[codec] = probed;
+      }
+    }
+    let nativeHls: boolean | null;
+    if (mse === true) {
+      nativeHls = null;
+    } else {
+      const cached = cache.nativeHls[codec];
+      if (cached !== undefined) {
+        nativeHls = cached;
+      } else {
+        const probed = probeNativeHls(getNativeProbe(), environment, codec);
+        if (probed !== null) {
+          cache.nativeHls[codec] = probed;
+          nativeHls = probed;
+        } else {
+          nativeHls = null;
+        }
+      }
+    }
+    result[codec] = { mse, nativeHls };
+  }
+  return result;
+}
+
+function combineCodecPaths(path: CodecPath): boolean | null {
+  if (path.mse === true || path.nativeHls === true) return true;
+  if (path.mse === false && path.nativeHls === false) return false;
+  return null;
+}
+
+/** 当前观看 WebView 的编码能力：覆盖 MSE 与原生 HLS，null 表示未知而非明确不支持。 */
+export function viewCodecSupport(): ViewCodecSupport {
+  const paths = detectCodecPaths();
+  return {
+    h264: combineCodecPaths(paths.h264),
+    h265: combineCodecPaths(paths.h265),
+    av1: combineCodecPaths(paths.av1),
+  };
+}
+
+/**
+ * 实际播放路径选择：仅当该编码 MSE 明确不支持且原生 HLS 明确支持时优先原生 HLS。
+ * 接受 HEVC / h265 / H.265、H.264 / h264、AV1 / av1。
+ */
+export function preferNativeHls(codec: string | null | undefined): boolean {
+  const normalized = normalizeViewCodec(codec);
+  if (!normalized) return false;
+  const path = detectCodecPaths()[normalized];
+  return path.mse === false && path.nativeHls === true;
 }
 
 /** 录制链路（ffmpeg 分片 + 后处理）目前只支持 H.264/H.265；AV1 取流会生成空文件。 */
 export function recordingCodecSupported(codec: string | null | undefined): boolean {
   return codec !== "av1";
+}
+
+/**
+ * 旧观看接口：复用同一套能力探测与缓存，未知编码按兼容处理。
+ * 真实 WebView 有 DOM 时与新判断完全一致；无 DOM 的旧测试环境保留历史兼容语义。
+ */
+export function videoCodecSupported(codec: string | null | undefined): boolean {
+  if (!codec) return true;
+  const normalized = normalizeViewCodec(codec);
+  if (!normalized) return true;
+  const environment = currentProbeEnvironment();
+  const support = viewCodecSupport();
+  if (hasDomProbe(environment)) return support[normalized] !== false;
+  if (normalized === "h264") return true;
+  return support[normalized] === true;
+}
+
+function qualityCodecs(quality: Pick<QualityInfo, "codec" | "codecs">): string[] {
+  const values = Array.isArray(quality.codecs) ? quality.codecs : [];
+  const normalized = values
+    .filter((codec): codec is string => typeof codec === "string")
+    .map((codec) => codec.trim().toLowerCase())
+    .filter(Boolean);
+  if (normalized.length > 0) return normalized;
+  const single = typeof quality.codec === "string" ? quality.codec.trim().toLowerCase() : "";
+  return single ? [single] : [];
+}
+
+/**
+ * 一档画质是否有可播放编码：观看按当前设备能力判断，只有本档全部编码都明确不支持时才禁用；
+ * 录制只看录制链路支持的编码，不受观看设备影响。
+ */
+export function qualityCodecSupported(
+  quality: Pick<QualityInfo, "codec" | "codecs">,
+  recording = false,
+): boolean {
+  const codecs = qualityCodecs(quality);
+  if (codecs.length === 0) return true;
+  if (recording) return codecs.some((codec) => recordingCodecSupported(codec));
+  const support = viewCodecSupport();
+  return codecs.some((codec) => {
+    const normalized = normalizeViewCodec(codec);
+    return normalized === null || support[normalized] !== false;
+  });
 }
 
 export function codecLabel(codec: string | null | undefined): string {

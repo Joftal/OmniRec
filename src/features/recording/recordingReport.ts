@@ -1,5 +1,8 @@
 import type { RecordingReport } from "../../lib/ipc";
-import { stripQualityMediaSuffix } from "./mediaSpecCore.ts";
+import {
+  qualityIdentityKey,
+  stripQualityMediaSuffix,
+} from "./mediaSpecCore.ts";
 
 export type ReportChange = RecordingReport["changes"][number];
 
@@ -88,6 +91,7 @@ const HEX_ID_RE = /^[0-9a-f]{16,}$/i;
 const DIGITS_RE = /^\d+$/;
 const HUYA_CODE_RE = /^(?:AL|TX|HS|WS)\d*$/;
 const CDN_SHORT_TAG_RE = /^[A-Za-z]{1,3}\d+[A-Za-z0-9]*$/;
+const MACHINE_LINE_RE = /^[a-z0-9][a-z0-9._-]*$/;
 const DOMAIN_TLD_RE = /\.[A-Za-z]{2,}/;
 const DOMAIN_PAIR_RE = /[A-Za-z0-9-]+\.[A-Za-z0-9-]+/;
 const TOKEN_SPLIT_RE = /[\s()（）[\]【】{}<>,，。;；、|]+/;
@@ -154,6 +158,7 @@ export function safeLineName(value: unknown): string | null {
   if (GENERIC_LINE_NAMES.has(lower)) return null;
   if (SENSITIVE_LINE_TERMS.some((term) => lower.includes(term))) return null;
   if (DIGITS_RE.test(key) || UUID_RE.test(key) || HEX_ID_RE.test(key)) return null;
+  if (MACHINE_LINE_RE.test(key) && /[0-9._-]/.test(key)) return null;
   if (isDomainOrIp(key)) return null;
   if (INTERNAL_LINE_SUBSTRINGS.some((part) => lower.includes(part))) return null;
   if (key.split(TOKEN_SPLIT_RE).some(isInternalToken)) return null;
@@ -207,12 +212,14 @@ export function formatGapSeconds(ms: number): string {
 function cleanQuality(
   value: unknown,
   localize: (value: string) => string,
-): { raw: string; text: string } | null {
+): { raw: string; text: string; key: string } | null {
   if (typeof value !== "string") return null;
   const cleaned = stripQualityMediaSuffix(value);
   if (!cleaned) return null;
+  const key = qualityIdentityKey(cleaned);
+  if (!key) return null;
   const localized = localize(cleaned).trim();
-  return { raw: cleaned, text: localized || cleaned };
+  return { raw: cleaned, text: localized || cleaned, key };
 }
 
 function cleanLine(
@@ -290,10 +297,16 @@ function formatChange(
   const rawToLineKey = normalizeLineKey(change.toLine);
 
   const qualityChanged = Boolean(
-    fromQuality && toQuality && !sameValue(fromQuality.raw, toQuality.raw),
+    fromQuality && toQuality && fromQuality.key !== toQuality.key,
+  );
+  const qualityNamesDistinct = Boolean(
+    fromQuality &&
+      toQuality &&
+      fromQuality.key !== toQuality.key &&
+      !sameValue(fromQuality.text, toQuality.text),
   );
   const sameQuality =
-    fromQuality && toQuality && sameValue(fromQuality.raw, toQuality.raw) ? fromQuality : null;
+    fromQuality && toQuality && fromQuality.key === toQuality.key ? fromQuality : null;
   const codecChanged = Boolean(fromCodec && toCodec && !sameValue(fromCodec.raw, toCodec.raw));
   const formatChanged = Boolean(fromFormat && toFormat && !sameValue(fromFormat.raw, toFormat.raw));
   const lineNamesChanged = Boolean(fromLine && toLine && !sameValue(fromLine.raw, toLine.raw));
@@ -312,10 +325,15 @@ function formatChange(
     baseKey = "recordingReport.changeLegacyBase";
     separateKey = "recordingReport.changeLegacy";
   } else if (reason === "quality") {
-    if (qualityChanged && fromQuality && toQuality) {
+    // reason=quality 由后端按真实档位变化确认；即使展示名相同也必须保留交付语义，
+    // 名称可区分时展示原/新名，否则使用通用“录制画质已变化”。
+    if (fromQuality && toQuality && qualityNamesDistinct) {
       baseKey = "recordingReport.changeQualityBase";
       separateKey = "recordingReport.changeQuality";
       mainParams = { from: fromQuality.text, to: toQuality.text };
+    } else {
+      baseKey = "recordingReport.changeQualityGenericBase";
+      separateKey = "recordingReport.changeQualityGeneric";
     }
   } else if (reason === "codec") {
     if (codecChanged && fromCodec && toCodec) {
@@ -343,9 +361,14 @@ function formatChange(
     if (qualityChanged && fromQuality && toQuality) {
       // 304 §5.3：线路和画质同时变化时，主提示说明画质变化，线路作为补充（摘要与详情都保留）。
       promotedQualityFromLine = true;
-      baseKey = "recordingReport.changeQualityBase";
-      separateKey = "recordingReport.changeQuality";
-      mainParams = { from: fromQuality.text, to: toQuality.text };
+      if (qualityNamesDistinct) {
+        baseKey = "recordingReport.changeQualityBase";
+        separateKey = "recordingReport.changeQuality";
+        mainParams = { from: fromQuality.text, to: toQuality.text };
+      } else {
+        baseKey = "recordingReport.changeQualityGenericBase";
+        separateKey = "recordingReport.changeQualityGeneric";
+      }
     } else if (lineNamesChanged && fromLine && toLine) {
       if (sameQuality) {
         baseKey = "recordingReport.changeLineSameQualityBase";
@@ -390,7 +413,12 @@ function formatChange(
   if (detail && KNOWN_REASONS.has(reason)) {
     if (reason !== "quality" && !promotedQualityFromLine && qualityChanged && fromQuality && toQuality) {
       extras.push(
-        translate("recordingReport.extraQuality", { from: fromQuality.text, to: toQuality.text }),
+        qualityNamesDistinct
+          ? translate("recordingReport.extraQuality", {
+              from: fromQuality.text,
+              to: toQuality.text,
+            })
+          : translate("recordingReport.extraQualityChanged"),
       );
     }
     if (reason !== "codec" && codecChanged && fromCodec && toCodec) {

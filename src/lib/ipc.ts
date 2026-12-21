@@ -1,5 +1,6 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "./invoke";
+import { viewCodecSupport } from "./codecSupport.ts";
 import { normalizeSettingsUpdateResult, type SettingsUpdateResult } from "../features/settings/settingsUndo.ts";
 import type { ActiveTask } from "./bindings/ActiveTask";
 import type { AddRoomResult } from "./bindings/AddRoomResult";
@@ -65,6 +66,7 @@ import type { MonitorStatus } from "./bindings/MonitorStatus";
 import type { RecordingUsage } from "./bindings/RecordingUsage";
 import type { RoomView } from "./bindings/RoomView";
 import type { StreamOptions } from "./bindings/StreamOptions";
+import type { ViewCodecSupport } from "./bindings/ViewCodecSupport";
 import type { ViewSlotInfo } from "./bindings/ViewSlotInfo";
 import type { ProxyDraft } from "./bindings/ProxyDraft";
 import type { ProxyEntry } from "./bindings/ProxyEntry";
@@ -133,6 +135,7 @@ export type {
   ChangelogNote,
   ReleaseEntry,
   UpdateCheckResult,
+  ViewCodecSupport,
   ViewSlotInfo,
   ProxyDraft,
   ProxyEntry,
@@ -326,7 +329,7 @@ export async function roomStreamOptions(
   return invoke<StreamOptions>("room_stream_options", {
     id,
     qn: qn ?? null,
-    ...(recording ? { recording: true } : {}),
+    ...(recording ? { recording: true } : { support: viewCodecSupport() }),
   });
 }
 
@@ -546,7 +549,7 @@ export async function viewSlots(): Promise<ViewSlotInfo[]> {
 
 // 把房间放进空闲槽位；qn 省略时用房间自己的观看画质。
 export async function viewOpen(roomId: string, qn?: number): Promise<ViewSlotInfo> {
-  return invoke<ViewSlotInfo>("view_open", { roomId, qn });
+  return invoke<ViewSlotInfo>("view_open", { roomId, qn, support: viewCodecSupport() });
 }
 
 export async function viewClose(slot: number): Promise<void> {
@@ -555,7 +558,11 @@ export async function viewClose(slot: number): Promise<void> {
 
 // 原子替换：同一槽位停旧起新，不经过「先关后开」的空窗。
 export async function viewReplace(slot: number, roomId: string): Promise<ViewSlotInfo> {
-  return invoke<ViewSlotInfo>("view_replace", { slot, roomId });
+  return invoke<ViewSlotInfo>("view_replace", {
+    slot,
+    roomId,
+    support: viewCodecSupport(),
+  });
 }
 
 // 离开观看页时停掉全部观看管道；房间与布局由前端持久化，回来再恢复。
@@ -565,15 +572,37 @@ export async function viewSuspend(): Promise<void> {
 
 // 只影响这一路的租约，录制进程不会被打断。
 export async function viewSetQuality(slot: number, qn: number): Promise<ViewSlotInfo> {
-  return invoke<ViewSlotInfo>("view_set_quality", { slot, qn });
+  return invoke<ViewSlotInfo>("view_set_quality", {
+    slot,
+    qn,
+    support: viewCodecSupport(),
+  });
 }
 
 export async function viewSetLine(slot: number, line: string | null): Promise<ViewSlotInfo> {
-  return invoke<ViewSlotInfo>("view_set_line", { slot, line });
+  return invoke<ViewSlotInfo>("view_set_line", {
+    slot,
+    line,
+    support: viewCodecSupport(),
+  });
 }
 
 export async function viewRetry(slot: number): Promise<ViewSlotInfo> {
-  return invoke<ViewSlotInfo>("view_retry", { slot });
+  return invoke<ViewSlotInfo>("view_retry", { slot, support: viewCodecSupport() });
+}
+
+export async function viewPlaybackFeedback(
+  slot: number,
+  roomId: string,
+  sourceGeneration: string,
+  decoded: boolean,
+): Promise<boolean> {
+  return invoke<boolean>("view_playback_feedback", {
+    slot,
+    roomId,
+    sourceGeneration,
+    decoded,
+  });
 }
 
 export function onViewChanged(handler: (slots: ViewSlotInfo[]) => void): Promise<UnlistenFn> {

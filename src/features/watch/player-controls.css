@@ -266,6 +266,105 @@
   margin: 0 2px;
 }
 
+/* 确认降档时只用告警色和独立箭头占位；文字本身仍可被截断，不挤占其他控制项。 */
+.player-controls .player-controls__quality[data-active] {
+  color: var(--c-player-warning);
+  text-shadow: none;
+}
+
+.player-controls .player-controls__quality[data-active]:hover,
+.player-controls .player-controls__quality[data-active][data-state="open"] {
+  color: var(--c-player-warning);
+}
+
+.player-controls .player-controls__quality[data-variant="video"] .player-controls__quality-icon {
+  color: currentColor;
+}
+
+.player-controls__quality-arrow {
+  flex: none;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 画质菜单底部：当前播放/线路对照与按需展开的播放信息，不参与选档。 */
+.player-quality-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 4px 6px 2px;
+  color: rgba(255, 255, 255, 0.76);
+  font-size: var(--text-caption);
+  line-height: 1.45;
+}
+
+.player-quality-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.player-quality-row__label {
+  flex: none;
+  color: rgba(255, 255, 255, 0.46);
+}
+
+.player-quality-row__value {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  text-align: right;
+  color: rgba(255, 255, 255, 0.88);
+}
+
+.player-quality-row--lower .player-quality-row__value,
+.player-quality-note {
+  color: var(--c-player-warning);
+}
+
+.player-quality-note {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.player-quality-details-toggle {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 0 2px;
+  border: 0;
+  border-radius: var(--radius-badge);
+  background: transparent;
+  color: rgba(255, 255, 255, 0.62);
+  font: inherit;
+  font-size: var(--text-caption);
+  text-align: left;
+  cursor: pointer;
+}
+
+.player-quality-details-toggle:hover {
+  color: #fff;
+}
+
+.player-quality-details-toggle:focus-visible {
+  outline: 2px solid var(--c-accent);
+  outline-offset: 2px;
+}
+
+.player-quality-details {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.player-quality-details .player-quality-row__value {
+  font-variant-numeric: tabular-nums;
+}
+
 /* 3 列竖排单格约 362px，1180px 默认窗口下底部 8 个按钮与画质必须完整露出。
    440px 档：总宽 2*6 + 8*(26+2) + 82+4 = 322px，<= 362px 且 <= 330px 预算。 */
 @container (max-width: 440px) {

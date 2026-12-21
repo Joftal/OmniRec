@@ -109,25 +109,27 @@ impl PlatformAdapter for HuyaAdapter {
         // 未探测时只把探针上限用于本次选流（避免误选 4K HEVC），但不能据此把房间已声明的
         // 4K/4K HDR 标成不可用，否则默认画质或低档位会把 4K 菜单永久置灰。
         let wants_high_probe = matches!(qn, 20_000 | 30_000 | 40_000) || (recording && qn == 0);
-        let probed_cap = if wants_high_probe {
-            Some(probed_quality_cap(&stream).await?)
+        let probed_state = if wants_high_probe {
+            Some(probed_quality_cap_state(&stream).await?)
         } else {
             None
         };
+        let probed_cap = probed_state.as_ref().map(|state| state.cap);
+        let hdr_probe_uncertain = probed_state.as_ref().map(|state| state.hdr_probe_uncertain);
         let (selection_cap, availability_cap) = quality_caps_for_request(qn, probed_cap);
         let has_stream_options = stream
             .get("vMultiStreamInfo")
             .and_then(Value::as_array)
             .is_some_and(|list| !list.is_empty());
-        let quality = match select_quality_with_policy(&stream, qn, selection_cap, recording) {
-            Some(quality) => quality,
-            None if !has_stream_options || !recording => default_quality(),
-            None => {
-                return Err(PlatformError::Parse(
-                    "当前直播没有符合画质设置的普通画质".into(),
-                ));
-            }
-        };
+        let quality = resolve_plan_quality(
+            select_quality_with_policy(&stream, qn, selection_cap, recording),
+            has_stream_options,
+        )?;
+        // 观看最高可用或显式 HEVC 目标选中 HEVC 时，用同一份房间数据附带一条合法
+        // H.264 备用候选，供设备不支持/无法解码 HEVC 时在已有候选中回退；
+        // 不增加请求、不改录制路径与首选精确命中。
+        let backup_quality =
+            watch_h264_backup_quality(&stream, qn, selection_cap, &quality, recording);
 
         let mut groups: Vec<StreamGroup> = Vec::new();
         for entry in &list {
@@ -161,6 +163,26 @@ impl PlatformAdapter for HuyaAdapter {
                         &referer,
                         &quality,
                     ));
+                }
+                if let Some(backup) = backup_quality.as_ref() {
+                    if let Some(url) = build_stream_url(
+                        &base,
+                        &stream_name,
+                        &suffix,
+                        &anti,
+                        backup.bitrate,
+                        backup.codec,
+                    ) {
+                        candidates.push(candidate(
+                            url,
+                            StreamFormat::Flv,
+                            1000.0 + priority as f64 - 0.25,
+                            &cdn,
+                            &stream_name,
+                            &referer,
+                            backup,
+                        ));
+                    }
                 }
             }
 
@@ -211,7 +233,12 @@ impl PlatformAdapter for HuyaAdapter {
             group.priority = index as u32;
         }
 
-        let qualities = quality_options(&stream, availability_cap, recording);
+        let qualities = quality_options_with_probe_state(
+            &stream,
+            availability_cap,
+            recording,
+            hdr_probe_uncertain,
+        );
 
         Ok(StreamPlan { groups, qualities })
     }
@@ -489,8 +516,14 @@ async fn probe_quality(stream: &Value, qn: u32) -> Result<Option<bool>, Platform
     Ok(if inconclusive { None } else { Some(false) })
 }
 
+struct ProbedQualityCap {
+    cap: u32,
+    hdr_probe_uncertain: bool,
+}
+
 /// 用实际取流结果决定 4K 上限；探测不确定时最多解锁非 HDR 的 4K。
-async fn probed_quality_cap(stream: &Value) -> Result<u32, PlatformError> {
+/// 同时保留 4K HDR 探测是否不确定，供菜单区分明确不可用与暂未确认。
+async fn probed_quality_cap_state(stream: &Value) -> Result<ProbedQualityCap, PlatformError> {
     let has_4k = stream
         .get("vMultiStreamInfo")
         .and_then(Value::as_array)
@@ -499,14 +532,28 @@ async fn probed_quality_cap(stream: &Value) -> Result<u32, PlatformError> {
                 .any(|item| item.get("iBitRate").and_then(Value::as_u64).unwrap_or(0) >= 20_000)
         });
     if !has_4k {
-        return Ok(15_100);
+        return Ok(ProbedQualityCap {
+            cap: 15_100,
+            hdr_probe_uncertain: false,
+        });
     }
     let hdr = probe_quality(stream, 30_000).await?;
     if hdr == Some(true) {
-        return Ok(30_000);
+        return Ok(ProbedQualityCap {
+            cap: 30_000,
+            hdr_probe_uncertain: false,
+        });
     }
     let uhd = probe_quality(stream, 20_000).await?;
-    Ok(quality_cap(hdr, uhd))
+    Ok(ProbedQualityCap {
+        cap: quality_cap(hdr, uhd),
+        hdr_probe_uncertain: hdr.is_none(),
+    })
+}
+
+#[cfg(test)]
+async fn probed_quality_cap(stream: &Value) -> Result<u32, PlatformError> {
+    Ok(probed_quality_cap_state(stream).await?.cap)
 }
 
 /// Some(true) 已确认可出流，Some(false) 已确认 403/404，None 状态不明。
@@ -538,7 +585,10 @@ fn quality_caps_for_request(qn: u32, probed_cap: Option<u32>) -> (u32, u32) {
     }
 }
 
-/// 虎牙档位原始信息：码率、编码与是否 HDR/杜比特殊版本。
+/// 虎牙档位原始信息：请求码率、编码、档位标识与同场排序依据。
+///
+/// `bitrate` 是实际传给 ratio 的值：0 始终表示源码率请求，不能替换成平台显示名里的
+/// 数字；`rank_kbps` 仅保存能由同场平台证据确认的可比较码率，未知时为 None。
 #[derive(Debug, Clone)]
 struct HuyaQualityOption {
     bitrate: u32,
@@ -546,16 +596,235 @@ struct HuyaQualityOption {
     qn: u32,
     codec: Codec,
     special: bool,
+    platform_index: usize,
+    rank_kbps: Option<u32>,
 }
 
 const CUSTOM_QN_BASE: u32 = 100_000;
+
+fn room_source_bitrate(stream: &Value) -> Option<u32> {
+    let value = stream
+        .pointer("/data/0/gameLiveInfo/bitRate")
+        .or_else(|| stream.pointer("/gameLiveInfo/bitRate"))?;
+    let bitrate = match value {
+        Value::Number(number) => number
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+            .or_else(|| {
+                number.as_f64().and_then(|value| {
+                    (value.is_finite() && value > 0.0 && value <= f64::from(u32::MAX))
+                        .then_some(value.round() as u32)
+                })
+            }),
+        Value::String(text) => text.trim().parse::<u32>().ok(),
+        _ => None,
+    }?;
+    (bitrate > 0).then_some(bitrate)
+}
+
+/// 只用于校验源码率档名与房间标称码率是否一致，不能单独作为档位码率来源。
+fn display_name_bitrate_kbps(name: &str) -> Option<u32> {
+    let bytes = name.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if !bytes[index].is_ascii_digit() {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        if index < bytes.len()
+            && bytes[index] == b'.'
+            && index + 1 < bytes.len()
+            && bytes[index + 1].is_ascii_digit()
+        {
+            index += 1;
+            while index < bytes.len() && bytes[index].is_ascii_digit() {
+                index += 1;
+            }
+        }
+        let number = &name[start..index];
+        let mut unit_start = index;
+        while unit_start < bytes.len() && bytes[unit_start].is_ascii_whitespace() {
+            unit_start += 1;
+        }
+        let lower = name[unit_start..].to_ascii_lowercase();
+        let megabit = if lower.starts_with("mbps") || lower.starts_with("mbit") {
+            true
+        } else if let Some(after_m) = lower.strip_prefix('m') {
+            after_m
+                .as_bytes()
+                .first()
+                .is_none_or(|byte| !byte.is_ascii_alphabetic())
+        } else {
+            false
+        };
+        if megabit {
+            if let Ok(value) = number.parse::<f64>() {
+                let kbps = (value * 1000.0).round();
+                if kbps.is_finite() && kbps > 0.0 && kbps <= f64::from(u32::MAX) {
+                    return Some(kbps as u32);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 结合房间标称码率、同编码同类型的档名与平台清单顺序确认源码率档排名。
+///
+/// 三项一致才给出可比码率；字段缺失时返回 None，由平台清单顺序兜底；证据冲突时同样
+/// 返回 None，保留档位可精确回选，不靠档名数字或内部编号判断高低。
+fn resolve_source_rank(
+    option: &HuyaQualityOption,
+    options: &[HuyaQualityOption],
+    nominal_kbps: Option<u32>,
+) -> Option<u32> {
+    let nominal = nominal_kbps?;
+    if display_name_bitrate_kbps(&option.name).is_some_and(|name| name != nominal) {
+        return None;
+    }
+    let mut peers: Vec<&HuyaQualityOption> = options
+        .iter()
+        .filter(|peer| {
+            peer.platform_index != option.platform_index
+                && peer.bitrate > 0
+                && peer.codec == option.codec
+                && peer.special == option.special
+        })
+        .collect();
+    peers.sort_by_key(|peer| peer.platform_index);
+    let order_reliable = peers
+        .windows(2)
+        .all(|pair| pair[0].bitrate >= pair[1].bitrate);
+    let order_conflicts = order_reliable
+        && peers.iter().any(|peer| {
+            if option.platform_index < peer.platform_index {
+                nominal < peer.bitrate
+            } else if option.platform_index > peer.platform_index {
+                nominal > peer.bitrate
+            } else {
+                false
+            }
+        });
+    (!order_conflicts).then_some(nominal)
+}
+
+/// 平台原始顺序是否可供跨编码特殊版本/源码流参照：同一编码的显式码率档
+/// 必须按平台顺序保持不升序；乱序或冲突时退回明确码率排序。
+fn platform_order_reliable(options: &[HuyaQualityOption]) -> bool {
+    for codec in [Codec::H264, Codec::H265] {
+        let mut explicit: Vec<&HuyaQualityOption> = options
+            .iter()
+            .filter(|option| option.codec == codec && option.bitrate > 0)
+            .collect();
+        explicit.sort_by_key(|option| option.platform_index);
+        if explicit
+            .windows(2)
+            .any(|pair| pair[0].bitrate < pair[1].bitrate)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn fallback_rank_quality_options(options: &[HuyaQualityOption]) -> Vec<HuyaQualityOption> {
+    let mut known: Vec<HuyaQualityOption> = options
+        .iter()
+        .filter(|option| option.rank_kbps.is_some())
+        .cloned()
+        .collect();
+    let mut unknown: Vec<HuyaQualityOption> = options
+        .iter()
+        .filter(|option| option.rank_kbps.is_none())
+        .cloned()
+        .collect();
+    known.sort_by(|left, right| {
+        right
+            .rank_kbps
+            .cmp(&left.rank_kbps)
+            .then_with(|| (right.codec == Codec::H264).cmp(&(left.codec == Codec::H264)))
+            .then_with(|| left.platform_index.cmp(&right.platform_index))
+            .then_with(|| right.qn.cmp(&left.qn))
+    });
+    unknown.sort_by(|left, right| {
+        left.platform_index
+            .cmp(&right.platform_index)
+            .then_with(|| right.qn.cmp(&left.qn))
+    });
+    let mut ordered = known;
+    for option in unknown {
+        let position = ordered
+            .iter()
+            .position(|known| known.platform_index > option.platform_index)
+            .unwrap_or(ordered.len());
+        ordered.insert(position, option);
+    }
+    ordered
+}
+
+fn rank_quality_options(options: &[HuyaQualityOption]) -> Vec<HuyaQualityOption> {
+    if !platform_order_reliable(options) {
+        return fallback_rank_quality_options(options);
+    }
+    let mut raw: Vec<HuyaQualityOption> = options.to_vec();
+    raw.sort_by_key(|option| option.platform_index);
+    // 普通显式档（非特殊版本、非源流）跨编码按可靠明确码率排序，两个方向都纠正
+    // 平台乱序；同码率等价时 H.264 优先。特殊版本与源流继续按可信平台顺序。
+    let mut kept: Vec<HuyaQualityOption> = Vec::new();
+    let mut ordinary: Vec<HuyaQualityOption> = Vec::new();
+    for option in raw {
+        if option.codec != Codec::H264 && option.codec != Codec::H265 {
+            kept.push(option);
+        } else if !option.special && option.bitrate > 0 && option.rank_kbps.is_some() {
+            ordinary.push(option);
+        } else {
+            kept.push(option);
+        }
+    }
+    ordinary.sort_by(|left, right| {
+        right
+            .rank_kbps
+            .cmp(&left.rank_kbps)
+            .then_with(|| (right.codec == Codec::H264).cmp(&(left.codec == Codec::H264)))
+            .then_with(|| left.platform_index.cmp(&right.platform_index))
+            .then_with(|| right.qn.cmp(&left.qn))
+    });
+    for option in ordinary {
+        let by_rank = kept
+            .iter()
+            .rposition(|existing| match (existing.rank_kbps, option.rank_kbps) {
+                (Some(existing_rank), Some(rank)) if existing_rank > rank => true,
+                (Some(existing_rank), Some(rank)) if existing_rank == rank => {
+                    if existing.codec != option.codec {
+                        existing.codec == Codec::H264
+                    } else {
+                        existing.platform_index < option.platform_index
+                    }
+                }
+                _ => false,
+            })
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        let by_platform = kept
+            .iter()
+            .rposition(|existing| existing.platform_index < option.platform_index)
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        kept.insert(by_rank.max(by_platform), option);
+    }
+    kept
+}
 
 fn parse_quality_options(stream: &Value, recording: bool) -> Vec<HuyaQualityOption> {
     let mut options = Vec::new();
     let Some(list) = stream.get("vMultiStreamInfo").and_then(Value::as_array) else {
         return options;
     };
-    for item in list {
+    for (platform_index, item) in list.iter().enumerate() {
         let codec_type = item.get("iCodecType").and_then(Value::as_i64).unwrap_or(0);
         let bitrate = item.get("iBitRate").and_then(Value::as_u64).unwrap_or(0) as u32;
         let name = item
@@ -590,9 +859,25 @@ fn parse_quality_options(stream: &Value, recording: bool) -> Vec<HuyaQualityOpti
             qn,
             codec,
             special,
+            platform_index,
+            rank_kbps: (bitrate > 0).then_some(bitrate),
         });
     }
-    options
+    let nominal_kbps = room_source_bitrate(stream);
+    let ranks: Vec<Option<u32>> = options
+        .iter()
+        .map(|option| {
+            if option.bitrate > 0 {
+                Some(option.bitrate)
+            } else {
+                resolve_source_rank(option, &options, nominal_kbps)
+            }
+        })
+        .collect();
+    for (option, rank) in options.iter_mut().zip(ranks) {
+        option.rank_kbps = rank;
+    }
+    rank_quality_options(&options)
 }
 
 fn is_special_quality(name: &str, codec: Codec, bitrate: u32) -> bool {
@@ -601,23 +886,6 @@ fn is_special_quality(name: &str, codec: Codec, bitrate: u32) -> bool {
         || upper.contains("DOLBY")
         || name.contains("杜比")
         || (codec != Codec::H264 && matches!(bitrate, 14_100 | 20_100))
-}
-
-/// 实际码率用于跨档排序；源码率 0 视为蓝光 10M 档，单独标记为 source。
-fn effective_bitrate(bitrate: u32) -> u32 {
-    if bitrate == 0 {
-        10_000
-    } else {
-        bitrate
-    }
-}
-
-fn rank_key_for_bitrate(bitrate: u32) -> (u32, bool) {
-    (effective_bitrate(bitrate), bitrate == 0)
-}
-
-fn option_rank_key(option: &HuyaQualityOption) -> (u32, bool) {
-    rank_key_for_bitrate(option.bitrate)
 }
 
 fn option_to_quality(option: &HuyaQualityOption) -> Quality {
@@ -638,11 +906,47 @@ fn default_quality() -> Quality {
     }
 }
 
+fn short_quality_label(label: &str) -> String {
+    let mut text = label.trim();
+    loop {
+        let candidate = text
+            .strip_suffix('）')
+            .and_then(|rest| rest.rfind('（').map(|index| &rest[..index]))
+            .or_else(|| {
+                text.strip_suffix(')')
+                    .and_then(|rest| rest.rfind('(').map(|index| &rest[..index]))
+            });
+        match candidate.map(str::trim_end) {
+            Some(prefix) if !prefix.is_empty() => text = prefix,
+            _ => break,
+        }
+    }
+    text.to_string()
+}
+
 /// 从房间 vMultiStreamInfo 生成画质菜单：保留 H.264 与高码率 HEVC 的真实档位。
 fn quality_options(stream: &Value, availability_cap: u32, recording: bool) -> Vec<QualityInfo> {
-    let mut quality_map: BTreeMap<u32, (bool, (u32, bool), QualityInfo)> = BTreeMap::new();
+    quality_options_with_probe_state(stream, availability_cap, recording, None)
+}
+
+/// `hdr_probe_uncertain` 为 None 表示调用方未提供探测状态，此时对无法确认的 4K HDR
+/// 档位不声明不可用原因；Some(true) 表示探测超时/异常，Some(false) 表示有明确拒绝证据。
+fn quality_options_with_probe_state(
+    stream: &Value,
+    availability_cap: u32,
+    recording: bool,
+    hdr_probe_uncertain: Option<bool>,
+) -> Vec<QualityInfo> {
+    let mut qualities: Vec<QualityInfo> = Vec::new();
     for option in parse_quality_options(stream, recording) {
         let h264 = option.codec == Codec::H264;
+        let codec = if h264 { "h264" } else { "h265" };
+        if let Some(existing) = qualities.iter_mut().find(|quality| quality.qn == option.qn) {
+            if !existing.codecs.iter().any(|item| item == codec) {
+                existing.codecs.push(codec.to_string());
+            }
+            continue;
+        }
         let hint = if !h264 {
             format!(
                 "HEVC · {}",
@@ -658,37 +962,30 @@ fn quality_options(stream: &Value, availability_cap: u32, recording: bool) -> Ve
             format!("{} kbps", option.bitrate)
         };
         let available = h264 || quality_available(option.qn, availability_cap);
-        let hint = if !available && option.qn >= 20_000 {
-            format!("{hint} · 当前不可用")
+        let hdr_unconfirmed = option.qn == 30_000
+            && match hdr_probe_uncertain {
+                Some(true) => true,
+                Some(false) => false,
+                None => availability_cap > 15_100,
+            };
+        let unavailable_reason = if available || hdr_unconfirmed {
+            None
         } else {
-            hint
+            Some("unavailable".to_string())
         };
-        let info = QualityInfo {
+        qualities.push(QualityInfo {
             qn: option.qn,
             label: option.name.clone(),
             hint: Some(hint),
             available,
-            codec: Some(if h264 { "h264" } else { "h265" }.into()),
-        };
-        let rank = option_rank_key(&option);
-        match quality_map.get(&option.qn) {
-            Some((current_h264, current_rank, _))
-                if (*current_h264, *current_rank) >= (h264, rank) => {}
-            _ => {
-                quality_map.insert(option.qn, (h264, rank, info));
-            }
-        }
+            codec: Some(codec.to_string()),
+            short_label: Some(short_quality_label(&option.name)),
+            codecs: vec![codec.to_string()],
+            unavailable_reason,
+            rank_kbps: option.rank_kbps,
+        });
     }
-    let mut ranked: Vec<((u32, bool), QualityInfo)> = quality_map
-        .into_values()
-        .map(|(_, rank, quality)| (rank, quality))
-        .collect();
-    ranked.sort_by(|(left_rank, left), (right_rank, right)| {
-        right_rank
-            .cmp(left_rank)
-            .then_with(|| right.qn.cmp(&left.qn))
-    });
-    ranked.into_iter().map(|(_, quality)| quality).collect()
+    qualities
 }
 
 /// HEVC 专用档位的 qn → 精确码率；普通 qn 仍走 H.264 档位表。
@@ -718,32 +1015,15 @@ fn allowed_by_cap(option: &HuyaQualityOption, cap_qn: u32) -> bool {
     option.codec == Codec::H264 || option.qn <= cap_qn
 }
 
-fn target_rank_key(qn: u32) -> (u32, bool) {
-    match qn {
-        0 | 40_000 => rank_key_for_bitrate(0),
-        10_000 => (10_000, true),
-        400 => (4_000, false),
-        250 => (2_000, false),
-        150 => (1_000, false),
-        80 => (500, false),
-        15_000 => (14_000, false),
-        15_100 => (14_100, false),
-        20_000 => (20_000, false),
-        30_000 => (20_100, false),
-        value if value >= CUSTOM_QN_BASE => rank_key_for_bitrate(value - CUSTOM_QN_BASE),
-        _ => {
-            let bitrate = target_bitrate(qn);
-            rank_key_for_bitrate(bitrate)
-        }
-    }
-}
-
 fn is_special_target_qn(qn: u32) -> bool {
     matches!(qn, 15_100 | 30_000)
 }
 
-/// 选档核心：recording=true 为录制策略（D1 低档优先、D2 普通档排除 HDR/杜比），
-/// recording=false 保持旧观看策略（优先原码率/HEVC 精确回选，允许特殊档回退）。
+/// 选档核心：录制与观看共用普通档排除 HDR/杜比（D2）、特殊档先同清晰度普通版
+/// 再按等价档/最近低档/最近高档回退的规则；观看仅自动 `qn=0` 保留 H.264 优先策略。
+///
+/// options 已按同场证据排成最佳在前；未确认排名的源码率档只按平台清单位置参与排序，
+/// 与菜单和录制比较器使用同一档位依据。
 fn select_quality_with_policy(
     stream: &Value,
     qn: u32,
@@ -773,11 +1053,7 @@ fn select_quality_with_policy(
         } else {
             filtered.as_slice()
         };
-        source
-            .iter()
-            .copied()
-            .max_by_key(|option| (option_rank_key(option), option.codec == Codec::H264))
-            .map(option_to_quality)
+        source.first().copied().map(option_to_quality)
     };
 
     if qn == 0 || qn == 40_000 {
@@ -812,107 +1088,181 @@ fn select_quality_with_policy(
                     && !option.special
                     && (4_000..10_000).contains(&option.bitrate)
             })
-            .min_by_key(|option| option_rank_key(option));
+            .min_by_key(|option| (option.rank_kbps, option.platform_index));
         if let Some(option) = blue {
             return Some(option_to_quality(option));
         }
     }
 
-    if !recording {
-        if let Some(target_bitrate) = hevc_bitrate_for_qn(qn) {
-            let high_hevc: Vec<&HuyaQualityOption> = allowed
-                .iter()
-                .copied()
-                .filter(|option| {
-                    option.codec != Codec::H264 && (option.bitrate == 0 || option.bitrate >= 14_000)
-                })
-                .collect();
-            if let Some(option) = high_hevc
-                .iter()
-                .copied()
-                .find(|option| option.bitrate == target_bitrate)
-            {
-                return Some(option_to_quality(option));
-            }
-            if let Some(option) = high_hevc
-                .iter()
-                .copied()
-                .max_by_key(|option| option_rank_key(option))
-            {
-                return Some(option_to_quality(option));
-            }
-        }
-    }
-
-    let candidates: Vec<&HuyaQualityOption> = if recording {
-        if is_special_target_qn(qn) {
-            // 明确选 HDR/杜比：先找同清晰度普通版，再做低档/高档回退；不换另一种特殊版本。
-            let counterpart = match qn {
-                15_100 => Some(15_000),
-                30_000 => Some(20_000),
-                _ => None,
-            };
-            if let Some(option) = counterpart.and_then(|q| {
-                allowed
-                    .iter()
-                    .find(|option| option.qn == q && !option.special)
-            }) {
-                return Some(option_to_quality(option));
-            }
-            // 普通同分辨率不存在时，允许同为 HDR 的较低档，禁止跨入杜比。
-            let catalog = quality_options(stream, cap_qn, true);
+    let catalog = quality_options(stream, cap_qn, recording);
+    let candidates: Vec<&HuyaQualityOption> = if is_special_target_qn(qn) {
+        // 明确选 HDR/杜比：观看与录制统一先找同清晰度普通版，再做低档/高档回退；
+        // 不换另一种特殊版本。原 high_hevc.first() 可能越过同清晰度普通版。
+        let counterpart = match qn {
+            15_100 => Some(15_000),
+            30_000 => Some(20_000),
+            _ => None,
+        };
+        if let Some(option) = counterpart.and_then(|q| {
             allowed
                 .iter()
-                .copied()
-                .filter(|option| crate::platform::allowed_quality("huya", &catalog, qn, option.qn))
-                .collect()
-        } else {
-            // D2：明确普通档不回退到 HDR/杜比；只有最高可用允许特殊版本。
-            allowed
-                .iter()
-                .copied()
-                .filter(|option| !option.special)
-                .collect()
+                .find(|option| option.qn == q && !option.special)
+        }) {
+            return Some(option_to_quality(option));
         }
+        // 普通同分辨率不存在时，允许同为 HDR 的较低档，禁止跨入杜比。
+        allowed
+            .iter()
+            .copied()
+            .filter(|option| crate::platform::allowed_quality("huya", &catalog, qn, option.qn))
+            .collect()
     } else {
-        allowed.clone()
+        // D2：明确普通档不回退到 HDR/杜比（观看与录制一致）；特殊档的过滤只做一次，
+        // 后续按等价档、最近低档、最近高档回退，不能再次筛成空集。
+        allowed
+            .iter()
+            .copied()
+            .filter(|option| {
+                !option.special && crate::platform::allowed_quality("huya", &catalog, qn, option.qn)
+            })
+            .collect()
     };
     if candidates.is_empty() {
         return None;
     }
 
-    let target = target_rank_key(qn);
+    let equal: Vec<&HuyaQualityOption> = candidates
+        .iter()
+        .copied()
+        .filter(|option| {
+            crate::platform::compare_quality("huya", &catalog, qn, option.qn)
+                == Some(std::cmp::Ordering::Equal)
+        })
+        .collect();
+    if let Some(option) = equal
+        .into_iter()
+        .min_by_key(|option| (option.codec != Codec::H264, option.qn))
+    {
+        return Some(option_to_quality(option));
+    }
     let lower: Vec<&HuyaQualityOption> = candidates
         .iter()
         .copied()
-        .filter(|option| option_rank_key(option) < target)
+        .filter(|option| {
+            crate::platform::compare_quality("huya", &catalog, qn, option.qn)
+                == Some(std::cmp::Ordering::Greater)
+        })
         .collect();
-    if let Some(option) = lower
-        .into_iter()
-        .max_by_key(|option| (option_rank_key(option), option.codec == Codec::H264))
-    {
+    if let Some(option) = lower.first().copied() {
         return Some(option_to_quality(option));
     }
     let higher: Vec<&HuyaQualityOption> = candidates
         .iter()
         .copied()
-        .filter(|option| option_rank_key(option) > target)
+        .filter(|option| {
+            crate::platform::compare_quality("huya", &catalog, qn, option.qn)
+                == Some(std::cmp::Ordering::Less)
+        })
         .collect();
-    if let Some(option) = higher
-        .into_iter()
-        .min_by_key(|option| (option_rank_key(option), option.codec != Codec::H264))
-    {
-        return Some(option_to_quality(option));
-    }
-    if let Some(option) = candidates
-        .iter()
-        .copied()
-        .filter(|option| option_rank_key(option) == target)
-        .min_by_key(|option| (option.codec != Codec::H264, option.qn))
-    {
+    if let Some(option) = higher.into_iter().min_by(|left, right| {
+        crate::platform::compare_quality("huya", &catalog, left.qn, right.qn)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| (left.codec != Codec::H264).cmp(&(right.codec != Codec::H264)))
+            .then_with(|| left.platform_index.cmp(&right.platform_index))
+    }) {
         return Some(option_to_quality(option));
     }
     candidates.first().copied().map(option_to_quality)
+}
+
+/// 已选档位为空时：无平台清单的旧房间保留原画兜底；已有清单却无合规普通档时
+/// 不得凭空生成不存在的普通档。
+fn resolve_plan_quality(
+    selected: Option<Quality>,
+    has_stream_options: bool,
+) -> Result<Quality, PlatformError> {
+    match selected {
+        Some(quality) => Ok(quality),
+        None if !has_stream_options => Ok(default_quality()),
+        None => Err(PlatformError::Parse(
+            "当前直播没有符合画质设置的普通画质".into(),
+        )),
+    }
+}
+
+/// 观看选中 HEVC 时，从同一份平台清单挑一条可合法回选的 H.264 备用档。
+///
+/// 「最高可用」沿用原有最高 H.264 备用；显式 HEVC 目标按 §4.1 手选顺序先等价、
+/// 最近低档、最近高档只取一条普通 H.264；自动模式与录制路径不附带备用候选。
+fn watch_h264_backup_quality(
+    stream: &Value,
+    qn: u32,
+    cap_qn: u32,
+    selected: &Quality,
+    recording: bool,
+) -> Option<Quality> {
+    if recording || selected.codec != Codec::H265 || qn == 0 {
+        return None;
+    }
+    let options = parse_quality_options(stream, false);
+    if qn == 40_000 {
+        let ordinary = options.iter().find(|option| {
+            option.codec == Codec::H264 && !option.special && allowed_by_cap(option, cap_qn)
+        });
+        let any_h264 = options
+            .iter()
+            .find(|option| option.codec == Codec::H264 && allowed_by_cap(option, cap_qn));
+        return ordinary.or(any_h264).map(option_to_quality);
+    }
+    let catalog = quality_options(stream, cap_qn, false);
+    let target_is_hevc = catalog
+        .iter()
+        .find(|quality| quality.qn == qn)
+        .and_then(|quality| quality.codec.as_deref())
+        .is_some_and(|codec| codec.eq_ignore_ascii_case("h265"))
+        || hevc_bitrate_for_qn(qn).is_some();
+    if !target_is_hevc {
+        return None;
+    }
+    let candidates: Vec<&HuyaQualityOption> = options
+        .iter()
+        .filter(|option| {
+            option.codec == Codec::H264
+                && !option.special
+                && allowed_by_cap(option, cap_qn)
+                && crate::platform::allowed_quality("huya", &catalog, qn, option.qn)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    let equal = candidates.iter().copied().find(|option| {
+        crate::platform::compare_quality("huya", &catalog, qn, option.qn)
+            == Some(std::cmp::Ordering::Equal)
+    });
+    if let Some(option) = equal {
+        return Some(option_to_quality(option));
+    }
+    let lower = candidates.iter().copied().find(|option| {
+        crate::platform::compare_quality("huya", &catalog, qn, option.qn)
+            == Some(std::cmp::Ordering::Greater)
+    });
+    if let Some(option) = lower {
+        return Some(option_to_quality(option));
+    }
+    candidates
+        .iter()
+        .copied()
+        .filter(|option| {
+            crate::platform::compare_quality("huya", &catalog, qn, option.qn)
+                == Some(std::cmp::Ordering::Less)
+        })
+        .min_by(|left, right| {
+            crate::platform::compare_quality("huya", &catalog, left.qn, right.qn)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| left.platform_index.cmp(&right.platform_index))
+        })
+        .map(option_to_quality)
 }
 
 #[cfg(test)]
@@ -927,6 +1277,7 @@ fn pick_quality(stream: &Value, qn: u32, cap_qn: u32) -> Quality {
 
 /// qn → 期望码率（kbps）：10000 原画、400 蓝光 4M、250 超清 2M、150 高清、80 流畅。
 /// 非标准 H.264 档位用 100000 + 实际码率，例如 6M=106000、8M=108000。
+#[cfg(test)]
 fn target_bitrate(qn: u32) -> u32 {
     match qn {
         0 | 10000 | 20000 | 30000 | 40000 => 0,
@@ -979,19 +1330,15 @@ fn candidate(
             quality.bitrate,
             quality.codec.as_str()
         ),
-        name: if crate::platform::recording_selection() {
-            format!(
-                "{} · FLV · {}",
-                quality.name,
-                if quality.codec == Codec::H265 {
-                    "HEVC"
-                } else {
-                    "H.264"
-                }
-            )
-        } else {
-            format!("{} · FLV", quality.name)
-        },
+        name: format!(
+            "{} · FLV · {}",
+            quality.name,
+            if quality.codec == Codec::H265 {
+                "HEVC"
+            } else {
+                "H.264"
+            }
+        ),
         weight,
         format,
         codec: Some(quality.codec),
@@ -1509,17 +1856,49 @@ mod tests {
             quality_caps_for_request(30_000, Some(quality_cap(Some(false), Some(true))));
         assert!(quality_available_by_qn(&stream, availability_cap, 20_000));
         assert!(!quality_available_by_qn(&stream, availability_cap, 30_000));
-        let unavailable_hint = quality_options(&stream, availability_cap, true)
+        let unavailable =
+            quality_options_with_probe_state(&stream, availability_cap, true, Some(false))
+                .into_iter()
+                .find(|quality| quality.qn == 30_000)
+                .unwrap();
+        assert_eq!(unavailable.hint.as_deref(), Some("HEVC · 20100 kbps"));
+        assert_eq!(
+            unavailable.unavailable_reason.as_deref(),
+            Some("unavailable")
+        );
+        assert_eq!(unavailable.codecs, vec!["h265".to_string()]);
+        let available = quality_options(&stream, availability_cap, true)
+            .into_iter()
+            .find(|quality| quality.qn == 15_100)
+            .unwrap();
+        assert_eq!(available.unavailable_reason, None);
+
+        let uncertain =
+            quality_options_with_probe_state(&stream, availability_cap, true, Some(true))
+                .into_iter()
+                .find(|quality| quality.qn == 30_000)
+                .unwrap();
+        assert!(!uncertain.available);
+        assert_eq!(uncertain.unavailable_reason, None);
+        let conservative = quality_options(&stream, availability_cap, true)
             .into_iter()
             .find(|quality| quality.qn == 30_000)
-            .unwrap()
-            .hint
-            .unwrap_or_default();
-        assert!(unavailable_hint.contains("当前不可用"));
+            .unwrap();
+        assert_eq!(conservative.unavailable_reason, None);
+
+        let confirmed_both = quality_options(&stream, 15_100, true);
+        for qn in [20_000, 30_000] {
+            let tier = confirmed_both
+                .iter()
+                .find(|quality| quality.qn == qn)
+                .unwrap();
+            assert!(!tier.available);
+            assert_eq!(tier.unavailable_reason.as_deref(), Some("unavailable"));
+        }
     }
 
     #[test]
-    fn unavailable_4k_falls_back_to_2k_hdr() {
+    fn unavailable_4k_falls_back_to_ordinary_h264_without_hdr() {
         let stream = serde_json::json!({
             "vMultiStreamInfo": [
                 { "sDisplayName": "4K HDR", "iBitRate": 20100, "iCodecType": 1 },
@@ -1528,13 +1907,13 @@ mod tests {
                 { "sDisplayName": "蓝光10M", "iBitRate": 0, "iCodecType": 0 }
             ]
         });
-        // 两种 4K 都探测到 403：用户保存的 4K 偏好必须回落到 2K HDR。
+        // 两种 4K 都探测到 403：普通 4K 偏好不能落入 2K HDR，回落到同场普通 H.264。
         let cap = quality_cap(Some(false), Some(false));
         assert_eq!(cap, 15_100);
         let chosen = pick_quality(&stream, 20_000, cap);
         assert_eq!(
             (chosen.bitrate, chosen.qn, chosen.codec),
-            (14_100, 15_100, Codec::H265)
+            (0, 100_000, Codec::H264)
         );
         // 实际探测确认 4K 可出流时，保留用户选择的 4K。
         let four_k = serde_json::json!({
@@ -1596,6 +1975,1091 @@ mod tests {
         assert_eq!(qualities[1].label, "蓝光6M");
         assert!(qualities[0].hint.as_deref().unwrap_or("").contains("8000"));
         assert!(qualities[1].hint.as_deref().unwrap_or("").contains("6000"));
+    }
+
+    fn huya_mixed_30m_and_hevc_stream() -> Value {
+        serde_json::json!({
+            "data": [{
+                "gameLiveInfo": { "bitRate": 30000 },
+                "gameStreamInfoList": [{
+                    "sStreamName": "919191-1024",
+                    "sFlvUrl": "https://tx.flv.huya.com/src",
+                    "sFlvUrlSuffix": "flv",
+                    "sFlvAntiCode": ANTI,
+                    "sCdnType": "TX",
+                    "iWebPriorityRate": 5
+                }]
+            }],
+            "vMultiStreamInfo": [
+                { "sDisplayName": "4K HDR", "iBitRate": 20100, "iCodecType": 1 },
+                { "sDisplayName": "4K", "iBitRate": 20000, "iCodecType": 1 },
+                { "sDisplayName": "2K HDR", "iBitRate": 14100, "iCodecType": 1 },
+                { "sDisplayName": "2K", "iBitRate": 14000, "iCodecType": 1 },
+                { "sDisplayName": "蓝光30M", "iBitRate": 0, "iCodecType": 0 },
+                { "sDisplayName": "蓝光20M", "iBitRate": 20000, "iCodecType": 0 },
+                { "sDisplayName": "蓝光4M", "iBitRate": 4000, "iCodecType": 0 }
+            ]
+        })
+    }
+
+    #[test]
+    fn huya_cross_codec_special_and_source_follow_trusted_platform_order() {
+        let stream = huya_mixed_30m_and_hevc_stream();
+        let qualities = quality_options(&stream, 30_000, true);
+        let qns: Vec<u32> = qualities.iter().map(|quality| quality.qn).collect();
+        assert_eq!(
+            qns,
+            vec![
+                30_000,  // 4K HDR special
+                15_100,  // 2K HDR special
+                100_000, // 蓝光30M source
+                120_000, // 蓝光20M
+                20_000,  // 4K ordinary HEVC
+                15_000,  // 2K ordinary HEVC
+                104_000, // 蓝光4M
+            ]
+        );
+        let source = qualities
+            .iter()
+            .find(|quality| quality.qn == 100_000)
+            .unwrap();
+        assert_eq!(source.rank_kbps, Some(30_000));
+        let labels: Vec<&str> = qualities
+            .iter()
+            .map(|quality| quality.label.as_str())
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                "4K HDR",
+                "2K HDR",
+                "蓝光30M",
+                "蓝光20M",
+                "4K",
+                "2K",
+                "蓝光4M"
+            ]
+        );
+        assert_eq!(
+            crate::platform::compare_quality("huya", &qualities, 30_000, 100_000),
+            Some(std::cmp::Ordering::Greater),
+            "special 4K HDR follows trusted platform order above source 30M"
+        );
+        assert_eq!(
+            crate::platform::compare_quality("huya", &qualities, 15_100, 100_000),
+            Some(std::cmp::Ordering::Greater),
+            "special 2K HDR follows trusted platform order above source 30M"
+        );
+        assert_eq!(
+            crate::platform::compare_quality("huya", &qualities, 100_000, 120_000),
+            Some(std::cmp::Ordering::Greater),
+            "919191 source 30M remains above 20M"
+        );
+        assert_eq!(
+            crate::platform::compare_quality("huya", &qualities, 100_000, 20_000),
+            Some(std::cmp::Ordering::Greater),
+            "ordinary low-bitrate HEVC 4K is not promoted above source 30M"
+        );
+        assert_eq!(
+            crate::platform::compare_quality("huya", &qualities, 120_000, 20_000),
+            Some(std::cmp::Ordering::Equal),
+            "同码率 H.264 20M 与普通 HEVC 4K 等价，不把普通 HEVC 提升为高档"
+        );
+        assert_eq!(
+            crate::platform::compare_quality("huya", &qualities, 20_000, 15_000),
+            Some(std::cmp::Ordering::Greater)
+        );
+        let highest_watch = select_quality_with_policy(&stream, 40_000, 30_000, false).unwrap();
+        assert_eq!(
+            (highest_watch.bitrate, highest_watch.qn, highest_watch.codec),
+            (20_100, 30_000, Codec::H265)
+        );
+        let highest_record = select_quality_with_policy(&stream, 40_000, 30_000, true).unwrap();
+        assert_eq!(
+            (
+                highest_record.bitrate,
+                highest_record.qn,
+                highest_record.codec
+            ),
+            (20_100, 30_000, Codec::H265)
+        );
+        let manual_20m = select_quality_with_policy(&stream, 120_000, 30_000, true).unwrap();
+        assert_eq!((manual_20m.bitrate, manual_20m.qn), (20_000, 120_000));
+        let manual_4k_ordinary = select_quality_with_policy(&stream, 20_000, 30_000, true).unwrap();
+        assert_eq!(
+            (
+                manual_4k_ordinary.bitrate,
+                manual_4k_ordinary.qn,
+                manual_4k_ordinary.codec
+            ),
+            (20_000, 20_000, Codec::H265)
+        );
+        let manual_source = select_quality_with_policy(&stream, 100_000, 30_000, false).unwrap();
+        assert_eq!((manual_source.bitrate, manual_source.qn), (0, 100_000));
+    }
+
+    #[test]
+    fn huya_low_bitrate_ordinary_hevc_is_not_promoted_by_platform_order() {
+        let stream = serde_json::json!({
+            "data": [{ "gameLiveInfo": { "bitRate": 30000 } }],
+            "vMultiStreamInfo": [
+                { "sDisplayName": "4K", "iBitRate": 20000, "iCodecType": 1 },
+                { "sDisplayName": "蓝光30M", "iBitRate": 0, "iCodecType": 0 },
+                { "sDisplayName": "蓝光20M", "iBitRate": 20000, "iCodecType": 0 },
+                { "sDisplayName": "蓝光4M", "iBitRate": 4000, "iCodecType": 0 }
+            ]
+        });
+        let qualities = quality_options(&stream, 30_000, true);
+        let qns: Vec<u32> = qualities.iter().map(|quality| quality.qn).collect();
+        assert_eq!(qns, vec![100_000, 120_000, 20_000, 104_000]);
+        assert_eq!(
+            crate::platform::compare_quality("huya", &qualities, 100_000, 20_000),
+            Some(std::cmp::Ordering::Greater),
+            "ordinary HEVC 4K cannot be promoted above higher source 30M"
+        );
+        assert_eq!(
+            crate::platform::compare_quality("huya", &qualities, 120_000, 20_000),
+            Some(std::cmp::Ordering::Equal),
+            "同码率 20M 与普通 HEVC 4K 等价而非提升后者"
+        );
+        let highest = select_quality_with_policy(&stream, 40_000, 30_000, false).unwrap();
+        assert_eq!(
+            (highest.bitrate, highest.qn, highest.name.as_str()),
+            (0, 100_000, "蓝光30M")
+        );
+        let manual_4k = select_quality_with_policy(&stream, 20_000, 30_000, true).unwrap();
+        assert_eq!((manual_4k.bitrate, manual_4k.qn), (20_000, 20_000));
+
+        let ordinary_higher = serde_json::json!({
+            "vMultiStreamInfo": [
+                { "sDisplayName": "2K", "iBitRate": 14000, "iCodecType": 1 },
+                { "sDisplayName": "蓝光20M", "iBitRate": 20000, "iCodecType": 0 },
+                { "sDisplayName": "蓝光4M", "iBitRate": 4000, "iCodecType": 0 }
+            ]
+        });
+        let qualities = quality_options(&ordinary_higher, 30_000, true);
+        let qns: Vec<u32> = qualities.iter().map(|quality| quality.qn).collect();
+        assert_eq!(qns, vec![120_000, 15_000, 104_000]);
+        assert_eq!(
+            crate::platform::compare_quality("huya", &qualities, 120_000, 15_000),
+            Some(std::cmp::Ordering::Greater),
+            "low-bitrate ordinary HEVC 2K cannot outrank higher-bitrate H.264 20M"
+        );
+        let highest = select_quality_with_policy(&ordinary_higher, 40_000, 30_000, false).unwrap();
+        assert_eq!(
+            (highest.bitrate, highest.qn, highest.codec),
+            (20_000, 120_000, Codec::H264)
+        );
+    }
+
+    #[test]
+    fn huya_ordinary_cross_codec_bitrate_order_is_symmetric_and_equivalent() {
+        // 反向乱序：较低 H.264 10M 列在前，较高普通 HEVC 20M 列在后，仍按可靠码率选 20M。
+        let reverse = serde_json::json!({
+            "vMultiStreamInfo": [
+                { "sDisplayName": "蓝光10M", "iBitRate": 10000, "iCodecType": 0 },
+                { "sDisplayName": "原画20M-265", "iBitRate": 20000, "iCodecType": 2 }
+            ]
+        });
+        for recording in [false, true] {
+            let qualities = quality_options(&reverse, 30_000, recording);
+            let labels: Vec<&str> = qualities
+                .iter()
+                .map(|quality| quality.label.as_str())
+                .collect();
+            assert_eq!(labels, vec!["原画20M-265", "蓝光10M"]);
+            let qns: Vec<u32> = qualities.iter().map(|quality| quality.qn).collect();
+            assert_eq!(qns, vec![20_000, 110_000]);
+            assert_eq!(
+                crate::platform::compare_quality("huya", &qualities, 20_000, 110_000),
+                Some(std::cmp::Ordering::Greater)
+            );
+            assert_eq!(
+                crate::platform::compare_quality("huya", &qualities, 110_000, 20_000),
+                Some(std::cmp::Ordering::Less)
+            );
+        }
+        let highest_watch = select_quality_with_policy(&reverse, 40_000, 30_000, false).unwrap();
+        assert_eq!(
+            (highest_watch.bitrate, highest_watch.qn, highest_watch.codec),
+            (20_000, 20_000, Codec::H265)
+        );
+        for qn in [0, 40_000] {
+            let highest_record = select_quality_with_policy(&reverse, qn, 30_000, true).unwrap();
+            assert_eq!(
+                (
+                    highest_record.bitrate,
+                    highest_record.qn,
+                    highest_record.codec
+                ),
+                (20_000, 20_000, Codec::H265),
+                "qn={qn}"
+            );
+        }
+        let auto = select_quality_with_policy(&reverse, 0, 30_000, false).unwrap();
+        assert_eq!(
+            (auto.bitrate, auto.qn, auto.codec),
+            (10_000, 110_000, Codec::H264),
+            "自动观看仍沿用原有 H.264 优先策略"
+        );
+        for recording in [false, true] {
+            let manual_h264 =
+                select_quality_with_policy(&reverse, 110_000, 30_000, recording).unwrap();
+            assert_eq!(
+                (manual_h264.bitrate, manual_h264.qn, manual_h264.codec),
+                (10_000, 110_000, Codec::H264)
+            );
+            let manual_hevc =
+                select_quality_with_policy(&reverse, 20_000, 30_000, recording).unwrap();
+            assert_eq!(
+                (manual_hevc.bitrate, manual_hevc.qn, manual_hevc.codec),
+                (20_000, 20_000, Codec::H265)
+            );
+        }
+
+        // 正向乱序：普通 HEVC 2K 列在更高码率 H.264 20M 之前，仍排在 20M 与 4M 之间。
+        let forward = serde_json::json!({
+            "vMultiStreamInfo": [
+                { "sDisplayName": "2K", "iBitRate": 14000, "iCodecType": 1 },
+                { "sDisplayName": "蓝光20M", "iBitRate": 20000, "iCodecType": 0 },
+                { "sDisplayName": "蓝光4M", "iBitRate": 4000, "iCodecType": 0 }
+            ]
+        });
+        let qualities = quality_options(&forward, 30_000, true);
+        let labels: Vec<&str> = qualities
+            .iter()
+            .map(|quality| quality.label.as_str())
+            .collect();
+        assert_eq!(labels, vec!["蓝光20M", "2K", "蓝光4M"]);
+        let qns: Vec<u32> = qualities.iter().map(|quality| quality.qn).collect();
+        assert_eq!(qns, vec![120_000, 15_000, 104_000]);
+        assert_eq!(
+            crate::platform::compare_quality("huya", &qualities, 120_000, 15_000),
+            Some(std::cmp::Ordering::Greater)
+        );
+        assert_eq!(
+            crate::platform::compare_quality("huya", &qualities, 15_000, 104_000),
+            Some(std::cmp::Ordering::Greater)
+        );
+        let highest_watch = select_quality_with_policy(&forward, 40_000, 30_000, false).unwrap();
+        assert_eq!(
+            (highest_watch.bitrate, highest_watch.qn, highest_watch.codec),
+            (20_000, 120_000, Codec::H264)
+        );
+        let highest_record = select_quality_with_policy(&forward, 40_000, 30_000, true).unwrap();
+        assert_eq!(
+            (
+                highest_record.bitrate,
+                highest_record.qn,
+                highest_record.codec
+            ),
+            (20_000, 120_000, Codec::H264)
+        );
+
+        // 等价：同码率 HEVC 列在 H.264 前，菜单仍 H.264 优先且比较器返回同档。
+        let equal = serde_json::json!({
+            "vMultiStreamInfo": [
+                { "sDisplayName": "4K", "iBitRate": 20000, "iCodecType": 1 },
+                { "sDisplayName": "蓝光20M", "iBitRate": 20000, "iCodecType": 0 }
+            ]
+        });
+        for recording in [false, true] {
+            let qualities = quality_options(&equal, 30_000, recording);
+            let labels: Vec<&str> = qualities
+                .iter()
+                .map(|quality| quality.label.as_str())
+                .collect();
+            assert_eq!(labels, vec!["蓝光20M", "4K"]);
+            let qns: Vec<u32> = qualities.iter().map(|quality| quality.qn).collect();
+            assert_eq!(qns, vec![120_000, 20_000]);
+            assert_eq!(
+                crate::platform::compare_quality("huya", &qualities, 120_000, 20_000),
+                Some(std::cmp::Ordering::Equal)
+            );
+            assert_eq!(
+                crate::platform::compare_quality("huya", &qualities, 20_000, 120_000),
+                Some(std::cmp::Ordering::Equal)
+            );
+        }
+        let highest_watch = select_quality_with_policy(&equal, 40_000, 30_000, false).unwrap();
+        assert_eq!(
+            (highest_watch.bitrate, highest_watch.qn, highest_watch.codec),
+            (20_000, 120_000, Codec::H264)
+        );
+        let highest_record = select_quality_with_policy(&equal, 40_000, 30_000, true).unwrap();
+        assert_eq!(
+            (
+                highest_record.bitrate,
+                highest_record.qn,
+                highest_record.codec
+            ),
+            (20_000, 120_000, Codec::H264)
+        );
+        let manual_4k = select_quality_with_policy(&equal, 20_000, 30_000, false).unwrap();
+        assert_eq!(
+            (manual_4k.bitrate, manual_4k.qn, manual_4k.codec),
+            (20_000, 20_000, Codec::H265)
+        );
+    }
+
+    #[test]
+    fn huya_conflicting_platform_order_falls_back_to_bitrate_order() {
+        let stream = serde_json::json!({
+            "data": [{ "gameLiveInfo": { "bitRate": 30000 } }],
+            "vMultiStreamInfo": [
+                { "sDisplayName": "2K", "iBitRate": 14000, "iCodecType": 1 },
+                { "sDisplayName": "4K", "iBitRate": 20000, "iCodecType": 1 },
+                { "sDisplayName": "蓝光30M", "iBitRate": 0, "iCodecType": 0 },
+                { "sDisplayName": "蓝光20M", "iBitRate": 20000, "iCodecType": 0 },
+                { "sDisplayName": "蓝光4M", "iBitRate": 4000, "iCodecType": 0 }
+            ]
+        });
+        assert!(!platform_order_reliable(&parse_quality_options(
+            &stream, true
+        )));
+        let qualities = quality_options(&stream, 30_000, true);
+        let qns: Vec<u32> = qualities.iter().map(|quality| quality.qn).collect();
+        assert_eq!(
+            qns,
+            vec![100_000, 120_000, 20_000, 15_000, 104_000],
+            "conflicting HEVC order falls back to explicit bitrate order"
+        );
+        assert_eq!(
+            crate::platform::compare_quality("huya", &qualities, 100_000, 15_000),
+            Some(std::cmp::Ordering::Greater)
+        );
+        assert_eq!(
+            crate::platform::compare_quality("huya", &qualities, 20_000, 15_000),
+            Some(std::cmp::Ordering::Greater)
+        );
+        assert_eq!(
+            crate::platform::compare_quality("huya", &qualities, 120_000, 15_000),
+            Some(std::cmp::Ordering::Greater)
+        );
+    }
+
+    #[test]
+    fn watching_ordinary_2k_missing_blocks_hdr_and_prefers_lower_then_higher() {
+        let hdr_and_lower = serde_json::json!({
+            "vMultiStreamInfo": [
+                { "sDisplayName": "4K HDR", "iBitRate": 20100, "iCodecType": 1 },
+                { "sDisplayName": "4K", "iBitRate": 20000, "iCodecType": 1 },
+                { "sDisplayName": "2K HDR", "iBitRate": 14100, "iCodecType": 1 },
+                { "sDisplayName": "蓝光4M", "iBitRate": 4000, "iCodecType": 0 },
+                { "sDisplayName": "超清", "iBitRate": 2000, "iCodecType": 0 }
+            ]
+        });
+        let chosen = select_quality_with_policy(&hdr_and_lower, 15_000, 30_000, false).unwrap();
+        assert_eq!(
+            (chosen.bitrate, chosen.qn, chosen.codec),
+            (4_000, 400, Codec::H264),
+            "普通 2K 缺失先取最近低档普通 H.264，不进入 HDR"
+        );
+
+        let hdr_only = serde_json::json!({
+            "vMultiStreamInfo": [
+                { "sDisplayName": "4K HDR", "iBitRate": 20100, "iCodecType": 1 },
+                { "sDisplayName": "2K HDR", "iBitRate": 14100, "iCodecType": 1 }
+            ]
+        });
+        assert!(
+            select_quality_with_policy(&hdr_only, 15_000, 30_000, false).is_none(),
+            "只剩 HDR 时普通 2K 不回退到 HDR"
+        );
+
+        let no_lower = serde_json::json!({
+            "vMultiStreamInfo": [
+                { "sDisplayName": "4K HDR", "iBitRate": 20100, "iCodecType": 1 },
+                { "sDisplayName": "4K", "iBitRate": 20000, "iCodecType": 1 },
+                { "sDisplayName": "2K HDR", "iBitRate": 14100, "iCodecType": 1 }
+            ]
+        });
+        let higher = select_quality_with_policy(&no_lower, 15_000, 30_000, false).unwrap();
+        assert_eq!(
+            (higher.bitrate, higher.qn, higher.codec),
+            (20_000, 20_000, Codec::H265),
+            "没有等价或低档普通档时取最近的普通高档，不取 HDR"
+        );
+    }
+
+    #[test]
+    fn watching_equivalent_tier_precedes_lower_fallback() {
+        let stream = serde_json::json!({
+            "vMultiStreamInfo": [
+                { "sDisplayName": "蓝光4M", "iBitRate": 4000, "iCodecType": 0 },
+                { "sDisplayName": "超清", "iBitRate": 2000, "iCodecType": 0 }
+            ]
+        });
+        let qualities = quality_options(&stream, 30_000, false);
+        assert_eq!(
+            crate::platform::compare_quality("huya", &qualities, 104_000, 400),
+            Some(std::cmp::Ordering::Equal)
+        );
+        let chosen = select_quality_with_policy(&stream, 104_000, 30_000, false).unwrap();
+        assert_eq!(
+            (
+                chosen.bitrate,
+                chosen.qn,
+                chosen.name.as_str(),
+                chosen.codec
+            ),
+            (4_000, 400, "蓝光4M", Codec::H264),
+            "等价档必须先于更低档回退"
+        );
+    }
+
+    #[test]
+    fn watching_highest_hevc_exposes_same_session_h264_backup() {
+        let stream = huya_mixed_30m_and_hevc_stream();
+        let selected = select_quality_with_policy(&stream, 40_000, 30_000, false).unwrap();
+        assert_eq!(
+            (selected.bitrate, selected.qn, selected.codec),
+            (20_100, 30_000, Codec::H265)
+        );
+        let backup = watch_h264_backup_quality(&stream, 40_000, 30_000, &selected, false)
+            .expect("最高可用选中 HEVC 时必须有同场 H.264 备用");
+        assert_eq!(
+            (
+                backup.bitrate,
+                backup.qn,
+                backup.name.as_str(),
+                backup.codec
+            ),
+            (0, 100_000, "蓝光30M", Codec::H264)
+        );
+        let qualities = quality_options(&stream, 30_000, false);
+        let backup_quality = qualities
+            .iter()
+            .find(|quality| quality.qn == backup.qn)
+            .expect("备用档必须与能力清单同一档位标识");
+        assert!(backup_quality.available);
+        assert_eq!(backup_quality.codec.as_deref(), Some("h264"));
+        assert_eq!(backup_quality.codecs, vec!["h264".to_string()]);
+        assert_eq!(
+            crate::platform::compare_quality("huya", &qualities, 30_000, 100_000),
+            Some(std::cmp::Ordering::Greater),
+            "主选 HEVC 高于同场备用 H.264，供选择器在不可解码时回退"
+        );
+        let backup_candidate = candidate(
+            "https://tx.flv.huya.com/src/stream.flv".into(),
+            StreamFormat::Flv,
+            1004.75,
+            "TX",
+            "919191-1024",
+            "https://www.huya.com/919191",
+            &backup,
+        );
+        assert_eq!(backup_candidate.name, "蓝光30M · FLV · H.264");
+        assert_eq!(
+            backup_candidate.attrs.get("label").map(String::as_str),
+            Some("蓝光30M")
+        );
+        assert_eq!(
+            backup_candidate.attrs.get("qn").map(String::as_str),
+            Some("100000")
+        );
+        assert_eq!(
+            backup_candidate.attrs.get("codec").map(String::as_str),
+            Some("h264")
+        );
+        assert_eq!(backup_candidate.bitrate_kbps, None);
+        let backup_url = build_stream_url(
+            "https://tx.flv.huya.com/src",
+            "919191-1024",
+            "flv",
+            ANTI,
+            backup.bitrate,
+            backup.codec,
+        )
+        .unwrap();
+        assert!(backup_url.contains("ratio=0"));
+        assert!(backup_url.contains("codec=264"));
+
+        assert!(
+            watch_h264_backup_quality(&stream, 40_000, 30_000, &selected, true).is_none(),
+            "录制路径不附带观看备用候选"
+        );
+        let auto = select_quality_with_policy(&stream, 0, 30_000, false).unwrap();
+        assert_eq!(
+            (auto.bitrate, auto.qn, auto.codec),
+            (0, 100_000, Codec::H264),
+            "自动策略原本就优先 H.264"
+        );
+        assert!(watch_h264_backup_quality(&stream, 0, 30_000, &auto, false).is_none());
+    }
+
+    #[test]
+    fn watching_explicit_hevc_uses_manual_order_for_single_h264_backup() {
+        let stream = huya_mixed_30m_and_hevc_stream();
+        // 手选 2K 普通 HEVC：同场最高 H.264 是 30M/20M（更高档），必须按最近低档取 4M，
+        // 不能一律拿最高 H.264，也不能丢掉当前可解码的 2K 主选。
+        let target_2k = select_quality_with_policy(&stream, 15_000, 30_000, false).unwrap();
+        assert_eq!(
+            (target_2k.bitrate, target_2k.qn, target_2k.codec),
+            (14_000, 15_000, Codec::H265)
+        );
+        let backup_2k = watch_h264_backup_quality(&stream, 15_000, 30_000, &target_2k, false)
+            .expect("显式 HEVC 目标应有普通 H.264 备用");
+        assert_eq!(
+            (
+                backup_2k.bitrate,
+                backup_2k.qn,
+                backup_2k.name.as_str(),
+                backup_2k.codec
+            ),
+            (4_000, 400, "蓝光4M", Codec::H264)
+        );
+        let qualities = quality_options(&stream, 30_000, false);
+        assert_eq!(
+            crate::platform::compare_quality("huya", &qualities, 15_000, backup_2k.qn),
+            Some(std::cmp::Ordering::Greater),
+            "主选 2K 高于普通 H.264 最近低档"
+        );
+        let backup_quality = qualities
+            .iter()
+            .find(|quality| quality.qn == backup_2k.qn)
+            .expect("备用档必须在能力清单中");
+        assert_eq!(backup_quality.codec.as_deref(), Some("h264"));
+        assert_eq!(backup_quality.codecs, vec!["h264".to_string()]);
+
+        // 手选 4K 普通 HEVC：与 H.264 20M 同档等价，优先等价档而非更高的 30M。
+        let target_4k = select_quality_with_policy(&stream, 20_000, 30_000, false).unwrap();
+        assert_eq!(
+            (target_4k.bitrate, target_4k.qn, target_4k.codec),
+            (20_000, 20_000, Codec::H265)
+        );
+        let backup_4k = watch_h264_backup_quality(&stream, 20_000, 30_000, &target_4k, false)
+            .expect("显式 4K 普通档应有等价普通 H.264 备用");
+        assert_eq!(
+            (
+                backup_4k.bitrate,
+                backup_4k.qn,
+                backup_4k.name.as_str(),
+                backup_4k.codec
+            ),
+            (20_000, 120_000, "蓝光20M", Codec::H264)
+        );
+        assert_eq!(
+            crate::platform::compare_quality("huya", &qualities, 20_000, backup_4k.qn),
+            Some(std::cmp::Ordering::Equal)
+        );
+
+        // 手选特殊 4K HDR 且主选可解码：保留精确主选；备用按手选顺序取最近低档 H.264。
+        let target_hdr = select_quality_with_policy(&stream, 30_000, 30_000, false).unwrap();
+        assert_eq!(
+            (target_hdr.bitrate, target_hdr.qn, target_hdr.codec),
+            (20_100, 30_000, Codec::H265)
+        );
+        let backup_hdr = watch_h264_backup_quality(&stream, 30_000, 30_000, &target_hdr, false)
+            .expect("显式 4K HDR 应有普通 H.264 备用");
+        assert_eq!(backup_hdr.codec, Codec::H264);
+        assert!(backup_hdr.name != "原画");
+        assert_eq!(
+            crate::platform::compare_quality("huya", &qualities, 30_000, backup_hdr.qn),
+            Some(std::cmp::Ordering::Greater),
+            "主选 4K HDR 仍高于备用 H.264"
+        );
+        assert_eq!(
+            watch_h264_backup_quality(&stream, 30_000, 30_000, &target_hdr, true),
+            None,
+            "录制路径不附带观看备用候选"
+        );
+
+        // 手选 2K 普通 HEVC 但同场只有更高 H.264 时，才按最近高档取该备选。
+        let higher_only = serde_json::json!({
+            "data": [{ "gameLiveInfo": { "bitRate": 30000 } }],
+            "vMultiStreamInfo": [
+                { "sDisplayName": "2K", "iBitRate": 14000, "iCodecType": 1 },
+                { "sDisplayName": "蓝光30M", "iBitRate": 0, "iCodecType": 0 }
+            ]
+        });
+        let target = select_quality_with_policy(&higher_only, 15_000, 30_000, false).unwrap();
+        let backup = watch_h264_backup_quality(&higher_only, 15_000, 30_000, &target, false)
+            .expect("无等价或低档时取最近高档普通 H.264");
+        assert_eq!(
+            (
+                backup.bitrate,
+                backup.qn,
+                backup.name.as_str(),
+                backup.codec
+            ),
+            (0, 100_000, "蓝光30M", Codec::H264)
+        );
+    }
+
+    #[test]
+    fn watching_special_target_missing_prefers_same_resolution_ordinary() {
+        let stream = serde_json::json!({
+            "vMultiStreamInfo": [
+                { "sDisplayName": "4K", "iBitRate": 20000, "iCodecType": 1 },
+                { "sDisplayName": "2K", "iBitRate": 14000, "iCodecType": 1 },
+                { "sDisplayName": "蓝光4M", "iBitRate": 4000, "iCodecType": 0 }
+            ]
+        });
+        // 手选 2K HDR 缺失：先取同清晰度的 2K 普通版，不能被 high_hevc.first() 带到 4K。
+        let chosen = select_quality_with_policy(&stream, 15_100, 30_000, false).unwrap();
+        assert_eq!(
+            (chosen.bitrate, chosen.qn, chosen.codec),
+            (14_000, 15_000, Codec::H265),
+            "特殊 2K 缺失先回退同清晰度普通 2K"
+        );
+        let chosen_4k = select_quality_with_policy(&stream, 30_000, 30_000, false).unwrap();
+        assert_eq!(
+            (chosen_4k.bitrate, chosen_4k.qn, chosen_4k.codec),
+            (20_000, 20_000, Codec::H265),
+            "特殊 4K 缺失先回退同清晰度普通 4K"
+        );
+
+        // 同清晰度普通版也缺失时，按录制规则做动态范围受控的低档/高档回退，不吃 HDR。
+        let no_counterpart = serde_json::json!({
+            "vMultiStreamInfo": [
+                { "sDisplayName": "4K HDR", "iBitRate": 20100, "iCodecType": 1 },
+                { "sDisplayName": "蓝光4M", "iBitRate": 4000, "iCodecType": 0 }
+            ]
+        });
+        let fallback = select_quality_with_policy(&no_counterpart, 15_100, 30_000, false).unwrap();
+        assert_eq!(
+            (fallback.bitrate, fallback.qn, fallback.codec),
+            (4_000, 400, Codec::H264),
+            "特殊 2K 缺档且无普通 2K 时只做合规普通低档回退"
+        );
+        let hdr_only = serde_json::json!({
+            "vMultiStreamInfo": [
+                { "sDisplayName": "4K HDR", "iBitRate": 20100, "iCodecType": 1 }
+            ]
+        });
+        assert!(
+            select_quality_with_policy(&hdr_only, 15_100, 30_000, false).is_none(),
+            "特殊目标缺档时也不自动换入更高特殊版本"
+        );
+    }
+
+    #[test]
+    fn plan_quality_never_fabricates_missing_ordinary_tier_with_catalog() {
+        let default = resolve_plan_quality(None, false).expect("无清单旧路径保留原画兜底");
+        assert_eq!(
+            (
+                default.bitrate,
+                default.qn,
+                default.name.as_str(),
+                default.codec
+            ),
+            (0, 10_000, "原画", Codec::H264)
+        );
+        let err = resolve_plan_quality(None, true).expect_err("有清单但无合规普通档不能造默认档");
+        assert!(matches!(err, PlatformError::Parse(_)));
+        let selected = Quality {
+            bitrate: 4_000,
+            name: "蓝光4M".to_string(),
+            qn: 400,
+            codec: Codec::H264,
+        };
+        let kept = resolve_plan_quality(Some(selected.clone()), true).unwrap();
+        assert_eq!(
+            (kept.bitrate, kept.qn, kept.name.as_str(), kept.codec),
+            (4_000, 400, "蓝光4M", Codec::H264)
+        );
+    }
+
+    fn huya_919191_stream() -> Value {
+        serde_json::json!({
+            "data": [{
+                "gameLiveInfo": { "bitRate": 30000 },
+                "gameStreamInfoList": [{
+                    "sStreamName": "919191-1024",
+                    "sFlvUrl": "https://tx.flv.huya.com/src",
+                    "sFlvUrlSuffix": "flv",
+                    "sFlvAntiCode": ANTI,
+                    "sCdnType": "TX",
+                    "iWebPriorityRate": 5
+                }]
+            }],
+            "vMultiStreamInfo": [
+                { "sDisplayName": "蓝光30M", "iBitRate": 0, "iCodecType": 0 },
+                { "sDisplayName": "蓝光20M", "iBitRate": 20000, "iCodecType": 0 },
+                { "sDisplayName": "蓝光4M", "iBitRate": 4000, "iCodecType": 0 },
+                { "sDisplayName": "超清", "iBitRate": 2000, "iCodecType": 0 },
+                { "sDisplayName": "流畅", "iBitRate": 500, "iCodecType": 0 }
+            ]
+        })
+    }
+
+    #[test]
+    fn huya_919191_source_rank_drives_menu_watch_recording_and_candidates() {
+        let stream = huya_919191_stream();
+        let recording = quality_options(&stream, 30_000, true);
+        let recording_qns: Vec<u32> = recording.iter().map(|quality| quality.qn).collect();
+        assert_eq!(recording_qns, vec![100_000, 120_000, 104_000, 250, 80]);
+        let labels: Vec<&str> = recording
+            .iter()
+            .map(|quality| quality.label.as_str())
+            .collect();
+        assert_eq!(labels, vec!["蓝光30M", "蓝光20M", "蓝光4M", "超清", "流畅"]);
+        let source = &recording[0];
+        assert_eq!(source.hint.as_deref(), Some("源码率"));
+        assert_eq!(source.rank_kbps, Some(30_000));
+        assert_eq!(source.codec.as_deref(), Some("h264"));
+        assert_eq!(source.codecs, vec!["h264".to_string()]);
+        assert_eq!(source.short_label.as_deref(), Some("蓝光30M"));
+        assert_eq!(source.unavailable_reason, None);
+        assert!(source.available);
+        assert_eq!(recording[1].rank_kbps, Some(20_000));
+        let candidate_20m = candidate(
+            "https://tx.flv.huya.com/src/stream.flv".into(),
+            StreamFormat::Flv,
+            1005.0,
+            "TX",
+            "919191-1024",
+            "https://www.huya.com/919191",
+            &Quality {
+                bitrate: 20_000,
+                name: "蓝光20M".to_string(),
+                qn: 120_000,
+                codec: Codec::H264,
+            },
+        );
+        assert_eq!(candidate_20m.name, "蓝光20M · FLV · H.264");
+        assert_eq!(
+            candidate_20m.attrs.get("label").map(String::as_str),
+            Some("蓝光20M")
+        );
+        assert_eq!(candidate_20m.bitrate_kbps, Some(20_000));
+        assert!(recording[1].hint.as_deref().unwrap_or("").contains("20000"));
+        assert_eq!(recording[2].label, "蓝光4M");
+        assert_eq!(recording[2].rank_kbps, Some(4_000));
+
+        let watching = quality_options(&stream, 30_000, false);
+        let watching_qns: Vec<u32> = watching.iter().map(|quality| quality.qn).collect();
+        assert_eq!(watching_qns, vec![100_000, 120_000, 400, 250, 80]);
+        assert_eq!(watching[0].rank_kbps, Some(30_000));
+
+        for (qn, recording) in [(0, false), (40_000, false), (0, true), (40_000, true)] {
+            let chosen = select_quality_with_policy(&stream, qn, 30_000, recording).unwrap();
+            assert_eq!(
+                (chosen.bitrate, chosen.qn, chosen.name.as_str()),
+                (0, 100_000, "蓝光30M"),
+                "qn={qn} recording={recording}"
+            );
+        }
+        let chosen_20m = select_quality_with_policy(&stream, 120_000, 30_000, true).unwrap();
+        assert_eq!(
+            (chosen_20m.bitrate, chosen_20m.qn, chosen_20m.name.as_str()),
+            (20_000, 120_000, "蓝光20M")
+        );
+        let chosen_20m_watch = select_quality_with_policy(&stream, 120_000, 30_000, false).unwrap();
+        assert_eq!(
+            (
+                chosen_20m_watch.bitrate,
+                chosen_20m_watch.qn,
+                chosen_20m_watch.name.as_str()
+            ),
+            (20_000, 120_000, "蓝光20M")
+        );
+        let chosen_4m_watch = select_quality_with_policy(&stream, 400, 30_000, false).unwrap();
+        assert_eq!(
+            (
+                chosen_4m_watch.bitrate,
+                chosen_4m_watch.qn,
+                chosen_4m_watch.name.as_str()
+            ),
+            (4_000, 400, "蓝光4M")
+        );
+        let chosen_4m_record = select_quality_with_policy(&stream, 104_000, 30_000, true).unwrap();
+        assert_eq!(
+            (
+                chosen_4m_record.bitrate,
+                chosen_4m_record.qn,
+                chosen_4m_record.name.as_str()
+            ),
+            (4_000, 104_000, "蓝光4M")
+        );
+        let legacy_source = select_quality_with_policy(&stream, 10_000, 30_000, false).unwrap();
+        assert_eq!((legacy_source.bitrate, legacy_source.qn), (0, 100_000));
+        let source = select_quality_with_policy(&stream, 100_000, 30_000, true).unwrap();
+        assert_eq!((source.bitrate, source.qn), (0, 100_000));
+        let candidate = candidate(
+            "https://tx.flv.huya.com/src/stream.flv".into(),
+            StreamFormat::Flv,
+            1005.0,
+            "TX",
+            "919191-1024",
+            "https://www.huya.com/919191",
+            &source,
+        );
+        assert_eq!(candidate.name, "蓝光30M · FLV · H.264");
+        assert_eq!(
+            candidate.attrs.get("label").map(String::as_str),
+            Some("蓝光30M")
+        );
+        assert_eq!(
+            candidate.attrs.get("qn").map(String::as_str),
+            Some("100000")
+        );
+        assert_eq!(candidate.bitrate_kbps, None);
+        let url = build_stream_url(
+            "https://tx.flv.huya.com/src",
+            "919191-1024",
+            "flv",
+            ANTI,
+            source.bitrate,
+            source.codec,
+        )
+        .unwrap();
+        assert!(url.contains("ratio=0"));
+        assert!(url.contains("codec=264"));
+
+        let ordered_qns = [100_000, 120_000, 104_000, 250, 80];
+        for pair in ordered_qns.windows(2) {
+            assert_eq!(
+                crate::platform::compare_quality("huya", &recording, pair[0], pair[1]),
+                Some(std::cmp::Ordering::Greater)
+            );
+            assert_eq!(
+                crate::platform::compare_quality("huya", &recording, pair[1], pair[0]),
+                Some(std::cmp::Ordering::Less)
+            );
+        }
+        let watch_ordered = [100_000, 120_000, 400, 250, 80];
+        for pair in watch_ordered.windows(2) {
+            assert_eq!(
+                crate::platform::compare_quality("huya", &watching, pair[0], pair[1]),
+                Some(std::cmp::Ordering::Greater)
+            );
+        }
+        let empty: Vec<QualityInfo> = Vec::new();
+        assert_eq!(
+            crate::platform::compare_quality("huya", &empty, 100_000, 120_000),
+            None
+        );
+    }
+
+    #[test]
+    fn huya_unknown_source_uses_platform_order_and_does_not_invent_10m() {
+        for room in [
+            serde_json::json!({
+                "data": [{ "gameLiveInfo": { "bitRate": 0 } }],
+                "vMultiStreamInfo": [
+                    { "sDisplayName": "原画", "iBitRate": 0, "iCodecType": 0 },
+                    { "sDisplayName": "蓝光20M", "iBitRate": 20000, "iCodecType": 0 },
+                    { "sDisplayName": "蓝光4M", "iBitRate": 4000, "iCodecType": 0 }
+                ]
+            }),
+            serde_json::json!({
+                "data": [{}],
+                "vMultiStreamInfo": [
+                    { "sDisplayName": "原画", "iBitRate": 0, "iCodecType": 0 },
+                    { "sDisplayName": "蓝光20M", "iBitRate": 20000, "iCodecType": 0 },
+                    { "sDisplayName": "蓝光4M", "iBitRate": 4000, "iCodecType": 0 }
+                ]
+            }),
+        ] {
+            let qualities = quality_options(&room, 30_000, true);
+            let qns: Vec<u32> = qualities.iter().map(|quality| quality.qn).collect();
+            assert_eq!(qns, vec![100_000, 120_000, 104_000]);
+            assert_eq!(qualities[0].label, "原画");
+            assert_eq!(qualities[0].hint.as_deref(), Some("源码率"));
+            assert_eq!(qualities[0].rank_kbps, None);
+            assert!(!qualities[0].hint.as_deref().unwrap_or("").contains("10000"));
+            let highest = select_quality_with_policy(&room, 40_000, 30_000, true).unwrap();
+            assert_eq!(
+                (highest.bitrate, highest.qn, highest.name.as_str()),
+                (0, 100_000, "原画")
+            );
+            let auto = select_quality_with_policy(&room, 0, 30_000, false).unwrap();
+            assert_eq!((auto.bitrate, auto.qn), (0, 100_000));
+            let manual = select_quality_with_policy(&room, 120_000, 30_000, true).unwrap();
+            assert_eq!(
+                (manual.bitrate, manual.qn, manual.name.as_str()),
+                (20_000, 120_000, "蓝光20M")
+            );
+            assert_eq!(
+                crate::platform::compare_quality("huya", &qualities, 100_000, 120_000),
+                Some(std::cmp::Ordering::Greater)
+            );
+            assert_eq!(
+                crate::platform::compare_quality("huya", &qualities, 120_000, 100_000),
+                Some(std::cmp::Ordering::Less)
+            );
+            assert_eq!(
+                crate::platform::compare_quality("huya", &qualities, 120_000, 104_000),
+                Some(std::cmp::Ordering::Greater)
+            );
+        }
+    }
+
+    #[test]
+    fn huya_conflicting_source_evidence_keeps_exact_selection() {
+        let conflict = serde_json::json!({
+            "data": [{ "gameLiveInfo": { "bitRate": 10000 } }],
+            "vMultiStreamInfo": [
+                { "sDisplayName": "蓝光30M", "iBitRate": 0, "iCodecType": 0 },
+                { "sDisplayName": "蓝光20M", "iBitRate": 20000, "iCodecType": 0 },
+                { "sDisplayName": "蓝光4M", "iBitRate": 4000, "iCodecType": 0 }
+            ]
+        });
+        let qualities = quality_options(&conflict, 30_000, true);
+        let qns: Vec<u32> = qualities.iter().map(|quality| quality.qn).collect();
+        assert_eq!(qns, vec![100_000, 120_000, 104_000]);
+        let source = qualities
+            .iter()
+            .find(|quality| quality.qn == 100_000)
+            .unwrap();
+        assert_eq!(source.label, "蓝光30M");
+        assert_eq!(source.rank_kbps, None, "nominal 10M conflicts with 蓝光30M");
+        let selected_source = select_quality_with_policy(&conflict, 100_000, 30_000, true).unwrap();
+        assert_eq!(
+            (
+                selected_source.bitrate,
+                selected_source.qn,
+                selected_source.name.as_str()
+            ),
+            (0, 100_000, "蓝光30M")
+        );
+        let selected_20m = select_quality_with_policy(&conflict, 120_000, 30_000, true).unwrap();
+        assert_eq!(
+            (
+                selected_20m.bitrate,
+                selected_20m.qn,
+                selected_20m.name.as_str()
+            ),
+            (20_000, 120_000, "蓝光20M")
+        );
+        let empty: Vec<QualityInfo> = Vec::new();
+        assert_eq!(
+            crate::platform::compare_quality("huya", &empty, 100_000, 120_000),
+            None
+        );
+
+        let order_conflict = serde_json::json!({
+            "data": [{ "gameLiveInfo": { "bitRate": 30000 } }],
+            "vMultiStreamInfo": [
+                { "sDisplayName": "蓝光20M", "iBitRate": 20000, "iCodecType": 0 },
+                { "sDisplayName": "蓝光30M", "iBitRate": 0, "iCodecType": 0 },
+                { "sDisplayName": "蓝光4M", "iBitRate": 4000, "iCodecType": 0 }
+            ]
+        });
+        let ordered = quality_options(&order_conflict, 30_000, true);
+        let labels: Vec<&str> = ordered
+            .iter()
+            .map(|quality| quality.label.as_str())
+            .collect();
+        assert_eq!(labels, vec!["蓝光20M", "蓝光30M", "蓝光4M"]);
+        let source = ordered
+            .iter()
+            .find(|quality| quality.qn == 100_000)
+            .unwrap();
+        assert_eq!(source.rank_kbps, None, "platform order conflicts with 30M");
+        assert_eq!(
+            crate::platform::compare_quality("huya", &ordered, 120_000, 100_000),
+            Some(std::cmp::Ordering::Greater),
+            "conflict falls back to catalog order, not label digits or qn size"
+        );
+        let selected_source =
+            select_quality_with_policy(&order_conflict, 100_000, 30_000, true).unwrap();
+        assert_eq!((selected_source.bitrate, selected_source.qn), (0, 100_000));
+    }
+
+    #[test]
+    fn huya_label_keeps_full_tags_while_short_label_strips_them() {
+        let stream = serde_json::json!({
+            "data": [{ "gameLiveInfo": { "bitRate": 30000 } }],
+            "vMultiStreamInfo": [
+                { "sDisplayName": "蓝光30M（高帧率）", "iBitRate": 0, "iCodecType": 0 },
+                { "sDisplayName": "蓝光20M", "iBitRate": 20000, "iCodecType": 0 }
+            ]
+        });
+        let qualities = quality_options(&stream, 30_000, true);
+        let source = &qualities[0];
+        assert_eq!(source.label, "蓝光30M（高帧率）");
+        assert_eq!(source.short_label.as_deref(), Some("蓝光30M"));
+        assert_eq!(source.hint.as_deref(), Some("源码率"));
+        assert!(!source.hint.as_deref().unwrap_or("").contains("高帧率"));
+        assert_eq!(source.rank_kbps, Some(30_000));
+        assert_eq!(source.qn, 100_000);
+        assert_eq!(qualities[1].qn, 120_000);
+    }
+
+    #[test]
+    fn huya_hevc_tiers_keep_type_and_rank_metadata() {
+        let stream = serde_json::json!({
+            "data": [{ "gameLiveInfo": { "bitRate": 10000 } }],
+            "vMultiStreamInfo": [
+                { "sDisplayName": "4K HDR", "iBitRate": 20100, "iCodecType": 1 },
+                { "sDisplayName": "4K", "iBitRate": 20000, "iCodecType": 1 },
+                { "sDisplayName": "2K HDR", "iBitRate": 14100, "iCodecType": 1 },
+                { "sDisplayName": "2K", "iBitRate": 14000, "iCodecType": 1 },
+                { "sDisplayName": "蓝光10M", "iBitRate": 0, "iCodecType": 0 },
+                { "sDisplayName": "蓝光4M", "iBitRate": 4000, "iCodecType": 0 }
+            ]
+        });
+        let qualities = quality_options(&stream, 30_000, true);
+        let qns: Vec<u32> = qualities.iter().map(|quality| quality.qn).collect();
+        assert_eq!(qns, vec![30_000, 20_000, 15_100, 15_000, 100_000, 104_000]);
+        let labels: Vec<&str> = qualities
+            .iter()
+            .map(|quality| quality.label.as_str())
+            .collect();
+        assert_eq!(
+            labels,
+            vec!["4K HDR", "4K", "2K HDR", "2K", "蓝光10M", "蓝光4M"]
+        );
+        let hdr = &qualities[0];
+        assert_eq!(hdr.codec.as_deref(), Some("h265"));
+        assert_eq!(hdr.codecs, vec!["h265".to_string()]);
+        assert_eq!(hdr.hint.as_deref(), Some("HEVC · 20100 kbps"));
+        assert_eq!(hdr.rank_kbps, Some(20_100));
+        let source = qualities
+            .iter()
+            .find(|quality| quality.qn == 100_000)
+            .unwrap();
+        assert_eq!(source.label, "蓝光10M");
+        assert_eq!(source.hint.as_deref(), Some("源码率"));
+        assert_eq!(source.rank_kbps, Some(10_000));
+        let highest_watch = select_quality_with_policy(&stream, 40_000, 30_000, false).unwrap();
+        assert_eq!(
+            (highest_watch.bitrate, highest_watch.qn, highest_watch.codec),
+            (20_100, 30_000, Codec::H265)
+        );
+        let hevc_candidate = candidate(
+            "https://tx.flv.huya.com/src/stream.flv".into(),
+            StreamFormat::Flv,
+            1005.0,
+            "TX",
+            "stream",
+            "https://www.huya.com/919191",
+            &highest_watch,
+        );
+        assert_eq!(hevc_candidate.name, "4K HDR · FLV · HEVC");
+        assert_eq!(
+            hevc_candidate.attrs.get("label").map(String::as_str),
+            Some("4K HDR")
+        );
+        let auto_watch = select_quality_with_policy(&stream, 0, 30_000, false).unwrap();
+        assert_eq!(
+            (auto_watch.bitrate, auto_watch.qn, auto_watch.codec),
+            (0, 100_000, Codec::H264)
+        );
+        let highest_record = select_quality_with_policy(&stream, 40_000, 30_000, true).unwrap();
+        assert_eq!(
+            (
+                highest_record.bitrate,
+                highest_record.qn,
+                highest_record.codec
+            ),
+            (20_100, 30_000, Codec::H265)
+        );
+        assert_eq!(
+            crate::platform::compare_quality("huya", &qualities, 30_000, 20_000),
+            Some(std::cmp::Ordering::Greater)
+        );
+        assert_eq!(
+            crate::platform::compare_quality("huya", &qualities, 15_100, 100_000),
+            Some(std::cmp::Ordering::Greater)
+        );
+        assert_eq!(
+            crate::platform::compare_quality("huya", &qualities, 100_000, 104_000),
+            Some(std::cmp::Ordering::Greater)
+        );
     }
 
     #[test]
@@ -1666,6 +3130,15 @@ mod tests {
         let (selection_cap, availability_cap) =
             quality_caps_for_request(20_000, Some(quality_cap(None, None)));
         assert!(quality_available_by_qn(&stream, availability_cap, 20_000));
+        let uncertain_hdr = quality_options(&stream, availability_cap, true)
+            .into_iter()
+            .find(|quality| quality.qn == 30_000)
+            .unwrap();
+        assert!(!uncertain_hdr.available);
+        assert_eq!(
+            uncertain_hdr.unavailable_reason, None,
+            "探测超时不能声明明确不可用原因"
+        );
         let chosen = pick_quality_with_policy(&stream, 20_000, selection_cap, true);
         assert_eq!(chosen.bitrate, 20_000);
     }

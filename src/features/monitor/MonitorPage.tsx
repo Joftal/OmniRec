@@ -64,19 +64,26 @@ import {
 } from "../../lib/ipc";
 import {
   codecLabel,
+  qualityCodecSupported,
   recordingCodecLabel,
-  recordingCodecSupported,
   sourceFormatLabel,
-  videoCodecSupported,
 } from "../../lib/codecSupport";
-import { lineText, qualityText, unavailableQualityHint } from "../../lib/platformText";
 import {
+  lineText,
+  qualityPendingText,
+  qualityText,
+  unavailableQualityHint,
+} from "../../lib/platformText";
+import {
+  HIGHEST_QUALITY_QN,
   lineChoiceValue as lineOptionValue,
+  lineEstimateHasDetails,
   lineStateKey,
   resolveLineChoiceValue,
   resolveLineState,
   resolveQualityLabel,
   usableQualityName,
+  withSingleHighestQualityOption,
   type LineLoadState,
 } from "./streamChoiceText";
 import { liveDurationHub, taskDisplayDurationMs } from "./liveDuration";
@@ -89,6 +96,7 @@ import {
   appendMonitorDiagnostics,
   expandMonitorReportChangedIds,
   formatActualLineLabel,
+  formatLineOptionLabels,
   monitorReportIdForView,
   resolveRoomMediaSpec,
 } from "./roomMediaSpec";
@@ -150,7 +158,7 @@ type StreamOptionsSnapshot = {
   lines: LineOption[];
 };
 /** 录制「跟随全局」当前固定解析为最高可用；只有房间 recordQn=0 才是跟随全局。 */
-const RECORD_FOLLOW_GLOBAL_QN = 40000;
+const RECORD_FOLLOW_GLOBAL_QN = HIGHEST_QUALITY_QN;
 
 function roomSceneKey(view: RoomView | null | undefined): string {
   if (!view) return "";
@@ -1324,37 +1332,15 @@ export default function MonitorPage({
         : null,
     });
     if (resolved.kind === "label") {
-      return qualityText(resolved.label) || t("monitor.customQuality");
+      const cleaned = stripQualityMediaSuffix(resolved.label) ?? resolved.label;
+      return qualityText(cleaned) || qualityPendingText();
     }
     if (resolved.kind === "auto" || resolved.kind === "highest") return t(resolved.key);
-    for (const key of resolved.keys) {
-      if (i18n.exists(key)) return t(key);
-    }
-    return t("monitor.customQuality");
+    return qualityPendingText();
   };
 
-  const duplicateLineLabels = (items: LineOption[]) => {
-    const counts = new Map<string, number>();
-    for (const line of items) {
-      const base = lineText(line.name) || line.name;
-      counts.set(base, (counts.get(base) ?? 0) + 1);
-    }
-    const seen = new Map<string, number>();
-    const labels = new Map<string, string>();
-    for (const line of items) {
-      const value = lineOptionValue(line);
-      if (!value || labels.has(value)) continue;
-      const base = lineText(line.name) || line.name;
-      let label = base;
-      if ((counts.get(base) ?? 0) > 1) {
-        const index = (seen.get(base) ?? 0) + 1;
-        seen.set(base, index);
-        label = t("monitor.lineDuplicateLabel", { name: base, n: index });
-      }
-      labels.set(value, label);
-    }
-    return labels;
-  };
+  const translate = (key: string, params?: Record<string, string>) =>
+    params ? t(key, params) : t(key);
 
   const resolveLineValue = (value: string | null | undefined, items: LineOption[] | null) =>
     resolveLineChoiceValue(value, items);
@@ -1368,7 +1354,7 @@ export default function MonitorPage({
     if (!saved) return t("monitor.lineAuto");
     const list = items ?? [];
     const resolved = resolveLineValue(saved, list);
-    const labels = duplicateLineLabels(list);
+    const labels = formatLineOptionLabels(list, translate, lineText);
     const known = labels.get(resolved);
     if (known) return known;
     const state = resolveLineState({ savedLine: saved, loadState, lines: items });
@@ -1509,6 +1495,10 @@ export default function MonitorPage({
       value: "0",
       label: recording ? t("monitor.qn.0") : t("watch.qn.auto"),
     };
+    const highest = {
+      value: String(HIGHEST_QUALITY_QN),
+      label: qualityLabelForQn(platform, roomId, HIGHEST_QUALITY_QN, mode),
+    };
     const snapshot = recording ? recordOptions : viewOptions;
     const key = streamOptionKey(roomId, qn, recording, recording ? recordSettings : null);
     if (
@@ -1521,49 +1511,65 @@ export default function MonitorPage({
       snapshot.sourceFormat !== key.sourceFormat ||
       snapshot.recording !== recording
     ) {
-      // 能力清单未到时只给「自动/跟随全局」和当前档位，名称按同平台/当前录制目标对照，不猜专有 qn。
-      if (qn === 0) return [auto];
-      return [
-        auto,
-        {
+      // 清单未到时仍显式提供最高可用；当前普通手选档位保留展示，不等同于失效项。
+      const pendingOptions: SelectOption[] = [auto];
+      if (qn !== 0 && qn !== HIGHEST_QUALITY_QN) {
+        pendingOptions.push({
           value: String(qn),
           label: qualityLabelForQn(platform, roomId, qn, mode, { target }),
           disabled: false,
-        },
-      ];
+        });
+      }
+      return withSingleHighestQualityOption(pendingOptions, highest);
     }
+    const qualityCodecNames = (quality: QualityInfo): string => {
+      const raw = (
+        Array.isArray(quality.codecs) && quality.codecs.length > 0
+          ? quality.codecs
+          : quality.codec
+            ? [quality.codec]
+            : []
+      )
+        .map((codec) => codecLabel(codec))
+        .filter(Boolean);
+      return [...new Set(raw)].join(" / ") || codecLabel(quality.codec) || "?";
+    };
     const options = snapshot.qualities
-      .filter((quality) => quality.qn !== 0)
+      .filter((quality) => quality.qn !== 0 && quality.qn !== HIGHEST_QUALITY_QN)
       .map((quality) => {
-        const supported =
-          mode === "view" ? videoCodecSupported(quality.codec) : recordingCodecSupported(quality.codec);
+        const supported = qualityCodecSupported(quality, mode === "record");
+        const unavailableLabel =
+          quality.unavailableReason === "permission"
+            ? t("watch.playback.permission")
+            : t("watch.qualityUnavailable");
         return {
           value: String(quality.qn),
           label:
             qualityLabelForQn(platform, roomId, quality.qn, mode, { loaded: quality, target }),
           hint: !quality.available
-            ? unavailableQualityHint(
-                quality.label,
-                quality.hint,
-                t("watch.qualityUnavailable"),
-              )
+            ? unavailableQualityHint(quality.label, quality.hint, unavailableLabel)
             : !supported
               ? mode === "view"
-                ? t("watch.qualityCodecUnsupported", { codec: codecLabel(quality.codec) })
-                : t("monitor.recordingCodecUnsupported", { codec: codecLabel(quality.codec) })
+                ? t("watch.qualityCodecUnsupported", { codec: qualityCodecNames(quality) })
+                : t("monitor.recordingCodecUnsupported", { codec: qualityCodecNames(quality) })
               : (qualityText(quality.hint) || undefined),
           disabled: !quality.available || !supported,
         };
       });
-    if (qn !== 0 && !options.some((option) => option.value === String(qn))) {
+    if (
+      qn !== 0 &&
+      qn !== HIGHEST_QUALITY_QN &&
+      !options.some((option) => option.value === String(qn))
+    ) {
       options.unshift({
         value: String(qn),
         label: qualityLabelForQn(platform, roomId, qn, mode, { target }),
         hint: undefined,
-        disabled: false,
+        // 明确缺失的普通档位保留为禁用项；最高可用始终单独提供。
+        disabled: true,
       });
     }
-    return [auto, ...options];
+    return withSingleHighestQualityOption([auto, ...options], highest);
   };
 
   const lineEstimateHint = (line: LineOption): string => {
@@ -1574,12 +1580,13 @@ export default function MonitorPage({
       });
     }
     const rawQuality = (line.quality ?? "").trim();
-    const unverified = !rawQuality || rawQuality === "—" || rawQuality === "待确认";
+    const cleanedQuality = stripQualityMediaSuffix(rawQuality) ?? rawQuality;
+    const labelQuality = usableQualityName(cleanedQuality);
     const codec = (line.codec ?? "").trim();
     const format = (line.sourceFormat ?? "").trim();
-    if (!unverified || codec || format) {
+    if (lineEstimateHasDetails({ labelQuality, codec, format })) {
       const summary = [
-        unverified ? pendingValue : qualityText(rawQuality),
+        labelQuality ? qualityText(labelQuality) : pendingValue,
         codec ? recordingCodecLabel(codec) : pendingValue,
         format ? sourceFormatLabel(format) : pendingValue,
       ].join(" · ");
@@ -1610,7 +1617,7 @@ export default function MonitorPage({
             : undefined,
       },
     ];
-    const labels = duplicateLineLabels(list);
+    const labels = formatLineOptionLabels(list, translate, lineText);
     const seen = new Set<string>();
     for (const line of list) {
       const value = lineOptionValue(line);
@@ -1618,7 +1625,7 @@ export default function MonitorPage({
       seen.add(value);
       opts.push({
         value,
-        label: labels.get(value) ?? (lineText(line.name) || line.name),
+        label: labels.get(value) ?? translate("monitor.lineNameUnavailable"),
         hint: lineEstimateHint(line),
       });
     }
@@ -2267,18 +2274,9 @@ export default function MonitorPage({
           line: actualLineBase,
           preferred: activePreferredLine,
         });
-      } else if (
-        !qualityState &&
-        recording.targetQn !== RECORD_FOLLOW_GLOBAL_QN &&
-        activeTargetQuality &&
-        actualQuality &&
-        activeTargetQuality !== actualQuality
-      ) {
-        qualityStateNotice = t("monitor.qualityTargetActual", {
-          target: activeTargetQuality,
-          actual: actualQualityLabel,
-        });
       }
+      // 不再按展示名差异推断目标/实际变化：同档更名、标签更新或本地化差异不算降档/差异告警，
+      // 只有后端确认的 qualityState 才显示档位状态。
     }
     const effectiveRoomTargetQn = effectiveRecordQn(room, recordSettings);
     const targetPending = Boolean(

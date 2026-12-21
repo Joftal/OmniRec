@@ -26,7 +26,7 @@ import {
 } from "../src/features/watch/danmakuStyle.ts";
 import { ReplayEmotes } from "../src/features/watch/replayEmote.ts";
 import { DEFAULT_PREFS, resolveLoadedGlobalPrefs } from "../src/lib/danmakuPrefsCore.ts";
-import { videoCodecSupported } from "../src/lib/codecSupport.ts";
+import { videoCodecSupported, viewCodecSupport } from "../src/lib/codecSupport.ts";
 import { shouldHandleUndoHotkey } from "../src/components/arc/undo-toast/undoToastGuard.ts";
 import { countDeferredSettingChanges } from "../src/features/settings/settingsDiff.ts";
 import { formatAppNotice, isAppNoticeAllowed } from "../src/lib/appNoticeFormat.ts";
@@ -47,7 +47,6 @@ import {
   findLineChoice,
   lineChoiceValue,
   lineStateKey,
-  platformQualityName,
   resolveLineChoiceValue,
   resolveLineState,
   resolveQualityLabel,
@@ -2262,16 +2261,17 @@ test("recording quality IPC sends only the changed field and recording menu opti
       command: "room_stream_options",
       args: { id: "room-1", qn: null, recording: true },
     });
-    // 观看默认保持旧调用形状：不附带 recording，qn=0 仍是显式自动档。
+    // 观看默认保持旧调用形状：不附带 recording，qn=0 仍是显式自动档，内部附带设备能力。
+    const support = viewCodecSupport();
     await ipc.roomStreamOptions("room-1", 0);
     assert.deepEqual(calls[3], {
       command: "room_stream_options",
-      args: { id: "room-1", qn: 0 },
+      args: { id: "room-1", qn: 0, support },
     });
     await ipc.roomStreamOptions("room-1", 250);
     assert.deepEqual(calls[4], {
       command: "room_stream_options",
-      args: { id: "room-1", qn: 250 },
+      args: { id: "room-1", qn: 250, support },
     });
   } finally {
     if (previous === undefined) delete globalThis.__monitorIpcStub;
@@ -2408,6 +2408,10 @@ test("doc 286 roomViewPatch refreshes titleState/titleMissing incrementally and 
 
 test("docs 275 §8 monitor separates pending target from live actual and handles lines and paused monitoring", () => {
   const monitor = readFileSync(new URL("../src/features/monitor/MonitorPage.tsx", import.meta.url), "utf8");
+  const roomMediaSpec = readFileSync(
+    new URL("../src/features/monitor/roomMediaSpec.ts", import.meta.url),
+    "utf8",
+  );
   const settings = readFileSync(new URL("../src/features/settings/SettingsView.tsx", import.meta.url), "utf8");
   const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
 
@@ -2427,13 +2431,18 @@ test("docs 275 §8 monitor separates pending target from live actual and handles
   assert.doesNotMatch(monitor, /roomSetQuality\(room\.id,\s*room\.recordQn,/);
   assert.doesNotMatch(monitor, /defaultValue: String\(room\.recordQn\)/);
   assert.match(monitor, /qualityLabelForQn/);
-  assert.match(monitor, /monitor\.customQuality/);
+  assert.match(monitor, /qualityPendingText\(\)/);
+  assert.match(monitor, /qualityCodecSupported\(quality, mode === "record"\)/);
+  assert.doesNotMatch(monitor, /monitor\.customQuality/);
 
   // 线路使用平台标识保存；未知旧值/同名线路安全显示，不泄露原始 ID。
   assert.match(monitor, /lineId/);
   assert.match(monitor, /recordLine/);
   assert.match(monitor, /monitor\.lineSavedState/);
-  assert.match(monitor, /monitor\.lineDuplicateLabel/);
+  assert.match(monitor, /formatLineOptionLabels\(/);
+  assert.match(roomMediaSpec, /formatLineOptionLabels/);
+  assert.match(roomMediaSpec, /monitor\.lineDuplicateLabel/);
+  assert.match(roomMediaSpec, /watch\.playback\.lineNumber/);
   assert.match(monitor, /monitor\.lineQualityPending/);
 
   // 实时实际与待生效设置区分：pending 由 active targetQn/savedLine 与房间设置比较得出。
@@ -2453,6 +2462,9 @@ test("docs 275 §8 monitor separates pending target from live actual and handles
   assert.match(monitor, /recordSettings\.recordSourceFormat !== recording\.savedSourceFormat/);
   assert.match(monitor, /settingsRequest\.current !== serial/);
   assert.doesNotMatch(monitor, /recording\.targetQn < 40000/);
+  // 同档更名/标签更新不靠展示名差异告警，仅消费后端确认的 qualityState。
+  assert.match(monitor, /qualityState === "lower"/);
+  assert.doesNotMatch(monitor, /activeTargetQuality !== actualQuality/);
 
   // 暂停监控保留当前录像的说明和提示。
   assert.match(monitor, /monitor\.pausedRecordingHint/);
@@ -2467,7 +2479,7 @@ test("docs 275 §8 monitor separates pending target from live actual and handles
   assert.match(read("../src/lib/appNoticeFormat.ts"), /qualityAbove/);
 });
 
-test("docs 288 quality labels prefer trusted scoped platform names, platform fallbacks, and keep highest semantics", () => {
+test("docs 288 quality labels trust scoped room names, use neutral pending without a catalog, and keep highest semantics", () => {
   // Real case: Douyin qn=250 loaded menu says 蓝光 even though the generic qn copy is 超清.
   const loaded = resolveQualityLabel({
     roomId: "douyin-room-a",
@@ -2496,9 +2508,7 @@ test("docs 288 quality labels prefer trusted scoped platform names, platform fal
     mode: "record",
     target: { roomId: "douyin-room-a", platform: "douyin", qn: 250, label: "蓝光" },
   });
-  assert.equal(wrongQnTarget.kind, "label");
-  assert.equal(wrongQnTarget.label, "高清");
-  assert.equal(wrongQnTarget.source, "platform");
+  assert.deepEqual(wrongQnTarget, { kind: "pending", source: "pending" });
 
   // Loaded catalogs from another room or platform must never leak across rooms.
   const otherRoom = resolveQualityLabel({
@@ -2508,9 +2518,7 @@ test("docs 288 quality labels prefer trusted scoped platform names, platform fal
     mode: "record",
     loaded: { roomId: "douyin-room-a", platform: "douyin", qn: 250, label: "蓝光" },
   });
-  assert.equal(otherRoom.kind, "label");
-  assert.equal(otherRoom.label, "超清");
-  assert.equal(otherRoom.source, "platform");
+  assert.deepEqual(otherRoom, { kind: "pending", source: "pending" });
   const otherPlatform = resolveQualityLabel({
     roomId: "douyin-room-b",
     platform: "douyin",
@@ -2518,21 +2526,35 @@ test("docs 288 quality labels prefer trusted scoped platform names, platform fal
     mode: "record",
     loaded: { roomId: "douyin-room-b", platform: "bilibili", qn: 250, label: "蓝光" },
   });
-  assert.equal(otherPlatform.label, "超清");
-  assert.equal(otherPlatform.source, "platform");
+  assert.deepEqual(otherPlatform, { kind: "pending", source: "pending" });
 
-  // Platform fallbacks match each platform's own tier table instead of Bilibili/generic copy.
-  assert.equal(platformQualityName("douyin", 80), "标清");
-  assert.equal(platformQualityName("douyin", 79), "极速");
-  assert.equal(platformQualityName("douyin", 400), "蓝光");
-  assert.equal(platformQualityName("bilibili", 80), "流畅");
-  assert.equal(platformQualityName("douyu", 400), "蓝光4M");
-  assert.equal(platformQualityName("douyu", 401), "蓝光8M");
-  assert.equal(platformQualityName("huya", 104000), "蓝光4M");
-  assert.equal(platformQualityName("huya", 100000), "原画");
+  // No catalog/trusted target: platform qn is never hardcoded to a tier name (including qn 25000/250/100000).
+  for (const [platform, qn] of [
+    ["bilibili", 25_000],
+    ["douyin", 250],
+    ["douyin", 80],
+    ["douyin", 79],
+    ["douyin", 400],
+    ["bilibili", 80],
+    ["douyu", 400],
+    ["douyu", 401],
+    ["huya", 104_000],
+    ["huya", 100_000],
+  ]) {
+    assert.deepEqual(
+      resolveQualityLabel({ roomId: "r", platform, qn, mode: "record" }),
+      { kind: "pending", source: "pending" },
+    );
+  }
   assert.equal(
-    resolveQualityLabel({ roomId: "r", platform: "douyin", qn: 80, mode: "record" }).label,
-    "标清",
+    resolveQualityLabel({
+      roomId: "r",
+      platform: "douyin",
+      qn: 250,
+      mode: "record",
+      loaded: { roomId: "r", platform: "douyin", qn: 250, label: "画质 a-new-key" },
+    }).kind,
+    "pending",
   );
 
   // Highest-available and auto semantics stay intact even when a catalog has another label.
@@ -2556,8 +2578,20 @@ test("docs 288 quality labels prefer trusted scoped platform names, platform fal
     mode: "record",
     target: { roomId: "r", platform: "douyin", qn: 250, label: "#250" },
   });
-  assert.equal(placeholder.source, "platform");
-  assert.equal(placeholder.label, "超清");
+  assert.deepEqual(placeholder, { kind: "pending", source: "pending" });
+  const loadedBeatsTarget = resolveQualityLabel({
+    roomId: "r",
+    platform: "bilibili",
+    qn: 25_000,
+    mode: "record",
+    loaded: { roomId: "r", platform: "bilibili", qn: 25_000, label: "2K 原画（高帧率）" },
+    target: { roomId: "r", platform: "bilibili", qn: 25_000, label: "原画真彩" },
+  });
+  assert.deepEqual(loadedBeatsTarget, {
+    kind: "label",
+    label: "2K 原画（高帧率）",
+    source: "loaded",
+  });
 
   const zh = JSON.parse(readFileSync(new URL("../src/i18n/zh-CN.json", import.meta.url), "utf8"));
   const en = JSON.parse(readFileSync(new URL("../src/i18n/en-US.json", import.meta.url), "utf8"));
@@ -2580,6 +2614,8 @@ test("docs 288 quality labels prefer trusted scoped platform names, platform fal
   assert.match(monitor, /loaded: quality, target/);
   assert.match(monitor, /target:\s*\{ qn: recording\.targetQn, label: recording\.targetQuality \}/);
   assert.match(monitor, /recordControls\?\.qualities\.find\(\(quality\) => quality\.qn === room\.recordQn\)/);
+  assert.match(monitor, /qualityCodecSupported\(quality, mode === "record"\)/);
+  assert.doesNotMatch(monitor, /platformQualityName|PLATFORM_QUALITY_NAMES/);
 });
 
 test("docs 288 line labels distinguish unloaded, loading, failed, unconfirmed, and alternate states", () => {

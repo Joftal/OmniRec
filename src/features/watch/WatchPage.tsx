@@ -9,21 +9,20 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { createPortal } from "react-dom";
+import { Check } from "lucide-react";
 import EmptyArt from "../../components/ui/EmptyArt";
 import InlineEmpty from "../../components/ui/InlineEmpty";
 import { ScrollArea } from "../../components/arc/scroll-area/scroll-area";
 import { SearchField } from "../../components/arc/search-field/search-field";
 import { PageShell } from "../../components/ui/PageShell";
+import { DropdownMenu, type DropdownItem } from "../../components/arc/dropdown-menu/dropdown-menu";
 import { useNotify } from "../../lib/notify";
 import AddRoomDialog from "../monitor/AddRoomDialog";
 import DanmakuCanvas from "./DanmakuCanvas";
-import { codecLabel, videoCodecSupported } from "../../lib/codecSupport";
 import { useSecondsLeft } from "../../lib/countdown";
 import { useDanmakuPrefs } from "../../lib/danmakuPrefs";
-import Player, { PlayerButton, type PlayerStats } from "./Player";
-import { mediaSpecLabel } from "../recording/mediaSpec";
+import Player, { PlayerButton } from "./Player";
 import WatchSkeleton from "./WatchSkeleton";
-import { formatDroppedFrames } from "./playerStats";
 import SplitStage, { type DragPayload, type DropZone, type SplitStageHandle } from "./SplitStage";
 import {
   beginDragTrack,
@@ -65,12 +64,31 @@ import {
   viewSetLine,
   viewSetQuality,
   viewSlots,
+  viewPlaybackFeedback,
   type LineInfo,
   type QualityInfo,
   type RoomView,
   type ViewSlotInfo,
 } from "../../lib/ipc";
-import { lineText, qualityText, unavailableQualityHint } from "../../lib/platformText";
+import {
+  WatchRequestGate,
+  buildWatchActualCodec,
+  buildWatchActualFormat,
+  buildWatchActualLabels,
+  buildWatchLineDisplay,
+  buildWatchQualityOptions,
+  buildWatchQualityReasonText,
+  buildWatchQualityTarget,
+  findWatchTargetQuality,
+  nextOptionsRefreshState,
+  optionsResponseApplies,
+  playbackFeedbackTarget,
+  streamOptionsKey,
+  watchSourceKey,
+  type WatchOptionsCursor,
+  type WatchOptionsRequest,
+  type WatchTextRuntime,
+} from "./watchQuality";
 import { applyRoomOpen } from "./split";
 import { runViewTransition, saveWatchLayout, whenViewsIdle, whenWatchLayoutSaved } from "../../lib/viewLifecycle";
 import { useWatchPrefs } from "../../lib/watchPrefs";
@@ -1570,7 +1588,15 @@ function SlotCell({
   clockStore,
   diagnostics,
 }: CellProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const languageCode = (i18n.resolvedLanguage ?? i18n.language ?? "").toLowerCase();
+  const textRuntime = useMemo<WatchTextRuntime>(
+    () => ({
+      english: languageCode.startsWith("en"),
+      t: (key, params) => String(params ? t(key, params) : t(key)),
+    }),
+    [languageCode, t],
+  );
   const lastMediaSnapshotRef = useRef<SourceReloadSnapshot | null>(null);
   const reloadCauseRef = useRef<{ url: string; cause: WatchReloadCause } | null>(null);
   const sawReconnectPlaceholderRef = useRef(false);
@@ -1604,145 +1630,184 @@ function SlotCell({
   const danmakuConnection = useDanmakuConnection(session.roomId, danmaku);
   const danmakuFaultKey =
     danmaku && danmakuConnection ? (DANMAKU_FAULT_KEYS[danmakuConnection] ?? null) : null;
-  const [fatal, setFatal] = useState<string | null>(null);
-  // 点击重试清掉 fatal 后等待后端切掉旧失效 URL，避免瞬间重挂旧 URL 再次 404。
-  const [retryingUrl, setRetryingUrl] = useState<string | null>(null);
-  const [stats, setStats] = useState<PlayerStats | null>(null);
-  const droppedText = stats ? formatDroppedFrames(stats) : null;
-  // 切房或换流地址时立即清空上一段尺寸，避免旧分辨率残留在新直播画面标题栏。
-  useEffect(() => {
-    setStats(null);
-  }, [session.roomId, session.url]);
+  const [fatalState, setFatalState] = useState<{ sourceKey: string; detail: string } | null>(null);
+  // 点击重试清掉 fatal 后等待后端切掉旧失效源，避免瞬间重挂旧源再次 404。
+  const [retryingSource, setRetryingSource] = useState<string | null>(null);
   const [fill, setFill] = useState(false);
-  // 能力清单跟画质档位绑定（同一 qn 下线路可能不同）；切画质后缓存失效，重新取。
+  // 能力清单按房间+目标档位缓存；异步回包按源代次只允许最新请求提交。
+  const [optionsGate] = useState(() => new WatchRequestGate());
   const [optionsCache, setOptionsCache] = useState<{
-    qn: number;
+    key: string;
     qualities: QualityInfo[];
     lines: LineInfo[];
   } | null>(null);
-  const options = optionsCache?.qn === session.requestedQn ? optionsCache : null;
-  const lines = options?.lines ?? null;
+  const sourceGeneration = session.sourceGeneration?.trim() ?? "";
+  const currentSourceGeneration = sourceGeneration || null;
+  const optionsKey = streamOptionsKey(session.roomId, session.requestedQn);
+  const options = optionsCache?.key === optionsKey ? optionsCache : null;
   const qualities = options?.qualities ?? [];
-  const loadOptions = useCallback(async () => {
+  const lines = options?.lines ?? null;
+  const optionsPendingRef = useRef<{ key: string; token: number } | null>(null);
+  const optionsLoadedRef = useRef<string | null>(null);
+  const optionsCursorRef = useRef<WatchOptionsCursor | null>(null);
+  const currentOptionsKeyRef = useRef(optionsKey);
+  currentOptionsKeyRef.current = optionsKey;
+  const currentSourceGenerationRef = useRef(currentSourceGeneration);
+  currentSourceGenerationRef.current = currentSourceGeneration;
+  const fetchOptions = useCallback(() => {
+    const roomId = session.roomId;
     const qn = session.requestedQn;
-    try {
-      setOptionsCache({ qn, ...(await roomStreamOptions(session.roomId, qn)) });
-    } catch {
-      // 保留上一次成功结果；没有结果时由菜单的通用档位兜底。
-    }
-  }, [session.roomId, session.requestedQn]);
-  useEffect(() => {
-    let cancelled = false;
-    const qn = session.requestedQn;
-    roomStreamOptions(session.roomId, qn)
+    const key = streamOptionsKey(roomId, qn);
+    const token = optionsGate.next();
+    const request: WatchOptionsRequest = {
+      token,
+      key,
+      sourceGeneration: currentSourceGeneration,
+    };
+    optionsPendingRef.current = { key, token };
+    roomStreamOptions(roomId, qn)
       .then((next) => {
-        if (!cancelled) setOptionsCache({ qn, ...next });
+        if (optionsPendingRef.current?.token === token) optionsPendingRef.current = null;
+        if (
+          !optionsResponseApplies({
+            request,
+            gate: optionsGate,
+            currentKey: currentOptionsKeyRef.current,
+            currentSourceGeneration: currentSourceGenerationRef.current,
+          })
+        ) {
+          return;
+        }
+        optionsLoadedRef.current = key;
+        setOptionsCache({ key, qualities: next.qualities, lines: next.lines });
       })
       .catch(() => {
-        if (!cancelled) setOptionsCache(null);
+        if (optionsPendingRef.current?.token === token) optionsPendingRef.current = null;
+        // 旧源或旧请求报错只丢弃，不清空当前源已加载的清单。
       });
+  }, [
+    currentSourceGeneration,
+    optionsGate,
+    session.roomId,
+    session.requestedQn,
+  ]);
+  useEffect(() => {
     return () => {
-      cancelled = true;
+      optionsGate.cancel();
+      optionsCursorRef.current = null;
+      optionsPendingRef.current = null;
+      optionsLoadedRef.current = null;
     };
-  }, [session.roomId, session.requestedQn]);
-  const retryIn = useSecondsLeft(session.retryAt);
-  const degraded =
-    session.requestedQn > 0 && session.actualQn > 0 && session.actualQn !== session.requestedQn;
-  const actualQuality =
-    qualityText((session.quality ?? "").split(" · ")[0].trim()) ||
-    (session.actualQn > 0
-      ? t("watch.qn." + session.actualQn, { defaultValue: String(session.actualQn) })
-      : "");
-  const hasLiveDims = Boolean(stats && stats.width > 0 && stats.height > 0);
-  const liveSpecLabel = mediaSpecLabel({
-    quality: actualQuality || null,
-    videoWidth: hasLiveDims ? stats!.width : null,
-    videoHeight: hasLiveDims ? stats!.height : null,
-  });
-  const liveSpecText = droppedText
-    ? `${liveSpecLabel} · ${t("watch.stats.dropped")} ${droppedText}`
-    : liveSpecLabel;
-  // 画质直接从平台能力清单渲染；清单未到时只补一个当前档位，避免入口空标签。
-  const qualityOptions: Array<{
-    value: number;
-    label: string;
-    hint?: string;
-    disabled?: boolean;
-  }> = qualities.map((quality) => {
-    const supported = videoCodecSupported(quality.codec);
-    return {
-      value: quality.qn,
-      label: qualityText(quality.label),
-      hint: !quality.available
-        ? unavailableQualityHint(
-            quality.label,
-            quality.hint,
-            t("watch.qualityUnavailable"),
-          )
-        : !supported
-          ? t("watch.qualityCodecUnsupported", { codec: codecLabel(quality.codec) })
-          : (qualityText(quality.hint) || undefined),
-      disabled: !quality.available || !supported,
-    };
-  });
-  // 清单未到时只补当前档位；自动项由 Player 单独追加。
-  if (
-    session.requestedQn !== 0 &&
-    !qualityOptions.some((option) => option.value === session.requestedQn)
-  ) {
-    const fallback =
-      session.actualQn === session.requestedQn
-        ? actualQuality
-        : t("watch.qn." + session.requestedQn, { defaultValue: String(session.requestedQn) });
-    qualityOptions.unshift({
-      value: session.requestedQn,
-      label: fallback,
-      disabled: false,
+  }, [optionsGate]);
+  useEffect(() => {
+    const key = streamOptionsKey(session.roomId, session.requestedQn);
+    const decision = nextOptionsRefreshState({
+      previous: optionsCursorRef.current,
+      key,
+      sourceGeneration: currentSourceGeneration,
     });
-  }
-  // 线路列表按当前画质缓存；自动画质也必须把 0 传给能力清单，不能落回录制档位。
-  const knownLines = lines ?? [];
-  const preferredMissing =
-    session.preferredLine != null && lines !== null && !knownLines.some((line) => line.name === session.preferredLine);
-  const actualLineAvailable = session.line != null && knownLines.some((line) => line.name === session.line);
-  // 手选线路消失时改为展示实际线路，避免菜单里挂着一个并不存在的“已选”项。
-  const lineValue = preferredMissing ? (actualLineAvailable ? session.line : null) : (session.preferredLine ?? null);
-  const lineOptions = [
-    { value: null as string | null, label: t("watch.lineAuto") },
-    ...knownLines.map((line) => ({
-      value: line.name,
-      label: lineText(line.name),
-      hint: qualityText(line.quality),
-    })),
-    ...(session.preferredLine != null && lines === null
-      ? [
-          {
-            value: session.preferredLine,
-            label: lineText(session.preferredLine),
-            hint: qualityText(session.preferredLine),
-          },
-        ]
-      : []),
-  ];
+    optionsCursorRef.current = decision.state;
+    if (decision.refresh) fetchOptions();
+  }, [
+    currentSourceGeneration,
+    fetchOptions,
+    optionsGate,
+    session.roomId,
+    session.requestedQn,
+  ]);
+  const ensureOptions = useCallback(() => {
+    const key = streamOptionsKey(session.roomId, session.requestedQn);
+    if (optionsLoadedRef.current === key || optionsPendingRef.current?.key === key) return;
+    fetchOptions();
+  }, [fetchOptions, session.roomId, session.requestedQn]);
+  const retryIn = useSecondsLeft(session.retryAt);
+
+  const actualLabels = buildWatchActualLabels({ session, runtime: textRuntime });
+  const actualCodec = buildWatchActualCodec(session);
+  const actualFormat = buildWatchActualFormat(session);
+  const qualityOptions = buildWatchQualityOptions({
+    qualities,
+    requestedQn: session.requestedQn,
+    targetLabel: session.targetLabel,
+    runtime: textRuntime,
+  });
+  const qualityTarget = buildWatchQualityTarget({
+    requestedQn: session.requestedQn,
+    targetLabel: session.targetLabel,
+    relation: session.qualityRelation,
+    qualities,
+    runtime: textRuntime,
+  });
+  const targetQuality = findWatchTargetQuality(
+    qualities,
+    session.requestedQn,
+    session.targetLabel,
+  );
+  const lineDisplay = buildWatchLineDisplay({
+    lines,
+    preferredLine: session.preferredLine,
+    actualLine: session.line,
+    qualityReason: session.qualityReason,
+    runtime: textRuntime,
+  });
+  const qualityReasonText = buildWatchQualityReasonText({
+    reason: session.qualityReason,
+    relation: session.qualityRelation,
+    targetQuality,
+    actualLineLabel: lineDisplay.actual,
+    runtime: textRuntime,
+  });
+  const sourceKey = watchSourceKey(session.roomId, session.url, sourceGeneration);
+  const fatal =
+    fatalState && sourceKey && fatalState.sourceKey === sourceKey ? fatalState.detail : null;
+  const currentSourceKeyRef = useRef<string | null>(sourceKey);
+  currentSourceKeyRef.current = sourceKey;
+  const onPlaybackFeedback = useCallback(
+    (decoded: boolean) => {
+      if (!sourceKey || currentSourceKeyRef.current !== sourceKey) return;
+      const target = playbackFeedbackTarget(
+        { slot: session.slot, roomId: session.roomId, sourceGeneration },
+        decoded,
+      );
+      if (!target) return;
+      void viewPlaybackFeedback(
+        target.slot,
+        target.roomId,
+        target.sourceGeneration,
+        target.decoded,
+      ).catch(() => undefined);
+    },
+    [session.roomId, session.slot, sourceGeneration, sourceKey],
+  );
+  const onSourceFatal = useCallback(
+    (detail: string) => {
+      if (!sourceKey || currentSourceKeyRef.current !== sourceKey) return;
+      setFatalState({ sourceKey, detail });
+    },
+    [sourceKey],
+  );
 
   useEffect(() => {
-    setFatal(null);
-    setRetryingUrl((pending) => (pending !== null && session.url !== pending ? null : pending));
-  }, [session.url]);
+    setFatalState((current) =>
+      current && current.sourceKey !== sourceKey ? null : current,
+    );
+    setRetryingSource((pending) => (pending !== null && pending !== sourceKey ? null : pending));
+  }, [sourceKey]);
 
   useEffect(() => {
-    if (session.status === "error") setRetryingUrl(null);
+    if (session.status === "error") setRetryingSource(null);
   }, [session.status]);
 
   const triggerRetry = () => {
-    const staleUrl = session.url;
-    setFatal(null);
-    if (staleUrl) setRetryingUrl(staleUrl);
+    const staleSource = sourceKey ?? session.url;
+    setFatalState(null);
+    if (staleSource) setRetryingSource(staleSource);
     void onRetry().then((ok) => {
-      if (!ok) setRetryingUrl(null);
+      if (!ok) setRetryingSource(null);
     });
   };
-  const waitingForRetry = retryingUrl !== null && session.url === retryingUrl;
+  const waitingForRetry =
+    retryingSource !== null && sourceKey !== null && sourceKey === retryingSource;
   // 仅展示结构化状态：修复类等待不自动轮询，由用户修复后重试或后端唤醒。
   const waitingReason = session.waitingReason ?? "";
   const repairWaiting =
@@ -1762,6 +1827,32 @@ function SlotCell({
   const terminalRepair =
     session.status === "error" &&
     (session.errorCode === "proxy_config" || session.errorCode === "proxy_restricted" || repairWaiting);
+  const fallbackQualityItems: DropdownItem[] = [
+    ...qualityOptions.map((option) => ({
+      key: "fallback-qn:" + option.value,
+      label: option.label,
+      hint: option.hint,
+      disabled: option.disabled,
+      icon:
+        option.value === session.requestedQn ? (
+          <Check size={15} className="text-accent-text" />
+        ) : (
+          <span />
+        ),
+      onSelect: option.disabled ? undefined : () => onQuality(option.value),
+    })),
+    {
+      key: "fallback-qn:0",
+      label: t("watch.qn.auto"),
+      icon:
+        session.requestedQn === 0 ? (
+          <Check size={15} className="text-accent-text" />
+        ) : (
+          <span />
+        ),
+      onSelect: () => onQuality(0),
+    },
+  ];
   const cellTitle = titleMissing ? t("monitor.titleMissing") : (room?.title ?? t("watch.unknownRoom"));
 
   return (
@@ -1806,24 +1897,6 @@ function SlotCell({
           </div>
         </div>
 
-        {degraded ? (
-          <span
-            title={t("watch.degradedHint")}
-            className="max-w-[96px] shrink-0 truncate rounded-badge border border-warn/35 bg-warn/15 px-1 py-0.5 font-mono text-micro leading-4 text-warn"
-          >
-            ↓ {actualQuality}
-          </span>
-        ) : null}
-
-        {session.url || actualQuality || hasLiveDims ? (
-          <span
-            title={liveSpecText}
-            className="pointer-events-none min-w-0 max-w-[55%] shrink truncate rounded-badge bg-black/35 px-1.5 py-0.5 font-mono text-micro leading-4 text-white/65 opacity-0 transition-opacity duration-200 group-hover:opacity-100 group-focus-within:opacity-100"
-          >
-            {liveSpecText}
-          </span>
-        ) : null}
-
         <PlayerButton label={t("watch.close")} tone="danger" onClick={onClose}>
           <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden>
             <path d="M1.5 1.5l7 7M8.5 1.5l-7 7" strokeLinecap="round" />
@@ -1832,16 +1905,12 @@ function SlotCell({
       </header>
 
       <div className="relative min-h-0 flex-1 bg-black">
-        {session.url && !fatal && !waitingForRetry ? (
+        {sourceKey && !fatal && !waitingForRetry && session.status !== "error" ? (
           <Player
-            key={session.url}
-            url={session.url}
+            key={sourceKey}
+            url={session.url!}
             volume={volume}
             onVolumeChange={onVolume}
-            statsCorner="bottom-left"
-            showStats={false}
-            onStatsChange={setStats}
-            mediaSpec={{ quality: actualQuality || null }}
             watchClock={{
               store: clockStore,
               roomId: session.roomId,
@@ -1851,21 +1920,28 @@ function SlotCell({
             fit={fill ? "cover" : "contain"}
             onToggleFit={() => setFill((value) => !value)}
             onReload={triggerRetry}
-            onMenuOpen={() => void loadOptions()}
+            onMenuOpen={ensureOptions}
             quality={{
               value: session.requestedQn,
               options: qualityOptions,
-              // 只有自动画质才把实际命中的档位交给播放器，菜单/入口显示“自动（蓝光）”。
-              // 手选档位时“自动”项保持纯文字，实际降级由顶部“↓ 超清”角标表达。
-              actual: session.requestedQn === 0 ? actualQuality || undefined : undefined,
+              actual: actualLabels.actual,
+              actualShort: actualLabels.actualShort,
+              target: qualityTarget,
+              relation: session.qualityRelation,
+              reasonText: qualityReasonText,
+              codec: actualCodec,
+              format: actualFormat,
               onChange: onQuality,
             }}
             lines={{
-              value: lineValue,
-              options: lineOptions,
+              value: lineDisplay.value,
+              options: lineDisplay.options,
+              actual: lineDisplay.actual,
+              fallbackText: lineDisplay.fallbackText,
               onChange: onLine,
             }}
-            onFatal={(detail) => setFatal(detail)}
+            onPlaybackFeedback={onPlaybackFeedback}
+            onFatal={onSourceFatal}
             danmakuEnabled={danmaku}
             danmakuIdentityPending={danmaku && danmakuConnection === "connected_unverified"}
             onToggleDanmaku={onToggleDanmaku}
@@ -1895,6 +1971,13 @@ function SlotCell({
                 >
                   {t("watch.retry")}
                 </Button>
+                <DropdownMenu
+                  label={qualityTarget ?? t("watch.playback.quality")}
+                  ariaLabel={t("watch.playback.quality")}
+                  variant="dark"
+                  size="sm"
+                  items={fallbackQualityItems}
+                />
               </>
             ) : repairWaiting ? (
               <>

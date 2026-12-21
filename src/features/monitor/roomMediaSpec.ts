@@ -1,6 +1,7 @@
 import type { MediaSpecInput } from "../recording/mediaSpecCore.ts";
 import { safeLineName } from "../recording/recordingReport.ts";
 import { recordingTaskId } from "./liveDuration.ts";
+import { lineChoiceValue } from "./streamChoiceText.ts";
 
 type RoomSpecFields = {
   lastSessionId: string | null;
@@ -139,6 +140,70 @@ export function expandMonitorReportChangedIds(
   return out;
 }
 
+export type LineLabelItem = {
+  name: string;
+  lineId?: string | null;
+};
+
+export type LineLabelTranslator = (
+  key: string,
+  params?: Record<string, string>,
+) => string;
+
+function safeMonitorLineName(value: unknown): string | null {
+  const safe = safeLineName(value);
+  if (!safe) return null;
+  // 斗鱼无 CDN 名时的内部占位 line1/line2 不作为展示名。
+  if (/^line\s*\d+$/i.test(safe.trim())) return null;
+  return safe;
+}
+
+/**
+ * 线路菜单显示名：内部选择值仍由 `lineChoiceValue`（lineId 优先，回落 name）决定，
+ * 展示层对名称脱敏；不可展示的名称使用带序号的「线路 N」，同名可读线路也编号区分。
+ */
+export function formatLineOptionLabels(
+  items: ReadonlyArray<LineLabelItem>,
+  translate: LineLabelTranslator,
+  localizeLine: (value: string) => string,
+): Map<string, string> {
+  const seen = new Set<string>();
+  const entries: Array<{ value: string; base: string }> = [];
+  items.forEach((line, index) => {
+    const value = lineChoiceValue(line);
+    if (!value || seen.has(value)) return;
+    seen.add(value);
+    const safe = safeMonitorLineName(line.name);
+    const localized = safe ? localizeLine(safe).trim() || safe : "";
+    entries.push({
+      value,
+      base: localized || translate("watch.playback.lineNumber", { number: String(index + 1) }),
+    });
+  });
+  const counts = new Map<string, number>();
+  for (const entry of entries) {
+    counts.set(entry.base, (counts.get(entry.base) ?? 0) + 1);
+  }
+  const seenBase = new Map<string, number>();
+  const labels = new Map<string, string>();
+  for (const entry of entries) {
+    if ((counts.get(entry.base) ?? 0) > 1) {
+      const occurrence = (seenBase.get(entry.base) ?? 0) + 1;
+      seenBase.set(entry.base, occurrence);
+      labels.set(
+        entry.value,
+        translate("monitor.lineDuplicateLabel", {
+          name: entry.base,
+          n: String(occurrence),
+        }),
+      );
+    } else {
+      labels.set(entry.value, entry.base);
+    }
+  }
+  return labels;
+}
+
 /**
  * 实际线路展示（监控/任务详情、恢复提示、复制诊断共用）：
  * 统一经 `safeLineName` 脱敏并去掉末尾格式后缀（如 `FLV`），再交由 `lineText` 本地化；
@@ -149,7 +214,7 @@ export function formatActualLineLabel(
   translate: (key: string) => string,
   localizeLine: (value: string) => string,
 ): string {
-  const safe = safeLineName(rawLine);
+  const safe = safeMonitorLineName(rawLine);
   if (!safe) return translate("monitor.lineNameUnavailable");
   return localizeLine(safe).trim() || safe;
 }

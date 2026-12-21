@@ -63,6 +63,62 @@ export function stripQualityMediaSuffix(
   return parts.length > 0 ? parts.join(" · ") : null;
 }
 
+const FRAME_RATE_TAG_RE =
+  /^(?:高帧(?:率|数)(?:\s*\d+)?|\d+\s*(?:帧|fps)|high\s+frame\s+(?:rate|count))$/i;
+const TAG_SEPARATOR_RE = /\s*(?:·|,|，|\/)\s*/;
+const BARE_FRAME_RATE_SUFFIX_RE =
+  /\s*(?:高帧(?:率|数)(?:\s*\d+)?|\d+\s*(?:帧|fps)|high\s+frame\s+(?:rate|count))\s*$/i;
+
+/**
+ * 只移除附加的帧率标签（高帧率/高帧数/60帧/60fps 等）；
+ * 括号内的 HDR、杜比、码率、编码等区分信息必须保留。
+ */
+function normalizeFrameRateTags(value: string): string {
+  let base = value.trim();
+  const keptGroups: string[] = [];
+  while (base) {
+    const match = /^(.*?)\s*[（(]([^（）()]*)[）)]\s*$/.exec(base);
+    if (!match) break;
+    const prefix = match[1].trimEnd();
+    if (!prefix) break;
+    const tags = match[2]
+      .split(TAG_SEPARATOR_RE)
+      .map((part) => part.trim())
+      .filter(Boolean);
+    if (tags.length === 0) break;
+    const kept = tags
+      .filter((tag) => !FRAME_RATE_TAG_RE.test(tag))
+      .sort((a, b) => {
+        const left = a.toLowerCase();
+        const right = b.toLowerCase();
+        return left < right ? -1 : left > right ? 1 : 0;
+      });
+    if (kept.length > 0) keptGroups.unshift(`(${kept.join("·")})`);
+    base = prefix;
+  }
+  let out = base;
+  while (out) {
+    const next = out.replace(BARE_FRAME_RATE_SUFFIX_RE, "").trimEnd();
+    if (next === out) break;
+    out = next;
+  }
+  return `${out}${keptGroups.join("")}`;
+}
+
+/**
+ * 档位身份比较键：只用于判断展示名是否真的变化，忽略格式/编码后缀、
+ * 同档附加的帧率标签、空白与大小写；括号内的 HDR/杜比/码率/编码等仍保留。
+ * 绝不用于生成显示文案。
+ */
+export function qualityIdentityKey(value: string | null | undefined): string | null {
+  const stripped = stripQualityMediaSuffix(value);
+  if (!stripped) return null;
+  const base = normalizeFrameRateTags(stripped);
+  if (!base) return null;
+  const compact = base.replace(/\s+/g, "").toLowerCase();
+  return compact || null;
+}
+
 /** 仅在宽高均为正整数时返回 `宽 × 高`（乘号 U+00D7）；其余情况返回 null。 */
 export function formatMediaDimensions(
   width: number | null | undefined,
