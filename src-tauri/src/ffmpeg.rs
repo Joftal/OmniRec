@@ -167,13 +167,37 @@ pub fn resolve_with_source() -> Option<(PathBuf, &'static str)> {
 /// 自带的单文件 ffmpeg）经常不带 ffprobe。此时必须继续扫描 PATH 与常见目录，
 /// 否则用户按文档“指定带 libass 的 ffmpeg”后反而完全无法烧录。
 pub fn probe_binary() -> Option<String> {
-    cached_probe(probe_binary_slot(), || {
+    // 并行收尾共享同一次检查，不能把一次系统繁忙导致的启动失败扩散到所有房间。
+    static SCAN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = SCAN.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::process::probes_stopped() {
+        return None;
+    }
+    cached_probe_if(probe_binary_slot(), || {
         let ffmpeg = resolve();
-        first_runnable_before(
-            probe_candidates(ffmpeg.as_deref()),
-            Instant::now() + Duration::from_secs(8),
-        )
-        .map(|path| path.display().to_string())
+        let candidates = probe_candidates(ffmpeg.as_deref());
+        let installed = candidates.iter().any(|p| p.is_file());
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let found = scan_probe(&candidates, deadline, installed, |path, timeout| {
+            match crate::process::tool_status(
+                crate::process::background(path).arg("-version"),
+                timeout,
+            ) {
+                Ok(status) if status.success() => true,
+                Ok(status) => {
+                    tracing::warn!(?status, "ffprobe 版本检查退出异常");
+                    false
+                }
+                Err(err) => {
+                    tracing::warn!(%err,"ffprobe 版本检查未完成");
+                    false
+                }
+            }
+        })
+        .map(|path| path.display().to_string());
+        // 确实未安装时维持原来的短缓存。有候选但无法启动时下次重新检查。
+        let cacheable = found.is_some() || !installed;
+        (found, cacheable)
     })
 }
 
@@ -219,20 +243,41 @@ fn probe_candidates(ffmpeg: Option<&Path>) -> Vec<PathBuf> {
 
 #[cfg(all(test, unix))]
 fn first_runnable(candidates: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
-    first_runnable_before(candidates, Instant::now() + Duration::from_secs(30))
+    scan_probe(
+        &candidates.into_iter().collect::<Vec<_>>(),
+        Instant::now() + Duration::from_secs(30),
+        true,
+        |path, _| is_runnable(path),
+    )
 }
 
-fn first_runnable_before(
-    candidates: impl IntoIterator<Item = PathBuf>,
+fn scan_probe(
+    candidates: &[PathBuf],
     deadline: Instant,
+    installed: bool,
+    mut run: impl FnMut(&Path, Duration) -> bool,
 ) -> Option<PathBuf> {
-    candidates.into_iter().find(|candidate| {
-        if Instant::now() >= deadline {
-            tracing::warn!(path = %candidate.display(), "查找 ffprobe 超时");
-            return false;
+    if !installed {
+        return None;
+    }
+    for attempt in 0..2 {
+        if attempt > 0
+            && !crate::process::probes_stopped()
+            && deadline.saturating_duration_since(Instant::now()) > Duration::from_millis(100)
+        {
+            std::thread::sleep(Duration::from_millis(100));
         }
-        is_runnable(candidate)
-    })
+        for path in candidates {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || crate::process::probes_stopped() {
+                return None;
+            }
+            if path.is_file() && run(path, remaining.min(TOOL_TIMEOUT)) {
+                return Some(path.clone());
+            }
+        }
+    }
+    None
 }
 
 /// 当前环境是否有可用的 libass `ass` 滤镜。
@@ -260,6 +305,10 @@ pub async fn resolve_for_ass_async() -> Option<PathBuf> {
 }
 
 fn cached_probe<T: Clone>(slot: &RwLock<ProbeCache<T>>, probe: impl Fn() -> T) -> T {
+    cached_probe_if(slot, || (probe(), true))
+}
+
+fn cached_probe_if<T: Clone>(slot: &RwLock<ProbeCache<T>>, probe: impl Fn() -> (T, bool)) -> T {
     loop {
         let generation = CONFIG_GENERATION.load(Ordering::SeqCst);
         if let Some((cached, at)) = slot.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -267,10 +316,10 @@ fn cached_probe<T: Clone>(slot: &RwLock<ProbeCache<T>>, probe: impl Fn() -> T) -
                 return cached.clone();
             }
         }
-        let found = probe();
+        let (found, cacheable) = probe();
         let mut cache = slot.write().unwrap_or_else(|e| e.into_inner());
         if CONFIG_GENERATION.load(Ordering::SeqCst) == generation {
-            *cache = Some((found.clone(), Instant::now()));
+            *cache = cacheable.then(|| (found.clone(), Instant::now()));
             return found;
         }
     }
@@ -553,6 +602,7 @@ fn is_ffmpeg(path: &Path) -> bool {
     .is_ok_and(|output| output.status.success() && has_ffmpeg_banner(&output.stdout))
 }
 
+#[cfg(all(test, unix))]
 fn is_runnable(path: &Path) -> bool {
     if crate::process::probes_stopped() || !path.is_file() {
         return false;
@@ -567,6 +617,38 @@ fn is_runnable(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn transient_tool_failure_is_retried_once_and_never_cached_as_missing() {
+        use super::*;
+        let cache = RwLock::new(None);
+        assert_eq!(cached_probe_if(&cache, || (None::<u8>, false)), None);
+        assert!(cache.read().unwrap().is_none());
+        assert_eq!(cached_probe_if(&cache, || (Some(1), true)), Some(1));
+        assert_eq!(
+            cached_probe_if(&cache, || panic!("successful scan should be shared")),
+            Some(1)
+        );
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let path = tmp.path().to_path_buf();
+        let mut calls = 0;
+        let result = scan_probe(
+            std::slice::from_ref(&path),
+            Instant::now() + Duration::from_secs(4),
+            true,
+            |_, timeout| {
+                assert!(timeout <= Duration::from_secs(4));
+                calls += 1;
+                calls == 2
+            },
+        );
+        assert_eq!(result.as_ref(), Some(&path));
+        assert_eq!(calls, 2);
+        assert!(scan_probe(&[path], Instant::now(), true, |_, _| panic!(
+            "deadline exceeded"
+        ))
+        .is_none());
+    }
+
     #[test]
     fn display_polling_probes_once_per_configuration() {
         let mut cache = None;
