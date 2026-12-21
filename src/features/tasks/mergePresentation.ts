@@ -2,7 +2,7 @@ import type { RecordingInfo } from "../../lib/bindings/RecordingInfo";
 import type { RunClipSpec } from "../../lib/bindings/RunClipSpec";
 import type { RunView } from "../../lib/bindings/RunView";
 import { stripQualityMediaSuffix, type MediaSpecInput } from "../recording/mediaSpecCore.ts";
-import { reportIdForRun } from "../recording/recordingReport.ts";
+import { reportIdForRun, safeLineName } from "../recording/recordingReport.ts";
 
 export type MergeRunKind = "output" | "task";
 
@@ -245,6 +245,7 @@ export type RunDiagnosticsOptions = {
   formatSpec: (spec: MediaSpecInput) => string;
   localizeQuality?: (value: string) => string;
   localizeLine?: (value: string) => string;
+  missingLineLabel?: string;
   localizeCodec?: (value: string | null | undefined) => string;
   localizeFormat?: (value: string | null | undefined) => string;
   recording?: Pick<
@@ -505,10 +506,13 @@ export function formatRunDiagnostics(
   const recording = options.recording ?? null;
   const spec = resolveRunMediaSpec(run, recording);
   const isMerge = run.mediaKind === "merge" || mergeRunKind(run) === "output";
-  const qualityValue =
-    !isMerge && spec && spec.specsMixed !== true && spec.quality
-      ? localizeQuality(spec.quality) || spec.quality
-      : "-";
+  const pureQuality =
+    !isMerge && spec && spec.specsMixed !== true
+      ? stripQualityMediaSuffix(spec.quality)
+      : null;
+  const qualityValue = pureQuality
+    ? localizeQuality(pureQuality) || pureQuality
+    : "-";
   const lines = [
     `run: ${run.id}`,
     `state: ${run.state}${run.stage !== run.state ? " / " + run.stage : ""}`,
@@ -530,14 +534,14 @@ export function formatRunDiagnostics(
     lines.push(`outputMixedDimensions: ${run.outputMixedDimensions}`);
   }
   if (recording) {
-    const targetQuality = trimmedOrNull(recording.targetQuality);
+    const targetQuality = stripQualityMediaSuffix(trimmedOrNull(recording.targetQuality));
     if (targetQuality) {
       lines.push(`targetQuality: ${localizeQuality(targetQuality) || targetQuality}`);
     }
-    const rawLine = trimmedOrNull(recording.line);
-    if (rawLine) {
-      lines.push(`line: ${options.localizeLine ? options.localizeLine(rawLine) : rawLine}`);
-    }
+    const safeLine = safeLineName(recording.line);
+    lines.push(
+      `line: ${safeLine ? (options.localizeLine ? options.localizeLine(safeLine) : safeLine) : (options.missingLineLabel ?? "-")}`,
+    );
     const codec = options.localizeCodec?.(recording.codec) || trimmedOrNull(recording.codec);
     if (codec) lines.push(`codec: ${codec}`);
     const sourceFormat =

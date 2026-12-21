@@ -898,6 +898,7 @@
     "viewQuality": "观看画质",
     "line": "录制线路",
     "lineAuto": "自动",
+    "lineNameUnavailable": "线路名称未知",
     "lineUnavailable": "已选线路未确认",
     "lineStateNotLoaded": "未加载",
     "lineStateLoading": "加载中",

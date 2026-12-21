@@ -81,12 +81,14 @@ import {
 } from "./streamChoiceText";
 import { liveDurationHub, taskDisplayDurationMs } from "./liveDuration";
 import { mediaSpecLabel } from "../recording/mediaSpec";
+import { stripQualityMediaSuffix } from "../recording/mediaSpecCore";
 import { formatRecordingReport } from "../recording/recordingReport";
 import { RecordingReportNotice } from "../recording/RecordingReportNotice";
 import { useRecordingReports } from "../recording/useRecordingReports";
 import {
   appendMonitorDiagnostics,
   expandMonitorReportChangedIds,
+  formatActualLineLabel,
   monitorReportIdForView,
   resolveRoomMediaSpec,
 } from "./roomMediaSpec";
@@ -1794,12 +1796,18 @@ export default function MonitorPage({
     // 停录后使用最近一场汇总（含 lastSessionSpecsMixed）；从未录制时仅展示目标画质。
     const resolvedSpec = resolveRoomMediaSpec(view);
     const rowSpecLabel = resolvedSpec.spec ? mediaSpecLabel(resolvedSpec.spec) : null;
-    const rowActualQuality = view.recording ? (qualityText(view.recording.quality) || null) : null;
-    const rowTargetQuality = view.recording
+    const cleanedRowQuality = view.recording
+      ? stripQualityMediaSuffix(view.recording.quality)
+      : null;
+    const rowActualQuality = cleanedRowQuality
+      ? (qualityText(cleanedRowQuality) || cleanedRowQuality)
+      : null;
+    const rawRowTarget = view.recording
       ? usableQualityName(view.recording.targetQuality)
         ? qualityText(view.recording.targetQuality)
         : qualityLabelForQn(room.platform, room.id, view.recording.targetQn, "record")
       : qualityLabelForQn(room.platform, room.id, room.recordQn, "record");
+    const rowTargetQuality = stripQualityMediaSuffix(rawRowTarget) ?? rawRowTarget;
     const rowSpecDisplay = rowSpecLabel ?? rowTargetQuality;
     const rowSpecTooltipLabel =
       resolvedSpec.source === "recording" ? t("monitor.actualSpec") : t("monitor.lastSessionSpec");
@@ -1809,7 +1817,7 @@ export default function MonitorPage({
       {
         target: rowTargetQuality,
         actual: rowActualQuality ?? rowTargetQuality,
-        line: lineText(view.recording?.line) || t("monitor.lineAuto"),
+        line: formatActualLineLabel(view.recording?.line, t, lineText),
       },
       (key, params) => (params ? t(key, params) : t(key)),
     );
@@ -2188,16 +2196,21 @@ export default function MonitorPage({
     const recordLinesLoadState: LineLoadState =
       recordOptionsLoad === "success" && !matchedRecordControls ? "idle" : recordOptionsLoad;
     const availableLines = recordControls?.lines ?? null;
-    const actualQuality = qualityText(recording?.quality);
-    const activeTargetQuality = recording
+    const cleanedActualQuality = stripQualityMediaSuffix(recording?.quality);
+    const actualQuality = cleanedActualQuality
+      ? (qualityText(cleanedActualQuality) || cleanedActualQuality)
+      : "";
+    const rawActiveTargetQuality = recording
       ? qualityLabelForQn(room.platform, room.id, recording.targetQn, "record", {
           loaded: recordControls?.qualities.find((quality) => quality.qn === recording.targetQn),
           target: { qn: recording.targetQn, label: recording.targetQuality },
         })
       : "";
+    const activeTargetQuality =
+      stripQualityMediaSuffix(rawActiveTargetQuality) ?? rawActiveTargetQuality;
     const actualQualityLabel = actualQuality || "—";
     const qualityState = activeRecording?.qualityState ?? null;
-    const actualLineBase = lineText(recording?.line) || t("monitor.lineAuto");
+    const actualLineBase = formatActualLineLabel(recording?.line, t, lineText);
     const actualLineLabel =
       recording && qualityState === "alternate"
         ? t("monitor.lineAlternateActual", { line: actualLineBase })

@@ -898,6 +898,7 @@
     "viewQuality": "Watch quality",
     "line": "Recording line",
     "lineAuto": "Auto",
+    "lineNameUnavailable": "Line name unavailable",
     "lineUnavailable": "Selected line unconfirmed",
     "lineStateNotLoaded": "Not loaded",
     "lineStateLoading": "Loading",

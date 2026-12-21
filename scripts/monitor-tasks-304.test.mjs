@@ -5,9 +5,11 @@ import { createInstance } from "i18next";
 import {
   appendMonitorDiagnostics,
   expandMonitorReportChangedIds,
+  formatActualLineLabel,
   monitorReportIdForView,
   resolveRoomMediaSpec,
 } from "../src/features/monitor/roomMediaSpec.ts";
+import { safeLineName } from "../src/features/recording/recordingReport.ts";
 import {
   mergeRoomViews,
   patchRoomView,
@@ -800,4 +802,90 @@ test("304 clip display states keep recording, finalizing, finished, and legacy r
     },
   );
   assert.match(finalizingDiag, /^clips: #1=高清 · 1280 × 720 \(c1, finished\); #2=蓝光20M · 1920 × 1080 \(c2, recording, finalizing\)$/m);
+});
+
+test("304 actual line labels redact internal codes, strip format suffixes, and never fake auto", async () => {
+  const tZh = await translator("zh-CN", zhJson);
+  const tEn = await translator("en-US", enJson);
+  const enLine = (value) =>
+    value
+      .replaceAll("默认线路", "Default line")
+      .replaceAll("腾讯云", "Tencent Cloud")
+      .replaceAll("阿里云", "Aliyun");
+  const zhLine = (value) => value;
+
+  assert.equal(zhJson.monitor.lineNameUnavailable, "线路名称未知");
+  assert.equal(enJson.monitor.lineNameUnavailable, "Line name unavailable");
+  assert.equal(safeLineName("t11 FLV"), null);
+  assert.equal(safeLineName("腾讯云 FLV"), "腾讯云");
+
+  for (const hidden of ["t11 FLV", "t11", "AL1", "cdn-node-1", "auto", "default", "", null, undefined, "https://example.com/live.flv"]) {
+    assert.equal(formatActualLineLabel(hidden, tZh, zhLine), "线路名称未知");
+    assert.equal(formatActualLineLabel(hidden, tEn, enLine), "Line name unavailable");
+  }
+  assert.equal(formatActualLineLabel("腾讯云 FLV", tZh, zhLine), "腾讯云");
+  assert.equal(formatActualLineLabel("腾讯云 FLV", tEn, enLine), "Tencent Cloud");
+  assert.equal(formatActualLineLabel("默认线路 HLS", tZh, zhLine), "默认线路");
+  assert.equal(formatActualLineLabel("默认线路 HLS", tEn, enLine), "Default line");
+
+  const redactedDiag = formatRunDiagnostics(
+    makeRun({
+      quality: "原画 · FLV · H.264",
+      videoWidth: 1920,
+      videoHeight: 1080,
+      clips: [],
+    }),
+    {
+      formatTime: () => "—",
+      formatDuration: (ms) => `${ms}ms`,
+      formatSpec: (spec) => formatMediaSpec(spec, tEn),
+      localizeQuality: (value) => (value === "原画" ? "Original" : value),
+      localizeLine: enLine,
+      missingLineLabel: "Line name unavailable",
+      recording: makeRecording({
+        quality: "原画 · FLV · H.264",
+        targetQuality: "原画 · FLV · H.264",
+        line: "t11 FLV",
+        codec: "h264",
+        sourceFormat: "flv",
+      }),
+    },
+  );
+  assert.match(redactedDiag, /^quality: Original$/m);
+  assert.match(redactedDiag, /^targetQuality: Original$/m);
+  assert.match(redactedDiag, /^line: Line name unavailable$/m);
+  assert.doesNotMatch(redactedDiag, /t11/);
+
+  const dedupLineDiag = formatRunDiagnostics(
+    makeRun({ quality: "原画 · FLV · H.264", clips: [] }),
+    {
+      formatTime: () => "—",
+      formatDuration: (ms) => `${ms}ms`,
+      formatSpec: (spec) => formatMediaSpec(spec, tEn),
+      localizeLine: enLine,
+      missingLineLabel: "Line name unavailable",
+      recording: makeRecording({
+        quality: "原画 · FLV · H.264",
+        line: "腾讯云 FLV",
+      }),
+    },
+  );
+  assert.match(dedupLineDiag, /^line: Tencent Cloud$/m);
+
+  const monitor = read("../src/features/monitor/MonitorPage.tsx");
+  const tasks = read("../src/features/tasks/TasksPage.tsx");
+  const report = read("../src/features/recording/recordingReport.ts");
+
+  assert.match(report, /export function safeLineName\(/);
+  assert.match(monitor, /formatActualLineLabel\(view\.recording\?\.line, t, lineText\)/);
+  assert.match(monitor, /formatActualLineLabel\(recording\?\.line, t, lineText\)/);
+  assert.doesNotMatch(monitor, /lineText\((?:view\.)?recording\?\.line\) \|\| t\("monitor\.lineAuto"\)/);
+  assert.match(monitor, /stripQualityMediaSuffix\(view\.recording\.quality\)/);
+  assert.match(monitor, /stripQualityMediaSuffix\(recording\?\.quality\)/);
+  assert.match(monitor, /activeTargetQuality !== actualQuality/);
+
+  assert.match(tasks, /formatActualLineLabel\(recording\.line, t, lineText\)/);
+  assert.doesNotMatch(tasks, /lineText\(recording\.line\) \|\| t\("monitor\.lineAuto"\)/);
+  assert.match(tasks, /stripQualityMediaSuffix\(raw\)/);
+  assert.match(tasks, /missingLineLabel: t\("monitor\.lineNameUnavailable"\)/);
 });

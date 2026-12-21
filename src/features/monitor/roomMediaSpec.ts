@@ -1,4 +1,5 @@
 import type { MediaSpecInput } from "../recording/mediaSpecCore.ts";
+import { safeLineName } from "../recording/recordingReport.ts";
 import { recordingTaskId } from "./liveDuration.ts";
 
 type RoomSpecFields = {
@@ -136,6 +137,21 @@ export function expandMonitorReportChangedIds(
     }
   }
   return out;
+}
+
+/**
+ * 实际线路展示（监控/任务详情、恢复提示、复制诊断共用）：
+ * 统一经 `safeLineName` 脱敏并去掉末尾格式后缀（如 `FLV`），再交由 `lineText` 本地化；
+ * 缺失或属于内部节点名（如 `t11`）时返回中性的「线路名称未知 / Line name unavailable」，不伪称自动。
+ */
+export function formatActualLineLabel(
+  rawLine: string | null | undefined,
+  translate: (key: string) => string,
+  localizeLine: (value: string) => string,
+): string {
+  const safe = safeLineName(rawLine);
+  if (!safe) return translate("monitor.lineNameUnavailable");
+  return localizeLine(safe).trim() || safe;
 }
 
 /** 给监控诊断复制文本追加当前/最近规格、目标画质及报告行（仅在有值时附加）。 */

@@ -72,6 +72,8 @@ import {
 import AutoMergeTodos from "./AutoMergeTodos";
 import { createAutoMergeRefresh } from "./autoMergePlan";
 import { mediaSpecLabel } from "../recording/mediaSpec";
+import { stripQualityMediaSuffix } from "../recording/mediaSpecCore";
+import { formatActualLineLabel } from "../monitor/roomMediaSpec";
 import { formatRecordingReport, reportIdForRun } from "../recording/recordingReport";
 import { RecordingReportNotice } from "../recording/RecordingReportNotice";
 import { useRecordingReports } from "../recording/useRecordingReports";
@@ -269,7 +271,8 @@ function recordingPhaseLabel(t: TFunction, recording: RecordingInfo): string {
 
 function recordingQualityName(t: TFunction, recording: RecordingInfo, target: boolean): string {
   const raw = target ? recording.targetQuality : recording.quality;
-  const label = usableQualityName(raw);
+  const cleaned = stripQualityMediaSuffix(raw);
+  const label = usableQualityName(cleaned);
   return (label ? qualityText(label) || label : "") || t("monitor.pendingValue");
 }
 
@@ -281,7 +284,7 @@ function taskRestoreCopy(t: TFunction, recording: RecordingInfo | null | undefin
     {
       target: recordingQualityName(t, recording, true),
       actual: recordingQualityName(t, recording, false),
-      line: lineText(recording.line) || t("monitor.lineAuto"),
+      line: formatActualLineLabel(recording.line, t, lineText),
     },
     (key, params) => (params ? t(key, params) : t(key)),
   );
@@ -1199,7 +1202,7 @@ function DetailDrawer({
                   <div className="flex items-start gap-3 border-t border-line px-3 py-2">
                     <span className="w-[96px] shrink-0 text-meta text-faint">{t("tasks.detailLine")}</span>
                     <span className="min-w-0 flex-1 break-words text-right text-caption text-ink-soft">
-                      {lineText(recording.line) || t("monitor.lineAuto")}
+                      {formatActualLineLabel(recording.line, t, lineText)}
                     </span>
                   </div>
                   <div className="flex items-start gap-3 border-t border-line px-3 py-2">
@@ -2269,6 +2272,7 @@ export default function TasksPage({
       formatSpec: mediaSpecLabel,
       localizeQuality: qualityText,
       localizeLine: lineText,
+      missingLineLabel: t("monitor.lineNameUnavailable"),
       localizeCodec: recordingCodecLabel,
       localizeFormat: sourceFormatLabel,
       recording,

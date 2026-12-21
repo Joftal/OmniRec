@@ -143,7 +143,7 @@ function isInternalToken(token: string): boolean {
 }
 
 /** 前端纵深防御：与后端 sanitize_line_name 对齐，绝不展示 URL、域名（含混中文）、IP、签名或内部节点 ID。 */
-function safeLineName(value: unknown): string | null {
+export function safeLineName(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const raw = value.trim();
   if (!raw || CONTROL_CHARS_RE.test(raw) || [...raw].length > 64) return null;
