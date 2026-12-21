@@ -158,6 +158,59 @@ fn grouped(dir: &Path, files: &[PathBuf]) -> (Db, Vec<RecordSession>) {
 }
 
 #[tokio::test]
+#[ignore = "uses ffmpeg and ffprobe"]
+async fn transcode_preserves_full_flv_with_nonzero_origin_after_retaining_join() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let first = dir.join("origin.flv");
+    // 复现 FLV 从 0.2 秒开始、元数据用绝对终点表示时长的直播样本。
+    let status = Command::new(crate::ffmpeg::binary())
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=320x180:r=25:d=10",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:r=48000:d=9.8",
+            "-c:v",
+            "libx264",
+            "-bf",
+            "0",
+            "-threads",
+            "2",
+            "-preset",
+            "veryfast",
+            "-c:a",
+            "aac",
+            "-output_ts_offset",
+            "0.2",
+        ])
+        .arg(&first)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let mut bytes = std::fs::read(&first).unwrap();
+    let key = b"duration\0";
+    let offset = bytes.windows(key.len()).position(|w| w == key).unwrap() + key.len();
+    bytes[offset..offset + 8].copy_from_slice(&10.2f64.to_be_bytes());
+    std::fs::write(&first, bytes).unwrap();
+    let files = [first, sample(dir, "second", 12., "libx264", "")];
+    let (db, rows) = grouped(dir, &files);
+    let mut edit = prepare(&db, &rows, &files).await.unwrap();
+    assert!(edit.preview.transcode);
+    assert_eq!(edit.preview.removed_ms, 0);
+    assert!(edit.preview.duration_ms.abs_diff(20_020) < 70);
+    let out = dir.join("joined.mp4");
+    let rendered = edit.render(&rows, &files, &out, None, None).await.unwrap();
+    assert!(rendered.duration_ms.unwrap().abs_diff(20_020) < 100);
+}
+
+#[tokio::test]
 #[ignore = "需要 FFmpeg 和 libx265"]
 async fn authorized_reencode_and_chat_offset_keep_first_occurrence() {
     let root = tempfile::tempdir().unwrap();

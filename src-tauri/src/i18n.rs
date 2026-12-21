@@ -145,6 +145,7 @@ pub fn localize_task_message_for(message: &str, english: bool) -> String {
     }
     for (prefix, en_prefix, zh_prefix) in [
         ("ffmpeg failed: ", Some("FFmpeg failed: "), Some("")),
+        ("FFmpeg failed: ", Some("FFmpeg failed: "), Some("")),
         (
             "io error: ",
             Some("File I/O error: "),
@@ -343,6 +344,8 @@ fn exact(msg: &str) -> Option<&'static str> {
         "没有生成输出文件" | "未生成输出文件" => "No output file was generated",
         "没有生成有效的音视频流" => "No valid audio or video stream was generated",
         "ffmpeg 执行失败" => "FFmpeg failed",
+        "无法核对临时分段" => "Could not verify the temporary clip.",
+        "分段时长与合并计划不符" => "The clip duration does not match the merge plan.",
         "录像文件已不存在" => "The recording file no longer exists.",
         "房间不存在" => "Room not found.",
         "房间已移除或监控已暂停" => "The room was removed or monitoring is paused.",
@@ -1098,7 +1101,17 @@ mod tests {
 
     #[test]
     fn translates_settings_command_merge_recorder_and_ffmpeg_messages() {
+        let saved = "FFmpeg failed: 分段时长与合并计划不符";
+        assert_eq!(
+            localize_task_message_for(saved, false),
+            "分段时长与合并计划不符"
+        );
+        assert_eq!(
+            localize_task_message_for(saved, true),
+            "FFmpeg failed: The clip duration does not match the merge plan."
+        );
         for (source, expected) in [
+            ("分段时长与合并计划不符", "The clip duration does not match the merge plan."),
             (
                 "媒体目录必须是绝对路径，请填写完整路径：/tmp/media",
                 "The media folder must be an absolute path. Enter the full path: /tmp/media",

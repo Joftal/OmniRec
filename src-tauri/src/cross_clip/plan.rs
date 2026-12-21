@@ -368,7 +368,14 @@ pub(crate) async fn prepare(
         largest.width.next_multiple_of(2),
         largest.height.next_multiple_of(2),
     );
-    let durations: Vec<_> = profiles.iter().map(|p| p.duration_ms).collect();
+    let mut durations = Vec::with_capacity(profiles.len());
+    for (file, profile) in files.iter().zip(&profiles) {
+        durations.push(if transcode {
+            profile::transcode_duration_ms(file, profile).await
+        } else {
+            profile.duration_ms
+        });
+    }
     let mut amounts = vec![0; files.len() - 1];
     let mut states = vec![JoinState::None; files.len() - 1];
     let mut eligible = vec![false; amounts.len()];

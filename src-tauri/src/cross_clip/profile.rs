@@ -42,6 +42,8 @@ const AV_OFFSET_TOLERANCE_US: i64 = 50_000;
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct Profile {
     pub(super) duration_ms: i64,
+    /// 仅供转码预检核实 FLV 的时长是否为绝对终点。无损拼接沿用源时间轴。
+    flv_start_us: Option<i64>,
     /// 已按显示旋转矫正的显示宽高。
     pub(super) width: u32,
     pub(super) height: u32,
@@ -96,6 +98,63 @@ pub(super) async fn probe(path: &Path) -> Option<Profile> {
     .await
     .ok()
     .flatten()
+}
+
+/// 部分 FLV 将末包的绝对结束时间写入 duration，转码却从首包归零。
+/// 只有尾包确实结束在该值且两轨都可核对时才修正，不能一律减 start_time。
+pub(super) async fn transcode_duration_ms(path: &Path, profile: &Profile) -> i64 {
+    let declared = profile.duration_ms;
+    let Some(start) = profile.flv_start_us else {
+        return declared;
+    };
+    let Some(probe) = crate::ffmpeg::probe_binary_async().await else {
+        return declared;
+    };
+    let seek = declared.saturating_sub(3000).max(0);
+    let interval = if seek == 0 {
+        "%+#2048".to_owned()
+    } else {
+        format!("{:.3}%+#2048", seek as f64 / 1000.)
+    };
+    let tail = run_ffprobe(
+        &probe,
+        &[
+            "-read_intervals",
+            &interval,
+            "-show_entries",
+            "packet=stream_index,pts_time,duration_time",
+            "-of",
+            "json",
+        ],
+        path,
+        LOCAL_PROBE_TIMEOUT,
+        MAX_LOCAL_BYTES,
+    )
+    .await;
+    tail.as_ref()
+        .and_then(|v| flv_span(v, start, declared))
+        .unwrap_or(declared)
+}
+
+fn flv_span(tail: &Value, start_us: i64, declared_ms: i64) -> Option<i64> {
+    let packets = tail.get("packets")?.as_array()?;
+    if packets.len() >= 2048 {
+        return None; // 达到读取上限不能证明已到文件尾。
+    }
+    let mut ends = [None, None];
+    for packet in packets {
+        let index = usize::try_from(json_u64(packet, "stream_index")?).ok()?;
+        let end = ends.get_mut(index)?;
+        let pts = json_seconds_us(packet, "pts_time")?;
+        let duration = json_seconds_us(packet, "duration_time").filter(|d| *d > 0)?;
+        *end = (*end).max(Some(pts.checked_add(duration)?));
+    }
+    let actual_end = ends[0]?.max(ends[1]?);
+    if actual_end.abs_diff(declared_ms.checked_mul(1000)?) > 1_000 {
+        return None;
+    }
+    let span = actual_end.checked_sub(start_us)?;
+    (span > 0).then_some(span.checked_add(999)? / 1000)
 }
 
 /// 严格判断两份录像能否不经转码直接拼接。
@@ -603,6 +662,15 @@ fn parse_profile(value: &Value) -> Option<Profile> {
     };
     Some(Profile {
         duration_ms,
+        flv_start_us: format_start.filter(|t| {
+            (10_000..=2_000_000).contains(t)
+                && json_clean(format, "format_name") == "flv"
+                && streams.len() == 2
+                && audio.is_some()
+                && video_start_us
+                    .zip(audio_start_us)
+                    .is_some_and(|(v, a)| v.min(a) == 0)
+        }),
         width,
         height,
         video: video_codec,
@@ -1140,6 +1208,28 @@ fn plan_cut(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_normalizes_flv_absolute_end_with_complete_tail_evidence() {
+        let mut v = profile_fixture();
+        v["format"]["start_time"] = json!("0.120");
+        v["streams"][0]["start_time"] = json!("0.120");
+        v["streams"][1]["start_time"] = json!("0.138");
+        assert_eq!(parse_profile(&v).unwrap().flv_start_us, None);
+        v["format"]["format_name"] = json!("flv");
+        assert_eq!(parse_profile(&v).unwrap().flv_start_us, Some(120000));
+        let mut tail = json!({"packets":[
+            {"stream_index":0,"pts_time":"41.714","duration_time":"0.040"},
+            {"stream_index":1,"pts_time":"41.498","duration_time":"0.021"},
+            {"stream_index":0,"pts_time":"41.634","duration_time":"0.040"}
+        ]});
+        assert_eq!(flv_span(&tail, 120000, 41754), Some(41634));
+        assert_eq!(flv_span(&tail, 120000, 41634), None);
+        tail["packets"][1]["duration_time"] = Value::Null;
+        assert_eq!(flv_span(&tail, 120000, 41754), None);
+        tail["packets"].as_array_mut().unwrap().remove(1);
+        assert_eq!(flv_span(&tail, 120000, 41754), None);
+    }
 
     fn profile_fixture() -> Value {
         json!({
