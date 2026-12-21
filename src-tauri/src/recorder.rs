@@ -2591,17 +2591,22 @@ pub(crate) struct FinalizeSessionInfo {
 
 /// 后台收尾结束（含提前返回/取消）时按会话移除登记。
 struct BackgroundFinalizeGuard<'a> {
+    app: &'a AppHandle,
     recorder: &'a Recorder,
     session_id: String,
 }
 
 impl Drop for BackgroundFinalizeGuard<'_> {
     fn drop(&mut self) {
-        self.recorder
+        let removed = self
+            .recorder
             .background_finalizes
             .lock()
             .expect("后台收尾表被污染")
             .remove(&self.session_id);
+        if let Some(info) = removed {
+            self.recorder.broadcast_room(self.app, &info.room_id);
+        }
     }
 }
 
@@ -3040,6 +3045,21 @@ impl Recorder {
         self.shutting_down.load(Ordering::SeqCst)
     }
 
+    // 已摘除的旧段可以和下一场并行收尾，优先展示当前开录进度。
+    fn recording_transition(&self, room_id: &str) -> Option<&'static str> {
+        if self.starting.lock().unwrap().contains(room_id) {
+            return Some("starting");
+        }
+        (self.is_finalizing(room_id)
+            || self
+                .background_finalizes
+                .lock()
+                .unwrap()
+                .values()
+                .any(|info| info.room_id == room_id))
+        .then_some("finalizing")
+    }
+
     /// 这一路是否正在收尾（分片合成 / 写历史还没走完，C4）。
     pub fn is_finalizing(&self, room_id: &str) -> bool {
         self.finalizing
@@ -3119,6 +3139,7 @@ impl Recorder {
             .expect("开录标记被污染")
             .insert(room_id.to_string());
         StartGuard {
+            notify: None,
             recorder: self,
             room_id: room_id.to_string(),
             inserted: false,
@@ -4430,7 +4451,9 @@ impl Recorder {
         self.reject_rolling_limited_auto_start(&room.id, recheck)?;
 
         // 从这里开始算「开录在途」：停录请求要能穿过解析线路、拉起 ffmpeg 这段窗口（C5）。
-        let slot = self.begin_start(&room.id);
+        let mut slot = self.begin_start(&room.id);
+        slot.notify = Some(app.clone());
+        self.broadcast_room(app, &room.id);
         if self.is_shutting_down() {
             return Err(AppError::User("应用正在退出".into()));
         }
@@ -9867,6 +9890,7 @@ impl Recorder {
                 .insert(room_id.to_string());
             removed
         };
+        self.broadcast_room(app, room_id);
         let stop_reason = if active.stop_reason.as_deref() == Some(title_review::EXCLUDED) {
             active.stop_reason.clone()
         } else {
@@ -9900,6 +9924,7 @@ impl Recorder {
                     .expect("收尾标记被污染")
                     .remove(room_id);
                 drop(_serial);
+                self.broadcast_room(app, room_id);
                 self.wake_scene_start(app, room_id);
                 if wait_background {
                     let _ = handle.await;
@@ -9926,6 +9951,7 @@ impl Recorder {
                     .expect("收尾标记被污染")
                     .remove(room_id);
                 drop(_serial);
+                self.broadcast_room(app, room_id);
                 post_job.finish("failed", Some(&message));
                 tracing::warn!(
                     room_id,
@@ -9950,8 +9976,8 @@ impl Recorder {
                 post_job.finish("failed", Some(&message));
                 if owns_capture {
                     self.set_error(room_id, message.clone());
-                    self.broadcast_room(app, room_id);
                 }
+                self.broadcast_room(app, room_id);
                 tracing::warn!(
                     room_id,
                     session_id,
@@ -10047,6 +10073,7 @@ impl Recorder {
         let app = app.clone();
         tokio::spawn(async move {
             let _guard = BackgroundFinalizeGuard {
+                app: &app,
                 recorder: &rec,
                 session_id,
             };
@@ -10083,6 +10110,7 @@ impl Recorder {
         let app = app.clone();
         tokio::spawn(async move {
             let _guard = BackgroundFinalizeGuard {
+                app: &app,
                 recorder: &rec,
                 session_id: session_id.clone(),
             };
@@ -12699,6 +12727,7 @@ fn start_failure_is_counted(err: &AppError) -> bool {
 
 /// 一次开录的「在途」标记：无论成功、失败还是提前 return 都要摘掉（C5）。
 struct StartGuard<'a> {
+    notify: Option<AppHandle>,
     recorder: &'a Recorder,
     room_id: String,
     inserted: bool,
@@ -12718,6 +12747,9 @@ impl Drop for StartGuard<'_> {
         }
         // 开录失败：摘掉在途标记，没有对应会话的停录请求别留给下一次开录。
         let _ = self.recorder.clear_start_markers(&self.room_id);
+        if let Some(app) = self.notify.as_ref() {
+            self.recorder.broadcast_room(app, &self.room_id);
+        }
     }
 }
 
@@ -18574,6 +18606,44 @@ mod tests {
         assert!(!rec.is_shutting_down());
         assert!(rec.begin_shutdown_if_idle(|| true));
         assert!(rec.is_shutting_down());
+    }
+
+    #[test]
+    fn recording_transition_is_display_only_and_prioritizes_new_start() {
+        let rec = test_recorder("recording-transition");
+        rec.db
+            .exec_batch_for_test(
+                "INSERT INTO room(id,platform,room_key,canonical_url,title,created_at,updated_at)
+             VALUES('r1','bilibili','1','fixture','demo',1,1);",
+            )
+            .unwrap();
+        let phase = || rec.room_view("r1").unwrap().recording_transition;
+        assert_eq!(phase(), None);
+        rec.finalizing.lock().unwrap().insert("r1".into());
+        assert_eq!(phase().as_deref(), Some("finalizing"));
+        rec.register_background_finalize("old", "r1");
+        rec.finalizing.lock().unwrap().clear();
+        assert_eq!(phase().as_deref(), Some("finalizing"));
+        rec.background_finalizes.lock().unwrap().clear();
+        let start = rec.begin_start("r1");
+        assert_eq!(phase().as_deref(), Some("starting"));
+        let center = crate::task_center::build(
+            &rec.db,
+            &rec,
+            &crate::jobs::Jobs::new(),
+            &Default::default(),
+            None,
+            10,
+        )
+        .unwrap();
+        assert_eq!(center.summary.recording, 0);
+        assert_eq!(center.running[0].stage, "starting");
+        rec.register_background_finalize("old", "r1");
+        assert_eq!(phase().as_deref(), Some("starting"));
+        drop(start);
+        assert_eq!(phase().as_deref(), Some("finalizing"));
+        rec.background_finalizes.lock().unwrap().clear();
+        assert_eq!(phase(), None);
     }
 
     #[test]

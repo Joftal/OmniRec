@@ -15,6 +15,7 @@ type ButtonProps = {
   disabled?: boolean;
   /** 阻止再次触发但保留当前外观，避免短暂操作把整行按钮闪成禁用态。 */
   ariaDisabled?: boolean;
+  "aria-label"?: string;
   loading?: boolean;
   /** 加载时保留文字，用 spinner + 文案代替 Arc 的纯 spinner。 */
   loadingLabel?: ReactNode;
@@ -41,6 +42,7 @@ export function Button({
   size = "md",
   disabled,
   ariaDisabled,
+  "aria-label": ariaLabel,
   loading,
   loadingLabel,
   title,
@@ -56,6 +58,7 @@ export function Button({
       onClick={blocked ? (event) => event.preventDefault() : onClick}
       onBlur={onBlur}
       disabled={Boolean(disabled || loading)}
+      aria-label={ariaLabel}
       aria-busy={loading || undefined}
       aria-disabled={blocked || undefined}
       loading={loading && !keepLabel}

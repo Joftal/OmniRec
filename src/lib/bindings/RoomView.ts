@@ -5,7 +5,11 @@ import type { RoomRecord } from "./RoomRecord";
 /**
  * 监控页列表项 = 房间 + 实时录制状态 + 最近的错误。
  */
-export type RoomView = { room: RoomRecord, recording: RecordingInfo | null, error: string | null,
+export type RoomView = { room: RoomRecord, recording: RecordingInfo | null,
+/**
+ * 无活动快照时的过渡阶段（starting / finalizing）。仅供展示，不代表正在采集。
+ */
+recordingTransition?: string, error: string | null,
 /**
  * 标题过滤及误录处理状态，与网络或磁盘错误分开。
  */

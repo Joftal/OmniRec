@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { runStatus, recordingForRun, taskStatus } from "../src/features/tasks/runStatus.ts";
+import { clockMs, recordedClock, datetime } from "../src/features/recording/recordingTime.ts";
 import test from "node:test";
 import { createInstance } from "i18next";
 import { liveStatus, recordingStatus } from "../src/features/monitor/roomStatus.ts";
-import { roomTimeLabel } from "../src/features/monitor/roomMediaSpec.ts";
+import { roomTimeLabel, resolveRoomMediaSpec, monitorReportIdForView } from "../src/features/monitor/roomMediaSpec.ts";
 import { recordingSpecLines, formatMediaSpec } from "../src/features/recording/mediaSpecCore.ts";
 import { recordingWaitKind } from "../src/features/recording/recordingWaitKind.ts";
 
@@ -40,8 +42,15 @@ for (const lang of ["zh-CN", "en-US"]) {
     for (const phase of ["starting", "recording", "reconnecting", "finalizing"]) {
       const status = recordingStatus(t, snapshot(phase, history));
       assert.equal(status.label, m.phase[phase]);
+      const run = { state: phase === "finalizing" ? phase : "recording", stage: phase };
+      assert.deepEqual(runStatus(t, run, snapshot(phase).recording), status);
+      if (phase === "starting" || phase === "finalizing") {
+        assert.deepEqual(recordingStatus(t, { ...snapshot(null, history), recordingTransition: phase }), status);
+        assert.deepEqual(runStatus(t, run, null), status);
+        assert.equal(recordingStatus(t, { ...snapshot("recording"), recordingTransition: phase }).tone, "recording");
+      }
       assert.equal(status.previous, undefined);
-      assert.equal(status.tone, phase === "reconnecting" ? "warning" : "recording");
+      assert.equal(status.tone, phase === "reconnecting" ? "warning" : phase === "recording" ? "recording" : "processing");
     }
     for (const [phase, fields, repair] of [
       ["waiting_network", {}, false],
@@ -53,12 +62,26 @@ for (const lang of ["zh-CN", "en-US"]) {
       ["reconnecting", { deadlineMs: 0 }, false],
     ]) {
       const view = snapshot(phase, history, fields);
+      const active = runStatus(t, { state: "recording", stage: "recording" }, view.recording);
+      assert.deepEqual(active, recordingStatus(t, view));
+      assert.equal(active.detail.includes(active.label), false);
       assert.equal(recordingWaitKind(view.recording), repair ? "repair" : "network");
       assert.deepEqual(recordingStatus(t, view), {
         label: repair ? m.waitingRepair : m.waitingNetwork,
         detail: repair ? m.waitingReasonRepair : m.waitingReasonNetwork,
         tone: "warning",
       });
+    }
+  });
+
+  test(lang + " · history and clips use the same terminal states", () => {
+    for (const [state, tone] of Object.entries({
+      failed: "recording", cancelled: "neutral", queued: "warning", partial: "warning",
+      running: "processing", finished: "live", done: "live", interrupted: "warning", aborted: "warning",
+    })) {
+      const status = taskStatus(t, state);
+      assert.equal(status.tone, tone);
+      assert.deepEqual(runStatus(t, { state }, null), status);
     }
   });
 
@@ -84,7 +107,8 @@ for (const lang of ["zh-CN", "en-US"]) {
 
 test("status columns share a label with the drawer, wrap secondary text and have no badges", () => {
   const page = read("../src/features/monitor/MonitorPage.tsx");
-  const label = page.slice(page.indexOf("function StatusLabel("), page.indexOf("function SortHead("));
+  const shared = read("../src/features/recording/RecordingStatus.tsx");
+  const label = shared.slice(shared.indexOf("function StatusLabel("), shared.indexOf("function WaitingRemaining("));
   const cells = page.slice(page.indexOf('<div className="col-span-2 grid'), page.indexOf('<span className="truncate text-body text-ink-soft">{t("platformName." + room.platform)}'));
   assert.doesNotMatch(label + cells, /STATUS_DOT|rounded-full|pl-3/);
   assert.match(label, /STATUS_TEXT\[status\.tone\]/);
@@ -118,7 +142,7 @@ test("monitor distinguishes live start, recording start, last recording and miss
 
 test("monitor shows a separate wait label and an unprefixed countdown only in the time column", () => {
   const page = read("../src/features/monitor/MonitorPage.tsx");
-  const wait = page.slice(page.indexOf("function WaitingRemaining("), page.indexOf("function RecordingUsageRows("));
+  const wait = read("../src/features/recording/RecordingStatus.tsx");
   assert.match(page, /<WaitingRemaining deadlineMs=\{view\.recording\.deadlineMs\} layout="row"/);
   assert.match(page, /<WaitingRemaining deadlineMs=\{recording\.deadlineMs\} layout="inline"/);
   assert.match(wait, /<span>\{t\("monitor\.timeWaitRemaining"\)\}<\/span>\s*<span className="text-warn">\{time\}<\/span>/);
@@ -151,4 +175,51 @@ test("quality and resolution stay independent, including labels with separators 
   assert.match(page, /rowSpec\?\.quality \?\? rowSpecLabel \?\? rowTargetQuality/);
   assert.match(page, /whitespace-nowrap[^>]*>\{rowSpec\.resolution\}/);
   assert.match(page, /monitor\.timeRecorded.*monitor\.timeLastDuration/);
+});
+
+test("only the active recording session may decorate a task or expose its stop control", () => {
+  const recording = { roomId: "r", taskId: "first", sessionId: "second" };
+  const views = { r: { recording } };
+  const run = { id: "session:first", room: { id: "r" }, state: "recording", stage: "recording", tasks: [] };
+  assert.equal(recordingForRun(run, views), recording);
+  assert.equal(recordingForRun({ ...run, stage: "starting" }, views), null);
+  assert.equal(recordingForRun({ ...run, state: "finalizing" }, views), null);
+  assert.equal(recordingForRun({ ...run, id: "session:other" }, views), null);
+  for (const sessionId of ["first", "second", "other"]) {
+    const expected = sessionId === "second" ? recording : null;
+    assert.equal(recordingForRun({ ...run, clips: [{ sessionId, active: true }] }, views), expected);
+    assert.equal(recordingForRun({ ...run, tasks: [{ kind: "record", state: "running", sessionId }] }, views), expected);
+  }
+});
+
+test("live seconds, completed durations and timestamps use a common format", () => {
+  assert.equal(clockMs(2429700), "40:29");
+  assert.equal(recordedClock(2429700), "40:30");
+  assert.equal(clockMs(187200), "03:07");
+  assert.equal(clockMs(0), "00:00");
+  assert.equal(clockMs(3601100), "1:00:01");
+  assert.equal(datetime(new Date(2026, 10, 6, 0, 2, 28).getTime() / 1000), "2026-11-06 00:02:28");
+  assert.equal(datetime(null), "—");
+});
+
+test("task cards, drawer, clips and history share status text and keep the stage rail", () => {
+  const tasks = read("../src/features/tasks/TasksPage.tsx");
+  assert.doesNotMatch(tasks, /<Chip[^>]*dot|stateTone\(|recordingPhaseLabel/);
+  assert.match(tasks, /clipDisplay.active \? status : taskStatus/);
+  assert.match(tasks, /<StageRail /);
+  assert.match(tasks, /recordingSpecLines\(/);
+  assert.match(tasks, /recording \? clockMs\(durationMs\) : formatDuration\(durationMs\)/);
+  assert.match(tasks, /roomTimeLabel\(view.room, recording, undefined\)/);
+  assert.equal((tasks.match(/colSpan=\{6\}/g) ?? []).length, 2);
+});
+
+test("a new start never inherits the previous recording's dimensions or report", () => {
+  const view = { ...snapshot(null, {
+    lastSessionId: "old", lastSessionQuality: "2K", lastSessionVideoWidth: 2560, lastSessionVideoHeight: 1440,
+  }), recordingTransition: "starting" };
+  assert.deepEqual(resolveRoomMediaSpec(view).spec, { mediaKind: "recording" });
+  assert.equal(monitorReportIdForView(view), null);
+  view.recordingTransition = "finalizing";
+  assert.equal(resolveRoomMediaSpec(view).spec.videoWidth, 2560);
+  assert.equal(monitorReportIdForView(view), "old");
 });

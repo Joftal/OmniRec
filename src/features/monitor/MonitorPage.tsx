@@ -102,7 +102,7 @@ import {
   roomTimeLabel,
 } from "./roomMediaSpec";
 import { formatRestore, parseRestoreInfo } from "./restoreState";
-import { liveStatus, recordingStatus, type RoomStatus } from "./roomStatus";
+import { liveStatus, recordingStatus } from "./roomStatus";
 import { RoomViewSync } from "./roomViewPatch";
 import {
   confirmedRoomTitle,
@@ -112,7 +112,8 @@ import {
 } from "./roomTitleState";
 import { addBusyKey, removeBusyKey } from "../../lib/busySet";
 import { usePlatformImage } from "../../lib/platformImage";
-import { formatCountdown, useSecondsLeft } from "../../lib/countdown";
+import { clockMs, datetime, pad, recordedClock } from "../recording/recordingTime";
+import { STATUS_TEXT, StatusLabel, WaitingRemaining } from "../recording/RecordingStatus";
 import { isProxyError } from "../../lib/appNoticeFormat";
 
 const PLATFORMS = ["bilibili", "douyu", "huya", "douyin"];
@@ -197,27 +198,6 @@ const ROW_H = 76;
 const THUMB_W = 120;
 const THUMB_H = 68;
 
-function pad(value: number): string {
-  return value < 10 ? "0" + value : String(value);
-}
-
-function clock(seconds: number): string {
-  const total = Math.max(0, Math.floor(seconds));
-  const h = Math.floor(total / 3600);
-  const m = Math.floor((total % 3600) / 60);
-  const s = total % 60;
-  return h > 0 ? h + ":" + pad(m) + ":" + pad(s) : pad(m) + ":" + pad(s);
-}
-
-function clockMs(ms: number): string {
-  return clock(ms / 1000);
-}
-
-// 已完成录像与任务中心、录像页按秒四舍五入，实时进度仍只显示录到的完整秒数。
-function recordedClock(ms: number): string {
-  return clock(Math.round(ms / 1000));
-}
-
 /**
  * 录制有效时长只读后端快照里的已写入媒体时长：断流/等待期间后端冻结，前端不再按墙钟推算。
  * watcher 的轻量事件只更新同一房间+会话的时长组件，切段/重开后旧会话事件不会串入。
@@ -252,34 +232,6 @@ function LiveDuration({
   return <>{clockMs(taskDisplayDurationMs(taskElapsedBaseMs, sessionMs))}</>;
 }
 
-/** 等待网络/等待修复共用同一截止时间；倒计时只做本地展示，是否到期由后台决定。 */
-function WaitingRemaining({
-  deadlineMs,
-  layout,
-}: {
-  deadlineMs: number;
-  layout: "row" | "inline";
-}) {
-  const { t } = useTranslation();
-  const seconds = useSecondsLeft(deadlineMs);
-  if (seconds === null) return null;
-  const time = formatCountdown(seconds);
-  if (layout === "row") {
-    return (
-      <div className="flex items-baseline justify-between whitespace-nowrap">
-        <span>{t("monitor.timeWaitRemaining")}</span>
-        <span className="text-warn">{time}</span>
-      </div>
-    );
-  }
-  return (
-    <span className="tnum ml-auto shrink-0 text-caption text-warn">
-      {t("monitor.waitingRemaining", { time })}
-    </span>
-  );
-}
-
-/** 当前录制占用：独立轮询，避免每秒触发整页/整表重渲染。*/
 function RecordingUsageRows({ sessionId }: { sessionId: string }) {
   const { t } = useTranslation();
   const [usage, setUsage] = useState<RecordingUsage | null>(null);
@@ -453,25 +405,6 @@ function hhmm(seconds: number): string {
   if (!seconds) return "—";
   const date = new Date(seconds * 1000);
   return pad(date.getHours()) + ":" + pad(date.getMinutes());
-}
-
-/** 上次录制开始时间统一用完整时间戳：2026-11-06 00:02:28。*/
-function datetime(seconds: number): string {
-  if (!seconds) return "—";
-  const date = new Date(seconds * 1000);
-  return (
-    date.getFullYear() +
-    "-" +
-    pad(date.getMonth() + 1) +
-    "-" +
-    pad(date.getDate()) +
-    " " +
-    pad(date.getHours()) +
-    ":" +
-    pad(date.getMinutes()) +
-    ":" +
-    pad(date.getSeconds())
-  );
 }
 
 type SortKey = "live" | "record";
@@ -670,24 +603,6 @@ function Thumb({
         </div>
       ) : null}
     </div>
-  );
-}
-
-const STATUS_TEXT = {
-  live: "text-live",
-  recording: "text-rec",
-  warning: "text-warn",
-  neutral: "text-muted",
-};
-
-function StatusLabel({ status }: { status: RoomStatus }) {
-  return (
-    <span
-      className={cx("min-w-0 wrap-anywhere text-body leading-4.5", STATUS_TEXT[status.tone])}
-      title={status.detail}
-    >
-      {status.label}
-    </span>
   );
 }
 
@@ -1691,6 +1606,7 @@ export default function MonitorPage({
   };
 
   const toggleRecording = (view: RoomView) => {
+    if (!view.recording && view.recordingTransition === "starting") return;
     const isRecording = Boolean(view.recording);
     void run(
       view.room.id,
@@ -1792,8 +1708,9 @@ export default function MonitorPage({
     const roomBusy = busyMap[room.id] ?? null;
     const busy = roomBusy !== null;
     const watchBusy = roomBusy === "watch";
-    const recordBusy = roomBusy === "record";
-    const last = lastByRoom.get(room.id);
+    const starting = !isRecording && view.recordingTransition === "starting";
+    const recordBusy = roomBusy === "record" || starting;
+    const last = starting ? undefined : lastByRoom.get(room.id);
     const rowTime = roomTimeLabel(room, view.recording, last);
     // 录制中只看当前正式录制快照，绝不回退或混合 room.lastSession*；
     // 停录后使用最近一场汇总（含 lastSessionSpecsMixed）；从未录制时仅展示目标画质。
@@ -1997,7 +1914,7 @@ export default function MonitorPage({
                 label: isRecording ? t("monitor.stop") : t("monitor.rec"),
                 reserveLabels: [t("monitor.rec"), t("monitor.stop")],
                 tone: isRecording ? "danger" : "default",
-                disabled: !room.isLive && !isRecording,
+                disabled: starting || (!room.isLive && !isRecording),
                 loading: recordBusy,
                 onSelect: () => {
                   if (busy) return;
@@ -2106,6 +2023,7 @@ export default function MonitorPage({
     const last = lastByRoom.get(room.id);
     const recording = view.recording;
     const isRecording = Boolean(recording);
+    const starting = !isRecording && view.recordingTransition === "starting";
     const reportId = monitorReportIdForView(view);
     const panelReport = reportId ? reportsById[reportId] : undefined;
     const resolvedSpec = resolveRoomMediaSpec(view);
@@ -2124,7 +2042,7 @@ export default function MonitorPage({
         localizeLine: (value) => lineText(value),
       },
     ).map((line) => line.text);
-    const panelStatus = recording ? recordingStatus(t, view) : liveStatus(t, view);
+    const panelStatus = recording || view.recordingTransition ? recordingStatus(t, view) : liveStatus(t, view);
     const titleState = titleStateText(view.titleState);
     const recordingFile = recording?.filePath.split(/[\\/]/).pop() ?? "";
     const lastLabel = last
@@ -2481,8 +2399,8 @@ export default function MonitorPage({
                 size="md"
                 variant={isRecording ? "recording" : "secondary"}
                 className="w-full"
-                disabled={busy || (!room.isLive && !isRecording)}
-                loading={roomBusy === "record"}
+                disabled={busy || starting || (!room.isLive && !isRecording)}
+                loading={roomBusy === "record" || starting}
                 onClick={() => toggleRecording(view)}
               >
                 {isRecording ? t("monitor.stopRecord") : t("monitor.startRecord")}
@@ -2538,21 +2456,13 @@ export default function MonitorPage({
                   {t("monitor.currentRecording")}
                   <InfoTip content={t("monitor.tip.currentRecording")} />
                 </h3>
-                <div className="mt-2 animate-fade-rise overflow-hidden rounded-card border border-rec/20 bg-surface">
+                <div className="mt-2 animate-fade-rise overflow-hidden rounded-card border border-line bg-surface">
                   <div className="flex items-start gap-3 px-3 py-2.5">
-                    <span
-                      className={cx(
-                        "mt-1.5 h-2 w-2 shrink-0 rounded-full",
-                        panelStatus.tone === "warning" ? "bg-warn" : "animate-pulse bg-rec",
-                      )}
-                    />
                     <div className="min-w-0 flex-1">
-                      <div className="flex min-w-0 items-center gap-2">
-                        <span className="tnum text-strong font-medium text-ink">
+                      <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1 text-caption text-muted">
+                        <span>{t("monitor.timeRecorded")}</span>
+                        <span className={cx("tnum text-body", STATUS_TEXT[panelStatus.tone])}>
                           <LiveDuration key={recording.taskId ?? recording.sessionId} roomId={room.id} sessionId={recording.sessionId} mediaDurationMs={recording.mediaDurationMs} taskElapsedBaseMs={recording.taskElapsedBaseMs} />
-                        </span>
-                        <span className={cx("wrap-anywhere text-caption", panelStatus.tone === "warning" ? "text-warn" : "text-muted")}>
-                          {panelStatus.label}
                         </span>
                         {recording.deadlineMs != null ? (
                           <WaitingRemaining deadlineMs={recording.deadlineMs} layout="inline" />

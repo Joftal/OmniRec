@@ -289,6 +289,10 @@ pub struct MonitorStatus {
 pub struct RoomView {
     pub room: RoomRecord,
     pub recording: Option<RecordingInfo>,
+    /// 无活动快照时的过渡阶段（starting / finalizing）。仅供展示，不代表正在采集。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub recording_transition: Option<String>,
     pub error: Option<String>,
     /// 标题过滤及误录处理状态，与网络或磁盘错误分开。
     pub title_state: Option<String>,

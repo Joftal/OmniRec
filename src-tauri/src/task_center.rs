@@ -423,11 +423,8 @@ pub fn build(
             .values()
             .filter(|room| room.removed_at.is_none() && room.is_live)
             .count() as i64,
-        // 含「开录中」：recorder.active 还没建立，但页面的 Run 已经显示为录制中。
-        recording: running
-            .iter()
-            .filter(|run| run.state == "recording")
-            .count() as i64,
+        // 与监控页按有活动快照的房间计数。启动中的 Run 仍在进行中列表里。
+        recording: platforms.iter().map(|platform| platform.recording).sum(),
         // 与页面的「排队」筛选一致：按 Run 计数，而不是按片段任务计数。
         queued: queued_runs,
         running: running.len() as i64,

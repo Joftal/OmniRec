@@ -43,7 +43,10 @@ import { useNotify } from "../../lib/notify";
 import { lineText, qualityPendingText, qualityText } from "../../lib/platformText";
 import { recordingCodecLabel, sourceFormatLabel } from "../../lib/codecSupport";
 import type { RecordingInfo } from "../../lib/bindings/RecordingInfo";
-import { formatCountdown, useSecondsLeft } from "../../lib/countdown";
+import type { RoomView } from "../../lib/bindings/RoomView";
+import { clockMs, datetime as formatTime, recordedClock } from "../recording/recordingTime";
+import { StatusLabel, STATUS_TEXT, WaitingRemaining } from "../recording/RecordingStatus";
+import { recordingForRun, runStatus, stateLabel, taskStatus } from "./runStatus";
 import { isProxyError } from "../../lib/appNoticeFormat";
 import { usePlatformImage } from "../../lib/platformImage";
 import {
@@ -71,10 +74,9 @@ import {
 } from "./mergePresentation";
 import AutoMergeTodos from "./AutoMergeTodos";
 import { createAutoMergeRefresh } from "./autoMergePlan";
-import { recordingWaitKind } from "../recording/recordingWaitKind";
 import { mediaSpecLabel } from "../recording/mediaSpec";
-import { stripQualityMediaSuffix } from "../recording/mediaSpecCore";
-import { formatActualLineLabel } from "../monitor/roomMediaSpec";
+import { recordingSpecLines, stripQualityMediaSuffix, type MediaSpecInput } from "../recording/mediaSpecCore";
+import { formatActualLineLabel, roomTimeLabel } from "../monitor/roomMediaSpec";
 import { formatRecordingReport, reportIdForRun } from "../recording/recordingReport";
 import { RecordingReportNotice } from "../recording/RecordingReportNotice";
 import { useRecordingReports } from "../recording/useRecordingReports";
@@ -158,23 +160,6 @@ const STAGE_KEYS: Record<string, string> = {
   partial: "tasks.stagePartial",
 };
 
-const STATE_KEYS: Record<string, string> = {
-  running: "tasks.stateRunning",
-  active: "tasks.stateRunning",
-  queued: "tasks.stateQueued",
-  pending: "tasks.statePending",
-  skipped: "tasks.stateSkipped",
-  done: "tasks.stateDone",
-  finished: "tasks.stateDone",
-  failed: "tasks.stateFailed",
-  cancelled: "tasks.stateCancelled",
-  aborted: "tasks.stateInterrupted",
-  interrupted: "tasks.stateInterrupted",
-  recording: "tasks.stateRecording",
-  finalizing: "tasks.stateFinalizing",
-  partial: "tasks.statePartial",
-};
-
 const KIND_KEYS: Record<string, string> = {
   record: "tasks.kindRecord",
   post: "tasks.kindPost",
@@ -196,26 +181,8 @@ const INCIDENT_KEYS: Record<string, string> = {
 
 type Filter = "all" | "running" | "queued" | "incidents";
 
-function formatTime(seconds: number | null | undefined): string {
-  if (!seconds) return "—";
-  const date = new Date(seconds * 1000);
-  if (Number.isNaN(date.getTime())) return "—";
-  return date.toLocaleString(undefined, {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
-
 function formatDuration(ms: number): string {
-  if (!Number.isFinite(ms) || ms <= 0) return "—";
-  const total = Math.round(ms / 1000);
-  const h = Math.floor(total / 3600);
-  const m = Math.floor((total % 3600) / 60);
-  const s = total % 60;
-  const mm = h > 0 ? String(m).padStart(2, "0") : String(m);
-  return h > 0 ? `${h}:${mm}:${String(s).padStart(2, "0")}` : `${mm}:${String(s).padStart(2, "0")}`;
+  return ms > 0 ? recordedClock(ms) : "—";
 }
 
 function formatClock(seconds: number): string {
@@ -238,22 +205,7 @@ function formatBytes(bytes: number): string {
 }
 
 function formatElapsed(seconds: number): string {
-  if (!Number.isFinite(seconds) || seconds < 0) return "00:00";
-  const total = Math.floor(seconds);
-  const h = Math.floor(total / 3600);
-  const m = Math.floor((total % 3600) / 60);
-  const s = total % 60;
-  return h > 0
-    ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`
-    : `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
-}
-
-function recordingPhaseLabel(t: TFunction, recording: RecordingInfo): string {
-  const wait = recordingWaitKind(recording);
-  if (wait) return t(wait === "repair" ? "tasks.waitingRepair" : "tasks.waitingNetwork");
-  return t("tasks.recordingPhase." + (recording.phase || "recording"), {
-    defaultValue: t("tasks.stateRecording"),
-  });
+  return clockMs(seconds * 1000);
 }
 
 function recordingQualityName(recording: RecordingInfo, target: boolean): string {
@@ -275,26 +227,6 @@ function taskRestoreCopy(t: TFunction, recording: RecordingInfo | null | undefin
     },
     (key, params) => (params ? t(key, params) : t(key)),
   );
-}
-
-function Remaining({ deadlineMs }: { deadlineMs: number | null | undefined }) {
-  const { t } = useTranslation();
-  const seconds = useSecondsLeft(deadlineMs);
-  if (deadlineMs == null || seconds === null) return null;
-  return (
-    <span className="tnum text-warn">
-      {t("tasks.waitingRemaining", { time: formatCountdown(seconds) })}
-    </span>
-  );
-}
-
-function recordingForRun(
-  run: RunView,
-  recordings: Record<string, RecordingInfo>,
-): RecordingInfo | null {
-  // 同一房间同一时刻只有一条活动录制；历史/收尾 Run 不挂当前活动快照。
-  if (run.state !== "recording" || !run.room) return null;
-  return recordings[run.room.id] ?? null;
 }
 
 function stageLabel(t: (key: string) => string, stage: string | null | undefined): string {
@@ -373,28 +305,27 @@ function MergeKindBadge({ run }: { run: RunView }) {
   );
 }
 
-function stateLabel(t: (key: string) => string, state: string): string {
-  return t(STATE_KEYS[state] ?? "tasks.stateUnknown");
-}
-
-function stateTone(state: string): "neutral" | "accent" | "live" | "rec" | "warn" {
-  switch (state) {
-    case "recording":
-    case "finalizing":
-    case "running":
-      return "accent";
-    case "queued":
-    case "partial":
-      return "warn";
-    case "done":
-      return "live";
-    case "failed":
-      return "rec";
-    case "interrupted":
-      return "warn";
-    default:
-      return "neutral";
-  }
+function TaskSpec({ spec, compact = false }: { spec: MediaSpecInput | null; compact?: boolean }) {
+  const { t, i18n } = useTranslation();
+  if (!spec) return <span className="text-caption text-faint">—</span>;
+  const label = mediaSpecLabel(spec);
+  const lines = spec.mediaKind === "merge" || spec.specsMixed
+    ? null
+    : recordingSpecLines(spec, key => t(key), { localizeQuality: qualityText });
+  const english = i18n.resolvedLanguage === "en-US";
+  const quality = lines?.quality ?? label;
+  return (
+    <span className="flex min-w-0 flex-col gap-0.5 leading-4" title={label}>
+      <span className={cx(
+        "text-ink-soft",
+        compact ? "truncate" : "wrap-anywhere",
+        english || compact ? "text-caption" : "text-body",
+      )}>
+        {english && compact ? quality.replace(t("watch.qualityText.highFrameRate"), "HFR") : quality}
+      </span>
+      {lines ? <span className="tnum text-caption text-muted">{lines.resolution}</span> : null}
+    </span>
+  );
 }
 
 function platformName(t: (key: string) => string, platform: string | null | undefined): string {
@@ -483,11 +414,15 @@ function Avatar({ room }: { room: RunRoom | null }) {
 
 const STAGE_DOT = "flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full border text-meta font-semibold";
 
-function stageDotTone(state: RunView["stages"][number]["state"]): string {
+type CurrentStatus = ReturnType<typeof runStatus>;
+
+function stageDotTone(state: string, tone: CurrentStatus["tone"]): string {
   switch (state) {
     case "done":
       return "border-live/40 bg-live text-accent-ink";
     case "active":
+      if (tone === "recording") return "border-rec bg-rec text-accent-ink";
+      if (tone === "warning") return "border-warn bg-warn text-accent-ink";
       return "border-accent bg-accent text-accent-ink";
     case "failed":
       return "border-rec bg-rec text-accent-ink";
@@ -500,7 +435,7 @@ function stageDotTone(state: RunView["stages"][number]["state"]): string {
   }
 }
 
-function StageRail({ run }: { run: RunView }) {
+function StageRail({ run, status }: { run: RunView; status: CurrentStatus }) {
   const { t } = useTranslation();
   return (
     <div className="flex items-center gap-1.5">
@@ -518,7 +453,7 @@ function StageRail({ run }: { run: RunView }) {
             <span
               className={cx(
                 STAGE_DOT,
-                stageDotTone(stage.state),
+                stageDotTone(stage.state, stage.key === "record" ? status.tone : "processing"),
               )}
               aria-hidden
             >
@@ -536,7 +471,7 @@ function StageRail({ run }: { run: RunView }) {
               className={cx(
                 "shrink-0 text-caption",
                 stage.state === "active"
-                  ? "font-medium text-accent-text"
+                  ? cx("font-medium", stage.key === "record" ? STATUS_TEXT[status.tone] : "text-accent-text")
                   : stage.state === "failed"
                     ? "text-rec"
                     : stage.state === "partial"
@@ -612,6 +547,7 @@ function PlatformCard({
 
 function RunCard({
   run,
+  view,
   recording,
   report,
   now,
@@ -621,6 +557,7 @@ function RunCard({
   onOpen,
 }: {
   run: RunView;
+  view?: RoomView;
   recording: RecordingInfo | null;
   report?: RecordingReport | null;
   now: number;
@@ -634,98 +571,90 @@ function RunCard({
   const queued = queuedTask(run);
   const percent = progressOf(run);
   const wait = queued ? Math.max(0, now - (queued.queuedAt ?? queued.startedAt)) : 0;
-  const waitKind = recordingWaitKind(recording);
+  const status = runStatus(t, run, recording);
   const language = i18n.resolvedLanguage ?? i18n.language;
   const durationMs = useTaskDurationMs(recording, run.durationMs);
   const restore = taskRestoreCopy(t, recording);
-  const runSpec = resolveRunMediaSpec(run, recording);
-  const runSpecLabel = runSpec ? mediaSpecLabel(runSpec) : null;
-  const waitText =
-    recording && (waitKind || (recording.phase && recording.phase !== "recording"))
-      ? [
-          recordingPhaseLabel(t, recording),
-          waitKind
-            ? t(waitKind === "repair" ? "tasks.waitingReasonRepair" : "tasks.waitingReasonNetwork")
-            : null,
-        ]
-          .filter(Boolean)
-          .join(" · ")
-      : null;
+  const runSpec = run.stage === "starting" ? {} : resolveRunMediaSpec(run, recording);
+  const start = view && (recording || run.stage === "starting")
+    ? roomTimeLabel(view.room, recording, undefined)
+    : null;
   const formattedDetail = localizedTaskDetail(task, t, language);
-  const detail =
-    waitText ||
-    localizedTaskText(t, language, task?.message) ||
-    (formattedDetail && formattedDetail !== task?.detail
+  const qualityOnly = task?.kind === "record" && task.detail &&
+    (task.detail === recording?.quality || task.detail === run.quality);
+  const detail = localizedTaskText(t, language, task?.message) ||
+    (!qualityOnly && (formattedDetail && formattedDetail !== task?.detail
       ? formattedDetail
-      : localizedTaskText(t, language, task?.detail)) ||
-    (run.stage === "starting" ? t("tasks.actionStarting") : null) ||
-    (run.stage === "finalizing" ? t("tasks.actionFinalizing") : null) ||
-    (queued ? t("tasks.waitingSlot", { time: formatElapsed(wait) }) : null) ||
-    t("tasks.actionWaiting");
+      : localizedTaskText(t, language, task?.detail))) ||
+    (queued ? t("tasks.waitingSlot", { time: formatElapsed(wait) }) : null);
   const clip = run.tasks.map((item) => clipText(t, item)).find(Boolean) ?? null;
   const cancelTask = canCancel(run);
   const taskId = recording ? recordingTaskId(recording) : null;
+  const roomName = run.room?.hostName || run.room?.title || t("tasks.detailNoRoom");
   return (
     <article
       data-task-id={taskId ?? undefined}
       className="rounded-panel border border-line bg-surface p-3.5 shadow-card"
     >
-      <div className="flex items-start gap-3">
-        <Avatar room={run.room} />
-        <div className="min-w-0 flex-1">
-          <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-meta text-faint">
-            <span className="shrink-0">{platformName(t, run.room?.platform)}</span>
-            <span>·</span>
-            <span className="min-w-0 truncate">{run.room?.roomKey ?? "—"}</span>
-            {runSpecLabel ? (
-              <>
-                <span>·</span>
-                <span className="min-w-0 break-words text-muted" title={runSpecLabel}>
-                  {runSpecLabel}
-                </span>
-              </>
-            ) : null}
+      <div className="grid grid-cols-[minmax(0,1fr)_18%_20%_226px] items-center gap-4">
+        <div className="flex min-w-0 items-center gap-3">
+          <Avatar room={run.room} />
+          <div className="min-w-0 flex-1">
+            <div className="flex min-w-0 items-center gap-2">
+              <h3 className="min-w-0 truncate text-strong font-semibold text-ink">
+                {roomName}
+              </h3>
+              <MergeKindBadge run={run} />
+            </div>
+            <p className="mt-0.5 truncate text-caption text-muted" title={run.room?.title}>
+              {run.room?.title ?? "—"}
+            </p>
+            <div className="mt-0.5 truncate text-meta text-faint">
+              {platformName(t, run.room?.platform)} · {run.room?.roomKey ?? "—"}
+            </div>
           </div>
-          <div className="mt-0.5 flex min-w-0 items-center gap-2">
-            <h3 className="min-w-0 flex-1 truncate text-strong font-semibold text-ink">
-              {run.room?.hostName || run.room?.title || t("tasks.detailNoRoom")}
-            </h3>
-            <MergeKindBadge run={run} />
-          </div>
-          <p className="mt-0.5 truncate text-caption text-muted">{run.room?.title ?? "—"}</p>
         </div>
-        <div className="shrink-0 text-right">
-          <div className="text-caption font-medium tabular-nums text-ink-soft">{formatDuration(durationMs)}</div>
-          <div className="mt-0.5 text-meta tabular-nums text-faint">{formatBytes(run.bytes)}</div>
-          <div className="mt-1">
-            <Chip tone={stateTone(run.state)} dot>
-              {stateLabel(t, run.state)}
-            </Chip>
-          </div>
+        <div className="flex min-w-0 flex-col gap-0.5">
+          <StatusLabel status={status} />
+          {status.detail ? <span className="wrap-anywhere text-caption text-muted">{status.detail}</span> : null}
+        </div>
+        <TaskSpec spec={runSpec} />
+        <div className="tnum flex flex-col gap-0.5 text-caption leading-4 text-muted">
+          {start || run.stage !== "starting" ? (
+            <div
+              className="flex items-baseline justify-between gap-2 whitespace-nowrap"
+              title={recording && start?.key === "monitor.timeLiveStart"
+                ? t("monitor.timeRecordingStart") + " " + formatTime(recording.startedAt)
+                : undefined}
+            >
+              <span>{t(start?.key ?? (recording ? "monitor.timeRecordingStart" : "tasks.detailStarted"))}</span>
+              <span className="text-ink-soft">{formatTime(start?.seconds ?? recording?.startedAt ?? run.startedAt)}</span>
+            </div>
+          ) : null}
+          {run.stage !== "starting" ? (
+            <div className="flex items-baseline justify-between gap-2">
+              <span>{t(recording ? "monitor.timeRecorded" : "tasks.detailDuration")}</span>
+              <span className={cx("text-body", recording ? STATUS_TEXT[status.tone] : "text-ink-soft")}>
+                {recording ? clockMs(durationMs) : formatDuration(durationMs)}
+              </span>
+            </div>
+          ) : null}
+          {recording?.deadlineMs != null ? (
+            <WaitingRemaining deadlineMs={recording.deadlineMs} layout="row" />
+          ) : null}
         </div>
       </div>
 
       <div className="mt-3">
-        <StageRail run={run} />
+        <StageRail run={run} status={status} />
       </div>
 
-      <div className="mt-2 flex min-w-0 items-center gap-2">
-        <span
-          className={cx(
-            "min-w-0 flex-1 truncate text-caption",
-            waitKind ? "text-warn" : "text-muted",
-          )}
-          title={detail ?? undefined}
-        >
-          {detail}
-        </span>
-        {recording && recording.deadlineMs != null ? (
-          <Remaining deadlineMs={recording.deadlineMs} />
-        ) : null}
-        {percent != null ? (
-          <span className="shrink-0 text-meta tabular-nums text-faint">{percent}%</span>
-        ) : null}
-      </div>
+      {detail || percent != null ? (
+        <div className="mt-2 flex min-w-0 items-center gap-2 text-caption text-muted">
+          <span className="min-w-0 flex-1 truncate" title={detail || undefined}>{detail}</span>
+          {percent != null ? <span className="shrink-0 tabular-nums">{percent}%</span> : null}
+        </div>
+      ) : null}
       {restore ? (
         <div
           role="status"
@@ -752,15 +681,16 @@ function RunCard({
       ) : null}
 
       <div className="mt-2 flex flex-wrap items-center gap-2">
-        {clip ? <span className="rounded-full bg-raised px-2 py-0.5 text-meta tabular-nums text-muted">{clip}</span> : null}
-        <span className="text-meta tabular-nums text-faint">{formatTime(run.startedAt)}</span>
+        {clip ? <span className="text-meta tabular-nums text-muted">{clip}</span> : null}
+        {run.bytes > 0 ? <span className="text-meta tabular-nums text-faint">{formatBytes(run.bytes)}</span> : null}
         <div className="ml-auto flex flex-wrap items-center justify-end gap-1">
           {recording ? (
-            <Button size="sm" variant="secondary" disabled={busy} onClick={onStopRecording}>
+            <Button size="sm" variant="secondary" disabled={busy} onClick={onStopRecording}
+              aria-label={t("tasks.stopRecording") + " " + roomName}>
               {t("tasks.stopRecording")}
             </Button>
           ) : null}
-          <Button size="sm" variant="ghost" onClick={onOpen}>
+          <Button size="sm" variant="ghost" onClick={onOpen} aria-label={t("tasks.detailOpen") + " " + roomName}>
             {t("tasks.detailOpen")}
           </Button>
           {cancelTask ? (
@@ -794,7 +724,6 @@ function QueuedRow({
   const kind = task ? t(KIND_KEYS[task.kind] ?? "tasks.kindPost") : t("tasks.stateQueued");
   const clip = task ? clipText(t, task) : null;
   const runSpec = resolveRunMediaSpec(run, null);
-  const runSpecLabel = runSpec ? mediaSpecLabel(runSpec) : null;
   const more = tasks.length > 1 ? ` +${tasks.length - 1}` : "";
   const waiting = t("tasks.waitingSlot", { time: formatElapsed(wait) });
   return (
@@ -804,7 +733,6 @@ function QueuedRow({
         onClick={onOpen}
         className="focus-ring flex min-w-0 flex-1 items-center gap-3 px-4 py-2.5 text-left"
       >
-        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn" />
         <span className="min-w-0 flex-1">
           <span className="flex min-w-0 items-center gap-2">
             <span className="min-w-0 flex-1 truncate text-body text-ink">
@@ -813,9 +741,11 @@ function QueuedRow({
             <MergeKindBadge run={run} />
           </span>
           <span className="mt-0.5 block truncate text-meta text-faint">
-            {kind}{clip ? ` · ${clip}` : ""}{runSpecLabel ? ` · ${runSpecLabel}` : ""}{more} · {waiting}
+            {kind}{clip ? ` · ${clip}` : ""}{more} · {waiting}
           </span>
         </span>
+        <StatusLabel status={taskStatus(t, "queued")} />
+        <span className="w-[20%]"><TaskSpec spec={runSpec} compact /></span>
         <span className="w-[92px] shrink-0 truncate text-right text-meta text-faint">{platformName(t, run.room?.platform)}</span>
       </button>
       {task ? (
@@ -961,19 +891,12 @@ function DetailDrawer({
 }) {
   const { t } = useTranslation();
   const cancelTask = canCancel(run);
-  const waitKind = recordingWaitKind(recording);
+  const status = runStatus(t, run, recording);
   const durationMs = useTaskDurationMs(recording, run.durationMs);
   const restore = taskRestoreCopy(t, recording);
-  const runSpec = resolveRunMediaSpec(run, recording);
-  const runSpecLabel = runSpec ? mediaSpecLabel(runSpec) : null;
+  const runSpec = run.stage === "starting" ? {} : resolveRunMediaSpec(run, recording);
   const isMergeOutput = run.mediaKind === "merge" || mergeRunKind(run) === "output";
   const detailClips = Array.isArray(run.clips) ? run.clips : [];
-  const waitReason = recording
-    ? t(waitKind === "repair" ? "tasks.waitingReasonRepair" : "tasks.waitingReasonNetwork")
-    : null;
-  const showRecordingPhase = Boolean(
-    recording && (waitKind || recording.deadlineMs != null || (recording.phase && recording.phase !== "recording")),
-  );
   const retryTask = failedTask(run);
   const retryFinalizeTask = failedFinalizeTask(run);
   const reportId = reportIdForRun(run, recording);
@@ -1073,8 +996,8 @@ function DetailDrawer({
       >
         <div className="flex items-start justify-between gap-3 border-b border-line px-5 py-4">
           <div className="min-w-0">
-            <div className="font-mono text-meta uppercase tracking-[0.14em] text-faint">
-              {t("tasks.runState", { state: stateLabel(t, run.state) })}
+            <div className={cx("text-body font-medium", STATUS_TEXT[status.tone])}>
+              {t("tasks.runState", { state: status.label })}
             </div>
             <h2 className="mt-1 truncate text-heading font-semibold text-ink">
               {run.room?.hostName || run.room?.title || t("tasks.detailNoRoom")}
@@ -1090,7 +1013,7 @@ function DetailDrawer({
             <button
               type="button"
               onClick={onClose}
-              aria-label={t("tasks.close")}
+              aria-label={t("tasks.close") + " · " + t("tasks.detailOpen")}
               className="focus-ring flex h-7 w-7 shrink-0 items-center justify-center rounded-ctl text-faint transition-colors hover:bg-raised hover:text-ink"
             >
               ×
@@ -1100,31 +1023,19 @@ function DetailDrawer({
 
         <div ref={timelineScrollRef} className="min-h-0 flex-1 overflow-auto px-5 py-4">
           <div className="flex flex-wrap items-center gap-2">
-            <Chip tone={stateTone(run.state)} dot>
-              {stateLabel(t, run.state)}
-            </Chip>
             <MergeKindBadge run={run} />
-            {run.stage !== run.state ? (
+            {status.detail ? <span className="text-caption text-muted">{status.detail}</span> : null}
+            {run.state === "running" && run.stage !== run.state ? (
               <span className="text-caption text-muted">{stageLabel(t, run.stage)}</span>
             ) : null}
-            <span className="ml-auto text-meta tabular-nums text-faint">{formatTime(run.startedAt)}</span>
+            {recording?.deadlineMs != null ? (
+              <WaitingRemaining deadlineMs={recording.deadlineMs} layout="inline" />
+            ) : null}
           </div>
 
           {repair?.message ? (
             <div className="mt-2 rounded-panel border border-line bg-surface px-3 py-2 text-caption text-ink">
               <TaskMessage message={repair.message} className="break-words" />
-            </div>
-          ) : null}
-
-          {recording && showRecordingPhase ? (
-            <div className="mt-2 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 rounded-panel border border-warn/30 bg-warn/10 px-3 py-2 text-caption text-warn">
-              <span className="font-medium">{recordingPhaseLabel(t, recording)}</span>
-              {waitKind ? <span className="min-w-0 truncate">· {waitReason}</span> : null}
-              {recording.deadlineMs != null ? (
-                <span className="ml-auto">
-                  <Remaining deadlineMs={recording.deadlineMs} />
-                </span>
-              ) : null}
             </div>
           ) : null}
 
@@ -1151,36 +1062,40 @@ function DetailDrawer({
             <RecordingReportNotice report={report} variant="light" detail className="mt-2" />
           ) : null}
 
-          <div className="mt-3 grid grid-cols-3 gap-2 rounded-panel border border-line bg-canvas/40 px-3 py-2.5">
+          <div className="mt-3 grid grid-cols-[1fr_1fr_1.6fr] gap-2 rounded-panel border border-line bg-canvas/40 px-3 py-2.5">
             <div>
-              <div className="text-meta text-faint">{t("tasks.detailDuration")}</div>
-              <div className="mt-0.5 text-body font-medium tabular-nums text-ink">{formatDuration(durationMs)}</div>
+              <div className="text-meta text-faint">{t(recording ? "monitor.timeRecorded" : "tasks.detailDuration")}</div>
+              <div className={cx("mt-0.5 text-body font-medium tabular-nums", recording ? STATUS_TEXT[status.tone] : "text-ink")}>
+                {recording ? clockMs(durationMs) : formatDuration(durationMs)}
+              </div>
             </div>
             <div>
               <div className="text-meta text-faint">{t("tasks.detailBytes")}</div>
               <div className="mt-0.5 text-body font-medium tabular-nums text-ink">{formatBytes(run.bytes)}</div>
             </div>
             <div>
-              <div className="text-meta text-faint">{t("tasks.detailEnded")}</div>
-              <div className="mt-0.5 text-body font-medium tabular-nums text-ink">{formatTime(run.endedAt)}</div>
+              <div className="text-meta text-faint">{t(recording ? "monitor.timeRecordingStart" : run.endedAt ? "tasks.detailEnded" : "tasks.detailStarted")}</div>
+              <div className="mt-0.5 text-caption tabular-nums text-ink">
+                {run.stage === "starting" ? "—" : formatTime(recording?.startedAt ?? run.endedAt ?? run.startedAt)}
+              </div>
             </div>
           </div>
 
-          {runSpecLabel || recording ? (
+          {runSpec || recording ? (
             <div className="mt-2 overflow-hidden rounded-panel border border-line bg-canvas/40">
-              {runSpecLabel ? (
+              {runSpec ? (
                 <div className="flex items-start gap-3 px-3 py-2">
                   <span className="w-[96px] shrink-0 text-meta text-faint">
                     {isMergeOutput ? t("tasks.detailOutputSpec") : t("tasks.detailSpec")}
                   </span>
                   <span className="min-w-0 flex-1 break-words text-right text-caption text-ink">
-                    {runSpecLabel}
+                    <TaskSpec spec={runSpec} />
                   </span>
                 </div>
               ) : null}
               {recording ? (
                 <>
-                  <div className={cx("flex items-start gap-3 px-3 py-2", runSpecLabel && "border-t border-line")}>
+                  <div className={cx("flex items-start gap-3 px-3 py-2", runSpec && "border-t border-line")}>
                     <span className="w-[96px] shrink-0 text-meta text-faint">{t("tasks.detailTargetQuality")}</span>
                     <span className="min-w-0 flex-1 break-words text-right text-caption text-ink-soft">
                       {recordingQualityName(recording, true)}
@@ -1221,7 +1136,7 @@ function DetailDrawer({
                     detailClips.length > 1
                       ? t("tasks.clipOf", { index: clip.clipIndex, count: detailClips.length })
                       : t("tasks.detailClipItem", { index: clip.clipIndex });
-                  const clipSpec = mediaSpecLabel(resolveClipMediaSpec(clip, recording));
+                  const clipSpec = resolveClipMediaSpec(clip, recording);
                   const clipDisplay = resolveClipDisplayState(run, clip, recording);
                   return (
                     <div
@@ -1231,33 +1146,11 @@ function DetailDrawer({
                       <span className="shrink-0 text-caption font-medium tabular-nums text-ink">
                         {clipLabel}
                       </span>
-                      {clipDisplay.active ? (
-                        <Chip size="sm" tone="accent" className="shrink-0 whitespace-nowrap">
-                          {t("tasks.stateRecording")}
-                        </Chip>
-                      ) : clipDisplay.state === "finalizing" ? (
-                        <Chip size="sm" tone="accent" className="shrink-0 whitespace-nowrap">
-                          {t("tasks.stateFinalizing")}
-                        </Chip>
-                      ) : clipDisplay.state ? (
-                        <span
-                          className={cx(
-                            "shrink-0 text-meta",
-                            clipDisplay.state === "failed"
-                              ? "text-rec"
-                              : clipDisplay.state === "interrupted" || clipDisplay.state === "partial"
-                                ? "text-warn"
-                                : "text-faint",
-                          )}
-                        >
-                          {stateLabel(t, clipDisplay.state)}
-                        </span>
+                      {clipDisplay.state ? (
+                        <StatusLabel status={clipDisplay.active ? status : taskStatus(t, clipDisplay.state)} />
                       ) : null}
-                      <span
-                        className="ml-auto min-w-0 break-words text-right text-caption text-ink-soft"
-                        title={clipSpec}
-                      >
-                        {clipSpec}
+                      <span className="ml-auto min-w-0 text-right">
+                        <TaskSpec spec={clipSpec} />
                       </span>
                     </div>
                   );
@@ -1270,7 +1163,7 @@ function DetailDrawer({
             <h3 className="text-body font-semibold text-ink">{t("tasks.detailStages")}</h3>
             <div className="mt-2 space-y-0">
               {run.stages.map((stage, index) => {
-                const tone = stageDotTone(stage.state);
+                const tone = stageDotTone(stage.state, stage.key === "record" ? status.tone : "processing");
                 return (
                   <div key={stage.key} className="flex gap-3">
                     <div className="flex flex-col items-center">
@@ -1290,7 +1183,11 @@ function DetailDrawer({
                     <div className="min-w-0 flex-1 pb-4">
                       <div className="flex items-baseline gap-2">
                         <span className="text-body font-medium text-ink">{stageLabel(t, stage.key)}</span>
-                        <span className="text-meta text-faint">{t(STATE_KEYS[stage.state] ?? "tasks.stateUnknown")}</span>
+                        {stage.key === "record" && stage.state === "active" ? (
+                          <span className={cx("text-meta", STATUS_TEXT[status.tone])}>{status.label}</span>
+                        ) : (
+                          <span className="text-meta text-faint">{stateLabel(t, stage.state)}</span>
+                        )}
                         {stage.percent != null ? <span className="ml-auto text-meta tabular-nums text-faint">{stage.percent}%</span> : null}
                       </div>
                       {stage.detail ? (
@@ -1397,13 +1294,13 @@ function DetailDrawer({
                 run.tasks.map((task) => (
                   <div key={task.id} className="border-b border-line px-3 py-2.5 last:border-b-0">
                     <div className="flex items-center gap-2">
-                      <span className="shrink-0 rounded-full bg-raised px-2 py-0.5 text-meta text-muted">
+                      <span className="shrink-0 text-meta text-muted">
                         {t(KIND_KEYS[task.kind] ?? "tasks.kindPost")}
                       </span>
                       <span className="min-w-0 flex-1 truncate text-caption text-ink" title={task.title}>
                         {task.title}
                       </span>
-                      <span className="shrink-0 text-meta text-faint">{stateLabel(t, task.state)}</span>
+                      <StatusLabel status={task.kind === "record" && task.state === "running" ? status : taskStatus(t, task.state)} />
                     </div>
                     <div className="mt-1 flex items-start gap-2 text-meta text-faint">
                       {clipText(t, task) ? <span className="shrink-0 tabular-nums">{clipText(t, task)}</span> : null}
@@ -1414,7 +1311,7 @@ function DetailDrawer({
                             detailContext={task.message ? null : task}
                           />
                         ) : (
-                          stageLabel(t, task.stage)
+                          task.stage !== "starting" ? stageLabel(t, task.stage) : null
                         )}
                       </span>
                       {task.percent > 0 ? <span className="shrink-0 tabular-nums">{task.percent}%</span> : null}
@@ -1434,7 +1331,7 @@ function DetailDrawer({
               </div>
               <div className="flex gap-3">
                 <dt className="w-[64px] shrink-0 text-faint">{t("tasks.detailStarted")}</dt>
-                <dd className="min-w-0 flex-1 text-muted">{formatTime(run.startedAt)}</dd>
+                <dd className="min-w-0 flex-1 text-muted">{run.stage === "starting" ? "—" : formatTime(run.startedAt)}</dd>
               </div>
               <div className="flex gap-3">
                 <dt className="w-[64px] shrink-0 text-faint">{t("tasks.detailRoom")}</dt>
@@ -1757,7 +1654,7 @@ export default function TasksPage({
   const notify = useNotify();
   const [center, setCenter] = useState<TaskCenter>(EMPTY_CENTER);
   const [allAutoMergeTodos, setAutoMergeTodos] = useState<AutoMergeItem[]>([]);
-  const [recordings, setRecordings] = useState<Record<string, RecordingInfo>>({});
+  const [views, setViews] = useState<Record<string, RoomView>>({});
   const [loaded, setLoaded] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
   const [filter, setFilter] = useState<Filter>("all");
@@ -1818,13 +1715,7 @@ export default function TasksPage({
       setCenter(next);
       if (mergeTodos) setAutoMergeTodos(mergeTodos);
       setSelectedId((current) => mergedSelection(current, next.history));
-      if (roomViews) {
-        const map: Record<string, RecordingInfo> = {};
-        for (const view of roomViews) {
-          if (view.recording) map[view.room.id] = view.recording;
-        }
-        setRecordings(map);
-      }
+      setViews(Object.fromEntries((roomViews ?? []).map(view => [view.room.id, view])));
       setLoadFailed(false);
       loadErrorShown.current = false;
       return { ok: true, stale: false };
@@ -2071,9 +1962,9 @@ export default function TasksPage({
   }, [activeRuns, selected]);
   const recordingByRunId = useMemo(() => {
     const map: Record<string, RecordingInfo | null> = {};
-    for (const run of reportTargetRuns) map[run.id] = recordingForRun(run, recordings);
+    for (const run of reportTargetRuns) map[run.id] = recordingForRun(run, views);
     return map;
-  }, [reportTargetRuns, recordings]);
+  }, [reportTargetRuns, views]);
   const reportIds = useMemo(
     () => reportTargetRuns.map((run) => reportIdForRun(run, recordingByRunId[run.id])),
     [reportTargetRuns, recordingByRunId],
@@ -2154,12 +2045,15 @@ export default function TasksPage({
       ...center.summary,
       rooms: roomFilter ? (roomMatches ? 1 : 0) : (health?.rooms ?? 0),
       live: roomFilter ? (roomMatches && room?.isLive ? 1 : 0) : (health?.live ?? 0),
-      recording: activeRuns.filter((run) => run.state === "recording").length,
+      recording: roomFilter
+        ? Number(roomMatches && activeRuns.some(run => recordingForRun(run, views)))
+        : (health?.recording ?? 0),
       queued: queuedCount,
       failed: recentFailed,
     };
   }, [
     activeRuns,
+    views,
     allRuns,
     center.platforms,
     center.summary,
@@ -2245,7 +2139,7 @@ export default function TasksPage({
   };
 
   const copyDiagnostics = async (run: RunView) => {
-    const recording = recordingForRun(run, recordings);
+    const recording = recordingForRun(run, views);
     const reportId = reportIdForRun(run, recording);
     const report = reportId ? reportsById[reportId] : undefined;
     const reportLines = formatRecordingReport(report, taskMessageTranslator(t), {
@@ -2478,12 +2372,13 @@ export default function TasksPage({
                 ) : (
                   <div className="space-y-2">
                     {activeRuns.map((run) => {
-                      const runRecording = recordingForRun(run, recordings);
+                      const runRecording = recordingForRun(run, views);
                       const runReportId = reportIdForRun(run, runRecording);
                       return (
                         <RunCard
                           key={run.id}
                           run={run}
+                          view={run.room ? views[run.room.id] : undefined}
                           recording={runRecording}
                           report={runReportId ? reportsById[runReportId] : undefined}
                           now={center.generatedAt || Math.floor(Date.now() / 1000)}
@@ -2554,22 +2449,22 @@ export default function TasksPage({
                     <table className="w-full table-fixed border-collapse">
                       <thead className="sticky top-0 z-10 bg-surface">
                         <tr className="border-b border-line text-left text-meta text-faint">
-                          <th className="w-[36%] px-4 py-2 font-medium">{t("tasks.colRoom")}</th>
-                          <th className="w-[13%] px-2 py-2 font-medium">{t("tasks.colDuration")}</th>
-                          <th className="w-[13%] px-2 py-2 font-medium">{t("tasks.colBytes")}</th>
-                          <th className="w-[16%] px-2 py-2 font-medium">{t("tasks.colEnded")}</th>
-                          <th className="w-[22%] px-4 py-2 text-right font-medium">{t("tasks.colState")}</th>
+                          <th className="w-[26%] px-4 py-2 font-medium">{t("tasks.colRoom")}</th>
+                          <th className="w-[20%] px-2 py-2 font-medium">{t("monitor.colQuality")}</th>
+                          <th className="w-[10%] px-2 py-2 font-medium">{t("tasks.colDuration")}</th>
+                          <th className="w-[9%] px-2 py-2 font-medium">{t("tasks.colBytes")}</th>
+                          <th className="w-[18%] px-2 py-2 font-medium">{t("tasks.colEnded")}</th>
+                          <th className="w-[17%] px-4 py-2 text-right font-medium">{t("tasks.colState")}</th>
                         </tr>
                       </thead>
                       <tbody>
                         {historyStart > 0 ? (
                           <tr aria-hidden="true">
-                            <td colSpan={5} style={{ height: historyStart * HISTORY_ROW, padding: 0, border: 0 }} />
+                            <td colSpan={6} style={{ height: historyStart * HISTORY_ROW, padding: 0, border: 0 }} />
                           </tr>
                         ) : null}
                         {visibleHistory.map((run) => {
                           const runSpec = resolveRunMediaSpec(run, null);
-                          const runSpecLabel = runSpec ? mediaSpecLabel(runSpec) : null;
                           return (
                           <tr
                             key={run.id}
@@ -2595,25 +2490,16 @@ export default function TasksPage({
                                 <MergeKindBadge run={run} />
                               </div>
                               <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-meta text-faint">
-                                {runSpecLabel ? (
-                                  <>
-                                    <span className="max-w-[56%] shrink-0 truncate text-muted" title={runSpecLabel}>
-                                      {runSpecLabel}
-                                    </span>
-                                    <span aria-hidden>·</span>
-                                  </>
-                                ) : null}
                                 <span className="min-w-0 flex-1 truncate">{run.room?.title ?? "—"}</span>
                               </div>
                             </td>
+                            <td className="px-2 py-1.5"><TaskSpec spec={runSpec} compact /></td>
                             <td className="truncate px-2 py-1.5 text-meta tabular-nums text-muted">{formatDuration(run.durationMs)}</td>
                             <td className="truncate px-2 py-1.5 text-meta tabular-nums text-muted">{formatBytes(run.bytes)}</td>
-                            <td className="truncate px-2 py-1.5 text-meta tabular-nums text-faint">{formatTime(run.endedAt ?? run.startedAt)}</td>
+                            <td className="truncate px-2 py-1.5 text-meta tabular-nums text-faint">{formatTime(run.endedAt)}</td>
                             <td className="px-4 py-1.5 text-right">
                               <div className="flex items-center justify-end gap-1.5">
-                                <Chip tone={stateTone(run.state)} dot>
-                                  {stateLabel(t, run.state)}
-                                </Chip>
+                                <StatusLabel status={taskStatus(t, run.state)} />
                                 <button
                                   type="button"
                                   aria-label={`${t("tasks.detailOpen")} ${run.room?.hostName || run.room?.title || run.id}`}
@@ -2632,7 +2518,7 @@ export default function TasksPage({
                         })}
                         {historyEnd < historyRuns.length ? (
                           <tr aria-hidden="true">
-                            <td colSpan={5} style={{ height: (historyRuns.length - historyEnd) * HISTORY_ROW, padding: 0, border: 0 }} />
+                            <td colSpan={6} style={{ height: (historyRuns.length - historyEnd) * HISTORY_ROW, padding: 0, border: 0 }} />
                           </tr>
                         ) : null}
                       </tbody>
@@ -2665,7 +2551,7 @@ export default function TasksPage({
       />
 
       {selected ? (() => {
-        const selectedRecording = recordingForRun(selected, recordings);
+        const selectedRecording = recordingForRun(selected, views);
         const selectedReportId = reportIdForRun(selected, selectedRecording);
         return (
           <DetailDrawer

@@ -336,7 +336,13 @@ impl Recorder {
                 state = Some("waiting".into());
             }
         }
+        let recording_transition = if recording.is_none() {
+            self.recording_transition(id).map(str::to_owned)
+        } else {
+            None
+        };
         RoomView {
+            recording_transition,
             room,
             recording,
             error,

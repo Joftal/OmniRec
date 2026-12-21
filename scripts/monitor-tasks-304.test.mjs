@@ -561,9 +561,10 @@ test("304 MonitorPage and TasksPage reuse shared report/spec components and keep
 
   assert.match(tasks, /localizedTaskDetail\(/);
   assert.match(tasks, /resolveClipDisplayState\(run, clip, recording\)/);
-  assert.match(tasks, /finished:\s*"tasks\.stateDone"/);
-  assert.match(tasks, /aborted:\s*"tasks\.stateInterrupted"/);
-  assert.match(tasks, /tasks\.stateFinalizing/);
+  const states = read("../src/features/tasks/runStatus.ts");
+  assert.match(states, /finished:\s*"tasks\.stateDone"/);
+  assert.match(states, /aborted:\s*"tasks\.stateInterrupted"/);
+  assert.match(states, /tasks\.stateFinalizing/);
 });
 
 test("304 task detail localization covers record quality/codec, post modes, and preserves faults", async () => {

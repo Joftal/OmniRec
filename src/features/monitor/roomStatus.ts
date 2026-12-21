@@ -1,10 +1,11 @@
 import type { TFunction } from "i18next";
 import type { RoomView } from "../../lib/bindings/RoomView";
+import type { RecordingInfo } from "../../lib/bindings/RecordingInfo";
 import { recordingWaitKind } from "../recording/recordingWaitKind.ts";
 
 export type RoomStatus = {
   label: string;
-  tone: "live" | "recording" | "neutral" | "warning";
+  tone: "live" | "recording" | "neutral" | "warning" | "processing";
   detail?: string;
   previous?: string;
 };
@@ -22,20 +23,35 @@ export function liveStatus(t: TFunction, { room, recording }: RoomView): RoomSta
     : { label: t("monitor.statusOffline"), tone: "neutral" };
 }
 
-export function recordingStatus(t: TFunction, { room, recording }: RoomView): RoomStatus {
-  if (recording) {
-    const wait = recordingWaitKind(recording);
-    if (wait) {
-      return {
-        label: t(wait === "repair" ? "monitor.waitingRepair" : "monitor.waitingNetwork"),
-        tone: "warning",
-        detail: t(wait === "repair" ? "monitor.waitingReasonRepair" : "monitor.waitingReasonNetwork"),
-      };
-    }
+export function activeRecordingStatus(
+  t: TFunction,
+  recording: Pick<RecordingInfo, "phase" | "deadlineMs" | "waitingReason">,
+): RoomStatus {
+  const wait = recordingWaitKind(recording);
+  if (wait) {
     return {
-      label: t("monitor.phase." + (recording.phase || "recording"), { defaultValue: t("monitor.statusRecording") }),
-      tone: recording.phase === "reconnecting" ? "warning" : "recording",
+      label: t(wait === "repair" ? "monitor.waitingRepair" : "monitor.waitingNetwork"),
+      tone: "warning",
+      detail: t(wait === "repair" ? "monitor.waitingReasonRepair" : "monitor.waitingReasonNetwork"),
     };
+  }
+  return phaseStatus(t, recording.phase);
+}
+
+export function phaseStatus(t: TFunction, phase: string | null | undefined): RoomStatus {
+  if (phase === "starting" || phase === "finalizing") {
+    return { label: t("monitor.phase." + phase), tone: "processing" };
+  }
+  if (phase === "reconnecting") {
+    return { label: t("monitor.phase.reconnecting"), tone: "warning" };
+  }
+  return { label: t("monitor.statusRecording"), tone: "recording" };
+}
+
+export function recordingStatus(t: TFunction, { room, recording, recordingTransition }: RoomView): RoomStatus {
+  if (recording) return activeRecordingStatus(t, recording);
+  if (recordingTransition === "starting" || recordingTransition === "finalizing") {
+    return phaseStatus(t, recordingTransition);
   }
 
   // 历史异常只作补充，不能把上次失败显示成当前录制阶段。

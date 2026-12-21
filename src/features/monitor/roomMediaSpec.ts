@@ -42,6 +42,7 @@ type RecordingSpecFields = {
 export type RoomMediaSpecInput = {
   room: RoomSpecFields;
   recording: RecordingSpecFields | null;
+  recordingTransition?: string;
 };
 
 export type RoomMediaSpecSource = "recording" | "last" | "none";
@@ -95,6 +96,10 @@ export function resolveRoomMediaSpec(view: RoomMediaSpecInput): ResolvedRoomMedi
       },
     };
   }
+  // 已进入开录流程，上一场的实测值不能用于当前任务。
+  if (view.recordingTransition === "starting") {
+    return { source: "recording", spec: { mediaKind: "recording" } };
+  }
   const room = view.room;
   const dims = validDimPair(room.lastSessionVideoWidth, room.lastSessionVideoHeight);
   const quality = trimmedOrNull(room.lastSessionQuality);
@@ -130,7 +135,7 @@ export function monitorReportIdForView(view: RoomMediaSpecInput): string | null 
   if (view.recording) {
     return recordingTaskId(view.recording) || null;
   }
-  return trimmedOrNull(view.room.lastSessionId);
+  return view.recordingTransition === "starting" ? null : trimmedOrNull(view.room.lastSessionId);
 }
 
 /**

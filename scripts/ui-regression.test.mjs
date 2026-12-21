@@ -1923,7 +1923,7 @@ test("F-57 F-66 new copy is localized in both locales and business callers pass 
 
   const tasks = readFileSync(new URL("../src/features/tasks/TasksPage.tsx", import.meta.url), "utf8");
   assert.doesNotMatch(tasks, /run · \{stateLabel/);
-  assert.match(tasks, /t\("tasks\.runState", \{ state: stateLabel\(t, run\.state\) \}\)/);
+  assert.match(tasks, /t\("tasks\.runState", \{ state: status.label \}\)/);
 
   const about = readFileSync(new URL("../src/features/settings/AboutSection.tsx", import.meta.url), "utf8");
   for (const literal of [
@@ -2050,7 +2050,7 @@ test("monitor and task center show frozen media duration, waiting countdown and 
   const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
   const monitor = read("../src/features/monitor/MonitorPage.tsx");
   const liveStart = monitor.indexOf("function LiveDuration(");
-  const liveEnd = monitor.indexOf("function WaitingRemaining(", liveStart);
+  const liveEnd = monitor.indexOf("function RecordingUsageRows(", liveStart);
   assert.ok(liveStart >= 0 && liveEnd > liveStart);
   const live = monitor.slice(liveStart, liveEnd);
   assert.match(live, /\{[\s\S]*roomId,[\s\S]*sessionId,[\s\S]*mediaDurationMs,/);
@@ -2070,9 +2070,11 @@ test("monitor and task center show frozen media duration, waiting countdown and 
   }
   assert.match(monitor, /sessionId=\{view\.recording\.sessionId\} mediaDurationMs=\{view\.recording\.mediaDurationMs\}/);
   assert.match(monitor, /sessionId=\{recording\.sessionId\} mediaDurationMs=\{recording\.mediaDurationMs\}/);
-  assert.match(monitor, /function WaitingRemaining\(/);
-  assert.match(monitor, /useSecondsLeft\(deadlineMs\)/);
-  assert.match(monitor, /monitor\.waitingRemaining/);
+  const sharedStatus = read("../src/features/recording/RecordingStatus.tsx");
+  assert.match(monitor, /<WaitingRemaining /);
+  assert.match(sharedStatus, /function WaitingRemaining\(/);
+  assert.match(sharedStatus, /useSecondsLeft\(deadlineMs\)/);
+  assert.match(sharedStatus, /monitor\.timeWaitRemaining/);
   assert.match(monitor, /recordingStatus\(t, view\)/);
   assert.match(read("../src/features/monitor/roomStatus.ts"), /recordingWaitKind\(recording\)/);
   assert.match(monitor, /toggleRecording\(view\)/);
@@ -2080,8 +2082,8 @@ test("monitor and task center show frozen media duration, waiting countdown and 
   const tasks = read("../src/features/tasks/TasksPage.tsx");
   assert.match(tasks, /roomsList\(\)/);
   assert.match(tasks, /useTaskDurationMs\(recording, run\.durationMs\)/);
-  assert.match(tasks, /useSecondsLeft\(deadlineMs\)/);
-  assert.match(tasks, /tasks\.waitingRemaining/);
+  assert.match(tasks, /<WaitingRemaining /);
+  assert.match(tasks, /monitor\.timeRecorded/);
   assert.match(tasks, /await recordStop\(roomId\)/);
   assert.match(tasks, /tasks\.stopRecording/);
 });
