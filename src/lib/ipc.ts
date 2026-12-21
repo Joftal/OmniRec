@@ -397,13 +397,46 @@ export async function postCancel(sessionId: string): Promise<number> {
   return invoke<number>("post_cancel", { sessionId });
 }
 
-/// 合并选中的多段录像（后端按开录时间排序，跨房间也可以）。
+export const EVENT_RECORDING_REPORT_CHANGED = "recording://report-changed";
+
+export type RecordingReport = {
+  interruptions: number;
+  recovered: number;
+  possibleGap: boolean;
+  confirmedGapMs: number | null;
+  pendingDelivery: boolean;
+  retainedJoins?: number;
+  changes: Array<{
+    delivery?: "pending" | "joined" | "separate";
+    oldId: string;
+    newId: string;
+    reason: "quality" | "codec" | "format" | "unknown" | "line";
+    fromQuality: string | null;
+    toQuality: string | null;
+    fromFormat: string | null;
+    toFormat: string | null;
+    fromCodec: string | null;
+    toCodec: string | null;
+    fromLine: string | null;
+    toLine: string | null;
+  }>;
+};
+
+export async function recordingReports(sessionIds: string[]): Promise<Record<string, RecordingReport>> {
+  const ids = [...new Set(sessionIds.filter(Boolean))];
+  const result: Record<string, RecordingReport> = {};
+  for (let i = 0; i < ids.length; i += 256) {
+    Object.assign(result, await invoke("recording_reports", { sessionIds: ids.slice(i, i + 256) }));
+  }
+  return result;
+}
+
 export async function mediaOverlap(previousId: string, nextId: string, previousVariant: string, nextVariant: string): Promise<number> {
   return invoke<number>("media_overlap", { previousId, nextId, previousVariant, nextVariant });
 }
 
 export async function mediaClipSummary(groupId: string) {
-  return invoke<{ overlapMs: number; count: number; checked: number; confirmed: number; complete: boolean }>("media_clip_summary", { groupId });
+  return invoke<{ overlapMs: number; count: number; checked: number; confirmed: number; insufficient: number; noOverlap: number; complete: boolean }>("media_clip_summary", { groupId });
 }
 
 export async function mergePreview(sessionIds: string[]) {
@@ -414,6 +447,10 @@ export async function mergePreview(sessionIds: string[]) {
     height: number;
     removedMs: number;
     retained: number;
+    removedJoins: number;
+    retainedOverlap: number;
+    retainedChat: number;
+    retainedCut: number;
     durationMs: number;
     inputBytes: number;
     /** 成片需独立保存的原始弹幕体积估算（字节）。 */

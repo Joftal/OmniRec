@@ -12,7 +12,7 @@ import {
   type AutoMergeItem,
 } from "../../lib/ipc";
 import { useNotify } from "../../lib/notify";
-import { mergeNotice } from "../media/mergeNotice";
+import { mergeNotice, mergePreviewLines } from "../media/mergeNotice";
 import {
   autoMergeArchiveText,
   autoMergeSpaceText,
@@ -254,6 +254,7 @@ export default function AutoMergeTodos({
 
   const current = dialog;
   const preview = current?.preview ?? null;
+  const previewNotices = preview ? mergePreviewLines(preview, translate) : [];
   const submitting = current?.phase === "submitting";
   const losslessPlan = Boolean(preview && !preview.transcode);
 
@@ -423,15 +424,24 @@ export default function AutoMergeTodos({
                         </p>
                       ) : null}
                       <p className="text-meta leading-4 text-faint">{t("media.mergeSpecNote")}</p>
-                      {preview.retained > 0 ? (
-                        <p className="text-meta leading-4 text-muted">
-                          {t("media.mergeRetained", { n: preview.retained })}
-                        </p>
-                      ) : null}
                     </>
                   ) : (
                     <InlineAlert tone="info">{t("tasks.autoMergeLosslessChanged")}</InlineAlert>
                   )}
+
+                  {previewNotices.length > 0 ? (
+                    <div className="space-y-0.5 text-meta leading-4 text-muted">
+                      {previewNotices.map((line, index) => (
+                        <p key={index} className="break-words">
+                          {line}
+                        </p>
+                      ))}
+                    </div>
+                  ) : preview.retained > 0 ? (
+                    <p className="break-words text-meta leading-4 text-muted">
+                      {t("media.mergeRetained", { n: preview.retained })}
+                    </p>
+                  ) : null}
 
                   {current.phase === "merge-error" ? (
                     <InlineAlert tone="error">

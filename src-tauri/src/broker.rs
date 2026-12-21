@@ -20,7 +20,7 @@ use crate::platform::{
 };
 use crate::proxy::{Blocked, Purpose, Route, Target};
 
-const GROUPS_TTL: Duration = Duration::from_secs(60);
+pub(crate) const GROUPS_TTL: Duration = Duration::from_secs(60);
 const INFO_TTL: Duration = Duration::from_secs(15);
 const MIN_INTERVAL: Duration = Duration::from_millis(1500);
 const BACKOFF_BASE: Duration = Duration::from_secs(5);
@@ -65,6 +65,21 @@ impl RoutedPlan {
     pub fn current(&self) -> bool {
         self.credential_generation == crate::credential::generation(&self.route.platform)
             && crate::proxy::manager().current(&self.route)
+    }
+
+    /// 取流计划绑定的凭据代次；仅供内存资格摘要记录，不落盘、不进入日志。
+    pub(crate) fn credential_generation(&self) -> u64 {
+        self.credential_generation
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(plan: StreamPlan, route: Route) -> Self {
+        let credential_generation = crate::credential::generation(&route.platform);
+        Self {
+            plan: Arc::new(plan),
+            route,
+            credential_generation,
+        }
     }
 }
 
@@ -236,6 +251,17 @@ fn room_gate(room: &RoomRef) -> String {
     format!("{}:{}", room.platform, room.room_key)
 }
 
+/// 与录制器一致的进程内出口指纹，仅用于内存快照比对。
+fn egress_fingerprint(route: &Route) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    route.platform.hash(&mut hasher);
+    route.direct.hash(&mut hasher);
+    route.endpoint.hash(&mut hasher);
+    route.revision.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// 丢掉这个房间的播放地址与房间信息缓存，但保留失败退避。
 /// 录制续录、看播侧重连都只该丢地址，不该替监控清冷却（A5/B3）。
 fn drop_address_cache(inner: &mut Inner, room: &RoomRef) {
@@ -385,6 +411,64 @@ impl StreamBroker {
         })
     }
 
+    /// 查询房间当前生效的请求退避（不改写状态、不触网），供提前重试被推迟后复核
+    /// 是否遇到更长冷却。
+    pub(crate) fn request_backoff(&self, room: &RoomRef, route: &Route) -> Option<PlatformError> {
+        self.check_backoff(&room_gate(room), route, false)
+    }
+
+    /// 首次提前重试前的本地资格检查：不触网，只核对当前凭据/出口/目标限制，
+    /// 并确认房间没有媒体拒绝冷却或平台/网络失败退避。任何一项无法确认即不放行。
+    pub(crate) fn early_refetch_ready(
+        &self,
+        room: &RoomRef,
+        recording_key: &str,
+        route: &Route,
+        credential_generation: u64,
+        egress_key: u64,
+        target: Option<&Target>,
+    ) -> bool {
+        if route.platform != room.platform
+            || credential_generation != crate::credential::generation(&room.platform)
+            || egress_fingerprint(route) != egress_key
+        {
+            return false;
+        }
+        let manager = crate::proxy::manager();
+        if !manager.current(route) {
+            return false;
+        }
+        let Ok(current) = manager.route(&room.platform, Purpose::Media, None) else {
+            return false;
+        };
+        if egress_fingerprint(&current) != egress_key {
+            return false;
+        }
+        if let Some(target) = target {
+            if manager.check_target(route, target).is_err() {
+                return false;
+            }
+            let Ok(media) = manager.route(&room.platform, Purpose::Media, Some(target)) else {
+                return false;
+            };
+            if egress_fingerprint(&media) != egress_key {
+                return false;
+            }
+        }
+        let gate_key = room_gate(room);
+        {
+            let inner = self.inner.lock().expect("broker 状态被污染");
+            if inner
+                .recording_until
+                .get(recording_key)
+                .is_some_and(|until| *until > Instant::now())
+            {
+                return false;
+            }
+        }
+        self.check_backoff(&gate_key, route, false).is_none()
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -435,6 +519,29 @@ impl StreamBroker {
             ResolveOptions {
                 fresh,
                 bypass_cooldown: fresh,
+                probe: false,
+            },
+        )
+        .await
+    }
+
+    /// 首次提前重试的正式重取：和普通断流重取一样丢弃旧地址缓存并重新请求，
+    /// 但不得借 `fresh` 的刷新选项绕过网络失败退避；平台限流仍由原有冷却保护。
+    pub(crate) async fn media_plan_early(
+        &self,
+        room: &RoomRef,
+        qn: u32,
+    ) -> Result<RoutedPlan, PlatformError> {
+        {
+            let mut inner = self.inner.lock().expect("broker 状态被污染");
+            drop_address_cache(&mut inner, room);
+        }
+        self.plan_inner(
+            room,
+            qn,
+            ResolveOptions {
+                fresh: true,
+                bypass_cooldown: false,
                 probe: false,
             },
         )
@@ -3186,5 +3293,60 @@ mod media_candidate_tests {
             ),
             "空早退不得退化成代理错误，实际={err:?}"
         );
+    }
+    #[tokio::test]
+    async fn early_refetch_ready_respects_egress_credential_recording_and_request_cooldowns() {
+        let room_ref = |platform: &str, key: &str| RoomRef {
+            platform: platform.to_string(),
+            room_key: key.to_string(),
+            canonical_url: String::new(),
+            input: String::new(),
+        };
+        let platform = "early-retry-test-platform-a";
+        let room = room_ref(platform, "991");
+        let route = crate::proxy::manager()
+            .route(platform, Purpose::Media, None)
+            .expect("默认出口路由");
+        let egress = egress_fingerprint(&route);
+        let cred = crate::credential::generation(platform);
+        let broker = StreamBroker::new();
+        assert!(broker.early_refetch_ready(&room, "r1", &route, cred, egress, None));
+        assert!(!broker.early_refetch_ready(&room, "r1", &route, cred + 1, egress, None));
+        assert!(!broker.early_refetch_ready(&room, "r1", &route, cred, egress + 1, None));
+
+        broker.note_recording_rejection("r1", 429, 30);
+        assert!(
+            !broker.early_refetch_ready(&room, "r1", &route, cred, egress, None),
+            "录制目标拒绝冷却中不得提前请求"
+        );
+
+        let platform = "early-retry-test-platform-b";
+        let room = room_ref(platform, "992");
+        let route = crate::proxy::manager()
+            .route(platform, Purpose::Media, None)
+            .expect("默认出口路由");
+        let egress = egress_fingerprint(&route);
+        let cred = crate::credential::generation(platform);
+        let broker = StreamBroker::new();
+        {
+            let mut inner = broker.inner.lock().expect("broker 状态被污染");
+            broker.note_failure_on(
+                &mut inner,
+                &room_gate(&room),
+                &PlatformError::Network("fixture".into()),
+                Some(&route),
+            );
+        }
+        assert!(!broker.early_refetch_ready(&room, "r2", &route, cred, egress, None));
+        assert!(broker.request_backoff(&room, &route).is_some());
+        // 提前重取必须尊重网络退避，不能借普通重取的 fresh 跳过冷却。
+        let err = broker
+            .media_plan_early(&room, 10_000)
+            .await
+            .expect_err("提前重取不得绕过网络冷却");
+        assert_eq!(err.code(), "platform_throttled");
+        assert!(broker
+            .check_backoff(&room_gate(&room), &route, true)
+            .is_none());
     }
 }

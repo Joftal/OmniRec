@@ -59,6 +59,8 @@ import {
 import { mergedSelection, mergeRunKind } from "./mergePresentation";
 import AutoMergeTodos from "./AutoMergeTodos";
 import { createAutoMergeRefresh } from "./autoMergePlan";
+import { reportIdForRun } from "../recording/recordingReport";
+import { SingleRecordingReport } from "../recording/RecordingReportNotice";
 
 const HISTORY_PAGE = 100;
 const HISTORY_MAX = 1_000;
@@ -931,6 +933,7 @@ function DetailDrawer({
   );
   const retryTask = failedTask(run);
   const retryFinalizeTask = failedFinalizeTask(run);
+  const reportId = reportIdForRun(run, recording);
   // 不再做 200 条滑动窗口：用户点「加载更早」后把已取到的全部事件留在时间线里。
   // 行本身有 content-visibility，浏览器只布局视口附近的行；这里只在插入更早页时
   // 记录并恢复滚动位置，避免用户刚翻上去就被新内容顶回底部。
@@ -1095,6 +1098,10 @@ function DetailDrawer({
                 <div className="mt-0.5 text-meta text-muted">{restore.meta.join(" · ")}</div>
               ) : null}
             </div>
+          ) : null}
+
+          {reportId ? (
+            <SingleRecordingReport id={reportId} variant="light" detail className="mt-2" />
           ) : null}
 
           <div className="mt-3 grid grid-cols-3 gap-2 rounded-panel border border-line bg-canvas/40 px-3 py-2.5">

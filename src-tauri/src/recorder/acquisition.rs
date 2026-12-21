@@ -80,6 +80,91 @@ fn plan_error(error: PlatformError) -> AcquireOutcome {
     }
 }
 
+/// 提前重取选中候选变化时，保留同一轮仍有效的计划与候选预算，交调用方等满原退避剩余。
+pub(super) struct RespawnResume {
+    pub(super) routed: crate::broker::RoutedPlan,
+    pub(super) candidates: crate::broker::MediaCandidateRun,
+}
+
+/// 续录（含首次提前重试）的取流结果；Deferred 只会在提前门禁发现选线变化时出现。
+pub(super) enum RespawnAcquireOutcome {
+    Ready(Box<AcquiredMedia>),
+    Deferred(Box<RespawnResume>),
+    Blocked {
+        kind: WaitKind,
+        code: &'static str,
+        message: String,
+    },
+    Transient {
+        code: &'static str,
+        message: String,
+    },
+    StreamNotReady {
+        message: String,
+    },
+    Failed(AppError),
+}
+
+impl From<AcquireOutcome> for RespawnAcquireOutcome {
+    fn from(outcome: AcquireOutcome) -> Self {
+        match outcome {
+            AcquireOutcome::Ready(acquired) => Self::Ready(acquired),
+            AcquireOutcome::Blocked {
+                kind,
+                code,
+                message,
+            } => Self::Blocked {
+                kind,
+                code,
+                message,
+            },
+            AcquireOutcome::Transient { code, message } => Self::Transient { code, message },
+            AcquireOutcome::StreamNotReady { message } => Self::StreamNotReady { message },
+            AcquireOutcome::Failed(err) => Self::Failed(err),
+        }
+    }
+}
+
+enum AcquireFlow {
+    Outcome(AcquireOutcome),
+    Deferred(Box<RespawnResume>),
+}
+
+impl AcquireFlow {
+    fn into_outcome(self) -> AcquireOutcome {
+        match self {
+            Self::Outcome(outcome) => outcome,
+            Self::Deferred(_) => unreachable!("deferred only applies to early respawn acquisition"),
+        }
+    }
+
+    fn into_respawn_outcome(self) -> RespawnAcquireOutcome {
+        match self {
+            Self::Outcome(outcome) => outcome.into(),
+            Self::Deferred(resume) => RespawnAcquireOutcome::Deferred(resume),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct EarlyExpected {
+    line_id: String,
+    qn: u32,
+    codec: Option<Codec>,
+    format: StreamFormat,
+}
+
+impl From<&early_retry::BackupIdentity> for EarlyExpected {
+    fn from(identity: &early_retry::BackupIdentity) -> Self {
+        Self {
+            line_id: identity.line_id.clone(),
+            qn: identity.qn,
+            codec: identity.codec,
+            format: identity.format,
+        }
+    }
+}
+
 /// 单次取流：broker.media_plan → 选候选 → proxy::media::prepare；失败时保留结构化原因。
 ///
 /// `resume` 仅承载同一份已成功取到的 `RoutedPlan` 及其候选预算：实际起播失败后继续试
@@ -100,7 +185,7 @@ pub(super) async fn acquire_restore(
         .expect("录制状态被污染")
         .get(room_id)
         .map(|active| LineSelection::snapshot(active, recorder.mono_now_ms()));
-    acquire(
+    acquire_flow(
         broker,
         room_id,
         reference,
@@ -113,8 +198,10 @@ pub(super) async fn acquire_restore(
         true,
         false,
         Some(recorder),
+        None,
     )
     .await
+    .into_outcome()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -146,11 +233,12 @@ pub(super) async fn acquire_media_once_with_clock(
     selection: Option<&LineSelection>,
     clock: Option<&super::Recorder>,
 ) -> AcquireOutcome {
-    acquire(
+    acquire_flow(
         broker, room_id, reference, line, prefs, fresh, fresh, resume, selection, false, false,
-        clock,
+        clock, None,
     )
     .await
+    .into_outcome()
 }
 
 /// 新场首次/补试取流：走录制场次计划；重新取地址不等于允许跳过网络冷却。
@@ -166,7 +254,7 @@ pub(super) async fn acquire_scene_media_once(
     resume: Option<(crate::broker::RoutedPlan, crate::broker::MediaCandidateRun)>,
     selection: Option<&LineSelection>,
 ) -> AcquireOutcome {
-    acquire(
+    acquire_flow(
         broker,
         room_id,
         reference,
@@ -179,12 +267,49 @@ pub(super) async fn acquire_scene_media_once(
         false,
         true,
         None,
+        None,
     )
     .await
+    .into_outcome()
+}
+
+/// 首次提前重试的正式取流：走最新计划与原有单轮候选预算，但请求失败退避不被
+/// 普通重取的 fresh 选项绕过；选线器若改选其他线路或档位，返回 Deferred 保留
+/// 当前计划与候选记录，由调用方等满原 3 秒的剩余时间后继续。
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn acquire_media_early_once_with_clock(
+    broker: &StreamBroker,
+    room_id: &str,
+    reference: &crate::platform::RoomRef,
+    line: Option<&str>,
+    prefs: StreamPrefs,
+    resume: Option<(crate::broker::RoutedPlan, crate::broker::MediaCandidateRun)>,
+    selection: Option<&LineSelection>,
+    expected: &early_retry::BackupIdentity,
+    clock: Option<&super::Recorder>,
+) -> RespawnAcquireOutcome {
+    let expected = EarlyExpected::from(expected);
+    acquire_flow(
+        broker,
+        room_id,
+        reference,
+        line,
+        prefs,
+        true,
+        false,
+        resume,
+        selection,
+        false,
+        false,
+        clock,
+        Some(&expected),
+    )
+    .await
+    .into_respawn_outcome()
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn acquire(
+async fn acquire_flow(
     broker: &StreamBroker,
     room_id: &str,
     reference: &crate::platform::RoomRef,
@@ -197,10 +322,12 @@ async fn acquire(
     restore: bool,
     scene_plan: bool,
     clock: Option<&super::Recorder>,
-) -> AcquireOutcome {
+    early: Option<&EarlyExpected>,
+) -> AcquireFlow {
     if let Some(err) = broker.recording_backoff(room_id) {
-        return AcquireOutcome::Failed(err.into());
+        return AcquireFlow::Outcome(AcquireOutcome::Failed(err.into()));
     }
+    let early_cooldown = early.is_some();
     let plan = |qn, refetch: bool| {
         platform::for_recording(crate::proxy::notice::with_rooms(
             vec![room_id.to_string()],
@@ -211,6 +338,8 @@ async fn acquire(
                     broker
                         .media_plan_scene(reference, qn, refetch, skip_network_cooldown)
                         .await
+                } else if early_cooldown && refetch {
+                    broker.media_plan_early(reference, qn).await
                 } else {
                     broker.media_plan(reference, qn, refetch).await
                 }
@@ -225,11 +354,15 @@ async fn acquire(
                     Ok(Ok(routed)) => (routed, run),
                     Ok(Err(PlatformError::StreamNotReady(message))) => {
                         // 重新选择画质或补档失败不能额外获得整轮开录预算。
-                        return AcquireOutcome::Failed(AppError::User(message));
+                        return AcquireFlow::Outcome(AcquireOutcome::Failed(AppError::User(
+                            message,
+                        )));
                     }
-                    Ok(Err(err)) => return plan_error(err),
+                    Ok(Err(err)) => return AcquireFlow::Outcome(plan_error(err)),
                     Err(_) => {
-                        return AcquireOutcome::Failed(AppError::User("重新选择画质超时".into()))
+                        return AcquireFlow::Outcome(AcquireOutcome::Failed(AppError::User(
+                            "重新选择画质超时".into(),
+                        )));
                     }
                 }
             } else {
@@ -238,7 +371,7 @@ async fn acquire(
         }
         None => match plan(prefs.qn, refetch).await {
             Ok(routed) => (routed, crate::broker::MediaCandidateRun::new()),
-            Err(err) => return plan_error(err),
+            Err(err) => return AcquireFlow::Outcome(plan_error(err)),
         },
     };
     candidates.target = Some(prefs.qn);
@@ -268,6 +401,18 @@ async fn acquire(
             context,
             &candidates.recording_lines,
         );
+        if let Some(expected) = early {
+            let matches = picked.is_some_and(|(candidate, group)| {
+                crate::platform::line_id(platform, group, candidate) == expected.line_id
+                    && candidate_qn(candidate) == expected.qn
+                    && candidate.codec == expected.codec
+                    && candidate.format == expected.format
+                    && !selection::demoted(platform, group, candidate, context)
+            });
+            if !matches {
+                return AcquireFlow::Deferred(Box::new(RespawnResume { routed, candidates }));
+            }
+        }
         let selected = picked.map(|v| candidate_qn(v.0));
         let unstable = picked.is_some_and(|(c, g)| {
             selection::demoted(platform, g, c, context)
@@ -329,14 +474,17 @@ async fn acquire(
             }) {
                 if !candidates.can_supplement() {
                     // 还有未核实的低档或更接近目标的档位，不能以次数用尽证明只剩高档。
-                    return AcquireOutcome::Failed(AppError::User(crate::i18n::text(
-                        "本轮未能确认可用画质，暂不使用更高档",
-                        "Could not confirm the available qualities. Skipping the higher tier for now.",
-                    ).to_string()));
+                    return AcquireFlow::Outcome(AcquireOutcome::Failed(AppError::User(
+                        crate::i18n::text(
+                            "本轮未能确认可用画质，暂不使用更高档",
+                            "Could not confirm the available qualities. Skipping the higher tier for now.",
+                        )
+                        .to_string(),
+                    )));
                 }
                 candidates.supplemental.push(qn);
                 if let Some(err) = broker.recording_backoff(room_id) {
-                    return AcquireOutcome::Failed(err.into());
+                    return AcquireFlow::Outcome(AcquireOutcome::Failed(err.into()));
                 }
                 match tokio::time::timeout_at(candidates.deadline(), plan(qn, false)).await {
                     Ok(Ok(next)) => {
@@ -344,10 +492,10 @@ async fn acquire(
                             || !next.current()
                             || route_egress_key(&routed.route) != route_egress_key(&next.route)
                         {
-                            return AcquireOutcome::Transient {
+                            return AcquireFlow::Outcome(AcquireOutcome::Transient {
                                 code: "proxy_stale",
                                 message: "取流出口已变更".into(),
-                            };
+                            });
                         }
                         Arc::make_mut(&mut routed.plan)
                             .groups
@@ -371,15 +519,23 @@ async fn acquire(
                     }
                     Ok(Err(PlatformError::StreamNotReady(message))) => {
                         // 重新选择画质或补档失败不能额外获得整轮开录预算。
-                        return AcquireOutcome::Failed(AppError::User(message));
+                        return AcquireFlow::Outcome(AcquireOutcome::Failed(AppError::User(
+                            message,
+                        )));
                     }
-                    Ok(Err(err)) => return plan_error(err),
-                    Err(_) => return AcquireOutcome::Failed(AppError::User("补取画质超时".into())),
+                    Ok(Err(err)) => return AcquireFlow::Outcome(plan_error(err)),
+                    Err(_) => {
+                        return AcquireFlow::Outcome(AcquireOutcome::Failed(AppError::User(
+                            "补取画质超时".into(),
+                        )));
+                    }
                 }
             }
         }
         if restore && !matches!(prefs.qn, 0 | 40000) && selected != Some(prefs.qn) {
-            return AcquireOutcome::Failed(AppError::User("目标画质尚未恢复".into()));
+            return AcquireFlow::Outcome(AcquireOutcome::Failed(AppError::User(
+                "目标画质尚未恢复".into(),
+            )));
         }
         let rooms = vec![room_id.to_string()];
         let mut choice = picked.map(|(c, g)| {
@@ -434,10 +590,10 @@ async fn acquire(
                 } else {
                     crate::i18n::text("没有符合录制设置的可用线路，请检查画质和视频类型（普通、HDR、杜比）","No compatible recording stream. Check the selected quality and video type (SDR, HDR or Dolby).").to_string()
                 };
-                return AcquireOutcome::Failed(AppError::User(message));
+                return AcquireFlow::Outcome(AcquireOutcome::Failed(AppError::User(message)));
             }
             Err(AppError::Platform { code, message }) => {
-                return match proxy_code_class(code) {
+                return AcquireFlow::Outcome(match proxy_code_class(code) {
                     CodeClass::Network => AcquireOutcome::Blocked {
                         kind: WaitKind::Network,
                         code,
@@ -452,9 +608,9 @@ async fn acquire(
                     CodeClass::Ordinary => {
                         AcquireOutcome::Failed(AppError::Platform { code, message })
                     }
-                };
+                });
             }
-            Err(err) => return AcquireOutcome::Failed(err),
+            Err(err) => return AcquireFlow::Outcome(AcquireOutcome::Failed(err)),
         };
         let crate::broker::PreparedMediaCandidate {
             candidate,
@@ -463,12 +619,12 @@ async fn acquire(
         } = prepared;
         let group_name = group.name;
         if !routed.current() || !media.current() {
-            return AcquireOutcome::Transient {
+            return AcquireFlow::Outcome(AcquireOutcome::Transient {
                 code: "proxy_stale",
                 message: "取流线路已失效，需要重新取流".into(),
-            };
+            });
         }
-        return AcquireOutcome::Ready(Box::new(AcquiredMedia {
+        return AcquireFlow::Outcome(AcquireOutcome::Ready(Box::new(AcquiredMedia {
             prefs,
             preferred_line: line.map(str::to_owned),
             candidates,
@@ -476,6 +632,110 @@ async fn acquire(
             candidate,
             group_name,
             media,
-        }));
+        })));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::StreamPlan;
+    use crate::proxy::{Purpose, Route};
+    use std::collections::BTreeMap;
+
+    fn candidate(id: &str, qn: u32, codec: Codec, format: StreamFormat) -> StreamCandidate {
+        StreamCandidate {
+            id: id.to_string(),
+            name: id.to_string(),
+            weight: 1.0,
+            format,
+            codec: Some(codec),
+            width: None,
+            height: None,
+            fps: None,
+            bitrate_kbps: Some(2_000),
+            url: Some(format!("https://{id}.example/live")),
+            headers: BTreeMap::new(),
+            attrs: BTreeMap::from([("qn".to_string(), qn.to_string())]),
+        }
+    }
+
+    fn group(name: &str, priority: u32, candidate: StreamCandidate) -> StreamGroup {
+        StreamGroup {
+            name: name.to_string(),
+            priority,
+            candidates: vec![candidate],
+        }
+    }
+
+    #[tokio::test]
+    async fn early_candidate_change_defers_with_same_plan_and_round_budget() {
+        let platform = "bilibili";
+        let route = Route::new(platform, Purpose::Media, None, true, 1, None);
+        let plan = StreamPlan {
+            groups: vec![
+                group(
+                    "A",
+                    0,
+                    candidate("a", 10_000, Codec::H264, StreamFormat::Flv),
+                ),
+                group(
+                    "B",
+                    1,
+                    candidate("b", 10_000, Codec::H264, StreamFormat::Flv),
+                ),
+            ],
+            qualities: vec![omnirec_ipc::QualityInfo {
+                qn: 10_000,
+                label: "原画".into(),
+                hint: None,
+                available: true,
+                codec: Some("h264".into()),
+            }],
+        };
+        let routed = crate::broker::RoutedPlan::for_test(plan, route);
+        let prefs = StreamPrefs {
+            qn: 10_000,
+            codec: Some(Codec::H264),
+            format: Some(StreamFormat::Flv),
+        };
+        let mut run = crate::broker::MediaCandidateRun::new();
+        run.target = Some(prefs.qn);
+        let expected = early_retry::BackupIdentity {
+            line_id: "B".into(),
+            group_name: "B".into(),
+            qn: 10_000,
+            codec: Some(Codec::H264),
+            format: StreamFormat::Flv,
+        };
+        let reference = crate::platform::RoomRef {
+            platform: platform.into(),
+            room_key: "1".into(),
+            canonical_url: String::new(),
+            input: String::new(),
+        };
+        let broker = StreamBroker::new();
+        let outcome = acquire_media_early_once_with_clock(
+            &broker,
+            "r1",
+            &reference,
+            None,
+            prefs,
+            Some((routed, run)),
+            None,
+            &expected,
+            None,
+        )
+        .await;
+        let RespawnAcquireOutcome::Deferred(resume) = outcome else {
+            panic!("新计划改选 A 应退回原退避，而不是提前准备或重新取流");
+        };
+        assert_eq!(resume.routed.plan.groups.len(), 2);
+        assert_eq!(resume.routed.plan.groups[0].name, "A");
+        assert_eq!(resume.routed.plan.groups[1].name, "B");
+        assert!(
+            resume.candidates.has_budget(),
+            "退回时继续沿用同一轮候选记录和预算"
+        );
     }
 }

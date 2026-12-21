@@ -163,7 +163,7 @@ pub(super) fn compatible(a: &Profile, b: &Profile) -> bool {
 /// 优先保留新段开头（新段头本身是独立关键帧），仅裁旧段尾部；
 /// 旧段尾在该位置不能安全结束时，才在重合范围内寻找新段后续关键帧，
 /// 将旧尾少裁、新头多裁相同毫秒，二者之和恒为重合并保持只扣一次。
-pub(super) async fn safe_cut(
+pub(crate) async fn safe_cut(
     old: &Path,
     new: &Path,
     old_ms: i64,

@@ -1,5 +1,5 @@
 //! 预检只读。确认值绑定片序、输入内容、弹幕、归档、保留范围和画布。
-use super::{disjoint, group, profile, version, Db, Pair};
+use super::{disjoint, group, policy, profile, version, Db, Pair};
 use crate::{
     chat_archive::{self, Archive, Summary},
     error::AppError,
@@ -23,6 +23,10 @@ pub(crate) struct Preview {
     pub height: u32,
     pub removed_ms: i64,
     pub retained: usize,
+    pub removed_joins: usize,
+    pub retained_overlap: usize,
+    pub retained_chat: usize,
+    pub retained_cut: usize,
     pub duration_ms: i64,
     pub input_bytes: u64,
     pub archive_bytes: u64,
@@ -33,6 +37,26 @@ enum Kept {
     Overlap,
     Chat,
     Cut,
+    NoOverlap,
+}
+
+impl Kept {
+    const fn code(self) -> &'static str {
+        match self {
+            Self::Overlap => "overlap",
+            Self::Chat => "chat",
+            Self::Cut => "cut",
+            Self::NoOverlap => "none",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JoinState {
+    None,
+    Confirmed,
+    NoOverlap,
+    Insufficient,
 }
 pub(crate) struct Edit {
     pub preview: Preview,
@@ -107,7 +131,7 @@ fn archive_mapped(archive: &Archive) -> bool {
         && s.errors == 0
 }
 
-async fn merge_safe(row: &RecordSession, ms: i64, archive: &Option<Archive>) -> bool {
+pub(crate) async fn merge_safe(row: &RecordSession, ms: i64, archive: &Option<Archive>) -> bool {
     if let Some(a) = archive {
         if !a.summary.complete || a.summary.uncertain > 0 || !verify_archive(a.clone()).await {
             return false;
@@ -261,6 +285,16 @@ fn unsuitable() -> AppError {
     AppError::User(text("无法安全合并这些录像，请检查媒体轨道、时长和色彩格式。原片已保留。","Cannot safely merge these recordings. Check tracks, durations and color formats. Originals kept.").into())
 }
 
+fn check_incomplete() -> AppError {
+    AppError::User(
+        text(
+            "合并检查未完成，请稍后重试；原片已保留",
+            "Merge check did not complete. Try again. Originals kept.",
+        )
+        .into(),
+    )
+}
+
 pub(crate) async fn prepare(
     db: &Db,
     rows: &[RecordSession],
@@ -336,6 +370,7 @@ pub(crate) async fn prepare(
     );
     let durations: Vec<_> = profiles.iter().map(|p| p.duration_ms).collect();
     let mut amounts = vec![0; files.len() - 1];
+    let mut states = vec![JoinState::None; files.len() - 1];
     let mut eligible = vec![false; amounts.len()];
     for (i, ab) in rows.windows(2).enumerate() {
         let (a, b) = (&ab[0], &ab[1]);
@@ -352,6 +387,10 @@ pub(crate) async fn prepare(
                 .as_deref()
                 .is_some_and(|r| r.starts_with("quality_"))
                 || a.reason.is_none();
+            if eligible[i] {
+                // 旧库标记互证但没有正式交界结论：按无法确认重合保留。
+                states[i] = JoinState::Insufficient;
+            }
             continue;
         }
         eligible[i] = true;
@@ -361,9 +400,27 @@ pub(crate) async fn prepare(
             left: &files[i],
             right: &files[i + 1],
         };
-        amounts[i] = pair.check(db, true).await?.unwrap_or(0);
+        let Some(result) = pair.check(db, true).await? else {
+            if crate::process::shutting_down() {
+                return Err(AppError::User("应用正在退出".into()));
+            }
+            return Err(check_incomplete());
+        };
+        states[i] = match result.reason {
+            policy::OverlapReason::Confirmed => {
+                amounts[i] = result.overlap_ms;
+                JoinState::Confirmed
+            }
+            policy::OverlapReason::NoOverlap => JoinState::NoOverlap,
+            policy::OverlapReason::Insufficient => JoinState::Insufficient,
+        };
     }
     disjoint(&mut amounts, &durations);
+    for i in 0..amounts.len() {
+        if states[i] == JoinState::Confirmed && amounts[i] == 0 {
+            states[i] = JoinState::Insufficient;
+        }
+    }
     let mut ranges: Vec<_> = durations.iter().map(|d| (0, *d)).collect();
     let mut removed = vec![0; files.len()];
     let mut retained_at = vec![];
@@ -372,17 +429,29 @@ pub(crate) async fn prepare(
         if !eligible[i] {
             continue;
         }
-        let (cut, reason) = if d == 0 {
-            (None, Kept::Overlap)
-        } else if !merge_safe(&rows[i + 1], d, &archives[i + 1]).await {
-            (None, Kept::Chat)
-        } else if transcode {
-            (Some((d, 0)), Kept::Cut)
-        } else {
-            let cut =
-                profile::safe_cut(&files[i], &files[i + 1], durations[i], durations[i + 1], d)
+        let (cut, reason) = match states[i] {
+            JoinState::None => continue,
+            JoinState::NoOverlap => (None, Kept::NoOverlap),
+            JoinState::Insufficient => (None, Kept::Overlap),
+            JoinState::Confirmed => {
+                if d == 0 {
+                    (None, Kept::Overlap)
+                } else if !merge_safe(&rows[i + 1], d, &archives[i + 1]).await {
+                    (None, Kept::Chat)
+                } else if transcode {
+                    (Some((d, 0)), Kept::Cut)
+                } else {
+                    let cut = profile::safe_cut(
+                        &files[i],
+                        &files[i + 1],
+                        durations[i],
+                        durations[i + 1],
+                        d,
+                    )
                     .await;
-            (cut, Kept::Cut)
+                    (cut, Kept::Cut)
+                }
+            }
         };
         if let Some((tail, head)) = cut.filter(|&(l, r)| {
             l >= 0 && r >= 0 && l + r == d && durations[i] - l > ranges[i].0 && r < durations[i + 1]
@@ -391,19 +460,25 @@ pub(crate) async fn prepare(
             ranges[i + 1].0 = head;
             removed[i + 1] = d;
         } else {
-            retained_at.push(i + 1);
+            if reason != Kept::NoOverlap {
+                retained_at.push(i + 1);
+            }
             kept.push((i + 1, reason));
         }
     }
     let removed_ms = removed.iter().sum::<i64>();
     let duration_ms = durations.iter().sum::<i64>() - removed_ms;
+    let kept_codes: Vec<(usize, &'static str)> =
+        kept.iter().map(|(i, kind)| (*i, kind.code())).collect();
+    let policy_tag = format!("{}:{}", policy::MERGE_POLICY, policy::OVERLAP_GENERATION);
     let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(
         serde_json::to_vec(&(
-            "merge-v1",
+            &policy_tag,
             &versions,
             &ranges,
             &removed,
             &retained_at,
+            &kept_codes,
             transcode,
             width,
             height,
@@ -417,6 +492,10 @@ pub(crate) async fn prepare(
         height,
         removed_ms,
         retained: retained_at.len(),
+        removed_joins: removed.iter().filter(|&&d| d > 0).count(),
+        retained_overlap: kept.iter().filter(|(_, k)| *k == Kept::Overlap).count(),
+        retained_chat: kept.iter().filter(|(_, k)| *k == Kept::Chat).count(),
+        retained_cut: kept.iter().filter(|(_, k)| *k == Kept::Cut).count(),
         duration_ms,
         input_bytes,
         archive_bytes,
@@ -464,6 +543,8 @@ impl Edit {
         self.preview.removed_ms -= d;
         self.preview.duration_ms += d;
         self.preview.retained += 1;
+        self.preview.retained_cut += 1;
+        self.preview.removed_joins = self.preview.removed_joins.saturating_sub(1);
         self.retained_at.push(i);
         self.retained_at.sort_unstable();
         self.kept.push((i, Kept::Cut));
@@ -568,5 +649,85 @@ impl Edit {
             return Ok(result);
         }
         Err(unsuitable())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn preview(retained: usize) -> Preview {
+        Preview {
+            token: "token".into(),
+            transcode: false,
+            width: 1920,
+            height: 1080,
+            removed_ms: 0,
+            retained,
+            removed_joins: 0,
+            retained_overlap: 0,
+            retained_chat: 0,
+            retained_cut: 0,
+            duration_ms: 20_000,
+            input_bytes: 1,
+            archive_bytes: 0,
+            legacy_clips: 0,
+        }
+    }
+
+    #[test]
+    fn messages_distinguish_no_overlap_from_unconfirmed_and_chat_or_cut() {
+        let none = Edit {
+            preview: preview(0),
+            ranges: vec![(0, 10_000), (0, 10_000)],
+            durations: vec![10_000, 10_000],
+            removed: vec![0, 0],
+            versions: vec![],
+            archive_paths: vec![],
+            kept: vec![(1, Kept::NoOverlap)],
+            retained_at: vec![],
+        };
+        assert_eq!(none.message(), None);
+        assert_eq!(Kept::NoOverlap.code(), "none");
+
+        let uncertain = Edit {
+            preview: preview(1),
+            kept: vec![(1, Kept::Overlap)],
+            retained_at: vec![1],
+            ..none
+        };
+        let message = uncertain.message().unwrap();
+        assert!(message.contains("未确认重合") || message.contains("not confirmed"));
+        assert!(message.contains("1–2"));
+
+        let chat = Edit {
+            preview: preview(1),
+            kept: vec![(1, Kept::Chat)],
+            retained_at: vec![1],
+            ..uncertain
+        };
+        let message = chat.message().unwrap();
+        assert!(message.contains("弹幕") || message.contains("chat"));
+        assert_eq!(Kept::Chat.code(), "chat");
+        assert_eq!(Kept::Cut.code(), "cut");
+        assert_eq!(Kept::Overlap.code(), "overlap");
+    }
+
+    #[test]
+    fn confirmation_requires_transcode_token_when_upgrading() {
+        let mut edit = Edit {
+            preview: preview(0),
+            ranges: vec![(0, 10_000), (0, 10_000)],
+            durations: vec![10_000, 10_000],
+            removed: vec![0, 0],
+            versions: vec![],
+            archive_paths: vec![],
+            kept: vec![],
+            retained_at: vec![],
+        };
+        edit.preview.transcode = true;
+        assert!(edit.confirm(None).is_err());
+        assert!(edit.confirm(Some("old")).is_err());
+        assert!(edit.confirm(Some("token")).is_ok());
     }
 }

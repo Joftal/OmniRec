@@ -470,7 +470,7 @@ async fn packet_counts(probe: &str, path: &Path, source: bool) -> Result<PacketC
     Ok(counts)
 }
 
-async fn verify_merge_packets(sources: &[PathBuf], out: &Path) -> Result<(), AppError> {
+pub(crate) async fn verify_merge_packets(sources: &[PathBuf], out: &Path) -> Result<(), AppError> {
     let probe = ffmpeg::probe_binary_async()
         .await
         .ok_or_else(|| AppError::Ffmpeg("需要 ffprobe 核对合并成品".into()))?;
@@ -752,7 +752,7 @@ async fn merge_into_until_cancellable(
 
     // Keep recoverable FLV previous-tag diagnostics for the independent packet check.
     // Other error-level diagnostics can mean an unreadable input even when ffmpeg exits 0.
-    let args: Vec<OsString> = vec![
+    let mut args: Vec<OsString> = vec![
         "-hide_banner".into(),
         "-nostdin".into(),
         "-loglevel".into(),
@@ -766,10 +766,14 @@ async fn merge_into_until_cancellable(
         list_path.as_os_str().to_os_string(),
         "-c".into(),
         "copy".into(),
-        "-movflags".into(),
-        "+faststart".into(),
-        out.as_os_str().to_os_string(),
     ];
+    if matches!(
+        out.extension().and_then(|e| e.to_str()),
+        Some("mp4" | "mov" | "m4v")
+    ) {
+        args.extend([OsString::from("-movflags"), OsString::from("+faststart")]);
+    }
+    args.push(out.as_os_str().to_os_string());
     let started = std::time::Instant::now();
     if run_merge_ffmpeg_until(binary, args, progress, shutdown, cancel.clone()).await? {
         verify_merge_packets(sources, &out).await?;

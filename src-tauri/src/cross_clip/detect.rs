@@ -3,13 +3,12 @@
 //! 只读取旧片结尾与新片开头各最多 15 秒：先解码单声道 PCM 和小灰度帧，
 //! 再用“多个有区分度的音频锚点找交界 + 连续对齐复核 + 画面动态与唯一性复核”
 //! 判断可靠重合。任何单轨、静音、黑屏、静止、循环、多解、超窗、整份重复或
-//! 工具失败均返回 `None`，由调用方保留原内容。并发、排队与缓存由上层负责。
+//! 证据不足时保留原内容，读取或工具失败单独上报。并发、排队与缓存由上层负责。
 
 use std::path::Path;
 use std::sync::OnceLock;
-use std::time::Duration;
 
-use crate::process;
+use super::sample::{DetectError, DetectOutcome};
 
 /// 两端各最多分析的时长（毫秒）。
 pub(crate) const WINDOW_MS: i64 = 15_000;
@@ -17,8 +16,6 @@ pub(crate) const WINDOW_MS: i64 = 15_000;
 const MIN_OVERLAP_MS: i64 = 1_200;
 /// 重合之外两端都必须保留的最小可用内容（毫秒），用于拒绝整份重复与短片误判。
 const MIN_REMAINDER_MS: i64 = 500;
-/// 单次解码的硬超时。
-const DECODE_TIMEOUT: Duration = Duration::from_secs(15);
 
 // ---------------- 音频特征与锚点参数 ----------------
 
@@ -101,34 +98,87 @@ pub(crate) enum WindowVerdict {
     Rejected(&'static str),
 }
 
-/// 检测旧片结尾与新片开头的可靠重合时长（毫秒）；不可靠时返回 `None`。
+/// 检测旧片结尾与新片开头的可靠重合；不可靠时区分无重合、证据不足和读取失败。
 ///
 /// `old_ms`、`new_ms` 为调用方探测到的实际媒体时长。函数自身不缓存、不排队。
-pub(super) async fn detect(
+pub(crate) async fn detect(
     old: &Path,
     new: &Path,
     old_ms: i64,
     new_ms: i64,
-) -> std::io::Result<Option<i64>> {
+) -> Result<DetectOutcome, DetectError> {
+    if crate::process::shutting_down() {
+        return Err(DetectError::Cancelled);
+    }
     if !precheck(old_ms, new_ms) {
-        return Ok(None);
+        // 最短重合与余量规则无法满足，不能据此宣称已可靠确认无重合。
+        return Ok(DetectOutcome::Insufficient);
     }
     let binary: String = crate::ffmpeg::binary();
-    // 四路并发但各自限时、限时长、限输出字节数；任一路失败则放弃判断。
-    let (old_audio, old_video, new_audio, new_video) = tokio::try_join!(
-        decode(&binary, old, true, true),
-        decode(&binary, old, true, false),
-        decode(&binary, new, false, true),
-        decode(&binary, new, false, false),
-    )?;
-    // 相关性分析只在本机 CPU 上做，放到阻塞线程池。
-    tokio::task::spawn_blocking(move || {
-        analyze(
-            &old_audio, &old_video, &new_audio, &new_video, old_ms, new_ms,
-        )
+    let sampled = super::sample::sample_windows(&binary, old, new, old_ms, new_ms).await?;
+    if crate::process::shutting_down() {
+        return Err(DetectError::Cancelled);
+    }
+    if sampled.old_window_uncertain {
+        return Ok(DetectOutcome::Insufficient);
+    }
+    // 相关性分析只在本机 CPU 上做，放到阻塞线程池；输入保持原始 Vec<u8>。
+    let (verdict, sampled) = tokio::task::spawn_blocking(move || {
+        let verdict = analyze_offline(
+            &sampled.old_audio,
+            &sampled.old_video,
+            &sampled.new_audio,
+            &sampled.new_video,
+            old_ms,
+            new_ms,
+        );
+        (verdict, sampled)
     })
     .await
-    .map_err(std::io::Error::other)
+    .map_err(|_| DetectError::Tool)?;
+    // 仅声音已唯一对齐而低分辨率画面近乎静止时提高分辨率。
+    let verdict = if matches!(verdict, WindowVerdict::Rejected("video-static")) {
+        static FINE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let _permit = FINE.acquire().await.map_err(|_| DetectError::Cancelled)?;
+        let (tail, head) = tokio::try_join!(
+            super::sample::fine(&binary, old, old_ms, true),
+            super::sample::fine(&binary, new, new_ms, false)
+        )?;
+        tokio::task::spawn_blocking(move || {
+            analyze_offline_with_fine(
+                &sampled.old_audio,
+                &sampled.old_video,
+                &sampled.new_audio,
+                &sampled.new_video,
+                &tail,
+                &head,
+                FineVideo::standard(),
+                old_ms,
+                new_ms,
+            )
+        })
+        .await
+        .map_err(|_| DetectError::Tool)?
+    } else {
+        verdict
+    };
+    let outcome = super::sample::classify_verdict(verdict);
+    let DetectOutcome::Confirmed { overlap_ms } = outcome else {
+        return Ok(outcome);
+    };
+    // PCM 和灰度帧都从本轨首样本开始。新片起点早到的单轨（包括 AAC 编码延迟）
+    // 不能当作两轨都有证据的时长。按实际偏移向上取整扣除，拒绝超出定位精度的错位。
+    let head = super::profile::probe(new).await.ok_or(DetectError::Tool)?;
+    let Some(offset) = head.av_offset_us else {
+        return Ok(DetectOutcome::Insufficient);
+    };
+    let lead = offset.unsigned_abs().div_ceil(1000);
+    if lead > (VIDEO_TIME_TOL_FRAMES * 100.) as u64 || overlap_ms - (lead as i64) < MIN_OVERLAP_MS {
+        return Ok(DetectOutcome::Insufficient);
+    }
+    Ok(DetectOutcome::Confirmed {
+        overlap_ms: overlap_ms - lead as i64,
+    })
 }
 
 /// 在线衔接使用的双轨短窗口比对。与 277 共用音频特征、锚点、连续对齐与画面复核，
@@ -152,82 +202,9 @@ fn precheck(old_ms: i64, new_ms: i64) -> bool {
     old_ms >= min_len && new_ms >= min_len
 }
 
-/// 组装一路有界解码命令：老段用 `-sseof -15` 定位到末尾，所有输出再限时 15 秒。
-fn decode_command(binary: &str, input: &Path, tail: bool, audio: bool) -> tokio::process::Command {
-    let mut cmd = process::background_async(binary);
-    cmd.arg("-hide_banner")
-        .arg("-nostdin")
-        .arg("-v")
-        .arg("error");
-    if tail {
-        // 输入选项：只从文件结尾前 15 秒开始，避免整片解码。
-        cmd.args(["-sseof", "-15"]);
-    }
-    cmd.args([
-        "-threads",
-        "2",
-        "-filter_threads",
-        "1",
-        "-protocol_whitelist",
-        "file",
-    ])
-    .arg("-i")
-    .arg(input)
-    .arg("-t")
-    .arg("15");
-    if audio {
-        cmd.args([
-            "-map",
-            "0:a:0",
-            "-vn",
-            "-sn",
-            "-dn",
-            "-ac",
-            "1",
-            "-ar",
-            "8000",
-            "-c:a",
-            "pcm_s16le",
-            "-f",
-            "s16le",
-            // 15s * 8000Hz * 2B = 240000B，留少量余量并封顶。
-            "-fs",
-            "260000",
-            "pipe:1",
-        ]);
-    } else {
-        cmd.args([
-            "-map",
-            "0:v:0",
-            "-an",
-            "-sn",
-            "-dn",
-            "-vf",
-            VIDEO_FILTER,
-            "-pix_fmt",
-            "gray",
-            "-f",
-            "rawvideo",
-            // 最多取 150 帧 * 576B，略留余量并封顶。
-            "-fs",
-            "100000",
-            "pipe:1",
-        ]);
-    }
-    cmd
-}
-
-async fn decode(binary: &str, input: &Path, tail: bool, audio: bool) -> std::io::Result<Vec<u8>> {
-    let mut cmd = decode_command(binary, input, tail, audio);
-    let output = process::media_probe(&mut cmd, DECODE_TIMEOUT).await?;
-    if !output.status.success() || !output.stderr.is_empty() {
-        return Err(std::io::Error::other("ffmpeg 读取音画样本失败"));
-    }
-    Ok(output.stdout)
-}
-
 // ================= 纯分析部分（可单测） =================
 
+#[cfg(test)]
 fn analyze(
     old_audio: &[u8],
     old_video: &[u8],
@@ -1138,6 +1115,72 @@ fn verify_video_detail(
         }
     }
     Ok(())
+}
+
+// ---------------- 301 §2.2 离线分析入口 ----------------
+
+mod offline;
+
+/// 精细二次验证首轮参数：160 × 90 灰度、10fps，与低清快检使用同一时间轴。
+pub(super) const FINE_VIDEO_WIDTH: usize = 160;
+pub(super) const FINE_VIDEO_HEIGHT: usize = 90;
+pub(super) const FINE_VIDEO_FILTER: &str = "fps=10,scale=160:90:force_original_aspect_ratio=decrease,pad=160:90:(ow-iw)/2:(oh-ih)/2:black,format=gray";
+
+/// 精细帧的时间位置。切片帧号 0 对应所属窗口时间轴上的 `*_start_ms`，
+/// 每帧间隔 `frame_ms`。主流程只解码候选区时用 offset 保留原始时间位置。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FineVideo {
+    pub width: usize,
+    pub height: usize,
+    pub frame_ms: i64,
+    pub old_start_ms: i64,
+    pub new_start_ms: i64,
+}
+
+impl FineVideo {
+    pub(super) const fn standard() -> Self {
+        Self {
+            width: FINE_VIDEO_WIDTH,
+            height: FINE_VIDEO_HEIGHT,
+            frame_ms: 100,
+            old_start_ms: 0,
+            new_start_ms: 0,
+        }
+    }
+}
+
+/// 离线低清快检与低动态精细回退（仅使用现有四路解码数据）。
+///
+/// 使用实际样本/帧时长和双轨最短可证明边界；不改变共用 `compare_windows`。
+pub(super) fn analyze_offline(
+    old_audio: &[u8],
+    old_video: &[u8],
+    new_audio: &[u8],
+    new_video: &[u8],
+    old_ms: i64,
+    new_ms: i64,
+) -> WindowVerdict {
+    offline::analyze(old_audio, old_video, new_audio, new_video, old_ms, new_ms)
+}
+
+/// 二次高精度帧验证入口。`old_fine`/`new_fine` 为 `FineVideo` 约定的
+/// 灰度 rawvideo（推荐 `FINE_VIDEO_FILTER` 160×90/10fps），由主流程按需取样。
+/// 低动态候选在低清路径无法确认时调用，参数与 `analyze_offline` 共用同一时间轴。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn analyze_offline_with_fine(
+    old_audio: &[u8],
+    old_video: &[u8],
+    new_audio: &[u8],
+    new_video: &[u8],
+    old_fine: &[u8],
+    new_fine: &[u8],
+    fine: FineVideo,
+    old_ms: i64,
+    new_ms: i64,
+) -> WindowVerdict {
+    offline::analyze_with_fine(
+        old_audio, old_video, new_audio, new_video, old_fine, new_fine, fine, old_ms, new_ms,
+    )
 }
 
 #[cfg(test)]

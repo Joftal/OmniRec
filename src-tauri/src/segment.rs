@@ -160,7 +160,7 @@ pub(super) fn flv_audio_timestamps() -> String {
     format!("setts=dts='DTS+{adjust}':pts='if(eq(PTS,NOPTS),PTS,PTS+{adjust})'")
 }
 
-async fn merge_parts(parts: &[PathBuf], output: &Path) -> Result<u64, String> {
+pub(crate) async fn merge_parts(parts: &[PathBuf], output: &Path) -> Result<u64, String> {
     if parts.is_empty() {
         return Err("没有分片".into());
     }

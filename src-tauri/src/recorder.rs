@@ -34,6 +34,7 @@ use crate::segment;
 
 mod acquisition;
 mod boundary;
+mod early_retry;
 mod handoff;
 mod live_alignment;
 mod restoration;
@@ -45,6 +46,7 @@ use acquisition::{acquire_media_once, acquire_scene_media_once};
 mod chat_clock;
 mod chat_gaps;
 mod chat_tracks;
+mod continuity_report;
 mod huya_retry;
 static MERGES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
@@ -57,6 +59,9 @@ mod scene_start;
 mod title_cleanup;
 mod title_review;
 pub(crate) use scene_start::{scene_keywords_active, title_allows_missing, SceneConfirmOutcome};
+mod source_compat;
+pub(crate) mod source_delivery;
+mod source_stage;
 mod splicing;
 mod timeline;
 
@@ -221,11 +226,13 @@ impl StreamProfile {
     }
 
     fn matches(&self, candidate: &StreamCandidate) -> bool {
-        (self.qn == 0 || candidate_qn(candidate) == self.qn)
-            && self
-                .codec
-                .is_none_or(|codec| candidate.codec == Some(codec))
-            && candidate.format == self.format
+        self.matches_parts(candidate_qn(candidate), candidate.codec, candidate.format)
+    }
+
+    fn matches_parts(&self, qn: u32, codec: Option<Codec>, format: StreamFormat) -> bool {
+        (self.qn == 0 || qn == self.qn)
+            && self.codec.is_none_or(|want| codec == Some(want))
+            && format == self.format
     }
 }
 
@@ -423,6 +430,9 @@ struct RespawnSpec {
     notice_kind: &'static str,
     fresh: bool,
     allow_reroute: bool,
+    /// 普通意外断流（非正常 EOF 复核、卡死、空试片、等待、升级或换场）才有资格
+    /// 使用首次提前重试；仍须在 respawn_inner 中逐项复核。
+    early_retry: bool,
 }
 
 impl RespawnSpec {
@@ -433,6 +443,16 @@ impl RespawnSpec {
             notice_kind: "quality_fallback",
             fresh,
             allow_reroute,
+            early_retry: false,
+        }
+    }
+
+    /// 普通意外断流确认同场后使用；保留原重建计数与退避，只允许满足条件的
+    /// 首次重建在 1 秒抢先尝试。
+    fn restart_ordinary(fresh: bool, allow_reroute: bool) -> Self {
+        Self {
+            early_retry: true,
+            ..Self::restart(fresh, allow_reroute)
         }
     }
 
@@ -443,6 +463,7 @@ impl RespawnSpec {
             notice_kind: "quality_fallback",
             fresh: true,
             allow_reroute,
+            early_retry: false,
         }
     }
 }
@@ -679,6 +700,7 @@ impl SegmentTrial {
             gap_open: false,
             wait: None,
             egress_key,
+            backup_summary: None,
         }
         .into_active();
         active.promotion_baseline_ms = options.promotion_baseline_ms;
@@ -949,6 +971,8 @@ struct MediaObservation {
     media_changed: bool,
     /// 本次有效写入提交了一次兼容续录/恢复候选（首次正式媒体接入）。
     formal_media: bool,
+    /// 本次有效写入确认了上次意外中断的实际接回。
+    report_recovery: Option<crate::db::recording_report::RecordingRecovery>,
 }
 
 /// 有效媒体 = FFmpeg 报告非零媒体进度 且 本次进程启动后分片确实增长。
@@ -1274,6 +1298,7 @@ fn observe_active_media(
             obs.respawn_commit = commit_pending_respawn(active);
             obs.formal_media = true;
         }
+        obs.report_recovery = continuity_report::take_media_recovery(active);
         obs.media_changed = active.recording.codec != before_codec
             || active.recording.source_format != before_format;
         if active.wait.take().is_some() {
@@ -1629,6 +1654,8 @@ impl RetryLimit {
 }
 
 struct Active {
+    delivery: source_delivery::Links,
+    continuity: continuity_report::ContinuityState,
     restore: restoration::Restoration,
     /// 主动接管前已缓存的进度，不能计入接管后的稳定观察。
     promotion_baseline_ms: i64,
@@ -1760,6 +1787,8 @@ struct Active {
     diagnostic_recorded: bool,
     /// 虎牙会话内的重试/选线短期状态（其他平台不参与，始终保持默认）。
     retry: huya_retry::SessionRetry,
+    /// 最近一次正式接管时保存的仅内存备线资格摘要（不含真实地址或凭据）。
+    backup_summary: Option<early_retry::BackupSummary>,
 }
 
 /// 新建会话/试启动成功时组装 Active 的参数集合，避免多处重复字段初始化。
@@ -1803,6 +1832,7 @@ struct ActiveAssemble {
     gap_open: bool,
     wait: Option<WaitWindow>,
     egress_key: u64,
+    backup_summary: Option<early_retry::BackupSummary>,
 }
 
 impl ActiveAssemble {
@@ -1811,7 +1841,11 @@ impl ActiveAssemble {
         let now = Instant::now();
         let mut timeline = self.timeline;
         timeline.set_session(&self.recording.session_id);
+        let continuity =
+            continuity_report::ContinuityState::for_session(&self.recording.session_id);
         let mut active = Active {
+            delivery: Default::default(),
+            continuity,
             restore: Default::default(),
             promotion_baseline_ms: 0,
             quality_ranks: self.quality_ranks,
@@ -1887,6 +1921,7 @@ impl ActiveAssemble {
             process_budget: None,
             diagnostic_recorded: false,
             retry: huya_retry::SessionRetry::new(self.egress_key),
+            backup_summary: self.backup_summary,
         };
         if active.process_media {
             restoration::on_media(&mut active, now);
@@ -2691,6 +2726,9 @@ pub struct Recorder {
     clock_anchor: Instant,
     /// Recorder 级虎牙普通重建滚动记录：按房间与同场开播时间跨 Active 共享上限。
     rolling_restarts: Mutex<huya_retry::RollingRestarts>,
+    /// 首次普通断流提前重试的分项内存计数：已有资格、重取后仍符合、实际提前、
+    /// 接回、拒绝与新分段，不落盘。
+    early_retry_metrics: early_retry::Metrics,
     /// 第 3 批换场待开录调度：每房至多一项请求，记录场次代次、标题补查与 5 秒补试状态。
     scene_starts: scene_start::SceneStarts,
     #[cfg(test)]
@@ -2749,6 +2787,7 @@ impl Recorder {
             thumbs: std::sync::RwLock::new(None),
             clock_anchor: Instant::now(),
             rolling_restarts: Mutex::new(huya_retry::RollingRestarts::default()),
+            early_retry_metrics: early_retry::Metrics::default(),
             scene_starts: scene_start::SceneStarts::default(),
             #[cfg(test)]
             title_fetch_override: Mutex::new(None),
@@ -4937,6 +4976,7 @@ impl Recorder {
                             gap_open: false,
                             wait: None,
                             egress_key,
+                            backup_summary: None,
                         }
                         .into_active();
                         self.inner
@@ -5100,6 +5140,7 @@ impl Recorder {
                         gap_open: false,
                         wait: None,
                         egress_key,
+                        backup_summary: None,
                     }
                     .into_active();
                     self.inner
@@ -5264,6 +5305,14 @@ impl Recorder {
                 gap_open: false,
                 wait: None,
                 egress_key,
+                backup_summary: Some(early_retry::capture_acquisition(
+                    &room.platform,
+                    &acquired,
+                    room.started_at,
+                    live_started_source,
+                    1,
+                    self.mono_now_ms(),
+                )),
             }
             .into_active();
             {
@@ -5285,6 +5334,7 @@ impl Recorder {
             }
             let requested_stop = slot.finish();
             drop(commit);
+            self.start_recording_report(Some(app), &session_id, &room.id);
             // 正式会话已挂入 active：撤销本场待启动请求与延迟补试；旧场/非本场开始
             // 不误清新场请求，手动开录成功则按既有规则撤销对应待启动。
             if let Some(context) = scene.as_ref() {
@@ -6264,17 +6314,18 @@ impl Recorder {
                     if active.wait.is_some() {
                         active.set_waiting_phase();
                     }
-                    obs.respawn_commit
+                    (obs.respawn_commit, obs.report_recovery)
                 }
                 None => {
                     if let Some(tracker) = active.boundary.as_mut() {
                         tracker.force_fallback();
                     }
-                    None
+                    (None, None)
                 }
             }
         };
-        self.apply_respawn_commit(app, room_id, commit);
+        self.apply_respawn_commit(app, room_id, commit.0);
+        self.persist_report_recovery(app, commit.1);
     }
 
     /// 进程退出/卡死后读取本次中转的结构化失败码，并记录最后一次有效进度与缺口。
@@ -6332,7 +6383,9 @@ impl Recorder {
         let has_commit = obs.respawn_commit.is_some();
         let media_changed = obs.media_changed;
         let wait_cleared = obs.wait_cleared;
+        let report_recovery = obs.report_recovery;
         self.apply_respawn_commit(app, room_id, obs.respawn_commit);
+        self.persist_report_recovery(app, report_recovery);
         if media_changed && !has_commit {
             if let Some(app) = app {
                 self.broadcast_room(app, room_id);
@@ -6823,6 +6876,13 @@ impl Recorder {
                 promotion_baseline_ms: 0,
             },
         );
+        let new_snapshot = continuity_report::SourceSnapshot::from_active(&entry);
+        let plain = self
+            .db
+            .get_room(room_id)
+            .ok()
+            .flatten()
+            .is_some_and(|room| source_compat::eligible(&crate::settings::load(&self.db), &room));
         let old = {
             let mut inner = self.inner.lock().expect("录制状态被污染");
             let Some(previous) = inner.get(room_id) else {
@@ -6855,11 +6915,22 @@ impl Recorder {
                 entry.stop_reason = Some(reason.clone());
                 entry.request_stop();
             }
+            entry.continuity.group_id = if previous.continuity.group_id.trim().is_empty() {
+                previous.recording.session_id.clone()
+            } else {
+                previous.continuity.group_id.clone()
+            };
             entry.restore = previous.restore.clone();
             let now = Instant::now();
             restoration::on_media(&mut entry, now);
             restoration::quick_formal_media(self, &mut entry, now);
-            inner.insert(room_id.to_string(), entry)
+            let mut previous = inner.insert(room_id.to_string(), entry);
+            if plain {
+                if let (Some(old), Some(new)) = (previous.as_mut(), inner.get_mut(room_id)) {
+                    source_delivery::link(old, new);
+                }
+            }
+            previous
         };
         if let Some(previous) = old.as_ref() {
             emit_quality_switch_notice(
@@ -6881,8 +6952,10 @@ impl Recorder {
             Some(&candidate_name),
         );
         if let Some(mut previous) = old {
+            self.record_recording_handoff(Some(app), &previous, &session_id, &new_snapshot);
             // 只有新段真的接管才登记相邻关系。缺少证据最多影响回放去重，不影响录像。
             if self.db.mark_handover(old_session_id, &session_id).is_err() {
+                previous.delivery.detach_next();
                 tracing::warn!("续录交接关系未能登记，保留两段原始内容");
                 let _ = self.db.auto_block(old_session_id);
             } else {
@@ -7135,6 +7208,7 @@ impl Recorder {
                         confirmed: false,
                     };
                 }
+                self.note_recording_interruption(Some(app), room_id);
                 let outcome = self
                     .respawn_inner(app, broker, room_id, RespawnSpec::resume(*reroute_left))
                     .await;
@@ -7428,6 +7502,7 @@ impl Recorder {
                 self.broadcast_room(app, room_id);
                 return WatchStep::Continue;
             }
+            self.note_recording_interruption(Some(app), room_id);
             let denied = self
                 .inner
                 .lock()
@@ -7462,6 +7537,7 @@ impl Recorder {
             {
                 *reroute_left = false;
                 self.clear_stream_interruption(room_id);
+                self.note_recording_interruption(Some(app), room_id);
                 tracing::info!(
                     room_id,
                     code = failure.unwrap_or(""),
@@ -7540,6 +7616,7 @@ impl Recorder {
                 "ffmpeg 退出后检测到录制目录不可用，按 disk_lost 收尾"
             );
             self.clear_stream_interruption(room_id);
+            self.note_recording_interruption(Some(app), room_id);
             self.mark_gap(room_id);
             let _ = self
                 .pending_scene_before_timeout(app, broker, room_id)
@@ -7574,6 +7651,7 @@ impl Recorder {
                 });
         if denied {
             self.clear_stream_interruption(room_id);
+            self.note_recording_interruption(Some(app), room_id);
             // 保留旧会话被拒绝的真实原因。新场仍受平台退避约束。
             let _ = self
                 .pending_scene_before_timeout(app, broker, room_id)
@@ -7593,6 +7671,7 @@ impl Recorder {
                     "有效媒体后录制被代理阻断，进入 5 分钟等待"
                 );
                 self.wait_after_disconnect(room_id, kind, failure.unwrap_or("proxy_unknown"));
+                self.note_recording_interruption(Some(app), room_id);
                 self.broadcast_room(app, room_id);
                 return WatchStep::Continue;
             }
@@ -7603,6 +7682,7 @@ impl Recorder {
         {
             *reroute_left = false;
             self.clear_stream_interruption(room_id);
+            self.note_recording_interruption(Some(app), room_id);
             tracing::info!(
                 room_id,
                 code = failure.unwrap_or(""),
@@ -7651,6 +7731,7 @@ impl Recorder {
                 active.retry_limit = Some(RetryLimit::Eof);
             }
             self.clear_stream_interruption(room_id);
+            self.note_recording_interruption(Some(app), room_id);
             tracing::warn!(retries, "多次复核仍未确认下播，按未确认结束收尾");
             return WatchStep::Finalize {
                 status,
@@ -7682,9 +7763,13 @@ impl Recorder {
                     tracing::info!(room_id, "平台仍显示在播，按断流续录");
                     self.settle_short_promotion(room_id);
                     self.note_line_exit(room_id);
-                    let outcome = self
-                        .respawn_inner(app, broker, room_id, RespawnSpec::restart(true, true))
-                        .await;
+                    self.note_recording_interruption(Some(app), room_id);
+                    let spec = if normal_eof {
+                        RespawnSpec::restart(true, true)
+                    } else {
+                        RespawnSpec::restart_ordinary(true, true)
+                    };
+                    let outcome = self.respawn_inner(app, broker, room_id, spec).await;
                     match self.apply_respawn(app, room_id, trial, outcome).await {
                         RespawnHandled::Resumed | RespawnHandled::Trial => {
                             // 仅正常 EOF（有真实新内容的非秒退、非纯重复）消耗 EOF 复核次数。
@@ -7752,9 +7837,13 @@ impl Recorder {
                     if settlement == OfflineSettlement::Growing {
                         tracing::info!(room_id, "平台报离线但录像仍在增长，不确认下播，按断流续录");
                         self.note_line_exit(room_id);
-                        let outcome = self
-                            .respawn_inner(app, broker, room_id, RespawnSpec::restart(true, true))
-                            .await;
+                        self.note_recording_interruption(Some(app), room_id);
+                        let spec = if normal_eof {
+                            RespawnSpec::restart(true, true)
+                        } else {
+                            RespawnSpec::restart_ordinary(true, true)
+                        };
+                        let outcome = self.respawn_inner(app, broker, room_id, spec).await;
                         match self.apply_respawn(app, room_id, trial, outcome).await {
                             RespawnHandled::Resumed | RespawnHandled::Trial => {
                                 if normal_eof {
@@ -7783,6 +7872,7 @@ impl Recorder {
                 }
                 SceneCheck::Unknown => {
                     self.clear_stream_interruption(room_id);
+                    self.note_recording_interruption(Some(app), room_id);
                     tracing::warn!(room_id, "平台状态未知，按未确认结束收尾");
                     return WatchStep::Finalize {
                         status,
@@ -7797,8 +7887,14 @@ impl Recorder {
                 return WatchStep::Continue;
             }
             self.note_line_exit(room_id);
+            self.note_recording_interruption(Some(app), room_id);
             let outcome = self
-                .respawn_inner(app, broker, room_id, RespawnSpec::restart(true, true))
+                .respawn_inner(
+                    app,
+                    broker,
+                    room_id,
+                    RespawnSpec::restart_ordinary(true, true),
+                )
                 .await;
             match self.apply_respawn(app, room_id, trial, outcome).await {
                 RespawnHandled::Resumed
@@ -8169,6 +8265,7 @@ impl Recorder {
         let obs = observe_active_media(active, &path, bytes, scan.part_or(active.first_part));
         let has_commit = obs.respawn_commit.is_some();
         let respawn_commit = obs.respawn_commit;
+        let report_recovery = obs.report_recovery;
         let wait_cleared = obs.wait_cleared;
         let media_changed = obs.media_changed;
         let duplicate_only = active_duplicate_only(active);
@@ -8197,6 +8294,7 @@ impl Recorder {
         let stalled = !grew && active.last_growth.elapsed() >= STALL_TIMEOUT;
         drop(inner);
         self.apply_respawn_commit(app, room_id, respawn_commit);
+        self.persist_report_recovery(app, report_recovery);
         if media_changed && !has_commit {
             if let Some(app) = app {
                 self.broadcast_room(app, room_id);
@@ -8338,6 +8436,109 @@ impl Recorder {
         false
     }
 
+    /// 当前 Active 仍与资格摘要对应的同一次正式接管，且没有进入新的等待/待提交变化。
+    fn early_respawn_selection_if_current(
+        &self,
+        room_id: &str,
+        session_id: &str,
+        snapshot: &early_retry::RespawnSnapshot,
+    ) -> Option<LineSelection> {
+        let inner = self.inner.lock().expect("录制状态被污染");
+        let active = inner.get(room_id)?;
+        if active.recording.session_id != session_id
+            || active.stop_reason.is_some()
+            || active.process_seq != snapshot.process_seq
+            || active.restarts != snapshot.restarts
+            || active.confirmed_media != snapshot.confirmed_media
+            || active.pending_respawn.is_some()
+            || active.pending_settings.is_some()
+            || active.pending_media.is_some()
+            || active.wait.is_some()
+            || active.platform != snapshot.platform
+            || active.qn != snapshot.qn
+            || active.codec != snapshot.codec
+            || active.format != snapshot.format
+            || active.live_started_at != snapshot.live_started_at
+            || active.live_started_source != snapshot.live_started_source
+        {
+            return None;
+        }
+        Some(LineSelection::snapshot(active, self.mono_now_ms()))
+    }
+
+    /// 在锁外按当前生效设置、线路记忆、出口/凭据与冷却复核提前重试资格。
+    fn qualify_early_respawn(
+        &self,
+        broker: &StreamBroker,
+        room_id: &str,
+        reference: &crate::platform::RoomRef,
+        room: &RoomRecord,
+        snapshot: &early_retry::RespawnSnapshot,
+        selection: &LineSelection,
+    ) -> Result<early_retry::QualifiedBackup, early_retry::Refusal> {
+        let (_, _, prefs, _, _) = self.effective_start_settings(room);
+        let summary = &snapshot.summary;
+        let route_ready = broker.early_refetch_ready(
+            reference,
+            room_id,
+            &summary.route,
+            summary.credential_generation,
+            summary.egress_key,
+            None,
+        );
+        let context = early_retry::QualifyContext {
+            now_ms: self.mono_now_ms(),
+            process_seq: snapshot.process_seq,
+            restarts: snapshot.restarts,
+            confirmed_media: snapshot.confirmed_media,
+            ordinary_disconnect: true,
+            pending_changes: snapshot.pending_changes || snapshot.wait,
+            platform: &snapshot.platform,
+            active_qn: snapshot.qn,
+            active_codec: snapshot.codec,
+            active_format: snapshot.format,
+            live_started_at: snapshot.live_started_at,
+            live_started_source: snapshot.live_started_source,
+            current_prefs: prefs,
+            current_preferred_line: room.record_line.as_deref(),
+            credential_generation: crate::credential::generation(&snapshot.platform),
+            route_ready,
+            selection,
+        };
+        let qualified = early_retry::qualify(summary, &context)?;
+        if !broker.early_refetch_ready(
+            reference,
+            room_id,
+            &summary.route,
+            summary.credential_generation,
+            summary.egress_key,
+            Some(&qualified.target),
+        ) {
+            return Err(early_retry::Refusal::RouteUnavailable);
+        }
+        Ok(qualified)
+    }
+
+    /// 首次提前重试被撤销或候选变更时，只等满原退避起点到 3 秒的剩余部分。
+    async fn sleep_original_backoff_remaining(
+        &self,
+        room_id: &str,
+        session_id: &str,
+        timing: early_retry::BackoffTiming,
+    ) -> bool {
+        let remaining = timing.remaining_ms(self.mono_now_ms());
+        if remaining <= 0 {
+            return false;
+        }
+        self.sleep_respawn_delay(room_id, session_id, Duration::from_millis(remaining as u64))
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn early_retry_metrics(&self) -> early_retry::MetricSnapshot {
+        self.early_retry_metrics.snapshot()
+    }
+
     /// 断流续录/恢复/升级共用的重启逻辑。
     ///
     /// 重新取流走 broker.media_plan（重连用 fresh）与 proxy::media::prepare；
@@ -8360,6 +8561,7 @@ impl Recorder {
         {
             return RespawnOutcome::Cancelled;
         }
+        let backoff_started_ms = self.mono_now_ms();
         // 取快照后立刻放锁：下面要 await 解析线路，持有 std::sync::Mutex 会卡死整个录制表。
         let (
             session_id,
@@ -8374,6 +8576,7 @@ impl Recorder {
             retained_from,
             delay,
             selection,
+            early_snapshot,
         ) = {
             let mut inner = self.inner.lock().expect("录制状态被污染");
             let Some(active) = inner.get_mut(room_id) else {
@@ -8397,6 +8600,10 @@ impl Recorder {
             // 主动升级必须按目标档位重新探测，不套用当前档位的同档选线偏好；等待试连与普通重建沿用短期线路记忆。
             let selection = (spec.budget != RespawnBudget::Upgrade)
                 .then(|| LineSelection::snapshot(active, now_ms));
+            let early_snapshot = spec
+                .early_retry
+                .then(|| early_retry::RespawnSnapshot::capture(active))
+                .flatten();
             (
                 active.recording.session_id.clone(),
                 PathBuf::from(&active.recording.file_path),
@@ -8415,6 +8622,7 @@ impl Recorder {
                     .unwrap_or(0),
                 delay,
                 selection,
+                early_snapshot,
             )
         };
         let room = match self.db.get_room(room_id) {
@@ -8426,16 +8634,68 @@ impl Recorder {
             }
         };
         let reference = crate::monitor::room_ref(&room);
+        let timing = delay.map(|delay| early_retry::BackoffTiming::new(delay, backoff_started_ms));
+        let mut early_active = false;
+        if let (Some(_), Some(snapshot), Some(selection_snapshot)) =
+            (timing, early_snapshot.as_ref(), selection.as_ref())
+        {
+            if snapshot.restarts == 0 && snapshot.confirmed_media {
+                match self.qualify_early_respawn(
+                    broker,
+                    room_id,
+                    &reference,
+                    &room,
+                    snapshot,
+                    selection_snapshot,
+                ) {
+                    Ok(qualified) => {
+                        self.early_retry_metrics.note_qualified();
+                        tracing::info!(
+                            room_id,
+                            backup_line = %qualified.identity.line_id,
+                            "首次普通断流具备提前重试资格"
+                        );
+                        early_active = true;
+                    }
+                    Err(reason) => {
+                        self.early_retry_metrics.note_rejected();
+                        tracing::debug!(
+                            room_id,
+                            reason = reason.code(),
+                            "首次普通断流不满足提前重试资格"
+                        );
+                    }
+                }
+            }
+        }
         // 给 CDN 一点时间回收上一条连接；等待/升级路径用 skip_delay 直接重连。
         // 四平台普通重建按已接管次数等待 3/6/12 秒，期间可被退出/停录/移除/换场打断。
+        // 只有合格摘要存在时首次提前到 1 秒；后续 6/12 秒始终按原时间表。
         if let Some(delay) = delay {
+            let wait_ms = if early_active {
+                timing
+                    .expect("提前重试必须有退避时间表")
+                    .early_wait_ms(self.mono_now_ms())
+            } else {
+                delay.as_millis().min(i64::MAX as u128) as i64
+            };
             tracing::info!(
                 platform,
                 restarts,
                 delay_ms = delay.as_millis() as u64,
+                wait_ms,
+                early_retry = early_active,
                 "普通重建前等待"
             );
-            if self.sleep_respawn_delay(room_id, &session_id, delay).await {
+            if wait_ms > 0
+                && self
+                    .sleep_respawn_delay(
+                        room_id,
+                        &session_id,
+                        Duration::from_millis(wait_ms as u64),
+                    )
+                    .await
+            {
                 tracing::info!(room_id, "退出/停录/移除或会话变化，打断续录等待");
                 return RespawnOutcome::Cancelled;
             }
@@ -8453,6 +8713,7 @@ impl Recorder {
         let mut recheck_address = confirmed && spec.budget == RespawnBudget::Restart;
         let mut fresh = spec.fresh;
         let mut remaining = None;
+        let mut early_ready = false;
         let acquired = loop {
             if self
                 .cancel_respawn_for_new_scene(app, broker, room_id)
@@ -8464,21 +8725,93 @@ impl Recorder {
                 return RespawnOutcome::Cancelled;
             };
             let (_, _, prefs, _, _) = self.effective_start_settings(&current);
-            let line = current.record_line;
-            match acquire_media_once_with_clock(
-                broker,
-                room_id,
-                &reference,
-                line.as_deref(),
-                prefs,
-                fresh,
-                remaining.take(),
-                selection.as_ref(),
-                Some(&**self),
-            )
-            .await
-            {
-                AcquireOutcome::Ready(a) => {
+            let line = current.record_line.clone();
+            let mut early_expected: Option<early_retry::BackupIdentity> = None;
+            if early_active {
+                let Some(snapshot) = early_snapshot.as_ref() else {
+                    return RespawnOutcome::Cancelled;
+                };
+                let Some(selection_now) =
+                    self.early_respawn_selection_if_current(room_id, &session_id, snapshot)
+                else {
+                    if self.respawn_abort_reason(room_id, &session_id).is_some() {
+                        return RespawnOutcome::Cancelled;
+                    }
+                    return RespawnOutcome::Cancelled;
+                };
+                match self.qualify_early_respawn(
+                    broker,
+                    room_id,
+                    &reference,
+                    &current,
+                    snapshot,
+                    &selection_now,
+                ) {
+                    Ok(qualified) => early_expected = Some(qualified.identity),
+                    Err(reason) => {
+                        if self.respawn_abort_reason(room_id, &session_id).is_some() {
+                            return RespawnOutcome::Cancelled;
+                        }
+                        early_active = false;
+                        self.early_retry_metrics.note_rejected();
+                        tracing::info!(
+                            room_id,
+                            reason = reason.code(),
+                            "提前重试资格在发起前失效，等待原退避剩余时间"
+                        );
+                        if let Some(timing) = timing {
+                            if self
+                                .sleep_original_backoff_remaining(room_id, &session_id, timing)
+                                .await
+                            {
+                                return RespawnOutcome::Cancelled;
+                            }
+                        }
+                        if self.respawn_abort_reason(room_id, &session_id).is_some() {
+                            return RespawnOutcome::Cancelled;
+                        }
+                        if self
+                            .cancel_respawn_for_new_scene(app, broker, room_id)
+                            .await
+                        {
+                            return RespawnOutcome::Cancelled;
+                        }
+                        continue;
+                    }
+                }
+            }
+            let early_used = early_expected.is_some();
+            let outcome: acquisition::RespawnAcquireOutcome =
+                if let Some(expected) = early_expected.as_ref() {
+                    acquisition::acquire_media_early_once_with_clock(
+                        broker,
+                        room_id,
+                        &reference,
+                        line.as_deref(),
+                        prefs,
+                        remaining.take(),
+                        selection.as_ref(),
+                        expected,
+                        Some(&**self),
+                    )
+                    .await
+                } else {
+                    acquire_media_once_with_clock(
+                        broker,
+                        room_id,
+                        &reference,
+                        line.as_deref(),
+                        prefs,
+                        fresh,
+                        remaining.take(),
+                        selection.as_ref(),
+                        Some(&**self),
+                    )
+                    .await
+                    .into()
+                };
+            match outcome {
+                acquisition::RespawnAcquireOutcome::Ready(a) => {
                     let Ok(Some(latest)) = self.db.get_room(room_id) else {
                         return RespawnOutcome::Cancelled;
                     };
@@ -8487,15 +8820,164 @@ impl Recorder {
                     {
                         remaining = Some((a.routed, a.candidates));
                         fresh = true;
+                        if early_used {
+                            early_active = false;
+                            self.early_retry_metrics.note_rejected();
+                            tracing::info!(
+                                room_id,
+                                "提前重试期间配置变化，撤销提前资格并等待原退避剩余时间"
+                            );
+                            if let Some(timing) = timing {
+                                if self
+                                    .sleep_original_backoff_remaining(room_id, &session_id, timing)
+                                    .await
+                                {
+                                    return RespawnOutcome::Cancelled;
+                                }
+                            }
+                            if self.respawn_abort_reason(room_id, &session_id).is_some() {
+                                return RespawnOutcome::Cancelled;
+                            }
+                            if let Some(err) = remaining.as_ref().and_then(|(routed, _)| {
+                                broker.request_backoff(&reference, &routed.route)
+                            }) {
+                                self.early_retry_metrics.note_rejected();
+                                tracing::warn!(
+                                    %err,
+                                    room_id,
+                                    "提前重试延后期间遇到新的请求冷却，按原错误结束本次续录"
+                                );
+                                return RespawnOutcome::Failed;
+                            }
+                            if self
+                                .cancel_respawn_for_new_scene(app, broker, room_id)
+                                .await
+                            {
+                                return RespawnOutcome::Cancelled;
+                            }
+                        }
                         continue;
+                    }
+                    if early_used {
+                        let recheck = match early_snapshot.as_ref().and_then(|snapshot| {
+                            self.early_respawn_selection_if_current(room_id, &session_id, snapshot)
+                                .map(|selection_now| (snapshot, selection_now))
+                        }) {
+                            Some((snapshot, selection_now)) => self.qualify_early_respawn(
+                                broker,
+                                room_id,
+                                &reference,
+                                &latest,
+                                snapshot,
+                                &selection_now,
+                            ),
+                            None => Err(early_retry::Refusal::StaleProcess),
+                        };
+                        match recheck {
+                            Ok(_) => {
+                                self.early_retry_metrics.note_reconfirmed();
+                                early_ready = true;
+                            }
+                            Err(reason) => {
+                                if self.respawn_abort_reason(room_id, &session_id).is_some() {
+                                    return RespawnOutcome::Cancelled;
+                                }
+                                early_active = false;
+                                self.early_retry_metrics.note_rejected();
+                                tracing::info!(
+                                    room_id,
+                                    reason = reason.code(),
+                                    "提前重试异步返回后资格失效，等待原退避剩余时间"
+                                );
+                                remaining = Some((a.routed, a.candidates));
+                                fresh = true;
+                                if let Some(timing) = timing {
+                                    if self
+                                        .sleep_original_backoff_remaining(
+                                            room_id,
+                                            &session_id,
+                                            timing,
+                                        )
+                                        .await
+                                    {
+                                        return RespawnOutcome::Cancelled;
+                                    }
+                                }
+                                if self.respawn_abort_reason(room_id, &session_id).is_some() {
+                                    return RespawnOutcome::Cancelled;
+                                }
+                                if let Some(err) = remaining.as_ref().and_then(|(routed, _)| {
+                                    broker.request_backoff(&reference, &routed.route)
+                                }) {
+                                    self.early_retry_metrics.note_rejected();
+                                    tracing::warn!(
+                                        %err,
+                                        room_id,
+                                        "提前重试延后期间遇到新的请求冷却，按原错误结束本次续录"
+                                    );
+                                    return RespawnOutcome::Failed;
+                                }
+                                if self
+                                    .cancel_respawn_for_new_scene(app, broker, room_id)
+                                    .await
+                                {
+                                    return RespawnOutcome::Cancelled;
+                                }
+                                continue;
+                            }
+                        }
                     }
                     break *a;
                 }
-                AcquireOutcome::Blocked {
+                acquisition::RespawnAcquireOutcome::Deferred(resume) => {
+                    let resume = *resume;
+                    early_active = false;
+                    early_ready = false;
+                    if early_used {
+                        self.early_retry_metrics.note_rejected();
+                    }
+                    tracing::info!(
+                        room_id,
+                        "提前重取后选线变化，等待原退避剩余时间并复用本轮计划与候选记录"
+                    );
+                    if let Some(timing) = timing {
+                        if self
+                            .sleep_original_backoff_remaining(room_id, &session_id, timing)
+                            .await
+                        {
+                            return RespawnOutcome::Cancelled;
+                        }
+                    }
+                    if self.respawn_abort_reason(room_id, &session_id).is_some() {
+                        return RespawnOutcome::Cancelled;
+                    }
+                    if let Some(err) = broker.request_backoff(&reference, &resume.routed.route) {
+                        self.early_retry_metrics.note_rejected();
+                        tracing::warn!(
+                            %err,
+                            room_id,
+                            "提前重取延后期间遇到新的请求冷却，按原错误结束本次续录"
+                        );
+                        return RespawnOutcome::Failed;
+                    }
+                    if self
+                        .cancel_respawn_for_new_scene(app, broker, room_id)
+                        .await
+                    {
+                        return RespawnOutcome::Cancelled;
+                    }
+                    remaining = Some((resume.routed, resume.candidates));
+                    fresh = true;
+                    continue;
+                }
+                acquisition::RespawnAcquireOutcome::Blocked {
                     kind,
                     code,
                     message,
                 } => {
+                    if early_used {
+                        self.early_retry_metrics.note_rejected();
+                    }
                     tracing::warn!(room_id, code, %message, "续录取流被代理阻断");
                     return if confirmed {
                         RespawnOutcome::Blocked { kind, code }
@@ -8503,17 +8985,20 @@ impl Recorder {
                         RespawnOutcome::Failed
                     };
                 }
-                AcquireOutcome::Transient { code, message } => {
+                acquisition::RespawnAcquireOutcome::Transient { code, message } => {
                     if reroute_left {
                         reroute_left = false;
                         fresh = true;
                         tracing::info!(room_id, code, "临时代理失败，重新取流安全换线一次");
                         continue;
                     }
+                    if early_used {
+                        self.early_retry_metrics.note_rejected();
+                    }
                     tracing::warn!(room_id, code, %message, "续录取流失败");
                     return RespawnOutcome::Failed;
                 }
-                AcquireOutcome::StreamNotReady { message } => {
+                acquisition::RespawnAcquireOutcome::StreamNotReady { message } => {
                     if recheck_address {
                         recheck_address = false;
                         tracing::info!(room_id, "续录地址暂未就绪，5 秒后复核同场并补查一次");
@@ -8538,10 +9023,16 @@ impl Recorder {
                             _ => {}
                         }
                     }
+                    if early_used {
+                        self.early_retry_metrics.note_rejected();
+                    }
                     tracing::warn!(room_id, %message, "续录时源站暂未生成播放地址");
                     return RespawnOutcome::Failed;
                 }
-                AcquireOutcome::Failed(err) => {
+                acquisition::RespawnAcquireOutcome::Failed(err) => {
+                    if early_used {
+                        self.early_retry_metrics.note_rejected();
+                    }
                     tracing::warn!(%err, room_id, "续录解析线路失败");
                     return RespawnOutcome::Failed;
                 }
@@ -8588,6 +9079,9 @@ impl Recorder {
                 .await
             {
                 return RespawnOutcome::Cancelled;
+            }
+            if early_ready {
+                self.early_retry_metrics.note_new_segment();
             }
             tracing::info!(
                 room_id,
@@ -8657,7 +9151,7 @@ impl Recorder {
         {
             return RespawnOutcome::Cancelled;
         }
-        match self
+        let installed_early = match self
             .replace_respawn_child(
                 room_id,
                 &session_id,
@@ -8685,6 +9179,7 @@ impl Recorder {
             .await
         {
             ReplaceOutcome::Installed => {
+                let installed_at_ms = self.mono_now_ms();
                 if let Some(a) = self
                     .inner
                     .lock()
@@ -8695,20 +9190,43 @@ impl Recorder {
                     // 已核对与前段兼容。前段编码仅能从落盘媒体确认时，也要记住本次实授编码。
                     a.codec = candidate.codec;
                     a.format = candidate.format;
+                    a.continuity.early_process = (early_ready
+                        && timing.is_some_and(|t| t.is_early(installed_at_ms)))
+                    .then_some(a.process_seq);
                     a.pending_media = Some((candidate.codec, candidate.format));
                     a.pending_settings = Some((
                         acquired.prefs,
-                        acquired.preferred_line,
+                        acquired.preferred_line.clone(),
                         acquired.routed.qualities.clone(),
                     ));
+                    // 最近一次正式接管刷新备线资格摘要；旧摘要立即作废，不用旧连接候选。
+                    a.backup_summary = Some(early_retry::capture_acquisition(
+                        &platform,
+                        &acquired,
+                        a.live_started_at,
+                        a.live_started_source,
+                        a.process_seq,
+                        installed_at_ms,
+                    ));
                 }
+                early_ready && timing.is_some_and(|timing| timing.is_early(installed_at_ms))
             }
             ReplaceOutcome::Cancelled => return RespawnOutcome::Cancelled,
             ReplaceOutcome::Failed => return RespawnOutcome::Failed,
+        };
+        if installed_early {
+            self.early_retry_metrics.note_early_launched();
         }
+        let stats = self.early_retry_metrics.snapshot();
         tracing::debug!(
             room_id,
             notice_kind = spec.notice_kind,
+            qualified = stats.qualified,
+            reconfirmed = stats.reconfirmed,
+            early_launched = stats.early_launched,
+            resumed = stats.resumed,
+            rejected = stats.rejected,
+            new_segment = stats.new_segment,
             "续录进程已接管，等待有效媒体后提交状态"
         );
         self.broadcast_room(app, room_id);
@@ -9863,6 +10381,7 @@ impl Recorder {
         } else {
             None
         };
+        let report_group_id = active.continuity.group_id.clone();
         let mut handoff = CaptureHandoff {
             active,
             stop_reason,
@@ -9879,6 +10398,9 @@ impl Recorder {
             .await
         {
             Ok(actual_closed_at) => {
+                if self.active(room_id).is_none() {
+                    self.finish_recording_report_capture(&report_group_id, actual_closed_at);
+                }
                 handoff.closed_at = actual_closed_at;
                 Ok(handoff)
             }
@@ -10087,6 +10609,62 @@ impl Recorder {
                     "弹幕写入或刷新失败 {errors} 次，已保留可读取的消息"
                 ));
             }
+        }
+        // 仅被动续录来源变化可延后发布。此时采集已关闭、弹幕已冻结，尚未生成正式文件。
+        if active.delivery.linked() {
+            let safe = final_status == "finished"
+                && archive_ready
+                && !recycle
+                && !post_cancelled()
+                && error.is_none()
+                && !overlap_suspected
+                && matches!(reason, "quality_upgrade" | "stopped" | "stream_ended");
+            if safe {
+                match source_delivery::deliver(
+                    &self.db,
+                    app,
+                    &mut active,
+                    closed_at,
+                    reason,
+                    &post_job,
+                )
+                .await
+                {
+                    Ok(true) => {
+                        drop(media);
+                        post_job.finish("done", None);
+                        self.broadcast_room_if_current(app, room_id, &active.recording.session_id);
+                        if self
+                            .db
+                            .get_session(&active.recording.session_id)
+                            .ok()
+                            .flatten()
+                            .is_none_or(|row| row.status != "finished")
+                        {
+                            return;
+                        }
+                        let thumbs = self.thumbs.read().expect("缩略图状态被污染").clone();
+                        crate::retention::enforce_with_thumbnails(
+                            &self.db,
+                            thumbs.as_ref().map(|t| t.dir()),
+                        );
+                        crate::retention::enforce_tasks(&self.db);
+                        crate::cross_clip::schedule(&self.db, Some(&active.recording.session_id));
+                        crate::commands::auto_merge::schedule(
+                            app,
+                            Some(active.recording.session_id.clone()),
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "共同保存中断，保留现场等待恢复");
+                        post_job.finish("failed", Some(&err.localized_message()));
+                        return;
+                    }
+                    Ok(false) => {}
+                }
+            }
+            active.delivery = Default::default();
         }
         // 未在截止前证明恢复的试启动原件单独保存，防止原片回退或重启恢复拼入迟到内容。
         let trial_error = if let Some(first) = active.waiting_trial {
@@ -11171,6 +11749,32 @@ impl Recorder {
                 (danmaku_path.clone(), danmaku_count)
             };
 
+        // 只在进度确有跳变时复核音视频包。断流等待时间不能作为缺失时长。
+        if history_ok && !active.timeline.progress_jumps().is_empty() {
+            if let (Some(receipt), Some(windows)) =
+                (manifest.clone(), self::clip_windows(&actual_durations))
+            {
+                let tl = active.timeline.clone();
+                if let Ok(gaps) =
+                    tokio::task::spawn_blocking(move || chat_gaps::find(&receipt, &tl, &windows))
+                        .await
+                {
+                    if let Err(err) = self
+                        .db
+                        .save_recording_gaps(&active.recording.session_id, &gaps)
+                    {
+                        tracing::warn!(%err,"录像缺口记录失败");
+                    } else {
+                        let group = if active.continuity.group_id.trim().is_empty() {
+                            active.recording.session_id.as_str()
+                        } else {
+                            active.continuity.group_id.as_str()
+                        };
+                        let _ = app.emit("recording://report-changed", group);
+                    }
+                }
+            }
+        }
         post_job.progress(90, "commit", Some("写入录像库"));
         // 有缺口：结束时刻保留实际墙钟、时长用实测或有效区间估算，绝不拿起点加片长倒推。
         let first_ended_at = if gap_windows.is_some() {
@@ -11613,6 +12217,7 @@ impl Recorder {
             return;
         }
         if history_ok {
+            let _ = app.emit("recording://report-changed", &active.continuity.group_id);
             crate::cross_clip::schedule(&self.db, Some(&active.recording.session_id));
             crate::commands::auto_merge::schedule(app, Some(active.recording.session_id.clone()));
         }
@@ -16774,6 +17379,8 @@ mod tests {
     ) -> Active {
         let now = Instant::now();
         Active {
+            delivery: Default::default(),
+            continuity: continuity_report::ContinuityState::for_session(session_id),
             restore: Default::default(),
             promotion_baseline_ms: 0,
             quality_ranks: vec![],
@@ -16882,6 +17489,7 @@ mod tests {
             process_budget: None,
             diagnostic_recorded: false,
             retry: huya_retry::SessionRetry::new(0),
+            backup_summary: None,
         }
     }
 

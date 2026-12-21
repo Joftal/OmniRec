@@ -2897,6 +2897,38 @@ pub async fn media_overlap(
 }
 
 #[tauri::command]
+pub async fn recording_reports(
+    state: State<'_, AppState>,
+    session_ids: Vec<String>,
+) -> Result<serde_json::Value, AppError> {
+    use std::collections::HashMap;
+    if session_ids.len() > 256 || session_ids.iter().any(|id| id.len() > 128) {
+        return Err(AppError::User("请分批查询录像详情".into()));
+    }
+    let keys = state
+        .db
+        .report_groups(&deduplicate_session_ids(session_ids))?;
+    let mut groups = HashMap::new();
+    let mut reports = serde_json::Map::new();
+    for (id, group) in keys {
+        let report = match groups.entry(group.clone()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let mut report = state.db.recording_report(&group)?;
+                if let Some(obj) = report.as_object_mut() {
+                    state.db.annotate_delivery(&group, obj)?;
+                }
+                entry.insert(report)
+            }
+        };
+        if !report.is_null() {
+            reports.insert(id, report.clone());
+        }
+    }
+    Ok(reports.into())
+}
+
+#[tauri::command]
 pub async fn media_clip_summary(
     state: State<'_, AppState>,
     group_id: String,

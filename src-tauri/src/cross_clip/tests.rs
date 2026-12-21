@@ -56,7 +56,7 @@ async fn different_encoders_require_unique_moving_audio_and_video() {
             first.clone()
         };
         let right = sample(dir, name, start, codec, kind);
-        let actual = detect::detect(
+        let actual = match detect::detect(
             &left,
             &right,
             10_000,
@@ -64,12 +64,79 @@ async fn different_encoders_require_unique_moving_audio_and_video() {
         )
         .await
         .unwrap()
-        .unwrap_or(0);
+        {
+            super::sample::DetectOutcome::Confirmed { overlap_ms } => overlap_ms,
+            _ => 0,
+        };
         if (actual - expected).abs() > 20 {
             failed.push((name, expected, actual))
         }
     }
     assert!(failed.is_empty(), "{failed:?}");
+}
+
+#[tokio::test]
+async fn summary_distinguishes_confirmed_insufficient_and_reliable_no_overlap() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let files = [dir.join("a.mp4"), dir.join("b.mp4"), dir.join("c.mp4")];
+    for file in &files {
+        std::fs::write(file, b"fixture").unwrap();
+    }
+    let (db, _rows) = grouped(dir, &files);
+    let v01 = pair_version(
+        "main",
+        "main",
+        &version(&files[0]).await.unwrap(),
+        &version(&files[1]).await.unwrap(),
+    );
+    let v12 = pair_version(
+        "main",
+        "main",
+        &version(&files[1]).await.unwrap(),
+        &version(&files[2]).await.unwrap(),
+    );
+    db.store_overlap(
+        "p0",
+        "p1",
+        &v01,
+        3000,
+        super::policy::OverlapReason::Confirmed,
+    )
+    .unwrap();
+    db.store_overlap(
+        "p1",
+        "p2",
+        &v12,
+        0,
+        super::policy::OverlapReason::Insufficient,
+    )
+    .unwrap();
+    let first = summary(&db, "p0").await.unwrap();
+    assert_eq!(
+        (
+            first.count,
+            first.checked,
+            first.confirmed,
+            first.overlap_ms,
+            first.insufficient,
+            first.no_overlap,
+            first.complete,
+        ),
+        (2, 2, 1, 3000, 1, 0, true)
+    );
+    db.store_overlap("p1", "p2", &v12, 0, super::policy::OverlapReason::NoOverlap)
+        .unwrap();
+    let second = summary(&db, "p0").await.unwrap();
+    assert_eq!(
+        (
+            second.confirmed,
+            second.insufficient,
+            second.no_overlap,
+            second.complete,
+        ),
+        (1, 0, 1, true)
+    );
 }
 
 fn grouped(dir: &Path, files: &[PathBuf]) -> (Db, Vec<RecordSession>) {
@@ -519,5 +586,67 @@ async fn automatic_lossless_merge_saves_one_copy_without_touching_originals() {
         files
             .each_ref()
             .map(|f| crate::fsutil::file_sha256(f).unwrap())
+    );
+}
+
+#[tokio::test]
+#[ignore = "uses ffmpeg and ffprobe"]
+async fn long_gop_ts_reads_the_original_tail_and_never_skips_new_frames() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("long.ts");
+    let second = tmp.path().join("new.ts");
+    for (file, start, duration) in [(&path, 0., 44.), (&second, 33.28, 20.)] {
+        let video = format!(
+            "testsrc2=s=320x180:r=25,trim=start={start}:duration={duration},setpts=PTS-STARTPTS"
+        );
+        let audio=format!("anoisesrc=r=48000:c=pink:seed=731,atrim=start={start}:duration={duration},asetpts=PTS-STARTPTS");
+        let result = Command::new(crate::ffmpeg::binary())
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &video,
+                "-f",
+                "lavfi",
+                "-i",
+                &audio,
+                "-c:v",
+                "libx264",
+                "-threads",
+                "2",
+                "-g",
+                "200",
+                "-keyint_min",
+                "200",
+                "-sc_threshold",
+                "0",
+                "-bf",
+                "2",
+                "-c:a",
+                "aac",
+                "-f",
+                "mpegts",
+            ])
+            .arg(file)
+            .status()
+            .unwrap();
+        assert!(result.success());
+    }
+    let old = profile::probe(&path).await.unwrap();
+    let new = profile::probe(&second).await.unwrap();
+    let outcome = detect::detect(&path, &second, old.duration_ms, new.duration_ms)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            DetectOutcome::Confirmed {
+                overlap_ms: 10_550..=10_720
+            }
+        ),
+        "{outcome:?}"
     );
 }

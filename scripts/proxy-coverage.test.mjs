@@ -116,7 +116,9 @@ test("观看/录制 FFmpeg：统一 MediaInput 参数并显式区分普通直连
   const localExceptions = new Set([splicePath, "src-tauri/src/local.rs", "src-tauri/src/post.rs", "src-tauri/src/postprocess.rs", "src-tauri/src/segment.rs", "src-tauri/src/thumbs.rs", "src-tauri/src/stream/demo.rs"]);
   // 277 的检测、规格探测、临时输出和接缝校验都只读取已登记的本地文件。
   for (const [subpath, count] of [
-    ["cross_clip/detect.rs", 1],
+    ["cross_clip/detect.rs", 0], // 只分派，全部子进程由 sample.rs 创建
+    ["cross_clip/sample.rs", 4],
+    ["recorder/source_compat.rs", 1],
     ["recorder/live_alignment.rs", 1],
     ["cross_clip/profile.rs", 1],
     ["postprocess/render_clips.rs", 3],
@@ -126,6 +128,7 @@ test("观看/录制 FFmpeg：统一 MediaInput 参数并显式区分普通直连
     assert.ok(src);
     assert.doesNotMatch(src, /https?:\/\/|StreamCandidate|MediaInput|"-http_proxy"/);
     assert.equal((src.match(/"-protocol_whitelist",\s*"file"/g) ?? []).length, count, path);
+    if (count === 0) assert.doesNotMatch(src, /background_async\s*\(|Command::new/, path);
     localExceptions.add(path);
   }
   const unified = new Set(["src-tauri/src/view.rs", "src-tauri/src/recorder.rs"]);

@@ -49,7 +49,8 @@ export function isAppNoticeAllowed(kind: string, settings: NoticePreferences): b
     kind === "ended" ||
     kind === "quality_fallback" ||
     kind === "quality_above" ||
-    kind === "quality_upgraded"
+    kind === "quality_upgraded" ||
+    kind === "quality_upgrade"
   ) {
     return settings.notifyEnabled;
   }
@@ -164,7 +165,9 @@ export function formatAppNotice(
                 ? "qualityAbove"
                 : notice.kind === "quality_upgraded"
                   ? "qualityUpgraded"
-                  : notice.kind;
+                  : notice.kind === "quality_upgrade"
+                    ? "qualityUpgradeLegacy"
+                    : notice.kind;
 
   const rawDetail = (notice.detail ?? "").trim();
   let detail = rawDetail;
@@ -190,7 +193,8 @@ export function formatAppNotice(
       ? "success"
       : notice.kind === "quality_fallback" ||
           notice.kind === "quality_above" ||
-          notice.kind === "quality_upgraded"
+          notice.kind === "quality_upgraded" ||
+          notice.kind === "quality_upgrade"
         ? "info"
         : notice.kind === "credential_expired"
           ? "warning"

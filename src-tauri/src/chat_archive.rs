@@ -134,12 +134,14 @@ pub(crate) fn write_map(
     crate::fsutil::persist_named_noclobber(tmp, &path).map_err(|e| e.error)?;
     Ok(())
 }
-pub(crate) fn register(db: &Db, id: &str, base: &Path) -> Result<(), AppError> {
+/// 读取指定基名的归档文件；未登记到数据库的临时归档也走同一套完整性校验。
+fn read_archive(base: &Path) -> Result<Option<(Archive, u64)>, AppError> {
     let map = base.with_extension("chat.map.json");
-    if !map.try_exists()? {
-        return Ok(());
-    }
-    let size = regular(&map)?;
+    let map_size = match fs::symlink_metadata(&map) {
+        Ok(_) => regular(&map)?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
     let value: serde_json::Value =
         serde_json::from_reader(BufReader::new(File::open(&map)?)).map_err(|_| damaged())?;
     let summary: Summary =
@@ -151,19 +153,34 @@ pub(crate) fn register(db: &Db, id: &str, base: &Path) -> Result<(), AppError> {
     let raw = raw_hash
         .as_ref()
         .map(|_| base.with_extension("chat.raw.jsonl"));
-    let seal = Seal {
-        summary: summary.clone(),
-        raw_hash: raw_hash.clone(),
-        map_hash: file_sha256(&map)?,
-    };
+    let map_hash = file_sha256(&map)?;
     let archive = Archive {
         map,
         raw,
         summary,
         raw_hash,
-        map_hash: seal.map_hash.clone(),
+        map_hash,
     };
     archive.verify()?;
+    Ok(Some((archive, map_size)))
+}
+
+/// 读取尚未登记数据库的临时归档（例如待交付暂存文件），并核实摘要与原件大小。
+pub(crate) fn read_unregistered(base: &Path) -> Result<Archive, AppError> {
+    read_archive(base)?
+        .map(|(archive, _)| archive)
+        .ok_or_else(damaged)
+}
+
+pub(crate) fn register(db: &Db, id: &str, base: &Path) -> Result<(), AppError> {
+    let Some((archive, map_size)) = read_archive(base)? else {
+        return Ok(());
+    };
+    let seal = Seal {
+        summary: archive.summary.clone(),
+        raw_hash: archive.raw_hash.clone(),
+        map_hash: archive.map_hash.clone(),
+    };
     if let Some(old) = db.chat_archive(id)? {
         let prev: Seal = serde_json::from_str(&old.summary).map_err(|_| damaged())?;
         if prev.map_hash != seal.map_hash {
@@ -176,7 +193,7 @@ pub(crate) fn register(db: &Db, id: &str, base: &Path) -> Result<(), AppError> {
             raw_path: archive.raw.map(|p| p.to_string_lossy().into_owned()),
             map_path: Some(archive.map.to_string_lossy().into_owned()),
             raw_size: seal.summary.bytes as i64,
-            map_size: size as i64,
+            map_size: map_size as i64,
             summary: serde_json::to_string(&seal).map_err(|_| damaged())?,
         },
     )
@@ -324,4 +341,25 @@ pub(crate) async fn media_export_raw_chat(
     })
     .await
     .map_err(|e| AppError::Internal(e.to_string()))?
+}
+
+impl Archive {
+    pub(crate) fn row_for(&self, base: &Path) -> Result<ArchiveRow, AppError> {
+        self.verify()?;
+        let seal = Seal {
+            summary: self.summary.clone(),
+            raw_hash: self.raw_hash.clone(),
+            map_hash: self.map_hash.clone(),
+        };
+        Ok(ArchiveRow {
+            raw_path: self
+                .raw
+                .as_ref()
+                .map(|_| base.with_extension("chat.raw.jsonl").display().to_string()),
+            map_path: Some(base.with_extension("chat.map.json").display().to_string()),
+            raw_size: self.summary.bytes as i64,
+            map_size: regular(&self.map)? as i64,
+            summary: serde_json::to_string(&seal).map_err(|_| damaged())?,
+        })
+    }
 }

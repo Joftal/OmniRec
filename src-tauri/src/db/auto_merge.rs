@@ -128,6 +128,111 @@ fn delete_group(conn: &Connection, group: &str) -> Result<(), AppError> {
     Ok(())
 }
 
+/// 原片原子交付后，把已被吸收的成员从自动合并链中移除并重排编号。
+///
+/// 代表段保留原位置，后续片段（如 A+B -> C 中的 C）接在代表段之后；旧预览凭据
+/// 与消息随成员变化失效，只剩单段时不再保留无意义的跨画质待办。
+pub(super) fn collapse_source_delivery_in(
+    conn: &Connection,
+    ids: &[String],
+    representative: &str,
+) -> Result<(), AppError> {
+    if ids.len() < 2 {
+        return Ok(());
+    }
+    let ids_json = serde_json::to_string(ids).map_err(|err| AppError::Internal(err.to_string()))?;
+    let groups: Vec<String> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT group_id FROM auto_merge_member
+                  WHERE session_id IN (SELECT value FROM json_each(?1))
+                  ORDER BY group_id",
+            )
+            .map_err(db_err)?;
+        let mapped = stmt
+            .query_map(params![ids_json], |row| row.get(0))
+            .map_err(db_err)?;
+        mapped.collect::<Result<Vec<_>, _>>().map_err(db_err)?
+    };
+    let absorbed: std::collections::HashSet<&str> =
+        ids.iter().skip(1).map(String::as_str).collect();
+    for group in groups {
+        let state: Option<String> = conn
+            .query_row(
+                "SELECT state FROM auto_merge WHERE group_id = ?1",
+                params![group],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        let Some(state) = state else {
+            continue;
+        };
+        let members = load_members(conn, &group)?;
+        let removed_at = members
+            .iter()
+            .position(|member| absorbed.contains(member.as_str()));
+        let mut retained: Vec<String> = members
+            .into_iter()
+            .filter(|member| !absorbed.contains(member.as_str()))
+            .collect();
+        if let Some(position) = removed_at {
+            if !retained.iter().any(|member| member == representative) {
+                let position = position.min(retained.len());
+                retained.insert(position, representative.to_string());
+            }
+        }
+        conn.execute(
+            "DELETE FROM auto_merge_member WHERE group_id = ?1",
+            params![group],
+        )
+        .map_err(db_err)?;
+        let now = now_ts();
+        if retained.len() < 2 {
+            conn.execute("DELETE FROM auto_merge WHERE group_id = ?1", params![group])
+                .map_err(db_err)?;
+            continue;
+        }
+        for (ordinal, member) in retained.iter().enumerate() {
+            let ordinal =
+                i64::try_from(ordinal).map_err(|_| AppError::Internal("自动合并链过长".into()))?;
+            conn.execute(
+                "INSERT INTO auto_merge_member (session_id, group_id, ordinal)
+                 VALUES (?1, ?2, ?3)",
+                params![member, group, ordinal],
+            )
+            .map_err(db_err)?;
+        }
+        match state.as_str() {
+            "waiting" => {
+                conn.execute(
+                    "UPDATE auto_merge SET token = NULL, message = NULL, updated_at = ?2
+                      WHERE group_id = ?1",
+                    params![group, now],
+                )
+                .map_err(db_err)?;
+            }
+            "confirm" | "running" => {
+                conn.execute(
+                    "UPDATE auto_merge
+                        SET state = 'waiting', token = NULL, message = NULL, updated_at = ?2
+                      WHERE group_id = ?1",
+                    params![group, now],
+                )
+                .map_err(db_err)?;
+            }
+            _ => {
+                conn.execute(
+                    "UPDATE auto_merge SET updated_at = ?2 WHERE group_id = ?1",
+                    params![group, now],
+                )
+                .map_err(db_err)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 struct ClipCheck {
     id: String,
     room_id: String,
@@ -171,6 +276,7 @@ fn load_group_clips(conn: &Connection, group: &str) -> Result<Vec<ClipCheck>, Ap
                      )) AS file_present
                FROM record_session s
               WHERE COALESCE(NULLIF(s.group_id, ''), s.id) = ?1
+                AND s.status <> 'absorbed'
               ORDER BY s.clip_index, s.started_at, s.id",
         )
         .map_err(db_err)?;

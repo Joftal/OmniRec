@@ -322,6 +322,7 @@ struct CommittedQualityHandoff {
     target_qn: u32,
     notify_live: bool,
     new_quality: String,
+    new_snapshot: continuity_report::SourceSnapshot,
 }
 
 fn trial_record_session(trial: &SegmentTrial, room_id: &str) -> RecordSession {
@@ -703,11 +704,17 @@ impl Recorder {
             let mut entry = (*trial).into_active(room_id, timeline, options);
             entry.recording.task_id = task_id;
             entry.recording.task_elapsed_base_ms = task_elapsed_base_ms;
+            entry.continuity.group_id = if previous.continuity.group_id.trim().is_empty() {
+                previous.recording.session_id.clone()
+            } else {
+                previous.continuity.group_id.clone()
+            };
             entry.restore = previous.restore.clone();
             entry.title_review = previous.title_review.clone();
             entry.title = previous.title.clone();
             entry.title_changes = previous.title_changes.clone();
             SegmentTrial::inherit_retry_counts(&mut entry, &previous);
+            let new_snapshot = continuity_report::SourceSnapshot::from_active(&entry);
             if let (Some(hub), Some(new_writer)) = (self.danmaku.as_ref(), entry.danmaku.as_ref()) {
                 // DB 已正式登记接管决定；与 fan_out 共用同一互斥边界一次性提交弹幕归属。
                 hub.handoff(room_id, new_writer, Some(chat_start_ms));
@@ -725,6 +732,7 @@ impl Recorder {
                 target_qn,
                 notify_live,
                 new_quality,
+                new_snapshot,
             }
         };
         Ok(committed)
@@ -794,6 +802,12 @@ impl Recorder {
                     Some(&committed.new_quality),
                 );
                 let previous_session = committed.previous.recording.session_id.clone();
+                self.record_recording_handoff(
+                    Some(app),
+                    &committed.previous,
+                    &new_session_id,
+                    &committed.new_snapshot,
+                );
                 self.note_auto_handoff(
                     &committed.previous,
                     &new_session_id,

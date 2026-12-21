@@ -1,5 +1,7 @@
-import { mergeNotice } from "./mergeNotice";
+import { mergeNotice, mergePreviewLines } from "./mergeNotice";
 import { resolveRetainNotice, type OverlapRetainNotice } from "./overlapNotice";
+import { RecordingReportNotice } from "../recording/RecordingReportNotice";
+import { useRecordingReports } from "../recording/useRecordingReports";
 import { layerHandlesKey } from "../../lib/keyboard";
 import { activateFocusTrap } from "../../lib/focusTrap";
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
@@ -360,7 +362,7 @@ function DedupHint({
     return <p className="text-meta leading-4 text-faint">{t("media.dedupNotWhole")}</p>;
   }
   if (summary.overlapMs <= 0) {
-    return <p className="text-meta leading-4 text-faint">{t("media.dedupNone")}</p>;
+    return <p className="text-meta leading-4 text-faint">{t(summary.insufficient > 0 ? "media.dedupNone" : "media.dedupClean")}</p>;
   }
   return (
     <div className="rounded-badge bg-raised/60 px-1.5 py-1 text-meta leading-4">
@@ -370,6 +372,7 @@ function DedupHint({
         })}
       </div>
       <div className="text-muted">
+        {summary.insufficient > 0 && <p>{t("media.dedupPartial", { n: summary.insufficient })}</p>}
         {t("media.dedupDetail", { n: summary.confirmed, seconds: formatSeconds(summary.overlapMs) })}
       </div>
     </div>
@@ -400,6 +403,9 @@ function MergeTranscodeDialog({
 }) {
   const { t } = useTranslation();
   const preview = pending?.preview;
+  const previewNotices = preview
+    ? mergePreviewLines(preview, (key, params) => (params ? t(key, params) : t(key)))
+    : [];
   const estimatedBytes = preview
     ? estimateTranscodeBytes(preview.width, preview.height, preview.durationMs)
     : 0;
@@ -457,9 +463,15 @@ function MergeTranscodeDialog({
               </p>
             ) : null}
             <p className="text-meta leading-4 text-faint">{t("media.mergeSpecNote")}</p>
-            {preview.retained > 0 && (
-              <p className="text-meta leading-4 text-muted">{t("media.mergeRetained", { n: preview.retained })}</p>
-            )}
+            {previewNotices.length > 0 ? (
+              <div className="space-y-0.5 text-meta leading-4 text-muted">
+                {previewNotices.map((line, index) => (
+                  <p key={index} className="break-words">
+                    {line}
+                  </p>
+                ))}
+              </div>
+            ) : null}
             {pending.failed ? (
               <InlineAlert tone="error">
                 {t("media.mergeFailed")} · {t("media.mergeUnchanged")}
@@ -1163,6 +1175,42 @@ export default function RoomRecordingsPage({
       } satisfies MediaGroup;
     });
   }, [items]);
+
+  // 只对当前可见的分组（以及剧院中打开的那一场）查询录制报告；一次批量请求，随报告事件刷新。
+  const reportGroupIds = useMemo(() => {
+    const ids = groups.map((group) => group.id);
+    if (playingGroupId && !ids.includes(playingGroupId)) ids.push(playingGroupId);
+    return ids;
+  }, [groups, playingGroupId]);
+  // 事件可能带组 ID 或会话 ID；属于某个可见分组片段时，刷新该分组的报告。
+  const resolveReportEventIds = useCallback(
+    (changedId: string) => {
+      const ids = [changedId];
+      const matched = groups.find((group) => group.clips.some((clip) => clip.id === changedId));
+      if (matched && !ids.includes(matched.id)) ids.push(matched.id);
+      if (
+        theaterGroup &&
+        theaterGroup.clips.some((clip) => clip.id === changedId) &&
+        !ids.includes(theaterGroup.id)
+      ) {
+        ids.push(theaterGroup.id);
+      }
+      return ids;
+    },
+    [groups, theaterGroup],
+  );
+  const recordingReportsByGroup = useRecordingReports(reportGroupIds, {
+    expandChangedIds: resolveReportEventIds,
+  });
+  const theaterReport = playingGroupId ? recordingReportsByGroup[playingGroupId] : undefined;
+  const theaterClipCount = Math.max(
+    playing?.item.clipCount ?? 1,
+    playingGroupId
+      ? (theaterGroup?.id === playingGroupId ? theaterGroup.clips.length : 0) ||
+          (groups.find((group) => group.id === playingGroupId)?.clips.length ?? 0)
+      : 0,
+    1,
+  );
 
   const playGroup = theaterGroup && theaterGroup.id === playingGroupId
     ? theaterGroup
@@ -2622,6 +2670,11 @@ export default function RoomRecordingsPage({
                     {group.clipCount > 1 && summaryState ? (
                       <DedupHint group={group} state={summaryState} missingClips={missingClips} />
                     ) : null}
+                    <RecordingReportNotice
+                      report={recordingReportsByGroup[group.id]}
+                      variant="light"
+                      className="mt-0.5"
+                    />
                     {group.clipCount > 1 ? (
                       <Button
                         size="sm"
@@ -2985,6 +3038,22 @@ export default function RoomRecordingsPage({
                         ) : null}
                       </dl>
                     </section>
+
+                    {theaterClipCount > 1 || theaterReport ? (
+                      <section className="border-b border-white/10 px-4 py-3.5">
+                        <h3 className="text-micro font-semibold uppercase tracking-[0.14em] text-white/35">
+                          {t("recordingReport.title")}
+                        </h3>
+                        <div className="mt-2">
+                          <RecordingReportNotice
+                            report={theaterReport}
+                            variant="dark"
+                            detail
+                            segments={theaterClipCount > 1 ? theaterClipCount : undefined}
+                          />
+                        </div>
+                      </section>
+                    ) : null}
 
                     <section className="border-b border-white/10 px-4 py-3.5">
                       <div className="flex items-baseline justify-between gap-2">

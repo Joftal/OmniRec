@@ -1,10 +1,14 @@
 //! 277 只分析已保存的相邻成片。检测不持有录制状态锁，也不改写原片时间轴。
 pub(crate) mod detect;
 mod plan;
-mod profile;
+pub(crate) mod policy;
+pub(crate) mod profile;
+pub(crate) mod sample;
 #[cfg(test)]
 mod tests;
-pub(crate) use plan::{prepare, Preview, Receipt};
+pub(crate) use plan::{merge_safe, prepare, Preview, Receipt};
+use policy::{OverlapReason, OverlapResult};
+use sample::{DetectError, DetectOutcome};
 
 use crate::{db::Db, error::AppError};
 use base64::Engine;
@@ -27,6 +31,10 @@ pub(crate) struct Summary {
     count: usize,
     checked: usize,
     confirmed: usize,
+    /// 匹配证据不足或局部无法确认而保留的交界数（不含已可靠确认无重合）。
+    insufficient: usize,
+    /// 取样和分析完成、本次未发现重合的交界数。
+    no_overlap: usize,
     complete: bool,
 }
 
@@ -88,6 +96,40 @@ struct Pair<'a> {
     left: &'a Path,
     right: &'a Path,
 }
+
+fn pair_version(left_role: &str, right_role: &str, left: &str, right: &str) -> String {
+    format!(
+        "{left_role}-{right_role}:{}#{left}:{right}",
+        policy::OVERLAP_GENERATION
+    )
+}
+
+fn detect_failure(err: DetectError) -> AppError {
+    let (zh, en) = match err {
+        DetectError::Cancelled => (
+            "合并检查已取消，原片已保留",
+            "Overlap check was cancelled. Originals kept.",
+        ),
+        DetectError::Tool => (
+            "无法启动媒体读取工具，未完成合并检查，原片已保留",
+            "Media tools are unavailable. Merge check did not complete. Originals kept.",
+        ),
+        DetectError::Timeout => (
+            "读取录像样本超时，未完成合并检查，原片已保留",
+            "Reading recording samples timed out. Merge check did not complete. Originals kept.",
+        ),
+        DetectError::Changed => (
+            "录像文件已缺失或发生变化，请重新检查合并",
+            "Recording files are missing or changed. Review the merge again.",
+        ),
+        DetectError::Corrupt => (
+            "录像尾部样本无法安全读取，未生成合并，原片已保留",
+            "Recording tail samples could not be read safely. Merge was not created. Originals kept.",
+        ),
+    };
+    AppError::User(crate::i18n::text(zh, en).into())
+}
+
 impl Pair<'_> {
     async fn key(&self) -> Result<String, AppError> {
         let role = |r: &RecordSession, p: &Path| {
@@ -97,23 +139,27 @@ impl Pair<'_> {
                 "source"
             }
         };
-        Ok(format!(
-            "{}-{}:v2#{}:{}",
+        Ok(pair_version(
             role(self.a, self.left),
             role(self.b, self.right),
-            version(self.left).await?,
-            version(self.right).await?
+            &version(self.left).await?,
+            &version(self.right).await?,
         ))
     }
-    async fn check(&self, db: &Db, analyze: bool) -> Result<Option<i64>, AppError> {
+    async fn check(&self, db: &Db, analyze: bool) -> Result<Option<OverlapResult>, AppError> {
         let old = &self.a.id;
         let new = &self.b.id;
         let left_guard = db.use_media(old)?;
         let right_guard = db.use_media(new)?;
         let key = self.key().await?;
         let get = || db.cached_overlap(old, new, &key);
-        if let Some(ms) = get()? {
-            return Ok(Some(ms));
+        let usable = |hit: OverlapResult| {
+            hit.reason != OverlapReason::Confirmed || (1..WINDOW_MS).contains(&hit.overlap_ms)
+        };
+        if let Some(hit) = get()? {
+            if usable(hit) {
+                return Ok(Some(hit));
+            }
         }
         // 下一段的点击只消费已有证据，不让用户等待分析。
         if !analyze || crate::process::shutting_down() {
@@ -127,38 +173,68 @@ impl Pair<'_> {
         if crate::process::shutting_down() {
             return Ok(None);
         }
+        let left = db.use_media(old)?;
+        let right = db.use_media(new)?;
+        if key != self.key().await? {
+            return Ok(None);
+        }
+        if let Some(hit) = get()? {
+            if usable(hit) {
+                return Ok(Some(hit));
+            }
+        }
+        // 探测和解码期间不持有媒体占用锁，完成后重新复核文件版本与身份。
+        drop((left, right));
+        let left_path = self.left.to_path_buf();
+        let right_path = self.right.to_path_buf();
+        let (a, b) = tokio::join!(profile::probe(&left_path), profile::probe(&right_path));
+        let (Some(a), Some(b)) = (a, b) else {
+            return Ok(None);
+        };
+        // 单轨无法佐证，不解码；保留该交界而不是写成已确认无重合。
+        let outcome = if a.audio_streams == 1
+            && b.audio_streams == 1
+            && a.video_streams == 1
+            && b.video_streams == 1
+        {
+            detect::detect(&left_path, &right_path, a.duration_ms, b.duration_ms).await
+        } else {
+            Ok(DetectOutcome::Insufficient)
+        };
+        let result = match outcome {
+            Ok(DetectOutcome::Confirmed { overlap_ms })
+                if (1..WINDOW_MS).contains(&overlap_ms)
+                    && overlap_ms < a.duration_ms
+                    && overlap_ms < b.duration_ms =>
+            {
+                OverlapResult {
+                    overlap_ms,
+                    reason: OverlapReason::Confirmed,
+                }
+            }
+            Ok(DetectOutcome::Confirmed { .. }) | Ok(DetectOutcome::Insufficient) => {
+                OverlapResult {
+                    overlap_ms: 0,
+                    reason: OverlapReason::Insufficient,
+                }
+            }
+            Ok(DetectOutcome::NoOverlap) => OverlapResult {
+                overlap_ms: 0,
+                reason: OverlapReason::NoOverlap,
+            },
+            Err(DetectError::Cancelled) => return Ok(None),
+            Err(err) => return Err(detect_failure(err)),
+        };
+        if crate::process::shutting_down() {
+            return Ok(None);
+        }
         let _left = db.use_media(old)?;
         let _right = db.use_media(new)?;
         if key != self.key().await? {
             return Ok(None);
         }
-        if let Some(ms) = get()? {
-            return Ok(Some(ms));
-        }
-        let Some(a) = profile::probe(self.left).await else {
-            return Ok(None);
-        };
-        let Some(b) = profile::probe(self.right).await else {
-            return Ok(None);
-        };
-        // 单轨无法佐证，不解码。工具暂不可用时不写零结果，允许后续重新检测。
-        let evidence = if a.audio_streams == 1
-            && b.audio_streams == 1
-            && a.video_streams == 1
-            && b.video_streams == 1
-        {
-            detect::detect(self.left, self.right, a.duration_ms, b.duration_ms).await?
-        } else {
-            None
-        };
-        let ms = evidence
-            .filter(|d| (1..WINDOW_MS).contains(d) && *d < a.duration_ms && *d < b.duration_ms)
-            .unwrap_or(0);
-        if crate::process::shutting_down() || key != self.key().await? {
-            return Ok(None);
-        }
-        db.store_overlap(old, new, &key, ms)?;
-        Ok(Some(ms))
+        db.store_overlap(old, new, &key, result.overlap_ms, result.reason)?;
+        Ok(Some(result))
     }
 }
 
@@ -202,6 +278,7 @@ async fn group_data(
         return Ok((info, vec![]));
     }
     let mut amounts = vec![0; rows.len().saturating_sub(1)];
+    let mut reasons: Vec<Option<OverlapReason>> = vec![None; rows.len().saturating_sub(1)];
     for (i, ab) in rows.windows(2).enumerate() {
         let (a, b) = (&ab[0], &ab[1]);
         if !pairs.iter().any(|(l, r)| l == &a.id && r == &b.id) {
@@ -219,15 +296,25 @@ async fn group_data(
         }
         .check(db, analyze)
         .await;
-        if let Ok(Some(ms)) = check {
+        if let Ok(Some(result)) = check {
             info.checked += 1;
-            amounts[i] = ms;
+            amounts[i] = result.overlap_ms;
+            reasons[i] = Some(result.reason);
         }
     }
     disjoint(
         &mut amounts,
         &rows.iter().map(|r| r.duration_ms).collect::<Vec<_>>(),
     );
+    for (i, reason) in reasons.iter().enumerate() {
+        match reason {
+            Some(OverlapReason::NoOverlap) => info.no_overlap += 1,
+            Some(OverlapReason::Insufficient) => info.insufficient += 1,
+            // 相邻两处重合合计覆盖中间段时双方都被撤回，按无法确认保留提示。
+            Some(OverlapReason::Confirmed) if amounts[i] == 0 => info.insufficient += 1,
+            _ => {}
+        }
+    }
     info.complete &= info.count == info.checked;
     info.overlap_ms = amounts.iter().sum();
     info.confirmed = amounts.iter().filter(|d| **d > 0).count();
@@ -280,7 +367,9 @@ pub(crate) async fn skip(
     .check(db, false)
     .await?;
     Ok(
-        if result == Some(*ms) && plan::skip_safe(db, &b, *ms).await {
+        if result.is_some_and(|r| r.reason == OverlapReason::Confirmed && r.overlap_ms == *ms)
+            && plan::skip_safe(db, &b, *ms).await
+        {
             *ms
         } else {
             0
@@ -318,6 +407,20 @@ mod range_tests {
         let mut d = [1500, 2000, 3000, 1200];
         disjoint(&mut d, &[9000, 3000, 5000, 9000, 9000]);
         assert_eq!(d, [0, 0, 0, 1200]);
+    }
+
+    #[test]
+    fn cache_key_uses_current_generation() {
+        let key = pair_version("main", "main", "left-hash", "right-hash");
+        assert_eq!(
+            key,
+            format!(
+                "main-main:{}#left-hash:right-hash",
+                policy::OVERLAP_GENERATION
+            )
+        );
+        assert!(!key.contains(":v2#"));
+        assert!(policy::is_current_generation(&key));
     }
 }
 

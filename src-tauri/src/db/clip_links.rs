@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::{db_err, now_ts, Db};
+use crate::cross_clip::policy::{self, OverlapReason, OverlapResult};
 use crate::error::AppError;
 
 const SCHEMA: &str = "
@@ -35,11 +36,13 @@ CREATE TABLE IF NOT EXISTS clip_check (
 );
 
 -- 检测结论缓存：同一对相邻片段、同一完整输入版本（媒体角色 + 文件签名）只留一条。
+-- reason 可空仅用于兼容旧库；旧行无原因按旧版本处理，不复用也不删除。
 CREATE TABLE IF NOT EXISTS clip_overlap (
     old_id TEXT NOT NULL REFERENCES record_session(id) ON DELETE CASCADE,
     new_id TEXT NOT NULL REFERENCES record_session(id) ON DELETE CASCADE,
     version TEXT NOT NULL CHECK (version <> ''),
     overlap_ms INTEGER NOT NULL CHECK (overlap_ms >= 0),
+    reason TEXT,
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (old_id, new_id, version)
 );
@@ -91,7 +94,21 @@ struct LinkRow {
 impl Db {
     /// 建表并加外键；可重复调用，由迁移完成后执行。
     pub(crate) fn init_clip_links(&self) -> Result<(), AppError> {
-        self.lock().execute_batch(SCHEMA).map_err(db_err)
+        let guard = self.lock();
+        guard.execute_batch(SCHEMA).map_err(db_err)?;
+        let has_reason: i64 = guard
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('clip_overlap') WHERE name = 'reason'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(db_err)?;
+        if has_reason == 0 {
+            guard
+                .execute("ALTER TABLE clip_overlap ADD COLUMN reason TEXT", [])
+                .map_err(db_err)?;
+        }
+        Ok(())
     }
 
     /// 成功交接时登记旧、新根会话；试录失败或仅写临时分组时不会走到这里。
@@ -172,8 +189,8 @@ impl Db {
             let should_mark = match pending {
                 None => true,
                 Some(1) => false,
-                // 已完成的旧分组若出现新交界或缺少同一版本结论，重新登记为待检测。
-                Some(_) => !covered_by_any_version(&tx, &pairs)?,
+                // 旧版完成标志不能拦住本代按需重查；缺当前代次/原因结论就重新登记。
+                Some(_) => !covered_by_current_generation(&tx, &pairs)?,
             };
             if should_mark {
                 set_pending(&tx, group, true, now_ts())?;
@@ -211,13 +228,13 @@ impl Db {
         Ok(out)
     }
 
-    /// 按精确输入版本读取重合结论；0 表示已检测的未知/无重合，同样算命中。
+    /// 按精确输入版本读取当前代次的重合结论；无原因字段的旧行按旧版本处理。
     pub(crate) fn cached_overlap(
         &self,
         old: &str,
         new: &str,
         version: &str,
-    ) -> Result<Option<i64>, AppError> {
+    ) -> Result<Option<OverlapResult>, AppError> {
         if version.is_empty() {
             return Ok(None);
         }
@@ -234,36 +251,46 @@ impl Db {
         {
             return Ok(None);
         }
-        let hit: Option<i64> = tx
+        let row: Option<(i64, Option<String>)> = tx
             .query_row(
-                "SELECT overlap_ms FROM clip_overlap
+                "SELECT overlap_ms, reason FROM clip_overlap
                   WHERE old_id = ?1 AND new_id = ?2 AND version = ?3",
                 params![old, new, version],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(db_err)?;
+        let hit = row.and_then(|(overlap_ms, reason)| {
+            let reason = reason.as_deref().and_then(OverlapReason::parse)?;
+            reason
+                .consistent_with(overlap_ms)
+                .then_some(OverlapResult { overlap_ms, reason })
+        });
         if hit.is_none() {
-            // 已核对是有效交界但该版本尚无结论：检测已触发且未完成，登记待恢复。
+            // 无结论或只有旧版/无原因行：视为已触发但未完成，登记待恢复/按需重算。
             set_pending(&tx, &group, true, now_ts())?;
         }
         tx.commit().map_err(db_err)?;
         Ok(hit)
     }
 
-    /// 仅当该对仍是当前有效交界时写入结论；版本由调用方包含媒体角色与文件签名。
+    /// 仅当该对仍是当前有效交界时写入结论；版本由调用方包含角色、代次与文件签名。
     pub(crate) fn store_overlap(
         &self,
         old: &str,
         new: &str,
         version: &str,
         ms: i64,
+        reason: OverlapReason,
     ) -> Result<(), AppError> {
         if version.trim().is_empty() {
             return Err(AppError::User("重合检测版本不能为空".into()));
         }
         if ms < 0 {
             return Err(AppError::User("重合时长不能为负".into()));
+        }
+        if !reason.consistent_with(ms) {
+            return Err(AppError::User("重合结论与原因不一致".into()));
         }
         let mut guard = self.lock();
         let tx = guard.transaction().map_err(db_err)?;
@@ -280,11 +307,13 @@ impl Db {
         }
         let now = now_ts();
         tx.execute(
-            "INSERT INTO clip_overlap (old_id, new_id, version, overlap_ms, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO clip_overlap (old_id, new_id, version, overlap_ms, reason, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(old_id, new_id, version) DO UPDATE SET
-                overlap_ms = excluded.overlap_ms, updated_at = excluded.updated_at",
-            params![old, new, version, ms, now],
+                overlap_ms = excluded.overlap_ms,
+                reason = excluded.reason,
+                updated_at = excluded.updated_at",
+            params![old, new, version, ms, reason.as_str(), now],
         )
         .map_err(db_err)?;
         // 同组所有当前有效交界都具备该版本结论才算检测完成。
@@ -558,12 +587,21 @@ fn all_pairs_have_version(
     if pairs.is_empty() {
         return Ok(false);
     }
+    let base = version.split('#').next().unwrap_or_default();
+    if base.is_empty() {
+        return Ok(false);
+    }
     for (old, new) in pairs {
         let exists: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM clip_overlap
-                  WHERE old_id = ?1 AND new_id = ?2 AND (version=?3 OR instr(version,?3 || '#')=1))",
-                params![old, new, version.split('#').next().unwrap_or_default()],
+                  WHERE old_id = ?1 AND new_id = ?2
+                    AND (
+                        (reason = 'confirmed' AND overlap_ms > 0)
+                        OR (reason IN ('no_overlap', 'insufficient') AND overlap_ms = 0)
+                    )
+                    AND (version = ?3 OR instr(version, ?3 || '#') = 1))",
+                params![old, new, base],
                 |row| row.get(0),
             )
             .map_err(db_err)?;
@@ -574,13 +612,24 @@ fn all_pairs_have_version(
     Ok(true)
 }
 
-fn covered_by_any_version(conn: &Connection, pairs: &[(String, String)]) -> Result<bool, AppError> {
+/// 只有当前算法代次、带原因字段且覆盖全部当前交界的结论才算完成。
+fn covered_by_current_generation(
+    conn: &Connection,
+    pairs: &[(String, String)],
+) -> Result<bool, AppError> {
     let Some((first_old, first_new)) = pairs.first() else {
         return Ok(false);
     };
     let versions: Vec<String> = {
         let mut stmt = conn
-            .prepare("SELECT version FROM clip_overlap WHERE old_id = ?1 AND new_id = ?2")
+            .prepare(
+                "SELECT DISTINCT version FROM clip_overlap
+                  WHERE old_id = ?1 AND new_id = ?2
+                    AND (
+                        (reason = 'confirmed' AND overlap_ms > 0)
+                        OR (reason IN ('no_overlap', 'insufficient') AND overlap_ms = 0)
+                    )",
+            )
             .map_err(db_err)?;
         let rows = stmt
             .query_map(params![first_old, first_new], |row| row.get(0))
@@ -588,6 +637,9 @@ fn covered_by_any_version(conn: &Connection, pairs: &[(String, String)]) -> Resu
         rows.collect::<Result<_, _>>().map_err(db_err)?
     };
     for version in versions {
+        if !policy::is_current_generation(&version) {
+            continue;
+        }
         if all_pairs_have_version(conn, pairs, &version)? {
             return Ok(true);
         }
@@ -643,6 +695,10 @@ mod tests {
         )
         .unwrap();
         (db, dir)
+    }
+
+    fn ver(base: &str) -> String {
+        format!("{base}:{}", policy::OVERLAP_GENERATION)
     }
 
     fn seed(db: &Db, s: Seed<'_>) {
@@ -747,13 +803,21 @@ mod tests {
         );
 
         // 正常分割 a-root→a-tail 不在可分析对里，也不能写缓存。
-        assert!(db.store_overlap("a-root", "a-tail", "main:v1", 10).is_err());
         assert!(db
-            .cached_overlap("a-root", "a-tail", "main:v1")
+            .store_overlap(
+                "a-root",
+                "a-tail",
+                &ver("main"),
+                10,
+                OverlapReason::Confirmed
+            )
+            .is_err());
+        assert!(db
+            .cached_overlap("a-root", "a-tail", &ver("main"))
             .unwrap()
             .is_none());
         assert_eq!(
-            db.cached_overlap("a-tail", "b-root", "main:v1").unwrap(),
+            db.cached_overlap("a-tail", "b-root", &ver("main")).unwrap(),
             None
         );
         assert_eq!(
@@ -761,39 +825,87 @@ mod tests {
             vec!["a-root".to_string()]
         );
 
-        db.store_overlap("a-tail", "b-root", "main:v1", 4530)
+        db.store_overlap(
+            "a-tail",
+            "b-root",
+            &ver("main"),
+            4530,
+            OverlapReason::Confirmed,
+        )
+        .unwrap();
+        let hit = db
+            .cached_overlap("a-tail", "b-root", &ver("main"))
+            .unwrap()
             .unwrap();
-        assert_eq!(
-            db.cached_overlap("a-tail", "b-root", "main:v1").unwrap(),
-            Some(4530)
-        );
+        assert_eq!(hit.overlap_ms, 4530);
+        assert_eq!(hit.reason, OverlapReason::Confirmed);
         assert!(db.pending_clip_groups().unwrap().is_empty());
         // 重复绑定同一尾片段是幂等的，不会把已完成的检测重新标成待处理。
         db.bind_tail("a-root", "a-tail").unwrap();
         assert!(db.pending_clip_groups().unwrap().is_empty());
 
-        // 新输入版本（换了媒体角色/签名）未命中即视为触发新检测；0 表示未知，同样缓存。
+        // 新输入版本（换了媒体角色/签名）未命中即视为触发新检测；明确原因后同样缓存。
         assert_eq!(
-            db.cached_overlap("a-tail", "b-root", "source:v2").unwrap(),
+            db.cached_overlap("a-tail", "b-root", &ver("source"))
+                .unwrap(),
             None
         );
         assert_eq!(
             db.pending_clip_groups().unwrap(),
             vec!["a-root".to_string()]
         );
-        db.store_overlap("a-tail", "b-root", "source:v2", 0)
+        db.store_overlap(
+            "a-tail",
+            "b-root",
+            &ver("source"),
+            0,
+            OverlapReason::NoOverlap,
+        )
+        .unwrap();
+        let no_overlap = db
+            .cached_overlap("a-tail", "b-root", &ver("source"))
+            .unwrap()
             .unwrap();
+        assert_eq!(no_overlap.overlap_ms, 0);
+        assert_eq!(no_overlap.reason, OverlapReason::NoOverlap);
         assert_eq!(
-            db.cached_overlap("a-tail", "b-root", "source:v2").unwrap(),
-            Some(0)
-        );
-        assert_eq!(
-            db.cached_overlap("a-tail", "b-root", "main:v1").unwrap(),
-            Some(4530)
+            db.cached_overlap("a-tail", "b-root", &ver("main"))
+                .unwrap()
+                .unwrap()
+                .overlap_ms,
+            4530
         );
         assert!(db.pending_clip_groups().unwrap().is_empty());
-        assert!(db.store_overlap("a-tail", "b-root", "main:v3", -1).is_err());
-        assert!(db.store_overlap("a-tail", "b-root", " ", 1).is_err());
+        assert!(db
+            .store_overlap(
+                "a-tail",
+                "b-root",
+                &ver("main"),
+                -1,
+                OverlapReason::Confirmed
+            )
+            .is_err());
+        assert!(db
+            .store_overlap("a-tail", "b-root", " ", 1, OverlapReason::Confirmed)
+            .is_err());
+        assert!(db
+            .store_overlap(
+                "a-tail",
+                "b-root",
+                &ver("main"),
+                100,
+                OverlapReason::NoOverlap
+            )
+            .is_err());
+        assert!(db
+            .store_overlap(
+                "a-tail",
+                "b-root",
+                &ver("main"),
+                0,
+                OverlapReason::Confirmed
+            )
+            .is_err());
 
         // 原有录制记录保持原样。
         let (reason, split): (Option<String>, Option<String>) = db
@@ -1040,8 +1152,10 @@ mod tests {
             db.pending_clip_groups().unwrap(),
             vec!["l1".to_string(), "sp".to_string()]
         );
-        db.store_overlap("l1", "l2", "main:v1", 0).unwrap();
-        db.store_overlap("s2", "s3", "main:v1", 1810).unwrap();
+        db.store_overlap("l1", "l2", &ver("main"), 0, OverlapReason::Insufficient)
+            .unwrap();
+        db.store_overlap("s2", "s3", &ver("main"), 1810, OverlapReason::Confirmed)
+            .unwrap();
         assert!(db.pending_clip_groups().unwrap().is_empty());
     }
 
@@ -1128,9 +1242,11 @@ mod tests {
             .unwrap();
         assert_eq!(links, 0);
         assert!(db.pending_clip_groups().unwrap().is_empty());
-        assert!(db.store_overlap("new", "new-b", "main:v1", 10).is_err());
         assert!(db
-            .cached_overlap("new", "new-b", "main:v1")
+            .store_overlap("new", "new-b", &ver("main"), 10, OverlapReason::Confirmed)
+            .is_err());
+        assert!(db
+            .cached_overlap("new", "new-b", &ver("main"))
             .unwrap()
             .is_none());
     }
@@ -1196,23 +1312,35 @@ mod tests {
             ]
         );
         assert_eq!(db.pending_clip_groups().unwrap(), vec!["m".to_string()]);
-        db.store_overlap("m-a2", "m-b", "main:v1", 1000).unwrap();
+        let v1 = ver("main");
+        db.store_overlap("m-a2", "m-b", &v1, 1000, OverlapReason::Confirmed)
+            .unwrap();
         assert_eq!(db.pending_clip_groups().unwrap(), vec!["m".to_string()]);
-        db.store_overlap("m-b2", "m-c", "main:v2", 2000).unwrap();
+        db.store_overlap("m-b2", "m-c", "main:v2", 2000, OverlapReason::Confirmed)
+            .unwrap();
         assert_eq!(
             db.pending_clip_groups().unwrap(),
             vec!["m".to_string()],
             "两对结论版本不一致时检测仍视为未完成"
         );
-        db.store_overlap("m-b2", "m-c", "main:v1", 2000).unwrap();
+        db.store_overlap("m-b2", "m-c", &v1, 2000, OverlapReason::Confirmed)
+            .unwrap();
         assert!(db.pending_clip_groups().unwrap().is_empty());
         assert_eq!(
-            db.cached_overlap("m-a2", "m-b", "main:v1").unwrap(),
-            Some(1000)
+            db.cached_overlap("m-a2", "m-b", &v1).unwrap().unwrap(),
+            OverlapResult {
+                overlap_ms: 1000,
+                reason: OverlapReason::Confirmed,
+            }
         );
         assert_eq!(
-            db.cached_overlap("m-b2", "m-c", "main:v2").unwrap(),
-            Some(2000)
+            db.cached_overlap("m-b2", "m-c", "main:v2")
+                .unwrap()
+                .unwrap(),
+            OverlapResult {
+                overlap_ms: 2000,
+                reason: OverlapReason::Confirmed,
+            }
         );
         // 已完成且结论齐全时再次查询交界，不会重新进入待恢复列表。
         assert_eq!(db.clip_pairs("m").unwrap(), pairs);
@@ -1242,12 +1370,132 @@ mod tests {
         }
         assert_eq!(db.clip_pairs("a").unwrap().len(), 6);
         for (i, pair) in ids.windows(2).enumerate() {
-            db.store_overlap(pair[0], pair[1], &format!("main:v1#{i}"), 1000)
+            let version = format!("{}#{i}", ver("main"));
+            db.store_overlap(pair[0], pair[1], &version, 1000, OverlapReason::Confirmed)
                 .unwrap();
             assert_eq!(db.pending_clip_groups().unwrap().is_empty(), i == 5);
         }
         assert_eq!(db.clip_pairs("a").unwrap().len(), 6);
         assert!(db.pending_clip_groups().unwrap().is_empty());
-        assert_eq!(db.cached_overlap("b", "c", "main:v1#2").unwrap(), None);
+        assert_eq!(
+            db.cached_overlap("b", "c", &format!("{}#1", ver("main")))
+                .unwrap()
+                .unwrap()
+                .overlap_ms,
+            1000
+        );
+        assert!(db.cached_overlap("b", "c", "main:v1#1").unwrap().is_none());
+    }
+
+    #[test]
+    fn old_generation_and_unreasoned_rows_are_history_not_current_results() {
+        let (db, _dir) = test_db();
+        seed(
+            &db,
+            finished("l1", None, 0, RM1, Some("quality_upgrade"), None),
+        );
+        seed(
+            &db,
+            finished("l2", Some("l1"), 1, RM1, None, Some("quality_upgrade")),
+        );
+        db.exec_batch_for_test(
+            "INSERT INTO clip_check (group_id, pending, updated_at) VALUES ('l1', 0, 1);
+             INSERT INTO clip_overlap (old_id, new_id, version, overlap_ms, reason, updated_at)
+             VALUES
+               ('l1', 'l2', 'main-main:v2#old-positive', 5000, NULL, 1),
+               ('l1', 'l2', 'main-main:v2#old-zero', 0, NULL, 2),
+               ('l1', 'l2', 'main-main:v3#legacy-null-reason', 4000, NULL, 3);",
+        )
+        .unwrap();
+        assert!(db.pending_clip_groups().unwrap().is_empty());
+        assert_eq!(
+            db.cached_overlap("l1", "l2", "main-main:v3#legacy-null-reason")
+                .unwrap(),
+            None,
+            "无原因字段的行即使是新版本键也按旧版本处理"
+        );
+        // 旧完成标志和旧代次结论都不能拦住按需重查：当前代次缺少带原因的结论。
+        assert_eq!(
+            db.clip_pairs("l1").unwrap(),
+            vec![("l1".to_string(), "l2".to_string())]
+        );
+        assert_eq!(db.pending_clip_groups().unwrap(), vec!["l1".to_string()]);
+
+        let current = format!("main-main:{}#new:files", policy::OVERLAP_GENERATION);
+        assert_eq!(db.cached_overlap("l1", "l2", &current).unwrap(), None);
+        db.store_overlap("l1", "l2", &current, 0, OverlapReason::Insufficient)
+            .unwrap();
+        assert_eq!(
+            db.cached_overlap("l1", "l2", &current).unwrap().unwrap(),
+            OverlapResult {
+                overlap_ms: 0,
+                reason: OverlapReason::Insufficient,
+            }
+        );
+        assert!(db.pending_clip_groups().unwrap().is_empty());
+        let history: i64 = db
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM clip_overlap
+                  WHERE old_id = 'l1' AND reason IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(history, 3, "旧正负值与无原因历史行必须原样保留");
+    }
+
+    #[test]
+    fn legacy_clip_overlap_migration_adds_reason_without_touching_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy-clip-links.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE clip_overlap (
+                    old_id TEXT NOT NULL,
+                    new_id TEXT NOT NULL,
+                    version TEXT NOT NULL CHECK (version <> ''),
+                    overlap_ms INTEGER NOT NULL CHECK (overlap_ms >= 0),
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (old_id, new_id, version)
+                );
+                INSERT INTO clip_overlap (old_id, new_id, version, overlap_ms, updated_at)
+                VALUES ('a', 'b', 'main-main:v2#positive', 4530, 1),
+                       ('a', 'b', 'main-main:v2#zero', 0, 2);",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        db.init_clip_links().unwrap();
+        let has_reason: i64 = db
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('clip_overlap') WHERE name = 'reason'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_reason, 1);
+        let rows: Vec<(String, i64, Option<String>)> = {
+            let guard = db.lock();
+            let mut stmt = guard
+                .prepare(
+                    "SELECT version, overlap_ms, reason FROM clip_overlap
+                      ORDER BY version",
+                )
+                .unwrap();
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        assert_eq!(
+            rows,
+            vec![
+                ("main-main:v2#positive".to_string(), 4530, None),
+                ("main-main:v2#zero".to_string(), 0, None),
+            ]
+        );
     }
 }

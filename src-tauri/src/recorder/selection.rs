@@ -16,11 +16,79 @@ fn is_highest_target(target: u32) -> bool {
     target == 0 || target == crate::settings::RECORD_QN_HIGHEST
 }
 
-struct CandidateView<'a> {
-    candidate: &'a StreamCandidate,
-    group: &'a StreamGroup,
+/// 已取得录制计划的无地址快照。只保留首次提前重试复核必需的选择元数据，
+/// 不保存真实媒体地址、请求头或凭据。
+#[derive(Clone, Debug)]
+pub(crate) struct PlanSnapshot {
+    pub(crate) groups: Vec<SnapshotGroup>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SnapshotGroup {
+    pub(crate) name: String,
+    pub(crate) priority: u32,
+    pub(crate) candidates: Vec<SnapshotCandidate>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SnapshotCandidate {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) weight: f64,
+    pub(crate) format: StreamFormat,
+    pub(crate) codec: Option<Codec>,
+    pub(crate) qn: u32,
+    pub(crate) bitrate_kbps: Option<u32>,
+    pub(crate) line_id: String,
+    pub(crate) target: Option<crate::proxy::Target>,
+}
+
+/// 从已取得的录制计划生成仅内存快照；只收录当前可用的候选元数据。
+pub(crate) fn snapshot_plan(platform: &str, groups: &[StreamGroup]) -> PlanSnapshot {
+    let mut out = Vec::new();
+    for group in groups {
+        let mut candidates = Vec::new();
+        for candidate in &group.candidates {
+            if !candidate_usable(candidate) {
+                continue;
+            }
+            let target = candidate
+                .url
+                .as_deref()
+                .and_then(|url| url::Url::parse(url).ok())
+                .and_then(|url| crate::proxy::Target::from_url(&url));
+            candidates.push(SnapshotCandidate {
+                id: candidate.id.clone(),
+                name: candidate.name.clone(),
+                weight: candidate.weight,
+                format: candidate.format,
+                codec: candidate.codec,
+                qn: super::candidate_qn(candidate),
+                bitrate_kbps: candidate.bitrate_kbps,
+                line_id: crate::platform::line_id(platform, group, candidate),
+                target,
+            });
+        }
+        if !candidates.is_empty() {
+            out.push(SnapshotGroup {
+                name: group.name.clone(),
+                priority: group.priority,
+                candidates,
+            });
+        }
+    }
+    PlanSnapshot { groups: out }
+}
+
+struct CandidateView {
+    id: String,
+    name: String,
+    weight: f64,
+    format: StreamFormat,
+    codec: Option<Codec>,
     qn: u32,
     line_id: String,
+    group_priority: u32,
     preferred: bool,
     attempts: usize,
     demoted: bool,
@@ -28,7 +96,6 @@ struct CandidateView<'a> {
     group_index: usize,
     candidate_index: usize,
     bitrate: u32,
-    weight: f64,
 }
 
 enum PreferredMatch {
@@ -47,20 +114,13 @@ impl PreferredMatch {
     }
 }
 
-fn resolve_preferred(
-    platform: &str,
-    groups: &[StreamGroup],
-    preferred: Option<&str>,
-) -> PreferredMatch {
+fn resolve_preferred(preferred: Option<&str>, groups: &[(String, Vec<String>)]) -> PreferredMatch {
     let Some(preferred) = preferred.filter(|preferred| !preferred.trim().is_empty()) else {
         return PreferredMatch::None;
     };
-    let exact = groups.iter().any(|group| {
-        group
-            .candidates
-            .iter()
-            .any(|candidate| crate::platform::line_id(platform, group, candidate) == preferred)
-    });
+    let exact = groups
+        .iter()
+        .any(|(_, ids)| ids.iter().any(|id| id == preferred));
     if exact {
         return PreferredMatch::Exact(preferred.to_string());
     }
@@ -68,7 +128,7 @@ fn resolve_preferred(
     let mut matching = groups
         .iter()
         .enumerate()
-        .filter(|(_, group)| group.name == preferred);
+        .filter(|(_, (name, _))| name == preferred);
     match (matching.next(), matching.next()) {
         (Some((index, _)), None) => PreferredMatch::UniqueGroup(index),
         _ => PreferredMatch::None,
@@ -87,11 +147,11 @@ pub(super) fn candidate_usable(candidate: &StreamCandidate) -> bool {
         )
 }
 
-fn better_cmp(a: &CandidateView<'_>, b: &CandidateView<'_>, prefs: StreamPrefs) -> Ordering {
-    let codec_a = codec_rank(a.candidate.codec, prefs.codec);
-    let codec_b = codec_rank(b.candidate.codec, prefs.codec);
-    let format_a = format_rank(a.candidate.format, prefs.format);
-    let format_b = format_rank(b.candidate.format, prefs.format);
+fn better_cmp(a: &CandidateView, b: &CandidateView, prefs: StreamPrefs) -> Ordering {
+    let codec_a = codec_rank(a.codec, prefs.codec);
+    let codec_b = codec_rank(b.codec, prefs.codec);
+    let format_a = format_rank(a.format, prefs.format);
+    let format_b = format_rank(b.format, prefs.format);
     // 返回 Less 表示 a 更优先。
     a.attempts
         .cmp(&b.attempts)
@@ -99,28 +159,30 @@ fn better_cmp(a: &CandidateView<'_>, b: &CandidateView<'_>, prefs: StreamPrefs) 
         .then_with(|| b.compatible.cmp(&a.compatible))
         .then_with(|| codec_b.cmp(&codec_a))
         .then_with(|| format_b.cmp(&format_a))
-        .then_with(|| a.group.priority.cmp(&b.group.priority))
+        .then_with(|| a.group_priority.cmp(&b.group_priority))
         .then_with(|| b.bitrate.cmp(&a.bitrate))
         .then_with(|| b.weight.partial_cmp(&a.weight).unwrap_or(Ordering::Equal))
         .then_with(|| a.line_id.cmp(&b.line_id))
-        .then_with(|| a.candidate.id.cmp(&b.candidate.id))
-        .then_with(|| a.candidate.name.cmp(&b.candidate.name))
+        .then_with(|| a.id.cmp(&b.id))
+        .then_with(|| a.name.cmp(&b.name))
         .then_with(|| a.group_index.cmp(&b.group_index))
         .then_with(|| a.candidate_index.cmp(&b.candidate_index))
 }
 
-fn best_in_quality<'a>(
-    views: &[CandidateView<'a>],
+fn best_in_quality(
+    views: &[CandidateView],
     qn: u32,
     include_demoted: bool,
     prefs: StreamPrefs,
-) -> Option<(&'a StreamCandidate, &'a StreamGroup)> {
-    let mut pool: Vec<&CandidateView<'a>> = views
+) -> Option<usize> {
+    let mut pool: Vec<usize> = views
         .iter()
-        .filter(|view| view.qn == qn && (include_demoted || !view.demoted))
+        .enumerate()
+        .filter(|(_, view)| view.qn == qn && (include_demoted || !view.demoted))
+        .map(|(index, _)| index)
         .collect();
-    pool.sort_by(|left, right| better_cmp(left, right, prefs));
-    pool.first().map(|view| (view.candidate, view.group))
+    pool.sort_by(|&left, &right| better_cmp(&views[left], &views[right], prefs));
+    pool.first().copied()
 }
 
 fn quality_known(platform: &str, qualities: &[omnirec_ipc::QualityInfo], qn: u32) -> bool {
@@ -175,7 +237,7 @@ fn sort_best_first(
 fn ordered_quality_tiers(
     platform: &str,
     qualities: &[omnirec_ipc::QualityInfo],
-    views: &[CandidateView<'_>],
+    views: &[CandidateView],
     target: u32,
 ) -> Vec<u32> {
     let highest = is_highest_target(target);
@@ -243,6 +305,43 @@ pub(super) fn demoted(
     )
 }
 
+fn choose_view_index(
+    platform: &str,
+    views: &[CandidateView],
+    qualities: &[omnirec_ipc::QualityInfo],
+    prefs: StreamPrefs,
+    context: Option<(&LineSelection, u64)>,
+) -> Option<usize> {
+    if views.is_empty() {
+        return None;
+    }
+    let tiers = ordered_quality_tiers(platform, qualities, views, prefs.qn);
+    let mut fallback = None;
+    for qn in tiers {
+        if !views.iter().any(|view| view.qn == qn) {
+            continue;
+        }
+        let has_normal = views.iter().any(|view| view.qn == qn && !view.demoted);
+        if has_normal {
+            return best_in_quality(views, qn, false, prefs);
+        }
+        let streak = context.map_or(0, |(selection, egress)| {
+            selection
+                .lines
+                .selection_quality_streak(egress, qn, selection.now_ms)
+        });
+        if streak >= UNSTABLE_STREAK_TO_LOWER {
+            if let Some(pick) = best_in_quality(views, qn, true, prefs) {
+                fallback = Some(pick);
+            }
+            continue;
+        }
+        // 首次未录稳仍先重试原档；唯一组合复用不造成死胡同。
+        return best_in_quality(views, qn, true, prefs);
+    }
+    fallback
+}
+
 /// 开录、续录、等待试连与主动恢复共用的画质/线路选择器。
 pub(super) fn choose<'a>(
     platform: &str,
@@ -265,8 +364,20 @@ pub(super) fn choose_for_run<'a>(
     tried: &[(u32, String)],
 ) -> Option<(&'a StreamCandidate, &'a StreamGroup)> {
     let highest = is_highest_target(prefs.qn);
-    let preferred_match = resolve_preferred(platform, groups, preferred);
+    let lookup: Vec<(String, Vec<String>)> = groups
+        .iter()
+        .map(|group| {
+            let ids = group
+                .candidates
+                .iter()
+                .map(|candidate| crate::platform::line_id(platform, group, candidate))
+                .collect();
+            (group.name.clone(), ids)
+        })
+        .collect();
+    let preferred_match = resolve_preferred(preferred, &lookup);
     let mut views = Vec::new();
+    let mut locations = Vec::new();
     for (group_index, group) in groups.iter().enumerate() {
         for (candidate_index, candidate) in group.candidates.iter().enumerate() {
             if !candidate_usable(candidate) {
@@ -276,59 +387,124 @@ pub(super) fn choose_for_run<'a>(
             if !highest && !crate::platform::allowed_quality(platform, qualities, prefs.qn, qn) {
                 continue;
             }
-            let line_id = crate::platform::line_id(platform, group, candidate);
+            let line_id = lookup[group_index].1[candidate_index].clone();
             let demoted = demoted(platform, group, candidate, context);
             let compatible =
                 context.is_some_and(|(selection, _)| selection.profile.matches(candidate));
             let preferred = preferred_match.matches(&line_id, group_index);
-
             views.push(CandidateView {
-                candidate,
-                group,
+                id: candidate.id.clone(),
+                name: candidate.name.clone(),
+                weight: candidate.weight,
+                format: candidate.format,
+                codec: candidate.codec,
                 qn,
+                line_id,
+                group_priority: group.priority,
+                preferred,
                 attempts: tried
                     .iter()
-                    .filter(|(quality, id)| *quality == qn && id == &line_id)
+                    .filter(|(quality, id)| {
+                        *quality == qn && id == &lookup[group_index].1[candidate_index]
+                    })
                     .count(),
-                line_id,
-                preferred,
                 demoted,
                 compatible,
                 group_index,
                 candidate_index,
                 bitrate: candidate.bitrate_kbps.unwrap_or(0),
-                weight: candidate.weight,
             });
+            locations.push((group_index, candidate_index));
         }
     }
-    if views.is_empty() {
-        return None;
-    }
-    let tiers = ordered_quality_tiers(platform, qualities, &views, prefs.qn);
-    let mut fallback = None;
-    for qn in tiers {
-        if !views.iter().any(|view| view.qn == qn) {
-            continue;
-        }
-        let has_normal = views.iter().any(|view| view.qn == qn && !view.demoted);
-        if has_normal {
-            return best_in_quality(&views, qn, false, prefs);
-        }
-        let streak = context.map_or(0, |(selection, egress)| {
-            selection
-                .lines
-                .selection_quality_streak(egress, qn, selection.now_ms)
-        });
-        if streak >= UNSTABLE_STREAK_TO_LOWER {
-            if let Some(pick) = best_in_quality(&views, qn, true, prefs) {
-                fallback = Some(pick);
+    let index = choose_view_index(platform, &views, qualities, prefs, context)?;
+    let (group_index, candidate_index) = locations[index];
+    Some((
+        &groups[group_index].candidates[candidate_index],
+        &groups[group_index],
+    ))
+}
+
+/// 在内存计划快照上按与正式取流同一套规则选线，用于首次提前重试资格复核。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn choose_snapshot<'a>(
+    platform: &str,
+    plan: &'a PlanSnapshot,
+    qualities: &[omnirec_ipc::QualityInfo],
+    preferred: Option<&str>,
+    prefs: StreamPrefs,
+    context: Option<(&LineSelection, u64)>,
+    tried: &[(u32, String)],
+) -> Option<(&'a SnapshotCandidate, &'a SnapshotGroup)> {
+    let highest = is_highest_target(prefs.qn);
+    let lookup: Vec<(String, Vec<String>)> = plan
+        .groups
+        .iter()
+        .map(|group| {
+            (
+                group.name.clone(),
+                group
+                    .candidates
+                    .iter()
+                    .map(|candidate| candidate.line_id.clone())
+                    .collect(),
+            )
+        })
+        .collect();
+    let preferred_match = resolve_preferred(preferred, &lookup);
+    let mut views = Vec::new();
+    let mut locations = Vec::new();
+    for (group_index, group) in plan.groups.iter().enumerate() {
+        for (candidate_index, candidate) in group.candidates.iter().enumerate() {
+            let qn = candidate.qn;
+            if !highest && !crate::platform::allowed_quality(platform, qualities, prefs.qn, qn) {
+                continue;
             }
-            continue;
+            let demoted = context.is_some_and(|(selection, egress)| {
+                selection.lines.selection_combo_demoted(
+                    egress,
+                    qn,
+                    candidate.codec,
+                    candidate.format,
+                    &candidate.line_id,
+                    selection.now_ms,
+                )
+            });
+            let compatible = context.is_some_and(|(selection, _)| {
+                selection
+                    .profile
+                    .matches_parts(qn, candidate.codec, candidate.format)
+            });
+            let preferred = preferred_match.matches(&candidate.line_id, group_index);
+            views.push(CandidateView {
+                id: candidate.id.clone(),
+                name: candidate.name.clone(),
+                weight: candidate.weight,
+                format: candidate.format,
+                codec: candidate.codec,
+                qn,
+                line_id: candidate.line_id.clone(),
+                group_priority: group.priority,
+                preferred,
+                attempts: tried
+                    .iter()
+                    .filter(|(quality, id)| *quality == qn && id == &candidate.line_id)
+                    .count(),
+                demoted,
+                compatible,
+                group_index,
+                candidate_index,
+                bitrate: candidate.bitrate_kbps.unwrap_or(0),
+            });
+            locations.push((group_index, candidate_index));
         }
-        // 首次未录稳仍先重试原档；唯一组合复用不造成死胡同。
-        return best_in_quality(&views, qn, true, prefs);
     }
-    fallback
+    let index = choose_view_index(platform, &views, qualities, prefs, context)?;
+    let (group_index, candidate_index) = locations[index];
+    Some((
+        &plan.groups[group_index].candidates[candidate_index],
+        &plan.groups[group_index],
+    ))
 }
 
 /// 指定目标缺失/不可用时，按优先顺序返回可补取的较低档位（高到低）。

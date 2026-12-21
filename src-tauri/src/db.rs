@@ -22,14 +22,19 @@ pub(crate) mod auto_merge;
 mod burn_output;
 pub(crate) mod chat_archives;
 mod clip_links;
+mod delivery_journal;
 #[cfg(test)]
 mod last_recording_tests;
 mod post_output;
 mod quality_trial;
+pub(crate) mod recording_report;
+mod source_delivery;
 
 // 供命令层按 `crate::db::ArchiveRow` 登记弹幕归档；子模块路径同样可用。
 #[allow(unused_imports)]
 pub(crate) use chat_archives::ArchiveRow;
+#[allow(unused_imports)]
+pub(crate) use source_delivery::SourceDelivery;
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS room (\n    id TEXT PRIMARY KEY,\n    platform TEXT NOT NULL,\n    room_key TEXT NOT NULL,\n    platform_uid TEXT,\n    -- 关注导入标记：抖音关注房可用 follow/feed 批量状态，手动房仍走单房\n    batch_follow INTEGER NOT NULL DEFAULT 0,\n    -- 平台内部房间号：抖音批量状态用 19 位 room_id，room_key 是 web_rid\n    internal_room_id TEXT,\n    canonical_url TEXT NOT NULL,\n    title TEXT NOT NULL DEFAULT '',\n    host_name TEXT NOT NULL DEFAULT '',\n    avatar_url TEXT,\n    cover_url TEXT,\n    area_name TEXT,\n    is_live INTEGER NOT NULL DEFAULT 0,\n    started_at INTEGER,\n    online INTEGER,\n    -- 最近一次真正写入 online 的时间；人数节流独立于 last_checked_at（成功房态时间）。\n    online_written_at INTEGER,\n    auto_record INTEGER NOT NULL DEFAULT 1,\n    monitor_paused INTEGER NOT NULL DEFAULT 0,\n    record_qn INTEGER NOT NULL DEFAULT 10000,\n    view_qn INTEGER NOT NULL DEFAULT 0,\n    record_line TEXT,\n    last_checked_at INTEGER,\n    created_at INTEGER NOT NULL,\n    updated_at INTEGER NOT NULL,\n    -- 软删除：移除房间只打时间戳，录像历史仍挂在它上面\n    removed_at INTEGER,\n    last_session_id TEXT,\n    last_session_started_at INTEGER,\n    last_session_duration_ms INTEGER NOT NULL DEFAULT 0,\n    last_session_status TEXT,\n    last_session_reason TEXT,\n    last_session_file_size INTEGER NOT NULL DEFAULT 0,\n    last_session_quality TEXT,\n    note TEXT NOT NULL DEFAULT '',\n    tags TEXT NOT NULL DEFAULT '',\n    title_include TEXT,\n    title_exclude TEXT,\n    split_max_duration_sec INTEGER,\n    split_max_size_mb INTEGER,\n    notify_live INTEGER,\n    notify_error INTEGER,\n    UNIQUE (platform, room_key)\n);\n\n-- 抖音关注池：离线关注没有 web_rid，先留在这里等开播；开播拿到 web_rid 后
 -- 转成正式 room，`promoted_room_id` 指回房间。
@@ -222,7 +227,7 @@ WITH scoped AS (
     SELECT started_at, status, reason, file_path, file_size, duration_ms,
            COALESCE(group_id, id) AS group_key
       FROM record_session
-     WHERE room_id = ?1
+     WHERE room_id = ?1 AND status <> 'absorbed'
 ),
 tasks AS (
     SELECT MIN(started_at) AS started_at,
@@ -277,7 +282,9 @@ impl Default for MediaFilter {
 /// include_platform=false 用于统计各平台条数：此时忽略平台筛选本身，
 /// 否则选了斗鱼之后其它平台的计数会变成 0，菜单看起来像坏了。
 fn media_where(filter: &MediaFilter, include_platform: bool) -> (String, Vec<SqlValue>) {
-    let mut where_sql = String::from(" WHERE s.file_path IS NOT NULL AND s.file_path <> ''");
+    let mut where_sql = String::from(
+        " WHERE s.status <> 'absorbed' AND s.file_path IS NOT NULL AND s.file_path <> ''",
+    );
     let mut args: Vec<SqlValue> = Vec::new();
     if let Some(keyword) = filter
         .query
@@ -382,8 +389,11 @@ impl Db {
         };
         db.init_clip_links()?;
         db.init_auto_merge()?;
+        db.init_delivery_journal()?;
         db.init_chat_archives()?;
         db.init_quality_trials()?;
+        db.init_recording_report()?;
+        db.init_source_delivery()?;
         // 老库没有 media_file 表：启动时按 file_path/source_path 回填一次。
         match db.backfill_media_files() {
             Ok(count) if count > 0 => {
@@ -492,6 +502,9 @@ impl Db {
                     params![id, ended_at],
                 )
                 .map_err(db_err)?;
+            if let Err(err) = recording_report::record_orphan_interruption(&conn, &id, ended_at) {
+                tracing::warn!(%err, session_id = %id, "恢复录制中断证据失败");
+            }
             refresh_room_last_session(&conn, &room_id).map_err(db_err)?;
         }
         Ok(changed)
@@ -1846,6 +1859,22 @@ impl Db {
         lock
     }
 
+    pub(crate) fn report_groups(&self, ids: &[String]) -> Result<Vec<(String, String)>, AppError> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT i.value, COALESCE(m.group_id,s.group_id, i.value)
+             FROM json_each(?1) i LEFT JOIN record_session s ON s.id = i.value
+             LEFT JOIN source_delivery_member m ON m.absorbed_id=i.value",
+            )
+            .map_err(db_err)?;
+        let keys = serde_json::Value::from(ids.to_vec()).to_string();
+        let rows = stmt
+            .query_map([keys], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(db_err)?;
+        rows.collect::<Result<_, _>>().map_err(db_err)
+    }
+
     pub(crate) fn session_media_lock(
         &self,
         id: &str,
@@ -1898,7 +1927,7 @@ impl Db {
             Some(id) => {
                 let mut stmt = conn
                     .prepare(&format!(
-                        "{SESSION_SELECT} WHERE room_id = ?1 ORDER BY started_at DESC, id DESC LIMIT ?2 OFFSET ?3"
+                        "{SESSION_SELECT} WHERE room_id = ?1 AND status <> 'absorbed' ORDER BY started_at DESC, id DESC LIMIT ?2 OFFSET ?3"
                     ))
                     .map_err(db_err)?;
                 let rows = stmt
@@ -1911,7 +1940,7 @@ impl Db {
             None => {
                 let mut stmt = conn
                     .prepare(&format!(
-                        "{SESSION_SELECT} ORDER BY started_at DESC, id DESC LIMIT ?1 OFFSET ?2"
+                        "{SESSION_SELECT} WHERE status <> 'absorbed' ORDER BY started_at DESC, id DESC LIMIT ?1 OFFSET ?2"
                     ))
                     .map_err(db_err)?;
                 let rows = stmt
@@ -2224,7 +2253,8 @@ impl Db {
                         s.danmaku_path,
                         COALESCE(s.group_id, s.id), s.clip_index, s.split_reason,
                         (SELECT COUNT(*) FROM record_session x
-                          WHERE COALESCE(x.group_id, x.id) = COALESCE(s.group_id, s.id)),
+                          WHERE COALESCE(x.group_id, x.id) = COALESCE(s.group_id, s.id)
+                            AND x.status <> 'absorbed'),
                         s.source_path, s.post_mode, s.post_state, s.source_deleted, s.post_error,
                         s.burn_path, s.burn_state, s.burn_error
                    FROM record_session s
@@ -2259,12 +2289,13 @@ impl Db {
                             s.danmaku_path,
                             COALESCE(s.group_id, s.id), s.clip_index, s.split_reason,
                             (SELECT COUNT(*) FROM record_session x
-                              WHERE COALESCE(x.group_id, x.id) = COALESCE(s.group_id, s.id)),
+                              WHERE COALESCE(x.group_id, x.id) = COALESCE(s.group_id, s.id)
+                                AND x.status <> 'absorbed'),
                             s.source_path, s.post_mode, s.post_state, s.source_deleted, s.post_error,
                             s.burn_path, s.burn_state, s.burn_error
                        FROM record_session s
                        JOIN room r ON r.id = s.room_id
-                      WHERE COALESCE(s.group_id, s.id) = ?1
+                      WHERE COALESCE(s.group_id, s.id) = ?1 AND s.status <> 'absorbed'
                       ORDER BY s.clip_index ASC, s.started_at ASC",
                 )
                 .map_err(db_err)?;
@@ -2362,7 +2393,7 @@ impl Db {
                 .prepare(
                     "SELECT id, room_id, COALESCE(group_id, id)
                        FROM record_session
-                      WHERE COALESCE(group_id, id) = ?1
+                      WHERE COALESCE(group_id, id) = ?1 AND status <> 'absorbed'
                       ORDER BY clip_index, started_at, id",
                 )
                 .map_err(db_err)?;
@@ -2412,7 +2443,8 @@ impl Db {
         let conn = self.lock();
         conn.query_row(
             "SELECT COUNT(*) FROM record_session
-              WHERE COALESCE(group_id, id) = COALESCE(
+              WHERE status <> 'absorbed'
+                AND COALESCE(group_id, id) = COALESCE(
                   (SELECT COALESCE(group_id, id) FROM record_session WHERE id = ?1), ?1)",
             params![id],
             |row| row.get(0),
@@ -2425,7 +2457,7 @@ impl Db {
         let conn = self.lock();
         let mut stmt = conn
             .prepare(&format!(
-                "{SESSION_SELECT} WHERE COALESCE(group_id, id) = ?1 ORDER BY clip_index, started_at"
+                "{SESSION_SELECT} WHERE COALESCE(group_id, id) = ?1 AND status <> 'absorbed' ORDER BY clip_index, started_at"
             ))
             .map_err(db_err)?;
         let rows = stmt
@@ -2574,7 +2606,8 @@ impl Db {
         let mut stmt = conn
             .prepare(
                 "SELECT id, split_manifest FROM record_session
-                  WHERE split_manifest IS NOT NULL AND split_manifest <> '' AND status <> 'recording'",
+                  WHERE split_manifest IS NOT NULL AND split_manifest <> ''
+                    AND status <> 'recording' AND status <> 'absorbed'",
             )
             .map_err(db_err)?;
         let rows = stmt
@@ -2588,7 +2621,9 @@ impl Db {
         let mut stmt = conn
             .prepare(
                 "SELECT DISTINCT COALESCE(group_id, id) FROM record_session
-             WHERE split_manifest IS NOT NULL AND split_manifest <> ''",
+             WHERE split_manifest IS NOT NULL AND split_manifest <> ''
+               AND status <> 'absorbed'
+             UNION SELECT group_id FROM source_pending",
             )
             .map_err(db_err)?;
         let rows = stmt.query_map([], |row| row.get(0)).map_err(db_err)?;
@@ -2622,7 +2657,7 @@ impl Db {
             .query_row(
                 "SELECT COALESCE(MAX(clip_index), -1) + 1
                    FROM record_session
-                  WHERE group_id = ?1 OR id = ?1",
+                  WHERE (group_id = ?1 OR id = ?1) AND status <> 'absorbed'",
                 params![group_id],
                 |row| row.get(0),
             )
@@ -2647,7 +2682,7 @@ impl Db {
             let mut stmt = tx
                 .prepare(
                     "SELECT id, clip_index FROM record_session
-                      WHERE group_id = ?1 AND clip_index > ?2
+                      WHERE group_id = ?1 AND clip_index > ?2 AND status <> 'absorbed'
                       ORDER BY clip_index DESC",
                 )
                 .map_err(db_err)?;
@@ -2667,7 +2702,8 @@ impl Db {
                     continue;
                 }
                 tx.execute(
-                    "UPDATE record_session SET clip_index = ?2 WHERE id = ?1",
+                    "UPDATE record_session SET clip_index = ?2
+                      WHERE id = ?1 AND status <> 'absorbed'",
                     params![id, idx.saturating_add(extra)],
                 )
                 .map_err(db_err)?;
@@ -2750,23 +2786,27 @@ impl Db {
         let conn = self.lock();
         let mut stmt = conn
             .prepare(
-                "SELECT COALESCE(group_id,id),
+                "SELECT COALESCE(m.representative_id, COALESCE(r.group_id, r.id)),
                         SUM(MAX(0, COALESCE((SELECT SUM(size) FROM media_file
-                              WHERE session_id=record_session.id AND state <> 'deleted'),
-                            CASE WHEN file_path <> '' THEN file_size ELSE 0 END))
+                              WHERE session_id = r.id AND state <> 'deleted'),
+                            CASE WHEN r.file_path <> '' THEN r.file_size ELSE 0 END))
                             + COALESCE((SELECT SUM(size) FROM recording_recovery_copy
-                                WHERE session_id=record_session.id), 0)
+                                WHERE session_id = r.id), 0)
                             + COALESCE((SELECT COALESCE(raw_size, 0) + COALESCE(map_size, 0)
-                                FROM chat_archive WHERE session_id=record_session.id), 0)) AS bytes,
-                        MIN(CASE WHEN file_path <> '' THEN started_at END) AS first_started,
-                        MAX(CASE WHEN status = 'recording'
-                                   OR split_manifest IS NOT NULL
-                                   OR burn_state = 'running'
-                                   OR burn_receipt IS NOT NULL
-                                   OR EXISTS (SELECT 1 FROM post_output_receipt WHERE session_id=record_session.id)
-                                   OR post_state IN ('recording','sealed','posting','validating','committing')
+                                FROM chat_archive WHERE session_id = r.id), 0)) AS bytes,
+                        MIN(CASE WHEN r.file_path <> '' THEN r.started_at END) AS first_started,
+                        MAX(CASE WHEN r.status = 'recording'
+                                   OR r.split_manifest IS NOT NULL
+                                   OR EXISTS(SELECT 1 FROM source_pending p WHERE p.group_id=COALESCE(r.group_id,r.id))
+                                   OR r.burn_state = 'running'
+                                   OR r.burn_receipt IS NOT NULL
+                                   OR EXISTS (SELECT 1 FROM post_output_receipt WHERE session_id = r.id)
+                                   OR r.post_state IN ('recording','sealed','posting','validating','committing')
                                  THEN 1 ELSE 0 END)
-                   FROM record_session GROUP BY COALESCE(group_id,id)
+                   FROM record_session r
+                   LEFT JOIN source_delivery_member m ON m.absorbed_id = r.id
+                  WHERE r.status <> 'absorbed' OR m.representative_id IS NOT NULL
+                  GROUP BY COALESCE(m.group_id, r.group_id, r.id)
                   HAVING first_started IS NOT NULL OR bytes > 0",
             )
             .map_err(db_err)?;
@@ -2986,7 +3026,8 @@ impl Db {
         // 所属的 group，否则只会返回该片段自己。
         let group_id: Option<String> = conn
             .query_row(
-                "SELECT COALESCE(group_id, id) FROM record_session WHERE id = ?1 LIMIT 1",
+                "SELECT COALESCE(group_id, id) FROM record_session
+                  WHERE id = ?1 AND status <> 'absorbed' LIMIT 1",
                 [session_or_group_id],
                 |row| row.get(0),
             )
@@ -2996,7 +3037,7 @@ impl Db {
         let mut stmt = conn
             .prepare(
                 "SELECT id FROM record_session
-                  WHERE id = ?1 OR group_id = ?1
+                  WHERE (id = ?1 OR group_id = ?1) AND status <> 'absorbed'
                   ORDER BY started_at ASC, id ASC",
             )
             .map_err(db_err)?;
@@ -3090,7 +3131,11 @@ impl Db {
         let filter = format!(
             "WHERE ({})
               AND (?3 = 0 OR e.state IN ('failed', 'interrupted', 'partial'))
-              AND (?4 = '' OR r.platform = ?4 OR r.platform IS NULL)",
+              AND (?4 = '' OR r.platform = ?4 OR r.platform IS NULL)
+              AND e.run_id NOT IN (
+                  SELECT 'session:' || sa.id FROM record_session sa
+                   WHERE sa.status = 'absorbed'
+              )",
             clauses.join(" OR ")
         );
         let mut args = vec![
@@ -3414,16 +3459,17 @@ impl Db {
                 "WITH groups AS (
                 SELECT COALESCE(group_id,id) AS gid, MAX(COALESCE(ended_at,started_at)) AS ended,
                        MAX(status='recording' OR id IN (SELECT value FROM json_each(?1))) AS active
-                FROM record_session GROUP BY COALESCE(group_id,id)
+                FROM record_session WHERE status <> 'absorbed' GROUP BY COALESCE(group_id,id)
              ), activity AS (
                 SELECT COALESCE(s.group_id,s.id) AS gid, MAX(t.finished_at) AS latest
                 FROM task_history t JOIN record_session s ON s.id=t.session_id
-                WHERE t.state NOT IN ('running','queued') GROUP BY COALESCE(s.group_id,s.id)
+                WHERE t.state NOT IN ('running','queued') AND s.status <> 'absorbed'
+                GROUP BY COALESCE(s.group_id,s.id)
              ), page AS (
                 SELECT g.gid FROM groups g LEFT JOIN activity a ON g.gid=a.gid WHERE NOT g.active
                 ORDER BY MAX(g.ended, COALESCE(a.latest,g.ended)) DESC, g.gid LIMIT ?2
              )
-             {SESSION_SELECT} WHERE COALESCE(group_id,id) IN
+             {SESSION_SELECT} WHERE status <> 'absorbed' AND COALESCE(group_id,id) IN
                 (SELECT gid FROM page UNION ALL SELECT gid FROM groups WHERE active)
              ORDER BY started_at DESC, id DESC"
             ))
@@ -3890,6 +3936,7 @@ impl Db {
                 "SELECT COALESCE(group_id,id), MAX(split_manifest)
                    FROM record_session
                   WHERE split_manifest IS NOT NULL AND split_manifest <> ''
+                    AND status <> 'absorbed'
                   GROUP BY COALESCE(group_id,id)",
             )
             .map_err(db_err)?;
@@ -3909,8 +3956,10 @@ impl Db {
         conn.query_row(
             "SELECT id, split_manifest FROM record_session
               WHERE split_manifest IS NOT NULL AND split_manifest <> ''
+                AND status <> 'absorbed'
                 AND (id = ?1 OR COALESCE(group_id, id) = COALESCE(
-                    (SELECT COALESCE(group_id, id) FROM record_session WHERE id = ?1), ?1))
+                    (SELECT COALESCE(group_id, id) FROM record_session
+                      WHERE id = ?1 AND status <> 'absorbed'), ?1))
               ORDER BY (id = ?1) DESC, started_at ASC, id LIMIT 1",
             params![session_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
@@ -4733,13 +4782,13 @@ fn refresh_room_last_session(conn: &Connection, room_id: &str) -> rusqlite::Resu
         "WITH chosen AS (
             SELECT COALESCE(group_id, id) AS group_key
               FROM record_session
-             WHERE room_id = ?1 AND reason IS NOT 'merge'
+             WHERE room_id = ?1 AND reason IS NOT 'merge' AND status <> 'absorbed'
              GROUP BY COALESCE(group_id, id)
              ORDER BY MIN(started_at) DESC, MIN(rowid) DESC LIMIT 1
         ), members AS (
             SELECT rowid AS rid, id, started_at, status, reason, file_path, file_size, duration_ms, quality
               FROM record_session
-             WHERE room_id = ?1 AND reason IS NOT 'merge'
+             WHERE room_id = ?1 AND reason IS NOT 'merge' AND status <> 'absorbed'
                AND COALESCE(group_id, id) = (SELECT group_key FROM chosen)
         ), summary AS (
             SELECT MIN(started_at) AS start, SUM(MAX(0, duration_ms)) AS duration,

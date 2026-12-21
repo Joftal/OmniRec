@@ -78,7 +78,8 @@ import {
   usableQualityName,
   type LineLoadState,
 } from "./streamChoiceText";
-import { liveDurationHub, taskDisplayDurationMs } from "./liveDuration";
+import { liveDurationHub, recordingTaskId, taskDisplayDurationMs } from "./liveDuration";
+import { SingleRecordingReport } from "../recording/RecordingReportNotice";
 import { formatRestore, parseRestoreInfo } from "./restoreState";
 import { RoomViewSync } from "./roomViewPatch";
 import {
@@ -2079,6 +2080,7 @@ export default function MonitorPage({
     const last = lastByRoom.get(room.id);
     const recording = view.recording;
     const isRecording = Boolean(recording);
+    const reportId = recording ? recordingTaskId(recording) || null : room.lastSessionId;
     const panelWaitKind = recordingWaitKind(recording);
     const titleState = titleStateText(view.titleState);
     const recordingFile = recording?.filePath.split(/[\\/]/).pop() ?? "";
@@ -2615,6 +2617,10 @@ export default function MonitorPage({
                   <RecordingUsageRows sessionId={recording.sessionId} />
                 </div>
               </>
+            ) : null}
+
+            {reportId ? (
+              <SingleRecordingReport id={reportId} variant="light" detail className="mt-2" />
             ) : null}
 
             <h3 className="mt-5 flex items-center gap-1 text-caption font-medium text-muted">
