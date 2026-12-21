@@ -406,8 +406,11 @@ export type RecordingReport = {
   confirmedGapMs: number | null;
   pendingDelivery: boolean;
   retainedJoins?: number;
+  retainedChat?: number;
+  retainedOverlap?: number;
+  retainedCut?: number;
   changes: Array<{
-    delivery?: "pending" | "joined" | "separate";
+    delivery?: "continuing" | "pending" | "joined" | "separate" | null;
     oldId: string;
     newId: string;
     reason: "quality" | "codec" | "format" | "unknown" | "line";
@@ -419,6 +422,7 @@ export type RecordingReport = {
     toCodec: string | null;
     fromLine: string | null;
     toLine: string | null;
+    lineChanged?: boolean;
   }>;
 };
 
@@ -445,6 +449,7 @@ export async function mergePreview(sessionIds: string[]) {
     transcode: boolean;
     width: number;
     height: number;
+    mixedDimensions: boolean;
     removedMs: number;
     retained: number;
     removedJoins: number;
@@ -473,6 +478,9 @@ export type AutoMergeItem = {
   sessionIds: string[];
   state: "confirm" | "failed";
   message: string | null;
+  outputWidth: number | null;
+  outputHeight: number | null;
+  mixedDimensions: boolean | null;
 };
 
 export async function autoMergeItems(): Promise<AutoMergeItem[]> {

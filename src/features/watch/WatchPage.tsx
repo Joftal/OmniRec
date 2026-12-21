@@ -21,6 +21,7 @@ import { codecLabel, videoCodecSupported } from "../../lib/codecSupport";
 import { useSecondsLeft } from "../../lib/countdown";
 import { useDanmakuPrefs } from "../../lib/danmakuPrefs";
 import Player, { PlayerButton, type PlayerStats } from "./Player";
+import { mediaSpecLabel } from "../recording/mediaSpec";
 import WatchSkeleton from "./WatchSkeleton";
 import { formatDroppedFrames } from "./playerStats";
 import SplitStage, { type DragPayload, type DropZone, type SplitStageHandle } from "./SplitStage";
@@ -1608,6 +1609,10 @@ function SlotCell({
   const [retryingUrl, setRetryingUrl] = useState<string | null>(null);
   const [stats, setStats] = useState<PlayerStats | null>(null);
   const droppedText = stats ? formatDroppedFrames(stats) : null;
+  // 切房或换流地址时立即清空上一段尺寸，避免旧分辨率残留在新直播画面标题栏。
+  useEffect(() => {
+    setStats(null);
+  }, [session.roomId, session.url]);
   const [fill, setFill] = useState(false);
   // 能力清单跟画质档位绑定（同一 qn 下线路可能不同）；切画质后缓存失效，重新取。
   const [optionsCache, setOptionsCache] = useState<{
@@ -1648,6 +1653,15 @@ function SlotCell({
     (session.actualQn > 0
       ? t("watch.qn." + session.actualQn, { defaultValue: String(session.actualQn) })
       : "");
+  const hasLiveDims = Boolean(stats && stats.width > 0 && stats.height > 0);
+  const liveSpecLabel = mediaSpecLabel({
+    quality: actualQuality || null,
+    videoWidth: hasLiveDims ? stats!.width : null,
+    videoHeight: hasLiveDims ? stats!.height : null,
+  });
+  const liveSpecText = droppedText
+    ? `${liveSpecLabel} · ${t("watch.stats.dropped")} ${droppedText}`
+    : liveSpecLabel;
   // 画质直接从平台能力清单渲染；清单未到时只补一个当前档位，避免入口空标签。
   const qualityOptions: Array<{
     value: number;
@@ -1795,16 +1809,18 @@ function SlotCell({
         {degraded ? (
           <span
             title={t("watch.degradedHint")}
-            className="shrink-0 rounded-badge border border-warn/35 bg-warn/15 px-1 py-0.5 font-mono text-micro leading-4 text-warn"
+            className="max-w-[96px] shrink-0 truncate rounded-badge border border-warn/35 bg-warn/15 px-1 py-0.5 font-mono text-micro leading-4 text-warn"
           >
             ↓ {actualQuality}
           </span>
         ) : null}
 
-        {stats && stats.width > 0 ? (
-          <span className="pointer-events-none shrink-0 rounded-badge bg-black/35 px-1.5 py-0.5 font-mono text-micro leading-4 text-white/65 opacity-0 transition-opacity duration-200 group-hover:opacity-100">
-            {stats.width + "x" + stats.height}
-            {droppedText ? " · " + t("watch.stats.dropped") + " " + droppedText : ""}
+        {session.url || actualQuality || hasLiveDims ? (
+          <span
+            title={liveSpecText}
+            className="pointer-events-none min-w-0 max-w-[55%] shrink truncate rounded-badge bg-black/35 px-1.5 py-0.5 font-mono text-micro leading-4 text-white/65 opacity-0 transition-opacity duration-200 group-hover:opacity-100 group-focus-within:opacity-100"
+          >
+            {liveSpecText}
           </span>
         ) : null}
 
@@ -1825,6 +1841,7 @@ function SlotCell({
             statsCorner="bottom-left"
             showStats={false}
             onStatsChange={setStats}
+            mediaSpec={{ quality: actualQuality || null }}
             watchClock={{
               store: clockStore,
               roomId: session.roomId,

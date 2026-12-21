@@ -22,13 +22,26 @@ const REPAIR_PREFIX = "录像已保存。";
 const LOCATION_PREFIX = "位置：";
 const CHECKING_PROGRESS = /^正在检查录像，第[ \t]*(\d+)[ \t]*\/[ \t]*(\d+)[ \t]*个分片$/;
 
-type CountSentenceId = "fixed" | "danmaku" | "unsafe";
+type CountSentenceId =
+  | "fixed"
+  | "danmaku"
+  | "danmakuUnverified"
+  | "unsafe"
+  | "retainedChat"
+  | "retainedOverlap"
+  | "retainedCut"
+  | "retainedUnclassified";
 type PlainSentenceId = "partialCheck" | "autoIncomplete" | "resumeIncomplete";
 
 const COUNT_SENTENCES: ReadonlyArray<{ id: CountSentenceId; pattern: RegExp }> = [
   { id: "fixed", pattern: /^已修复[ \t]*(\d+)[ \t]*处重复画面和声音，保留原画质。/ },
   { id: "danmaku", pattern: /^有[ \t]*(\d+)[ \t]*处因弹幕时间无法确认，保留了重复内容。/ },
+  { id: "danmakuUnverified", pattern: /^有[ \t]*(\d+)[ \t]*处未能核对弹幕归档，保留了重复内容。/ },
   { id: "unsafe", pattern: /^有[ \t]*(\d+)[ \t]*处无法安全修复，保留了重复内容。/ },
+  { id: "retainedChat", pattern: /^因保留独有弹幕，[ \t]*(\d+)[ \t]*处重复内容未裁剪，回放时可能重复。/ },
+  { id: "retainedOverlap", pattern: /^(\d+)[ \t]*处交界无法确认是否重复，已保留全部内容。/ },
+  { id: "retainedCut", pattern: /^(\d+)[ \t]*处无法确认安全切点，已保留全部内容。/ },
+  { id: "retainedUnclassified", pattern: /^有[ \t]*(\d+)[ \t]*处交界无法安全去重，已保留全部内容，回放时可能重复。/ },
 ];
 
 const PLAIN_SENTENCES: ReadonlyArray<{ id: PlainSentenceId; literal: string }> = [
@@ -107,10 +120,30 @@ function translateSentence(sentence: ParsedSentence, translate: TaskMessageTrans
       return isOne(sentence.count)
         ? translate("tasks.repair.danmakuOne", { count: sentence.count })
         : translate("tasks.repair.danmakuMany", { count: sentence.count });
+    case "danmakuUnverified":
+      return isOne(sentence.count)
+        ? translate("tasks.repair.danmakuUnverifiedOne", { count: sentence.count })
+        : translate("tasks.repair.danmakuUnverifiedMany", { count: sentence.count });
     case "unsafe":
       return isOne(sentence.count)
         ? translate("tasks.repair.unsafeOne", { count: sentence.count })
         : translate("tasks.repair.unsafeMany", { count: sentence.count });
+    case "retainedChat":
+      return isOne(sentence.count)
+        ? translate("tasks.repair.retainedChatOne", { count: sentence.count })
+        : translate("tasks.repair.retainedChatMany", { count: sentence.count });
+    case "retainedOverlap":
+      return isOne(sentence.count)
+        ? translate("tasks.repair.retainedOverlapOne", { count: sentence.count })
+        : translate("tasks.repair.retainedOverlapMany", { count: sentence.count });
+    case "retainedCut":
+      return isOne(sentence.count)
+        ? translate("tasks.repair.retainedCutOne", { count: sentence.count })
+        : translate("tasks.repair.retainedCutMany", { count: sentence.count });
+    case "retainedUnclassified":
+      return isOne(sentence.count)
+        ? translate("tasks.repair.retainedUnclassifiedOne", { count: sentence.count })
+        : translate("tasks.repair.retainedUnclassifiedMany", { count: sentence.count });
     case "partialCheck":
       return translate("tasks.repair.partialCheck");
     case "autoIncomplete":

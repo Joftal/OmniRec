@@ -24,6 +24,40 @@ pub(crate) struct Item {
     session_ids: Vec<String>,
     state: String,
     message: Option<String>,
+    output_width: Option<u32>,
+    output_height: Option<u32>,
+    mixed_dimensions: Option<bool>,
+}
+
+/// 仅从全部输入段已确认持久化的实际分辨率推导输出规格；任一段未知则返回全 None，绝不猜测。
+fn output_specs_for_sessions(
+    sessions: &[omnirec_ipc::RecordSession],
+) -> (Option<u32>, Option<u32>, Option<bool>) {
+    if sessions.is_empty() {
+        return (None, None, None);
+    }
+    let mut sizes = Vec::with_capacity(sessions.len());
+    for session in sessions {
+        let Some((w, h)) = session
+            .video_width
+            .zip(session.video_height)
+            .filter(|&(w, h)| w > 0 && h > 0)
+        else {
+            return (None, None, None);
+        };
+        sizes.push((w, h));
+    }
+    let mixed = sizes.windows(2).any(|w| w[0] != w[1]);
+    let largest = sizes
+        .iter()
+        .max_by_key(|(w, h)| u64::from(*w) * u64::from(*h))
+        .copied()
+        .expect("sessions non-empty");
+    (
+        Some(largest.0.next_multiple_of(2)),
+        Some(largest.1.next_multiple_of(2)),
+        Some(mixed),
+    )
 }
 
 #[tauri::command]
@@ -36,6 +70,22 @@ pub(crate) fn auto_merge_items(state: State<'_, AppState>) -> Result<Vec<Item>, 
         }
         let Some(root) = db.get_session(&row.group_id)? else {
             continue;
+        };
+        let mut sessions = Vec::with_capacity(row.ids.len());
+        let mut complete = true;
+        for id in &row.ids {
+            match db.get_session(id)? {
+                Some(session) => sessions.push(session),
+                None => {
+                    complete = false;
+                    break;
+                }
+            }
+        }
+        let (output_width, output_height, mixed_dimensions) = if complete {
+            output_specs_for_sessions(&sessions)
+        } else {
+            (None, None, None)
         };
         let title = root
             .file_path
@@ -51,6 +101,9 @@ pub(crate) fn auto_merge_items(state: State<'_, AppState>) -> Result<Vec<Item>, 
             session_ids: row.ids,
             state: row.state,
             message: row.message,
+            output_width,
+            output_height,
+            mixed_dimensions,
         });
     }
     Ok(items)
@@ -355,6 +408,7 @@ mod tests {
             transcode: false,
             width: 1920,
             height: 1080,
+            mixed_dimensions: false,
             removed_ms: 0,
             retained: 0,
             removed_joins: 0,
@@ -386,5 +440,58 @@ mod tests {
         assert!(check_space(&p, 1_050_000_000, 0, 0).is_err());
         p.input_bytes = u64::MAX;
         assert!(check_space(&p, 2_000_000_000, 0, 0).is_err());
+    }
+
+    #[test]
+    fn auto_merge_output_specs_require_all_persisted_dimensions() {
+        let make = |id: &str, size: Option<(u32, u32)>| omnirec_ipc::RecordSession {
+            id: id.into(),
+            room_id: "r".into(),
+            started_at: 1,
+            ended_at: Some(2),
+            status: "finished".into(),
+            media_kind: omnirec_ipc::MediaKind::Recording,
+            reason: Some("stopped".into()),
+            file_path: None,
+            file_size: 10,
+            duration_ms: 1000,
+            quality: None,
+            video_width: size.map(|(w, _)| w),
+            video_height: size.map(|(_, h)| h),
+            output_mixed_dimensions: None,
+            quality_history: Vec::new(),
+            line: None,
+            error: None,
+            danmaku_path: None,
+            danmaku_count: 0,
+            source_path: None,
+            post_mode: "source".into(),
+            post_state: "done".into(),
+            source_deleted: false,
+            post_error: None,
+            burn_path: None,
+            burn_state: "none".into(),
+            burn_error: None,
+            group_id: None,
+            clip_index: 0,
+        };
+        assert_eq!(
+            output_specs_for_sessions(&[
+                make("a", Some((1280, 720))),
+                make("b", Some((1280, 720)))
+            ]),
+            (Some(1280), Some(720), Some(false))
+        );
+        assert_eq!(
+            output_specs_for_sessions(&[
+                make("a", Some((720, 1270))),
+                make("b", Some((1087, 1919)))
+            ]),
+            (Some(1088), Some(1920), Some(true))
+        );
+        assert_eq!(
+            output_specs_for_sessions(&[make("a", Some((1920, 1080))), make("b", None)]),
+            (None, None, None)
+        );
     }
 }

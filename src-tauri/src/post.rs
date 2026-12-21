@@ -542,7 +542,7 @@ fn sync_manual_session_state(
     } else {
         session.file_size
     };
-    db.update_session_post_file(
+    db.update_session_post_file_with_size(
         session_id,
         &main,
         size,
@@ -551,13 +551,19 @@ fn sync_manual_session_state(
         &outcome.state,
         session.source_deleted,
         outcome.error.as_deref(),
+        outcome.video_width.zip(outcome.video_height),
+        outcome.state == STATE_DONE
+            && outcome.path != src
+            && (mode == settings::POST_MODE_CUSTOM
+                || (outcome.video_width.is_some() && outcome.video_height.is_some())),
     )
 }
 
 async fn execute_with_recovery(src: &Path, cfg: &PostConfig, ctx: &Ctx) -> PostOutcome {
     if let Some(db) = ctx.db.clone().filter(|_| ctx.manual.is_some()) {
         let session_id = ctx.session_id.clone();
-        match tokio::task::spawn_blocking(move || db.recover_post_output(&session_id))
+        let recover_db = db.clone();
+        match tokio::task::spawn_blocking(move || recover_db.recover_post_output(&session_id))
             .await
             .map_err(|err| AppError::Internal(err.to_string()))
             .and_then(|result| result)
@@ -567,6 +573,10 @@ async fn execute_with_recovery(src: &Path, cfg: &PostConfig, ctx: &Ctx) -> PostO
                 outcome.size = file_size(&path);
                 outcome.path = path;
                 outcome.published = true;
+                if let Ok(Some(saved)) = db.get_session(&ctx.session_id) {
+                    outcome.video_width = saved.video_width;
+                    outcome.video_height = saved.video_height;
+                }
                 return outcome;
             }
             Ok(None) => {}
@@ -607,6 +617,8 @@ fn published_post_failure(src: &Path, path: String, message: String, burn: bool)
         error: Some(error),
         delete_source: None,
         published: true,
+        video_width: None,
+        video_height: None,
     }
 }
 
@@ -773,6 +785,10 @@ pub struct PostOutcome {
     pub delete_source: Option<PathBuf>,
     /// 成品已发布，或还有回执要处理。普通收尾和退出取消不能覆盖登记结果。
     pub published: bool,
+    /// 已确认的输出视频显示宽度（像素）；未探测或无视频时为 None。
+    pub video_width: Option<u32>,
+    /// 已确认的输出视频显示高度（像素）；未探测或无视频时为 None。
+    pub video_height: Option<u32>,
 }
 
 impl PostOutcome {
@@ -786,6 +802,8 @@ impl PostOutcome {
             error,
             delete_source: None,
             published: false,
+            video_width: None,
+            video_height: None,
         }
     }
 }
@@ -976,6 +994,19 @@ pub(crate) struct BurnSourceInfo {
     pub audio_codec: Option<String>,
 }
 
+impl BurnSourceInfo {
+    /// 已确认的显示宽高；无视频流或任一边为 0 时返回 None。
+    pub(crate) fn display_size(&self) -> Option<(u32, u32)> {
+        if !self.has_video {
+            return None;
+        }
+        match (self.width, self.height) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => Some((w, h)),
+            _ => None,
+        }
+    }
+}
+
 /// 预检与烧录共用一次 ffprobe：读时长、首路视频尺寸、首路音频编码。
 /// 读取 ffprobe 的旋转角。现代 ffprobe 常输出浮点字符串/数字，
 /// 旧实现只认 `as_i64`，`-90.0` 会被漏判成横屏。
@@ -1016,6 +1047,13 @@ fn probe_rotation(stream: &serde_json::Value) -> Option<f64> {
 }
 
 pub(crate) async fn probe_burn_source(path: &Path) -> Result<BurnSourceInfo, String> {
+    probe_burn_source_with_timeout(path, Duration::from_secs(20)).await
+}
+
+pub(crate) async fn probe_burn_source_with_timeout(
+    path: &Path,
+    timeout: Duration,
+) -> Result<BurnSourceInfo, String> {
     let probe = ffmpeg::probe_binary_async()
         .await
         .ok_or_else(|| "未找到 ffprobe，无法预检烧录源".to_string())?;
@@ -1031,7 +1069,7 @@ pub(crate) async fn probe_burn_source(path: &Path) -> Result<BurnSourceInfo, Str
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped()),
-        Duration::from_secs(20),
+        timeout,
     )
     .await
     .map_err(|err| match err.kind() {
@@ -1053,13 +1091,28 @@ pub(crate) async fn probe_burn_source(path: &Path) -> Result<BurnSourceInfo, Str
     Ok(burn_source_info_from_ffprobe(&value))
 }
 
+/// 一次 ffprobe 同时读取媒体时长（毫秒）与显示宽高；探测失败均返回 None。
+pub(crate) async fn probe_media_duration_and_size(
+    path: &Path,
+) -> (Option<i64>, Option<(u32, u32)>) {
+    match probe_burn_source(path).await {
+        Ok(info) => {
+            let duration = (info.duration_ms > 0).then_some(info.duration_ms as i64);
+            (duration, info.display_size())
+        }
+        Err(_) => (None, None),
+    }
+}
+
 fn burn_source_info_from_ffprobe(value: &serde_json::Value) -> BurnSourceInfo {
     let mut info = BurnSourceInfo::default();
-    if let Some(duration) = value["format"]["duration"].as_str() {
-        if let Ok(seconds) = duration.parse::<f64>() {
-            if seconds.is_finite() && seconds > 0.0 {
-                info.duration_ms = (seconds * 1000.0) as u64;
-            }
+    let duration_secs = value["format"]["duration"]
+        .as_str()
+        .and_then(|duration| duration.parse::<f64>().ok())
+        .or_else(|| value["format"]["duration"].as_f64());
+    if let Some(seconds) = duration_secs {
+        if seconds.is_finite() && seconds > 0.0 {
+            info.duration_ms = (seconds * 1000.0) as u64;
         }
     }
     if let Some(streams) = value["streams"].as_array() {
@@ -1645,6 +1698,21 @@ async fn finish_command(
         let _ = tokio::fs::remove_file(temp).await;
         return PostOutcome::source_only(src, STATE_CANCELLED, Some("后处理已取消".into()));
     }
+    // 仅手动后处理和烧录需要立即把输出规格写入回执与 PostResult；
+    // 自动收尾后续会统一探测成片时长与分辨率，避免重复调用 ffprobe。
+    let video_size = if ctx.manual.is_some() || cfg.mode == settings::POST_MODE_BURN {
+        let size = probe_burn_source_with_timeout(temp, Duration::from_secs(10))
+            .await
+            .ok()
+            .and_then(|info| info.display_size());
+        if ctx.cancelled() {
+            let _ = tokio::fs::remove_file(temp).await;
+            return PostOutcome::source_only(src, STATE_CANCELLED, Some("后处理已取消".into()));
+        }
+        size
+    } else {
+        None
+    };
     // 发布时才确定最终文件名，避免编码期间另一场录制占用同名文件或旁挂。
     let committed = if let Some(db) = ctx
         .db
@@ -1669,7 +1737,9 @@ async fn finish_command(
         let staged = temp.to_owned();
         let target = target.to_owned();
         tokio::task::spawn_blocking(move || {
-            db.publish_post_output(&session, action, &mode, &source, &staged, &target)
+            db.publish_post_output_with_size(
+                &session, action, &mode, &source, &staged, &target, video_size,
+            )
         })
         .await
         .map_err(|err| AppError::Internal(err.to_string()))
@@ -1709,6 +1779,8 @@ async fn finish_command(
         error: None,
         delete_source,
         published: false,
+        video_width: video_size.map(|(w, _)| w),
+        video_height: video_size.map(|(_, h)| h),
     }
 }
 
@@ -4655,6 +4727,35 @@ mod tests {
         assert_eq!(probe_rotation(&int_side), Some(-90.0));
         let tag = serde_json::json!({ "tags": { "rotate": "90.000000" } });
         assert_eq!(probe_rotation(&tag), Some(90.0));
+        let info = BurnSourceInfo {
+            has_video: true,
+            width: Some(1920),
+            height: Some(1080),
+            ..Default::default()
+        };
+        assert_eq!(info.display_size(), Some((1920, 1080)));
+        assert_eq!(
+            BurnSourceInfo {
+                has_video: false,
+                ..info.clone()
+            }
+            .display_size(),
+            None
+        );
+        assert_eq!(
+            BurnSourceInfo {
+                width: Some(0),
+                ..info
+            }
+            .display_size(),
+            None
+        );
+        let numeric_duration = burn_source_info_from_ffprobe(&serde_json::json!({
+            "format": { "duration": 12.5 },
+            "streams": [{ "codec_type": "video", "width": 1280, "height": 720 }]
+        }));
+        assert_eq!(numeric_duration.duration_ms, 12_500);
+        assert_eq!(numeric_duration.display_size(), Some((1280, 720)));
         let none = serde_json::json!({});
         assert_eq!(probe_rotation(&none), None);
 

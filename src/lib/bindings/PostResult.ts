@@ -17,6 +17,18 @@ kind: string, path: string, size: number,
  */
 durationMs: number | null,
 /**
+ * 实际输出视频显示宽度（像素）；无视频产物或未确认时为 None。
+ */
+videoWidth: number | null,
+/**
+ * 实际输出视频显示高度（像素）；无视频产物或未确认时为 None。
+ */
+videoHeight: number | null,
+/**
+ * 仅合并产物有意义：输入各段分辨率是否不一致；其他产物或旧记录未知时为 None。
+ */
+mixedDimensions: boolean | null,
+/**
  * 达到提醒阈值的合并时长差。
  */
 shortfallMs: number | null,

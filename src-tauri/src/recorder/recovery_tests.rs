@@ -40,6 +40,7 @@ fn receipt(source: &Path, clips: Vec<ManifestClip>) -> SplitManifest {
         split_plan: None,
         fallback: None,
         suspected_overlap: false,
+        retained: None,
         internal_summary: None,
     }
 }
@@ -1885,4 +1886,121 @@ async fn unknown_and_inconsistent_repair_versions_keep_the_files_and_receipt() {
         assert_eq!(std::fs::read(&file).unwrap(), before);
         assert_eq!(std::fs::read(&part).unwrap(), b"original");
     }
+}
+
+#[tokio::test]
+async fn chat_protected_recovery_reports_classification_without_legacy_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("huya.flv");
+    for index in 0..2u32 {
+        std::fs::write(
+            segment::part_name(&source, index),
+            vec![index as u8 + 7; 120],
+        )
+        .unwrap();
+    }
+    let mut manifest = fallback_test_manifest(&source, vec![clip("s1", &source, 0, None)]);
+    manifest.version = 3;
+    manifest.suspected_overlap = true;
+    manifest.retained = Some(crate::db::RetainedCounts::from_parts(1, 0, 0, 0));
+    let file = manifest_path(&source);
+    write_manifest(&file, &manifest).unwrap();
+    let db = Db::open(Path::new(":memory:")).unwrap();
+    seed_recovery_session(&db, &source);
+    db.set_split_manifest("s1", file.to_str()).unwrap();
+    assert!(!internal_finalize::legacy_overlap_warning(&manifest));
+
+    assert_eq!(
+        recover_split_manifest(&db, &file, "s1", false).await,
+        Some((1, 240))
+    );
+    let page = db
+        .task_event_page(&["session:s1".into()], None, 10)
+        .unwrap();
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events[0].stage, "fallback");
+    assert_eq!(
+        page.events[0].message.as_deref(),
+        Some("录像已保存。因保留独有弹幕，1 处重复内容未裁剪，回放时可能重复。")
+    );
+    let mut obj = serde_json::Map::new();
+    db.annotate_delivery("s1", &mut obj).unwrap();
+    assert_eq!(obj.get("retainedJoins"), Some(&serde_json::json!(1)));
+    assert_eq!(obj.get("retainedChat"), Some(&serde_json::json!(1)));
+    assert_eq!(obj.get("retainedOverlap"), Some(&serde_json::json!(0)));
+    assert_eq!(obj.get("retainedCut"), Some(&serde_json::json!(0)));
+}
+
+#[tokio::test]
+async fn legacy_suspected_overlap_recovery_keeps_generic_warning_without_chat_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("legacy.flv");
+    std::fs::write(segment::part_name(&source, 0), vec![9u8; 100]).unwrap();
+    let mut manifest = fallback_test_manifest(&source, vec![clip("s1", &source, 0, None)]);
+    manifest.version = 3;
+    manifest.suspected_overlap = true;
+    manifest.retained = None;
+    let file = manifest_path(&source);
+    write_manifest(&file, &manifest).unwrap();
+    let db = Db::open(Path::new(":memory:")).unwrap();
+    seed_recovery_session(&db, &source);
+    db.set_split_manifest("s1", file.to_str()).unwrap();
+    assert!(internal_finalize::legacy_overlap_warning(&manifest));
+
+    assert_eq!(
+        recover_split_manifest(&db, &file, "s1", false).await,
+        Some((1, 100))
+    );
+    let page = db
+        .task_event_page(&["session:s1".into()], None, 10)
+        .unwrap();
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(
+        page.events[0].message.as_deref(),
+        Some("录像已保存。续录去重未完成，断流附近可能出现重复画面和声音。")
+    );
+    let mut obj = serde_json::Map::new();
+    db.annotate_delivery("s1", &mut obj).unwrap();
+    assert!(!obj.contains_key("retainedJoins"));
+    assert!(!obj.contains_key("retainedChat"));
+}
+
+#[tokio::test]
+async fn internal_unverified_and_chat_retained_keep_distinct_counts_and_notices() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("mixed.flv");
+    std::fs::write(segment::part_name(&source, 0), vec![3u8; 100]).unwrap();
+    let mut manifest = fallback_test_manifest(&source, vec![clip("s1", &source, 0, None)]);
+    manifest.version = 6;
+    manifest.suspected_overlap = true;
+    manifest.retained = Some(crate::db::RetainedCounts::from_parts(1, 0, 0, 0));
+    manifest.internal_summary = Some(internal_finalize::InternalRepairSummary {
+        protected_unverified: 1,
+        ..Default::default()
+    });
+    let file = manifest_path(&source);
+    write_manifest(&file, &manifest).unwrap();
+    let db = Db::open(Path::new(":memory:")).unwrap();
+    seed_recovery_session(&db, &source);
+    db.set_split_manifest("s1", file.to_str()).unwrap();
+
+    assert_eq!(
+        recover_split_manifest(&db, &file, "s1", false).await,
+        Some((1, 100))
+    );
+    let page = db
+        .task_event_page(&["session:s1".into()], None, 10)
+        .unwrap();
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events[0].stage, "internal_repair");
+    assert_eq!(
+        page.events[0].message.as_deref(),
+        Some("录像已保存。有 1 处未能核对弹幕归档，保留了重复内容。因保留独有弹幕，1 处重复内容未裁剪，回放时可能重复。")
+    );
+    let mut obj = serde_json::Map::new();
+    db.annotate_delivery("s1", &mut obj).unwrap();
+    assert_eq!(obj.get("retainedJoins"), Some(&serde_json::json!(2)));
+    assert_eq!(obj.get("retainedChat"), Some(&serde_json::json!(1)));
+    assert_eq!(obj.get("retainedOverlap"), Some(&serde_json::json!(0)));
+    assert_eq!(obj.get("retainedCut"), Some(&serde_json::json!(0)));
 }

@@ -316,7 +316,7 @@ test("monitor, task center, and recordings reuse structured restore/overlap stat
   assert.match(recordings, /media\.overlapUnsafe/);
   assert.doesNotMatch(recordings, /overlapNotSkipped/);
   assert.match(recordings, /resolveSafeOverlapMs\(candidate, watched, item\.durationMs\)/);
-  assert.match(recordings, /mergeNotice\(base, result\)/);
+  assert.match(recordings, /mergeNotice\(base, result(?:, outputSpec)?\)/);
 
   for (const lang of [zh, en]) {
     assert.match(lang.media.overlapProtected, /独有弹幕|unique chat/i);

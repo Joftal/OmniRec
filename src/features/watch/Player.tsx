@@ -33,6 +33,7 @@ import {
   requestDocumentFullscreen,
 } from "../../lib/fullscreenCompat";
 import { formatDroppedFrames, type PlayerStats } from "./playerStats";
+import { mediaSpecLabel } from "../recording/mediaSpec";
 import {
   ClipContinuityTracker,
   isInitialFrameAlignment,
@@ -84,6 +85,15 @@ type Props = {
   showStats?: boolean;
   /** 统计每秒更新一次；外层只用于标题栏展示，不参与播放器渲染。 */
   onStatsChange?: (stats: PlayerStats | null) => void;
+  /**
+   * 当前播放媒体的实际规格（不含目标档位与显示区域）。
+   * 视频尺寸始终读取播放器实际解码的 videoWidth / videoHeight。
+   */
+  mediaSpec?: {
+    quality?: string | null;
+    mediaKind?: "recording" | "merge" | null;
+    outputMixedDimensions?: boolean | null;
+  };
   /** 画质菜单（直播才有）。选项由平台能力清单提供。 */
   quality?: {
     value: number;
@@ -279,6 +289,7 @@ export default function Player({
   statsCorner = "top-right",
   showStats = true,
   onStatsChange,
+  mediaSpec,
   quality,
   lines,
   onReload,
@@ -1310,6 +1321,26 @@ export default function Player({
 
   const playbackPct = durationMs && durationMs > 0 ? Math.min(100, ((scrubMs ?? positionMs) / durationMs) * 100) : 0;
   const droppedText = formatDroppedFrames(stats);
+  const hasVideoDims = stats.width > 0 && stats.height > 0;
+  const statsSpecLabel = hasVideoDims
+    ? mediaSpecLabel({
+        quality: mediaSpec?.mediaKind === "merge" ? null : (mediaSpec?.quality ?? null),
+        videoWidth: stats.width,
+        videoHeight: stats.height,
+        mediaKind: mediaSpec?.mediaKind ?? null,
+        outputMixedDimensions:
+          mediaSpec?.mediaKind === "merge" ? (mediaSpec?.outputMixedDimensions ?? null) : null,
+      })
+    : "";
+  const statsLabel = statsSpecLabel
+    ? [
+        statsSpecLabel,
+        stats.kbps > 0 ? stats.kbps + " kbps" : null,
+        droppedText ? t("watch.stats.dropped") + " " + droppedText : null,
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : "";
 
   const autoLabel = quality?.actual
     ? t("watch.autoQuality", { q: quality.actual })
@@ -1625,10 +1656,11 @@ export default function Player({
         </button>
       ) : null}
 
-      {showStats && stats.width > 0 && chromeShown ? (
+      {showStats && hasVideoDims && chromeShown ? (
         <div
+          title={statsLabel}
           className={[
-            "pointer-events-none absolute z-10 rounded-badge bg-black/40 px-1.5 py-0.5 font-mono text-micro leading-4 text-white/55 backdrop-blur-[2px]",
+            "pointer-events-none absolute z-10 max-w-[calc(100%-1.25rem)] truncate rounded-badge bg-black/40 px-1.5 py-0.5 font-mono text-micro leading-4 text-white/55 backdrop-blur-[2px]",
             statsCorner === "bottom-left"
               ? vod
                 ? "bottom-[62px] left-2.5"
@@ -1636,9 +1668,7 @@ export default function Player({
               : "right-2 top-2",
           ].join(" ")}
         >
-          {stats.width + "x" + stats.height}
-          {stats.kbps > 0 ? " · " + stats.kbps + " kbps" : ""}
-          {droppedText ? " · " + t("watch.stats.dropped") + " " + droppedText : ""}
+          {statsLabel}
         </div>
       ) : null}
 

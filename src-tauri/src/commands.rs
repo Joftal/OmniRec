@@ -418,6 +418,9 @@ pub async fn room_add(
         last_session_reason: None,
         last_session_file_size: 0,
         last_session_quality: None,
+        last_session_video_width: None,
+        last_session_video_height: None,
+        last_session_specs_mixed: false,
         removed_at: None,
         note: String::new(),
         tags: String::new(),
@@ -1335,6 +1338,9 @@ fn import_rooms_batch(
             last_session_reason: None,
             last_session_file_size: 0,
             last_session_quality: None,
+            last_session_video_width: None,
+            last_session_video_height: None,
+            last_session_specs_mixed: false,
             removed_at: None,
             note: String::new(),
             tags: String::new(),
@@ -2162,6 +2168,9 @@ pub async fn session_remux(
         path: outcome.path.display().to_string(),
         size: outcome.size,
         duration_ms: None,
+        video_width: outcome.video_width,
+        video_height: outcome.video_height,
+        mixed_dimensions: None,
         shortfall_ms: None,
         warning: None,
         message: Some("已转封装为 MP4，源封装已保留".into()),
@@ -2334,6 +2343,9 @@ fn prepare_burn(state: &AppState, id: &str) -> Result<(BurnGuard, Option<PostRes
             .unwrap_or(0),
         path: path.display().to_string(),
         duration_ms: None,
+        video_width: None,
+        video_height: None,
+        mixed_dimensions: None,
         shortfall_ms: None,
         warning: None,
         message: Some("已补登记上次生成的烧录版".into()),
@@ -2432,6 +2444,9 @@ async fn run_burn_session(
         path: burned.display().to_string(),
         size: outcome.size,
         duration_ms: None,
+        video_width: outcome.video_width,
+        video_height: outcome.video_height,
+        mixed_dimensions: None,
         shortfall_ms: None,
         warning: None,
         message: Some(format!(
@@ -2633,6 +2648,10 @@ pub async fn finalize_retry(
     match crate::recorder::retry_finalize_with_lease(&state.db, &owner, lease).await {
         Ok(()) => {
             job.finish("done", Some("收尾完成"));
+            if let Ok(Some(row)) = state.db.get_session(&owner) {
+                let group = row.group_id.unwrap_or(row.id);
+                let _ = app.emit("recording://report-changed", &group);
+            }
             auto_merge::schedule(&app, Some(owner));
             let _ = app.emit(EVENT_ROOMS_CHANGED, ());
             Ok(())
@@ -2730,6 +2749,9 @@ pub async fn post_retry(
         path: outcome.path.display().to_string(),
         size: outcome.size,
         duration_ms: None,
+        video_width: outcome.video_width,
+        video_height: outcome.video_height,
+        mixed_dimensions: None,
         shortfall_ms: None,
         warning: None,
         message: None,
@@ -3044,6 +3066,12 @@ struct MergeRegistration {
     duration_ms: i64,
     danmaku_path: Option<String>,
     danmaku_count: i64,
+    #[serde(default)]
+    video_width: Option<u32>,
+    #[serde(default)]
+    video_height: Option<u32>,
+    #[serde(default)]
+    mixed_dimensions: Option<bool>,
 }
 
 async fn finish_merge_registration(
@@ -3063,9 +3091,14 @@ async fn finish_merge_registration(
     let path = Path::new(&pending.result.path);
     // Receipts written before measured durations were stored used the input estimate.
     if pending.result.duration_ms.is_none() && pending.session.duration_ms > 0 {
-        let measured = crate::post::media_duration_ms(path).await.ok_or_else(|| {
-            AppError::Ffmpeg("无法核对旧登记单的成品时长，请检查 ffprobe 后重试".into())
-        })?;
+        let info = crate::post::probe_burn_source(path).await.ok();
+        let measured = info
+            .as_ref()
+            .and_then(|value| (value.duration_ms > 0).then_some(value.duration_ms))
+            .ok_or_else(|| {
+                AppError::Ffmpeg("无法核对旧登记单的成品时长，请检查 ffprobe 后重试".into())
+            })?;
+        let video_size = info.as_ref().and_then(|value| value.display_size());
         let duration =
             i64::try_from(measured).map_err(|_| AppError::Ffmpeg("成品时长超限".into()))?;
         if pending
@@ -3078,7 +3111,11 @@ async fn finish_merge_registration(
             pending.result.shortfall_ms = (gap >= 3000).then_some(gap);
         }
         pending.result.duration_ms = Some(measured);
+        pending.result.video_width = video_size.map(|(w, _)| w);
+        pending.result.video_height = video_size.map(|(_, h)| h);
         pending.session.duration_ms = duration;
+        pending.session.video_width = video_size.map(|(w, _)| w);
+        pending.session.video_height = video_size.map(|(_, h)| h);
     }
     let session = merged_session(pending.session, &pending.result);
     if let Some(existing) = db.get_session(&session.id)? {
@@ -3781,6 +3818,11 @@ fn merge_registration(
     merged: &PostResult,
     danmaku: Option<&std::path::Path>,
 ) -> MergeRegistration {
+    let (video_width, video_height) = merged
+        .video_width
+        .zip(merged.video_height)
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .unzip();
     MergeRegistration {
         id,
         room_id: room_id.to_string(),
@@ -3788,21 +3830,34 @@ fn merge_registration(
         duration_ms: i64::try_from(merged.duration_ms.unwrap_or(0)).unwrap_or(i64::MAX),
         danmaku_path: danmaku.map(|path| path.to_string_lossy().into_owned()),
         danmaku_count: danmaku.map(count_lines).unwrap_or(0),
+        video_width,
+        video_height,
+        mixed_dimensions: merged.mixed_dimensions,
     }
 }
 
 fn merged_session(registration: MergeRegistration, merged: &PostResult) -> RecordSession {
+    let (video_width, video_height) = registration
+        .video_width
+        .zip(registration.video_height)
+        .or_else(|| merged.video_width.zip(merged.video_height))
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .unzip();
     RecordSession {
         id: registration.id,
         room_id: registration.room_id,
         started_at: registration.ended_at - registration.duration_ms / 1000,
         ended_at: Some(registration.ended_at),
         status: "finished".into(),
+        media_kind: omnirec_ipc::MediaKind::Merge,
         reason: Some("merge".into()),
         file_path: Some(merged.path.clone()),
         file_size: merged.size,
         duration_ms: registration.duration_ms,
         quality: None,
+        video_width,
+        video_height,
+        output_mixed_dimensions: registration.mixed_dimensions.or(merged.mixed_dimensions),
         quality_history: Vec::new(),
         line: None,
         error: None,
@@ -4010,11 +4065,15 @@ mod tests {
             started_at,
             ended_at: Some(started_at + 60),
             status: "finished".into(),
+            media_kind: omnirec_ipc::MediaKind::Recording,
             reason: Some("stopped".into()),
             file_path: Some(file.display().to_string()),
             file_size: 1,
             duration_ms: 60_000,
             quality: None,
+            video_width: None,
+            video_height: None,
+            output_mixed_dimensions: None,
             quality_history: Vec::new(),
             line: None,
             error: None,
@@ -4053,6 +4112,9 @@ mod tests {
                 path: "out.mp4".into(),
                 size: 10,
                 duration_ms: Some(120_000),
+                video_width: None,
+                video_height: None,
+                mixed_dimensions: None,
                 shortfall_ms: None,
                 warning: None,
                 message: None,
@@ -4064,6 +4126,9 @@ mod tests {
                 duration_ms: 120_000,
                 danmaku_path: None,
                 danmaku_count: 0,
+                video_width: None,
+                video_height: None,
+                mixed_dimensions: None,
             },
             sha256: None,
         };
@@ -4509,6 +4574,9 @@ mod tests {
                 path: "out.mp4".into(),
                 size: staged.metadata().unwrap().len() as i64,
                 duration_ms: Some(1_000),
+                video_width: None,
+                video_height: None,
+                mixed_dimensions: None,
                 shortfall_ms: None,
                 message: None,
                 warning: None,
@@ -4520,6 +4588,9 @@ mod tests {
                 duration_ms: 1_000,
                 danmaku_path: Some("out.jsonl".into()),
                 danmaku_count: 1,
+                video_width: None,
+                video_height: None,
+                mixed_dimensions: None,
             },
             sidecars: merge_publication::sidecars(&staged).unwrap(),
             sha256: Some(crate::fsutil::file_sha256(&staged).unwrap()),
@@ -4887,6 +4958,9 @@ mod tests {
             last_session_reason: None,
             last_session_file_size: 0,
             last_session_quality: None,
+            last_session_video_width: None,
+            last_session_video_height: None,
+            last_session_specs_mixed: false,
             note: String::new(),
             tags: String::new(),
             title_include: include.map(str::to_string),
@@ -6597,6 +6671,9 @@ mod tests {
             path: video.display().to_string(),
             size: 12,
             duration_ms: Some(125_000),
+            video_width: Some(1920),
+            video_height: Some(1080),
+            mixed_dimensions: Some(true),
             shortfall_ms: None,
             warning: None,
             message: Some("合并 2 段".into()),
@@ -6626,7 +6703,23 @@ mod tests {
             "媒体库条目必须能拿到弹幕轨路径"
         );
         let session = db.get_session(&item.id).unwrap().unwrap();
+        assert_eq!(item.media_kind, omnirec_ipc::MediaKind::Merge);
+        assert_eq!(item.video_width, Some(1920));
+        assert_eq!(item.video_height, Some(1080));
+        assert_eq!(item.output_mixed_dimensions, Some(true));
+        assert_eq!(session.media_kind, omnirec_ipc::MediaKind::Merge);
+        assert_eq!(session.quality, None);
+        assert_eq!(session.video_width, Some(1920));
+        assert_eq!(session.video_height, Some(1080));
+        assert_eq!(session.output_mixed_dimensions, Some(true));
         assert_eq!(session.reason.as_deref(), Some("merge"));
+        let legacy: MergeRegistration = serde_json::from_str(
+            r#"{"id":"old","roomId":"r","endedAt":10,"durationMs":1000,"danmakuPath":null,"danmakuCount":0}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.video_width, None);
+        assert_eq!(legacy.video_height, None);
+        assert_eq!(legacy.mixed_dimensions, None);
         assert_eq!(session.status, "finished");
         assert_eq!(session.post_mode, "source");
         assert_eq!(session.post_state, "done");
@@ -6645,6 +6738,9 @@ mod tests {
             path: "out.mp4".into(),
             size: 1,
             duration_ms: Some(1_000),
+            video_width: None,
+            video_height: None,
+            mixed_dimensions: None,
             shortfall_ms: None,
             warning: None,
             message: Some("共 2 段".into()),
@@ -6680,6 +6776,9 @@ mod tests {
             path: "out.mp4".into(),
             size: 1,
             duration_ms: Some(1_000),
+            video_width: None,
+            video_height: None,
+            mixed_dimensions: None,
             shortfall_ms: None,
             warning: None,
             message: Some("共 2 段".into()),
@@ -6708,6 +6807,9 @@ mod tests {
             path: "out.mp4".into(),
             size: 1,
             duration_ms: Some(1_000),
+            video_width: None,
+            video_height: None,
+            mixed_dimensions: None,
             shortfall_ms: None,
             warning: None,
             message: Some("共 2 段".into()),

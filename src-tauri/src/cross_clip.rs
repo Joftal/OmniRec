@@ -6,7 +6,7 @@ pub(crate) mod profile;
 pub(crate) mod sample;
 #[cfg(test)]
 mod tests;
-pub(crate) use plan::{merge_safe, prepare, Preview, Receipt};
+pub(crate) use plan::{check_merge_safe, prepare, ChatCheck, Preview, Receipt};
 use policy::{OverlapReason, OverlapResult};
 use sample::{DetectError, DetectOutcome};
 
@@ -452,5 +452,5 @@ pub(crate) async fn media_chat_protected(
     else {
         return Ok(false);
     };
-    Ok(!plan::skip_safe(db, &new, ms).await)
+    Ok(plan::check_skip_safe(db, &new, ms).await == plan::ChatCheck::Protected)
 }

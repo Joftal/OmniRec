@@ -93,6 +93,15 @@ pub struct RoomRecord {
     pub last_session_file_size: i64,
     /// 最近一场录制实际拿到的清晰度描述（如「2K · FLV · H.264」）；None 表示还没有录制。
     pub last_session_quality: Option<String>,
+    /// 最近一场分组规格一致时的实际视频显示宽度（像素）；多段不一致或未确认时为 None。
+    #[serde(default)]
+    pub last_session_video_width: Option<u32>,
+    /// 最近一场分组规格一致时的实际视频显示高度（像素）；多段不一致或未确认时为 None。
+    #[serde(default)]
+    pub last_session_video_height: Option<u32>,
+    /// 最近一场分组内各段的实际画质或分辨率是否不一致（含部分已知部分未知）。
+    #[serde(default)]
+    pub last_session_specs_mixed: bool,
     /// 主播本地备注（可当成本地 ID）与标签（逗号分隔）。
     pub note: String,
     pub tags: String,
@@ -157,6 +166,12 @@ pub struct RecordingInfo {
     /// 本次已确认写入的源流格式（flv / hls / ts）；未知时为 None。
     #[serde(default)]
     pub source_format: Option<String>,
+    /// 当前进程已确认落盘的实际视频显示宽度（像素，已按 SAR 与旋转展开）；未确认时为 None。
+    #[serde(default)]
+    pub video_width: Option<u32>,
+    /// 当前进程已确认落盘的实际视频显示高度（像素，已按 SAR 与旋转展开）；未确认时为 None。
+    #[serde(default)]
+    pub video_height: Option<u32>,
     /// 本场目标档位与展示名（实际 quality 可能因匿名/Cookie 失效而降档）
     #[ts(type = "number")]
     pub target_qn: u32,
@@ -500,6 +515,16 @@ pub struct QualitySegment {
     pub line: String,
 }
 
+/// 录像条目来源类型：原始录制或合并成片。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../../src/lib/bindings/")]
+pub enum MediaKind {
+    #[default]
+    Recording,
+    Merge,
+}
+
 /// 一次录制记录（历史页数据源）。
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -516,12 +541,24 @@ pub struct RecordSession {
     /// stream_ended 表示已确认下播，stream_interrupted 表示中断且未确认下播。
     /// 其他常见值包括 stopped、error、app_exit、network_wait_timeout、proxy_repair_timeout。
     pub reason: Option<String>,
+    /// 录像条目来源类型：recording（原录制）或 merge（合并成片）。
+    #[serde(default)]
+    pub media_kind: MediaKind,
     pub file_path: Option<String>,
     #[ts(type = "number")]
     pub file_size: i64,
     #[ts(type = "number")]
     pub duration_ms: i64,
     pub quality: Option<String>,
+    /// 已确认的实际视频显示宽度（像素）；合并成片为实际输出宽度；未确认时为 None。
+    #[serde(default)]
+    pub video_width: Option<u32>,
+    /// 已确认的实际视频显示高度（像素）；合并成片为实际输出高度；未确认时为 None。
+    #[serde(default)]
+    pub video_height: Option<u32>,
+    /// 仅合并成片有意义：输入各段分辨率是否不一致；普通录像或旧记录未知时为 None。
+    #[serde(default)]
+    pub output_mixed_dimensions: Option<bool>,
     /// 本场各时段的实际画质；空数组表示旧记录只有单值 quality
     pub quality_history: Vec<QualitySegment>,
     /// 实际使用的线路组名
@@ -571,6 +608,15 @@ pub struct PostResult {
     /// 合并成品实测时长。
     #[ts(type = "number | null")]
     pub duration_ms: Option<u64>,
+    /// 实际输出视频显示宽度（像素）；无视频产物或未确认时为 None。
+    #[serde(default)]
+    pub video_width: Option<u32>,
+    /// 实际输出视频显示高度（像素）；无视频产物或未确认时为 None。
+    #[serde(default)]
+    pub video_height: Option<u32>,
+    /// 仅合并产物有意义：输入各段分辨率是否不一致；其他产物或旧记录未知时为 None。
+    #[serde(default)]
+    pub mixed_dimensions: Option<bool>,
     /// 达到提醒阈值的合并时长差。
     #[ts(type = "number | null")]
     pub shortfall_ms: Option<u64>,
@@ -1487,6 +1533,23 @@ pub struct StageView {
     pub percent: Option<i64>,
 }
 
+/// Run 内单个片段的实际媒体规格，供任务详情按段展示。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../src/lib/bindings/")]
+pub struct RunClipSpec {
+    pub session_id: String,
+    /// 从 1 开始的片段序号（与 TaskView.clipIndex 一致）。
+    pub clip_index: u32,
+    pub quality: Option<String>,
+    pub video_width: Option<u32>,
+    pub video_height: Option<u32>,
+    pub status: String,
+    /// 当前正在采集的片段为 true。
+    #[serde(default)]
+    pub active: bool,
+}
+
 /// 一条 Run 展示所需的全部信息。
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -1495,6 +1558,9 @@ pub struct RunView {
     /// session:{id} 或 task:{id}，前端做 key 与详情选择
     pub id: String,
     pub room: Option<RunRoom>,
+    /// Run 的来源类型：recording（原录制）或 merge（合并成片）；独立任务为 None。
+    #[serde(default)]
+    pub media_kind: Option<MediaKind>,
     /// recording | finalizing | running | queued | done | failed | partial | cancelled | interrupted
     pub state: String,
     /// recording / starting / finalizing / postprocessing / merging / exporting / queued / done / failed / cancelled / interrupted
@@ -1510,6 +1576,21 @@ pub struct RunView {
     #[ts(type = "number")]
     pub bytes: i64,
     pub quality: Option<String>,
+    /// 单段或全组规格一致时的实际视频显示宽度；合并成片为实际输出宽度；多段不一致或未知时为 None。
+    #[serde(default)]
+    pub video_width: Option<u32>,
+    /// 单段或全组规格一致时的实际视频显示高度；合并成片为实际输出高度；多段不一致或未知时为 None。
+    #[serde(default)]
+    pub video_height: Option<u32>,
+    /// 多段原录制中各段的实际画质或分辨率是否不一致（含部分已知部分未知）。
+    #[serde(default)]
+    pub specs_mixed: bool,
+    /// 仅合并成片有意义：输入各段分辨率是否不一致；普通录制或旧记录未知时为 None。
+    #[serde(default)]
+    pub output_mixed_dimensions: Option<bool>,
+    /// 本条 Run 包含的各段实际媒体规格（按 clipIndex 升序）；合并成片与独立任务为空数组。
+    #[serde(default)]
+    pub clips: Vec<RunClipSpec>,
     pub tasks: Vec<TaskView>,
     pub stages: Vec<StageView>,
     /// 收尾阶段失败/中断且还有可恢复的分片清单，才允许「重试收尾」。
@@ -1661,6 +1742,24 @@ pub struct MediaItem {
     #[ts(type = "number")]
     pub started_at: i64,
     pub status: String,
+    /// 录像条目来源类型：recording（原录制）或 merge（合并成片）。
+    #[serde(default)]
+    pub media_kind: MediaKind,
+    /// 当前片段已确认的实际录制画质；合并成片或未知时为 None。
+    #[serde(default)]
+    pub quality: Option<String>,
+    /// 当前片段已确认的实际视频显示宽度（像素）；合并成片为实际输出宽度；未知时为 None。
+    #[serde(default)]
+    pub video_width: Option<u32>,
+    /// 当前片段已确认的实际视频显示高度（像素）；合并成片为实际输出高度；未知时为 None。
+    #[serde(default)]
+    pub video_height: Option<u32>,
+    /// 仅合并成片有意义：输入各段分辨率是否不一致；普通录像或旧记录未知时为 None。
+    #[serde(default)]
+    pub output_mixed_dimensions: Option<bool>,
+    /// 整组统计：同组全部非 absorbed 片段的实际画质或分辨率是否不一致（不受分页影响）。
+    #[serde(default)]
+    pub group_spec_mixed: bool,
     #[ts(type = "number")]
     pub danmaku_count: i64,
     /// 弹幕 JSONL 的绝对路径；没有弹幕时为 null

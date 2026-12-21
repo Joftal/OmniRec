@@ -40,6 +40,18 @@ lastSessionStatus: string | null, lastSessionReason: string | null, lastSessionF
  */
 lastSessionQuality: string | null,
 /**
+ * 最近一场分组规格一致时的实际视频显示宽度（像素）；多段不一致或未确认时为 None。
+ */
+lastSessionVideoWidth: number | null,
+/**
+ * 最近一场分组规格一致时的实际视频显示高度（像素）；多段不一致或未确认时为 None。
+ */
+lastSessionVideoHeight: number | null,
+/**
+ * 最近一场分组内各段的实际画质或分辨率是否不一致（含部分已知部分未知）。
+ */
+lastSessionSpecsMixed: boolean,
+/**
  * 主播本地备注（可当成本地 ID）与标签（逗号分隔）。
  */
 note: string, tags: string,

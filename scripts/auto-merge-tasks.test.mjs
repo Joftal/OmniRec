@@ -344,7 +344,7 @@ test("298 plan dialog refreshes preview on demand and only merges after explicit
   assert.match(todoSource, /if \(!acquireAction\(item\.groupId, "preview"\)\) return;/);
   assert.match(todoSource, /releaseAction\(current\.groupId, "preview"\)/);
   assert.match(todoSource, /phase: "merge-error"/);
-  assert.match(todoSource, /mergeNotice\(base, result\)/);
+  assert.match(todoSource, /mergeNotice\(base, result, outputSpec\)/);
   assert.match(todoSource, /media\.mergeDoneShort/);
   assert.match(todoSource, /media\.mergeDone/);
   assert.match(todoSource, /media\.mergeChatWarning/);
@@ -367,7 +367,18 @@ test("298 plan dialog refreshes preview on demand and only merges after explicit
   assert.match(todoSource, /tasks\.autoMergeViewPlan/);
   assert.match(todoSource, /tasks\.autoMergeDismiss/);
   assert.match(todoSource, /tasks\.autoMergeLosslessChanged/);
+  assert.match(todoSource, /tasks\.autoMergeLosslessOutput/);
   assert.match(todoSource, /tasks\.autoMergeConfirmLossless/);
+  assert.match(todoSource, /mediaSpecLabel\(mergeOutputSpecInput\(item\)\)/);
+  assert.match(todoSource, /mediaSpecLabel\(mergeOutputSpecInput\(preview\)\)/);
+  assert.match(todoSource, /useRecordingReports\(/);
+  assert.match(todoSource, /<RecordingReportNotice/);
+  assert.match(todoSource, /mergePreviewEntries\(preview, translate\)/);
+  assert.match(todoSource, /role="status"/);
+  assert.doesNotMatch(todoSource, /preview\.width \+ " × " \+ preview\.height/);
+  assert.equal(typeof zh.tasks.autoMergeLosslessOutput, "string");
+  assert.equal(typeof en.tasks.autoMergeLosslessOutput, "string");
+  assert.doesNotMatch(en.tasks.autoMergeLosslessOutput, CJK);
   assert.match(planSource, /media\.mergeSpecSpaceValue/);
   assert.match(planSource, /media\.mergeSpecArchiveValue/);
 

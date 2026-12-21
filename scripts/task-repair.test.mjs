@@ -342,3 +342,106 @@ test("291 task detail and event search render localized, wrapped messages", () =
   // 搜索结果的阶段/状态仍走同一套映射，新阶段不会显示为“未知阶段”。
   assert.match(tasksSource, /stageLabel\(t, hit\.stage\)\}\s*·\s*\{stateLabel\(t, hit\.state\)\}/);
 });
+
+test("304 five new retained and unverified sentences localize with exact parity and singular/plural", () => {
+  const newKeys = [
+    "danmakuUnverifiedOne",
+    "danmakuUnverifiedMany",
+    "retainedChatOne",
+    "retainedChatMany",
+    "retainedOverlapOne",
+    "retainedOverlapMany",
+    "retainedCutOne",
+    "retainedCutMany",
+    "retainedUnclassifiedOne",
+    "retainedUnclassifiedMany",
+  ];
+  for (const key of newKeys) {
+    assert.equal(typeof zh.tasks.repair[key], "string", `zh missing tasks.repair.${key}`);
+    assert.equal(typeof en.tasks.repair[key], "string", `en missing tasks.repair.${key}`);
+    assert.doesNotMatch(en.tasks.repair[key], CJK, `English copy leaks Chinese: ${key}`);
+  }
+
+  // 与 src-tauri/src/i18n.rs 五条新句英文措辞保持一致。
+  const cases = [
+    [
+      "录像已保存。有 1 处未能核对弹幕归档，保留了重复内容。",
+      "Recording saved. 1 section could not verify the danmaku archive, so the duplicated content was kept.",
+    ],
+    [
+      "录像已保存。有 2 处未能核对弹幕归档，保留了重复内容。",
+      "Recording saved. 2 sections could not verify the danmaku archive, so the duplicated content was kept.",
+    ],
+    [
+      "录像已保存。因保留独有弹幕，1 处重复内容未裁剪，回放时可能重复。",
+      "Recording saved. Kept 1 duplicate section to preserve unique danmaku; playback may repeat.",
+    ],
+    [
+      "录像已保存。因保留独有弹幕，01 处重复内容未裁剪，回放时可能重复。",
+      "Recording saved. Kept 01 duplicate section to preserve unique danmaku; playback may repeat.",
+    ],
+    [
+      "录像已保存。因保留独有弹幕，3 处重复内容未裁剪，回放时可能重复。",
+      "Recording saved. Kept 3 duplicate sections to preserve unique danmaku; playback may repeat.",
+    ],
+    [
+      "录像已保存。1 处交界无法确认是否重复，已保留全部内容。",
+      "Recording saved. 1 transition could not be confirmed as duplicate; all content was kept.",
+    ],
+    [
+      "录像已保存。2 处交界无法确认是否重复，已保留全部内容。",
+      "Recording saved. 2 transitions could not be confirmed as duplicate; all content was kept.",
+    ],
+    [
+      "录像已保存。1 处无法确认安全切点，已保留全部内容。",
+      "Recording saved. 1 transition had no confirmed safe cut point; all content was kept.",
+    ],
+    [
+      "录像已保存。12 处无法确认安全切点，已保留全部内容。",
+      "Recording saved. 12 transitions had no confirmed safe cut point; all content was kept.",
+    ],
+    [
+      "录像已保存。有 1 处交界无法安全去重，已保留全部内容，回放时可能重复。",
+      "Recording saved. Kept 1 transition in full because trimming was unsafe. Some content may repeat during playback.",
+    ],
+    [
+      "录像已保存。有 4 处交界无法安全去重，已保留全部内容，回放时可能重复。",
+      "Recording saved. Kept 4 transitions in full because trimming was unsafe. Some content may repeat during playback.",
+    ],
+  ];
+  for (const [source, expectedEn] of cases) {
+    assert.equal(localizeTaskMessage(source, tZh, "zh-CN"), source);
+    assert.equal(localizeTaskMessage(source, tEn, "en-US"), expectedEn);
+    assert.equal(localizeTaskMessage(source, tZh, "zh-CN"), source);
+  }
+
+  // 全部 11 句组合 + 位置行。
+  const combined =
+    "录像已保存。" +
+    "已修复 1 处重复画面和声音，保留原画质。" +
+    "有 2 处因弹幕时间无法确认，保留了重复内容。" +
+    "有 1 处未能核对弹幕归档，保留了重复内容。" +
+    "有 3 处无法安全修复，保留了重复内容。" +
+    "部分分片未能完成检查，已保留原内容。" +
+    "自动修复未完成，部分画面和声音可能重复。" +
+    "因保留独有弹幕，3 处重复内容未裁剪，回放时可能重复。" +
+    "2 处交界无法确认是否重复，已保留全部内容。" +
+    "1 处无法确认安全切点，已保留全部内容。" +
+    "有 4 处交界无法安全去重，已保留全部内容，回放时可能重复。" +
+    "续录去重未完成，断流附近可能出现重复画面和声音。" +
+    "位置：录像 00:30、录像 04:31";
+  const enDisplay = formatTaskMessage(combined, tEn, "en-US");
+  assert.equal(enDisplay?.kind, "repair");
+  assert.equal(enDisplay?.lines.length, 2);
+  assert.equal(
+    enDisplay?.lines[0],
+    "Recording saved. Repaired 1 duplicated video and audio section, keeping the original quality. 2 sections were kept duplicated because the danmaku timing could not be confirmed. 1 section could not verify the danmaku archive, so the duplicated content was kept. 3 sections could not be safely repaired, so the duplicated content was kept. Some segments could not be fully checked; the original content was kept. Automatic repair did not complete; some video and audio may be duplicated. Kept 3 duplicate sections to preserve unique danmaku; playback may repeat. 2 transitions could not be confirmed as duplicate; all content was kept. 1 transition had no confirmed safe cut point; all content was kept. Kept 4 transitions in full because trimming was unsafe. Some content may repeat during playback. Stream-recovery deduplication was incomplete; repeated video and audio may appear around reconnects.",
+  );
+  assert.equal(enDisplay?.lines[1], "Location: 录像 00:30, 录像 04:31");
+
+  // 含未知新句时拒绝半翻译，原样返回。
+  const unknown = "录像已保存。因保留独有弹幕，1 处重复内容未裁剪，回放时可能重复。未知新句。";
+  const unknownDisplay = formatTaskMessage(unknown, tEn, "en-US");
+  assert.equal(unknownDisplay?.kind, "plain");
+  assert.equal(unknownDisplay?.text, unknown);
+});

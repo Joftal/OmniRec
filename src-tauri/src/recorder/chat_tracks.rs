@@ -588,13 +588,26 @@ fn events_allow_hit(events: &[ProtectedEvent], window: &HitWindow) -> bool {
             .all(|event| event.reliable_ms.is_some())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InternalHitDecision {
+    Allow,
+    Protected,
+    Unverified,
+}
+
+pub(super) struct InternalProtection {
+    pub(super) kept: Vec<Hit>,
+    pub(super) protected: usize,
+    pub(super) unverified: usize,
+}
+
 async fn hit_allows(
     src: &Path,
     timeline: &Timeline,
     hit: &Hit,
     events: &[ProtectedEvent],
     cache: &mut HashMap<u32, Option<i64>>,
-) -> bool {
+) -> InternalHitDecision {
     let Some(first_part) = hit
         .spans
         .iter()
@@ -602,12 +615,12 @@ async fn hit_allows(
         .map(|span| span.part)
         .min()
     else {
-        return false;
+        return InternalHitDecision::Unverified;
     };
     let Some((anchor_first, media_start, media_end, wall_start, wall_end, overlap)) =
         timeline.run_anchor_for_part(first_part)
     else {
-        return false;
+        return InternalHitDecision::Unverified;
     };
     let overlap = overlap.max(0);
     let broad_start = wall_start.saturating_sub(overlap);
@@ -616,7 +629,7 @@ async fn hit_allows(
     let broad_first = events.partition_point(|event| event.rx < run_start);
     let broad_last = events.partition_point(|event| event.rx <= run_end);
     if broad_first == broad_last {
-        return true;
+        return InternalHitDecision::Allow;
     }
     let Some(window) = hit_window(
         src,
@@ -628,7 +641,7 @@ async fn hit_allows(
     )
     .await
     else {
-        return false;
+        return InternalHitDecision::Unverified;
     };
     let window = HitWindow {
         run_wall_start: run_start,
@@ -641,27 +654,35 @@ async fn hit_allows(
             .media_start
             .checked_add(tail.retained_ms.saturating_sub(hit.start_ms))
         else {
-            return false;
+            return InternalHitDecision::Unverified;
         };
         if events[broad_first..broad_last]
             .iter()
             .any(|event| event.reliable_ms.is_some_and(|ms| ms >= limit))
         {
-            return false;
+            return InternalHitDecision::Protected;
         }
     }
-    events_allow_hit(events, &window)
+    if events_allow_hit(events, &window) {
+        InternalHitDecision::Allow
+    } else {
+        InternalHitDecision::Protected
+    }
 }
 
-/// 核对片内重复处的新弹幕：只返回可以安全保留原位置的修复决定。
+/// 核对片内重复处的新弹幕：区分已确认弹幕保护（`protected`）与定位工具/时间窗失败（`unverified`）。
 /// 调用者仅在有归档时调用，并负责把错误与数量单独计入任务结果。
-pub(super) async fn protect_internal(
+pub(super) async fn protect_internal_classified(
     src: &Path,
     timeline: &Timeline,
     hits: Vec<Hit>,
-) -> Result<Vec<Hit>, AppError> {
+) -> Result<InternalProtection, AppError> {
     if hits.is_empty() {
-        return Ok(hits);
+        return Ok(InternalProtection {
+            kept: hits,
+            protected: 0,
+            unverified: 0,
+        });
     }
     let source = src.to_owned();
     let frozen_timeline = timeline.clone();
@@ -672,17 +693,38 @@ pub(super) async fn protect_internal(
     .await
     .map_err(|_| invalid())??;
     if events.is_empty() {
-        return Ok(hits);
+        return Ok(InternalProtection {
+            kept: hits,
+            protected: 0,
+            unverified: 0,
+        });
     }
     events.sort_by_key(|event| event.rx);
     let mut cache = HashMap::new();
     let mut kept = Vec::with_capacity(hits.len());
+    let mut protected = 0usize;
+    let mut unverified = 0usize;
     for hit in hits {
-        if hit_allows(src, timeline, &hit, &events, &mut cache).await {
-            kept.push(hit);
+        match hit_allows(src, timeline, &hit, &events, &mut cache).await {
+            InternalHitDecision::Allow => kept.push(hit),
+            InternalHitDecision::Protected => protected = protected.saturating_add(1),
+            InternalHitDecision::Unverified => unverified = unverified.saturating_add(1),
         }
     }
-    Ok(kept)
+    Ok(InternalProtection {
+        kept,
+        protected,
+        unverified,
+    })
+}
+
+#[cfg(test)]
+pub(super) async fn protect_internal(
+    src: &Path,
+    timeline: &Timeline,
+    hits: Vec<Hit>,
+) -> Result<Vec<Hit>, AppError> {
+    Ok(protect_internal_classified(src, timeline, hits).await?.kept)
 }
 
 #[cfg(test)]
@@ -916,5 +958,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(kept, vec![safe_hit]);
+    }
+
+    #[tokio::test]
+    async fn protect_internal_classified_marks_missing_part_duration_as_unverified() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("multi.flv");
+        let w = 1_000_000;
+        let timeline = linear_timeline(&src, w);
+        // first_part=1 > anchor_first=0 且分片 0 不存在，定位工具无法测时 -> unverified 而非 protected。
+        let missing_duration_hit = hit_on(1, 1_000, 2_000);
+        write_events(&src, &[(w + 2_000, "batch:0")]);
+        freeze(&src, "s1", &timeline, 1, 0, 0, Default::default()).unwrap();
+        let result = protect_internal_classified(&src, &timeline, vec![missing_duration_hit])
+            .await
+            .unwrap();
+        assert!(result.kept.is_empty());
+        assert_eq!(result.protected, 0);
+        assert_eq!(result.unverified, 1);
     }
 }

@@ -8,8 +8,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use omnirec_ipc::{
-    CredentialInfo, Incident, PlatformHealth, RecordSession, RoomRecord, RunRoom, RunView,
-    StageView, SystemHealth, TaskCenter, TaskSummary, TaskView,
+    CredentialInfo, Incident, MediaKind, PlatformHealth, RecordSession, RoomRecord, RunClipSpec,
+    RunRoom, RunView, StageView, SystemHealth, TaskCenter, TaskSummary, TaskView,
 };
 
 use crate::db::Db;
@@ -138,6 +138,9 @@ pub fn build(
         draft.started_at = recording.started_at;
         // 在录时长与监控行共用同一份有效媒体进度：等待/断流时它保持冻结，不随墙钟增长。
         draft.live_duration_ms = Some(recording.media_duration_ms);
+        draft.live_quality = Some(recording.quality.clone());
+        draft.live_video_width = recording.video_width;
+        draft.live_video_height = recording.video_height;
     }
 
     for room_id in recorder.starting_rooms() {
@@ -467,6 +470,10 @@ struct RunDraft {
     /// `Some(ms)` 表示该组有活动录制快照，值为有效媒体进度（尚未写入时内层为 None 即 0）；
     /// `None` 表示没有活动快照（例如收尾中或崩溃遗留的 recording 行）。
     live_duration_ms: Option<Option<i64>>,
+    /// 活动录制的最新实际画质与显示宽高；优先于尚未刷新的数据库行。
+    live_quality: Option<String>,
+    live_video_width: Option<u32>,
+    live_video_height: Option<u32>,
     /// 真实正在采集的会话（来自 recorder.active_all），优先于同组旧段的收尾状态。
     live_session_id: Option<String>,
     /// 该组内已经写入 capture_closed_at 的 recording 行：采集已安全结束，只差收尾登记。
@@ -584,6 +591,9 @@ impl RunDraft {
             finalize_message: None,
             finalize_manifest_ready: false,
             live_duration_ms: None,
+            live_quality: None,
+            live_video_width: None,
+            live_video_height: None,
             live_session_id: None,
             capture_closed: HashMap::new(),
             retry_blocked: false,
@@ -1143,15 +1153,14 @@ fn finish_run(mut draft: RunDraft, now: i64) -> RunView {
         state.into()
     };
 
-    let session = draft.session.as_ref();
-    let quality = session
-        .and_then(|session| session.quality.clone())
-        .or_else(|| {
-            draft
-                .record_task
-                .as_ref()
-                .and_then(|task| task.detail.clone())
-        });
+    let merged_output =
+        group_members.len() == 1 && group_members[0].reason.as_deref() == Some("merge");
+    let media_specs = resolve_run_media_specs(
+        &draft,
+        group_members,
+        merged_output,
+        live_member_id.as_deref(),
+    );
     let bytes: u64 = group_members
         .iter()
         .map(|member| {
@@ -1216,8 +1225,6 @@ fn finish_run(mut draft: RunDraft, now: i64) -> RunView {
     });
 
     // 成片的媒体起点由时长推算，不是用户实际开始合并的时刻。
-    let merged_output =
-        group_members.len() == 1 && group_members[0].reason.as_deref() == Some("merge");
     let merge_task = draft
         .tasks
         .iter()
@@ -1314,6 +1321,7 @@ fn finish_run(mut draft: RunDraft, now: i64) -> RunView {
     RunView {
         id: draft.id,
         room,
+        media_kind: media_specs.media_kind,
         state: state.into(),
         stage,
         started_at,
@@ -1321,10 +1329,168 @@ fn finish_run(mut draft: RunDraft, now: i64) -> RunView {
         failed_recently,
         duration_ms,
         bytes: bytes.min(i64::MAX as u64) as i64,
-        quality,
+        quality: media_specs.quality,
+        video_width: media_specs.video_width,
+        video_height: media_specs.video_height,
+        specs_mixed: media_specs.specs_mixed,
+        output_mixed_dimensions: media_specs.output_mixed_dimensions,
+        clips: media_specs.clips,
         tasks,
         stages,
         finalize_retry_ready,
+    }
+}
+
+struct ResolvedRunSpecs {
+    media_kind: Option<MediaKind>,
+    quality: Option<String>,
+    video_width: Option<u32>,
+    video_height: Option<u32>,
+    specs_mixed: bool,
+    output_mixed_dimensions: Option<bool>,
+    clips: Vec<RunClipSpec>,
+}
+
+fn normalized_quality(quality: Option<&str>) -> Option<String> {
+    quality
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn resolve_run_media_specs(
+    draft: &RunDraft,
+    group_members: &[RecordSession],
+    merged_output: bool,
+    live_member_id: Option<&str>,
+) -> ResolvedRunSpecs {
+    if merged_output {
+        let member = &group_members[0];
+        let (video_width, video_height) = member
+            .video_width
+            .zip(member.video_height)
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .unzip();
+        return ResolvedRunSpecs {
+            media_kind: Some(MediaKind::Merge),
+            quality: None,
+            video_width,
+            video_height,
+            specs_mixed: false,
+            output_mixed_dimensions: member.output_mixed_dimensions,
+            clips: Vec::new(),
+        };
+    }
+    if group_members.is_empty() {
+        let is_recording = draft.id.starts_with("session:")
+            || draft.id.starts_with("starting:")
+            || draft.record_task.is_some();
+        if is_recording {
+            let (video_width, video_height) = draft
+                .live_video_width
+                .zip(draft.live_video_height)
+                .filter(|&(w, h)| w > 0 && h > 0)
+                .unzip();
+            let quality = normalized_quality(draft.live_quality.as_deref()).or_else(|| {
+                draft
+                    .record_task
+                    .as_ref()
+                    .and_then(|task| normalized_quality(task.detail.as_deref()))
+            });
+            return ResolvedRunSpecs {
+                media_kind: Some(MediaKind::Recording),
+                quality,
+                video_width,
+                video_height,
+                specs_mixed: false,
+                output_mixed_dimensions: None,
+                clips: Vec::new(),
+            };
+        }
+        return ResolvedRunSpecs {
+            media_kind: None,
+            quality: None,
+            video_width: None,
+            video_height: None,
+            specs_mixed: false,
+            output_mixed_dimensions: None,
+            clips: Vec::new(),
+        };
+    }
+    let mut ordered: Vec<&RecordSession> = group_members.iter().collect();
+    ordered.sort_by(|a, b| {
+        a.clip_index
+            .cmp(&b.clip_index)
+            .then_with(|| a.started_at.cmp(&b.started_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let mut clips = Vec::with_capacity(ordered.len());
+    for member in ordered {
+        let active = live_member_id == Some(member.id.as_str());
+        let quality = if active {
+            normalized_quality(draft.live_quality.as_deref())
+                .or_else(|| normalized_quality(member.quality.as_deref()))
+        } else {
+            normalized_quality(member.quality.as_deref())
+        };
+        let (video_width, video_height) = if active {
+            draft
+                .live_video_width
+                .zip(draft.live_video_height)
+                .filter(|&(w, h)| w > 0 && h > 0)
+                .unzip()
+        } else {
+            member
+                .video_width
+                .zip(member.video_height)
+                .filter(|&(w, h)| w > 0 && h > 0)
+                .unzip()
+        };
+        clips.push(RunClipSpec {
+            session_id: member.id.clone(),
+            clip_index: member.clip_index.max(0) as u32 + 1,
+            quality,
+            video_width,
+            video_height,
+            status: member.status.clone(),
+            active,
+        });
+    }
+    let first = &clips[0];
+    let first_tier = crate::db::quality_tier_key(first.quality.as_deref());
+    let specs_mixed = clips.iter().skip(1).any(|clip| {
+        crate::db::quality_tier_key(clip.quality.as_deref()) != first_tier
+            || clip.video_width != first.video_width
+            || clip.video_height != first.video_height
+    });
+    let (quality, video_width, video_height) =
+        if let Some(active_clip) = clips.iter().find(|clip| clip.active) {
+            // 进行中 RunView 始终展示当前活动片段的实际规格，同时保留整组 specsMixed 与 clips。
+            (
+                active_clip.quality.clone(),
+                active_clip.video_width,
+                active_clip.video_height,
+            )
+        } else if specs_mixed {
+            (None, None, None)
+        } else {
+            let uniform_quality = if clips.iter().all(|clip| clip.quality == first.quality) {
+                first.quality.clone()
+            } else if !first_tier.is_empty() {
+                Some(first_tier.to_owned())
+            } else {
+                first.quality.clone()
+            };
+            (uniform_quality, first.video_width, first.video_height)
+        };
+    ResolvedRunSpecs {
+        media_kind: Some(MediaKind::Recording),
+        quality,
+        video_width,
+        video_height,
+        specs_mixed,
+        output_mixed_dimensions: None,
+        clips,
     }
 }
 
@@ -2698,10 +2864,14 @@ mod tests {
             ended_at: Some(200),
             status: "finished".into(),
             reason: Some("stopped".into()),
+            media_kind: MediaKind::Recording,
             file_path: Some("/tmp/a.mp4".into()),
             file_size: 1,
             duration_ms: 100,
             quality: None,
+            video_width: None,
+            video_height: None,
+            output_mixed_dimensions: None,
             quality_history: Vec::new(),
             line: None,
             error: None,
@@ -3610,6 +3780,7 @@ mod tests {
         RunView {
             id: id.into(),
             room: None,
+            media_kind: Some(MediaKind::Recording),
             state: "done".into(),
             stage: "done".into(),
             started_at: ended_at - 10,
@@ -3618,9 +3789,118 @@ mod tests {
             duration_ms: 1_000,
             bytes: 1,
             quality: None,
+            video_width: None,
+            video_height: None,
+            specs_mixed: false,
+            output_mixed_dimensions: None,
+            clips: Vec::new(),
             tasks: Vec::new(),
             stages: Vec::new(),
             finalize_retry_ready: false,
         }
+    }
+
+    #[test]
+    fn run_media_specs_handle_live_mixed_groups_and_merged_outputs() {
+        let make_session = |id: &str| {
+            let mut s = recorded_session("done");
+            s.id = id.into();
+            s
+        };
+        let mut c0 = make_session("c0");
+        c0.clip_index = 0;
+        c0.quality = Some("蓝光".into());
+        c0.video_width = Some(1920);
+        c0.video_height = Some(1080);
+
+        let mut c1 = make_session("c1");
+        c1.clip_index = 1;
+        c1.quality = Some("超清".into());
+        c1.video_width = Some(1280);
+        c1.video_height = Some(720);
+
+        let d = RunDraft::new("session:c0".into());
+        let mixed = resolve_run_media_specs(&d, &[c1.clone(), c0.clone()], false, None);
+        assert_eq!(mixed.media_kind, Some(MediaKind::Recording));
+        assert!(mixed.specs_mixed);
+        assert_eq!(mixed.quality, None);
+        assert_eq!(mixed.video_width, None);
+        assert_eq!(mixed.video_height, None);
+        assert_eq!(mixed.clips.len(), 2);
+        assert_eq!(mixed.clips[0].session_id, "c0");
+        assert_eq!(mixed.clips[0].clip_index, 1);
+        assert_eq!(mixed.clips[0].video_width, Some(1920));
+        assert_eq!(mixed.clips[1].session_id, "c1");
+        assert_eq!(mixed.clips[1].clip_index, 2);
+        assert_eq!(mixed.clips[1].video_width, Some(1280));
+
+        // 同规格一致组返回统一实际画质与像素。
+        let mut same1 = c0.clone();
+        same1.id = "c1".into();
+        same1.clip_index = 1;
+        let consistent = resolve_run_media_specs(&d, &[c0.clone(), same1], false, None);
+        assert!(!consistent.specs_mixed);
+        assert_eq!(consistent.quality.as_deref(), Some("蓝光"));
+        assert_eq!(consistent.video_width, Some(1920));
+        assert_eq!(consistent.video_height, Some(1080));
+
+        // 同档位仅 FLV/HLS/编码尾缀不同时视为一致组，返回去尾缀的档位名。
+        let mut suffix_a = make_session("sa");
+        suffix_a.clip_index = 0;
+        suffix_a.quality = Some("原画 · FLV · H.264".into());
+        suffix_a.video_width = Some(1920);
+        suffix_a.video_height = Some(1080);
+        let mut suffix_b = make_session("sb");
+        suffix_b.clip_index = 1;
+        suffix_b.quality = Some("原画 · HLS · H.265".into());
+        suffix_b.video_width = Some(1920);
+        suffix_b.video_height = Some(1080);
+        let suffix_same = resolve_run_media_specs(&d, &[suffix_a, suffix_b], false, None);
+        assert!(!suffix_same.specs_mixed);
+        assert_eq!(suffix_same.quality.as_deref(), Some("原画"));
+        assert_eq!(suffix_same.video_width, Some(1920));
+        assert_eq!(suffix_same.video_height, Some(1080));
+
+        // 进行中采集覆盖数据库旧值并返回当前活动段的实际值，同时保留 specsMixed 与 clips。
+        let mut live_draft = RunDraft::new("session:c0".into());
+        live_draft.live_quality = Some("原画".into());
+        live_draft.live_video_width = Some(2560);
+        live_draft.live_video_height = Some(1440);
+        let mut unknown = c0.clone();
+        unknown.id = "c1".into();
+        unknown.clip_index = 1;
+        unknown.video_width = None;
+        unknown.video_height = None;
+        let live_mixed =
+            resolve_run_media_specs(&live_draft, &[c0.clone(), unknown], false, Some("c0"));
+        assert!(live_mixed.specs_mixed);
+        assert_eq!(live_mixed.quality.as_deref(), Some("原画"));
+        assert_eq!(live_mixed.video_width, Some(2560));
+        assert_eq!(live_mixed.video_height, Some(1440));
+        assert_eq!(live_mixed.clips.len(), 2);
+        assert_eq!(live_mixed.clips[0].quality.as_deref(), Some("原画"));
+        assert_eq!(live_mixed.clips[0].video_width, Some(2560));
+        assert!(live_mixed.clips[0].active);
+
+        // 合并成片返回可辨类型和输出规格，不冒充录制档位。
+        let mut merged = make_session("merged");
+        merged.reason = Some("merge".into());
+        merged.media_kind = MediaKind::Merge;
+        merged.video_width = Some(1920);
+        merged.video_height = Some(1080);
+        merged.output_mixed_dimensions = Some(true);
+        let out = resolve_run_media_specs(&d, &[merged], true, None);
+        assert_eq!(out.media_kind, Some(MediaKind::Merge));
+        assert_eq!(out.quality, None);
+        assert_eq!(out.video_width, Some(1920));
+        assert_eq!(out.video_height, Some(1080));
+        assert_eq!(out.output_mixed_dimensions, Some(true));
+        assert!(!out.specs_mixed);
+        assert!(out.clips.is_empty());
+
+        // 独立任务不标注媒体来源类型。
+        let standalone = RunDraft::new("task:export-1".into());
+        let task_specs = resolve_run_media_specs(&standalone, &[], false, None);
+        assert_eq!(task_specs.media_kind, None);
     }
 }

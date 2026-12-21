@@ -13,6 +13,14 @@ codec: string | null,
  */
 sourceFormat: string | null,
 /**
+ * 当前进程已确认落盘的实际视频显示宽度（像素，已按 SAR 与旋转展开）；未确认时为 None。
+ */
+videoWidth: number | null,
+/**
+ * 当前进程已确认落盘的实际视频显示高度（像素，已按 SAR 与旋转展开）；未确认时为 None。
+ */
+videoHeight: number | null,
+/**
  * 本场目标档位与展示名（实际 quality 可能因匿名/Cookie 失效而降档）
  */
 targetQn: number, targetQuality: string,

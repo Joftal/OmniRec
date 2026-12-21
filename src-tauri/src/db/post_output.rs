@@ -17,6 +17,10 @@ struct Receipt {
     sha256: String,
     mode: String,
     action: ManualPost,
+    #[serde(default)]
+    video_width: Option<u32>,
+    #[serde(default)]
+    video_height: Option<u32>,
 }
 
 impl Db {
@@ -30,6 +34,7 @@ impl Db {
             .map_err(db_err)
     }
 
+    #[cfg(test)]
     pub(crate) fn publish_post_output(
         &self,
         id: &str,
@@ -39,10 +44,25 @@ impl Db {
         temp: &Path,
         target: &Path,
     ) -> Result<PathBuf, AppError> {
+        self.publish_post_output_with_size(id, action, mode, source, temp, target, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn publish_post_output_with_size(
+        &self,
+        id: &str,
+        action: ManualPost,
+        mode: &str,
+        source: &Path,
+        temp: &Path,
+        target: &Path,
+        video_size: Option<(u32, u32)>,
+    ) -> Result<PathBuf, AppError> {
         let session = self.post_session(id)?;
         let mut staged = tempfile::TempPath::try_from_path(temp.to_owned())?;
         let size = i64::try_from(temp.symlink_metadata()?.len())
             .map_err(|err| AppError::Internal(err.to_string()))?;
+        let valid_size = video_size.filter(|&(w, h)| w > 0 && h > 0);
         let mut receipt = Receipt {
             name: String::new(),
             staged: file_name(temp)?,
@@ -51,6 +71,8 @@ impl Db {
             sha256: crate::fsutil::file_sha256(temp)?,
             mode: mode.to_owned(),
             action,
+            video_width: valid_size.map(|(w, _)| w),
+            video_height: valid_size.map(|(_, h)| h),
         };
         let published = {
             let _names = crate::filename::lock_recording_names();
@@ -202,8 +224,14 @@ impl Db {
         let main = path.to_string_lossy();
         let already_registered = session.file_path.as_deref() == Some(main.as_ref())
             && session.post_state == crate::post::STATE_DONE;
+        let video_size = receipt
+            .video_width
+            .zip(receipt.video_height)
+            .filter(|&(w, h)| w > 0 && h > 0);
+        let replace_video_size =
+            receipt.mode == crate::settings::POST_MODE_CUSTOM || video_size.is_some();
         if !already_registered {
-            if let Err(err) = self.update_session_post_file(
+            if let Err(err) = self.update_session_post_file_with_size(
                 &session.id,
                 &main,
                 receipt.size,
@@ -212,6 +240,8 @@ impl Db {
                 crate::post::STATE_DONE,
                 session.source_deleted,
                 None,
+                video_size,
+                replace_video_size,
             ) {
                 let reason = format!("成品已保存，后处理登记失败：{err}");
                 let _ = self.lock().execute(
@@ -365,6 +395,8 @@ mod tests {
             sha256: crate::fsutil::file_sha256(&target).unwrap(),
             mode: "convert".into(),
             action: ManualPost::Remux,
+            video_width: None,
+            video_height: None,
         })
         .unwrap();
         db.lock()
@@ -381,5 +413,45 @@ mod tests {
         let ok_session = db.get_session("s-ok").unwrap().unwrap();
         assert_eq!(ok_session.file_path.as_deref(), target.to_str());
         assert_eq!(ok_session.post_state, "done");
+
+        let legacy: Receipt = serde_json::from_str(
+            r#"{"name":"clip.mp4","staged":".stage.mp4","beside_source":false,"size":9,"sha256":"abc","mode":"custom","action":"Remux"}"#,
+        )
+        .unwrap();
+        assert_eq!((legacy.video_width, legacy.video_height), (None, None));
+        db.update_session_post_file_with_size(
+            "s-ok",
+            &target.to_string_lossy(),
+            9,
+            Some(&source.to_string_lossy()),
+            "custom",
+            "done",
+            false,
+            None,
+            Some((1280, 720)),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                db.get_session("s-ok").unwrap().unwrap().video_width,
+                db.get_session("s-ok").unwrap().unwrap().video_height,
+            ),
+            (Some(1280), Some(720))
+        );
+        db.update_session_post_file_with_size(
+            "s-ok",
+            &target.to_string_lossy(),
+            9,
+            Some(&source.to_string_lossy()),
+            "custom",
+            "done",
+            false,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(db.get_session("s-ok").unwrap().unwrap().video_width, None);
     }
 }

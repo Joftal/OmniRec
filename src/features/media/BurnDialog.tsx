@@ -15,6 +15,8 @@ import {
   burnOptionsFromSettings,
   sanitizeBurnOptions,
 } from "../../lib/burnOptions";
+import { mediaSpecLabel } from "../recording/mediaSpec";
+import { burnInputSpecInput } from "./mergeNotice";
 
 function baseName(path: string): string {
   const index = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
@@ -41,10 +43,6 @@ function formatDuration(ms: number): string {
   const seconds = total % 60;
   const pad = (n: number) => String(n).padStart(2, "0");
   return hours > 0 ? `${hours}:${pad(minutes)}:${pad(seconds)}` : `${minutes}:${pad(seconds)}`;
-}
-
-function resolutionText(width: number | null, height: number | null): string {
-  return width && height ? `${width}×${height}` : "—";
 }
 
 export function burnBlockKey(code: string | null): string | null {
@@ -130,7 +128,7 @@ export default function BurnDialog({
   const blocked = preflight?.blockedCode ?? null;
   const blockedKey = burnBlockKey(blocked);
   const canStart = Boolean(item && preflight && !loading && !failed && !blocked);
-  const resolution = preflight ? resolutionText(preflight.width, preflight.height) : "—";
+  const inputSpec = item ? mediaSpecLabel(burnInputSpecInput(item, preflight)) : "—";
   const audioOptions = BURN_AUDIO_OPTIONS.map((option) => ({
     value: option.value,
     label: t(option.labelKey),
@@ -161,8 +159,8 @@ export default function BurnDialog({
               </div>
               <div className="mt-1 flex gap-2 text-muted">
                 <span className="w-14 shrink-0" />
-                <span className="min-w-0 flex-1">
-                  {formatDuration(preflight?.durationMs || item.durationMs)} · {resolution} · {formatBytes(preflight?.sourceSize || item.size)}
+                <span className="min-w-0 flex-1 break-words">
+                  {formatDuration(preflight?.durationMs || item.durationMs)} · {inputSpec} · {formatBytes(preflight?.sourceSize || item.size)}
                 </span>
               </div>
               <div className="mt-1 flex gap-2">

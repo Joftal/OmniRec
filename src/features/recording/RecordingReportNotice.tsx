@@ -17,10 +17,23 @@ type NoticeProps = {
 };
 
 function lineClassName(line: ReportLine, dark: boolean): string {
-  if (line.kind === "summary") return dark ? "font-medium text-white/85" : "font-medium text-ink-soft";
-  if (line.kind === "gap") return dark ? "text-player-warning/85" : "text-warn";
-  if (line.kind === "pending") return "text-accent-text";
-  return dark ? "text-white/55" : "text-muted";
+  if (line.kind === "summary") {
+    return dark ? "font-medium text-white/90" : "font-medium text-ink-soft";
+  }
+  if (line.tone === "warn") {
+    return dark ? "text-player-warning" : "text-warn";
+  }
+  if (line.tone === "info") {
+    // 影院面板在浅色主题下仍为深底，不能直接使用浅色主题的 --c-accent-text。
+    return dark ? "font-medium text-white/85" : "text-accent-text";
+  }
+  return dark ? "text-white/65" : "text-muted";
+}
+
+function lineDotClassName(line: ReportLine, dark: boolean): string | null {
+  if (line.tone === "warn") return dark ? "bg-player-warning" : "bg-warn";
+  if (line.tone === "info") return dark ? "bg-white/75" : "bg-accent-text";
+  return null;
 }
 
 /** 复用的录制结果说明块：只展示后端有记录的事实，没有报告时不占位。 */
@@ -45,24 +58,47 @@ export function RecordingReportNotice({
   const dark = variant === "dark";
   return (
     <div
+      role="status"
       className={cx(
-        "rounded-card border px-3 py-2 text-caption leading-5",
+        "min-w-0 rounded-card border text-caption",
+        detail ? "px-3 py-2 leading-5" : "px-2.5 py-1.5 leading-snug",
         dark ? "border-white/10 bg-white/[0.04]" : "border-line bg-raised/40",
         className,
       )}
     >
       {segmentCount > 1 ? (
-        <p className={cx("font-medium", dark ? "text-white/85" : "text-ink-soft", lines.length > 0 && "mb-0.5")}>
+        <p
+          className={cx(
+            "min-w-0 break-words font-medium",
+            dark ? "text-white/90" : "text-ink-soft",
+            lines.length > 0 && (detail ? "mb-1" : "mb-0.5"),
+          )}
+        >
           {translate("recordingReport.savedSegments", { n: String(segmentCount) })}
         </p>
       ) : null}
       {lines.length > 0 ? (
-        <div className="space-y-0.5">
-          {lines.map((line, index) => (
-            <p key={`${line.kind}-${index}`} className={cx("break-words", lineClassName(line, dark))}>
-              {line.text}
-            </p>
-          ))}
+        <div className={detail ? "space-y-1" : "space-y-0.5"}>
+          {lines.map((line, index) => {
+            const dotClass = lineDotClassName(line, dark);
+            return (
+              <div key={`${line.kind}-${index}`} className="flex min-w-0 items-start gap-1.5">
+                {dotClass ? (
+                  <span
+                    aria-hidden="true"
+                    className={cx(
+                      "h-1.5 w-1.5 shrink-0 rounded-full",
+                      detail ? "mt-[7px]" : "mt-[6px]",
+                      dotClass,
+                    )}
+                  />
+                ) : null}
+                <p className={cx("min-w-0 flex-1 break-words", lineClassName(line, dark))}>
+                  {line.text}
+                </p>
+              </div>
+            );
+          })}
         </div>
       ) : null}
     </div>

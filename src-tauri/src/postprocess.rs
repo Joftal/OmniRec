@@ -786,7 +786,16 @@ async fn merge_into_until_cancellable(
         return Err(AppError::Ffmpeg("合并输出为空".into()));
     }
     let mut message = format!("共 {} 段", sources.len());
-    let duration_ms = crate::post::media_duration_ms(&out).await;
+    let (duration_ms, video_size) = match crate::post::probe_burn_source(&out).await {
+        Ok(info) => (
+            (info.duration_ms > 0).then_some(info.duration_ms),
+            info.display_size(),
+        ),
+        Err(_) => (None, None),
+    };
+    if cancel_requested(&cancel) {
+        return Err(AppError::User("合并已取消".into()));
+    }
     let mut shortfall_ms = None;
     if let Some(expected) = expected {
         let actual_ms =
@@ -836,6 +845,9 @@ async fn merge_into_until_cancellable(
         path: out.to_string_lossy().to_string(),
         size,
         duration_ms,
+        video_width: video_size.map(|(w, _)| w),
+        video_height: video_size.map(|(_, h)| h),
+        mixed_dimensions: None,
         shortfall_ms,
         warning: None,
         message: Some(message),
@@ -1865,6 +1877,9 @@ fn write_danmaku_ass(
         path: out.to_string_lossy().to_string(),
         size: size_of(&out),
         duration_ms: None,
+        video_width: None,
+        video_height: None,
+        mixed_dimensions: None,
         shortfall_ms: None,
         warning: None,
         message: None,

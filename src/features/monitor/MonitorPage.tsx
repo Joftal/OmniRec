@@ -57,6 +57,7 @@ import {
   type LineInfo,
   type MonitorStatus,
   type QualityInfo,
+  type RecordingReport,
   type RecordingUsage,
   type RoomView,
   type SessionSummary,
@@ -78,8 +79,17 @@ import {
   usableQualityName,
   type LineLoadState,
 } from "./streamChoiceText";
-import { liveDurationHub, recordingTaskId, taskDisplayDurationMs } from "./liveDuration";
-import { SingleRecordingReport } from "../recording/RecordingReportNotice";
+import { liveDurationHub, taskDisplayDurationMs } from "./liveDuration";
+import { mediaSpecLabel } from "../recording/mediaSpec";
+import { formatRecordingReport } from "../recording/recordingReport";
+import { RecordingReportNotice } from "../recording/RecordingReportNotice";
+import { useRecordingReports } from "../recording/useRecordingReports";
+import {
+  appendMonitorDiagnostics,
+  expandMonitorReportChangedIds,
+  monitorReportIdForView,
+  resolveRoomMediaSpec,
+} from "./roomMediaSpec";
 import { formatRestore, parseRestoreInfo } from "./restoreState";
 import { RoomViewSync } from "./roomViewPatch";
 import {
@@ -101,8 +111,8 @@ const PLATFORM_DOT: Record<string, string> = {
   douyin: "#ff2d6f",
 };
 
-/** 全表只有一套尺寸：行 76、缩略图 120x68，右侧详情固定 320。*/
-const COLUMNS = "120px 58px 80px 58px minmax(0,1fr) 104px 104px 74px 120px 140px";
+/** 全表只有一套尺寸：行 76、缩略图 120x68；规格列放宽容纳「画质 · 宽 × 高」，不挤压操作列。*/
+const COLUMNS = "120px 58px 80px 58px minmax(0,1fr) 84px 84px 140px 116px 140px";
 // 搜索时把平台中文名与常见别名一起算进去，输入「B站」也能命中。
 const PLATFORM_ALIASES: Record<string, string> = {
   bilibili: "b站 bilibili 哔哩哔哩",
@@ -305,12 +315,18 @@ function MonitorDiagnostics({
   roomLabel,
   lastCheckedAt,
   error,
+  specEntry,
+  targetQualityEntry,
+  reportLines,
   onCopy,
 }: {
   roomId: string;
   roomLabel: string;
   lastCheckedAt: number | null;
   error: string | null;
+  specEntry?: { label: string; value: string } | null;
+  targetQualityEntry?: { label: string; value: string } | null;
+  reportLines?: readonly string[] | null;
   onCopy: (text: string) => void;
 }) {
   const { t } = useTranslation();
@@ -343,13 +359,21 @@ function MonitorDiagnostics({
   const outcome = status?.lastOutcome
     ? t("monitor.outcome." + status.lastOutcome, { defaultValue: status.lastOutcome })
     : "—";
-  const diagnosis = [
-    roomLabel,
-    `${t("monitor.lastChecked")}: ${lastCheckedAt ? new Date(lastCheckedAt * 1000).toLocaleString() : "—"}`,
-    `${t("monitor.nextCheck")}: ${nextCheck}`,
-    `${t("monitor.failures")}: ${status?.errorCount ?? 0}`,
-    `${t("monitor.lastError")}: ${error ?? "—"}`,
-  ].join("\n");
+  const diagnosis = appendMonitorDiagnostics(
+    [
+      roomLabel,
+      `${t("monitor.lastChecked")}: ${lastCheckedAt ? new Date(lastCheckedAt * 1000).toLocaleString() : "—"}`,
+      `${t("monitor.nextCheck")}: ${nextCheck}`,
+      `${t("monitor.failures")}: ${status?.errorCount ?? 0}`,
+      `${t("monitor.lastError")}: ${error ?? "—"}`,
+    ],
+    {
+      specEntry,
+      targetQualityEntry,
+      reportLabel: t("recordingReport.title"),
+      reportLines,
+    },
+  );
 
   return (
     <>
@@ -1113,6 +1137,22 @@ export default function MonitorPage({
 
   const selected = useMemo(() => views.find((view) => view.room.id === selectedId) ?? null, [views, selectedId]);
   const drawerOpen = Boolean(selectedId && selected);
+  // 列表与详情共享同一份批量按需加载结果；仅在对应组/当前会话报告变化事件到达时局部刷新。
+  const reportIds = useMemo(() => {
+    const ids = shown.map((view) => monitorReportIdForView(view));
+    if (selected) ids.push(monitorReportIdForView(selected));
+    return ids;
+  }, [shown, selected]);
+  const expandReportEventIds = useCallback(
+    (changedId: string) => {
+      const targets = selected ? [...shown, selected] : shown;
+      return expandMonitorReportChangedIds(changedId, targets);
+    },
+    [shown, selected],
+  );
+  const reportsById = useRecordingReports(reportIds, {
+    expandChangedIds: expandReportEventIds,
+  });
   const lastSessionId = selected?.room.lastSessionId;
   const lastSessionStatus = selected?.room.lastSessionStatus;
   const lastSessionDurationMs = selected?.room.lastSessionDurationMs;
@@ -1710,8 +1750,11 @@ export default function MonitorPage({
     const room = view.room;
     const roomBusy = busyMap[room.id] ?? null;
     const busy = roomBusy !== null;
+    const rowReportId = monitorReportIdForView(view);
+    const rowReport = rowReportId ? reportsById[rowReportId] : undefined;
     const sig = JSON.stringify({
       view,
+      report: rowReport ?? null,
       selected: selectedId === room.id,
       picked: picked.has(room.id),
       busy,
@@ -1723,12 +1766,12 @@ export default function MonitorPage({
     });
     const hit = rowCache.current.get(room.id);
     if (hit?.sig === sig) return hit.node;
-    const node = renderRow(view);
+    const node = renderRow(view, rowReport);
     rowCache.current.set(room.id, { sig, node });
     return node;
   };
 
-  const renderRow = (view: RoomView) => {
+  const renderRow = (view: RoomView, rowReport?: RecordingReport) => {
     const room = view.room;
     const titleMissing = isLiveTitleMissing(view);
     const pageTitle = displayRoomTitle(view, t("monitor.titleMissing"), room.roomKey);
@@ -1747,19 +1790,25 @@ export default function MonitorPage({
     const recordBusy = roomBusy === "record";
     const last = lastByRoom.get(room.id);
     const startedAt = view.recording ? view.recording.startedAt : last?.startedAt;
-    // 录制中优先用活动会话的实际画质：升级/降档只更新 session，
-    // room.last_session_quality 要等本场结束才回写，直接用它会一直显示开录时的档位。
-    const shownQuality = qualityText(view.recording?.quality || room.lastSessionQuality) || null;
+    // 录制中只看当前正式录制快照，绝不回退或混合 room.lastSession*；
+    // 停录后使用最近一场汇总（含 lastSessionSpecsMixed）；从未录制时仅展示目标画质。
+    const resolvedSpec = resolveRoomMediaSpec(view);
+    const rowSpecLabel = resolvedSpec.spec ? mediaSpecLabel(resolvedSpec.spec) : null;
+    const rowActualQuality = view.recording ? (qualityText(view.recording.quality) || null) : null;
     const rowTargetQuality = view.recording
       ? usableQualityName(view.recording.targetQuality)
         ? qualityText(view.recording.targetQuality)
         : qualityLabelForQn(room.platform, room.id, view.recording.targetQn, "record")
       : qualityLabelForQn(room.platform, room.id, room.recordQn, "record");
+    const rowSpecDisplay = rowSpecLabel ?? rowTargetQuality;
+    const rowSpecTooltipLabel =
+      resolvedSpec.source === "recording" ? t("monitor.actualSpec") : t("monitor.lastSessionSpec");
+    const rowSpecTooltipValue = rowSpecLabel ?? t("monitor.notRecordedYet");
     const rowRestore = formatRestore(
       parseRestoreInfo(view.recording),
       {
         target: rowTargetQuality,
-        actual: shownQuality ?? rowTargetQuality,
+        actual: rowActualQuality ?? rowTargetQuality,
         line: lineText(view.recording?.line) || t("monitor.lineAuto"),
       },
       (key, params) => (params ? t(key, params) : t(key)),
@@ -1789,12 +1838,15 @@ export default function MonitorPage({
     return (
       <div
         key={room.id}
-        style={{ gridTemplateColumns: COLUMNS, minHeight: ROW_H }}
         className={cx(
-          "monitor-row grid cursor-default items-center gap-x-3 border-b border-line px-5 text-left transition-colors",
+          "monitor-row border-b border-line transition-colors",
           isPicked ? "bg-accent-soft" : isSelected ? "bg-raised/60" : "hover:bg-raised/70",
         )}
       >
+        <div
+          style={{ gridTemplateColumns: COLUMNS, minHeight: ROW_H }}
+          className="grid cursor-default items-center gap-x-3 px-5 text-left"
+        >
         <div className="relative" style={{ width: THUMB_W, height: THUMB_H }}>
           <Thumb
             room={room}
@@ -1908,10 +1960,10 @@ export default function MonitorPage({
               pendingSettingsScroll.current = room.id;
               setSelectedId(room.id);
             }}
-            title={`${t("monitor.actualQuality")}: ${shownQuality ?? "—"}\n${t("monitor.targetQuality")}: ${rowTargetQuality}${rowRestoreTitle ? `\n${rowRestoreTitle}` : ""}`}
-            className="focus-ring truncate rounded-ctl text-left text-body text-muted transition-colors hover:text-ink"
+            title={`${rowSpecTooltipLabel}: ${rowSpecTooltipValue}\n${t("monitor.targetQuality")}: ${rowTargetQuality}${rowRestoreTitle ? `\n${rowRestoreTitle}` : ""}`}
+            className="focus-ring line-clamp-2 break-words rounded-ctl text-left text-caption leading-4 text-muted transition-colors hover:text-ink"
           >
-            {shownQuality ?? rowTargetQuality}
+            {rowSpecDisplay}
           </button>
           {rowRestore ? (
             <span
@@ -2069,6 +2121,10 @@ export default function MonitorPage({
             ]}
           />
         </span>
+        </div>
+        {rowReport ? (
+          <RecordingReportNotice report={rowReport} variant="light" className="mx-5 mb-2.5" />
+        ) : null}
       </div>
     );
   };
@@ -2080,7 +2136,24 @@ export default function MonitorPage({
     const last = lastByRoom.get(room.id);
     const recording = view.recording;
     const isRecording = Boolean(recording);
-    const reportId = recording ? recordingTaskId(recording) || null : room.lastSessionId;
+    const reportId = monitorReportIdForView(view);
+    const panelReport = reportId ? reportsById[reportId] : undefined;
+    const resolvedSpec = resolveRoomMediaSpec(view);
+    const panelSpecLabel = resolvedSpec.spec ? mediaSpecLabel(resolvedSpec.spec) : null;
+    const panelSpecEntry = {
+      label:
+        resolvedSpec.source === "recording" ? t("monitor.actualSpec") : t("monitor.lastSessionSpec"),
+      value: panelSpecLabel ?? t("monitor.notRecordedYet"),
+    };
+    const panelReportLines = formatRecordingReport(
+      panelReport,
+      (key, params) => (params ? t(key, params) : t(key)),
+      {
+        detail: true,
+        localizeQuality: (value) => qualityText(value),
+        localizeLine: (value) => lineText(value),
+      },
+    ).map((line) => line.text);
     const panelWaitKind = recordingWaitKind(recording);
     const titleState = titleStateText(view.titleState);
     const recordingFile = recording?.filePath.split(/[\\/]/).pop() ?? "";
@@ -2277,6 +2350,10 @@ export default function MonitorPage({
       : !room.recordLine && savedCodecLabel && savedFormatLabel
         ? t("monitor.lineAutoHint", { codec: savedCodecLabel, format: savedFormatLabel })
         : t("monitor.lineQualityPending"));
+    const panelTargetQuality = qualityLabelForQn(room.platform, room.id, room.recordQn, "record", {
+      loaded: recordControls?.qualities.find((quality) => quality.qn === room.recordQn),
+      target: recording ? { qn: recording.targetQn, label: recording.targetQuality } : null,
+    });
     const roomTags = parseTags(room.tags);
     return createPortal(
       <div className="fixed inset-0 z-50 flex justify-end">
@@ -2536,8 +2613,8 @@ export default function MonitorPage({
                           {t(panelWaitKind === "repair" ? "monitor.waitingReasonRepair" : "monitor.waitingReasonNetwork")}
                         </div>
                       ) : null}
-                      <div className="mt-0.5 truncate text-caption text-faint">
-                        {actualQualityLabel} · {actualLineLabel} · {actualCodecLabel} · {actualFormatLabel}
+                      <div className="mt-0.5 break-words text-caption text-faint">
+                        {panelSpecLabel ?? actualQualityLabel} · {actualLineLabel} · {actualCodecLabel} · {actualFormatLabel}
                       </div>
                       {qualityStateNotice ? (
                         <div
@@ -2620,7 +2697,7 @@ export default function MonitorPage({
             ) : null}
 
             {reportId ? (
-              <SingleRecordingReport id={reportId} variant="light" detail className="mt-2" />
+              <RecordingReportNotice report={panelReport} variant="light" detail className="mt-2" />
             ) : null}
 
             <h3 className="mt-5 flex items-center gap-1 text-caption font-medium text-muted">
@@ -2683,6 +2760,12 @@ export default function MonitorPage({
                 }`}
                 lastCheckedAt={room.lastCheckedAt}
                 error={view.error}
+                specEntry={panelSpecEntry}
+                targetQualityEntry={{
+                  label: t("monitor.targetQuality"),
+                  value: panelTargetQuality,
+                }}
+                reportLines={panelReportLines}
                 onCopy={(text) => void copyText(text)}
               />
             </div>
@@ -2694,17 +2777,9 @@ export default function MonitorPage({
                 { label: t("monitor.statOnline"), value: room.online ? compactNumber(room.online, locale) : "—" },
                 {
                   label: t("monitor.colQuality"),
-                  value: qualityLabelForQn(room.platform, room.id, room.recordQn, "record", {
-                    loaded: recordControls?.qualities.find((quality) => quality.qn === room.recordQn),
-                    target: recording
-                      ? { qn: recording.targetQn, label: recording.targetQuality }
-                      : null,
-                  }),
+                  value: panelTargetQuality,
                 },
-                {
-                  label: t("monitor.actualQuality"),
-                  value: qualityText(recording?.quality || room.lastSessionQuality) || "—",
-                },
+                panelSpecEntry,
                 {
                   label: t("monitor.actualCodec"),
                   value: recording ? actualCodecLabel : "—",
@@ -2725,10 +2800,15 @@ export default function MonitorPage({
               ].map((item, index) => (
                 <div
                   key={item.label}
-                  className={cx("flex items-center gap-3 px-3 py-2", index > 0 && "border-t border-line")}
+                  className={cx("flex items-start gap-3 px-3 py-2", index > 0 && "border-t border-line")}
                 >
-                  <span className="w-[72px] shrink-0 text-caption text-faint">{item.label}</span>
-                  <span className="min-w-0 flex-1 truncate text-right text-body text-ink-soft">{item.value}</span>
+                  <span className="w-[88px] shrink-0 text-caption text-faint">{item.label}</span>
+                  <span
+                    className="min-w-0 flex-1 break-words text-right text-body text-ink-soft"
+                    title={item.value}
+                  >
+                    {item.value}
+                  </span>
                 </div>
               ))}
               <div className="flex items-center gap-2 border-t border-line px-3 py-2">

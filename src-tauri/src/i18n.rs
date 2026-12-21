@@ -582,6 +582,9 @@ fn exact(msg: &str) -> Option<&'static str> {
 
 /// 动态模板：值已经格式化进字符串，只能按前后缀拆回来。
 fn dynamic(msg: &str) -> Option<String> {
+    if let Some(translated) = translate_repair_message(msg) {
+        return Some(translated);
+    }
     if let Some(minutes) = between(
         msg,
         "直播连接频繁中断，已保存录到的内容。约 ",
@@ -973,6 +976,228 @@ fn between<'a>(text: &'a str, prefix: &str, suffix: &str) -> Option<&'a str> {
     text.strip_prefix(prefix)?.strip_suffix(suffix)
 }
 
+fn strip_leading_digits(text: &str) -> Option<(&str, &str)> {
+    let digits = text.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    Some(text.split_at(digits))
+}
+
+fn parse_repair_count_clause<'a>(
+    text: &'a str,
+    prefix: &str,
+    suffix: &str,
+) -> Option<(&'a str, &'a str)> {
+    let rest = text.strip_prefix(prefix)?;
+    let (count, after_count) = strip_leading_digits(rest)?;
+    let tail = after_count.strip_prefix(suffix)?;
+    Some((count, tail))
+}
+
+fn is_one_count(count: &str) -> bool {
+    !count.is_empty()
+        && count.bytes().all(|b| b == b'0' || b == b'1')
+        && count.ends_with('1')
+        && count.trim_start_matches('0') == "1"
+}
+
+fn translate_repair_message(msg: &str) -> Option<String> {
+    const PREFIX: &str = "录像已保存。";
+    const LOCATION_PREFIX: &str = "位置：";
+    let mut rest = msg.strip_prefix(PREFIX)?;
+    let mut parts: Vec<String> = vec!["Recording saved.".to_string()];
+    let mut seen: std::collections::HashSet<&'static str> = std::collections::HashSet::new();
+    while !rest.is_empty() && !rest.starts_with(LOCATION_PREFIX) {
+        if let Some((count, tail)) =
+            parse_repair_count_clause(rest, "已修复 ", " 处重复画面和声音，保留原画质。")
+        {
+            if !seen.insert("fixed") {
+                return None;
+            }
+            let unit = if is_one_count(count) {
+                "section"
+            } else {
+                "sections"
+            };
+            parts.push(format!(
+                "Repaired {count} duplicated video and audio {unit}, keeping the original quality."
+            ));
+            rest = tail;
+            continue;
+        }
+        if let Some((count, tail)) =
+            parse_repair_count_clause(rest, "有 ", " 处因弹幕时间无法确认，保留了重复内容。")
+        {
+            if !seen.insert("danmaku") {
+                return None;
+            }
+            let verb = if is_one_count(count) {
+                "section was"
+            } else {
+                "sections were"
+            };
+            parts.push(format!(
+                "{count} {verb} kept duplicated because the danmaku timing could not be confirmed."
+            ));
+            rest = tail;
+            continue;
+        }
+        if let Some((count, tail)) =
+            parse_repair_count_clause(rest, "有 ", " 处未能核对弹幕归档，保留了重复内容。")
+        {
+            if !seen.insert("danmaku_unverified") {
+                return None;
+            }
+            let unit = if is_one_count(count) {
+                "section"
+            } else {
+                "sections"
+            };
+            parts.push(format!("{count} {unit} could not verify the danmaku archive, so the duplicated content was kept."));
+            rest = tail;
+            continue;
+        }
+        if let Some((count, tail)) =
+            parse_repair_count_clause(rest, "有 ", " 处无法安全修复，保留了重复内容。")
+        {
+            if !seen.insert("unsafe") {
+                return None;
+            }
+            let unit = if is_one_count(count) {
+                "section"
+            } else {
+                "sections"
+            };
+            parts.push(format!(
+                "{count} {unit} could not be safely repaired, so the duplicated content was kept."
+            ));
+            rest = tail;
+            continue;
+        }
+        if let Some(tail) = rest.strip_prefix("部分分片未能完成检查，已保留原内容。")
+        {
+            if !seen.insert("partial_check") {
+                return None;
+            }
+            parts.push(
+                "Some segments could not be fully checked; the original content was kept."
+                    .to_string(),
+            );
+            rest = tail;
+            continue;
+        }
+        if let Some(tail) = rest.strip_prefix("自动修复未完成，部分画面和声音可能重复。")
+        {
+            if !seen.insert("auto_incomplete") {
+                return None;
+            }
+            parts.push(
+                "Automatic repair did not complete; some video and audio may be duplicated."
+                    .to_string(),
+            );
+            rest = tail;
+            continue;
+        }
+        if let Some((count, tail)) = parse_repair_count_clause(
+            rest,
+            "因保留独有弹幕，",
+            " 处重复内容未裁剪，回放时可能重复。",
+        ) {
+            if !seen.insert("retained_chat") {
+                return None;
+            }
+            let unit = if is_one_count(count) {
+                "section"
+            } else {
+                "sections"
+            };
+            parts.push(format!(
+                "Kept {count} duplicate {unit} to preserve unique danmaku; playback may repeat."
+            ));
+            rest = tail;
+            continue;
+        }
+        if let Some((count, tail)) =
+            parse_repair_count_clause(rest, "", " 处交界无法确认是否重复，已保留全部内容。")
+        {
+            if !seen.insert("retained_overlap") {
+                return None;
+            }
+            let unit = if is_one_count(count) {
+                "transition"
+            } else {
+                "transitions"
+            };
+            parts.push(format!(
+                "{count} {unit} could not be confirmed as duplicate; all content was kept."
+            ));
+            rest = tail;
+            continue;
+        }
+        if let Some((count, tail)) =
+            parse_repair_count_clause(rest, "", " 处无法确认安全切点，已保留全部内容。")
+        {
+            if !seen.insert("retained_cut") {
+                return None;
+            }
+            let unit = if is_one_count(count) {
+                "transition"
+            } else {
+                "transitions"
+            };
+            parts.push(format!(
+                "{count} {unit} had no confirmed safe cut point; all content was kept."
+            ));
+            rest = tail;
+            continue;
+        }
+        if let Some((count, tail)) = parse_repair_count_clause(
+            rest,
+            "有 ",
+            " 处交界无法安全去重，已保留全部内容，回放时可能重复。",
+        ) {
+            if !seen.insert("retained_unclassified") {
+                return None;
+            }
+            let unit = if is_one_count(count) {
+                "transition"
+            } else {
+                "transitions"
+            };
+            parts.push(format!("Kept {count} {unit} in full because trimming was unsafe. Some content may repeat during playback."));
+            rest = tail;
+            continue;
+        }
+        if let Some(tail) = rest.strip_prefix("续录去重未完成，断流附近可能出现重复画面和声音。")
+        {
+            if !seen.insert("resume_incomplete") {
+                return None;
+            }
+            parts.push("Stream-recovery deduplication was incomplete; repeated video and audio may appear around reconnects.".to_string());
+            rest = tail;
+            continue;
+        }
+        return None;
+    }
+    if let Some(raw_locations) = rest.strip_prefix(LOCATION_PREFIX) {
+        let items: Vec<&str> = raw_locations
+            .trim()
+            .split('、')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .collect();
+        if items.is_empty() {
+            return None;
+        }
+        parts.push(format!("Location: {}", items.join(", ")));
+    }
+    if parts.len() == 1 {
+        return None;
+    }
+    Some(parts.join(" "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1191,5 +1416,23 @@ mod tests {
         ] {
             assert_eq!(translate_to_english(source), expected, "source={source}");
         }
+    }
+
+    #[test]
+    fn translates_classified_retained_and_repair_task_messages() {
+        let chat_one = "录像已保存。因保留独有弹幕，1 处重复内容未裁剪，回放时可能重复。";
+        assert_eq!(localize_task_message_for(chat_one, false), chat_one);
+        assert_eq!(
+            localize_task_message_for(chat_one, true),
+            "Recording saved. Kept 1 duplicate section to preserve unique danmaku; playback may repeat."
+        );
+        let mixed = "录像已保存。已修复 1 处重复画面和声音，保留原画质。有 2 处未能核对弹幕归档，保留了重复内容。因保留独有弹幕，3 处重复内容未裁剪，回放时可能重复。2 处交界无法确认是否重复，已保留全部内容。1 处无法确认安全切点，已保留全部内容。有 4 处交界无法安全去重，已保留全部内容，回放时可能重复。位置：录像 00:30、录像 04:31";
+        assert_eq!(
+            localize_task_message_for(mixed, true),
+            "Recording saved. Repaired 1 duplicated video and audio section, keeping the original quality. 2 sections could not verify the danmaku archive, so the duplicated content was kept. Kept 3 duplicate sections to preserve unique danmaku; playback may repeat. 2 transitions could not be confirmed as duplicate; all content was kept. 1 transition had no confirmed safe cut point; all content was kept. Kept 4 transitions in full because trimming was unsafe. Some content may repeat during playback. Location: 录像 00:30, 录像 04:31"
+        );
+        // 未识别子句不半翻译。
+        let unknown = "录像已保存。因保留独有弹幕，1 处重复内容未裁剪，回放时可能重复。未知新句。";
+        assert_eq!(localize_task_message_for(unknown, true), unknown);
     }
 }

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::db::Db;
+use crate::db::{Db, RetainedCounts};
 use crate::segment;
 
 use super::internal_scan::{self, Hit};
@@ -26,6 +26,10 @@ pub(crate) const INTERNAL_STAGE: &str = "internal_repair";
 pub(super) const CHECKING_STAGE_NAME: &str = "checking_media";
 pub(super) const SAVED_PREFIX: &str = "录像已保存。";
 
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
 /// 291 检查与修复的持久汇总（不含已应用候选本身，后者保存在裁剪回执里）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct InternalRepairSummary {
@@ -35,6 +39,9 @@ pub(crate) struct InternalRepairSummary {
     /// 因弹幕时间依据不足而保护、保留重复内容的事件数。
     #[serde(default)]
     pub(crate) protected: u32,
+    /// 弹幕归档未就绪或读取校验失败而保守保留的事件数（不归因于独有弹幕保护）。
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub(crate) protected_unverified: u32,
     /// 与裁剪/前序候选/分割/准备校验冲突而撤销的事件数。
     #[serde(default)]
     pub(crate) unsafe_count: u32,
@@ -54,6 +61,7 @@ impl InternalRepairSummary {
         applied > 0
             || self.scan_incomplete
             || self.protected > 0
+            || self.protected_unverified > 0
             || self.unsafe_count > 0
             || self.fallback
             || !self.locations.is_empty()
@@ -67,6 +75,7 @@ pub(super) struct Discovery {
     /// 已通过裁剪/前序冲突与弹幕保护的候选。
     pub(super) hits: Vec<Hit>,
     pub(super) protected: u32,
+    pub(super) protected_unverified: u32,
     pub(super) unsafe_count: u32,
     pub(super) scan_incomplete: bool,
 }
@@ -235,6 +244,7 @@ where
             positions: vec![],
             hits: Vec::new(),
             protected: 0,
+            protected_unverified: 0,
             unsafe_count: 0,
             scan_incomplete,
         };
@@ -275,22 +285,30 @@ where
     }
     let mut hits = safe;
     let mut protected = 0u32;
+    let mut protected_unverified = 0u32;
     if !hits.is_empty() {
         if !has_archive {
             // 未开启弹幕录制：无需弹幕归属核对。
         } else if !archive_ready {
-            protected = hits.len().min(u32::MAX as usize) as u32;
+            protected_unverified = hits.len().min(u32::MAX as usize) as u32;
             hits.clear();
             tracing::warn!("弹幕归档未就绪，保留全部片内重复候选范围");
         } else {
             let before = hits.len();
-            match chat_tracks::protect_internal(source, timeline, std::mem::take(&mut hits)).await {
-                Ok(kept) => {
-                    protected = before.saturating_sub(kept.len()).min(u32::MAX as usize) as u32;
-                    hits = kept;
+            match chat_tracks::protect_internal_classified(
+                source,
+                timeline,
+                std::mem::take(&mut hits),
+            )
+            .await
+            {
+                Ok(outcome) => {
+                    protected = outcome.protected.min(u32::MAX as usize) as u32;
+                    protected_unverified = outcome.unverified.min(u32::MAX as usize) as u32;
+                    hits = outcome.kept;
                 }
                 Err(err) => {
-                    protected = before.min(u32::MAX as usize) as u32;
+                    protected_unverified = before.min(u32::MAX as usize) as u32;
                     hits.clear();
                     tracing::warn!(%err, "无法核对弹幕时间位置，保留片内重复内容");
                 }
@@ -301,6 +319,7 @@ where
         positions,
         hits,
         protected,
+        protected_unverified,
         unsafe_count,
         scan_incomplete,
     }
@@ -474,9 +493,129 @@ pub(super) async fn verify_products(manifest: &SplitManifest) -> Result<(), Stri
     Ok(())
 }
 
-/// 旧“续录去重未完成”提示是否仍适用：仅真实存在续录裁剪/纯重复回退或实时怀疑重叠时为真。
-/// 只有片内修复失败而回退原片时不应附加断流续录说明。
+/// 统计 `chat_tracks::protect` 在时间轴上实际撤销的裁剪与恢复的纯重复分片处数。
+pub(super) fn count_cancelled_splicing(
+    cuts_before: &[Cut],
+    cuts_after: &[Cut],
+    dups_before: &[u32],
+    dups_after: &[u32],
+) -> usize {
+    let cancelled_cuts = cuts_before
+        .iter()
+        .filter(|cut| !cuts_after.contains(cut))
+        .count();
+    let restored_dups = dups_before
+        .iter()
+        .filter(|part| !dups_after.contains(part))
+        .count();
+    cancelled_cuts.saturating_add(restored_dups)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BoundaryRetainedKind {
+    Overlap,
+    Cut,
+    Unclassified,
+}
+
+/// 区分封口接缝复核未应用的原因：仅明确归属时才计入对应分类，其余保留为未分类。
+pub(super) fn classify_boundary_unconfirmed(reason: &str) -> BoundaryRetainedKind {
+    match reason {
+        "cut_mismatch" | "decision_conflict" => BoundaryRetainedKind::Cut,
+        "duplicate_preserved" => BoundaryRetainedKind::Unclassified,
+        "recheck_limit"
+        | "no_comparable_range"
+        | "recheck_deadline"
+        | "recheck_timeout"
+        | "pending"
+        | "unknown"
+        | "insufficient" => BoundaryRetainedKind::Overlap,
+        _ => BoundaryRetainedKind::Unclassified,
+    }
+}
+
+/// 汇总续录/交接侧保留处数；已有 `retained` 时不再重复计入 `fallback.previous_splicing`。
+pub(super) fn continuation_retained_counts(
+    retained: Option<RetainedCounts>,
+    fallback_splicing: Option<&splicing::ManifestSplicing>,
+) -> RetainedCounts {
+    if let Some(counts) = retained {
+        return counts.normalized();
+    }
+    let fallback_unclassified = fallback_splicing.map_or(0, |receipt| {
+        receipt
+            .cuts
+            .len()
+            .saturating_add(receipt.duplicate_parts.len())
+    });
+    RetainedCounts::from_legacy(fallback_unclassified)
+}
+
+/// 汇总写入 `session_retained`（供 RecordingReport 读取）的最终保留处数。
+pub(super) fn report_retained_counts(
+    summary: Option<&InternalRepairSummary>,
+    retained: Option<RetainedCounts>,
+    fallback_splicing: Option<&splicing::ManifestSplicing>,
+) -> RetainedCounts {
+    let mut total = continuation_retained_counts(retained, fallback_splicing);
+    if let Some(summary) = summary {
+        total.add_chat(summary.protected as usize);
+        total.add_unclassified(summary.protected_unverified as usize);
+        total.add_cut(summary.unsafe_count as usize);
+    }
+    total.normalized()
+}
+
+/// 生成与 docs/304 §5.1 一致的保留原因子句；未分类差额使用旧通用保留文案，不归因弹幕。
+pub(super) fn retained_clauses(counts: RetainedCounts) -> Vec<String> {
+    let counts = counts.normalized();
+    let mut clauses = Vec::new();
+    if counts.chat > 0 {
+        clauses.push(format!(
+            "因保留独有弹幕，{} 处重复内容未裁剪，回放时可能重复。",
+            counts.chat
+        ));
+    }
+    if counts.overlap > 0 {
+        clauses.push(format!(
+            "{} 处交界无法确认是否重复，已保留全部内容。",
+            counts.overlap
+        ));
+    }
+    if counts.cut > 0 {
+        clauses.push(format!(
+            "{} 处无法确认安全切点，已保留全部内容。",
+            counts.cut
+        ));
+    }
+    let unclassified = counts.unclassified();
+    if unclassified > 0 {
+        clauses.push(format!(
+            "有 {unclassified} 处交界无法安全去重，已保留全部内容，回放时可能重复。"
+        ));
+    }
+    clauses
+}
+
+/// 为续录/同档跨来源交付生成完整的标准任务提示文本。
+pub(super) fn retained_notice_message(counts: RetainedCounts) -> Option<String> {
+    let clauses = retained_clauses(counts);
+    if clauses.is_empty() {
+        return None;
+    }
+    let mut message = String::from(SAVED_PREFIX);
+    for clause in clauses {
+        message.push_str(&clause);
+    }
+    Some(message)
+}
+
+/// 旧“续录去重未完成”提示是否仍适用：仅旧清单缺少分类记录且存在续录回退/怀疑重叠时为真。
+/// 已有 `manifest.retained` 时改用分类子句，不再追加模糊的旧续录警告。
 pub(super) fn legacy_overlap_warning(manifest: &SplitManifest) -> bool {
+    if manifest.retained.is_some() {
+        return false;
+    }
     if manifest.suspected_overlap {
         return true;
     }
@@ -488,9 +627,19 @@ pub(super) fn legacy_overlap_warning(manifest: &SplitManifest) -> bool {
 }
 
 /// 生成前端约定的结果消息纯文本；没有任何需要说明的结果时返回 None。
+#[cfg(test)]
 pub(super) fn summary_message(
     summary: &InternalRepairSummary,
     applied: usize,
+    legacy_overlap: bool,
+) -> Option<String> {
+    summary_message_with_retained(summary, applied, RetainedCounts::default(), legacy_overlap)
+}
+
+pub(super) fn summary_message_with_retained(
+    summary: &InternalRepairSummary,
+    applied: usize,
+    continuation_retained: RetainedCounts,
     legacy_overlap: bool,
 ) -> Option<String> {
     let mut clauses: Vec<String> = Vec::new();
@@ -501,6 +650,12 @@ pub(super) fn summary_message(
         clauses.push(format!(
             "有 {} 处因弹幕时间无法确认，保留了重复内容。",
             summary.protected
+        ));
+    }
+    if summary.protected_unverified > 0 {
+        clauses.push(format!(
+            "有 {} 处未能核对弹幕归档，保留了重复内容。",
+            summary.protected_unverified
         ));
     }
     if summary.unsafe_count > 0 {
@@ -515,6 +670,7 @@ pub(super) fn summary_message(
     if summary.fallback {
         clauses.push("自动修复未完成，部分画面和声音可能重复。".to_string());
     }
+    clauses.extend(retained_clauses(continuation_retained));
     if legacy_overlap {
         clauses.push("续录去重未完成，断流附近可能出现重复画面和声音。".to_string());
     }
@@ -553,7 +709,15 @@ pub(super) fn emit_repair_summary(
         }
         None => return Ok(false),
     };
-    let Some(message) = summary_message(summary, applied, legacy_overlap) else {
+    // 仅显式写入 manifest.retained 的清单使用分类/未分类子句；
+    // 旧清单（manifest.retained 为 None）走 legacy_overlap，避免同一处回退被提示两次。
+    let continuation = manifest
+        .retained
+        .map(RetainedCounts::normalized)
+        .unwrap_or_default();
+    let Some(message) =
+        summary_message_with_retained(summary, applied, continuation, legacy_overlap)
+    else {
         return Ok(false);
     };
     let event = omnirec_ipc::TaskEvent {
@@ -646,6 +810,7 @@ mod tests {
         let mut summary = InternalRepairSummary {
             scan_incomplete: true,
             protected: 1,
+            protected_unverified: 0,
             unsafe_count: 2,
             fallback: true,
             locations: vec!["录像 00:30".into(), "录像 04:31".into()],
@@ -715,5 +880,88 @@ mod tests {
     fn checking_message_uses_expected_progress_wording() {
         assert_eq!(checking_message(4, 12), "正在检查录像，第 4 / 12 个分片");
         assert_eq!(checking_message(0, 0), "正在检查录像，第 1 / 1 个分片");
+    }
+
+    #[test]
+    fn retained_notice_and_report_counts_distinguish_all_causes() {
+        let counts = RetainedCounts::from_parts(3, 2, 1, 4);
+        assert_eq!(
+            retained_notice_message(counts).unwrap(),
+            "录像已保存。因保留独有弹幕，3 处重复内容未裁剪，回放时可能重复。2 处交界无法确认是否重复，已保留全部内容。1 处无法确认安全切点，已保留全部内容。有 4 处交界无法安全去重，已保留全部内容，回放时可能重复。"
+        );
+        assert_eq!(retained_notice_message(RetainedCounts::default()), None);
+
+        let unverified = InternalRepairSummary {
+            protected_unverified: 2,
+            ..Default::default()
+        };
+        assert!(unverified.is_reportable(0));
+        assert_eq!(
+            summary_message(&unverified, 0, false).unwrap(),
+            "录像已保存。有 2 处未能核对弹幕归档，保留了重复内容。"
+        );
+
+        let mut prev = splicing::ManifestSplicing::default();
+        prev.duplicate_parts.push(2);
+        let with_existing = report_retained_counts(
+            Some(&unverified),
+            Some(RetainedCounts::from_parts(1, 0, 0, 1)),
+            Some(&prev),
+        );
+        assert_eq!(with_existing, RetainedCounts::from_parts(1, 0, 0, 3));
+
+        let legacy_fallback = report_retained_counts(None, None, Some(&prev));
+        assert_eq!(legacy_fallback, RetainedCounts::from_legacy(1));
+
+        // 旧清单（retained=None）搭配 fallback.previous_splicing 时，任务提示只保留一条旧未分类告警，不重复计数。
+        let legacy_summary = InternalRepairSummary::default();
+        assert_eq!(
+            summary_message_with_retained(&legacy_summary, 0, RetainedCounts::default(), true)
+                .unwrap(),
+            "录像已保存。续录去重未完成，断流附近可能出现重复画面和声音。"
+        );
+
+        let cut = Cut {
+            old_part: 0,
+            new_part: 1,
+            keep_video: 10,
+            keep_audio: 10,
+            audio_shift_us: 0,
+            video_offset_us: 0,
+            overlap_ms: 1500,
+        };
+        assert_eq!(
+            count_cancelled_splicing(std::slice::from_ref(&cut), &[], &[2], &[]),
+            2
+        );
+        assert_eq!(
+            count_cancelled_splicing(
+                std::slice::from_ref(&cut),
+                std::slice::from_ref(&cut),
+                &[2],
+                &[2]
+            ),
+            0
+        );
+        assert_eq!(
+            classify_boundary_unconfirmed("unknown"),
+            BoundaryRetainedKind::Overlap
+        );
+        assert_eq!(
+            classify_boundary_unconfirmed("recheck_timeout"),
+            BoundaryRetainedKind::Overlap
+        );
+        assert_eq!(
+            classify_boundary_unconfirmed("cut_mismatch"),
+            BoundaryRetainedKind::Cut
+        );
+        assert_eq!(
+            classify_boundary_unconfirmed("decision_conflict"),
+            BoundaryRetainedKind::Cut
+        );
+        assert_eq!(
+            classify_boundary_unconfirmed("duplicate_preserved"),
+            BoundaryRetainedKind::Unclassified
+        );
     }
 }

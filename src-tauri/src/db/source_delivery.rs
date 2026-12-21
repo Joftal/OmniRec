@@ -61,6 +61,8 @@ pub(crate) struct SourceDelivery {
     pub replay: Option<String>,
     pub count: i64,
     pub archive: Option<crate::db::ArchiveRow>,
+    pub video_width: Option<u32>,
+    pub video_height: Option<u32>,
 }
 
 struct MemberRow {
@@ -326,6 +328,12 @@ impl Db {
             }
         }
 
+        let video_width = super::valid_dim(d.video_width);
+        let video_height = super::valid_dim(d.video_height);
+        let (video_width, video_height) = match (video_width, video_height) {
+            (Some(w), Some(h)) => (Some(w), Some(h)),
+            _ => (None, None),
+        };
         let changed = tx
             .execute(
                 "UPDATE record_session
@@ -333,7 +341,9 @@ impl Db {
                         file_path = ?4, file_size = ?5, duration_ms = ?6,
                         source_path = ?4, post_state = 'done', post_error = NULL,
                         error = NULL, source_deleted = 0,
-                        danmaku_path = ?7, danmaku_count = ?8, group_id = ?9
+                        danmaku_path = ?7, danmaku_count = ?8, group_id = ?9,
+                        video_width = CASE WHEN ?10 IS NOT NULL AND ?11 IS NOT NULL THEN ?10 ELSE video_width END,
+                        video_height = CASE WHEN ?10 IS NOT NULL AND ?11 IS NOT NULL THEN ?11 ELSE video_height END
                   WHERE id = ?1 AND status = 'recording'",
                 params![
                     representative,
@@ -345,6 +355,8 @@ impl Db {
                     d.replay,
                     d.count,
                     group_key,
+                    video_width,
+                    video_height,
                 ],
             )
             .map_err(db_err)?;
@@ -633,6 +645,8 @@ mod tests {
             replay: Some("/tmp/merged.jsonl".into()),
             count: 7,
             archive: Some(archive()),
+            video_width: None,
+            video_height: None,
         }
     }
 
@@ -1021,6 +1035,37 @@ mod tests {
         assert_eq!(
             count(&fx.db, "SELECT COUNT(*) FROM source_delivery_member"),
             0
+        );
+    }
+
+    #[test]
+    fn commit_source_delivery_updates_video_size_or_preserves_on_legacy_receipt() {
+        let fx = Fixture::new();
+        let (a, _) = seed_ab(&fx);
+        let mut with_size = delivery(&["a", "b"], &a);
+        with_size.video_width = Some(1920);
+        with_size.video_height = Some(1080);
+        fx.db.commit_source_delivery(&with_size).unwrap();
+        let rep = fx.db.get_session("a").unwrap().unwrap();
+        assert_eq!(
+            (rep.video_width, rep.video_height),
+            (Some(1920), Some(1080))
+        );
+
+        let fx_legacy = Fixture::new();
+        let (a_legacy, _) = seed_ab(&fx_legacy);
+        fx_legacy
+            .db
+            .update_recording_video_size("a", Some((1280, 720)))
+            .unwrap();
+        fx_legacy
+            .db
+            .commit_source_delivery(&delivery(&["a", "b"], &a_legacy))
+            .unwrap();
+        let rep_legacy = fx_legacy.db.get_session("a").unwrap().unwrap();
+        assert_eq!(
+            (rep_legacy.video_width, rep_legacy.video_height),
+            (Some(1280), Some(720))
         );
     }
 }

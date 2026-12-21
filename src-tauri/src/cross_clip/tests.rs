@@ -140,10 +140,15 @@ async fn summary_distinguishes_confirmed_insufficient_and_reliable_no_overlap() 
 }
 
 fn grouped(dir: &Path, files: &[PathBuf]) -> (Db, Vec<RecordSession>) {
+    grouped_with_prefix(dir, files, "p")
+}
+
+// 合并取消按会话 ID 在进程内登记，使用不同的 ID 以便手动、自动合并用例并行运行。
+fn grouped_with_prefix(dir: &Path, files: &[PathBuf], prefix: &str) -> (Db, Vec<RecordSession>) {
     let db = Db::open(&dir.join("test.db")).unwrap();
     db.exec_batch_for_test("INSERT INTO room(id,platform,room_key,canonical_url,host_name,title,created_at,updated_at) VALUES('test','huya','1','test','','',1,1)").unwrap();
     for (i, f) in files.iter().enumerate() {
-        let id = format!("p{i}");
+        let id = format!("{prefix}{i}");
         let reason = if i + 1 < files.len() {
             "quality_upgrade"
         } else {
@@ -151,9 +156,9 @@ fn grouped(dir: &Path, files: &[PathBuf]) -> (Db, Vec<RecordSession>) {
         };
         let split = if i == 0 { "NULL" } else { "'quality_upgrade'" };
         let start = 1000 + 10 * i;
-        db.exec_batch_for_test(&format!("INSERT INTO record_session(id,room_id,group_id,clip_index,status,reason,split_reason,file_path,file_size,started_at,ended_at,duration_ms) VALUES('{id}','test','p0',{i},'finished','{reason}',{split},'{}',{},{start},{},10000)",f.to_string_lossy().replace('\'',"''"),f.metadata().unwrap().len(),start+10)).unwrap();
+        db.exec_batch_for_test(&format!("INSERT INTO record_session(id,room_id,group_id,clip_index,status,reason,split_reason,file_path,file_size,started_at,ended_at,duration_ms) VALUES('{id}','test','{prefix}0',{i},'finished','{reason}',{split},'{}',{},{start},{},10000)",f.to_string_lossy().replace('\'',"''"),f.metadata().unwrap().len(),start+10)).unwrap();
     }
-    let rows = db.group_sessions("p0").unwrap();
+    let rows = db.group_sessions(&format!("{prefix}0")).unwrap();
     (db, rows)
 }
 
@@ -607,20 +612,20 @@ async fn automatic_lossless_merge_saves_one_copy_without_touching_originals() {
     let hashes = files
         .each_ref()
         .map(|f| crate::fsutil::file_sha256(f).unwrap());
-    let (db, rows) = grouped(dir, &files);
+    let (db, rows) = grouped_with_prefix(dir, &files, "auto");
     db.set_setting("record.auto_merge_quality", "true").unwrap();
-    db.auto_begin("p0").unwrap();
-    db.mark_handover("p0", "p1").unwrap();
-    db.auto_handoff("p0", "p1", true, false).unwrap();
-    db.auto_end("p1", false).unwrap();
-    assert!(!db.auto_eligible("p0").unwrap());
-    db.bind_tail("p0", "p0").unwrap();
-    assert!(db.auto_eligible("p0").unwrap());
+    db.auto_begin("auto0").unwrap();
+    db.mark_handover("auto0", "auto1").unwrap();
+    db.auto_handoff("auto0", "auto1", true, false).unwrap();
+    db.auto_end("auto1", false).unwrap();
+    assert!(!db.auto_eligible("auto0").unwrap());
+    db.bind_tail("auto0", "auto0").unwrap();
+    assert!(db.auto_eligible("auto0").unwrap());
     let preview = prepare(&db, &rows, &files).await.unwrap().preview;
     assert!(!preview.transcode);
     let jobs = crate::jobs::Jobs::new();
     let request = || crate::commands::MergeRequest::Automatic {
-        group: "p0".into(),
+        group: "auto0".into(),
         version: preview.token.clone(),
     };
     let result =
@@ -628,6 +633,11 @@ async fn automatic_lossless_merge_saves_one_copy_without_touching_originals() {
             .await
             .unwrap();
     assert!(Path::new(&result.path).is_file());
+    assert_eq!(
+        (result.video_width, result.video_height),
+        (Some(320), Some(180))
+    );
+    assert_eq!(result.mixed_dimensions, Some(false));
     assert!(db.auto_rows().unwrap().is_empty());
     assert!(
         crate::commands::run_merge_inner(&db, &jobs, dir, rows, None, None, request())

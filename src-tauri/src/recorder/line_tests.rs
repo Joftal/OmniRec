@@ -1112,6 +1112,43 @@ async fn actual_codec_and_format_commit_only_after_confirmed_media_write() {
     stop_test_active(&mut active).await;
 }
 
+#[tokio::test]
+async fn stream_change_resets_stale_video_dimensions_only_after_confirmed_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("live.flv");
+    std::fs::write(segment::part_name(&source, 0), vec![1u8; 128]).unwrap();
+    let mut active = test_active("r1", "s1", &source, dummy_child(), "标题");
+    active.recording.codec = Some("h264".into());
+    active.recording.source_format = Some("flv".into());
+    active.recording.video_width = Some(1920);
+    active.recording.video_height = Some(1080);
+    active.media_probe_gen = 3;
+    active.pending_media = Some((Some(Codec::H265), StreamFormat::Flv));
+    active.media_baseline_bytes = 0;
+
+    // 尚未确认有效写入：保留旧尺寸与探测代数。
+    active.progress = timeline::Progress::fixed_at(0, None, 0, 0);
+    let pending = observe_active_media(&mut active, &source, 128, 0);
+    assert_eq!(active.recording.video_width, Some(1920));
+    assert_eq!(active.recording.video_height, Some(1080));
+    assert_eq!(active.media_probe_gen, 3);
+    assert!(pending.probe_media.is_none());
+
+    // 确认写入后编码变化：立即清空旧尺寸、递增代数并发起新探测。
+    active.progress = timeline::Progress::fixed_at(1_000, None, 0, 0);
+    let obs = observe_active_media(&mut active, &source, 128, 0);
+    assert_eq!(active.recording.video_width, None);
+    assert_eq!(active.recording.video_height, None);
+    assert!(active.media_probe_gen > 3);
+    assert!(obs.clear_db_video_size);
+    assert!(obs.media_changed);
+    assert_eq!(
+        obs.probe_media.as_ref().map(|t| t.probe_gen),
+        Some(active.media_probe_gen)
+    );
+    stop_test_active(&mut active).await;
+}
+
 #[test]
 fn menu_preview_matches_stream_prefs_and_reports_explicit_unrecordable_reason() {
     let qs = qualities();

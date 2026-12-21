@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Loader2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Dialog, DialogContent } from "../../components/arc/dialog/dialog";
@@ -12,7 +12,14 @@ import {
   type AutoMergeItem,
 } from "../../lib/ipc";
 import { useNotify } from "../../lib/notify";
-import { mergeNotice, mergePreviewLines } from "../media/mergeNotice";
+import {
+  mergeNotice,
+  mergeOutputSpecInput,
+  mergePreviewEntries,
+} from "../media/mergeNotice";
+import { mediaSpecLabel } from "../recording/mediaSpec";
+import { RecordingReportNotice } from "../recording/RecordingReportNotice";
+import { useRecordingReports } from "../recording/useRecordingReports";
 import {
   autoMergeArchiveText,
   autoMergeSpaceText,
@@ -98,6 +105,23 @@ export default function AutoMergeTodos({
       dialogRef.current = null;
     };
   }, []);
+
+  const reportGroupIds = useMemo(() => items.map((item) => item.groupId), [items]);
+  const resolveReportEventIds = useCallback(
+    (changedId: string) => {
+      const ids = [changedId];
+      for (const item of items) {
+        if (item.sessionIds.includes(changedId) && !ids.includes(item.groupId)) {
+          ids.push(item.groupId);
+        }
+      }
+      return ids;
+    },
+    [items],
+  );
+  const reportsByGroup = useRecordingReports(reportGroupIds, {
+    expandChangedIds: resolveReportEventIds,
+  });
 
   const translate = (key: string, params?: Record<string, string>) =>
     params ? t(key, params) : t(key);
@@ -216,8 +240,9 @@ export default function AutoMergeTodos({
               seconds: Math.max(1, Math.round(result.shortfallMs / 1000)),
             })
           : t("media.mergeDone", { size });
-      // 沿用录像页：去重说明、弹幕原始副本与字幕警告都由后端结果决定。
-      const { text, warning } = mergeNotice(base, result);
+      // 沿用录像页：输出规格、去重说明、弹幕原始副本与字幕警告都由后端结果决定。
+      const outputSpec = mediaSpecLabel(mergeOutputSpecInput(result));
+      const { text, warning } = mergeNotice(base, result, outputSpec);
       if (warning) {
         notify.warning(text + " · " + t("media.mergeChatWarning"), warning);
       } else {
@@ -254,7 +279,8 @@ export default function AutoMergeTodos({
 
   const current = dialog;
   const preview = current?.preview ?? null;
-  const previewNotices = preview ? mergePreviewLines(preview, translate) : [];
+  const previewOutputSpec = preview ? mediaSpecLabel(mergeOutputSpecInput(preview)) : "";
+  const previewNotices = preview ? mergePreviewEntries(preview, translate) : [];
   const submitting = current?.phase === "submitting";
   const losslessPlan = Boolean(preview && !preview.transcode);
 
@@ -272,12 +298,13 @@ export default function AutoMergeTodos({
               const action = actions[item.groupId];
               const confirm = item.state === "confirm";
               const title = item.title?.trim() || t("tasks.autoMergeUntitled");
+              const itemOutputSpec = mediaSpecLabel(mergeOutputSpecInput(item));
               return (
                 <div
                   key={item.groupId}
                   className="flex flex-wrap items-start gap-x-3 gap-y-2 border-b border-line px-4 py-3 last:border-b-0"
                 >
-                  <div className="min-w-0 flex-1">
+                  <div className="min-w-0 flex-1 basis-[220px]">
                     <div className="flex min-w-0 flex-wrap items-center gap-2">
                       <Chip
                         size="sm"
@@ -293,6 +320,12 @@ export default function AutoMergeTodos({
                         {title}
                       </span>
                     </div>
+                    <p
+                      className="mt-1 min-w-0 break-words text-meta leading-4 text-muted"
+                      title={itemOutputSpec}
+                    >
+                      {itemOutputSpec}
+                    </p>
                     <div className="mt-1 text-caption leading-5 text-muted">
                       {t(confirm ? "tasks.autoMergeConfirmHint" : "tasks.autoMergeFailedHint")}
                     </div>
@@ -301,6 +334,11 @@ export default function AutoMergeTodos({
                         <AutoMergeMessage message={item.message} />
                       </div>
                     ) : null}
+                    <RecordingReportNotice
+                      report={reportsByGroup[item.groupId]}
+                      detail
+                      className="mt-1.5"
+                    />
                   </div>
                   <div className="flex shrink-0 flex-wrap items-center justify-end gap-1">
                     {confirm ? (
@@ -388,8 +426,7 @@ export default function AutoMergeTodos({
                         />
                         <SpecRow
                           label={t("media.mergeSpecResolution")}
-                          value={preview.width + " × " + preview.height}
-                          mono
+                          value={previewOutputSpec}
                         />
                         <SpecRow
                           label={t("media.mergeSpecFps")}
@@ -426,19 +463,67 @@ export default function AutoMergeTodos({
                       <p className="text-meta leading-4 text-faint">{t("media.mergeSpecNote")}</p>
                     </>
                   ) : (
-                    <InlineAlert tone="info">{t("tasks.autoMergeLosslessChanged")}</InlineAlert>
+                    <>
+                      <InlineAlert tone="info">{t("tasks.autoMergeLosslessChanged")}</InlineAlert>
+                      <dl className="space-y-1.5 rounded-card border border-line bg-raised/50 px-3 py-2.5 text-caption">
+                        <SpecRow
+                          label={t("media.mergeSpecOutput")}
+                          value={t("tasks.autoMergeLosslessOutput")}
+                        />
+                        <SpecRow
+                          label={t("media.mergeSpecResolution")}
+                          value={previewOutputSpec}
+                        />
+                        {preview.durationMs > 0 ? (
+                          <SpecRow
+                            label={t("media.mergeSpecDuration")}
+                            value={formatAutoMergeDuration(preview.durationMs)}
+                            mono
+                          />
+                        ) : null}
+                        {preview.removedMs > 0 ? (
+                          <SpecRow
+                            label={t("media.mergeSpecRemoved")}
+                            value={t("media.mergeSpecRemovedValue", {
+                              seconds: formatAutoMergeSeconds(preview.removedMs),
+                            })}
+                            mono
+                          />
+                        ) : null}
+                        <SpecRow
+                          label={t("media.mergeSpecArchive")}
+                          value={autoMergeArchiveText(preview, translate)}
+                        />
+                      </dl>
+                      {preview.legacyClips > 0 ? (
+                        <p className="break-words text-meta leading-4 text-muted">
+                          {t("media.mergeLegacyClips", { n: preview.legacyClips })}
+                        </p>
+                      ) : null}
+                    </>
                   )}
 
+                  <RecordingReportNotice
+                    report={reportsByGroup[current.groupId]}
+                    detail
+                  />
+
                   {previewNotices.length > 0 ? (
-                    <div className="space-y-0.5 text-meta leading-4 text-muted">
-                      {previewNotices.map((line, index) => (
-                        <p key={index} className="break-words">
-                          {line}
+                    <div role="status" className="space-y-0.5 text-meta leading-4">
+                      {previewNotices.map((entry, index) => (
+                        <p
+                          key={index}
+                          className={cx(
+                            "break-words",
+                            entry.kind === "removed" ? "text-muted" : "text-warn",
+                          )}
+                        >
+                          {entry.text}
                         </p>
                       ))}
                     </div>
                   ) : preview.retained > 0 ? (
-                    <p className="break-words text-meta leading-4 text-muted">
+                    <p role="status" className="break-words text-meta leading-4 text-warn">
                       {t("media.mergeRetained", { n: preview.retained })}
                     </p>
                   ) : null}

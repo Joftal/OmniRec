@@ -5,7 +5,10 @@
 //! 不阻塞或改变取流、等待、录制与收尾逻辑。
 
 use super::*;
-use crate::db::recording_report::{RecordingChange, RecordingInterruption, RecordingRecovery};
+use crate::db::recording_report::{
+    normalize_line_key, sanitize_line_name, RecordingChange, RecordingInterruption,
+    RecordingRecovery,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SourceSnapshot {
@@ -61,13 +64,7 @@ impl SourceSnapshot {
             quality: clean(active.recording.quality.split(" · ").next()),
             format,
             codec,
-            line: clean(Some(
-                active
-                    .recording
-                    .line
-                    .trim_end_matches(" FLV")
-                    .trim_end_matches(" HLS"),
-            )),
+            line: normalize_line_key(&active.recording.line),
         }
     }
 }
@@ -131,6 +128,8 @@ pub(super) struct ContinuityState {
     pub(super) event_session_id: Option<String>,
     pub(super) event_process_seq: Option<u32>,
     pub(super) event_start_line: Option<String>,
+    pub(super) event_start_cdn: Option<String>,
+    pub(super) event_start_snapshot: Option<SourceSnapshot>,
 }
 
 impl ContinuityState {
@@ -159,19 +158,69 @@ pub(super) fn take_media_recovery(active: &mut Active) -> Option<RecordingRecove
         .take()
         .map(i64::from)
         .unwrap_or(i64::from(active.process_seq));
-    let old_line = state.event_start_line.take();
-    let new_line = clean(Some(&active.recording.line));
-    let line_changed = old_line
+    let old_line_raw = state.event_start_line.take();
+    let old_cdn = state.event_start_cdn.take();
+    let old_snapshot = state.event_start_snapshot.take();
+    let old_line_key = old_line_raw.as_deref().and_then(normalize_line_key);
+    let new_line_raw = clean(Some(&active.recording.line));
+    let new_line_key = new_line_raw.as_deref().and_then(normalize_line_key);
+    let name_differs = old_line_key
         .as_ref()
-        .zip(new_line.as_ref())
+        .zip(new_line_key.as_ref())
         .is_some_and(|(old, new)| old != new);
+    let new_cdn = clean(active.process_cdn.as_deref());
+    let cdn_differs = old_cdn
+        .as_ref()
+        .zip(new_cdn.as_ref())
+        .is_some_and(|(old, new)| old != new);
+    let line_changed = name_differs || cdn_differs;
     let group_id = if state.group_id.trim().is_empty() {
         active.recording.session_id.clone()
     } else {
         state.group_id.clone()
     };
+    let early_media = state.early_process.take() == Some(active.process_seq);
+    let line_change = if line_changed {
+        let new_snapshot = SourceSnapshot::from_active(active);
+        let (from_line, to_line) = if name_differs {
+            (
+                sanitize_line_name(old_line_raw.as_deref()),
+                sanitize_line_name(new_line_raw.as_deref()),
+            )
+        } else if old_line_key.is_some() && old_line_key == new_line_key {
+            // 同名不同内部 CDN 时不输出相同的“线路A → 线路A”，保留无名称换线证据。
+            (None, None)
+        } else {
+            (
+                sanitize_line_name(old_line_raw.as_deref()),
+                sanitize_line_name(new_line_raw.as_deref()),
+            )
+        };
+        let session_id = active.recording.session_id.clone();
+        Some(RecordingChange {
+            group_id: group_id.clone(),
+            change_key: format!(
+                "line:{event_session_id}:{process_seq}->{}",
+                active.process_seq
+            ),
+            old_id: session_id.clone(),
+            new_id: session_id,
+            reason: ChangeReason::Line.as_str().to_string(),
+            from_quality: old_snapshot.as_ref().and_then(|snap| snap.quality.clone()),
+            to_quality: new_snapshot.quality,
+            from_format: old_snapshot.as_ref().and_then(|snap| snap.format.clone()),
+            to_format: new_snapshot.format,
+            from_codec: old_snapshot.as_ref().and_then(|snap| snap.codec.clone()),
+            to_codec: new_snapshot.codec,
+            from_line,
+            to_line,
+            line_changed: Some(true),
+        })
+    } else {
+        None
+    };
     Some(RecordingRecovery {
-        early_media: state.early_process.take() == Some(active.process_seq),
+        early_media,
         event_id,
         group_id,
         event_session_id,
@@ -180,6 +229,7 @@ pub(super) fn take_media_recovery(active: &mut Active) -> Option<RecordingRecove
         recovered_at: crate::db::now_ts(),
         gap_ranges: None,
         line_changed,
+        line_change,
     })
 }
 
@@ -232,8 +282,10 @@ impl Recorder {
             active.continuity.event_id = None;
             active.continuity.event_session_id = Some(session_id.clone());
             active.continuity.event_process_seq = Some(active.process_seq);
-            active.continuity.event_start_line = clean(Some(&active.recording.line));
             let snapshot = SourceSnapshot::from_active(active);
+            active.continuity.event_start_line = clean(Some(&active.recording.line));
+            active.continuity.event_start_cdn = clean(active.process_cdn.as_deref());
+            active.continuity.event_start_snapshot = Some(snapshot.clone());
             RecordingInterruption {
                 group_id,
                 room_id: active.recording.room_id.clone(),
@@ -318,6 +370,11 @@ impl Recorder {
         };
         let old_snapshot = SourceSnapshot::from_active(previous);
         let reason = classify_change(&old_snapshot, new_snapshot);
+        let line_changed = old_snapshot
+            .line
+            .as_ref()
+            .zip(new_snapshot.line.as_ref())
+            .map(|(old, new)| old != new);
         let change = RecordingChange {
             group_id: group_id.clone(),
             change_key: format!("handoff:{old_id}->{new_session_id}"),
@@ -332,10 +389,9 @@ impl Recorder {
             to_codec: new_snapshot.codec.clone(),
             from_line: old_snapshot.line,
             to_line: new_snapshot.line.clone(),
+            line_changed,
         };
-        let line_changed = change.from_line.is_some()
-            && change.to_line.is_some()
-            && change.from_line != change.to_line;
+        let line_changed = line_changed == Some(true);
         if let Err(err) = self.db.record_recording_change(&change) {
             tracing::warn!(
                 %err,
@@ -364,6 +420,7 @@ impl Recorder {
                 recovered_at: crate::db::now_ts(),
                 gap_ranges: None,
                 line_changed,
+                line_change: None,
             };
             if let Err(err) = self.db.recover_recording_interruption(&recovery) {
                 tracing::warn!(
@@ -566,6 +623,291 @@ mod tests {
                 .len(),
             1
         );
+        stop_test_active(&mut old).await;
+    }
+
+    #[tokio::test]
+    async fn same_session_line_changes_record_a_to_b_to_c_only_after_formal_media() {
+        let rec = Arc::new(test_recorder("continuity-same-session-lines"));
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("live.flv");
+        seed_recovery_session_with_id(&rec.db, &source, "s1");
+        rec.start_recording_report(None, "s1", "r1");
+
+        let mut active = test_active("r1", "s1", &source, dummy_child(), "标题");
+        active.confirmed_media = true;
+        active.recording.quality = "蓝光".into();
+        active.recording.codec = Some("h264".into());
+        active.recording.source_format = Some("flv".into());
+        active.recording.line = "阿里云".into();
+        active.process_cdn = Some("AL".into());
+        active.qn = 400;
+        rec.inner.lock().unwrap().insert("r1".into(), active);
+
+        // 第一次中断：候选 B 与候选 C 均未确认正式媒体，只有最终恢复到 B 才算一次。
+        rec.note_recording_interruption(None, "r1");
+        {
+            let mut inner = rec.inner.lock().unwrap();
+            let active = inner.get_mut("r1").unwrap();
+            active.process_seq = 2;
+            active.process_cdn = Some("HS".into());
+            active.pending_respawn = Some(PendingRespawnChange {
+                actual_qn: 400,
+                candidate_name: "蓝光".into(),
+                group_name: "华为云".into(),
+                notice_kind: "quality_fallback",
+            });
+            active.process_seq = 3;
+            active.process_cdn = Some("TX15".into());
+            active.pending_respawn = Some(PendingRespawnChange {
+                actual_qn: 400,
+                candidate_name: "蓝光".into(),
+                group_name: "腾讯云 15".into(),
+                notice_kind: "quality_fallback",
+            });
+            // 无有效新增前不得产生换线报告。
+            assert_eq!(
+                rec.db.recording_report("s1").unwrap()["changes"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                0
+            );
+            active.process_seq = 4;
+            active.process_cdn = Some("HS".into());
+            active.pending_respawn = Some(PendingRespawnChange {
+                actual_qn: 400,
+                candidate_name: "蓝光".into(),
+                group_name: "华为云".into(),
+                notice_kind: "quality_fallback",
+            });
+        }
+        std::fs::write(segment::part_name(&source, 0), vec![1u8; 256]).unwrap();
+        let recovery_1 = {
+            let mut inner = rec.inner.lock().unwrap();
+            let active = inner.get_mut("r1").unwrap();
+            active.progress =
+                timeline::Progress::fixed_at(2_000, None, 1_700_000_000_000, 1_700_000_002_000);
+            let obs = super::super::observe_active_media(active, &source, 256, 0);
+            assert!(obs.wrote);
+            obs.report_recovery
+        };
+        rec.persist_report_recovery(None, recovery_1);
+
+        // 第二次中断：从 B 恢复到 C。
+        rec.note_recording_interruption(None, "r1");
+        {
+            let mut inner = rec.inner.lock().unwrap();
+            let active = inner.get_mut("r1").unwrap();
+            active.process_seq = 5;
+            active.process_cdn = Some("TX15".into());
+            active.pending_respawn = Some(PendingRespawnChange {
+                actual_qn: 400,
+                candidate_name: "蓝光".into(),
+                group_name: "腾讯云 15".into(),
+                notice_kind: "quality_fallback",
+            });
+        }
+        std::fs::write(segment::part_name(&source, 0), vec![1u8; 512]).unwrap();
+        let recovery_2 = {
+            let mut inner = rec.inner.lock().unwrap();
+            let active = inner.get_mut("r1").unwrap();
+            active.progress =
+                timeline::Progress::fixed_at(4_000, None, 1_700_000_000_000, 1_700_000_004_000);
+            let obs = super::super::observe_active_media(active, &source, 512, 0);
+            assert!(obs.wrote);
+            obs.report_recovery
+        };
+        rec.persist_report_recovery(None, recovery_2);
+
+        let report = rec.db.recording_report("s1").unwrap();
+        assert_eq!(report["interruptions"], 2);
+        assert_eq!(report["recovered"], 2);
+        let changes = report["changes"].as_array().unwrap();
+        assert_eq!(changes.len(), 2, "A→B→C 必须看出两次换线");
+        assert_eq!(changes[0]["oldId"], "s1");
+        assert_eq!(changes[0]["newId"], "s1");
+        assert_eq!(changes[0]["reason"], "line");
+        assert_eq!(changes[0]["fromLine"], "阿里云");
+        assert_eq!(changes[0]["toLine"], "华为云");
+        assert_eq!(changes[0]["fromQuality"], "蓝光");
+        assert_eq!(changes[0]["toQuality"], "蓝光");
+        assert_eq!(changes[0]["delivery"], "continuing");
+        assert_eq!(changes[1]["fromLine"], "华为云");
+        assert_eq!(changes[1]["toLine"], "腾讯云 15");
+        assert_eq!(changes[1]["delivery"], "continuing");
+
+        // 单文件确认交付后变为 joined。
+        rec.db
+            .exec_batch_for_test(
+                "UPDATE record_session SET status = 'finished', file_size = 512, post_state = 'done' WHERE id = 's1';",
+            )
+            .unwrap();
+        let final_report = rec.db.recording_report("s1").unwrap();
+        assert_eq!(final_report["changes"][0]["delivery"], "joined");
+        assert_eq!(final_report["changes"][1]["delivery"], "joined");
+
+        let mut active = rec.inner.lock().unwrap().remove("r1").unwrap();
+        stop_test_active(&mut active).await;
+    }
+
+    #[tokio::test]
+    async fn same_session_line_excludes_format_suffix_same_line_and_redacts_unsafe_names() {
+        let rec = Arc::new(test_recorder("continuity-line-filters"));
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("live.flv");
+        seed_recovery_session_with_id(&rec.db, &source, "s1");
+        rec.start_recording_report(None, "s1", "r1");
+
+        let mut active = test_active("r1", "s1", &source, dummy_child(), "标题");
+        active.confirmed_media = true;
+        active.recording.quality = "超清".into();
+        active.recording.codec = Some("h264".into());
+        active.recording.source_format = Some("flv".into());
+        active.recording.line = "t26 FLV".into();
+        active.qn = 250;
+        rec.inner.lock().unwrap().insert("r1".into(), active);
+        std::fs::write(segment::part_name(&source, 0), vec![1u8; 256]).unwrap();
+
+        // 仅格式后缀变化（t26 FLV → t26 HLS）：不算换线。
+        rec.note_recording_interruption(None, "r1");
+        let rec1 = {
+            let mut inner = rec.inner.lock().unwrap();
+            let active = inner.get_mut("r1").unwrap();
+            active.process_seq = 2;
+            active.pending_respawn = Some(PendingRespawnChange {
+                actual_qn: 250,
+                candidate_name: "超清".into(),
+                group_name: "t26 HLS".into(),
+                notice_kind: "quality_fallback",
+            });
+            active.pending_media = Some((
+                Some(crate::platform::Codec::H264),
+                crate::platform::StreamFormat::Hls,
+            ));
+            active.progress =
+                timeline::Progress::fixed_at(1_000, None, 1_700_000_000_000, 1_700_000_001_000);
+            super::super::observe_active_media(active, &source, 256, 0).report_recovery
+        };
+        assert!(rec1.as_ref().unwrap().line_change.is_none());
+        rec.persist_report_recovery(None, rec1);
+
+        // 失败候选后回到同一线路：不算换线。
+        rec.note_recording_interruption(None, "r1");
+        let rec2 = {
+            let mut inner = rec.inner.lock().unwrap();
+            let active = inner.get_mut("r1").unwrap();
+            active.process_seq = 3;
+            active.pending_respawn = Some(PendingRespawnChange {
+                actual_qn: 250,
+                candidate_name: "超清".into(),
+                group_name: "t96 FLV".into(),
+                notice_kind: "quality_fallback",
+            });
+            // 退回原线路后清空待确认变更。
+            active.pending_respawn = None;
+            active.process_seq = 4;
+            active.progress =
+                timeline::Progress::fixed_at(2_000, None, 1_700_000_000_000, 1_700_000_002_000);
+            super::super::observe_active_media(active, &source, 256, 0).report_recovery
+        };
+        assert!(rec2.as_ref().unwrap().line_change.is_none());
+        rec.persist_report_recovery(None, rec2);
+
+        // 域名变化但不可展示：保留换线事件，不输出域名。
+        {
+            let mut inner = rec.inner.lock().unwrap();
+            let active = inner.get_mut("r1").unwrap();
+            active.recording.line = "d1--cn-gotcha09.bilivideo.com".into();
+        }
+        rec.note_recording_interruption(None, "r1");
+        let rec3 = {
+            let mut inner = rec.inner.lock().unwrap();
+            let active = inner.get_mut("r1").unwrap();
+            active.process_seq = 5;
+            active.pending_respawn = Some(PendingRespawnChange {
+                actual_qn: 250,
+                candidate_name: "超清".into(),
+                group_name: "d1--cn-gotcha10.bilivideo.com".into(),
+                notice_kind: "quality_fallback",
+            });
+            active.progress =
+                timeline::Progress::fixed_at(3_000, None, 1_700_000_000_000, 1_700_000_003_000);
+            super::super::observe_active_media(active, &source, 256, 0).report_recovery
+        };
+        rec.persist_report_recovery(None, rec3);
+
+        // 同名不同内部 CDN：仍报告换线，不输出相同名称或内部 CDN 代号。
+        {
+            let mut inner = rec.inner.lock().unwrap();
+            let active = inner.get_mut("r1").unwrap();
+            active.recording.line = "备用线路".into();
+            active.process_cdn = Some("hs-h5".into());
+        }
+        rec.note_recording_interruption(None, "r1");
+        let rec4 = {
+            let mut inner = rec.inner.lock().unwrap();
+            let active = inner.get_mut("r1").unwrap();
+            active.process_seq = 6;
+            active.process_cdn = Some("tct-h5".into());
+            active.progress =
+                timeline::Progress::fixed_at(4_000, None, 1_700_000_000_000, 1_700_000_004_000);
+            super::super::observe_active_media(active, &source, 256, 0).report_recovery
+        };
+        rec.persist_report_recovery(None, rec4);
+
+        let report = rec.db.recording_report("s1").unwrap();
+        assert_eq!(report["interruptions"], 4);
+        assert_eq!(report["recovered"], 4);
+        let changes = report["changes"].as_array().unwrap();
+        assert_eq!(changes.len(), 2);
+        for item in changes {
+            assert_eq!(item["reason"], "line");
+            assert_eq!(item["fromLine"], serde_json::Value::Null);
+            assert_eq!(item["toLine"], serde_json::Value::Null);
+            assert_eq!(item["lineChanged"], true);
+        }
+
+        let mut active = rec.inner.lock().unwrap().remove("r1").unwrap();
+        stop_test_active(&mut active).await;
+    }
+
+    #[tokio::test]
+    async fn same_session_line_and_handoff_do_not_duplicate() {
+        let rec = Arc::new(test_recorder("continuity-line-handoff-dedupe"));
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("live.flv");
+        seed_recovery_session_with_id(&rec.db, &source, "s1");
+        rec.start_recording_report(None, "s1", "r1");
+
+        let mut active = test_active("r1", "s1", &source, dummy_child(), "标题");
+        active.confirmed_media = true;
+        active.recording.quality = "超清".into();
+        active.recording.codec = Some("h264".into());
+        active.recording.source_format = Some("flv".into());
+        active.recording.line = "t26 FLV".into();
+        active.qn = 250;
+        rec.inner.lock().unwrap().insert("r1".into(), active);
+
+        rec.note_recording_interruption(None, "r1");
+        let old = rec.inner.lock().unwrap().remove("r1").unwrap();
+        let next =
+            SourceSnapshot::new(250, Some("超清"), Some("ts"), Some("h264"), Some("t96 HLS"));
+        rec.record_recording_handoff(None, &old, "s2", &next);
+
+        let report = rec.db.recording_report("s1").unwrap();
+        assert_eq!(report["interruptions"], 1);
+        assert_eq!(report["recovered"], 1);
+        let changes = report["changes"].as_array().unwrap();
+        assert_eq!(changes.len(), 1, "跨会话交接不得再写一条同会话换线");
+        assert_eq!(changes[0]["oldId"], "s1");
+        assert_eq!(changes[0]["newId"], "s2");
+        assert_eq!(changes[0]["reason"], "format");
+        assert_eq!(changes[0]["fromLine"], serde_json::Value::Null);
+        assert_eq!(changes[0]["toLine"], serde_json::Value::Null);
+        assert_eq!(changes[0]["lineChanged"], true);
+
+        let mut old = old;
         stop_test_active(&mut old).await;
     }
 }

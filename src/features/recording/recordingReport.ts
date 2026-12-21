@@ -1,9 +1,10 @@
 import type { RecordingReport } from "../../lib/ipc";
+import { stripQualityMediaSuffix } from "./mediaSpecCore.ts";
 
 export type ReportChange = RecordingReport["changes"][number];
 
 export type ReportLine = {
-  kind: "summary" | "gap" | "pending" | "change" | "extra";
+  kind: "summary" | "gap" | "retained" | "pending" | "change" | "extra";
   tone: "neutral" | "warn" | "info";
   text: string;
 };
@@ -21,11 +22,142 @@ type Translate = (key: string, params?: Record<string, string>) => string;
 
 const LEGACY_SPLIT_REASONS = new Set(["quality_upgrade", "quality_upgraded"]);
 const KNOWN_REASONS = new Set(["quality", "codec", "format", "line"]);
-type DeliveryState = "pending" | "joined" | "separate" | "unknown";
+type DeliveryState = "continuing" | "pending" | "joined" | "separate" | "unknown";
 
-function normalizeDelivery(value: unknown): DeliveryState {
+const GENERIC_LINE_NAMES = new Set([
+  "cdn",
+  "flv",
+  "hls",
+  "ts",
+  "unknown",
+  "auto",
+  "none",
+  "null",
+  "n/a",
+  "default",
+]);
+const SENSITIVE_LINE_TERMS = [
+  "cookie",
+  "sessdata",
+  "bili_jct",
+  "ttwid",
+  "authorization",
+  "bearer ",
+  "token",
+  "secret",
+  "auth_key",
+  "wssecret",
+  "signature",
+  "password",
+  "passwd",
+];
+const INTERNAL_LINE_PREFIXES = [
+  "cdn-",
+  "cdn_",
+  "pull-",
+  "push-",
+  "node-",
+  "line-",
+  "line_",
+  "room-",
+  "id-",
+];
+const INTERNAL_LINE_SUBSTRINGS = [
+  "--",
+  "scdn",
+  "gotcha",
+  "bilivideo",
+  "douyincdn",
+  "douyucdn",
+  "huyacdn",
+];
+const INTERNAL_LINE_SUFFIXES = [
+  "-h5",
+  "_h5",
+  "-flv",
+  "_flv",
+  "-hls",
+  "_hls",
+  "-rtmp",
+  "_rtmp",
+  "-cdn",
+  "_cdn",
+];
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const HEX_ID_RE = /^[0-9a-f]{16,}$/i;
+const DIGITS_RE = /^\d+$/;
+const HUYA_CODE_RE = /^(?:AL|TX|HS|WS)\d*$/;
+const CDN_SHORT_TAG_RE = /^[A-Za-z]{1,3}\d+[A-Za-z0-9]*$/;
+const DOMAIN_TLD_RE = /\.[A-Za-z]{2,}/;
+const DOMAIN_PAIR_RE = /[A-Za-z0-9-]+\.[A-Za-z0-9-]+/;
+const TOKEN_SPLIT_RE = /[\s()（）[\]【】{}<>,，。;；、|]+/;
+const UNSAFE_LINE_CHARS_RE = /[\/\\?&=;:@%[\]<>"']/;
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
+const ASCII_RE = /^[\x00-\x7f]*$/;
+
+function normalizeDelivery(value: unknown, sameSession: boolean): DeliveryState {
+  if (value === "continuing") return sameSession ? "continuing" : "unknown";
   if (value === "pending" || value === "joined" || value === "separate") return value;
   return "unknown";
+}
+
+function stripLineFormatSuffix(value: string): string {
+  let s = value.trim();
+  while (s) {
+    const match = /^(.*\S)\s+(flv|hls|ts)$/i.exec(s);
+    if (!match) break;
+    const head = match[1].trimEnd().replace(/·+$/, "").trimEnd();
+    if (!head) break;
+    s = head;
+  }
+  return s;
+}
+
+function normalizeLineKey(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const stripped = stripLineFormatSuffix(value);
+  if (!stripped || /^(?:flv|hls|ts)$/i.test(stripped)) return null;
+  return stripped;
+}
+
+function isDomainOrIp(value: string): boolean {
+  const normalized = value.replaceAll("．", ".");
+  if (!normalized.includes(".")) return false;
+  if (ASCII_RE.test(normalized)) return true;
+  return DOMAIN_TLD_RE.test(normalized) || DOMAIN_PAIR_RE.test(normalized);
+}
+
+function isInternalToken(token: string): boolean {
+  if (!token || !ASCII_RE.test(token)) return false;
+  if (
+    UUID_RE.test(token) ||
+    HEX_ID_RE.test(token) ||
+    HUYA_CODE_RE.test(token) ||
+    CDN_SHORT_TAG_RE.test(token)
+  ) {
+    return true;
+  }
+  const lower = token.toLowerCase();
+  if (INTERNAL_LINE_PREFIXES.some((prefix) => lower.startsWith(prefix))) return true;
+  return INTERNAL_LINE_SUFFIXES.some((suffix) => lower.endsWith(suffix));
+}
+
+/** 前端纵深防御：与后端 sanitize_line_name 对齐，绝不展示 URL、域名（含混中文）、IP、签名或内部节点 ID。 */
+function safeLineName(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const raw = value.trim();
+  if (!raw || CONTROL_CHARS_RE.test(raw) || [...raw].length > 64) return null;
+  const key = normalizeLineKey(raw);
+  if (!key || [...key].length > 64) return null;
+  if (key.includes("://") || UNSAFE_LINE_CHARS_RE.test(key)) return null;
+  const lower = key.toLowerCase();
+  if (GENERIC_LINE_NAMES.has(lower)) return null;
+  if (SENSITIVE_LINE_TERMS.some((term) => lower.includes(term))) return null;
+  if (DIGITS_RE.test(key) || UUID_RE.test(key) || HEX_ID_RE.test(key)) return null;
+  if (isDomainOrIp(key)) return null;
+  if (INTERNAL_LINE_SUBSTRINGS.some((part) => lower.includes(part))) return null;
+  if (key.split(TOKEN_SPLIT_RE).some(isInternalToken)) return null;
+  return key;
 }
 
 function cleanCount(value: unknown): number {
@@ -72,6 +204,63 @@ export function formatGapSeconds(ms: number): string {
   return String(Number(seconds.toFixed(1)));
 }
 
+function cleanQuality(
+  value: unknown,
+  localize: (value: string) => string,
+): { raw: string; text: string } | null {
+  if (typeof value !== "string") return null;
+  const cleaned = stripQualityMediaSuffix(value);
+  if (!cleaned) return null;
+  const localized = localize(cleaned).trim();
+  return { raw: cleaned, text: localized || cleaned };
+}
+
+function cleanLine(
+  value: unknown,
+  localize: (value: string) => string,
+): { raw: string; text: string } | null {
+  const safe = safeLineName(value);
+  if (!safe) return null;
+  const localized = localize(safe).trim();
+  return { raw: safe, text: localized || safe };
+}
+
+function formatChangeText(
+  translate: Translate,
+  delivery: DeliveryState,
+  sameSession: boolean,
+  baseKey: string,
+  separateKey: string,
+  mainParams: Record<string, string>,
+  joinedOverrideKey?: string,
+): string {
+  if (delivery === "separate") {
+    return translate(separateKey, mainParams);
+  }
+  if (delivery === "joined") {
+    if (joinedOverrideKey) return translate(joinedOverrideKey, mainParams);
+    return translate("recordingReport.deliveryJoined", {
+      change: translate(baseKey, mainParams),
+    });
+  }
+  if (delivery === "continuing") {
+    return translate("recordingReport.deliveryContinuing", {
+      change: translate(baseKey, mainParams),
+    });
+  }
+  if (delivery === "pending") {
+    return translate(
+      sameSession
+        ? "recordingReport.deliverySameSessionPending"
+        : "recordingReport.deliveryPending",
+      { change: translate(baseKey, mainParams) },
+    );
+  }
+  return translate("recordingReport.deliveryUnknown", {
+    change: translate(baseKey, mainParams),
+  });
+}
+
 function formatChange(
   change: ReportChange | null | undefined,
   translate: Translate,
@@ -79,44 +268,63 @@ function formatChange(
   detail: boolean,
 ): ReportLine[] {
   if (!change || typeof change !== "object") return [];
+  const oldId = typeof change.oldId === "string" ? change.oldId.trim() : "";
+  const newId = typeof change.newId === "string" ? change.newId.trim() : "";
+  const sameSession = Boolean(oldId) && oldId === newId;
   const reason = typeof change.reason === "string" ? change.reason.trim().toLowerCase() : "";
-  const delivery = normalizeDelivery(change.delivery);
+  const delivery = normalizeDelivery(change.delivery, sameSession);
   const localizeQuality = options.localizeQuality ?? ((value: string) => value);
   const localizeLine = options.localizeLine ?? ((value: string) => value);
   const localizeCodec = options.localizeCodec ?? defaultCodecLabel;
   const localizeFormat = options.localizeFormat ?? defaultFormatLabel;
 
-  const fromQuality = cleanText(change.fromQuality, localizeQuality);
-  const toQuality = cleanText(change.toQuality, localizeQuality);
+  const fromQuality = cleanQuality(change.fromQuality, localizeQuality);
+  const toQuality = cleanQuality(change.toQuality, localizeQuality);
   const fromFormat = cleanText(change.fromFormat, localizeFormat);
   const toFormat = cleanText(change.toFormat, localizeFormat);
   const fromCodec = cleanText(change.fromCodec, localizeCodec);
   const toCodec = cleanText(change.toCodec, localizeCodec);
-  const fromLine = cleanText(change.fromLine, localizeLine);
-  const toLine = cleanText(change.toLine, localizeLine);
+  const fromLine = cleanLine(change.fromLine, localizeLine);
+  const toLine = cleanLine(change.toLine, localizeLine);
+  const rawFromLineKey = normalizeLineKey(change.fromLine);
+  const rawToLineKey = normalizeLineKey(change.toLine);
+
+  const qualityChanged = Boolean(
+    fromQuality && toQuality && !sameValue(fromQuality.raw, toQuality.raw),
+  );
+  const sameQuality =
+    fromQuality && toQuality && sameValue(fromQuality.raw, toQuality.raw) ? fromQuality : null;
+  const codecChanged = Boolean(fromCodec && toCodec && !sameValue(fromCodec.raw, toCodec.raw));
+  const formatChanged = Boolean(fromFormat && toFormat && !sameValue(fromFormat.raw, toFormat.raw));
+  const lineNamesChanged = Boolean(fromLine && toLine && !sameValue(fromLine.raw, toLine.raw));
+  const rawLineChanged = Boolean(
+    rawFromLineKey && rawToLineKey && !sameValue(rawFromLineKey, rawToLineKey),
+  );
+  const lineChanged = lineNamesChanged || rawLineChanged || change.lineChanged === true;
 
   let baseKey = "recordingReport.changeUnknownBase";
   let separateKey = "recordingReport.changeUnknown";
+  let joinedOverrideKey: string | undefined;
   let mainParams: Record<string, string> = {};
+  let promotedQualityFromLine = false;
+
   if (LEGACY_SPLIT_REASONS.has(reason)) {
     baseKey = "recordingReport.changeLegacyBase";
     separateKey = "recordingReport.changeLegacy";
   } else if (reason === "quality") {
-    if (fromQuality && toQuality && !sameValue(fromQuality.raw, toQuality.raw)) {
+    if (qualityChanged && fromQuality && toQuality) {
       baseKey = "recordingReport.changeQualityBase";
       separateKey = "recordingReport.changeQuality";
       mainParams = { from: fromQuality.text, to: toQuality.text };
     }
   } else if (reason === "codec") {
-    if (fromCodec && toCodec && !sameValue(fromCodec.raw, toCodec.raw)) {
+    if (codecChanged && fromCodec && toCodec) {
       baseKey = "recordingReport.changeCodecBase";
       separateKey = "recordingReport.changeCodec";
       mainParams = { from: fromCodec.text, to: toCodec.text };
     }
   } else if (reason === "format") {
-    if (fromFormat && toFormat && !sameValue(fromFormat.raw, toFormat.raw)) {
-      const sameQuality =
-        fromQuality && toQuality && sameValue(fromQuality.raw, toQuality.raw) ? fromQuality : null;
+    if (formatChanged && fromFormat && toFormat) {
       if (sameQuality) {
         baseKey = "recordingReport.changeFormatSameQualityBase";
         separateKey = "recordingReport.changeFormatSameQuality";
@@ -132,50 +340,78 @@ function formatChange(
       }
     }
   } else if (reason === "line") {
-    if (fromLine && toLine && !sameValue(fromLine.raw, toLine.raw)) {
-      baseKey = "recordingReport.changeLineBase";
-      separateKey = "recordingReport.changeLine";
+    if (qualityChanged && fromQuality && toQuality) {
+      // 304 §5.3：线路和画质同时变化时，主提示说明画质变化，线路作为补充（摘要与详情都保留）。
+      promotedQualityFromLine = true;
+      baseKey = "recordingReport.changeQualityBase";
+      separateKey = "recordingReport.changeQuality";
+      mainParams = { from: fromQuality.text, to: toQuality.text };
+    } else if (lineNamesChanged && fromLine && toLine) {
+      if (sameQuality) {
+        baseKey = "recordingReport.changeLineSameQualityBase";
+        separateKey = "recordingReport.changeLineSameQuality";
+      } else {
+        baseKey = "recordingReport.changeLineBase";
+        separateKey = "recordingReport.changeLine";
+      }
       mainParams = { from: fromLine.text, to: toLine.text };
+    } else if (sameQuality) {
+      baseKey = "recordingReport.changeLineMissingSameQualityBase";
+      separateKey = "recordingReport.changeLineMissingSameQuality";
+      joinedOverrideKey = "recordingReport.changeLineMissingSameQualityJoined";
+    } else {
+      baseKey = "recordingReport.changeLineMissingBase";
+      separateKey = "recordingReport.changeLineMissing";
+      joinedOverrideKey = "recordingReport.changeLineMissingJoined";
     }
   }
 
-  const changeText =
-    delivery === "separate"
-      ? translate(separateKey, mainParams)
-      : translate(
-          delivery === "pending"
-            ? "recordingReport.deliveryPending"
-            : delivery === "joined"
-              ? "recordingReport.deliveryJoined"
-              : "recordingReport.deliveryUnknown",
-          { change: translate(baseKey, mainParams) },
-        );
-  const lines: ReportLine[] = [{ kind: "change", tone: "neutral", text: changeText }];
-  if (!detail || !KNOWN_REASONS.has(reason)) return lines;
+  const changeText = formatChangeText(
+    translate,
+    delivery,
+    sameSession,
+    baseKey,
+    separateKey,
+    mainParams,
+    joinedOverrideKey,
+  );
+  const changeTone: ReportLine["tone"] =
+    delivery === "pending" || delivery === "continuing" ? "info" : "neutral";
+  const lines: ReportLine[] = [{ kind: "change", tone: changeTone, text: changeText }];
 
   const extras: string[] = [];
-  if (
-    reason !== "quality" &&
-    fromQuality &&
-    toQuality &&
-    !sameValue(fromQuality.raw, toQuality.raw)
-  ) {
+  if (promotedQualityFromLine) {
     extras.push(
-      translate("recordingReport.extraQuality", { from: fromQuality.text, to: toQuality.text }),
+      lineNamesChanged && fromLine && toLine
+        ? translate("recordingReport.extraLine", { from: fromLine.text, to: toLine.text })
+        : translate("recordingReport.extraLineMissing"),
     );
   }
-  if (reason !== "codec" && fromCodec && toCodec && !sameValue(fromCodec.raw, toCodec.raw)) {
-    extras.push(
-      translate("recordingReport.extraCodec", { from: fromCodec.text, to: toCodec.text }),
-    );
-  }
-  if (reason !== "format" && fromFormat && toFormat && !sameValue(fromFormat.raw, toFormat.raw)) {
-    extras.push(
-      translate("recordingReport.extraFormat", { from: fromFormat.text, to: toFormat.text }),
-    );
-  }
-  if (reason !== "line" && fromLine && toLine && !sameValue(fromLine.raw, toLine.raw)) {
-    extras.push(translate("recordingReport.extraLine", { from: fromLine.text, to: toLine.text }));
+  if (detail && KNOWN_REASONS.has(reason)) {
+    if (reason !== "quality" && !promotedQualityFromLine && qualityChanged && fromQuality && toQuality) {
+      extras.push(
+        translate("recordingReport.extraQuality", { from: fromQuality.text, to: toQuality.text }),
+      );
+    }
+    if (reason !== "codec" && codecChanged && fromCodec && toCodec) {
+      extras.push(
+        translate("recordingReport.extraCodec", { from: fromCodec.text, to: toCodec.text }),
+      );
+    }
+    if (reason !== "format" && formatChanged && fromFormat && toFormat) {
+      extras.push(
+        translate("recordingReport.extraFormat", { from: fromFormat.text, to: toFormat.text }),
+      );
+    }
+    if (reason !== "line") {
+      if (lineNamesChanged && fromLine && toLine) {
+        extras.push(
+          translate("recordingReport.extraLine", { from: fromLine.text, to: toLine.text }),
+        );
+      } else if (lineChanged) {
+        extras.push(translate("recordingReport.extraLineMissing"));
+      }
+    }
   }
   if (extras.length > 0) {
     lines.push({
@@ -187,6 +423,22 @@ function formatChange(
     });
   }
   return lines;
+}
+
+function pushRetainedLine(
+  lines: ReportLine[],
+  translate: Translate,
+  count: number,
+  oneKey: string,
+  manyKey: string,
+  tone: ReportLine["tone"],
+): void {
+  if (count <= 0) return;
+  lines.push({
+    kind: "retained",
+    tone,
+    text: translate(count === 1 ? oneKey : manyKey, { n: String(count) }),
+  });
 }
 
 /**
@@ -216,10 +468,13 @@ export function formatRecordingReport(
           : detail
             ? "recordingReport.interruptedOnlyDetail"
             : "recordingReport.interruptedOnly";
+    const singleKey = recovered
+      ? detail ? "recordingReport.resumedOnceDetail" : "recordingReport.resumedOnce"
+      : detail ? "recordingReport.interruptedOnceDetail" : "recordingReport.interruptedOnce";
     lines.push({
       kind: "summary",
       tone: "neutral",
-      text: translate(key, {
+      text: translate(interruptions === 1 ? singleKey : key, {
         n: String(interruptions),
         recovered: String(recovered),
       }),
@@ -242,14 +497,46 @@ export function formatRecordingReport(
       text: translate("recordingReport.confirmedGap", { seconds: formatGapSeconds(gapMs) }),
     });
   }
-  const retained = cleanCount(report.retainedJoins);
-  if (retained > 0) {
-    lines.push({
-      kind: "extra",
-      tone: "warn",
-      text: translate("recordingReport.retainedJoins", { n: String(retained) }),
-    });
-  }
+  const retainedChat = cleanCount(report.retainedChat);
+  const retainedOverlap = cleanCount(report.retainedOverlap);
+  const retainedCut = cleanCount(report.retainedCut);
+  const retainedTotal = cleanCount(report.retainedJoins);
+  const retainedUnclassified = Math.max(
+    0,
+    retainedTotal - retainedChat - retainedOverlap - retainedCut,
+  );
+  pushRetainedLine(
+    lines,
+    translate,
+    retainedChat,
+    "recordingReport.retainedChatOne",
+    "recordingReport.retainedChatMany",
+    "info",
+  );
+  pushRetainedLine(
+    lines,
+    translate,
+    retainedOverlap,
+    "recordingReport.retainedOverlapOne",
+    "recordingReport.retainedOverlapMany",
+    "warn",
+  );
+  pushRetainedLine(
+    lines,
+    translate,
+    retainedCut,
+    "recordingReport.retainedCutOne",
+    "recordingReport.retainedCutMany",
+    "warn",
+  );
+  pushRetainedLine(
+    lines,
+    translate,
+    retainedUnclassified,
+    "recordingReport.retainedJoinsOne",
+    "recordingReport.retainedJoinsMany",
+    "warn",
+  );
   if (report.pendingDelivery === true) {
     lines.push({
       kind: "pending",

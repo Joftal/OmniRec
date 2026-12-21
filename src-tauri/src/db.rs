@@ -9,8 +9,8 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use omnirec_ipc::{
-    BurnOptions, DouyinFollow, MediaFile, MediaItem, PlatformCount, QualitySegment, RecordSession,
-    RemovedRoom, RoomRecord, SessionSummary, TaskRecord,
+    BurnOptions, DouyinFollow, MediaFile, MediaItem, MediaKind, PlatformCount, QualitySegment,
+    RecordSession, RemovedRoom, RoomRecord, SessionSummary, TaskRecord,
 };
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -33,6 +33,8 @@ mod source_delivery;
 // 供命令层按 `crate::db::ArchiveRow` 登记弹幕归档；子模块路径同样可用。
 #[allow(unused_imports)]
 pub(crate) use chat_archives::ArchiveRow;
+#[allow(unused_imports)]
+pub(crate) use delivery_journal::RetainedCounts;
 #[allow(unused_imports)]
 pub(crate) use source_delivery::SourceDelivery;
 
@@ -62,7 +64,7 @@ CREATE TABLE IF NOT EXISTS douyin_follow (
 CREATE INDEX IF NOT EXISTS idx_douyin_follow_pending
     ON douyin_follow (promoted_room_id, last_checked_at);
 
-CREATE TABLE IF NOT EXISTS record_session (\n    id TEXT PRIMARY KEY,\n    room_id TEXT NOT NULL REFERENCES room(id) ON DELETE CASCADE,\n    started_at INTEGER NOT NULL,\n    ended_at INTEGER,\n    status TEXT NOT NULL,\n    reason TEXT,\n    file_path TEXT,\n    file_size INTEGER NOT NULL DEFAULT 0,\n    duration_ms INTEGER NOT NULL DEFAULT 0,\n    quality TEXT,\n    line TEXT,\n    error TEXT,\n    danmaku_path TEXT,\n    danmaku_count INTEGER NOT NULL DEFAULT 0,\n    -- 分割录制：同一场直播的片段共享 group_id，clip_index 从 0 递增\n    group_id TEXT,\n    clip_index INTEGER NOT NULL DEFAULT 0,\n    split_reason TEXT,\n    split_manifest TEXT,\n    -- 后处理：源封装母带 + 派生文件。source_deleted 只表示源已进回收站。\n    source_path TEXT,\n    post_mode TEXT NOT NULL DEFAULT 'source',\n    post_state TEXT NOT NULL DEFAULT 'done',\n    source_deleted INTEGER NOT NULL DEFAULT 0,\n    post_error TEXT,\n    burn_options TEXT,\n    burn_task_id TEXT,\n    burn_path TEXT,\n    burn_state TEXT NOT NULL DEFAULT 'none',\n    burn_error TEXT,\n    quality_history TEXT,\n    burn_receipt TEXT,\n    auto_ass INTEGER NOT NULL DEFAULT 0,\n    capture_closed_at INTEGER\n);\n\nCREATE INDEX IF NOT EXISTS idx_record_session_room\n    ON record_session (room_id, started_at DESC);\n\nCREATE INDEX IF NOT EXISTS idx_record_session_status\n    ON record_session (status, started_at DESC);\n\n-- 任务中心按开始时间倒序扫全表；没有这个索引时每次轮询都会临时排序。\nCREATE INDEX IF NOT EXISTS idx_record_session_started\n    ON record_session (started_at DESC);\n";
+CREATE TABLE IF NOT EXISTS record_session (\n    id TEXT PRIMARY KEY,\n    room_id TEXT NOT NULL REFERENCES room(id) ON DELETE CASCADE,\n    started_at INTEGER NOT NULL,\n    ended_at INTEGER,\n    status TEXT NOT NULL,\n    reason TEXT,\n    file_path TEXT,\n    file_size INTEGER NOT NULL DEFAULT 0,\n    duration_ms INTEGER NOT NULL DEFAULT 0,\n    quality TEXT,\n    line TEXT,\n    error TEXT,\n    danmaku_path TEXT,\n    danmaku_count INTEGER NOT NULL DEFAULT 0,\n    -- 分割录制：同一场直播的片段共享 group_id，clip_index 从 0 递增\n    group_id TEXT,\n    clip_index INTEGER NOT NULL DEFAULT 0,\n    split_reason TEXT,\n    split_manifest TEXT,\n    -- 后处理：源封装母带 + 派生文件。source_deleted 只表示源已进回收站。\n    source_path TEXT,\n    post_mode TEXT NOT NULL DEFAULT 'source',\n    post_state TEXT NOT NULL DEFAULT 'done',\n    source_deleted INTEGER NOT NULL DEFAULT 0,\n    post_error TEXT,\n    burn_options TEXT,\n    burn_task_id TEXT,\n    burn_path TEXT,\n    burn_state TEXT NOT NULL DEFAULT 'none',\n    burn_error TEXT,\n    quality_history TEXT,\n    burn_receipt TEXT,\n    auto_ass INTEGER NOT NULL DEFAULT 0,\n    capture_closed_at INTEGER,\n    video_width INTEGER,\n    video_height INTEGER,\n    output_mixed_dimensions INTEGER\n);\n\nCREATE INDEX IF NOT EXISTS idx_record_session_room\n    ON record_session (room_id, started_at DESC);\n\nCREATE INDEX IF NOT EXISTS idx_record_session_status\n    ON record_session (status, started_at DESC);\n\n-- 任务中心按开始时间倒序扫全表；没有这个索引时每次轮询都会临时排序。\nCREATE INDEX IF NOT EXISTS idx_record_session_started\n    ON record_session (started_at DESC);\n";
 
 const TASK_EVENT_FTS_SCHEMA: &str = "
 -- 跨 Run 检索的全文索引：trigram 支持 `LIKE '%foo%'` 的任意子串，
@@ -359,6 +361,18 @@ impl Db {
     pub fn open(path: &Path) -> Result<Self, AppError> {
         tracing::debug!(path = %path.display(), "打开数据库");
         let conn = Connection::open(path).map_err(db_err)?;
+        // 房间、任务和媒体库共用一个档位解析器，避免在每条分组 SQL 中展开多层后缀判断。
+        use rusqlite::functions::FunctionFlags;
+        conn.create_scalar_function(
+            "quality_tier",
+            1,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| {
+                let quality = ctx.get::<Option<String>>(0)?;
+                Ok(quality_tier_key(quality.as_deref()).to_owned())
+            },
+        )
+        .map_err(db_err)?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(db_err)?;
         conn.pragma_update(None, "synchronous", "NORMAL")
@@ -514,7 +528,8 @@ impl Db {
         let conn = self.lock();
         let mut stmt = conn
             .prepare(&format!(
-                "{ROOM_SELECT} WHERE removed_at IS NULL ORDER BY created_at ASC"
+                "{} WHERE removed_at IS NULL ORDER BY created_at ASC",
+                room_select_sql()
             ))
             .map_err(db_err)?;
         let rows = stmt.query_map([], map_room).map_err(db_err)?;
@@ -527,7 +542,8 @@ impl Db {
         let rooms = {
             let mut stmt = conn
                 .prepare(&format!(
-                    "{ROOM_SELECT} WHERE removed_at IS NOT NULL ORDER BY removed_at DESC"
+                    "{} WHERE removed_at IS NOT NULL ORDER BY removed_at DESC",
+                    room_select_sql()
                 ))
                 .map_err(db_err)?;
             let rows = stmt.query_map([], map_room).map_err(db_err)?;
@@ -559,7 +575,7 @@ impl Db {
     pub fn get_room(&self, id: &str) -> Result<Option<RoomRecord>, AppError> {
         let conn = self.lock();
         conn.query_row(
-            &format!("{ROOM_SELECT} WHERE id = ?1"),
+            &format!("{} WHERE id = ?1", room_select_sql()),
             params![id],
             map_room,
         )
@@ -574,7 +590,10 @@ impl Db {
     ) -> Result<Option<RoomRecord>, AppError> {
         let conn = self.lock();
         conn.query_row(
-            &format!("{ROOM_SELECT} WHERE platform = ?1 AND room_key = ?2"),
+            &format!(
+                "{} WHERE platform = ?1 AND room_key = ?2",
+                room_select_sql()
+            ),
             params![platform, room_key],
             map_room,
         )
@@ -590,8 +609,9 @@ impl Db {
         let conn = self.lock();
         conn.query_row(
             &format!(
-                "{ROOM_SELECT} WHERE platform = ?1 AND platform_uid = ?2 \
-                 ORDER BY (removed_at IS NULL) DESC, created_at ASC LIMIT 1"
+                "{} WHERE platform = ?1 AND platform_uid = ?2 \
+                 ORDER BY (removed_at IS NULL) DESC, created_at ASC LIMIT 1",
+                room_select_sql()
             ),
             params![platform, platform_uid],
             map_room,
@@ -1365,6 +1385,9 @@ impl Db {
         session: &RecordSession,
         auto_ass: bool,
     ) -> Result<(), AppError> {
+        let (video_width, video_height) =
+            valid_dim_pair(session.video_width.zip(session.video_height));
+        let output_mixed = session.output_mixed_dimensions.map(|v| v as i64);
         let mut guard = self.lock();
         let conn = guard.transaction().map_err(db_err)?;
         conn.execute(
@@ -1373,9 +1396,11 @@ impl Db {
                     file_size, duration_ms, quality, line, error,
                     danmaku_path, danmaku_count, group_id, clip_index, source_path,
                     post_mode, post_state, source_deleted, post_error,
-                    burn_path, burn_state, burn_error, quality_history, auto_ass
+                    burn_path, burn_state, burn_error, quality_history, auto_ass,
+                    video_width, video_height, output_mixed_dimensions
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                          ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
+                          ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26,
+                          ?27, ?28, ?29)",
             params![
                 session.id,
                 session.room_id,
@@ -1403,6 +1428,9 @@ impl Db {
                 session.burn_error,
                 serde_json::to_string(&session.quality_history).unwrap_or_else(|_| "[]".into()),
                 auto_ass,
+                video_width,
+                video_height,
+                output_mixed,
             ],
         )
         .map_err(db_err)?;
@@ -1449,6 +1477,9 @@ impl Db {
         clip_index: i64,
         split_reason: Option<&str>,
     ) -> Result<(), AppError> {
+        let (video_width, video_height) =
+            valid_dim_pair(session.video_width.zip(session.video_height));
+        let output_mixed = session.output_mixed_dimensions.map(|v| v as i64);
         let mut guard = self.lock();
         let conn = guard.transaction().map_err(db_err)?;
         conn.execute(
@@ -1457,10 +1488,12 @@ impl Db {
                     file_size, duration_ms, quality, line, error,
                     danmaku_path, danmaku_count, group_id, clip_index, split_reason,
                     source_path, post_mode, post_state, source_deleted, post_error,
-                    burn_path, burn_state, burn_error, quality_history, auto_ass
+                    burn_path, burn_state, burn_error, quality_history, auto_ass,
+                    video_width, video_height, output_mixed_dimensions
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
                           ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26,
-                          COALESCE((SELECT auto_ass FROM record_session WHERE id = ?15), 0))",
+                          COALESCE((SELECT auto_ass FROM record_session WHERE id = ?15), 0),
+                          ?27, ?28, ?29)",
             params![
                 session.id,
                 session.room_id,
@@ -1488,6 +1521,9 @@ impl Db {
                 session.burn_state,
                 session.burn_error,
                 serde_json::to_string(&session.quality_history).unwrap_or_else(|_| "[]".into()),
+                video_width,
+                video_height,
+                output_mixed,
             ],
         )
         .map_err(db_err)?;
@@ -1561,6 +1597,7 @@ impl Db {
     /// 收尾并提交后处理结果：路径可能从源封装变成派生文件，所以一并更新。
     /// `ended_at` 始终是实际结束墙钟；`duration_ms` 为 `Some` 时按调用方给出的有效
     /// 成品时长（含有效区间估算，0 也算明确值）写入，只有 `None` 才退回旧的无断点墙钟估算。
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn finish_session_with_post(
         &self,
@@ -1580,8 +1617,51 @@ impl Db {
         error: Option<&str>,
         duration_ms: Option<i64>,
     ) -> Result<(), AppError> {
+        self.finish_session_with_post_and_video(
+            id,
+            status,
+            reason,
+            ended_at,
+            file_path,
+            file_size,
+            source_path,
+            post_mode,
+            post_state,
+            source_deleted,
+            post_error,
+            danmaku_path,
+            danmaku_count,
+            error,
+            duration_ms,
+            None,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_session_with_post_and_video(
+        &self,
+        id: &str,
+        status: &str,
+        reason: &str,
+        ended_at: i64,
+        file_path: &str,
+        file_size: i64,
+        source_path: Option<&str>,
+        post_mode: &str,
+        post_state: &str,
+        source_deleted: bool,
+        post_error: Option<&str>,
+        danmaku_path: Option<&str>,
+        danmaku_count: i64,
+        error: Option<&str>,
+        duration_ms: Option<i64>,
+        video_size: Option<(u32, u32)>,
+        replace_video_size: bool,
+    ) -> Result<(), AppError> {
         // 显式时长不做「<=0 当缺省」过滤：有断点的录像即使估算为 0 也不能用墙钟差补回等待时间。
         let explicit_duration = duration_ms.map(|ms| ms.max(0));
+        let (video_width, video_height) = valid_dim_pair(video_size);
         let mut guard = self.lock();
         let conn = guard.transaction().map_err(db_err)?;
         conn.execute(
@@ -1590,7 +1670,9 @@ impl Db {
                     file_size = ?6, duration_ms = COALESCE(?15, MAX(0, (?4 - started_at) * 1000)),
                     source_path = ?7, post_mode = ?8, post_state = ?9,
                     source_deleted = ?10, post_error = ?11,
-                    danmaku_path = ?12, danmaku_count = ?13, error = ?14
+                    danmaku_path = ?12, danmaku_count = ?13, error = ?14,
+                    video_width = CASE WHEN ?18 OR (?16 IS NOT NULL AND ?17 IS NOT NULL) THEN ?16 ELSE video_width END,
+                    video_height = CASE WHEN ?18 OR (?16 IS NOT NULL AND ?17 IS NOT NULL) THEN ?17 ELSE video_height END
                   WHERE id = ?1",
             params![
                 id,
@@ -1607,7 +1689,10 @@ impl Db {
                 danmaku_path,
                 danmaku_count,
                 error,
-                explicit_duration
+                explicit_duration,
+                video_width,
+                video_height,
+                replace_video_size,
             ],
         )
         .map_err(db_err)?;
@@ -2175,6 +2260,13 @@ impl Db {
     /// 不在 SQLite 锁内做磁盘 stat，文件存在性由锁外 `populate_media_presence` 统一填充。
     fn media_item_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaItem> {
         let path: String = row.get(5)?;
+        let reason: Option<String> = row.get(24)?;
+        let quality = row
+            .get::<_, Option<String>>(25)?
+            .and_then(|value| (!value.trim().is_empty()).then_some(value));
+        let (video_width, video_height) = read_dim_pair(row.get(26)?, row.get(27)?);
+        let output_mixed_dimensions = row.get::<_, Option<i64>>(28)?.map(|value| value != 0);
+        let group_spec_mixed = row.get::<_, i64>(29)? != 0;
         let source_path: Option<String> = row.get(16)?;
         let source_deleted = row.get::<_, i64>(19)? != 0;
         let burn_path: Option<String> = row.get(21)?;
@@ -2189,6 +2281,12 @@ impl Db {
             duration_ms: row.get(7)?,
             started_at: row.get(8)?,
             status: row.get(9)?,
+            media_kind: media_kind_from_reason(reason.as_deref()),
+            quality,
+            video_width,
+            video_height,
+            output_mixed_dimensions,
+            group_spec_mixed,
             danmaku_count: row.get(10)?,
             danmaku_path: row.get(11)?,
             has_file: false,
@@ -2256,7 +2354,15 @@ impl Db {
                           WHERE COALESCE(x.group_id, x.id) = COALESCE(s.group_id, s.id)
                             AND x.status <> 'absorbed'),
                         s.source_path, s.post_mode, s.post_state, s.source_deleted, s.post_error,
-                        s.burn_path, s.burn_state, s.burn_error
+                        s.burn_path, s.burn_state, s.burn_error,
+                        s.reason, s.quality, s.video_width, s.video_height, s.output_mixed_dimensions,
+                        (SELECT COUNT(DISTINCT json_array(
+                            quality_tier(x.quality),
+                            CASE WHEN x.video_width > 0 AND x.video_height > 0 THEN x.video_width ELSE NULL END,
+                            CASE WHEN x.video_width > 0 AND x.video_height > 0 THEN x.video_height ELSE NULL END
+                        )) FROM record_session x
+                          WHERE COALESCE(x.group_id, x.id) = COALESCE(s.group_id, s.id)
+                            AND x.status <> 'absorbed') > 1
                    FROM record_session s
                    JOIN room r ON r.id = s.room_id{where_sql}
                   ORDER BY {}
@@ -2282,23 +2388,29 @@ impl Db {
     pub fn media_group_items(&self, group_id: &str) -> Result<Vec<MediaItem>, AppError> {
         let mut items = {
             let conn = self.lock();
-            let mut stmt = conn
-                .prepare(
-                    "SELECT s.id, s.room_id, r.platform, r.title, r.host_name, s.file_path,
-                            s.file_size, s.duration_ms, s.started_at, s.status, s.danmaku_count,
-                            s.danmaku_path,
-                            COALESCE(s.group_id, s.id), s.clip_index, s.split_reason,
-                            (SELECT COUNT(*) FROM record_session x
-                              WHERE COALESCE(x.group_id, x.id) = COALESCE(s.group_id, s.id)
-                                AND x.status <> 'absorbed'),
-                            s.source_path, s.post_mode, s.post_state, s.source_deleted, s.post_error,
-                            s.burn_path, s.burn_state, s.burn_error
-                       FROM record_session s
-                       JOIN room r ON r.id = s.room_id
-                      WHERE COALESCE(s.group_id, s.id) = ?1 AND s.status <> 'absorbed'
-                      ORDER BY s.clip_index ASC, s.started_at ASC",
-                )
-                .map_err(db_err)?;
+            let sql =
+                "SELECT s.id, s.room_id, r.platform, r.title, r.host_name, s.file_path,
+                        s.file_size, s.duration_ms, s.started_at, s.status, s.danmaku_count,
+                        s.danmaku_path,
+                        COALESCE(s.group_id, s.id), s.clip_index, s.split_reason,
+                        (SELECT COUNT(*) FROM record_session x
+                          WHERE COALESCE(x.group_id, x.id) = COALESCE(s.group_id, s.id)
+                            AND x.status <> 'absorbed'),
+                        s.source_path, s.post_mode, s.post_state, s.source_deleted, s.post_error,
+                        s.burn_path, s.burn_state, s.burn_error,
+                        s.reason, s.quality, s.video_width, s.video_height, s.output_mixed_dimensions,
+                        (SELECT COUNT(DISTINCT json_array(
+                            quality_tier(x.quality),
+                            CASE WHEN x.video_width > 0 AND x.video_height > 0 THEN x.video_width ELSE NULL END,
+                            CASE WHEN x.video_width > 0 AND x.video_height > 0 THEN x.video_height ELSE NULL END
+                        )) FROM record_session x
+                          WHERE COALESCE(x.group_id, x.id) = COALESCE(s.group_id, s.id)
+                            AND x.status <> 'absorbed') > 1
+                   FROM record_session s
+                   JOIN room r ON r.id = s.room_id
+                  WHERE COALESCE(s.group_id, s.id) = ?1 AND s.status <> 'absorbed'
+                  ORDER BY s.clip_index ASC, s.started_at ASC";
+            let mut stmt = conn.prepare(sql).map_err(db_err)?;
             let rows = stmt
                 .query_map([group_id], Self::media_item_from_row)
                 .map_err(db_err)?;
@@ -2712,9 +2824,45 @@ impl Db {
         tx.commit().map_err(db_err)
     }
 
+    /// 更新分段收尾后确定的单段实际画质标签（多段切档时不把末段档位套给前段）。
+    pub fn set_session_quality_label(
+        &self,
+        id: &str,
+        quality: Option<&str>,
+    ) -> Result<(), AppError> {
+        let mut guard = self.lock();
+        let tx = guard.transaction().map_err(db_err)?;
+        tx.execute(
+            "UPDATE record_session SET quality = ?2 WHERE id = ?1",
+            params![id, quality],
+        )
+        .map_err(db_err)?;
+        refresh_room_last_session_for_session(&tx, id).map_err(db_err)?;
+        tx.commit().map_err(db_err)
+    }
+
+    /// 仅在会话仍处于 recording 时写入或清空实时探测的实际显示宽高，避免晚到结果覆盖终态。
+    pub fn update_recording_video_size(
+        &self,
+        id: &str,
+        size: Option<(u32, u32)>,
+    ) -> Result<(), AppError> {
+        let (video_width, video_height) = valid_dim_pair(size);
+        self.lock()
+            .execute(
+                "UPDATE record_session
+                    SET video_width = ?2, video_height = ?3
+                  WHERE id = ?1 AND status = 'recording'",
+                params![id, video_width, video_height],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
     /// 断流续录拿到不同实际档位时更新会话元数据。
     ///
     /// 只改画质单值与 history，不碰状态、时长、路径：录制仍在同一个会话里继续。
+    #[cfg(test)]
     pub fn update_session_quality(
         &self,
         id: &str,
@@ -2722,17 +2870,31 @@ impl Db {
         line: &str,
         history: &[QualitySegment],
     ) -> Result<(), AppError> {
+        self.update_session_quality_with_video_reset(id, quality, line, history, false)
+    }
+
+    pub fn update_session_quality_with_video_reset(
+        &self,
+        id: &str,
+        quality: &str,
+        line: &str,
+        history: &[QualitySegment],
+        clear_video_size: bool,
+    ) -> Result<(), AppError> {
         let mut guard = self.lock();
         let tx = guard.transaction().map_err(db_err)?;
         tx.execute(
             "UPDATE record_session
-                SET quality = ?2, line = ?3, quality_history = ?4
+                SET quality = ?2, line = ?3, quality_history = ?4,
+                    video_width = CASE WHEN ?5 THEN NULL ELSE video_width END,
+                    video_height = CASE WHEN ?5 THEN NULL ELSE video_height END
               WHERE id = ?1",
             params![
                 id,
                 quality,
                 line,
-                serde_json::to_string(history).unwrap_or_else(|_| "[]".into())
+                serde_json::to_string(history).unwrap_or_else(|_| "[]".into()),
+                clear_video_size
             ],
         )
         .map_err(db_err)?;
@@ -2744,6 +2906,7 @@ impl Db {
     ///
     /// 只改后处理相关列，不动状态、时长和弹幕：转封装不改录制本身。
     // 后处理字段逐列更新；保持与 SQL 列一一对应。
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn update_session_post_file(
         &self,
@@ -2756,12 +2919,43 @@ impl Db {
         source_deleted: bool,
         post_error: Option<&str>,
     ) -> Result<(), AppError> {
+        self.update_session_post_file_with_size(
+            id,
+            file_path,
+            file_size,
+            source_path,
+            post_mode,
+            post_state,
+            source_deleted,
+            post_error,
+            None,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_session_post_file_with_size(
+        &self,
+        id: &str,
+        file_path: &str,
+        file_size: i64,
+        source_path: Option<&str>,
+        post_mode: &str,
+        post_state: &str,
+        source_deleted: bool,
+        post_error: Option<&str>,
+        video_size: Option<(u32, u32)>,
+        replace_video_size: bool,
+    ) -> Result<(), AppError> {
+        let (video_width, video_height) = valid_dim_pair(video_size);
         let mut guard = self.lock();
         let conn = guard.transaction().map_err(db_err)?;
         conn.execute(
             "UPDATE record_session SET
                     file_path = ?2, file_size = ?3, source_path = ?4,
-                    post_mode = ?5, post_state = ?6, source_deleted = ?7, post_error = ?8
+                    post_mode = ?5, post_state = ?6, source_deleted = ?7, post_error = ?8,
+                    video_width = CASE WHEN ?11 OR (?9 IS NOT NULL AND ?10 IS NOT NULL) THEN ?9 ELSE video_width END,
+                    video_height = CASE WHEN ?11 OR (?9 IS NOT NULL AND ?10 IS NOT NULL) THEN ?10 ELSE video_height END
                   WHERE id = ?1",
             params![
                 id,
@@ -2771,7 +2965,10 @@ impl Db {
                 post_mode,
                 post_state,
                 source_deleted as i64,
-                post_error
+                post_error,
+                video_width,
+                video_height,
+                replace_video_size
             ],
         )
         .map_err(db_err)?;
@@ -4514,6 +4711,18 @@ fn migrate_in(conn: &Connection) -> Result<(), AppError> {
             "capture_closed_at",
             "ALTER TABLE record_session ADD COLUMN capture_closed_at INTEGER",
         ),
+        (
+            "video_width",
+            "ALTER TABLE record_session ADD COLUMN video_width INTEGER",
+        ),
+        (
+            "video_height",
+            "ALTER TABLE record_session ADD COLUMN video_height INTEGER",
+        ),
+        (
+            "output_mixed_dimensions",
+            "ALTER TABLE record_session ADD COLUMN output_mixed_dimensions INTEGER",
+        ),
     ] {
         if !columns.iter().any(|column| column == name) {
             conn.execute(ddl, []).map_err(db_err)?;
@@ -4855,24 +5064,139 @@ pub(crate) struct RoomTouchOutcome {
     pub online_changed: bool,
 }
 
-const ROOM_SELECT: &str = "SELECT
-    id, platform, room_key, canonical_url, title, host_name, avatar_url, cover_url,
-    area_name, is_live, started_at, online, auto_record, monitor_paused,
-    record_qn, view_qn, record_line, last_checked_at,
-    last_session_id, last_session_started_at, last_session_duration_ms,
-    last_session_status, last_session_reason, last_session_file_size,
-    note, tags, title_include, title_exclude,
-    split_max_duration_sec, split_max_size_mb, notify_live, notify_error,
-    created_at, updated_at, last_session_quality, platform_uid, batch_follow, internal_room_id,
-    removed_at
-  FROM room";
+/// 仅剥离平台在档位名后追加的容器/编码尾缀（如「 · FLV · H.264」「 · HLS」），
+/// 用于判断多段是否同档，避免仅因协议或编码尾缀不同误判为混合规格。
+const QUALITY_SUFFIXES: &[&str] = &[
+    "FLV",
+    "HTTP-FLV",
+    "HLS",
+    "TS",
+    "FMP4",
+    "MP4",
+    "MKV",
+    "M3U8",
+    "HLS/TS",
+    "HLS/FMP4",
+    "MPEG-TS",
+    "MPEGTS",
+    "H264",
+    "H.264",
+    "AVC",
+    "H265",
+    "H.265",
+    "HEVC",
+    "AV1",
+    "VP9",
+    "AAC",
+    "未知编码",
+    "UNKNOWN CODEC",
+];
+
+pub(crate) fn quality_tier_key(quality: Option<&str>) -> &str {
+    let mut current = quality.unwrap_or_default().trim();
+    while !current.is_empty() {
+        let (head, tail) = current.rsplit_once('·').unwrap_or(("", current));
+        let suffix = tail.trim();
+        if !suffix.is_empty()
+            && !QUALITY_SUFFIXES
+                .iter()
+                .any(|known| suffix.eq_ignore_ascii_case(known))
+        {
+            break;
+        }
+        current = head.trim_end();
+    }
+    current
+}
+
+fn room_select_sql() -> &'static str {
+    "SELECT
+    room.id, room.platform, room.room_key, room.canonical_url, room.title, room.host_name,
+    room.avatar_url, room.cover_url, room.area_name, room.is_live, room.started_at, room.online,
+    room.auto_record, room.monitor_paused, room.record_qn, room.view_qn, room.record_line,
+    room.last_checked_at, room.last_session_id, room.last_session_started_at,
+    room.last_session_duration_ms, room.last_session_status, room.last_session_reason,
+    room.last_session_file_size, room.note, room.tags, room.title_include, room.title_exclude,
+    room.split_max_duration_sec, room.split_max_size_mb, room.notify_live, room.notify_error,
+    room.created_at, room.updated_at, room.last_session_quality, room.platform_uid,
+    room.batch_follow, room.internal_room_id, room.removed_at,
+    CASE WHEN room.last_session_id IS NULL THEN NULL ELSE (
+        SELECT CASE
+            WHEN COUNT(*) = 0 THEN NULL
+            WHEN COUNT(DISTINCT json_array(
+                quality_tier(x.quality),
+                CASE WHEN x.video_width > 0 AND x.video_height > 0 THEN x.video_width ELSE NULL END,
+                CASE WHEN x.video_width > 0 AND x.video_height > 0 THEN x.video_height ELSE NULL END
+            )) > 1 THEN '1||'
+            ELSE '0|'
+                 || COALESCE(CAST(MAX(CASE WHEN x.video_width > 0 AND x.video_height > 0 THEN x.video_width ELSE NULL END) AS TEXT), '')
+                 || '|'
+                 || COALESCE(CAST(MAX(CASE WHEN x.video_width > 0 AND x.video_height > 0 THEN x.video_height ELSE NULL END) AS TEXT), '')
+        END
+          FROM record_session x
+         WHERE x.room_id = room.id
+           AND x.reason IS NOT 'merge'
+           AND x.status <> 'absorbed'
+           AND COALESCE(x.group_id, x.id) = (
+               SELECT COALESCE(ls.group_id, ls.id)
+                 FROM record_session ls
+                WHERE ls.id = room.last_session_id
+           )
+    ) END
+  FROM room"
+}
+
+fn parse_room_spec_summary(raw: Option<String>) -> (Option<u32>, Option<u32>, bool) {
+    let Some(raw) = raw else {
+        return (None, None, false);
+    };
+    let mut parts = raw.splitn(3, '|');
+    let mixed = parts.next() == Some("1");
+    if mixed {
+        return (None, None, true);
+    }
+    let width = parts.next().and_then(|s| s.parse::<i64>().ok());
+    let height = parts.next().and_then(|s| s.parse::<i64>().ok());
+    let (width, height) = read_dim_pair(width, height);
+    (width, height, false)
+}
 
 const SESSION_SELECT: &str = "SELECT
     id, room_id, started_at, ended_at, status, reason, file_path, file_size,
     duration_ms, quality, line, error, danmaku_path, danmaku_count,
     source_path, post_mode, post_state, source_deleted, post_error,
-    quality_history, group_id, clip_index, burn_path, burn_state, burn_error
+    quality_history, group_id, clip_index, burn_path, burn_state, burn_error,
+    video_width, video_height, output_mixed_dimensions
   FROM record_session";
+
+pub(crate) fn valid_dim(value: Option<u32>) -> Option<i64> {
+    value.filter(|&v| v > 0).map(i64::from)
+}
+
+fn valid_dim_pair(size: Option<(u32, u32)>) -> (Option<i64>, Option<i64>) {
+    match size.filter(|&(w, h)| w > 0 && h > 0) {
+        Some((w, h)) => (Some(i64::from(w)), Some(i64::from(h))),
+        None => (None, None),
+    }
+}
+
+fn read_dim_pair(width: Option<i64>, height: Option<i64>) -> (Option<u32>, Option<u32>) {
+    match (width, height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => match (u32::try_from(w), u32::try_from(h)) {
+            (Ok(w), Ok(h)) => (Some(w), Some(h)),
+            _ => (None, None),
+        },
+        _ => (None, None),
+    }
+}
+
+pub(crate) fn media_kind_from_reason(reason: Option<&str>) -> MediaKind {
+    if reason == Some("merge") {
+        MediaKind::Merge
+    } else {
+        MediaKind::Recording
+    }
+}
 
 /// 平台内部房间号：抖音 follow/feed 只认 19 位 room_id，不认页面上的 web_rid。
 /// 其它平台的 extra.roomId 与 room_key 等价，存下来也不会被批量逻辑使用。
@@ -4940,6 +5264,8 @@ fn map_douyin_follow(row: &Row<'_>) -> rusqlite::Result<DouyinFollow> {
 }
 
 fn map_room(row: &Row<'_>) -> rusqlite::Result<RoomRecord> {
+    let (last_session_video_width, last_session_video_height, last_session_specs_mixed) =
+        parse_room_spec_summary(row.get(39)?);
     Ok(RoomRecord {
         id: row.get(0)?,
         platform: row.get(1)?,
@@ -4982,6 +5308,9 @@ fn map_room(row: &Row<'_>) -> rusqlite::Result<RoomRecord> {
         batch_follow: row.get::<_, i64>(36)? != 0,
         internal_room_id: row.get(37)?,
         removed_at: row.get(38)?,
+        last_session_video_width,
+        last_session_video_height,
+        last_session_specs_mixed,
     })
 }
 
@@ -4995,17 +5324,24 @@ pub(crate) fn orphan_ended_at(started_at: i64, last_data: Option<i64>, now: i64)
 }
 
 fn map_session(row: &Row<'_>) -> rusqlite::Result<RecordSession> {
+    let reason: Option<String> = row.get(5)?;
+    let (video_width, video_height) = read_dim_pair(row.get(25)?, row.get(26)?);
+    let output_mixed_dimensions = row.get::<_, Option<i64>>(27)?.map(|value| value != 0);
     Ok(RecordSession {
         id: row.get(0)?,
         room_id: row.get(1)?,
         started_at: row.get(2)?,
         ended_at: row.get(3)?,
         status: row.get(4)?,
-        reason: row.get(5)?,
+        media_kind: media_kind_from_reason(reason.as_deref()),
+        reason,
         file_path: row.get(6)?,
         file_size: row.get(7)?,
         duration_ms: row.get(8)?,
         quality: row.get(9)?,
+        video_width,
+        video_height,
+        output_mixed_dimensions,
         line: row.get(10)?,
         error: row.get(11)?,
         danmaku_path: row.get(12)?,
@@ -8945,5 +9281,299 @@ mod tests {
         assert!(!ended.is_live);
         assert_eq!(ended.started_at, None, "确认下播后旧开播时间不得带给下一场");
         assert_eq!(ended.host_name, "历史昵称");
+    }
+
+    #[test]
+    fn video_spec_migration_and_group_queries_never_guess_or_mix_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy-spec.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE room (
+                    id TEXT PRIMARY KEY,
+                    platform TEXT NOT NULL,
+                    room_key TEXT NOT NULL,
+                    canonical_url TEXT NOT NULL,
+                    title TEXT NOT NULL DEFAULT '',
+                    host_name TEXT NOT NULL DEFAULT '',
+                    avatar_url TEXT,
+                    cover_url TEXT,
+                    area_name TEXT,
+                    is_live INTEGER NOT NULL DEFAULT 0,
+                    started_at INTEGER,
+                    online INTEGER,
+                    auto_record INTEGER NOT NULL DEFAULT 1,
+                    monitor_paused INTEGER NOT NULL DEFAULT 0,
+                    record_qn INTEGER NOT NULL DEFAULT 10000,
+                    view_qn INTEGER NOT NULL DEFAULT 0,
+                    record_line TEXT,
+                    last_checked_at INTEGER,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    UNIQUE (platform, room_key)
+                );
+                CREATE TABLE record_session (
+                    id TEXT PRIMARY KEY,
+                    room_id TEXT NOT NULL REFERENCES room(id) ON DELETE CASCADE,
+                    started_at INTEGER NOT NULL,
+                    ended_at INTEGER,
+                    status TEXT NOT NULL,
+                    reason TEXT,
+                    file_path TEXT,
+                    file_size INTEGER NOT NULL DEFAULT 0,
+                    duration_ms INTEGER NOT NULL DEFAULT 0,
+                    quality TEXT,
+                    line TEXT,
+                    error TEXT
+                );
+                INSERT INTO room (id, platform, room_key, canonical_url, host_name, title, created_at, updated_at)
+                VALUES ('rm-old', 'bilibili', '10', 'https://live.bilibili.com/10', '主播', '旧场', 1, 1);
+                INSERT INTO record_session (id, room_id, started_at, ended_at, status, reason, file_path, file_size, duration_ms, quality)
+                VALUES ('old-1', 'rm-old', 100, 200, 'finished', 'stopped', '/tmp/old.mp4', 100, 1000, '超清');",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let old = db.get_session("old-1").unwrap().unwrap();
+        assert_eq!(old.media_kind, MediaKind::Recording);
+        assert_eq!(old.video_width, None);
+        assert_eq!(old.video_height, None);
+        assert_eq!(old.output_mixed_dimensions, None);
+        let old_room = db.get_room("rm-old").unwrap().unwrap();
+        assert_eq!(old_room.last_session_video_width, None);
+        assert_eq!(old_room.last_session_video_height, None);
+        assert!(!old_room.last_session_specs_mixed);
+
+        db.exec_batch_for_test(
+            "INSERT INTO room (id, platform, room_key, canonical_url, host_name, title, created_at, updated_at)
+             VALUES ('rm-same', 'douyu', '1', 'https://www.douyu.com/1', '同规格', 't1', 2, 2),
+                    ('rm-mix', 'douyin', '2', 'https://live.douyin.com/2', '混规格', 't2', 3, 3),
+                    ('rm-live', 'huya', '3', 'https://www.huya.com/3', '实时', 't3', 4, 4),
+                    ('rm-empty', 'bilibili', '4', 'https://live.bilibili.com/4', '空房间', 't4', 5, 5);
+             INSERT INTO record_session (id, room_id, started_at, ended_at, status, reason, file_path, file_size, duration_ms, quality, group_id, clip_index, video_width, video_height, output_mixed_dimensions)
+             VALUES ('s-same-0', 'rm-same', 100, 150, 'finished', 'stopped', '/tmp/s0.mp4', 100, 5000, '蓝光', 's-same-0', 0, 1920, 1080, NULL),
+                    ('s-same-1', 'rm-same', 150, 200, 'finished', 'stopped', '/tmp/s1.mp4', 100, 5000, '蓝光', 's-same-0', 1, 1920, 1080, NULL),
+                    ('s-same-merge', 'rm-same', 300, 310, 'finished', 'merge', '/tmp/s-merge.mp4', 200, 10000, NULL, NULL, 0, 1920, 1080, 1),
+                    ('s-mix-0', 'rm-mix', 100, 150, 'finished', 'stopped', '/tmp/m0.mp4', 100, 5000, '蓝光', 's-mix-0', 0, 1920, 1080, NULL),
+                    ('s-mix-1', 'rm-mix', 150, 200, 'finished', 'stopped', '/tmp/m1.mp4', 100, 5000, '超清', 's-mix-0', 1, 1280, 720, NULL),
+                    ('s-live', 'rm-live', 200, NULL, 'recording', NULL, '/tmp/live.flv', 0, 0, '超清', 's-live', 0, 1920, 1080, NULL);",
+        )
+        .unwrap();
+        {
+            let conn = db.lock();
+            for room_id in ["rm-same", "rm-mix", "rm-live", "rm-empty"] {
+                refresh_room_last_session(&conn, room_id).unwrap();
+            }
+        }
+
+        // 单次 list_rooms 查询返回所有房间的最近一场实际规格；合并成片不顶替原组。
+        let rooms = db.list_rooms().unwrap();
+        let find_room = |id: &str| rooms.iter().find(|r| r.id == id).unwrap();
+        let same = find_room("rm-same");
+        assert_eq!(same.last_session_video_width, Some(1920));
+        assert_eq!(same.last_session_video_height, Some(1080));
+        assert!(!same.last_session_specs_mixed);
+        let mixed = find_room("rm-mix");
+        assert_eq!(mixed.last_session_video_width, None);
+        assert_eq!(mixed.last_session_video_height, None);
+        assert!(mixed.last_session_specs_mixed);
+        let empty = find_room("rm-empty");
+        assert_eq!(empty.last_session_video_width, None);
+        assert_eq!(empty.last_session_video_height, None);
+        assert!(!empty.last_session_specs_mixed);
+
+        // 仅拉取分页第 1 条（limit=1），仍须按整组识别规格不一致与合并成片类型。
+        let (page, total) = db
+            .media_list(&MediaFilter {
+                room_id: Some("rm-mix".into()),
+                limit: 1,
+                offset: 0,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].media_kind, MediaKind::Recording);
+        assert_eq!(page[0].clip_count, 2);
+        assert!(page[0].group_spec_mixed);
+
+        let (same_page, _) = db
+            .media_list(&MediaFilter {
+                room_id: Some("rm-same".into()),
+                limit: 1,
+                offset: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(same_page[0].media_kind, MediaKind::Recording);
+        assert_eq!(same_page[0].video_width, Some(1920));
+        assert_eq!(same_page[0].video_height, Some(1080));
+        assert!(!same_page[0].group_spec_mixed);
+
+        let (merge_page, _) = db
+            .media_list(&MediaFilter {
+                room_id: Some("rm-same".into()),
+                limit: 1,
+                offset: 0,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(merge_page[0].id, "s-same-merge");
+        assert_eq!(merge_page[0].media_kind, MediaKind::Merge);
+        assert_eq!(merge_page[0].quality, None);
+        assert_eq!(merge_page[0].video_width, Some(1920));
+        assert_eq!(merge_page[0].video_height, Some(1080));
+        assert_eq!(merge_page[0].output_mixed_dimensions, Some(true));
+
+        // 切流清空并重新探测；终态会话忽略晚到的 live 尺寸更新。
+        db.update_session_quality_with_video_reset("s-live", "高清", "线路2", &[], true)
+            .unwrap();
+        let cleared = db.get_session("s-live").unwrap().unwrap();
+        assert_eq!(cleared.video_width, None);
+        assert_eq!(cleared.video_height, None);
+        db.update_recording_video_size("s-live", Some((0, 720)))
+            .unwrap();
+        assert_eq!(db.get_session("s-live").unwrap().unwrap().video_width, None);
+        db.update_recording_video_size("s-live", Some((1280, 720)))
+            .unwrap();
+        let live_after = db.get_session("s-live").unwrap().unwrap();
+        assert_eq!(
+            (live_after.video_width, live_after.video_height),
+            (Some(1280), Some(720))
+        );
+        // replace_video_size=false 保留已有尺寸；true 明确清空；终态忽略 live 更新。
+        db.finish_session_with_post_and_video(
+            "s-live",
+            "finished",
+            "stopped",
+            300,
+            "/tmp/live.mp4",
+            100,
+            Some("/tmp/live.flv"),
+            "source",
+            "done",
+            false,
+            None,
+            None,
+            0,
+            None,
+            Some(1000),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            db.get_session("s-live").unwrap().unwrap().video_width,
+            Some(1280)
+        );
+        db.update_recording_video_size("s-live", Some((640, 360)))
+            .unwrap();
+        assert_eq!(
+            db.get_session("s-live").unwrap().unwrap().video_width,
+            Some(1280)
+        );
+        db.finish_session_with_post_and_video(
+            "s-live",
+            "finished",
+            "stopped",
+            300,
+            "/tmp/live.mp4",
+            100,
+            Some("/tmp/live.flv"),
+            "custom",
+            "done",
+            false,
+            None,
+            None,
+            0,
+            None,
+            Some(1000),
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(db.get_session("s-live").unwrap().unwrap().video_width, None);
+
+        // 同档位仅 FLV/HLS/编码尾缀不同时不得误判为混合规格；分辨率或基础档位不同仍须判混合。
+        assert_eq!(quality_tier_key(Some("原画 · FLV · H.264")), "原画");
+        assert_eq!(quality_tier_key(Some("原画 · HLS · H.265")), "原画");
+        assert_eq!(quality_tier_key(Some("蓝光 4M · flv")), "蓝光 4M");
+        assert_eq!(quality_tier_key(Some("2K · 60fps · FLV")), "2K · 60fps");
+        assert_eq!(quality_tier_key(Some(" · FLV")), "");
+        assert_eq!(quality_tier_key(Some("HLS · H.264")), "");
+        assert_eq!(
+            quality_tier_key(Some("高清·HTTP-FLV · H.264 · AAC")),
+            "高清"
+        );
+        db.exec_batch_for_test(
+            "INSERT INTO room (id, platform, room_key, canonical_url, host_name, title, created_at, updated_at)
+             VALUES ('rm-suffix', 'bilibili', '9', 'https://live.bilibili.com/9', '同档换封装', 't9', 6, 6),
+                    ('rm-suffix-px', 'douyin', '10', 'https://live.douyin.com/10', '同档异分辨率', 't10', 7, 7);
+             INSERT INTO record_session (id, room_id, started_at, ended_at, status, reason, file_path, file_size, duration_ms, quality, group_id, clip_index, video_width, video_height)
+             VALUES ('sf-0', 'rm-suffix', 100, 150, 'finished', 'stopped', '/tmp/sf0.flv', 100, 5000, '原画 · FLV · H.264', 'sf-0', 0, 1920, 1080),
+                    ('sf-1', 'rm-suffix', 150, 200, 'finished', 'stopped', '/tmp/sf1.mp4', 100, 5000, '原画 · HLS · H.265', 'sf-0', 1, 1920, 1080),
+                    ('sp-0', 'rm-suffix-px', 100, 150, 'finished', 'stopped', '/tmp/sp0.flv', 100, 5000, '蓝光 · FLV', 'sp-0', 0, 720, 1270),
+                    ('sp-1', 'rm-suffix-px', 150, 200, 'finished', 'stopped', '/tmp/sp1.mp4', 100, 5000, '蓝光 · HLS', 'sp-0', 1, 1088, 1920);",
+        )
+        .unwrap();
+        {
+            let conn = db.lock();
+            refresh_room_last_session(&conn, "rm-suffix").unwrap();
+            refresh_room_last_session(&conn, "rm-suffix-px").unwrap();
+        }
+        let suffix_room = db.get_room("rm-suffix").unwrap().unwrap();
+        assert_eq!(suffix_room.last_session_video_width, Some(1920));
+        assert_eq!(suffix_room.last_session_video_height, Some(1080));
+        assert!(!suffix_room.last_session_specs_mixed);
+        let (suffix_page, _) = db
+            .media_list(&MediaFilter {
+                room_id: Some("rm-suffix".into()),
+                limit: 1,
+                offset: 0,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!suffix_page[0].group_spec_mixed);
+
+        let suffix_px_room = db.get_room("rm-suffix-px").unwrap().unwrap();
+        assert_eq!(suffix_px_room.last_session_video_width, None);
+        assert_eq!(suffix_px_room.last_session_video_height, None);
+        assert!(suffix_px_room.last_session_specs_mixed);
+        let (suffix_px_page, _) = db
+            .media_list(&MediaFilter {
+                room_id: Some("rm-suffix-px".into()),
+                limit: 1,
+                offset: 0,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(suffix_px_page[0].group_spec_mixed);
+
+        // set_session_quality_label 校正分段实际档位且同步房间摘要。
+        db.set_session_quality_label("sf-1", Some("超清 · HLS"))
+            .unwrap();
+        let after_label = db.get_room("rm-suffix").unwrap().unwrap();
+        assert!(after_label.last_session_specs_mixed);
+        assert_eq!(after_label.last_session_video_width, None);
+
+        // get_room 必须走主键和 idx_record_session_room_group 局部查询，不得全表扫 record_session 或 room。
+        let plan: Vec<String> = {
+            let conn = db.lock();
+            let mut stmt = conn
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN {} WHERE id = ?1",
+                    room_select_sql()
+                ))
+                .unwrap();
+            stmt.query_map(["rm-same"], |row| row.get::<_, String>(3))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        let joined = plan.join(" | ");
+        assert!(joined.contains("idx_record_session_room_group"), "{joined}");
+        assert!(!joined.contains("SCAN record_session"), "{joined}");
+        assert!(!joined.contains("SCAN room"), "{joined}");
     }
 }

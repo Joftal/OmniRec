@@ -245,7 +245,48 @@ struct Receipt {
     removed: Vec<i64>,
     #[serde(default)]
     retained: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retained_counts: Option<crate::db::RetainedCounts>,
+    #[serde(default)]
+    video_width: Option<u32>,
+    #[serde(default)]
+    video_height: Option<u32>,
     hash: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceJoinRetention {
+    Chat,
+    Overlap,
+    Cut,
+    Unclassified,
+}
+
+fn classify_join_retention(
+    outcome: cross_clip::sample::DetectOutcome,
+    chat_check: cross_clip::ChatCheck,
+    cut_safe: bool,
+) -> Option<SourceJoinRetention> {
+    match outcome {
+        cross_clip::sample::DetectOutcome::NoOverlap => None,
+        cross_clip::sample::DetectOutcome::Insufficient => Some(SourceJoinRetention::Overlap),
+        cross_clip::sample::DetectOutcome::Confirmed { overlap_ms } if overlap_ms <= 0 => {
+            Some(SourceJoinRetention::Overlap)
+        }
+        cross_clip::sample::DetectOutcome::Confirmed { .. } => match chat_check {
+            cross_clip::ChatCheck::Protected => Some(SourceJoinRetention::Chat),
+            cross_clip::ChatCheck::Unknown => Some(SourceJoinRetention::Unclassified),
+            cross_clip::ChatCheck::Safe if cut_safe => None,
+            cross_clip::ChatCheck::Safe => Some(SourceJoinRetention::Cut),
+        },
+    }
+}
+
+fn receipt_retained_counts(r: &Receipt) -> crate::db::RetainedCounts {
+    match r.retained_counts {
+        Some(counts) => counts.normalized(),
+        None => crate::db::RetainedCounts::from_legacy(r.retained),
+    }
 }
 
 fn snapshot(input: &Path, alias: &Path) -> Result<u64, AppError> {
@@ -333,6 +374,7 @@ async fn prepare(
         if scan.scan_incomplete
             || !scan.hits.is_empty()
             || scan.protected > 0
+            || scan.protected_unverified > 0
             || scan.unsafe_count > 0
         {
             return Err(unsafe_input());
@@ -355,29 +397,39 @@ async fn prepare(
     }
     let mut ranges: Vec<_> = durations.iter().map(|&d| (0, d)).collect();
     let mut removed = vec![0; rows.len()];
-    let mut retained = 0usize;
+    let mut retained_counts = crate::db::RetainedCounts::default();
     for i in 1..inputs.len() {
         let (old, new) = (&inputs[i - 1], &inputs[i]);
         let (a, b) = (durations[i - 1], durations[i]);
         let outcome = cross_clip::detect::detect(old, new, a, b)
             .await
             .map_err(|_| unsafe_input())?;
-        if outcome != cross_clip::sample::DetectOutcome::NoOverlap {
-            retained += 1;
-        }
+        let mut chat_check = cross_clip::ChatCheck::Unknown;
+        let mut cut_safe = false;
         if let cross_clip::sample::DetectOutcome::Confirmed { overlap_ms: ms } = outcome {
-            if !cross_clip::merge_safe(&rows[i], ms, &archives[i]).await {
-                continue;
-            }
-            if let Some((tail, head)) = cross_clip::profile::safe_cut(old, new, a, b, ms).await {
-                if a - tail - ranges[i - 1].0 < 500 || b - head < 500 {
-                    return Err(unsafe_input());
+            if ms > 0 {
+                chat_check = cross_clip::check_merge_safe(&rows[i], ms, &archives[i]).await;
+                if chat_check == cross_clip::ChatCheck::Safe {
+                    if let Some((tail, head)) =
+                        cross_clip::profile::safe_cut(old, new, a, b, ms).await
+                    {
+                        if a - tail - ranges[i - 1].0 < 500 || b - head < 500 {
+                            return Err(unsafe_input());
+                        }
+                        ranges[i - 1].1 -= tail;
+                        ranges[i].0 = head;
+                        removed[i] = ms;
+                        cut_safe = true;
+                    }
                 }
-                ranges[i - 1].1 -= tail;
-                ranges[i].0 = head;
-                removed[i] = ms;
-                retained -= 1;
             }
+        }
+        match classify_join_retention(outcome, chat_check, cut_safe) {
+            Some(SourceJoinRetention::Chat) => retained_counts.add_chat(1),
+            Some(SourceJoinRetention::Overlap) => retained_counts.add_overlap(1),
+            Some(SourceJoinRetention::Cut) => retained_counts.add_cut(1),
+            Some(SourceJoinRetention::Unclassified) => retained_counts.add_unclassified(1),
+            None => {}
         }
     }
     let expected: i64 = ranges.iter().map(|(a, b)| b - a).sum();
@@ -395,9 +447,14 @@ async fn prepare(
     {
         return Err(unsafe_input());
     }
-    let output_ms = crate::post::media_duration_ms(&stage)
+    let probed = crate::post::probe_burn_source(&stage)
         .await
-        .ok_or_else(unsafe_input)? as i64;
+        .ok()
+        .ok_or_else(unsafe_input)?;
+    let output_ms = (probed.duration_ms > 0)
+        .then_some(probed.duration_ms as i64)
+        .ok_or_else(unsafe_input)?;
+    let (video_width, video_height) = probed.display_size().unzip();
     if expected.abs_diff(output_ms) > 100 {
         return Err(unsafe_input());
     }
@@ -451,7 +508,10 @@ async fn prepare(
             chat,
             replay,
             removed,
-            retained,
+            retained: retained_counts.total,
+            retained_counts: (!retained_counts.is_empty()).then_some(retained_counts),
+            video_width,
+            video_height,
             hash,
         },
         dir,
@@ -560,6 +620,8 @@ fn publish(db: &Db, r: &Receipt) -> Result<(), AppError> {
                 .then(|| output.with_extension("jsonl").display().to_string()),
             count: archive.as_ref().map_or(0, |a| a.summary.replay as i64),
             archive: staged,
+            video_width: r.video_width,
+            video_height: r.video_height,
         })?;
     } else if first.status != "finished" || !unchanged(output, &r.stage, first.file_size as u64) {
         return Err(unsafe_input());
@@ -583,7 +645,22 @@ fn publish(db: &Db, r: &Receipt) -> Result<(), AppError> {
         }
         timeline::Timeline::cleanup(src, None);
     }
-    db.close_delivery(&r.ids, true, r.retained)?;
+    let counts = receipt_retained_counts(r);
+    if let Some(message) = internal_finalize::retained_notice_message(counts) {
+        let event = omnirec_ipc::TaskEvent {
+            id: 0,
+            task_id: format!("finalize:notice:{}:source_delivery", r.ids[0]),
+            run_id: Some(format!("session:{}", r.ids[0])),
+            kind: "finalize".to_string(),
+            stage: "fallback".to_string(),
+            state: "done".to_string(),
+            percent: 100,
+            message: Some(message),
+            at: crate::db::now_ts(),
+        };
+        db.task_event_once(&event)?;
+    }
+    db.close_delivery_classified(&r.ids, true, counts)?;
     if let Err(err) = fs::remove_dir_all(dir) {
         tracing::warn!(%err,"共同保存完成，暂存目录未清理")
     }
@@ -666,6 +743,91 @@ mod tests {
         install(&p("incoming"), &p("file"), Some(&p("reserved"))).unwrap();
         install(&p("incoming"), &p("file"), Some(&p("reserved"))).unwrap();
         assert_eq!(fs::read(p("file")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn classifies_source_delivery_retention_and_legacy_receipts() {
+        use cross_clip::sample::DetectOutcome;
+        use cross_clip::ChatCheck;
+        assert_eq!(
+            classify_join_retention(DetectOutcome::NoOverlap, ChatCheck::Safe, true),
+            None
+        );
+        assert_eq!(
+            classify_join_retention(DetectOutcome::Insufficient, ChatCheck::Safe, true),
+            Some(SourceJoinRetention::Overlap)
+        );
+        assert_eq!(
+            classify_join_retention(
+                DetectOutcome::Confirmed { overlap_ms: 0 },
+                ChatCheck::Safe,
+                true
+            ),
+            Some(SourceJoinRetention::Overlap)
+        );
+        assert_eq!(
+            classify_join_retention(
+                DetectOutcome::Confirmed { overlap_ms: 1500 },
+                ChatCheck::Protected,
+                true
+            ),
+            Some(SourceJoinRetention::Chat)
+        );
+        assert_eq!(
+            classify_join_retention(
+                DetectOutcome::Confirmed { overlap_ms: 1500 },
+                ChatCheck::Unknown,
+                true
+            ),
+            Some(SourceJoinRetention::Unclassified)
+        );
+        assert_eq!(
+            classify_join_retention(
+                DetectOutcome::Confirmed { overlap_ms: 1500 },
+                ChatCheck::Safe,
+                false
+            ),
+            Some(SourceJoinRetention::Cut)
+        );
+        assert_eq!(
+            classify_join_retention(
+                DetectOutcome::Confirmed { overlap_ms: 1500 },
+                ChatCheck::Safe,
+                true
+            ),
+            None
+        );
+
+        let base = Receipt {
+            version: 1,
+            ids: vec!["s1".into(), "s2".into()],
+            sources: vec![],
+            stage: PathBuf::new(),
+            parts: vec![],
+            output_ms: 1000,
+            closed_at: 1,
+            reason: "stopped".into(),
+            chat: true,
+            replay: true,
+            removed: vec![0, 0],
+            retained: 2,
+            retained_counts: None,
+            video_width: None,
+            video_height: None,
+            hash: String::new(),
+        };
+        assert_eq!(
+            receipt_retained_counts(&base),
+            crate::db::RetainedCounts::from_legacy(2)
+        );
+        let classified = Receipt {
+            retained_counts: Some(crate::db::RetainedCounts::from_parts(1, 1, 0, 0)),
+            ..base
+        };
+        assert_eq!(
+            receipt_retained_counts(&classified),
+            crate::db::RetainedCounts::from_parts(1, 1, 0, 0)
+        );
     }
 
     #[tokio::test]

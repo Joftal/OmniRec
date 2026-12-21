@@ -1,5 +1,13 @@
-import { mergeNotice, mergePreviewLines } from "./mergeNotice";
+import {
+  clipSpecInput,
+  groupSpecInput,
+  mergeNotice,
+  mergeOutputSpecInput,
+  mergePreviewEntries,
+  postResultSpecInput,
+} from "./mergeNotice";
 import { resolveRetainNotice, type OverlapRetainNotice } from "./overlapNotice";
+import { mediaSpecLabel } from "../recording/mediaSpec";
 import { RecordingReportNotice } from "../recording/RecordingReportNotice";
 import { useRecordingReports } from "../recording/useRecordingReports";
 import { layerHandlesKey } from "../../lib/keyboard";
@@ -122,6 +130,7 @@ type MediaGroup = {
   danmakuCount: number;
   hasFile: boolean;
   clipCount: number;
+  specsMixed?: boolean;
 };
 
 function baseName(path: string): string {
@@ -254,12 +263,31 @@ function IconFolder() {
   );
 }
 
-/** 剧院详情面板的一行：左标签右值，值可等宽显示数字。 */
-function DetailRow({ label, value, mono }: { label: string; value: ReactNode; mono?: boolean }) {
+/** 剧院详情面板的一行：左标签右值，值可等宽显示数字或自动换行。 */
+function DetailRow({
+  label,
+  value,
+  mono,
+  wrap,
+  title,
+}: {
+  label: string;
+  value: ReactNode;
+  mono?: boolean;
+  wrap?: boolean;
+  title?: string;
+}) {
   return (
     <div className="flex items-baseline justify-between gap-3">
       <dt className="shrink-0 text-caption text-white/40">{label}</dt>
-      <dd className={cx("min-w-0 truncate text-right text-caption text-white/85", mono && "font-mono tabular-nums")}>
+      <dd
+        title={title}
+        className={cx(
+          "min-w-0 text-right text-caption text-white/85",
+          wrap ? "break-words" : "truncate",
+          mono && "font-mono tabular-nums",
+        )}
+      >
         {value}
       </dd>
     </div>
@@ -306,6 +334,7 @@ type MergeConfirmState = {
   groupId: string;
   sessionIds: string[];
   preview: MergePreviewInfo;
+  clips?: MediaItem[];
   failed: boolean;
 };
 
@@ -403,8 +432,9 @@ function MergeTranscodeDialog({
 }) {
   const { t } = useTranslation();
   const preview = pending?.preview;
+  const outputSpec = preview ? mediaSpecLabel(mergeOutputSpecInput(preview)) : "";
   const previewNotices = preview
-    ? mergePreviewLines(preview, (key, params) => (params ? t(key, params) : t(key)))
+    ? mergePreviewEntries(preview, (key, params) => (params ? t(key, params) : t(key)))
     : [];
   const estimatedBytes = preview
     ? estimateTranscodeBytes(preview.width, preview.height, preview.durationMs)
@@ -442,8 +472,7 @@ function MergeTranscodeDialog({
               <SpecRow label={t("media.mergeSpecOutput")} value={t("media.mergeSpecOutputValue")} />
               <SpecRow
                 label={t("media.mergeSpecResolution")}
-                value={preview.width + " × " + preview.height}
-                mono
+                value={outputSpec}
               />
               <SpecRow label={t("media.mergeSpecFps")} value={t("media.mergeSpecFpsValue")} />
               <SpecRow label={t("media.mergeSpecDuration")} value={formatDurationFine(preview.durationMs)} mono />
@@ -457,6 +486,27 @@ function MergeTranscodeDialog({
               <SpecRow label={t("media.mergeSpecSpace")} value={spaceText} />
               <SpecRow label={t("media.mergeSpecArchive")} value={archiveText} />
             </dl>
+            {pending.clips && pending.clips.length > 0 ? (
+              <div className="rounded-card border border-line bg-raised/35 px-3 py-2 text-meta leading-4">
+                <p className="mb-1.5 font-medium text-muted">{t("media.mergeInputClips")}</p>
+                <ul className="max-h-28 space-y-1 overflow-y-auto">
+                  {pending.clips.map((clip) => {
+                    const spec = mediaSpecLabel(clipSpecInput(clip));
+                    return (
+                      <li
+                        key={clip.id}
+                        className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 text-ink-soft"
+                      >
+                        <span className="shrink-0 font-mono tabular-nums text-faint">
+                          {t("media.clipIndex", { n: clip.clipIndex + 1 })}
+                        </span>
+                        <span className="min-w-0 break-words text-right">{spec}</span>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            ) : null}
             {preview.legacyClips > 0 ? (
               <p className="break-words text-meta leading-4 text-muted">
                 {t("media.mergeLegacyClips", { n: preview.legacyClips })}
@@ -464,10 +514,16 @@ function MergeTranscodeDialog({
             ) : null}
             <p className="text-meta leading-4 text-faint">{t("media.mergeSpecNote")}</p>
             {previewNotices.length > 0 ? (
-              <div className="space-y-0.5 text-meta leading-4 text-muted">
-                {previewNotices.map((line, index) => (
-                  <p key={index} className="break-words">
-                    {line}
+              <div role="status" className="space-y-0.5 text-meta leading-4">
+                {previewNotices.map((entry, index) => (
+                  <p
+                    key={index}
+                    className={cx(
+                      "break-words",
+                      entry.kind === "removed" ? "text-muted" : "text-warn",
+                    )}
+                  >
+                    {entry.text}
                   </p>
                 ))}
               </div>
@@ -1163,6 +1219,11 @@ export default function RoomRecordingsPage({
         (a, b) => a.clipIndex - b.clipIndex || a.startedAt - b.startedAt,
       );
       const primary = ordered[0];
+      const clipCount = Math.max(1, primary.clipCount || ordered.length);
+      const specsMixed =
+        primary.mediaKind !== "merge" && (clipCount > 1 || ordered.length > 1)
+          ? ordered.some((clip) => clip.groupSpecMixed === true)
+          : undefined;
       return {
         id,
         clips: ordered,
@@ -1171,7 +1232,8 @@ export default function RoomRecordingsPage({
         durationMs: ordered.reduce((sum, clip) => sum + Math.max(0, clip.durationMs), 0),
         danmakuCount: ordered.reduce((sum, clip) => sum + Math.max(0, clip.danmakuCount), 0),
         hasFile: ordered.some((clip) => clip.hasFile),
-        clipCount: Math.max(1, primary.clipCount || ordered.length),
+        clipCount,
+        specsMixed,
       } satisfies MediaGroup;
     });
   }, [items]);
@@ -1269,6 +1331,28 @@ export default function RoomRecordingsPage({
   }, [playing?.item.id]);
 
   const playingPostJob = playing ? postJobs[playing.item.id] : undefined;
+  const burnedVariant = playing?.variant === "burn";
+  const playingSpecLabel = playing ? mediaSpecLabel(clipSpecInput(playing.item)) : "";
+  const playingHeaderSpecLabel = burnedVariant
+    ? t("media.originalSpecInline", { spec: playingSpecLabel })
+    : playingSpecLabel;
+  const playingPlayerSpec = playing
+    ? burnedVariant
+      ? // 烧录派生文件可能已缩放到更低分辨率，不冒充源录制档位或混分辨率标记。
+        { mediaKind: "merge" as const, outputMixedDimensions: null }
+      : playing.item.mediaKind === "merge"
+        ? {
+            mediaKind: "merge" as const,
+            outputMixedDimensions:
+              typeof playing.item.outputMixedDimensions === "boolean"
+                ? playing.item.outputMixedDimensions
+                : null,
+          }
+        : {
+            mediaKind: "recording" as const,
+            quality: playing.item.quality ?? null,
+          }
+    : undefined;
   const playingDurationMs = playing
     ? playing.playback.durationMs > 0
       ? playing.playback.durationMs
@@ -1286,7 +1370,6 @@ export default function RoomRecordingsPage({
     );
     return matched ? matched.size : playing.item.size;
   }, [playing, detailFiles]);
-  const burnedVariant = playing?.variant === "burn";
   const canRetryPost = Boolean(
     playing && (playing.item.postState === "failed" || playing.item.postState === "cancelled"),
   );
@@ -2106,7 +2189,14 @@ export default function RoomRecordingsPage({
       }
     }
     if (mountedRef.current) {
-      notify.success(t("media.burnCreated", { size: formatSize(result.size) }));
+      const burnSpec = mediaSpecLabel(
+        mergeOutputSpecInput({
+          videoWidth: result.videoWidth,
+          videoHeight: result.videoHeight,
+          mixedDimensions: null,
+        }),
+      );
+      notify.success(t("media.burnCreated", { size: formatSize(result.size) }), burnSpec);
     }
   };
 
@@ -2121,7 +2211,8 @@ export default function RoomRecordingsPage({
     try {
       if (kind === "remux") {
         const result = await withPlaybackReleased(item, () => sessionRemux(item.id));
-        notify.success(t("media.remuxOne", { size: formatSize(result.size) }));
+        const remuxSpec = mediaSpecLabel(postResultSpecInput(item, result));
+        notify.success(t("media.remuxOne", { size: formatSize(result.size) }), remuxSpec);
       } else if (kind === "burn") {
         const result = await sessionBurnDanmaku(item.id, burnOptions);
         await applyBurnSuccess(item, result);
@@ -2144,7 +2235,8 @@ export default function RoomRecordingsPage({
     setBusy("retry:" + item.id);
     try {
       const result = await withPlaybackReleased(item, () => postRetry(item.id));
-      notify.success(t("media.retryDone", { size: formatSize(result.size) }));
+      const retrySpec = mediaSpecLabel(postResultSpecInput(item, result));
+      notify.success(t("media.retryDone", { size: formatSize(result.size) }), retrySpec);
       await loadFiles(0, { silent: true, keepDepth: true });
     } catch (err) {
       notify.error(err, t("media.postFailed"));
@@ -2237,7 +2329,7 @@ export default function RoomRecordingsPage({
     if (ordered.length < 2 || ordered.some((clip, i) => clip.clipIndex !== i || !clip.hasFile || (clip.clipCount ?? 0) > ordered.length)) return null;
     const sessionIds = ordered.map((clip) => clip.id);
     const preview = await mergePreview(sessionIds);
-    return { sessionIds, preview };
+    return { sessionIds, preview, clips: ordered };
   };
 
   // 真正调用合并：去重说明属于主结果，弹幕/字幕警告仍单独归类，避免去重提示被误报成弹幕失败。
@@ -2251,8 +2343,9 @@ export default function RoomRecordingsPage({
           seconds: Math.max(1, Math.round(result.shortfallMs / 1000)),
         })
       : t("media.mergeDone", { size });
-    // 去重说明、独立原始弹幕副本等成功提示都由后端随结果返回，前端不自行编写。
-    const { text, warning } = mergeNotice(base, result);
+    // 输出规格、去重说明与独立原始弹幕副本等提示都由后端结果决定，前端不自行拼接业务结论。
+    const outputSpec = mediaSpecLabel(mergeOutputSpecInput(result));
+    const { text, warning } = mergeNotice(base, result, outputSpec);
     if (warning) {
       notify.warning(text + " · " + t("media.mergeChatWarning"), warning);
     } else {
@@ -2276,7 +2369,13 @@ export default function RoomRecordingsPage({
         return;
       }
       if (plan.preview.transcode) {
-        setMergeConfirm({ groupId: group.id, sessionIds: plan.sessionIds, preview: plan.preview, failed: false });
+        setMergeConfirm({
+          groupId: group.id,
+          sessionIds: plan.sessionIds,
+          preview: plan.preview,
+          clips: plan.clips,
+          failed: false,
+        });
         return;
       }
       await executeMerge(group.id, plan.sessionIds, plan.preview.token);
@@ -2330,7 +2429,13 @@ export default function RoomRecordingsPage({
       }
       const samePlan = plan.preview.token === pending.preview.token;
       if (plan.preview.transcode && !samePlan) {
-        setMergeConfirm({ groupId: pending.groupId, sessionIds: plan.sessionIds, preview: plan.preview, failed: false });
+        setMergeConfirm({
+          groupId: pending.groupId,
+          sessionIds: plan.sessionIds,
+          preview: plan.preview,
+          clips: plan.clips,
+          failed: false,
+        });
         return;
       }
       await executeMerge(pending.groupId, plan.sessionIds, plan.preview.token);
@@ -2495,6 +2600,7 @@ export default function RoomRecordingsPage({
               const groupHasBurn = group.clips.some((clip) => clip.hasBurn);
               const missingClips = Math.max(0, group.clipCount - group.clips.length);
               const summaryState = clipSummaries[group.id];
+              const groupSpecLabel = mediaSpecLabel(groupSpecInput(group));
               return (
                 <article
                   key={group.id}
@@ -2610,6 +2716,12 @@ export default function RoomRecordingsPage({
                     <h3 className="line-clamp-2 text-body font-medium leading-[1.45] text-ink">
                       {item.title || item.hostName || item.id}
                     </h3>
+                    <p
+                      className="min-w-0 break-words text-meta leading-4 text-muted"
+                      title={groupSpecLabel}
+                    >
+                      {groupSpecLabel}
+                    </p>
                     {item.sourcePath && item.sourcePath !== item.path ? (
                       <div className="mt-0.5 space-y-0.5 rounded-badge bg-raised/60 px-1.5 py-1 text-meta leading-4">
                         <div className="flex min-w-0 items-center gap-1">
@@ -2643,7 +2755,7 @@ export default function RoomRecordingsPage({
                             type="button"
                             disabled={!clip.hasFile}
                             onClick={(event) => void openPlay(clip, "main", event.currentTarget)}
-                            title={t("media.clipIndex", { n: clip.clipIndex + 1 })}
+                            title={`${t("media.clipIndex", { n: clip.clipIndex + 1 })} · ${mediaSpecLabel(clipSpecInput(clip))}`}
                             className={cx(
                               "focus-ring rounded-badge border px-1.5 py-[1px] font-mono text-meta tabular-nums transition-colors disabled:cursor-not-allowed disabled:opacity-40",
                               playing?.item.id === clip.id
@@ -2754,14 +2866,25 @@ export default function RoomRecordingsPage({
                 <span aria-hidden className="mx-0.5 h-5 w-px shrink-0 bg-white/10" />
 
                 <div data-tauri-drag-region className="min-w-0 flex-1">
-                  <h1 data-tauri-drag-region className="truncate text-strong font-medium leading-5 text-white/90">
-                    {playing.item.title || playing.item.hostName || playing.item.id}
-                  </h1>
-                  <div data-tauri-drag-region className="mt-0.5 flex items-center gap-1.5 overflow-hidden whitespace-nowrap text-meta leading-4 text-white/40">
+                  <div data-tauri-drag-region className="flex min-w-0 items-center gap-2">
+                    <h1 data-tauri-drag-region className="truncate text-strong font-medium leading-5 text-white/90">
+                      {playing.item.title || playing.item.hostName || playing.item.id}
+                    </h1>
+                    {theaterClipCount === 1 && (theaterReport?.retainedChat ?? 0) > 0 ? (
+                      <span role="status" className="shrink-0 text-caption text-player-warning">
+                        {t("recordingReport.chatPlayback", { n: theaterReport?.retainedChat })}
+                      </span>
+                    ) : null}
+                  </div>
+                  <div data-tauri-drag-region className="mt-0.5 flex min-w-0 items-center gap-1.5 overflow-hidden whitespace-nowrap text-meta leading-4 text-white/40">
                     <span className="shrink-0 text-white/55">{t("media.theater")}</span>
                     <span aria-hidden>·</span>
                     <span className="shrink-0">
                       {t("platformName." + playing.item.platform, { defaultValue: playing.item.platform })}
+                    </span>
+                    <span aria-hidden>·</span>
+                    <span className="min-w-0 truncate text-white/60" title={playingHeaderSpecLabel}>
+                      {playingHeaderSpecLabel}
                     </span>
                     <span aria-hidden>·</span>
                     <span className="shrink-0 font-mono tabular-nums">{formatDate(playing.item.startedAt)}</span>
@@ -2950,6 +3073,7 @@ export default function RoomRecordingsPage({
                       key={playing.playbackId}
                       playbackId={playing.playbackId}
                       watchedPrefixMs={playing.skipNotice?.skippedMs}
+                      mediaSpec={playingPlayerSpec}
                       volume={volume}
                       onVolumeChange={changeVolume}
                       playbackRate={playbackRate}
@@ -3023,6 +3147,12 @@ export default function RoomRecordingsPage({
                           label={t("media.colPlatform")}
                           value={t("platformName." + playing.item.platform, { defaultValue: playing.item.platform })}
                         />
+                        <DetailRow
+                          label={t(burnedVariant ? "media.originalSpecLabel" : "media.specLabel")}
+                          value={playingSpecLabel}
+                          title={playingSpecLabel}
+                          wrap
+                        />
                         <DetailRow label={t("media.colDuration")} value={formatDuration(playingDurationMs)} mono />
                         <DetailRow label={t("media.colSize")} value={formatSize(playingSize)} mono />
                         <DetailRow label={t("media.colDate")} value={formatDate(playing.item.startedAt)} mono />
@@ -3052,6 +3182,63 @@ export default function RoomRecordingsPage({
                             segments={theaterClipCount > 1 ? theaterClipCount : undefined}
                           />
                         </div>
+                      </section>
+                    ) : null}
+
+                    {theaterClipCount > 1 && playGroup && playGroup.clips.length > 0 ? (
+                      <section className="border-b border-white/10 px-4 py-3.5">
+                        <div className="flex items-baseline justify-between gap-2">
+                          <h3 className="text-micro font-semibold uppercase tracking-[0.14em] text-white/35">
+                            {t("media.clipSpecs")}
+                          </h3>
+                          <span className="font-mono text-meta tabular-nums text-white/30">
+                            {playGroup.clips.length}/{theaterClipCount}
+                          </span>
+                        </div>
+                        <ul className="mt-2 space-y-1">
+                          {playGroup.clips.map((clip) => {
+                            const active = clip.id === playing.item.id;
+                            const spec = mediaSpecLabel(clipSpecInput(clip));
+                            return (
+                              <li key={clip.id}>
+                                <button
+                                  type="button"
+                                  disabled={!clip.hasFile}
+                                  aria-current={active ? "true" : undefined}
+                                  onClick={() => {
+                                    if (!active) void switchClip(clip);
+                                  }}
+                                  className={cx(
+                                    "focus-ring flex w-full flex-col gap-0.5 rounded-card border px-2.5 py-1.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-40",
+                                    active
+                                      ? "border-accent/50 bg-white/[0.08] text-white"
+                                      : "border-white/10 bg-white/[0.02] text-white/70 hover:bg-white/[0.06] hover:text-white/90",
+                                  )}
+                                >
+                                  <div className="flex items-baseline justify-between gap-2">
+                                    <span className="shrink-0 text-meta font-medium leading-4">
+                                      {t("media.clipIndex", { n: clip.clipIndex + 1 })}
+                                    </span>
+                                    <span className="shrink-0 font-mono text-meta tabular-nums text-white/40">
+                                      {formatDuration(clip.durationMs)}
+                                    </span>
+                                  </div>
+                                  <span className="min-w-0 break-words text-meta leading-4 text-white/55">
+                                    {spec}
+                                  </span>
+                                </button>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                        {playGroup.clips.length < theaterClipCount ? (
+                          <p className="mt-1.5 break-words text-meta leading-4 text-white/40">
+                            {t("media.partialTotals", {
+                              loaded: playGroup.clips.length,
+                              total: theaterClipCount,
+                            })}
+                          </p>
+                        ) : null}
                       </section>
                     ) : null}
 
@@ -3237,6 +3424,11 @@ export default function RoomRecordingsPage({
                       <h3 className="text-micro font-semibold uppercase tracking-[0.14em] text-white/35">
                         {t("media.processing")}
                       </h3>
+                      <p className="mt-1.5 min-w-0 break-words text-meta leading-4 text-white/50">
+                        {t(burnedVariant ? "media.processingOriginalInput" : "media.processingInput", {
+                          spec: playingSpecLabel,
+                        })}
+                      </p>
                       <div className="mt-2 grid grid-cols-2 gap-1.5">
                         <DetailAction
                           disabled={busy !== null || playBusy !== null || playing.item.path.endsWith(".mp4")}

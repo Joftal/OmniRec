@@ -1,4 +1,8 @@
+import type { RecordingInfo } from "../../lib/bindings/RecordingInfo";
+import type { RunClipSpec } from "../../lib/bindings/RunClipSpec";
 import type { RunView } from "../../lib/bindings/RunView";
+import { stripQualityMediaSuffix, type MediaSpecInput } from "../recording/mediaSpecCore.ts";
+import { reportIdForRun } from "../recording/recordingReport.ts";
 
 export type MergeRunKind = "output" | "task";
 
@@ -20,4 +24,553 @@ export function mergedSelection(current: string | null, runs: RunView[]): string
     run.tasks.some((task) => task.id === jobId && task.kind === "merge" && task.state === "done"),
   );
   return output?.id ?? current;
+}
+
+type RunSpecSource = Pick<
+  RunView,
+  | "id"
+  | "mediaKind"
+  | "quality"
+  | "videoWidth"
+  | "videoHeight"
+  | "specsMixed"
+  | "outputMixedDimensions"
+  | "clips"
+  | "tasks"
+  | "stages"
+>;
+
+type RecordingSpecOverlay = Pick<
+  RecordingInfo,
+  "sessionId" | "quality" | "videoWidth" | "videoHeight"
+>;
+
+type ClipSpecSource = Pick<
+  RunClipSpec,
+  "sessionId" | "clipIndex" | "quality" | "videoWidth" | "videoHeight" | "status" | "active"
+>;
+
+function trimmedOrNull(value: string | null | undefined): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed || null;
+}
+
+function validDimPair(
+  width: number | null | undefined,
+  height: number | null | undefined,
+): [number, number] | null {
+  if (
+    typeof width !== "number" ||
+    typeof height !== "number" ||
+    !Number.isInteger(width) ||
+    !Number.isInteger(height) ||
+    width <= 0 ||
+    height <= 0
+  ) {
+    return null;
+  }
+  return [width, height];
+}
+
+function comparableQualityKey(value: string | null | undefined): string | null {
+  const cleaned = stripQualityMediaSuffix(value);
+  return cleaned ? cleaned.trim().toLowerCase() : null;
+}
+
+/**
+ * 把任务中心的 RunView（含可选的实时录制快照）映射为统一的 `mediaSpecLabel` 输入：
+ * - 合并成片始终走 `mediaKind: "merge"`，映射 `outputMixedDimensions`，绝不冒充录制档位；
+ * - 多段规格不一致时仅传 `specsMixed: true`，绝不用当前活动段代表整组；
+ * - 独立非录制任务（如排队中的合并任务）且无媒体规格时返回 null。
+ */
+export function resolveRunMediaSpec(
+  run: RunSpecSource,
+  recording?: RecordingSpecOverlay | null,
+): MediaSpecInput | null {
+  const isMergeOutput = run.mediaKind === "merge" || mergeRunKind(run) === "output";
+  if (isMergeOutput) {
+    const dims = validDimPair(run.videoWidth, run.videoHeight);
+    return {
+      quality: null,
+      videoWidth: dims ? dims[0] : null,
+      videoHeight: dims ? dims[1] : null,
+      mediaKind: "merge",
+      outputMixedDimensions: run.outputMixedDimensions ?? null,
+      specsMixed: false,
+    };
+  }
+  if (run.specsMixed === true) {
+    return {
+      quality: null,
+      videoWidth: null,
+      videoHeight: null,
+      mediaKind: "recording",
+      outputMixedDimensions: null,
+      specsMixed: true,
+    };
+  }
+  const clips = Array.isArray(run.clips) ? run.clips : [];
+  if (recording) {
+    const recQuality = trimmedOrNull(recording.quality);
+    const recDims = validDimPair(recording.videoWidth, recording.videoHeight);
+    if (clips.length <= 1) {
+      const onlyClip = clips[0] ?? null;
+      const matchesSingle = !onlyClip || onlyClip.sessionId === recording.sessionId;
+      if (matchesSingle) {
+        const dims =
+          recDims ??
+          (onlyClip
+            ? validDimPair(onlyClip.videoWidth, onlyClip.videoHeight)
+            : validDimPair(run.videoWidth, run.videoHeight));
+        return {
+          quality:
+            recQuality ?? (onlyClip ? trimmedOrNull(onlyClip.quality) : trimmedOrNull(run.quality)),
+          videoWidth: dims ? dims[0] : null,
+          videoHeight: dims ? dims[1] : null,
+          mediaKind: "recording",
+          outputMixedDimensions: null,
+          specsMixed: false,
+        };
+      }
+    } else {
+      const activeClip = clips.find((clip) => clip.sessionId === recording.sessionId) ?? null;
+      if (activeClip) {
+        const activeQuality = recQuality ?? trimmedOrNull(activeClip.quality);
+        const activeDims = recDims ?? validDimPair(activeClip.videoWidth, activeClip.videoHeight);
+        const activeQualityKey = comparableQualityKey(activeQuality);
+        const liveDiffers = clips.some((clip) => {
+          if (clip.sessionId === recording.sessionId) return false;
+          const clipQualityKey = comparableQualityKey(clip.quality);
+          const clipDims = validDimPair(clip.videoWidth, clip.videoHeight);
+          return (
+            clipQualityKey !== activeQualityKey ||
+            (clipDims ? clipDims[0] : null) !== (activeDims ? activeDims[0] : null) ||
+            (clipDims ? clipDims[1] : null) !== (activeDims ? activeDims[1] : null)
+          );
+        });
+        if (liveDiffers) {
+          return {
+            quality: null,
+            videoWidth: null,
+            videoHeight: null,
+            mediaKind: "recording",
+            outputMixedDimensions: null,
+            specsMixed: true,
+          };
+        }
+        return {
+          quality: activeQuality,
+          videoWidth: activeDims ? activeDims[0] : null,
+          videoHeight: activeDims ? activeDims[1] : null,
+          mediaKind: "recording",
+          outputMixedDimensions: null,
+          specsMixed: false,
+        };
+      }
+    }
+  }
+  const runDims = validDimPair(run.videoWidth, run.videoHeight);
+  const runQuality = trimmedOrNull(run.quality);
+  if (run.mediaKind === "recording" || runQuality !== null || runDims !== null) {
+    return {
+      quality: runQuality,
+      videoWidth: runDims ? runDims[0] : null,
+      videoHeight: runDims ? runDims[1] : null,
+      mediaKind: "recording",
+      outputMixedDimensions: null,
+      specsMixed: false,
+    };
+  }
+  return null;
+}
+
+/** 单段规格始终按 `recording` 展示且绝不传 `specsMixed: true`；仅在同一 sessionId 时叠加实时确认值。 */
+export function resolveClipMediaSpec(
+  clip: Pick<RunClipSpec, "sessionId" | "quality" | "videoWidth" | "videoHeight">,
+  recording?: RecordingSpecOverlay | null,
+): MediaSpecInput {
+  const matched = recording && recording.sessionId === clip.sessionId ? recording : null;
+  const dims =
+    (matched ? validDimPair(matched.videoWidth, matched.videoHeight) : null) ??
+    validDimPair(clip.videoWidth, clip.videoHeight);
+  return {
+    quality: (matched ? trimmedOrNull(matched.quality) : null) ?? trimmedOrNull(clip.quality),
+    videoWidth: dims ? dims[0] : null,
+    videoHeight: dims ? dims[1] : null,
+    mediaKind: "recording",
+    outputMixedDimensions: null,
+    specsMixed: false,
+  };
+}
+
+/**
+ * 将 `recording://report-changed` 的组/会话 ID 映射到当前任务中心正在展示的报告 ID。
+ * 只返回真正包含该会话或任务的 Run 报告 ID，避免整页刷新。
+ */
+export function expandTaskReportChangedIds(
+  changedId: string,
+  runs: ReadonlyArray<Pick<RunView, "id" | "clips" | "tasks">>,
+  recordingByRunId?: Readonly<
+    Record<string, Pick<RecordingInfo, "sessionId" | "taskId"> | null | undefined>
+  >,
+): string[] {
+  const normalized = changedId.trim();
+  const out: string[] = normalized ? [normalized] : [];
+  if (!normalized) return out;
+  for (const run of runs) {
+    const recording = recordingByRunId?.[run.id] ?? null;
+    const reportId = reportIdForRun(run, recording);
+    if (!reportId) continue;
+    const matched =
+      normalized === reportId ||
+      run.id === `session:${normalized}` ||
+      (Array.isArray(run.clips) && run.clips.some((clip) => clip.sessionId === normalized)) ||
+      run.tasks.some((task) => task.sessionId === normalized) ||
+      Boolean(
+        recording &&
+          (trimmedOrNull(recording.sessionId) === normalized ||
+            trimmedOrNull(recording.taskId) === normalized),
+      );
+    if (matched && !out.includes(reportId)) {
+      out.push(reportId);
+    }
+  }
+  return out;
+}
+
+export type RunDiagnosticsOptions = {
+  formatTime: (seconds: number | null | undefined) => string;
+  formatDuration: (ms: number) => string;
+  formatSpec: (spec: MediaSpecInput) => string;
+  localizeQuality?: (value: string) => string;
+  localizeLine?: (value: string) => string;
+  localizeCodec?: (value: string | null | undefined) => string;
+  localizeFormat?: (value: string | null | undefined) => string;
+  recording?: Pick<
+    RecordingInfo,
+    | "sessionId"
+    | "quality"
+    | "videoWidth"
+    | "videoHeight"
+    | "targetQuality"
+    | "line"
+    | "codec"
+    | "sourceFormat"
+  > | null;
+  reportLines?: readonly string[] | null;
+};
+
+const POST_MODE_KEYS: Record<string, string> = {
+  source: "tasks.postModeSource",
+  convert: "tasks.postModeConvert",
+  custom: "tasks.postModeCustom",
+};
+
+const MEDIA_TOKEN_LABELS: Record<string, string> = {
+  flv: "FLV",
+  "http-flv": "HTTP-FLV",
+  hls: "HLS",
+  ts: "TS",
+  fmp4: "fMP4",
+  mp4: "MP4",
+  mkv: "MKV",
+  m3u8: "M3U8",
+  "hls/ts": "HLS/TS",
+  "hls/fmp4": "HLS/fMP4",
+  "mpeg-ts": "MPEG-TS",
+  mpegts: "MPEG-TS",
+  h264: "H.264",
+  "h.264": "H.264",
+  avc: "AVC",
+  h265: "H.265",
+  "h.265": "H.265",
+  hevc: "HEVC",
+  av1: "AV1",
+  vp9: "VP9",
+  aac: "AAC",
+};
+
+const UNKNOWN_CODEC_TOKENS = new Set(["未知编码", "unknown codec"]);
+
+const QUALITY_TOKEN_RE =
+  /^(?:(?:杜比全景声|原画真彩|源码率|最高可用|原画|蓝光|超清|高清|流畅|极速|标清|杜比|Dolby Atmos|Original(?:\s*·\s*True color)?|Source bitrate|Best available|Blu-ray|Ultra HD|HD|Smooth|Fastest|SD|Dolby)(?:\s*(?:\d+K(?:\d+)?|\d+p(?:\d+)?|\d+(?:\.\d+)?[KM]?|HDR|SDR|\d+\s*(?:fps|帧)))*|\d+K(?:\s*(?:HDR|SDR|\d+\s*(?:fps|帧)))*|\d+p(?:\d+)?(?:\s*(?:HDR|SDR))?)$/i;
+
+export type TaskDetailContext = {
+  kind?: string | null;
+  stage?: string | null;
+  state?: string | null;
+  detail?: string | null;
+};
+
+export type TaskDetailFormatOptions = {
+  lang?: string | null;
+  localizeQuality?: (value: string) => string;
+};
+
+function isEnglishLang(lang: string | null | undefined): boolean {
+  return (lang ?? "").trim().toLowerCase().startsWith("en");
+}
+
+function isMediaToken(token: string): boolean {
+  const lower = token.trim().toLowerCase();
+  return lower in MEDIA_TOKEN_LABELS || UNKNOWN_CODEC_TOKENS.has(lower);
+}
+
+function normalizeMediaToken(
+  token: string,
+  translate: (key: string) => string,
+): string {
+  const lower = token.trim().toLowerCase();
+  if (UNKNOWN_CODEC_TOKENS.has(lower)) return translate("tasks.unknownCodec");
+  return MEDIA_TOKEN_LABELS[lower] ?? token.trim();
+}
+
+function localizeQualityPart(
+  part: string,
+  localizeQuality: (value: string) => string,
+  english: boolean,
+): string {
+  const localized = localizeQuality(part).trim() || part;
+  return english ? localized.replace(/(\d+)\s*帧/g, "$1fps") : localized;
+}
+
+/**
+ * 仅对约定结构的 `stage.detail` / `task.detail` 做展示层本地化（绝不处理故障等自由文本 `message`）：
+ * - `post` / `remux` 的精确模式枚举：`source` / `convert` / `custom`；
+ * - `record` 的纯画质标签或「画质 · 格式 · 编码」描述符（保留格式/编码，纯画质与实际规格共用 `localizeQuality`）；
+ * - 未识别、未知或含非规格说明的文本原样返回，避免覆盖故障或其他消息。
+ */
+export function formatTaskDetailText(
+  context: TaskDetailContext | null | undefined,
+  translate: (key: string) => string,
+  options: TaskDetailFormatOptions = {},
+): string | null {
+  const raw = context?.detail;
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  const kind = (context?.kind ?? "").trim().toLowerCase();
+  const stage = (context?.stage ?? "").trim().toLowerCase();
+  const lower = trimmed.toLowerCase();
+
+  if (kind === "post" || kind === "remux" || stage === "post") {
+    const key = POST_MODE_KEYS[lower];
+    return key ? translate(key) : raw;
+  }
+
+  if (kind === "record" || stage === "record" || stage === "recording") {
+    const parts = trimmed
+      .split(/\s*·\s*/)
+      .map((part) => part.trim())
+      .filter(Boolean);
+    if (parts.length === 0) return raw;
+    const mediaStart = parts.length;
+    let suffixIndex = mediaStart;
+    while (suffixIndex > 0 && isMediaToken(parts[suffixIndex - 1])) {
+      suffixIndex -= 1;
+    }
+    const qualityParts = parts.slice(0, suffixIndex);
+    const mediaParts = parts.slice(suffixIndex);
+    if (
+      qualityParts.length > 0 &&
+      !qualityParts.every((part) => QUALITY_TOKEN_RE.test(part))
+    ) {
+      return raw;
+    }
+    if (qualityParts.length === 0 && mediaParts.length === 0) {
+      return raw;
+    }
+    const localizeQuality = options.localizeQuality ?? ((value: string) => value);
+    const english = isEnglishLang(options.lang);
+    const out: string[] = [];
+    for (const part of qualityParts) {
+      out.push(localizeQualityPart(part, localizeQuality, english));
+    }
+    for (const part of mediaParts) {
+      out.push(normalizeMediaToken(part, translate));
+    }
+    return out.join(" · ");
+  }
+
+  return raw;
+}
+
+export type ClipDisplayStateKey =
+  | "recording"
+  | "finalizing"
+  | "done"
+  | "failed"
+  | "cancelled"
+  | "interrupted"
+  | "partial"
+  | "queued"
+  | "running"
+  | "pending"
+  | "skipped";
+
+export type ClipDisplayState = {
+  state: ClipDisplayStateKey | null;
+  /** 仅当该片段此刻确实在采集时为 true。 */
+  active: boolean;
+};
+
+const DIRECT_CLIP_STATUS_MAP: Record<string, ClipDisplayStateKey> = {
+  finished: "done",
+  done: "done",
+  failed: "failed",
+  cancelled: "cancelled",
+  canceled: "cancelled",
+  aborted: "interrupted",
+  interrupted: "interrupted",
+  partial: "partial",
+  finalizing: "finalizing",
+  queued: "queued",
+  running: "running",
+  active: "running",
+  pending: "pending",
+  skipped: "skipped",
+};
+
+/**
+ * 统一判定任务详情里单个 Clip 行的展示状态，保证录制/收尾/已完成一致：
+ * - 仅在 `run.state === "recording"` 且匹配当前活跃采集片段时显示“录制中”；
+ * - 刚停录进入收尾或切段后的旧段即使数据库仍为 `status: "recording"`，也显示“收尾中”；
+ * - `finished` / `aborted` 等数据库终态正确映射到完成/已中断；
+ * - 历史或未知/不一致状态返回 `state: null`，中性展示不臆测。
+ */
+export function resolveClipDisplayState(
+  run: Pick<RunView, "state" | "stage" | "tasks">,
+  clip: Pick<RunClipSpec, "sessionId" | "status" | "active">,
+  recording?: Pick<RecordingInfo, "sessionId"> | null,
+): ClipDisplayState {
+  const runState = (run.state ?? "").trim().toLowerCase();
+  const runStage = (run.stage ?? "").trim().toLowerCase();
+  const rawStatus = (clip.status ?? "").trim().toLowerCase();
+  const matchesRecording = recording != null && recording.sessionId === clip.sessionId;
+  const hasOtherRecording = recording != null && recording.sessionId !== clip.sessionId;
+
+  if (
+    runState === "recording" &&
+    (matchesRecording || (clip.active === true && !hasOtherRecording))
+  ) {
+    return { state: "recording", active: true };
+  }
+
+  const mapped = DIRECT_CLIP_STATUS_MAP[rawStatus];
+  if (mapped) {
+    return { state: mapped, active: false };
+  }
+
+  if (rawStatus === "recording" || clip.active === true) {
+    const clipFinalize = run.tasks.find(
+      (task) => task.kind === "finalize" && task.sessionId === clip.sessionId,
+    );
+    const finalizeState = (clipFinalize?.state ?? "").trim().toLowerCase();
+    if (finalizeState === "failed") return { state: "failed", active: false };
+    if (finalizeState === "interrupted") return { state: "interrupted", active: false };
+    if (finalizeState === "cancelled" || finalizeState === "canceled") {
+      return { state: "cancelled", active: false };
+    }
+    if (finalizeState === "running" || finalizeState === "queued") {
+      return { state: "finalizing", active: false };
+    }
+    if (
+      runState === "finalizing" ||
+      runStage === "finalizing" ||
+      runState === "recording" ||
+      runState === "running" ||
+      runState === "queued"
+    ) {
+      return { state: "finalizing", active: false };
+    }
+    if (runState === "interrupted") return { state: "interrupted", active: false };
+    if (runState === "cancelled" || runState === "canceled") {
+      return { state: "cancelled", active: false };
+    }
+    return { state: null, active: false };
+  }
+
+  return { state: null, active: false };
+}
+
+/** 生成任务详情复制诊断文本，完整保留规格、每段规格、目标/线路/编码与录制报告。 */
+export function formatRunDiagnostics(
+  run: RunSpecSource &
+    Pick<RunView, "state" | "stage" | "room" | "startedAt" | "endedAt" | "durationMs" | "bytes">,
+  options: RunDiagnosticsOptions,
+): string {
+  const localizeQuality = options.localizeQuality ?? ((value: string) => value);
+  const recording = options.recording ?? null;
+  const spec = resolveRunMediaSpec(run, recording);
+  const isMerge = run.mediaKind === "merge" || mergeRunKind(run) === "output";
+  const qualityValue =
+    !isMerge && spec && spec.specsMixed !== true && spec.quality
+      ? localizeQuality(spec.quality) || spec.quality
+      : "-";
+  const lines = [
+    `run: ${run.id}`,
+    `state: ${run.state}${run.stage !== run.state ? " / " + run.stage : ""}`,
+    `mediaKind: ${isMerge ? "merge" : (run.mediaKind ?? "-")}`,
+    `platform: ${run.room?.platform ?? "-"}`,
+    `room: ${run.room?.id ?? "-"} (${run.room?.roomKey ?? "-"})`,
+    `host: ${run.room?.hostName ?? "-"}`,
+    `started: ${options.formatTime(run.startedAt)}`,
+    `ended: ${options.formatTime(run.endedAt)}`,
+    `duration: ${options.formatDuration(run.durationMs)}`,
+    `bytes: ${run.bytes}`,
+    `quality: ${qualityValue}`,
+    `spec: ${spec ? options.formatSpec(spec) : "-"}`,
+  ];
+  if (spec?.specsMixed === true) {
+    lines.push("specsMixed: true");
+  }
+  if (isMerge && typeof run.outputMixedDimensions === "boolean") {
+    lines.push(`outputMixedDimensions: ${run.outputMixedDimensions}`);
+  }
+  if (recording) {
+    const targetQuality = trimmedOrNull(recording.targetQuality);
+    if (targetQuality) {
+      lines.push(`targetQuality: ${localizeQuality(targetQuality) || targetQuality}`);
+    }
+    const rawLine = trimmedOrNull(recording.line);
+    if (rawLine) {
+      lines.push(`line: ${options.localizeLine ? options.localizeLine(rawLine) : rawLine}`);
+    }
+    const codec = options.localizeCodec?.(recording.codec) || trimmedOrNull(recording.codec);
+    if (codec) lines.push(`codec: ${codec}`);
+    const sourceFormat =
+      options.localizeFormat?.(recording.sourceFormat) || trimmedOrNull(recording.sourceFormat);
+    if (sourceFormat) lines.push(`sourceFormat: ${sourceFormat}`);
+  }
+  const clips: ReadonlyArray<ClipSpecSource> = Array.isArray(run.clips) ? run.clips : [];
+  if (clips.length > 0) {
+    const clipParts = clips.map((clip) => {
+      const clipSpec = options.formatSpec(resolveClipMediaSpec(clip, recording));
+      const clipState = resolveClipDisplayState(run, clip, recording);
+      const flags = [clip.sessionId, clip.status];
+      if (clipState.active) {
+        flags.push("active");
+      } else if (
+        clipState.state === "finalizing" &&
+        clip.status.trim().toLowerCase() === "recording"
+      ) {
+        flags.push("finalizing");
+      }
+      return `#${clip.clipIndex}=${clipSpec} (${flags.join(", ")})`;
+    });
+    lines.push(`clips: ${clipParts.join("; ")}`);
+  }
+  const reportText = (options.reportLines ?? [])
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (reportText.length > 0) {
+    lines.push(`report: ${reportText.join(" | ")}`);
+  }
+  lines.push(`stages: ${run.stages.map((stage) => stage.key + "=" + stage.state).join(", ")}`);
+  lines.push(
+    `tasks: ${run.tasks.map((task) => task.id + "=" + task.state + (task.stage ? "/" + task.stage : "")).join(", ")}`,
+  );
+  return lines.join("\n");
 }
