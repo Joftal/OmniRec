@@ -1,10 +1,11 @@
 import Hls from "hls.js";
 import { Check, ChevronDown, ChevronLeft, ChevronRight, Expand, Maximize2, Minimize2, Scan } from "lucide-react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { useImperativeHandle, type Ref, useCallback, useEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { DropdownMenu, type DropdownItem } from "../../components/arc/dropdown-menu/dropdown-menu";
 import { cx } from "../../components/ui/Controls";
+import { replayTime as clock } from "../media/replayChat";
 import DanmakuSettingsPanel from "./DanmakuSettingsPanel";
 import { resolveStageClickAction } from "./danmakuPanel";
 import {
@@ -66,7 +67,13 @@ import "./player-controls.css";
 
 export type { PlayerStats } from "./playerStats";
 
+export type ReplayControls = {
+  paused: () => boolean;
+  seekLocal: (positionMs: number) => boolean;
+};
+
 type Props = {
+  replayControls?: Ref<ReplayControls>;
   url: string;
   /** 0..1；0 表示静音。音量由外层持有，每个格子独立。 */
   volume: number;
@@ -81,7 +88,7 @@ type Props = {
   overlay?: ReactNode | ((readPositionMs: () => number | undefined) => ReactNode);
   danmakuEnabled?: boolean;
   danmakuToggleLabel?: string;
-  /** 直播使用整个观看区的窗口全屏，回放仍使用自身的 DOM 全屏。 */
+  /** 观看区和回放剧院由父容器管理窗口全屏，独立播放器可用 DOM 全屏。 */
   workspaceFullscreen?: { active: boolean; toggle: () => void };
   danmakuIdentityPending?: boolean;
   onToggleDanmaku?: () => void;
@@ -99,6 +106,8 @@ type Props = {
   startPaused?: boolean;
   /** 请求跳到整段的某个位置；落在窗口外由外层重开一个窗口。 */
   onSeek?: (positionMs: number, options?: { startPaused?: boolean }) => void;
+  /** 仅在用户提交进度条或键盘跳转时触发，自动续窗和媒体定位回调不触发。 */
+  onManualSeek?: () => void;
   /** 播放位置（相对整段开头）变化，录像回放用它驱动弹幕轨。 */
   onPositionChange?: (positionMs: number) => void;
   /** 播放/暂停状态变化，录像回放用它冻结弹幕动画。 */
@@ -293,6 +302,7 @@ function VolumeSlider({ volume, onChange, label }: VolumeSliderProps) {
 }
 
 export default function Player({
+  replayControls,
   url,
   volume,
   onVolumeChange,
@@ -313,6 +323,7 @@ export default function Player({
   seekRevision,
   startPaused = false,
   onSeek,
+  onManualSeek,
   onPositionChange,
   onPlayingChange,
   onSeeked,
@@ -1354,15 +1365,6 @@ export default function Player({
     }
   }, [playbackRate, url, reloadKey]);
 
-  const clock = (value: number) => {
-    const total = Math.max(0, Math.round(value / 1000));
-    const h = Math.floor(total / 3600);
-    const m = Math.floor((total % 3600) / 60);
-    const sec = total % 60;
-    const mm = h > 0 ? String(m).padStart(2, "0") : String(m);
-    return (h > 0 ? h + ":" : "") + mm + ":" + String(sec).padStart(2, "0");
-  };
-
   const withinWindow = (targetMs: number) => {
     const video = videoRef.current;
     if (!video || targetMs > windowEndMs || (targetMs === windowEndMs && windowEndMs !== durationMs)) return false;
@@ -1384,10 +1386,25 @@ export default function Player({
     video.currentTime = seekFloorRef.current;
   };
 
+  useImperativeHandle(replayControls, () => ({
+    paused: () => videoRef.current?.paused ?? !playing,
+    seekLocal(targetMs) {
+      const video = videoRef.current;
+      if (!vod || !video || video.readyState < 1 || !withinWindow(targetMs)) return false;
+      scrubbingRef.current = false;
+      setScrubMs(null);
+      seekWithinWindow(video, targetMs);
+      setPositionMs(targetMs);
+      onPositionChange?.(targetMs);
+      return true;
+    },
+  }));
+
   const commitScrub = () => {
     scrubbingRef.current = false;
     const target = scrubMs;
     setScrubMs(null);
+    if (target !== null) onManualSeek?.();
     if (target !== null && onSeek && !withinWindow(target)) {
       const pausedNow = videoRef.current ? videoRef.current.paused : !playing;
       onSeek(target, { startPaused: pausedNow });
@@ -1443,6 +1460,7 @@ export default function Player({
   // 剧院模式的键盘跳转：窗口内直接改 currentTime，窗口外交给外层重开。
   const seekBy = (deltaMs: number) => {
     if (!vod || !onSeek) return;
+    onManualSeek?.();
     const base = scrubMs ?? positionMs;
     const target = Math.min(Math.max(0, base + deltaMs), durationMs ?? 0);
     setScrubMs(null);
@@ -1498,7 +1516,7 @@ export default function Player({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hotkeys, vod, positionMs, scrubMs, startMs, windowMs, mediaDuration, durationMs, onSeek, onPositionChange, onToggleDanmaku, volume]);
+  }, [hotkeys, vod, positionMs, scrubMs, startMs, windowMs, mediaDuration, durationMs, onSeek, onManualSeek, onPositionChange, onToggleDanmaku, volume]);
 
   const muted = volume === 0;
   const pipSupported =

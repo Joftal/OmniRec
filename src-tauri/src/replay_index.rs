@@ -31,8 +31,9 @@ struct Timestamp {
     t: serde_json::Value,
 }
 
-fn offset(value: &serde_json::Value) -> i64 {
-    value.get("t").and_then(|v| v.as_i64()).unwrap_or_default()
+// 缺失或无效的时间戳不能充当零秒。普通回放和搜索只接受同一套可定位时间。
+fn offset(value: &serde_json::Value) -> Option<i64> {
+    value.get("t")?.as_i64().filter(|&t| t >= 0)
 }
 
 fn index(file: &File, path: &Path) -> io::Result<Arc<Index>> {
@@ -70,7 +71,7 @@ fn index(file: &File, path: &Path) -> io::Result<Arc<Index>> {
         let b = blocks.last_mut().unwrap();
         b.end = pos;
         if let Ok(row) = serde_json::from_slice::<Timestamp>(&line) {
-            let t = row.t.as_i64().unwrap_or_default();
+            let Some(t) = row.t.as_i64() else { continue };
             b.min = b.min.min(t);
             b.max = b.max.max(t);
         }
@@ -99,6 +100,46 @@ fn sanitize_super_chat(mut card: SuperChatInfo) -> SuperChatInfo {
     card
 }
 
+pub(crate) mod search;
+
+fn decode(row: &serde_json::Value, t: i64) -> Option<DanmakuMessage> {
+    let content = row["c"].as_str().unwrap_or("");
+    // 新录像把 e 写成数组；旧录像写的是单个对象，这里都兼容。
+    let emotes = match row.get("e") {
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| serde_json::from_value::<DanmakuEmote>(item.clone()).ok())
+            .filter_map(sanitize_emote)
+            .collect::<Vec<_>>(),
+        Some(value) => serde_json::from_value::<DanmakuEmote>(value.clone())
+            .ok()
+            .and_then(sanitize_emote)
+            .into_iter()
+            .collect(),
+        None => Vec::new(),
+    };
+    if content.is_empty() && emotes.is_empty() {
+        return None;
+    }
+    // 新录像写 SC 卡片样式；旧录像没有 sc，回放时按普通文字展示。
+    let super_chat = row
+        .get("sc")
+        .cloned()
+        .and_then(|value| serde_json::from_value::<SuperChatInfo>(value).ok())
+        .map(sanitize_super_chat);
+    Some(DanmakuMessage {
+        offset_ms: t,
+        content: content.into(),
+        kind: row["k"].as_str().unwrap_or("chat").into(),
+        // 旧录像没有 p 字段，默认滚动；新录像只给顶部/底部固定弹幕写 p。
+        position: row["p"].as_str().unwrap_or("scroll").into(),
+        user: row["u"].as_str().map(str::to_owned),
+        color: row["col"].as_u64().unwrap_or(0xffffff) as u32,
+        emotes,
+        super_chat,
+    })
+}
+
 pub fn read(path: &Path, from: Option<i64>, to: Option<i64>) -> io::Result<Vec<DanmakuMessage>> {
     let mut file = File::open(path)?;
     let idx = index(&file, path)?;
@@ -118,45 +159,13 @@ pub fn read(path: &Path, from: Option<i64>, to: Option<i64>) -> io::Result<Vec<D
             let Ok(row) = serde_json::from_slice::<serde_json::Value>(&line) else {
                 continue;
             };
-            let t = offset(&row);
+            let Some(t) = offset(&row) else { continue };
             if from.is_some_and(|v| t < v) || to.is_some_and(|v| t > v) {
                 continue;
             }
-            let content = row["c"].as_str().unwrap_or("");
-            // 新录像把 e 写成数组；旧录像写的是单个对象，这里都兼容。
-            let emotes = match row.get("e") {
-                Some(serde_json::Value::Array(items)) => items
-                    .iter()
-                    .filter_map(|item| serde_json::from_value::<DanmakuEmote>(item.clone()).ok())
-                    .filter_map(sanitize_emote)
-                    .collect::<Vec<_>>(),
-                Some(value) => serde_json::from_value::<DanmakuEmote>(value.clone())
-                    .ok()
-                    .and_then(sanitize_emote)
-                    .into_iter()
-                    .collect(),
-                None => Vec::new(),
-            };
-            if content.is_empty() && emotes.is_empty() {
-                continue;
+            if let Some(message) = decode(&row, t) {
+                messages.push(message);
             }
-            // 新录像写 SC 卡片样式；旧录像没有 sc，回放时按普通文字展示。
-            let super_chat = row
-                .get("sc")
-                .cloned()
-                .and_then(|value| serde_json::from_value::<SuperChatInfo>(value).ok())
-                .map(sanitize_super_chat);
-            messages.push(DanmakuMessage {
-                offset_ms: t,
-                content: content.into(),
-                kind: row["k"].as_str().unwrap_or("chat").into(),
-                // 旧录像没有 p 字段，默认滚动；新录像只给顶部/底部固定弹幕写 p。
-                position: row["p"].as_str().unwrap_or("scroll").into(),
-                user: row["u"].as_str().map(str::to_owned),
-                color: row["col"].as_u64().unwrap_or(0xffffff) as u32,
-                emotes,
-                super_chat,
-            });
         }
     }
     messages.sort_by_key(|m| m.offset_ms);

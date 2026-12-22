@@ -15,7 +15,12 @@ import { activateFocusTrap } from "../../lib/focusTrap";
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
-import Player, { type PlayerStats } from "../watch/Player";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { MessageSquareText } from "lucide-react";
+import { createWorkspaceFullscreen } from "../watch/workspaceFullscreen";
+import ReplayDanmakuList, { type ReplayChatHandle } from "./ReplayDanmakuList";
+import { replayTarget } from "./replayChat";
+import Player, { type PlayerStats, type ReplayControls } from "../watch/Player";
 import DanmakuCanvas from "../watch/DanmakuCanvas";
 import WindowControls from "../../components/WindowControls";
 import { Button, Segmented, Switch, cx } from "../../components/ui/Controls";
@@ -97,6 +102,7 @@ import {
 } from "./replayPlaybackInfo";
 
 const PAGE_SIZE = 60;
+const REPLAY_CHAT_KEY = "omnirec.replayChat";
 const VOLUME_KEY = "omnirec.mediaVolume";
 // 回放弹幕按播放位置附近取窗口：长录像的整轨可达几十 MB，不能一次塞进 webview。
 const DANMAKU_WINDOW_MS = 120_000;
@@ -687,7 +693,18 @@ export default function RoomRecordingsPage({
   const autoNextRequestRef = useRef<() => void>(() => undefined);
   const theaterWriteRef = useRef(false);
   const playRequestsRef = useRef(new Set<Promise<Playback>>());
-  // 剧院右侧详情面板：默认收起，把画面留给视频；顶栏的「详情」随时拉出。
+  // 查看详情临时借用同一侧栏，退出详情恢复上次的回放列表偏好。
+  const [chatEnabled, setChatEnabled] = useState(() => {
+    try { return window.localStorage.getItem(REPLAY_CHAT_KEY) === "1"; }
+    catch { return false; }
+  });
+  const [overlayWithChat, setOverlayWithChat] = useState(false);
+  const chatHandle = useRef<ReplayChatHandle>(null);
+  const chatTrigger = useRef<HTMLButtonElement>(null);
+  const replayControls = useRef<ReplayControls>(null);
+  const workspace = useRef<ReturnType<typeof createWorkspaceFullscreen> | null>(null);
+  const [fullscreen, setFullscreen] = useState(false);
+  const fullscreenRef = useRef(false);
   const [infoOpen, setInfoOpen] = useState(false);
   // 概览里的「播放信息」默认收起；展开后才按需订阅播放器每秒统计。
   const [playbackInfoOpen, setPlaybackInfoOpen] = useState(false);
@@ -709,12 +726,23 @@ export default function RoomRecordingsPage({
   const danmakuLoadingRef = useRef(false);
   const [danmakuLoading, setDanmakuLoading] = useState(false);
   const [danmakuOn, setDanmakuOn] = useState(true);
+  const [trackFailed, setTrackFailed] = useState(false);
+  const chatOpen = chatEnabled && !infoOpen;
+  const showOverlay = chatOpen ? overlayWithChat : danmakuOn;
+  const setChat = (open: boolean) => {
+    setInfoOpen(false);
+    setChatEnabled(open);
+    try { window.localStorage.setItem(REPLAY_CHAT_KEY, open ? "1" : "0"); }
+    catch { /* 隐私浏览环境下仅本次记忆。 */ }
+  };
   const [playPosition, setPlayPosition] = useState(0);
   /** 播放器 onPlay/onPause 回传，回放暂停时冻结 Canvas 动画。 */
   const [videoPlaying, setVideoPlaying] = useState(false);
   const videoPlayingRef = useRef(false);
   videoPlayingRef.current = videoPlaying;
   const [seekRevision, setSeekRevision] = useState(0);
+  // 用户操作时恢复列表跟随。迟到的 seeked 只重建画面弹幕，不能打断已开始的历史翻阅。
+  const [chatRevision, setChatRevision] = useState(0);
   const playPositionRef = useRef(0);
   playPositionRef.current = playPosition;
 
@@ -748,6 +776,25 @@ export default function RoomRecordingsPage({
     setAutoNextNotice((prev) => (prev ? null : prev));
   }, []);
 
+  // A 播放时连续请求 B、C，C 失败只能恢复实际在播的 A，不能恢复已作废的 B。
+  const retainCurrentPlayback = useCallback((seq: number) => {
+    if (seq !== playSeqRef.current) return;
+    const current = playingRef.current;
+    desiredPlayRef.current = current ? { id: current.item.id, variant: current.variant, seq } : null;
+    setPlayBusy(null);
+  }, []);
+
+  const followReplayChat = useCallback(() => {
+    setChatRevision((value) => value + 1);
+    // 拖动当前视频或按方向键也表示用户已放弃正在加载的跨段跳转。
+    const desired = desiredPlayRef.current;
+    const current = playingRef.current;
+    if (current && desired && (desired.id !== current.item.id || desired.variant !== current.variant)) {
+      invalidateAutoNext();
+      retainCurrentPlayback(++playSeqRef.current);
+    }
+  }, [invalidateAutoNext, retainCurrentPlayback]);
+
   // 只接受当前播放会话的连续观看事件；旧媒体/旧片段迟到的事件按 playbackId 丢弃。
   const handleWatchRange = useCallback((update: ClipWatchUpdate) => {
     const current = playingRef.current;
@@ -762,6 +809,8 @@ export default function RoomRecordingsPage({
   const handleClipFinished = useCallback((info: ClipFinishedInfo) => {
     const current = playingRef.current;
     if (!current || info.playbackId !== current.playbackId) return;
+    // 指定片段正在打开时，旧画面到达片尾不能覆盖用户的跳转。
+    if (desiredPlayRef.current && desiredPlayRef.current.id !== current.item.id) return;
     if (!info.completed || info.tailStartMs === null || info.tailEndMs === null) {
       if (finishedWatchRef.current?.playbackId === info.playbackId) finishedWatchRef.current = null;
       invalidateAutoNext();
@@ -888,6 +937,29 @@ export default function RoomRecordingsPage({
   // 剧院是覆盖层，打开后把焦点收进来并启用焦点陷阱；否则空格或 Tab 会落到背景页面。
   const theaterOpen = Boolean(playing);
   useEffect(() => {
+    if (!theaterOpen) {
+      setInfoOpen(false);
+      setOverlayWithChat(false);
+      return;
+    }
+    if (!isTauri()) return;
+    const win = getCurrentWindow();
+    const controller = createWorkspaceFullscreen(win, (next) => {
+      fullscreenRef.current = next;
+      setFullscreen(next);
+    }, notify.error);
+    workspace.current = controller;
+    const unlisten = win.onResized(controller.sync);
+    void controller.sync();
+    return () => {
+      workspace.current = null;
+      fullscreenRef.current = false;
+      setFullscreen(false);
+      controller.dispose();
+      void unlisten.then((off) => off()).catch(() => undefined);
+    };
+  }, [theaterOpen, notify]);
+  useEffect(() => {
     if (!theaterOpen || !theaterRef.current) return;
     return activateFocusTrap(theaterRef.current);
   }, [theaterOpen]);
@@ -934,6 +1006,7 @@ export default function RoomRecordingsPage({
     const from = Math.max(0, position - DANMAKU_WINDOW_MS);
     const to = position + DANMAKU_WINDOW_MS;
     danmakuLoadingRef.current = true;
+    setTrackFailed(false);
     setDanmakuLoading(true);
     void mediaDanmaku(item.id, from, to)
       .then((messages) => {
@@ -943,6 +1016,7 @@ export default function RoomRecordingsPage({
       })
       .catch(() => {
         if (seq === danmakuSeqRef.current) {
+          setTrackFailed(true);
           setDanmakuTrack([]);
           // 失败也要推进窗口，否则同一段位置会让每个播放事件都重试一次。
           setDanmakuWindow({ sessionId: item.id, from, to });
@@ -963,6 +1037,7 @@ export default function RoomRecordingsPage({
     danmakuSeqRef.current += 1;
     danmakuLoadingRef.current = false;
     setPlayPosition(position);
+    setTrackFailed(false);
     setDanmakuTrack(null);
     setDanmakuWindow(null);
     if (!item?.danmakuPath) {
@@ -1428,9 +1503,9 @@ export default function RoomRecordingsPage({
   const isWin = isTauri() && /Windows/.test(navigator.userAgent);
   const revealLabel = t(isMac ? "media.revealFinder" : "media.revealFolder");
 
-  const stopPlayback = async (id: string) => {
+  const stopPlayback = useCallback(async (id: string) => {
     await mediaStop(id).catch(() => undefined);
-  };
+  }, []);
 
   const restorePlayFocus = useCallback(() => {
     const target = playTriggerRef.current;
@@ -1441,16 +1516,17 @@ export default function RoomRecordingsPage({
     });
   }, []);
 
-  const closePlay = async () => {
-    const current = playing;
+  const closePlay = useCallback(async () => {
+    const current = playingRef.current;
     playSeqRef.current += 1;
     desiredPlayRef.current = null;
     finishedWatchRef.current = null;
     invalidateAutoNext();
+    setPlayBusy(null);
     setPlaying(null);
     setConfirmSourceDelete(false);
     if (current) await stopPlayback(current.item.id);
-  };
+  }, [invalidateAutoNext, stopPlayback]);
 
   // 等 React 把剧院卸掉后再还焦点；在 closePlay 里同步还焦点会被 portal 卸载覆盖。
   useEffect(() => {
@@ -1468,7 +1544,8 @@ export default function RoomRecordingsPage({
     const stale =
       !mountedRef.current ||
       seq !== playSeqRef.current ||
-      desired?.id !== item.id ||
+      desired?.seq !== seq ||
+      desired.id !== item.id ||
       desired?.variant !== variant;
     if (!stale) return true;
     if (!mountedRef.current || !desired || desired.id !== item.id) {
@@ -1556,6 +1633,8 @@ export default function RoomRecordingsPage({
   const switchClip = async (
     item: MediaItem,
     options?: {
+      /** 指定回放点优先于相邻段的连播重合逻辑，包括第 0 毫秒。 */
+      jump?: { positionMs: number; startPaused: boolean };
       allowOverlap?: boolean;
       manualNext?: boolean;
       autoNext?: AutoNextSwitchContext;
@@ -1590,10 +1669,9 @@ export default function RoomRecordingsPage({
       return;
     }
     const previousId = previous.item.id;
-    const prevDesired = desiredPlayRef.current;
     const variant = variantForClip(item);
     const adjacent =
-      Boolean(options?.allowOverlap) &&
+      !options?.jump && Boolean(options?.allowOverlap) &&
       item.clipIndex === previous.item.clipIndex + 1 &&
       (item.groupId || item.id) === (previous.item.groupId || previous.item.id);
     if (auto && !adjacent) {
@@ -1624,9 +1702,7 @@ export default function RoomRecordingsPage({
     setConfirmSourceDelete(false);
     const seq = ++playSeqRef.current;
     desiredPlayRef.current = { id: item.id, variant, seq };
-    const restoreOwnDesired = () => {
-      if (desiredPlayRef.current?.seq === seq) desiredPlayRef.current = prevDesired;
-    };
+    const restoreOwnDesired = () => retainCurrentPlayback(seq);
     const stopUnusedAutoPlayback = (playback: Playback | null | undefined) => {
       if (playback) void mediaStopVariant(item.id, variant).catch(() => undefined);
       restoreOwnDesired();
@@ -1744,7 +1820,7 @@ export default function RoomRecordingsPage({
         }
       }
       if (!playback) {
-        playback = await requestPlayback(item.id, null, variant);
+        playback = await requestPlayback(item.id, options?.jump?.positionMs ?? null, variant);
         if (!acceptPlayback(item, variant, seq)) return;
         if (auto && !autoStillActive()) {
           stopUnusedAutoPlayback(playback);
@@ -1761,6 +1837,13 @@ export default function RoomRecordingsPage({
         return;
       }
       const resolved: Playback = playback;
+      if (options?.jump && replayTarget(options.jump.positionMs, resolved.durationMs) === null) {
+        await mediaStopVariant(item.id, variant).catch(() => undefined);
+        if (seq !== playSeqRef.current) return;
+        restoreOwnDesired();
+        notify.error(t("media.chat.unavailable"));
+        return;
+      }
       const syncedItem =
         variant === "main" && resolved.durationMs > 0 && resolved.durationMs !== item.durationMs
           ? { ...item, durationMs: resolved.durationMs }
@@ -1790,6 +1873,7 @@ export default function RoomRecordingsPage({
         playback: resolved,
         variant,
         playbackId: newPlaybackId,
+        startPaused: options?.jump?.startPaused,
         skipNotice: appliedSkipMs > 0 ? { skippedMs: appliedSkipMs } : null,
         retainNotice: appliedSkipMs > 0 ? null : retainNotice,
       });
@@ -1875,7 +1959,6 @@ export default function RoomRecordingsPage({
     invalidateAutoNext();
     const item = playing.item;
     const previousVariant = playing.variant;
-    const prevDesired = desiredPlayRef.current;
     const positionMs = playPositionRef.current;
     const startPaused = !videoPlayingRef.current;
     setPlayBusy(item.id);
@@ -1898,7 +1981,7 @@ export default function RoomRecordingsPage({
       await mediaStopVariant(item.id, previousVariant).catch(() => undefined);
     } catch (err) {
       if (seq === playSeqRef.current) {
-        desiredPlayRef.current = prevDesired;
+        retainCurrentPlayback(seq);
         notify.error(err, t("media.playFailed"));
       }
     } finally {
@@ -2008,6 +2091,7 @@ export default function RoomRecordingsPage({
     invalidateAutoNext();
     const seq = ++playSeqRef.current;
     const current = playingRef.current;
+    setPlayBusy(null);
     // 跨窗手拖/从头重看都会打断上一次“已看完”资格；同片跨窗续播沿用 playbackId 与提示。
     finishedWatchRef.current = null;
     try {
@@ -2019,6 +2103,7 @@ export default function RoomRecordingsPage({
       // IPC 的 positionMs 是 i64；播放器上报的是毫秒浮点数，直接传会被拒绝。
       const playback = await requestPlayback(item.id, Math.round(positionMs), variant);
       if (!acceptPlayback(item, variant, seq)) return;
+      setPlayPosition(playback.startMs + playback.offsetMs);
       // 跨窗 seek 到新窗口起点（如 0ms）时新窗口可能不触发 onSeeked，
       // 必须在提交时立刻推进 seekRevision，让弹幕清屏并重建游标。
       setSeekRevision((value) => value + 1);
@@ -2039,9 +2124,49 @@ export default function RoomRecordingsPage({
     }
   };
 
+  const jumpToChat = async (id: string, ms: number) => {
+    const current = playingRef.current;
+    if (!current || theaterWriteRef.current || playbackSuspended) return;
+    const startPaused = replayControls.current?.paused() ?? !videoPlayingRef.current;
+    invalidateAutoNext();
+    finishedWatchRef.current = null;
+    if (id === current.item.id) {
+      if (replayTarget(ms, playingDurationMs) === null) {
+        notify.error(t("media.chat.unavailable"));
+        return;
+      }
+      // 同片已有后端请求在途时，最后一次定位也交给后端，防止旧请求换掉本地播放窗口。
+      if (!playRequestsRef.current.size && replayControls.current?.seekLocal(ms)) {
+        const seq = ++playSeqRef.current;
+        desiredPlayRef.current = { id, variant: current.variant, seq };
+        setPlayBusy(null);
+        return;
+      }
+      await seekTo(current.item, ms, { startPaused });
+      return;
+    }
+    let clip = playGroup?.clips.find((entry) => entry.id === id);
+    if (!clip) {
+      const seq = ++playSeqRef.current;
+      desiredPlayRef.current = { id, variant: current.variant, seq };
+      const groupId = current.item.groupId || current.item.id;
+      const clips = await mediaGroupClips(groupId).catch(() => []);
+      if (seq !== playSeqRef.current || !mountedRef.current) return;
+      clip = clips.find((entry) => entry.id === id);
+      retainCurrentPlayback(seq);
+      if (clip) setTheaterGroup({ id: groupId, clips });
+    }
+    if (!clip?.hasFile || clip.status === "recording" || replayTarget(ms, clip.durationMs) === null) {
+      notify.error(t("media.chat.unavailable"));
+      return;
+    }
+    await switchClip(clip, { jump: { positionMs: ms, startPaused } });
+  };
+
   const replaySkippedFromStart = async () => {
     const current = playingRef.current;
     if (!current || theaterWriteRef.current) return;
+    followReplayChat();
     await seekTo(current.item, 0, { startPaused: false });
   };
 
@@ -2075,19 +2200,31 @@ export default function RoomRecordingsPage({
     }
   };
 
-  // Esc 先关回放抽屉，其次退回监控列表。
+  // 先处理子浮层和搜索，再退出全屏、回放剧院、房间页。
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (layerHandlesKey(event, theaterRef.current)) return;
-      if (event.key !== "Escape" || burnDialogOpen) return;
+      if (burnDialogOpen || event.isComposing || event.keyCode === 229) return;
+      if (playingRef.current && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f") {
+        event.preventDefault();
+        setChat(true);
+        requestAnimationFrame(() => chatHandle.current?.focus());
+        return;
+      }
+      if (playingRef.current && event.key === "F11" && workspace.current) {
+        event.preventDefault();
+        if (!event.repeat) void workspace.current.toggle();
+        return;
+      }
+      if (event.key !== "Escape" || event.repeat) return;
       if (playingRef.current) {
-        playSeqRef.current += 1;
-        desiredPlayRef.current = null;
-        finishedWatchRef.current = null;
-        invalidateAutoNext();
-        void mediaStop(playingRef.current.item.id).catch(() => undefined);
-        setPlaying(null);
-        setConfirmSourceDelete(false);
+        event.preventDefault();
+        if (chatOpen && chatHandle.current?.clear()) return;
+        if (fullscreenRef.current) {
+          void workspace.current?.toggle();
+          return;
+        }
+        void closePlay();
         return;
       }
       onClose();
@@ -2095,7 +2232,7 @@ export default function RoomRecordingsPage({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hostId, burnDialogOpen]);
+  }, [hostId, burnDialogOpen, chatOpen, closePlay]);
 
   const refreshView = async () => {
     if (refreshing || loading) return;
@@ -3005,6 +3142,22 @@ export default function RoomRecordingsPage({
 
                   <button
                     type="button"
+                    ref={chatTrigger}
+                    data-theme="dark"
+                    aria-pressed={chatOpen}
+                    aria-label={t("media.chat.title")}
+                    title={t(chatOpen ? "watch.danmakuList.close" : "watch.danmakuList.open")}
+                    onClick={() => setChat(!chatOpen)}
+                    className={cx(
+                      "focus-ring flex h-8 shrink-0 items-center gap-1.5 rounded-ctl px-2 text-body",
+                      chatOpen ? "bg-accent/15 text-accent-text" : "text-white/65 hover:bg-white/10 hover:text-white",
+                    )}
+                  >
+                    <MessageSquareText size={16} aria-hidden />
+                    <span className="hidden md:inline">{t("media.chat.title")}</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setInfoOpen((value) => !value)}
                     aria-pressed={infoOpen}
                     title={infoOpen ? t("media.hideDetails") : t("media.details")}
@@ -3117,6 +3270,8 @@ export default function RoomRecordingsPage({
                       url={playing.playback.url}
                       key={playing.playbackId}
                       playbackId={playing.playbackId}
+                      replayControls={replayControls}
+                      workspaceFullscreen={isTauri() ? { active: fullscreen, toggle: () => void workspace.current?.toggle() } : undefined}
                       watchedPrefixMs={playing.skipNotice?.skippedMs}
                       volume={volume}
                       onVolumeChange={changeVolume}
@@ -3134,7 +3289,11 @@ export default function RoomRecordingsPage({
                       startAtSec={playing.playback.offsetMs / 1000}
                       seekRevision={seekRevision}
                       startPaused={playing.startPaused}
-                      onSeek={(positionMs, options) => void seekTo(playing.item, positionMs, options)}
+                      onSeek={(positionMs, options) => {
+                        // 当前段的自然续窗不能覆盖用户刚指定的另一段。
+                        if (desiredPlayRef.current?.id === playing.item.id) void seekTo(playing.item, positionMs, options);
+                      }}
+                      onManualSeek={followReplayChat}
                       onPositionChange={handlePlayPositionChange}
                       onPlayingChange={setVideoPlaying}
                       onSeeked={() => setSeekRevision((value) => value + 1)}
@@ -3143,13 +3302,16 @@ export default function RoomRecordingsPage({
                       hotkeys
                       danmakuEnabled={
                         !burnedVariant &&
-                        danmakuOn &&
+                        showOverlay &&
                         ((playing.item.danmakuCount ?? 0) > 0 || (danmakuTrack?.length ?? 0) > 0)
                       }
+                      danmakuToggleLabel={chatOpen
+                        ? t(showOverlay ? "watch.danmakuList.hideOverlay" : "watch.danmakuList.showOverlay")
+                        : undefined}
                       onToggleDanmaku={
                         !burnedVariant &&
                         ((playing.item.danmakuCount ?? 0) > 0 || (danmakuTrack?.length ?? 0) > 0)
-                          ? () => setDanmakuOn((value) => !value)
+                          ? () => (chatOpen ? setOverlayWithChat : setDanmakuOn)((value) => !value)
                           : undefined
                       }
                       overlay={
@@ -3157,7 +3319,7 @@ export default function RoomRecordingsPage({
                           <div className="pointer-events-none absolute inset-0">
                             <DanmakuCanvas
                               key={`${playing.item.id}:${playing.variant}`}
-                              enabled={!burnedVariant && danmakuOn}
+                              enabled={!burnedVariant && showOverlay}
                               messages={danmakuTrack}
                               positionMs={playPosition}
                               readPositionMs={readPositionMs}
@@ -3172,6 +3334,27 @@ export default function RoomRecordingsPage({
                   )}
                 </div>
 
+                {chatEnabled && (
+                  <ReplayDanmakuList
+                    key={playingGroupId}
+                    ref={chatHandle}
+                    groupId={playing.item.groupId || playing.item.id}
+                    sessionId={playing.item.id}
+                    clipIndex={playing.item.clipIndex}
+                    visible={chatOpen}
+                    playing={videoPlaying}
+                    position={playPosition}
+                    revision={chatRevision}
+                    track={danmakuWindow?.sessionId === playing.item.id &&
+                      playPosition >= danmakuWindow.from && playPosition <= danmakuWindow.to ? danmakuTrack : null}
+                    from={danmakuWindow?.sessionId === playing.item.id ? danmakuWindow.from : 0}
+                    failed={trackFailed && danmakuWindow?.sessionId === playing.item.id}
+                    hasTrack={!!playing.item.danmakuPath}
+                    retry={() => loadDanmakuWindow(playing.item, playPosition)}
+                    jump={(id, ms) => void jumpToChat(id, ms)}
+                    close={() => { setChat(false); chatTrigger.current?.focus(); }}
+                  />
+                )}
                 {infoOpen ? (
                   <aside className="flex w-[344px] shrink-0 flex-col overflow-y-auto border-l border-white/10 bg-player-chrome">
                     <div className="sticky top-0 z-10 flex h-10 shrink-0 items-center justify-between border-b border-white/10 bg-player-chrome/95 px-4 backdrop-blur">

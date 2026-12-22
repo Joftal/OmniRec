@@ -904,6 +904,26 @@ pub struct DanmakuMessage {
     pub super_chat: Option<SuperChatInfo>,
 }
 
+/// 搜索命中的时间始终相对于所属片段，跨段时按 sessionId 定位。
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../src/lib/bindings/")]
+pub struct ReplayChatHit {
+    pub session_id: String,
+    #[ts(type = "number")]
+    pub clip_index: i64,
+    pub message: DanmakuMessage,
+}
+
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../src/lib/bindings/")]
+pub struct ReplayChatPage {
+    pub hits: Vec<ReplayChatHit>,
+    pub total: usize,
+    pub failed_clips: usize,
+}
+
 /// 批量推送：每 200ms 合并一次，避免高频事件把 webview 打满。
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

@@ -10,7 +10,7 @@ import { MIN_CELL_WIDTH, computeLayout, portraitTree, updateRatio } from "../src
 
 const source = (file) => readFileSync(new URL("../src/features/watch/" + file, import.meta.url), "utf8");
 
-test("315 live buttons, double click and rail use the workspace, replay retains DOM fullscreen", () => {
+test("315 live buttons, double click and rail use the workspace, standalone players retain DOM fullscreen", () => {
   const page = source("WatchPage.tsx");
   const player = source("Player.tsx");
   assert.match(page, /onFullscreen=\{toggleFullscreen\}/);

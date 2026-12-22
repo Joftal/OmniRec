@@ -399,6 +399,7 @@ pub fn run() {
             commands::finalize_retry,
             commands::session_export_danmaku,
             commands::media_danmaku,
+            commands::media_search_danmaku,
             chat_archive::media_chat_summary,
             chat_archive::media_export_raw_chat,
             cross_clip::media_chat_protected,

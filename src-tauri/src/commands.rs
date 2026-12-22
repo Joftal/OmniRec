@@ -8425,6 +8425,32 @@ pub async fn media_danmaku(
     Ok(messages)
 }
 
+/// 只检索库内可回放的时间轨。分组不受媒体库筛选和分页影响。
+#[tauri::command]
+pub async fn media_search_danmaku(
+    state: State<'_, AppState>,
+    group_id: String,
+    session_id: Option<String>,
+    query: String,
+    offset: usize,
+    limit: usize,
+) -> Result<omnirec_ipc::ReplayChatPage, AppError> {
+    let db = state.db.clone();
+    let request = crate::replay_index::search::new_request();
+    tokio::task::spawn_blocking(move || {
+        let clips = db.media_group_items(&group_id)?;
+        let tracks = clips
+            .into_iter()
+            .filter(|clip| session_id.as_ref().is_none_or(|id| *id == clip.id))
+            .filter_map(crate::replay_index::search::Track::from_clip)
+            .collect::<Vec<_>>();
+        crate::replay_index::search::page(&tracks, &query, offset, limit, request)
+            .map_err(|err| AppError::Internal(err.to_string()))
+    })
+    .await
+    .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
 async fn verify_media_parent(path: &Path) -> Result<(), AppError> {
     let parent = path
         .parent()

@@ -1,4 +1,4 @@
-import { memo, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { Fragment, memo, type ReactNode, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ArrowDown, Crown, Gift, MessageSquareText, PanelRightClose, Star } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { ScrollArea } from "../../components/arc/scroll-area/scroll-area";
@@ -26,9 +26,12 @@ function Emote({ emote }: { emote: DanmakuEmote }) {
   );
 }
 
-const MessageRow = memo(function MessageRow({ row }: { row: DanmakuRow }) {
+export function DanmakuBody({ message, renderText, tone = "text-accent-text" }: {
+  message: DanmakuRow["message"];
+  renderText?: (text: string) => ReactNode;
+  tone?: string;
+}) {
   const { t } = useTranslation();
-  const { message, time } = row;
   const special = message.kind === "gift"
     ? { Icon: Gift, label: t("settings.danmakuGift") }
     : message.kind === "guard"
@@ -38,6 +41,28 @@ const MessageRow = memo(function MessageRow({ row }: { row: DanmakuRow }) {
         : null;
   const segments = segmentsOf(message);
   return (
+    <>
+      {special && (
+        <span className={cx("mr-1.5 inline-flex items-center gap-1 align-middle text-caption font-medium", tone)}>
+          <special.Icon size={13} aria-hidden />
+          {special.label}
+        </span>
+      )}
+      {segments.map((segment, i) => {
+        if (segment.kind === "emote") return <Emote key={i} emote={segment.emote} />;
+        const text = renderText ? renderText(segment.text) : segment.text;
+        return special && message.user && i === 0
+          ? <bdi key={i} className={cx("font-medium", tone)}>{text}</bdi>
+          : <Fragment key={i}>{text}</Fragment>;
+      })}
+    </>
+  );
+}
+
+const MessageRow = memo(function MessageRow({ row }: { row: DanmakuRow }) {
+  const { t } = useTranslation();
+  const { message, time } = row;
+  return (
     <li className={cx(
       "flex items-baseline gap-2.5 rounded-ctl px-2 py-1.5 leading-5",
       message.kind === "super_chat" ? "bg-accent-soft" : "hover:bg-raised",
@@ -46,18 +71,7 @@ const MessageRow = memo(function MessageRow({ row }: { row: DanmakuRow }) {
         {time}
       </time>
       <span className="min-w-0 flex-1 whitespace-pre-wrap text-strong text-ink [overflow-wrap:anywhere]">
-        {special && (
-          <span className="mr-1.5 inline-flex items-center gap-1 align-middle text-caption font-medium text-accent-text">
-            <special.Icon size={13} aria-hidden />
-            {special.label}
-          </span>
-        )}
-        {segments.map((segment, i) => {
-          if (segment.kind === "emote") return <Emote key={i} emote={segment.emote} />;
-          return special && message.user && i === 0
-            ? <bdi key={i} className="font-medium text-accent-text">{segment.text}</bdi>
-            : segment.text;
-        })}
+        <DanmakuBody message={message} />
       </span>
     </li>
   );

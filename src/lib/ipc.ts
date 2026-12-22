@@ -27,6 +27,7 @@ import type { BurnOptions } from "./bindings/BurnOptions";
 import type { BurnPreflight } from "./bindings/BurnPreflight";
 import type { EmoteFrames } from "./bindings/EmoteFrames";
 import type { DanmakuBatch } from "./bindings/DanmakuBatch";
+import type { ReplayChatPage } from "./bindings/ReplayChatPage";
 import type { DanmakuMessage } from "./bindings/DanmakuMessage";
 import type { DanmakuProfile } from "./bindings/DanmakuProfile";
 import type { LineInfo } from "./bindings/LineInfo";
@@ -810,6 +811,16 @@ export async function mediaDanmaku(
   toMs?: number,
 ): Promise<DanmakuMessage[]> {
   return invoke<DanmakuMessage[]>("media_danmaku", { sessionId, fromMs, toMs });
+}
+
+export function mediaSearchDanmaku(
+  groupId: string,
+  sessionId: string | null,
+  query: string,
+  offset: number,
+  limit: number,
+): Promise<ReplayChatPage> {
+  return invoke<ReplayChatPage>("media_search_danmaku", { groupId, sessionId, query, offset, limit });
 }
 
 /**
