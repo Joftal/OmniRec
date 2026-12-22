@@ -394,7 +394,7 @@
   }
 }
 
-/* 极限窄格（最低 280px）：总宽 2*4 + 8*24 + 66+4 = 270px，<= 272px 预算。 */
+/* 窄格（270px 起）：总宽 2*4 + 8*24 + 66+4 = 270px，<= 272px 预算。 */
 @container (max-width: 325px) {
   .player-controls__area {
     padding: 0 4px;
@@ -413,6 +413,13 @@
 
   .player-controls .player-controls__area .player-controls__quality {
     max-width: 66px;
+  }
+}
+
+/* 1180px 窗口四列非紧凑时，扣掉边框后最窄只有 268px。 */
+@container (max-width: 269px) {
+  .player-controls__area {
+    padding: 0 2px;
   }
 }
 

@@ -128,3 +128,22 @@ export function startWatchMountSync<TRooms>(
     },
   };
 }
+
+/** 新事件会使在途快照失效。恢复布局在队列里等待时，也要用刚刚收到的会话。 */
+export function createViewSnapshots() {
+  let version = 0;
+  let latest: ViewSlotInfo[] = [];
+  return {
+    event(slots: ViewSlotInfo[]) {
+      ++version;
+      latest = slots;
+    },
+    begin() {
+      const request = ++version;
+      return (slots: ViewSlotInfo[]) => {
+        if (request === version) latest = slots;
+        return latest;
+      };
+    },
+  };
+}

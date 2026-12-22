@@ -35,7 +35,7 @@ export type LayoutVariant = Variant | "portrait";
 
 export const STAGE_PAD = 10;
 export const STAGE_GAP = 10;
-export const MIN_CELL_WIDTH = 220;
+export const MIN_CELL_WIDTH = 272;
 export const MIN_CELL_HEIGHT = 124;
 export const MIN_RATIO = 0.2;
 export const MAX_RATIO = 0.8;
@@ -103,6 +103,8 @@ export type LayoutOptions = {
   gap?: number;
   /** 分割线的可拖拽厚度；缝为 0 时线仍要能悬浮出现，所以单独给厚度。 */
   hit?: number;
+  /** 缩略图保留原始比例，不受实际播放器的最小宽高限制。 */
+  preview?: boolean;
 };
 
 function countAlignedDividers(node: SplitNode, dir: Split["dir"]): number {
@@ -150,7 +152,11 @@ export function computeLayout(tree: SplitNode, width: number, height: number, op
     const dividerCount = firstDividers + secondDividers + 1;
     const spacing = Math.min(gap, size / dividerCount);
     const avail = Math.max(0, size - spacing * dividerCount);
-    const firstContent = Math.min(avail, Math.round(avail * node.ratio));
+    // 外层分隔条移动或退出全屏都会改变内层可分配空间，逐层重新约束。
+    const ratio = options?.preview ? node.ratio : clampRatio(
+      node.ratio, node.dir, avail, countAxisLeaves(node.a, node.dir), countAxisLeaves(node.b, node.dir),
+    );
+    const firstContent = Math.min(avail, Math.round(avail * ratio));
     const first = firstContent + spacing * firstDividers;
     const second = avail - firstContent + spacing * secondDividers;
     const overhang = (hit - spacing) / 2;
@@ -164,7 +170,7 @@ export function computeLayout(tree: SplitNode, width: number, height: number, op
       dividers.push({
         path,
         dir: "row",
-        ratio: node.ratio,
+        ratio,
         base: node.base,
         avail,
         aLeaves: countAxisLeaves(node.a, "row"),
@@ -181,7 +187,7 @@ export function computeLayout(tree: SplitNode, width: number, height: number, op
       dividers.push({
         path,
         dir: "col",
-        ratio: node.ratio,
+        ratio,
         base: node.base,
         avail,
         aLeaves: countAxisLeaves(node.a, "col"),

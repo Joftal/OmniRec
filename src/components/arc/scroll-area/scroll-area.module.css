@@ -65,7 +65,7 @@
 .root[data-scrollbars="always"] > .track { opacity: 1; pointer-events: auto; transition-duration: var(--duration-fast); }
 
 @media (hover: hover) and (pointer: fine) {
-  .root:hover > .track { opacity: 1; pointer-events: auto; transition-duration: var(--duration-fast); }
+  .root[data-scrollbars="auto"]:hover > .track { opacity: 1; pointer-events: auto; transition-duration: var(--duration-fast); }
   .track:hover .thumb::after,
   .root[data-dragging] .thumb::after { background: color-mix(in oklab, var(--foreground) 46%, transparent); }
   .track[data-axis="y"]:hover .thumb::after,

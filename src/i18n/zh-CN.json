@@ -1295,6 +1295,9 @@
       "qualityPending": "画质待确认"
     },
     "close": "关闭槽位",
+    "placeRoom": "选择「{{name}}」的观看位置",
+    "closePanel": "关闭直播间面板",
+    "closeLayout": "关闭布局菜单",
     "multiSound": "当前有 3 路以上同时发声。需要安静时，点各播放器左下角的音量按钮单独调节。",
     "emptyTitle": "还没有正在观看的直播间",
     "emptyBody": "点「添加直播间」粘贴链接，或从右侧直接选择正在直播的房间。每一路独立取流，切换画质不影响录制。",
@@ -1434,6 +1437,20 @@
     "danmakuResetDefaults": "恢复默认设置",
     "fitCover": "铺满格子",
     "fitContain": "适应画面",
+    "danmakuList": {
+      "collapse": "收起右侧弹幕列表",
+      "title": "实时弹幕",
+      "open": "在右侧显示弹幕列表",
+      "close": "收起弹幕列表",
+      "showOverlay": "显示画面弹幕",
+      "hideOverlay": "隐藏画面弹幕",
+      "received": "接收时间",
+      "connecting": "正在连接弹幕…",
+      "empty": "等待新弹幕",
+      "latest": "回到最新",
+      "unread": "{{n}} 条新弹幕",
+      "emote": "[表情]"
+    },
     "danmakuStatus": {
       "huyaPending": "弹幕已连接，虎牙尚未确认登录身份。",
       "disconnected": "弹幕连接已断开",

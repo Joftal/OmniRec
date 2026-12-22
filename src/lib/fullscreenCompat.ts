@@ -26,9 +26,10 @@ export function documentFullscreenElement(doc?: Document | null): Element | null
   return target.fullscreenElement ?? target.webkitFullscreenElement ?? null;
 }
 
-export function isElementDocumentFullscreen(element: Element | null | undefined, doc?: Document | null): boolean {
+export function isInsideDocumentFullscreen(element: Element | null | undefined, doc?: Document | null): boolean {
   if (!element) return false;
-  return documentFullscreenElement(doc) === element;
+  // 回放等独立播放器按实际 DOM 全屏元素判断，直播观看区由窗口管理。
+  return documentFullscreenElement(doc)?.contains(element) ?? false;
 }
 
 function normalizeFullscreenResult(result: unknown): Promise<void> {

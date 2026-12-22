@@ -20,8 +20,8 @@ export interface ScrollAreaProps extends Omit<HTMLAttributes<HTMLDivElement>, "o
   orientation?: "vertical" | "horizontal" | "both";
   /** Length of the edge fade in px. 0 turns the fades off. */
   fade?: number;
-  /** "auto" shows scrollbars while scrolling or hovering; "always" keeps them visible when content overflows. */
-  scrollbars?: "auto" | "always";
+  /** "auto" reveals on hover and scroll. A predicate reveals only on matching scrolls, never on hover. */
+  scrollbars?: "auto" | "always" | ((viewport: HTMLDivElement) => boolean);
   /** How long scrollbars linger after scrolling stops, in ms. */
   hideDelay?: number;
   /** Maximum height of the viewport, for vertical areas that should grow with their content. */
@@ -121,7 +121,7 @@ export const ScrollArea = forwardRef<HTMLDivElement, ScrollAreaProps>(function S
 
   const handleScroll = (event: UIEvent<HTMLDivElement>) => {
     sync();
-    wake();
+    if (typeof scrollbars !== "function" || scrollbars(event.currentTarget)) wake();
     onScroll?.(event);
   };
 
@@ -184,7 +184,7 @@ export const ScrollArea = forwardRef<HTMLDivElement, ScrollAreaProps>(function S
       onPointerDown={event => onThumbDown(event, axis)} onPointerMove={onThumbMove} onPointerUp={onThumbUp} onPointerCancel={onThumbUp} />
   </div>;
 
-  return <div ref={rootRef} className={[styles.root, className].filter(Boolean).join(" ")} data-orientation={orientation} data-scrollbars={scrollbars} {...rest}>
+  return <div ref={rootRef} className={[styles.root, className].filter(Boolean).join(" ")} data-orientation={orientation} data-scrollbars={typeof scrollbars === "function" ? "scroll" : scrollbars} {...rest}>
     <div ref={viewport} className={[styles.viewport, viewportClassName].filter(Boolean).join(" ")} data-fade={fade > 0 ? orientation : undefined}
       style={{ maxHeight, scrollSnapType: snap, ...viewportStyle }} tabIndex={0} role={label ? "region" : undefined} aria-label={label} onScroll={handleScroll}>
       {children}

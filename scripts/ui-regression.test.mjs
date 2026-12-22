@@ -1444,7 +1444,9 @@ test("F-52 WatchPage keeps persistence disabled after mount failure and consumes
   assert.match(watch, /role="dialog"[\s\S]{0,160}aria-modal="true"[\s\S]{0,160}aria-label=\{t\("watch\.panel\.title"\)\}/);
   const escapeStart = watch.indexOf('if (event.key === "Escape") {');
   assert.ok(escapeStart > 0);
-  const escapeBlock = watch.slice(escapeStart, escapeStart + 1200);
+  const escapeEnd = watch.indexOf('if (event.key === "F11"', escapeStart);
+  assert.ok(escapeEnd > escapeStart);
+  const escapeBlock = watch.slice(escapeStart, escapeEnd);
   assert.ok(escapeBlock.indexOf("layoutOpenRef.current") > -1);
   assert.ok(escapeBlock.indexOf("panelOpenRef.current") > -1);
   assert.ok(escapeBlock.indexOf("layerHandlesKey(event)") > escapeBlock.indexOf("panelOpenRef.current"));

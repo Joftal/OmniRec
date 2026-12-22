@@ -611,7 +611,7 @@ export function onViewChanged(handler: (slots: ViewSlotInfo[]) => void): Promise
 
 // ---- M3 弹幕 ----
 
-// 后端每 200ms 合并一批，前端按 roomId 分发给对应格子的 Canvas。
+// 后端每 200ms 合并一批，前端按 roomId 分发给对应格子的画布和列表。
 export const EVENT_DANMAKU_BATCH = "danmaku://batch";
 
 export function onDanmakuBatch(handler: (batch: DanmakuBatch) => void): Promise<UnlistenFn> {

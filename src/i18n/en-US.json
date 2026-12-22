@@ -1295,6 +1295,9 @@
       "qualityPending": "Quality pending"
     },
     "close": "Close slot",
+    "placeRoom": "Choose where to watch {{name}}",
+    "closePanel": "Close rooms panel",
+    "closeLayout": "Close layout menu",
     "multiSound": "3+ streams are audible. Use the volume control at the bottom left of each player to adjust them individually.",
     "emptyTitle": "Nothing on screen yet",
     "emptyBody": "Click Add room to paste a link, or pick a live room on the right. Each tile streams independently, so switching quality never interrupts recording.",
@@ -1434,6 +1437,20 @@
     "danmakuResetDefaults": "Restore defaults",
     "fitCover": "Fill tile",
     "fitContain": "Fit picture",
+    "danmakuList": {
+      "collapse": "Hide chat on the right",
+      "title": "Live chat",
+      "open": "Show chat on the right",
+      "close": "Close chat panel",
+      "showOverlay": "Show danmaku over video",
+      "hideOverlay": "Hide danmaku over video",
+      "received": "Time received",
+      "connecting": "Connecting to chat…",
+      "empty": "Waiting for messages",
+      "latest": "Jump to latest",
+      "unread": "{{n}} new",
+      "emote": "[Emote]"
+    },
     "danmakuStatus": {
       "huyaPending": "Chat connected. Huya has not confirmed your sign-in.",
       "disconnected": "Danmaku disconnected",

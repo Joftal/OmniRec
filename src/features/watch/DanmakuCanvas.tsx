@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
-import { danmakuEmoteFrames, onDanmakuBatch, type DanmakuMessage } from "../../lib/ipc";
+import { danmakuEmoteFrames, type DanmakuMessage } from "../../lib/ipc";
+import type { LiveDanmaku } from "./liveDanmaku";
 import { snapArea, useDanmakuPrefs } from "../../lib/danmakuPrefs";
 import { SEGMENT_GAP, emoteFallbackText, segmentsOf } from "./danmakuSegments";
 import type { SuperChatInfo } from "../../lib/bindings/SuperChatInfo";
@@ -37,7 +38,7 @@ import { useProxyRuntime } from "../../lib/proxy";
 import { buildSuperChatCard, resolveRelayoutTop, splitScrollItemsForCard } from "./danmakuRelayout";
 
 type Props = {
-  roomId?: string;
+  live?: LiveDanmaku;
   enabled: boolean;
   /** 录像回放：整段弹幕（按 offsetMs 升序）；给了就不再订阅直播。 */
   messages?: DanmakuMessage[] | null;
@@ -250,7 +251,7 @@ function easeOutCubic(value: number): number {
  * Canvas 只维护一个绘制循环，帧率稳定且不参与 React 渲染。
  */
 export default function DanmakuCanvas({
-  roomId,
+  live,
   enabled,
   messages,
   positionMs = 0,
@@ -409,6 +410,7 @@ export default function DanmakuCanvas({
     const scQueue: ScQueueEntry[] = [];
     const scItems = scItemsRef.current;
     // SC 卡片生命周期只跟房间/会话绑定；改 SC 显示模式时保留当前屏幕卡片并立即重排重绘。
+    const roomId = live?.roomId;
     const scSession = roomId ?? "";
     if (scSessionRef.current !== scSession) {
       scItems.length = 0;
@@ -1516,30 +1518,23 @@ export default function DanmakuCanvas({
 
     raf = requestAnimationFrame(draw);
 
-    let off: (() => void) | undefined;
-    if (roomId) {
-      void onDanmakuBatch((batch) => {
-        if (batch.roomId !== roomId) return;
-        const wallAt = clock ? clock() : performance.now();
-        const hidden = typeof document !== "undefined" && document.hidden;
-        for (const message of batch.messages) enqueue(message, animClock, wallAt, !hidden);
-        const scrollCap = hidden ? MAX_HIDDEN_SCROLL_QUEUE : MAX_QUEUE;
-        const fixedCap = hidden ? MAX_HIDDEN_FIXED_QUEUE : MAX_QUEUE;
-        const scCap = hidden ? MAX_HIDDEN_SC_QUEUE : MAX_QUEUE;
-        if (queue.length > scrollCap) {
-          queue.splice(0, queue.length - scrollCap);
-        }
-        if (fixedQueue.length > fixedCap) {
-          fixedQueue.splice(0, fixedQueue.length - fixedCap);
-        }
-        if (scQueue.length > scCap) {
-          scQueue.splice(0, scQueue.length - scCap);
-        }
-      }).then((unlisten) => {
-        if (disposed) unlisten();
-        else off = unlisten;
-      });
-    }
+    const off = live?.subscribe((incoming) => {
+      const wallAt = clock ? clock() : performance.now();
+      const hidden = typeof document !== "undefined" && document.hidden;
+      for (const message of incoming) enqueue(message, animClock, wallAt, !hidden);
+      const scrollCap = hidden ? MAX_HIDDEN_SCROLL_QUEUE : MAX_QUEUE;
+      const fixedCap = hidden ? MAX_HIDDEN_FIXED_QUEUE : MAX_QUEUE;
+      const scCap = hidden ? MAX_HIDDEN_SC_QUEUE : MAX_QUEUE;
+      if (queue.length > scrollCap) {
+        queue.splice(0, queue.length - scrollCap);
+      }
+      if (fixedQueue.length > fixedCap) {
+        fixedQueue.splice(0, fixedQueue.length - fixedCap);
+      }
+      if (scQueue.length > scCap) {
+        scQueue.splice(0, scQueue.length - scCap);
+      }
+    });
 
     return () => {
       disposed = true;
@@ -1559,7 +1554,7 @@ export default function DanmakuCanvas({
       loadingEmotes.clear();
       clearDanmakuSpriteCache();
     };
-  }, [enabled, roomId]);
+  }, [enabled, live]);
 
   return (
     <div

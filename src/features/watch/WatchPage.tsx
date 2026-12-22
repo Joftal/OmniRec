@@ -9,7 +9,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { createPortal } from "react-dom";
-import { Check } from "lucide-react";
+import { Check, MessageSquareText } from "lucide-react";
 import EmptyArt from "../../components/ui/EmptyArt";
 import InlineEmpty from "../../components/ui/InlineEmpty";
 import { ScrollArea } from "../../components/arc/scroll-area/scroll-area";
@@ -19,6 +19,8 @@ import { DropdownMenu, type DropdownItem } from "../../components/arc/dropdown-m
 import { useNotify } from "../../lib/notify";
 import AddRoomDialog from "../monitor/AddRoomDialog";
 import DanmakuCanvas from "./DanmakuCanvas";
+import DanmakuList from "./DanmakuList";
+import { canShowDanmakuList, createLiveDanmaku } from "./liveDanmaku";
 import { useSecondsLeft } from "../../lib/countdown";
 import { useDanmakuPrefs } from "../../lib/danmakuPrefs";
 import Player, { PlayerButton } from "./Player";
@@ -39,7 +41,8 @@ import {
   type LayoutVariant,
   type SplitNode,
 } from "./split";
-import { startWatchMountSync } from "./watchMount";
+import { createViewSnapshots, startWatchMountSync } from "./watchMount";
+import { createWorkspaceFullscreen } from "./workspaceFullscreen";
 import { WatchClockStore } from "./watchClock";
 import {
   WatchDiagnostics,
@@ -52,6 +55,7 @@ import { LayoutGlyph, type LayoutKind } from "../../components/ui/LayoutGlyph";
 import {
   isTauri,
   layoutGet,
+  onDanmakuBatch,
   onRoomChanged,
   onRoomsChanged,
   onViewChanged,
@@ -231,14 +235,14 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
   const notify = useNotify();
   const loadErrorShown = useRef(false);
   const [busy, setBusy] = useState(false);
-  // 紧凑模式与全屏都只影响这一页；紧凑持久化，全屏跟随窗口状态。
-  const { compact, setCompact } = useWatchPrefs();
+  const { compact, setCompact, danmakuList, setDanmakuList } = useWatchPrefs();
+  const listButton = useRef<HTMLButtonElement>(null);
   const [fullscreen, setFullscreen] = useState(false);
   const fullscreenRef = useRef(false);
-  // 全屏时候选竖条自动收起，指针进入右边缘才滑出；240ms 延迟避免穿出时闪一下。
+  // 列表关闭的全屏模式下，右边缘唤出工具栏。
   const [hoverRail, setHoverRail] = useState(false);
   const hoverTimers = useRef<{ rail?: number }>({});
-  fullscreenRef.current = fullscreen;
+  const workspace = useRef<ReturnType<typeof createWorkspaceFullscreen> | null>(null);
   const immersiveRef = useRef(onImmersiveChange);
   immersiveRef.current = onImmersiveChange;
 
@@ -248,6 +252,8 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
   const orderRef = useRef(order);
   const setOrder = useCallback((update: typeof order | ((current: typeof order) => typeof order)) => {
     const next = typeof update === "function" ? update(orderRef.current) : update;
+    // 只在提交布局时清偏好。替换、重连期间的会话数可能短暂为零或两路。
+    useWatchPrefs.getState().applyCellCount(next.length);
     orderRef.current = next;
     renderOrder(next);
   }, []);
@@ -284,6 +290,7 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
   const [picker, setPicker] = useState<{ roomId: string; x: number; y: number } | null>(null);
   const pickerRef = useRef(picker);
   pickerRef.current = picker;
+  const pickerTrigger = useRef<HTMLButtonElement | null>(null);
   const pickerElementRef = useRef<HTMLDivElement | null>(null);
   const layoutOpenRef = useRef(layoutOpen);
   layoutOpenRef.current = layoutOpen;
@@ -296,6 +303,19 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
   const pickerTimer = useRef<number | undefined>(undefined);
   const [query, setQuery] = useState("");
 
+  function showPlacement(roomId: string, row: Element) {
+    window.clearTimeout(pickerTimer.current);
+    const rect = row.getBoundingClientRect();
+    setPicker({ roomId, x: rect.left, y: rect.top });
+  }
+
+  function hidePlacementSoon() {
+    window.clearTimeout(pickerTimer.current);
+    pickerTimer.current = window.setTimeout(() => {
+      if (!pickerElementRef.current?.contains(document.activeElement)) setPicker(null);
+    }, 160);
+  }
+
   const seedRef = useRef(0);
   const seedPropRef = useRef(seed);
   seedPropRef.current = seed;
@@ -307,20 +327,24 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
   // 存下来的布局解析不出来或启动 IPC 失败时不要再写回去，否则空布局会覆盖用户历史分屏。
   const persistOk = useRef(false);
 
+  const [snapshots] = useState(createViewSnapshots);
   const load = useCallback(async () => {
+    if (!mountedRef.current) return;
+    const resolve = snapshots.begin();
     try {
       const [, nextSlots] = await Promise.all([roomSync.refresh(roomsList), viewSlots()]);
+      if (!mountedRef.current) return;
       setRooms(roomSync.current);
-      setSlots(nextSlots);
+      setSlots(resolve(nextSlots));
       setRoomsLoaded(true);
       loadErrorShown.current = false;
     } catch (err) {
-      if (!loadErrorShown.current) {
+      if (mountedRef.current && !loadErrorShown.current) {
         loadErrorShown.current = true;
         if (!isProxyError(err)) notify.error(err);
       }
     }
-  }, [roomSync, notify]);
+  }, [roomSync, notify, snapshots]);
 
   useEffect(() => {
     if (!isTauri()) return;
@@ -373,7 +397,9 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
       },
       isSeedActive,
       onViewEvent: (next) => {
-        if (!disposed) setSlots(next);
+        if (disposed) return;
+        snapshots.event(next);
+        setSlots(next);
       },
       onReady: async ({ rawLayout: raw, slots: nextSlots }, meta) => {
         if (disposed) return;
@@ -388,9 +414,8 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
         const savedLayout = parseLayout(raw);
         // 快照拉取期间有更新的视图事件时，不能再用旧 slots 覆盖当前状态；
         // 但布局初始化仍应使用最新事件 slots，避免跳过 order/tree/restore。
-        const effectiveSlots = meta.slotsFresh
-          ? nextSlots
-          : (meta.latestEventSlots ?? nextSlots);
+        const resolve = snapshots.begin();
+        const initialSlots = meta.slotsFresh ? nextSlots : (meta.latestEventSlots ?? nextSlots);
         let canPersist = true;
         if (raw && !savedLayout) canPersist = false;
         await runViewTransition(async () => {
@@ -399,11 +424,8 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
             canPersist = true;
             return;
           }
-          if (meta.slotsFresh) setSlots(nextSlots);
-          if (isSeedActive()) {
-            canPersist = true;
-            return;
-          }
+          const effectiveSlots = resolve(initialSlots);
+          setSlots(effectiveSlots);
           if (effectiveSlots.length > 0) {
             // 已有会话（例如开发时热更新）：以会话为准，只套用同路数的版式。
             const ids = [...effectiveSlots].sort((a, b) => a.slot - b.slot).map((session) => session.roomId);
@@ -457,6 +479,10 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
   // 版面格数由 order 决定，不再跟着后端会话数跳：替换房间时 count 不会短暂掉一格，
   // 也就不会触发「版式被重置」的莫名状态。
   const count = order.length;
+  const single = canShowDanmakuList(order, sessions);
+  const showList = single && danmakuList;
+  const floatingRail = fullscreen && !showList;
+  const listAction = t(showList ? "watch.danmakuList.collapse" : "watch.danmakuList.open");
 
   // 版式树的叶子数必须与格数一致；只在真正增删格子时重建。
   useEffect(() => {
@@ -623,6 +649,7 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
   }
 
   async function watchRoom(roomId: string, replaceAt?: number) {
+    if (!mountedRef.current) return;
     // 选完候选后放置器要立刻收掉：候选行随即从列表里消失，pointerleave 不会再来。
     window.clearTimeout(pickerTimer.current);
     setPicker(null);
@@ -630,6 +657,7 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
     setBusy(true);
     try {
       await runViewTransition(async () => {
+        if (!mountedRef.current) return;
         const current = orderRef.current;
         const target = replaceAt === undefined ? -1 : previous ? current.indexOf(previous) : replaceAt;
         if (replaceAt !== undefined && (target < 0 || current[target] !== previous)) return;
@@ -644,25 +672,28 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
           return;
         }
         const session = previous ? (await viewSlots()).find((item) => item.roomId === previous) : undefined;
+        if (!mountedRef.current) return;
         if (session) await viewReplace(session.slot, roomId);
         else await viewOpen(roomId);
+        if (!mountedRef.current) return;
         setOrder((latest) => applyRoomOpen(latest, roomId, previous, target));
         if (previous && previous !== roomId && !orderRef.current.includes(previous)) {
           clearRoomPrefs(previous);
         }
+        setPanelOpen(false);
         await load();
       });
     } catch (err) {
-      if (!isProxyError(err)) notify.error(err);
+      if (mountedRef.current && !isProxyError(err)) notify.error(err);
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   }
 
   /** 添加弹窗成功后：房间在播就直接开一格，离线则只刷新列表。 */
   async function handleRoomAdded(view: RoomView) {
     await load();
-    if (view.room.isLive) await watchRoom(view.room.id);
+    if (mountedRef.current && view.room.isLive) await watchRoom(view.room.id);
   }
 
   async function closeSlot(slot: number) {
@@ -829,13 +860,13 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
       removeListeners();
       dragCleanupRef.current = null;
     };
-    const finish = () => {
+    const finish = (commit: boolean) => {
       cleanup();
       const current = dragRef.current;
       dragRef.current = null;
       const zone = dropRef.current;
       dropRef.current = null;
-      if (current) {
+      if (current && commit) {
         const target = resolveDragSwap(current.payload.index, zone?.index ?? null, current.moved);
         if (target !== null) swapRef.current(current.payload.index, target);
       }
@@ -872,54 +903,32 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
     hoverTimers.current.rail = window.setTimeout(() => setHoverRail(false), 140);
   }, []);
 
-  const applyFullscreen = useCallback((next: boolean) => {
-    setFullscreen(next);
-    if (!next) setHoverRail(false);
-    immersiveRef.current?.(next);
+  const toggleFullscreen = useCallback(() => {
+    void workspace.current?.toggle();
   }, []);
 
-  const toggleFullscreen = useCallback(async () => {
-    if (!isTauri()) return;
-    const next = !fullscreenRef.current;
-    try {
-      await getCurrentWindow().setFullscreen(next);
-      applyFullscreen(next);
-    } catch (err) {
-      notify.error(err);
-    }
-  }, [applyFullscreen, notify]);
-
-  // 系统全屏（绿灯按钮、Cmd+Ctrl+F）也会改窗口状态，用 resize 事件把本地状态对齐。
+  // 直播播放器、右栏、F11 与系统窗口共用同一个全屏状态，浮层仍可挂载在 body。
   useEffect(() => {
     if (!isTauri()) return;
     const win = getCurrentWindow();
-    let alive = true;
-    const sync = () => {
-      void win
-        .isFullscreen()
-        .then((value) => {
-          if (alive && value !== fullscreenRef.current) applyFullscreen(value);
-        })
-        .catch(() => undefined);
-    };
-    sync();
-    const unlisten = win.onResized(sync);
+    const controller = createWorkspaceFullscreen(win, (next) => {
+      fullscreenRef.current = next;
+      setFullscreen(next);
+      if (!next) setHoverRail(false);
+      immersiveRef.current?.(next);
+    }, notify.error);
+    workspace.current = controller;
+    const unlisten = win.onResized(controller.sync);
+    void controller.sync();
     return () => {
-      alive = false;
+      workspace.current = null;
+      controller.dispose();
       void unlisten.then((off) => off()).catch(() => undefined);
+      if (fullscreenRef.current) immersiveRef.current?.(false);
     };
-  }, [applyFullscreen]);
+  }, [notify]);
 
-  // 离开观看页时把窗口还原，避免顶栏被隐藏着退出。
-  useEffect(() => {
-    return () => {
-      if (!fullscreenRef.current) return;
-      if (isTauri()) void getCurrentWindow().setFullscreen(false).catch(() => undefined);
-      immersiveRef.current?.(false);
-    };
-  }, []);
-
-  // 浏览器/WKWebView 的单格 DOM 全屏与窗口全屏是两层：监听带前缀的 fullscreenchange 同步状态。
+  // 兼容 WebView 自己进入的 DOM 全屏，避免同一次 Escape 同时退出窗口全屏。
   useEffect(() => {
     const sync = () => {
       const next = Boolean(documentFullscreenElement());
@@ -952,10 +961,13 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
           setLayoutOpen(false);
           return;
         }
-        if (pickerRef.current && !layerHandlesKey(event, pickerElementRef.current)) {
+        if (pickerRef.current && pickerElementRef.current && !layerHandlesKey(event, pickerElementRef.current, panelElementRef.current)) {
           event.preventDefault();
           event.stopPropagation();
           window.clearTimeout(pickerTimer.current);
+          if (pickerElementRef.current?.contains(document.activeElement)) {
+            pickerTrigger.current?.focus({ preventScroll: true });
+          }
           setPicker(null);
           return;
         }
@@ -992,13 +1004,13 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
         }
         if (action === "exit-window") {
           event.preventDefault();
-          void toggleFullscreen();
+          if (!event.repeat) toggleFullscreen();
           return;
         }
       }
       if (event.key === "F11") {
         event.preventDefault();
-        void toggleFullscreen();
+        if (!event.repeat) toggleFullscreen();
       }
     };
     window.addEventListener("keydown", onKey);
@@ -1132,7 +1144,7 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
           ) : (
             <SplitStage
               ref={stageRef}
-              tree={tree}
+              tree={leafCount(tree) === count ? tree : buildTree(count)}
               count={count}
               drop={drop}
               compact={compact}
@@ -1186,6 +1198,13 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
                     compact={compact}
                     volume={volumes[session.roomId] ?? 0}
                     danmaku={danmaku[session.roomId] ?? true}
+                    showList={showList}
+                    fullscreen={fullscreen}
+                    onFullscreen={toggleFullscreen}
+                    onCloseList={() => {
+                      setDanmakuList(false);
+                      if (!documentFullscreenElement()) listButton.current?.focus({ preventScroll: true });
+                    }}
                     onVolume={(value) => setVolume(session.roomId, value)}
                     onToggleDanmaku={() => toggleDanmaku(session.roomId)}
                     onQuality={(qn) => void changeQuality(session.slot, qn)}
@@ -1207,7 +1226,10 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
               role="dialog"
               aria-modal="true"
               aria-label={t("watch.panel.title")}
-              className="animate-sheet absolute inset-y-0 right-0 z-30 flex w-[320px] flex-col border-l border-line bg-surface shadow-pop"
+              className={cx(
+                "animate-sheet absolute inset-y-0 z-30 flex w-[320px] flex-col border-l border-line bg-surface shadow-pop",
+                floatingRail ? "right-12" : "right-0",
+              )}
             >
               <header className="flex shrink-0 items-start justify-between gap-3 border-b border-line px-4 py-3.5">
                 <div className="min-w-0">
@@ -1217,7 +1239,7 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
                 <button
                   type="button"
                   onClick={() => setPanelOpen(false)}
-                  aria-label={t("watch.close")}
+                  aria-label={t("watch.closePanel")}
                   className="focus-ring -mr-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-ctl text-faint transition-colors hover:bg-raised hover:text-ink-soft"
                 >
                   <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden>
@@ -1231,7 +1253,10 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
                   label={t("watch.panel.search")}
                   hideLabel
                   value={query}
-                  onValueChange={setQuery}
+                  onValueChange={(text) => {
+                    setPicker(null);
+                    setQuery(text);
+                  }}
                   placeholder={t("watch.panel.search")}
                   clearLabel={t("common.clear")}
                   spellCheck={false}
@@ -1258,40 +1283,53 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
                     {filtered.map((view) => (
                       <div
                         key={view.room.id}
-                        onPointerEnter={(event) => {
-                          window.clearTimeout(pickerTimer.current);
-                          const rect = event.currentTarget.getBoundingClientRect();
-                          setPicker({ roomId: view.room.id, x: rect.left, y: rect.top });
-                        }}
-                        onPointerLeave={() => {
-                          window.clearTimeout(pickerTimer.current);
-                          pickerTimer.current = window.setTimeout(() => setPicker(null), 160);
-                        }}
-                        onClick={() => void watchRoom(view.room.id)}
-                        title={displayRoomTitle(view, t("monitor.titleMissing"), view.room.hostName)}
-                        className="group flex cursor-pointer items-center gap-2.5 rounded-card px-2.5 py-2 transition-colors hover:bg-raised"
+                        onPointerEnter={(event) => showPlacement(view.room.id, event.currentTarget)}
+                        onPointerLeave={hidePlacementSoon}
+                        className="group flex items-center rounded-card hover:bg-raised"
                       >
-                        <RemoteAvatar
-                          platform={view.room.platform}
-                          url={view.room.avatarUrl}
-                          className="h-7 w-7 shrink-0 rounded-full bg-raised object-cover ring-1 ring-line"
-                          fallback={
-                            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-raised text-meta font-medium text-muted">
-                              {(view.room.hostName || confirmedRoomTitle(view) || "?").slice(0, 1).toUpperCase()}
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void watchRoom(view.room.id)}
+                          title={displayRoomTitle(view, t("monitor.titleMissing"), view.room.hostName)}
+                          className="focus-ring flex min-w-0 flex-1 items-center gap-2.5 rounded-card py-2 pl-2.5 text-left"
+                        >
+                          <RemoteAvatar
+                            platform={view.room.platform}
+                            url={view.room.avatarUrl}
+                            className="h-7 w-7 shrink-0 rounded-full bg-raised object-cover ring-1 ring-line"
+                            fallback={
+                              <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-raised text-meta font-medium text-muted">
+                                {(view.room.hostName || confirmedRoomTitle(view) || "?").slice(0, 1).toUpperCase()}
+                              </span>
+                            }
+                          />
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate text-body font-medium leading-4 text-ink">
+                              {displayRoomTitle(view, t("monitor.titleMissing"), view.room.hostName)}
                             </span>
-                          }
-                        />
-                        <div className="min-w-0 flex-1">
-                          <div className="truncate text-body font-medium leading-4 text-ink">
-                            {displayRoomTitle(view, t("monitor.titleMissing"), view.room.hostName)}
-                          </div>
-                          <div className="mt-0.5 flex items-center gap-1.5 text-meta leading-4 text-faint">
-                            <span className="truncate">{view.room.hostName}</span>
-                          </div>
-                        </div>
-                        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" className="shrink-0 text-faint opacity-60 transition-opacity group-hover:opacity-100" aria-hidden>
-                          <path d="m6 3 5 5-5 5" strokeLinecap="round" strokeLinejoin="round" />
-                        </svg>
+                            <span className="mt-0.5 flex items-center gap-1.5 text-meta leading-4 text-faint">
+                              <span className="truncate">{view.room.hostName}</span>
+                            </span>
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          aria-label={t("watch.placeRoom", { name: view.room.hostName || view.room.roomKey })}
+                          aria-haspopup="menu"
+                          aria-expanded={picker?.roomId === view.room.id}
+                          onClick={(event) => {
+                            pickerTrigger.current = event.currentTarget;
+                            showPlacement(view.room.id, event.currentTarget.parentElement!);
+                            requestAnimationFrame(() => pickerElementRef.current?.querySelector("button")?.focus());
+                          }}
+                          className="focus-ring grid h-8 w-8 shrink-0 place-items-center rounded-ctl text-faint hover:text-ink"
+                        >
+                          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden>
+                            <path d="m6 3 5 5-5 5" strokeLinecap="round" strokeLinejoin="round" />
+                          </svg>
+                        </button>
                       </div>
                     ))}
                   </div>
@@ -1304,7 +1342,10 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
                   variant="primary"
                   className="w-full"
                   disabled={busy}
-                  onClick={() => setAddOpen(true)}
+                  onClick={() => {
+                    setPicker(null);
+                    setAddOpen(true);
+                  }}
                 >
                   <span className="inline-flex items-center gap-1.5">
                     <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden>
@@ -1321,7 +1362,7 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
 
       <AddRoomDialog open={addOpen} onOpenChange={setAddOpen} onAdded={handleRoomAdded} />
 
-      {picker && candidates.some((view) => view.room.id === picker.roomId)
+      {panelOpen && !addOpen && picker && filtered.some((view) => view.room.id === picker.roomId)
         ? createPortal(
             <div
               ref={pickerElementRef}
@@ -1333,9 +1374,9 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
                 top: Math.min(picker.y, window.innerHeight - 210),
               }}
               onPointerEnter={() => window.clearTimeout(pickerTimer.current)}
-              onPointerLeave={() => {
-                window.clearTimeout(pickerTimer.current);
-                pickerTimer.current = window.setTimeout(() => setPicker(null), 160);
+              onPointerLeave={hidePlacementSoon}
+              onBlur={(event) => {
+                if (!event.currentTarget.contains(event.relatedTarget)) hidePlacementSoon();
               }}
             >
               <div className="mb-2 px-0.5 text-caption font-medium text-muted">
@@ -1346,6 +1387,7 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
                   <button
                     key={index}
                     type="button"
+                    role="menuitem"
                     onClick={() => {
                       const roomId = picker.roomId;
                       setPicker(null);
@@ -1360,6 +1402,7 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
                 {count < MAX_SLOTS ? (
                   <button
                     type="button"
+                    role="menuitem"
                     onClick={() => {
                       const roomId = picker.roomId;
                       setPicker(null);
@@ -1382,9 +1425,9 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
         onPointerLeave={() => hoverRailChrome(false)}
         className={cx(
           "flex w-12 shrink-0 flex-col border-l border-line bg-surface",
-          fullscreen &&
-            "absolute inset-y-0 right-0 z-30 bg-surface transition-transform duration-150",
-          fullscreen && !hoverRail && !panelOpen && !layoutOpen && "pointer-events-none translate-x-full",
+          floatingRail && "absolute inset-y-0 right-0 z-30 transition-transform duration-150",
+          floatingRail && !hoverRail && !panelOpen && !layoutOpen &&
+            "pointer-events-none translate-x-full has-[:focus-visible]:pointer-events-auto has-[:focus-visible]:translate-x-0",
         )}
       >
         <button
@@ -1417,11 +1460,33 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
         </button>
 
         <div className="flex shrink-0 flex-col items-center gap-1 border-t border-line px-1 py-1.5">
+          {single && (
+            <button
+              ref={listButton}
+              type="button"
+              aria-label={listAction}
+              title={listAction}
+              aria-controls={showList ? "watch-danmaku-list" : undefined}
+              onClick={() => {
+                setPanelOpen(false);
+                setDanmakuList(!showList);
+              }}
+              className={cx(
+                "focus-ring flex h-8 w-8 items-center justify-center rounded-ctl transition-colors",
+                showList ? "bg-accent-soft text-accent-text" : "text-faint hover:bg-raised hover:text-ink",
+              )}
+            >
+              <MessageSquareText size={16} aria-hidden />
+            </button>
+          )}
           {count >= 2 ? (
             <div className="relative">
               <button
                 type="button"
-                onClick={() => setLayoutOpen((open) => !open)}
+                onClick={() => {
+                  setPanelOpen(false);
+                  setLayoutOpen((open) => !open);
+                }}
                 title={`${t("watch.layout.title")} · ${currentLayout.label}`}
                 aria-label={`${t("watch.layout.title")} · ${currentLayout.label}`}
                 aria-expanded={layoutOpen}
@@ -1436,7 +1501,7 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
                 <>
                   <button
                     type="button"
-                    aria-label={t("watch.close")}
+                    aria-label={t("watch.closeLayout")}
                     onClick={() => setLayoutOpen(false)}
                     className="fixed inset-0 z-30 cursor-default"
                   />
@@ -1530,7 +1595,7 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
         </div>
       </aside>
 
-      {fullscreen ? (
+      {floatingRail && !panelOpen && !layoutOpen ? (
         <div
           aria-hidden
           onPointerEnter={() => hoverRailChrome(true)}
@@ -1559,6 +1624,10 @@ type CellProps = {
   compact: boolean;
   volume: number;
   danmaku: boolean;
+  showList: boolean;
+  fullscreen: boolean;
+  onFullscreen: () => void;
+  onCloseList: () => void;
   onVolume: (volume: number) => void;
   onToggleDanmaku: () => void;
   onQuality: (qn: number) => void;
@@ -1577,7 +1646,11 @@ function SlotCell({
   count,
   compact,
   volume,
-  danmaku,
+  danmaku: overlayEnabled,
+  showList,
+  fullscreen,
+  onFullscreen,
+  onCloseList,
   onVolume,
   onToggleDanmaku,
   onQuality,
@@ -1627,6 +1700,16 @@ function SlotCell({
     // 后端换源/重连会短暂清空 url 并显示占位；这不等于用户关房，计时仍保留。
     sawReconnectPlaceholderRef.current = true;
   }
+  // 侧栏默认让出画面，播放器的弹幕开关可另开叠加，不改动原来的分屏偏好。
+  const [overlayWithList, setOverlayWithList] = useState(false);
+  const showOverlay = showList ? overlayWithList : overlayEnabled;
+  const danmaku = showList || showOverlay;
+  const live = useMemo(() => createLiveDanmaku(session.roomId), [session.roomId]);
+  const keepHistory = count === 1 && danmaku;
+  useEffect(() => live.setHistoryEnabled(keepHistory), [live, keepHistory]);
+  useEffect(() => {
+    if (danmaku) return live.connect(onDanmakuBatch);
+  }, [live, danmaku]);
   const danmakuConnection = useDanmakuConnection(session.roomId, danmaku);
   const danmakuFaultKey =
     danmaku && danmakuConnection ? (DANMAKU_FAULT_KEYS[danmakuConnection] ?? null) : null;
@@ -1855,22 +1938,20 @@ function SlotCell({
   ];
   const cellTitle = titleMissing ? t("monitor.titleMissing") : (room?.title ?? t("watch.unknownRoom"));
 
-  return (
+  const video = (
     <section
       className={[
-        "group relative flex h-full w-full flex-col overflow-hidden bg-black transition-[border-color,box-shadow] duration-200",
+        "group relative flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-black transition-[border-color,box-shadow] duration-200",
         compact ? "rounded-none border-0" : "rounded-card border border-white/10",
       ].join(" ")}
     >
       <header className="pointer-events-none absolute inset-x-0 top-0 z-20 flex h-9 items-center gap-2 bg-gradient-to-b from-black/55 via-black/20 to-transparent px-2.5 opacity-0 transition-opacity duration-200 [text-shadow:0_1px_2px_rgba(0,0,0,0.7)] group-hover:opacity-100 group-focus-within:opacity-100">
-        <span
-          onPointerDown={(event) => {
-            if (count > 1) onDragStart(event);
-          }}
+        {count > 1 && <span
+          onPointerDown={onDragStart}
           title={t("watch.dragHint")}
           className={[
             "pointer-events-auto flex h-7 w-5 shrink-0 touch-none items-center justify-center rounded-badge text-white/45 drop-shadow-[0_1px_1.5px_rgba(0,0,0,0.6)] transition-colors",
-            count > 1 ? "cursor-grab hover:bg-white/10 hover:text-white active:cursor-grabbing" : "",
+            "cursor-grab hover:bg-white/10 hover:text-white active:cursor-grabbing",
           ].join(" ")}
         >
           <svg width="6" height="12" viewBox="0 0 6 12" fill="currentColor" aria-hidden>
@@ -1881,7 +1962,7 @@ function SlotCell({
             <circle cx="1.5" cy="10" r="1" />
             <circle cx="4.5" cy="10" r="1" />
           </svg>
-        </span>
+        </span>}
         <RemoteAvatar
           platform={room?.platform ?? ""}
           url={room?.avatarUrl}
@@ -1942,12 +2023,16 @@ function SlotCell({
             }}
             onPlaybackFeedback={onPlaybackFeedback}
             onFatal={onSourceFatal}
-            danmakuEnabled={danmaku}
+            workspaceFullscreen={{ active: fullscreen, toggle: onFullscreen }}
+            danmakuEnabled={showOverlay}
+            danmakuToggleLabel={showList
+              ? t(showOverlay ? "watch.danmakuList.hideOverlay" : "watch.danmakuList.showOverlay")
+              : undefined}
             danmakuIdentityPending={danmaku && danmakuConnection === "connected_unverified"}
-            onToggleDanmaku={onToggleDanmaku}
+            onToggleDanmaku={showList ? () => setOverlayWithList((value) => !value) : onToggleDanmaku}
             overlay={
               <div className="pointer-events-none absolute inset-0">
-                <DanmakuCanvas roomId={session.roomId} enabled={danmaku} />
+                <DanmakuCanvas live={live} enabled={showOverlay} />
               </div>
             }
           />
@@ -2014,7 +2099,7 @@ function SlotCell({
             )}
           </div>
         )}
-        {danmakuFaultKey ? (
+        {danmakuFaultKey && !showList ? (
           <div
             role="status"
             title={t(danmakuFaultKey)}
@@ -2027,12 +2112,29 @@ function SlotCell({
       </div>
     </section>
   );
+
+  return (
+    <div className="flex h-full w-full">
+      {video}
+      {showList && (
+        <DanmakuList
+          live={live}
+          compact={compact}
+          notice={danmakuFaultKey ? t(danmakuFaultKey)
+            : danmakuConnection === "connected_unverified" ? t("watch.danmakuStatus.huyaPending")
+            : danmakuConnection === "connecting" ? t("watch.danmakuList.connecting")
+            : null}
+          onClose={onCloseList}
+        />
+      )}
+    </div>
+  );
 }
 
 
 /** 候选放置器里的小版式图：画出当前切法，并把目标格点亮。 */
 function MiniLayout({ tree, target }: { tree: SplitNode; target: number }) {
-  const { cells } = computeLayout(tree, 100, 64, { pad: 0, gap: 2.5 });
+  const { cells } = computeLayout(tree, 100, 64, { pad: 0, gap: 2.5, preview: true });
   return (
     <svg viewBox="0 0 100 64" className="h-8 w-full" aria-hidden>
       {Array.from(cells.entries()).map(([index, rect]) => (

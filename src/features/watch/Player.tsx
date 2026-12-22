@@ -28,7 +28,7 @@ import { shouldIgnorePlayerHotkey } from "./playerHotkeys";
 import {
   documentFullscreenElement,
   exitDocumentFullscreen,
-  isElementDocumentFullscreen,
+  isInsideDocumentFullscreen,
   readVideoPlaybackQuality,
   requestDocumentFullscreen,
 } from "../../lib/fullscreenCompat";
@@ -80,6 +80,9 @@ type Props = {
   /** 叠在画面上的弹幕层（由外部注入，播放器本身不关心实现）。 */
   overlay?: ReactNode | ((readPositionMs: () => number | undefined) => ReactNode);
   danmakuEnabled?: boolean;
+  danmakuToggleLabel?: string;
+  /** 直播使用整个观看区的窗口全屏，回放仍使用自身的 DOM 全屏。 */
+  workspaceFullscreen?: { active: boolean; toggle: () => void };
   danmakuIdentityPending?: boolean;
   onToggleDanmaku?: () => void;
   /** 整段时长（毫秒）。给了才显示进度条：直播没有总时长，不给拖动。 */
@@ -299,6 +302,8 @@ export default function Player({
   onPlaybackFeedback,
   overlay,
   danmakuEnabled = true,
+  danmakuToggleLabel,
+  workspaceFullscreen,
   danmakuIdentityPending = false,
   onToggleDanmaku,
   durationMs,
@@ -471,7 +476,7 @@ export default function Player({
   const [lineMode, setLineMode] = useState(false);
   // 播放信息按需展开，不参与选档也不触发重新取流。
   const [detailsOpen, setDetailsOpen] = useState(false);
-  const [fullscreenActive, setFullscreenActive] = useState(false);
+  const [domFullscreenActive, setFullscreenActive] = useState(false);
   const chromeTimer = useRef<number | undefined>(undefined);
   const wakeChrome = () => {
     setChromeVisible(true);
@@ -486,7 +491,7 @@ export default function Player({
 
   useEffect(() => {
     const syncFullscreen = () =>
-      setFullscreenActive(Boolean(shellRef.current && isElementDocumentFullscreen(shellRef.current)));
+      setFullscreenActive(isInsideDocumentFullscreen(shellRef.current));
     document.addEventListener("fullscreenchange", syncFullscreen);
     document.addEventListener("webkitfullscreenchange", syncFullscreen);
     syncFullscreen();
@@ -495,8 +500,21 @@ export default function Player({
       document.removeEventListener("webkitfullscreenchange", syncFullscreen);
     };
   }, []);
-  const portalContainer = fullscreenActive ? shellRef.current : null;
+  const fullscreenActive = workspaceFullscreen?.active ?? domFullscreenActive;
+  const portalContainer = domFullscreenActive ? shellRef.current : null;
   const chromeShown = chromeVisible || volOpen || prefsOpen || qualityOpen;
+  // 直播间面板或其他格子接管交互前先收起当前设置，避免两个独立弹层互相阻挡 Esc。
+  const inWorkspace = !!workspaceFullscreen;
+  useEffect(() => {
+    if (!inWorkspace || !prefsOpen) return;
+    const dismissOutside = (event: MouseEvent) => {
+      const target = event.target;
+      if (!(target instanceof Element) || shellRef.current?.contains(target)) return;
+      if (!target.closest('[role="listbox"],[role="menu"]')) setPrefsOpen(false);
+    };
+    document.addEventListener("click", dismissOutside, true);
+    return () => document.removeEventListener("click", dismissOutside, true);
+  }, [inWorkspace, prefsOpen]);
   const startAtRef = useRef(startAtSec ?? 0);
   startAtRef.current = startAtSec ?? 0;
   // HLS 切源时 currentTime 会先返回 0，再应用起播偏移。只有用户回拖才播放预留的前段。
@@ -1388,13 +1406,21 @@ export default function Player({
     setQualityOpen(false);
   };
 
-  /** 画面/起播遮罩点击：有浮层时只收浮层，即使暂停也不触发播放。 */
-  const handleStageClick = () => {
+  // 直播双击只切全屏。第二次 click 先于 dblclick 到达，不能让第一次点击抢先暂停。
+  const clickTimer = useRef<number | undefined>(undefined);
+  const dismissedOnClick = useRef(false);
+  useEffect(() => () => window.clearTimeout(clickTimer.current), [url, reloadKey]);
+  const handleStageClick = (event: React.MouseEvent) => {
+    window.clearTimeout(clickTimer.current);
+    if (workspaceFullscreen && event.detail > 1) return;
+    dismissedOnClick.current = false;
     if (resolveStageClickAction({ prefsOpen, qualityOpen }) === "dismiss-overlays") {
+      dismissedOnClick.current = true;
       dismissOverlays();
       return;
     }
-    toggle();
+    if (workspaceFullscreen) clickTimer.current = window.setTimeout(toggle, 300);
+    else toggle();
   };
 
   const toggleMute = () => {
@@ -1402,6 +1428,10 @@ export default function Player({
   };
 
   const fullscreen = () => {
+    if (workspaceFullscreen) {
+      workspaceFullscreen.toggle();
+      return;
+    }
     const shell = shellRef.current;
     if (!shell) return;
     const request = documentFullscreenElement()
@@ -1908,6 +1938,8 @@ export default function Player({
         }}
         onClick={handleStageClick}
         onDoubleClick={() => {
+          window.clearTimeout(clickTimer.current);
+          if (workspaceFullscreen && dismissedOnClick.current) return;
           if (resolveStageClickAction({ prefsOpen, qualityOpen }) === "dismiss-overlays") {
             dismissOverlays();
             return;
@@ -1985,7 +2017,7 @@ export default function Player({
         onPointerMove={(event) => event.stopPropagation()}
         className={cx(
           "player-controls absolute inset-x-0 bottom-0 z-20 h-14 select-none bg-gradient-to-t from-black/70 to-transparent transition-[opacity,transform] duration-200",
-          chromeShown ? "pointer-events-auto translate-y-0 opacity-100" : "pointer-events-none translate-y-1 opacity-0",
+          chromeShown ? "pointer-events-auto translate-y-0 opacity-100" : "pointer-events-none translate-y-1 opacity-0 has-[:focus-visible]:pointer-events-auto has-[:focus-visible]:translate-y-0 has-[:focus-visible]:opacity-100",
         )}
       >
         {vod ? (
@@ -2152,7 +2184,7 @@ export default function Player({
             </PlayerButton>
 
             <PlayerButton
-              label={danmakuEnabled ? t("watch.danmakuHide") : t("watch.danmakuShow")}
+              label={danmakuToggleLabel ?? (danmakuEnabled ? t("watch.danmakuHide") : t("watch.danmakuShow"))}
               active={danmakuEnabled}
               activeAppearance="icon"
               disabled={!onToggleDanmaku}
