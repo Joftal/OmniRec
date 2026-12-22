@@ -80,23 +80,25 @@ export default function InlineNote({ room }: { room: RoomRecord }) {
       }}
       aria-label={t("monitor.editNote")}
       title={room.note || t("monitor.editNote")}
-      className="focus-ring group flex h-8 w-full min-w-0 items-center gap-1 rounded-ctl px-1.5 text-left transition-colors hover:bg-raised"
+      className="focus-ring group flex h-8 w-full min-w-0 items-center gap-0.5 rounded-ctl px-0.5 text-left transition-colors hover:bg-raised"
     >
       <span className={room.note ? "min-w-0 truncate text-body text-ink-soft" : "min-w-0 truncate text-caption text-faint"}>
         {room.note || t("monitor.addNote")}
       </span>
-      <svg
-        width="11"
-        height="11"
-        viewBox="0 0 16 16"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.4"
-        className="ml-auto shrink-0 text-faint opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100"
-        aria-hidden
-      >
-        <path d="M11.2 2.8a1.2 1.2 0 0 1 1.7 1.7l-7.1 7.1-2.4.7.7-2.4 7.1-7.1Z" strokeLinejoin="round" />
-      </svg>
+      {room.note ? (
+        <svg
+          width="11"
+          height="11"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.4"
+          className="ml-auto shrink-0 text-faint opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100"
+          aria-hidden
+        >
+          <path d="M11.2 2.8a1.2 1.2 0 0 1 1.7 1.7l-7.1 7.1-2.4.7.7-2.4 7.1-7.1Z" strokeLinejoin="round" />
+        </svg>
+      ) : null}
     </button>
   );
 }

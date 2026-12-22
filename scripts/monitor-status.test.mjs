@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { runStatus, recordingForRun, taskStatus } from "../src/features/tasks/runStatus.ts";
-import { clockMs, recordedClock, datetime } from "../src/features/recording/recordingTime.ts";
+import { clockMs, recordedClock, datetime, dateTimeParts } from "../src/features/recording/recordingTime.ts";
 import test from "node:test";
 import { createInstance } from "i18next";
 import { liveStatus, recordingStatus } from "../src/features/monitor/roomStatus.ts";
@@ -116,6 +116,7 @@ test("status columns share a label with the drawer, wrap secondary text and have
   assert.match(cells, /liveStatus\(t, view\)/);
   assert.match(cells, /recordStatus\.previous/);
   assert.match(cells, /titleState\.short/);
+  assert.match(cells, /className="col-span-2 grid items-center"/);
   assert.equal((cells.match(/<StatusLabel /g) ?? []).length, 2);
   assert.match(page, /<StatusLabel status=\{panelStatus\}/);
   assert.doesNotMatch(label + cells, /StatusBadge|truncate|line-clamp|whitespace-nowrap|overflow-hidden/);
@@ -200,6 +201,20 @@ test("live seconds, completed durations and timestamps use a common format", () 
   assert.equal(clockMs(3601100), "1:00:01");
   assert.equal(datetime(new Date(2026, 10, 6, 0, 2, 28).getTime() / 1000), "2026-11-06 00:02:28");
   assert.equal(datetime(null), "—");
+});
+
+test("monitor separates the local date and start time without losing seconds or showing a spurious date", () => {
+  for (const [seconds, date, time] of [
+    [new Date(2026, 11, 31, 23, 59, 59).getTime() / 1000, "2026-12-31", "23:59:59"],
+    [new Date(2027, 0, 1, 0, 0, 0).getTime() / 1000, "2027-01-01", "00:00:00"],
+  ]) {
+    assert.deepEqual(dateTimeParts(seconds), { date, time });
+    assert.equal(datetime(seconds), date + " " + time);
+  }
+  for (const missing of [undefined, null, 0, NaN, Infinity]) {
+    assert.equal(dateTimeParts(missing), null);
+    assert.equal(datetime(missing), "—");
+  }
 });
 
 test("task cards, drawer, clips and history share status text and keep the stage rail", () => {

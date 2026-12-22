@@ -112,7 +112,7 @@ import {
 } from "./roomTitleState";
 import { addBusyKey, removeBusyKey } from "../../lib/busySet";
 import { usePlatformImage } from "../../lib/platformImage";
-import { clockMs, datetime, pad, recordedClock } from "../recording/recordingTime";
+import { clockMs, datetime, dateTimeParts, pad, recordedClock } from "../recording/recordingTime";
 import { STATUS_TEXT, StatusLabel, WaitingRemaining } from "../recording/RecordingStatus";
 import { isProxyError } from "../../lib/appNoticeFormat";
 
@@ -124,8 +124,10 @@ const PLATFORM_DOT: Record<string, string> = {
   douyin: "#ff2d6f",
 };
 
-// 表头和表格共用列宽，长状态说明可自然折行。
+// 表头和行使用同一套网格。时间分行后把余量留给主播，封面、状态和操作区保持稳定。
 const STATUS_COLUMNS = { "zh-CN": "68px 96px", "en-US": "58px 132px" };
+const COLUMN_GAP = "clamp(4px, 1vw - 8px, 6px)";
+const RULE_WIDTH = "clamp(68px, 10vw - 50px, 108px)";
 // 搜索时把平台中文名与常见别名一起算进去，输入「B站」也能命中。
 const PLATFORM_ALIASES: Record<string, string> = {
   bilibili: "b站 bilibili 哔哩哔哩",
@@ -185,7 +187,7 @@ function preferenceFormatLabel(format: string, autoLabel: string): string {
   return format === "auto" ? autoLabel : sourceFormatLabel(format) || autoLabel;
 }
 
-// 行内动作组比 Arc 默认 sm 再紧一档：英文 Watch/Record 也能放进 148px 操作列。
+// 行内动作组比 Arc 默认 sm 再紧一档，保留英文 Watch/Record 的空间。
 const ROW_ACTION_GROUP_STYLE = {
   "--fbg-h": "28px",
   "--fbg-pad": "2px",
@@ -195,8 +197,6 @@ const ROW_ACTION_GROUP_STYLE = {
   "--fbg-radius": "6px",
 } as CSSProperties;
 const ROW_H = 76;
-const THUMB_W = 120;
-const THUMB_H = 68;
 
 /**
  * 录制有效时长只读后端快照里的已写入媒体时长：断流/等待期间后端冻结，前端不再按墙钟推算。
@@ -543,20 +543,14 @@ function Avatar({ room, size: px }: { room: RoomView["room"]; size: number }) {
 
 function Thumb({
   room,
-  w,
-  h,
   recording,
   lastAt,
   locale,
-  fluid,
 }: {
   room: RoomView["room"];
-  w: number;
-  h: number;
   recording: boolean;
   lastAt: number | null;
   locale: string;
-  fluid?: boolean;
 }) {
   const [failedUrls, setFailedUrls] = useState<string[]>([]);
   const candidates = [room.coverUrl, room.avatarUrl].filter(
@@ -565,10 +559,7 @@ function Thumb({
   const src = candidates[0] ?? null;
   const footer = room.isLive ? compactNumber(room.online ?? 0, locale) : lastAt ? recent(lastAt) : "";
   return (
-    <div
-      className={cx("relative shrink-0 overflow-hidden rounded-badge bg-raised", fluid ? "h-full w-full" : "")}
-      style={fluid ? undefined : { width: w, height: h }}
-    >
+    <div className="relative h-full w-full overflow-hidden rounded-badge bg-raised">
       {src ? (
         <StableImage
           platform={room.platform}
@@ -623,7 +614,7 @@ function SortHead({
       type="button"
       onClick={onClick}
       className={cx(
-        "group focus-ring -mx-1 inline-flex items-center gap-1 rounded-ctl px-1 py-0.5 text-left transition-colors hover:text-ink-soft",
+        "group focus-ring -mx-0.5 inline-flex items-center gap-1 rounded-ctl px-0.5 py-0.5 text-left transition-colors hover:text-ink-soft",
         active ? "text-ink" : "",
       )}
     >
@@ -663,8 +654,12 @@ export default function MonitorPage({
 }) {
   const { t, i18n } = useTranslation();
   const locale = i18n.resolvedLanguage === "en-US" ? "en-US" : "zh-CN";
-  // 最小窗口先收窄备注与标签，日期和实测分辨率各保留一整行。
-  const columns = `120px ${STATUS_COLUMNS[locale]} 58px minmax(0,1fr) repeat(2,clamp(64px,12vw - 78px,84px)) 144px 192px 140px`;
+  const timeWidth = locale === "en-US" ? "144px" : "128px";
+  const actionsWidth = locale === "en-US" ? "140px" : "128px";
+  const gridStyle = {
+    gridTemplateColumns: `124px ${STATUS_COLUMNS[locale]} 54px minmax(0,1fr) repeat(2, ${RULE_WIDTH}) 144px ${timeWidth} ${actionsWidth}`,
+    columnGap: COLUMN_GAP,
+  };
 
   const [views, setViews] = useState<RoomView[]>([]);
   // 事件回调里要读当前列表，不能依赖闭包里的旧 views。
@@ -1712,6 +1707,7 @@ export default function MonitorPage({
     const recordBusy = roomBusy === "record" || starting;
     const last = starting ? undefined : lastByRoom.get(room.id);
     const rowTime = roomTimeLabel(room, view.recording, last);
+    const start = dateTimeParts(rowTime?.seconds);
     // 录制中只看当前正式录制快照，绝不回退或混合 room.lastSession*；
     // 停录后使用最近一场汇总（含 lastSessionSpecsMixed）；从未录制时仅展示目标画质。
     const resolvedSpec = resolveRoomMediaSpec(view);
@@ -1753,14 +1749,12 @@ export default function MonitorPage({
         )}
       >
         <div
-          style={{ gridTemplateColumns: columns, minHeight: ROW_H }}
-          className="grid cursor-default items-center gap-x-2 px-5 text-left"
+          style={{ ...gridStyle, minHeight: ROW_H }}
+          className="grid cursor-default items-center px-5 text-left"
         >
-        <div className="relative" style={{ width: THUMB_W, height: THUMB_H }}>
+        <div className="relative aspect-video w-[120px]">
           <Thumb
             room={room}
-            w={THUMB_W}
-            h={THUMB_H}
             recording={isRecording}
             lastAt={last ? last.startedAt : null}
             locale={locale}
@@ -1776,7 +1770,7 @@ export default function MonitorPage({
             </div>
           ) : null}
         </div>
-        <div className="col-span-2 grid items-start gap-x-2" style={{ gridTemplateColumns: STATUS_COLUMNS[locale] }}>
+        <div className="col-span-2 grid items-center" style={{ gridTemplateColumns: STATUS_COLUMNS[locale], columnGap: COLUMN_GAP }}>
           <StatusLabel status={liveStatus(t, view)} />
           <div className="flex min-w-0 flex-col gap-0.5">
             <StatusLabel status={recordStatus} />
@@ -1801,7 +1795,7 @@ export default function MonitorPage({
         <span className="truncate text-body text-ink-soft">{t("platformName." + room.platform)}</span>
         <span className="flex min-w-0 items-center gap-2">
           <Avatar room={room} size={26} />
-          <span className="min-w-0">
+          <span className="min-w-0 flex-1">
             <span
               className="block truncate text-strong font-medium leading-5 text-ink"
               title={room.hostName || pageTitle}
@@ -1809,7 +1803,7 @@ export default function MonitorPage({
               {room.hostName || pageTitle}
             </span>
             <span
-              className="mt-0.5 block truncate text-caption leading-4 text-muted"
+              className="mt-0.5 line-clamp-2 text-balance wrap-anywhere text-caption leading-4 text-muted"
               title={titleMissing ? t("monitor.titleMissing") : room.title}
             >
               {titleMissing ? (
@@ -1859,10 +1853,11 @@ export default function MonitorPage({
             </span>
           ) : null}
         </span>
-        <div className="tnum flex min-w-0 flex-col gap-0.5 text-caption leading-4 text-muted">
+        <div className="tnum flex min-w-0 flex-col gap-0.5 pr-2 text-caption leading-4 text-muted">
+          {start ? <span>{start.date}</span> : null}
           {rowTime ? (
             <div
-              className="flex items-baseline justify-between whitespace-nowrap"
+              className="flex items-baseline justify-between gap-1"
               title={
                 view.recording?.startedAt && rowTime.key === "monitor.timeLiveStart"
                   ? t("monitor.timeRecordingStart") + " " + datetime(view.recording.startedAt)
@@ -1870,11 +1865,11 @@ export default function MonitorPage({
               }
             >
               <span>{t(rowTime.key)}</span>
-              <span className="text-ink-soft">{datetime(rowTime.seconds)}</span>
+              <span className="text-ink-soft">{start?.time ?? "—"}</span>
             </div>
           ) : null}
           {view.recording || last ? (
-            <div className="flex items-baseline justify-between whitespace-nowrap">
+            <div className="flex flex-wrap items-baseline justify-between gap-x-1">
               <span>{t(view.recording ? "monitor.timeRecorded" : "monitor.timeLastDuration")}</span>
               <span className={cx("text-body", isRecording ? STATUS_TEXT[recordStatus.tone] : "text-ink-soft")}>
                 {view.recording ? (
@@ -1888,7 +1883,7 @@ export default function MonitorPage({
           {view.recording?.deadlineMs != null ? (
             <WaitingRemaining deadlineMs={view.recording.deadlineMs} layout="row" />
           ) : null}
-          {!rowTime && !view.recording && !last ? <span className="text-right">—</span> : null}
+          {!rowTime && !view.recording && !last ? <span className="text-faint">—</span> : null}
         </div>
         <span className="relative flex items-center justify-end gap-1.5">
           <FloatingButtonGroup
@@ -2297,9 +2292,6 @@ export default function MonitorPage({
               <div className="aspect-video w-full">
                 <Thumb
                   room={room}
-                  w={368}
-                  h={207}
-                  fluid
                   recording={isRecording}
                   lastAt={last ? last.startedAt : null}
                   locale={locale}
@@ -2976,8 +2968,8 @@ export default function MonitorPage({
         <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-auto">
           {loaded && views.length > 0 ? (
             <div
-              className="sticky top-0 z-10 grid shrink-0 items-center gap-x-2 border-b border-line bg-canvas px-5 py-2.5 text-caption font-medium text-muted"
-              style={{ gridTemplateColumns: columns }}
+              className="sticky top-0 z-10 grid shrink-0 items-center border-b border-line bg-canvas px-5 py-2.5 text-caption font-medium text-muted"
+              style={gridStyle}
             >
               <span />
               <SortHead
@@ -2994,8 +2986,8 @@ export default function MonitorPage({
               />
               <span>{t("monitor.colPlatform")}</span>
               <span>{t("monitor.colHost")}</span>
-              <span>{t("monitor.colNote")}</span>
-              <span>{t("monitor.colTags")}</span>
+              <span className="pl-0.5">{t("monitor.colNote")}</span>
+              <span className="pl-0.5">{t("monitor.colTags")}</span>
               <span>{t("monitor.colQuality")}</span>
               <span>{t("monitor.colDuration")}</span>
               <span className="text-right">{t("monitor.colActions")}</span>

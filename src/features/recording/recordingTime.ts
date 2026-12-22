@@ -19,12 +19,17 @@ export function recordedClock(ms: number): string {
   return Number.isFinite(ms) ? clock(Math.round(ms / 1000)) : "—";
 }
 
-export function datetime(seconds: number | null | undefined): string {
-  if (!seconds) return "—";
+export function dateTimeParts(seconds: number | null | undefined) {
+  if (!seconds) return null;
   const date = new Date(seconds * 1000);
-  if (!Number.isFinite(date.getTime())) return "—";
-  return [
-    [date.getFullYear(), pad(date.getMonth() + 1), pad(date.getDate())].join("-"),
-    [pad(date.getHours()), pad(date.getMinutes()), pad(date.getSeconds())].join(":"),
-  ].join(" ");
+  if (!Number.isFinite(date.getTime())) return null;
+  return {
+    date: [date.getFullYear(), pad(date.getMonth() + 1), pad(date.getDate())].join("-"),
+    time: [pad(date.getHours()), pad(date.getMinutes()), pad(date.getSeconds())].join(":"),
+  };
+}
+
+export function datetime(seconds: number | null | undefined): string {
+  const parts = dateTimeParts(seconds);
+  return parts ? parts.date + " " + parts.time : "—";
 }
