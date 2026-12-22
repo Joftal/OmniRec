@@ -688,6 +688,9 @@ pub struct ViewSlotInfo {
     /// 0..3
     pub slot: u8,
     pub room_id: String,
+    /// 本次打开的观看标识，重连、换画质与换线不变。
+    #[serde(default)]
+    pub view_generation: Option<String>,
     /// starting | playing | reconnecting | error
     pub status: String,
     pub url: Option<String>,
@@ -930,6 +933,9 @@ pub struct ReplayChatPage {
 #[ts(export, export_to = "../../../src/lib/bindings/")]
 pub struct DanmakuBatch {
     pub room_id: String,
+    /// 以接收消息时的观看标识为准，避免同房重开接到旧消息。
+    #[serde(default)]
+    pub view_generation: Option<String>,
     pub messages: Vec<DanmakuMessage>,
 }
 

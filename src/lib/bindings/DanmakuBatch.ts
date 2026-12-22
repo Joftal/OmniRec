@@ -4,4 +4,8 @@ import type { DanmakuMessage } from "./DanmakuMessage";
 /**
  * 批量推送：每 200ms 合并一次，避免高频事件把 webview 打满。
  */
-export type DanmakuBatch = { roomId: string, messages: Array<DanmakuMessage>, };
+export type DanmakuBatch = { roomId: string,
+/**
+ * 以接收消息时的观看标识为准，避免同房重开接到旧消息。
+ */
+viewGeneration: string | null, messages: Array<DanmakuMessage>, };

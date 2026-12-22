@@ -12,14 +12,14 @@ import { RecordingReportNotice } from "../recording/RecordingReportNotice";
 import { useRecordingReports } from "../recording/useRecordingReports";
 import { layerHandlesKey } from "../../lib/keyboard";
 import { activateFocusTrap } from "../../lib/focusTrap";
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { MessageSquareText } from "lucide-react";
 import { createWorkspaceFullscreen } from "../watch/workspaceFullscreen";
 import ReplayDanmakuList, { type ReplayChatHandle } from "./ReplayDanmakuList";
-import { replayTarget } from "./replayChat";
+import { currentReplayWindow, replayTarget, type ReplayWindow } from "./replayChat";
 import Player, { type PlayerStats, type ReplayControls } from "../watch/Player";
 import DanmakuCanvas from "../watch/DanmakuCanvas";
 import WindowControls from "../../components/WindowControls";
@@ -66,7 +66,6 @@ import {
   sessionExportDanmaku,
   sessionRemux,
   sessionsMerge,
-  type DanmakuMessage,
   type MediaFile,
   type MediaItem,
   type Playback,
@@ -716,17 +715,13 @@ export default function RoomRecordingsPage({
   const [volume, setVolume] = useState(loadVolume);
   const [playbackRate, setPlaybackRate] = useState(1);
   // 录像弹幕轨：从 JSONL 读进内存，由播放位置驱动，不订阅直播流。
-  const [danmakuTrack, setDanmakuTrack] = useState<DanmakuMessage[] | null>(null);
-  const [danmakuWindow, setDanmakuWindow] = useState<{
-    sessionId: string;
-    from: number;
-    to: number;
-  } | null>(null);
+  const trackSource = playing?.item.danmakuPath
+    ? JSON.stringify([playing.playbackId, playing.item.id, playing.item.danmakuPath]) : null;
+  const [loadedWindow, setLoadedWindow] = useState<ReplayWindow | null>(null);
   const danmakuSeqRef = useRef(0);
   const danmakuLoadingRef = useRef(false);
   const [danmakuLoading, setDanmakuLoading] = useState(false);
   const [danmakuOn, setDanmakuOn] = useState(true);
-  const [trackFailed, setTrackFailed] = useState(false);
   const chatOpen = chatEnabled && !infoOpen;
   const showOverlay = chatOpen ? overlayWithChat : danmakuOn;
   const setChat = (open: boolean) => {
@@ -736,6 +731,8 @@ export default function RoomRecordingsPage({
     catch { /* 隐私浏览环境下仅本次记忆。 */ }
   };
   const [playPosition, setPlayPosition] = useState(0);
+  const danmakuWindow = currentReplayWindow(loadedWindow, trackSource, playPosition);
+  const danmakuTrack = danmakuWindow?.messages ?? null;
   /** 播放器 onPlay/onPause 回传，回放暂停时冻结 Canvas 动画。 */
   const [videoPlaying, setVideoPlaying] = useState(false);
   const videoPlayingRef = useRef(false);
@@ -833,13 +830,17 @@ export default function RoomRecordingsPage({
   }, [invalidateAutoNext]);
 
   const handlePlayPositionChange = useCallback((positionMs: number) => {
+    const current = playingRef.current;
+    if (!current || !replayPlaybackSourceMatches({
+      playbackId: current.playbackId, url: current.playback.url,
+    }, playingSourceKey)) return;
     setPlayPosition(positionMs);
     // 拖回 0 秒即视为从头重看，收起跳过提示；保留提示从 0 秒起播，
     // 不能因开头的进度回传被清掉，只在显式跳回开头或切段时收起。
     if (positionMs <= 1) {
       setPlaying((prev) => (prev?.skipNotice ? { ...prev, skipNotice: null } : prev));
     }
-  }, []);
+  }, [playingSourceKey]);
 
   // 只接受当前媒体源（片段/版本/滑窗流）的统计；旧 Player 的迟到回调按源标识丢弃。
   const handlePlaybackStats = useCallback((sourceKey: string, next: PlayerStats | null) => {
@@ -997,75 +998,57 @@ export default function RoomRecordingsPage({
     playing?.item.sourceDeleted,
   ]);
 
-  const loadDanmakuWindow = useCallback((item: MediaItem, positionMs: number) => {
-    if (danmakuLoadingRef.current) return;
+  const loadDanmakuWindow = useCallback((positionMs: number) => {
+    if (!trackSource || !playingItemId || danmakuLoadingRef.current) return;
     const seq = ++danmakuSeqRef.current;
-    // 播放器上报的是毫秒浮点数；IPC 的 fromMs/toMs 是 i64，
-    // 直接传小数会被 Tauri 拒绝，窗口就永远停在加载中。
+    // 播放器上报的是毫秒浮点数；IPC 的 fromMs/toMs 是 i64。
     const position = Math.round(positionMs);
     const from = Math.max(0, position - DANMAKU_WINDOW_MS);
     const to = position + DANMAKU_WINDOW_MS;
     danmakuLoadingRef.current = true;
-    setTrackFailed(false);
     setDanmakuLoading(true);
-    void mediaDanmaku(item.id, from, to)
+    void mediaDanmaku(playingItemId, from, to)
       .then((messages) => {
         if (seq !== danmakuSeqRef.current) return;
-        setDanmakuTrack(messages);
-        setDanmakuWindow({ sessionId: item.id, from, to });
+        setLoadedWindow({ source: trackSource, from, to, messages, failed: false });
       })
       .catch(() => {
-        if (seq === danmakuSeqRef.current) {
-          setTrackFailed(true);
-          setDanmakuTrack([]);
-          // 失败也要推进窗口，否则同一段位置会让每个播放事件都重试一次。
-          setDanmakuWindow({ sessionId: item.id, from, to });
-        }
+        // 失败也推进窗口，否则同一位置会让每个播放事件都重试。
+        if (seq !== danmakuSeqRef.current) return;
+        setLoadedWindow({ source: trackSource, from, to, messages: [], failed: true });
       })
       .finally(() => {
-        if (seq === danmakuSeqRef.current) {
-          danmakuLoadingRef.current = false;
-          setDanmakuLoading(false);
-        }
+        if (seq !== danmakuSeqRef.current) return;
+        danmakuLoadingRef.current = false;
+        setDanmakuLoading(false);
       });
-  }, []);
+  }, [playingItemId, trackSource]);
 
-  useEffect(() => {
-    const item = playing?.item;
-    const position =
-      (playing?.playback.startMs ?? 0) + (playing?.playback.offsetMs ?? 0);
-    danmakuSeqRef.current += 1;
-    danmakuLoadingRef.current = false;
+  // 先对齐播放时钟。仅轨道路径变化时仍从当前播放位置读取。
+  useLayoutEffect(() => {
+    const position = (playing?.playback.startMs ?? 0) + (playing?.playback.offsetMs ?? 0);
+    playPositionRef.current = position;
     setPlayPosition(position);
-    setTrackFailed(false);
-    setDanmakuTrack(null);
-    setDanmakuWindow(null);
-    if (!item?.danmakuPath) {
-      setDanmakuLoading(false);
-      return;
-    }
-    loadDanmakuWindow(item, position);
-  }, [playing?.item.id, playing?.item.danmakuPath, loadDanmakuWindow]);
+  }, [playing?.playbackId, playing?.playback.startMs, playing?.playback.offsetMs]);
 
+  useLayoutEffect(() => {
+    setLoadedWindow(null);
+    setDanmakuLoading(false);
+    loadDanmakuWindow(playPositionRef.current);
+    return () => {
+      ++danmakuSeqRef.current;
+      danmakuLoadingRef.current = false;
+    };
+  }, [loadDanmakuWindow]);
+
+  // 判定是否需要重新读取时也要看已越界的窗口，否则远距离跳转后无法恢复。
   useEffect(() => {
-    if (playing) {
-      setPlayPosition(playing.playback.startMs + playing.playback.offsetMs);
-    }
-  }, [playing?.playback.startMs, playing?.playback.offsetMs]);
-
-
-  // 接近当前窗口的边缘才换窗口；注意 from=0 时不能再用 from+margin
-  // 判断，否则开场前 30 秒每一帧都会重载同一段。
-  useEffect(() => {
-    const item = playing?.item;
-    if (!item?.danmakuPath || !danmakuWindow || danmakuLoading) return;
-    if (danmakuWindow.sessionId !== item.id) return;
+    if (!loadedWindow || loadedWindow.source !== trackSource || danmakuLoading) return;
     const needsEarlier =
-      danmakuWindow.from > 0 && playPosition < danmakuWindow.from + DANMAKU_MARGIN_MS;
-    const needsLater = playPosition > danmakuWindow.to - DANMAKU_MARGIN_MS;
-    if (!needsEarlier && !needsLater) return;
-    loadDanmakuWindow(item, playPosition);
-  }, [playPosition, playing?.item.id, playing?.item.danmakuPath, danmakuWindow, danmakuLoading, loadDanmakuWindow]);
+      loadedWindow.from > 0 && playPosition < loadedWindow.from + DANMAKU_MARGIN_MS;
+    const needsLater = playPosition > loadedWindow.to - DANMAKU_MARGIN_MS;
+    if (needsEarlier || needsLater) loadDanmakuWindow(playPosition);
+  }, [playPosition, trackSource, loadedWindow, danmakuLoading, loadDanmakuWindow]);
 
   // 搜索防抖：每敲一个字都查一次库没必要。
   useEffect(() => {
@@ -2200,6 +2183,12 @@ export default function RoomRecordingsPage({
     }
   };
 
+  const focusChatOnOpen = useRef(false);
+  useLayoutEffect(() => {
+    if (chatOpen && focusChatOnOpen.current) chatHandle.current?.focus();
+    focusChatOnOpen.current = false;
+  }, [chatOpen, playingGroupId]);
+
   // 先处理子浮层和搜索，再退出全屏、回放剧院、房间页。
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -2208,7 +2197,8 @@ export default function RoomRecordingsPage({
       if (playingRef.current && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f") {
         event.preventDefault();
         setChat(true);
-        requestAnimationFrame(() => chatHandle.current?.focus());
+        if (chatOpen) chatHandle.current?.focus();
+        else focusChatOnOpen.current = true;
         return;
       }
       if (playingRef.current && event.key === "F11" && workspace.current) {
@@ -3345,12 +3335,13 @@ export default function RoomRecordingsPage({
                     playing={videoPlaying}
                     position={playPosition}
                     revision={chatRevision}
-                    track={danmakuWindow?.sessionId === playing.item.id &&
-                      playPosition >= danmakuWindow.from && playPosition <= danmakuWindow.to ? danmakuTrack : null}
-                    from={danmakuWindow?.sessionId === playing.item.id ? danmakuWindow.from : 0}
-                    failed={trackFailed && danmakuWindow?.sessionId === playing.item.id}
+                    trackSource={trackSource}
+                    switching={playBusy !== null}
+                    track={danmakuTrack}
+                    from={danmakuWindow?.from ?? 0}
+                    failed={!!danmakuWindow?.failed && !danmakuLoading}
                     hasTrack={!!playing.item.danmakuPath}
-                    retry={() => loadDanmakuWindow(playing.item, playPosition)}
+                    retry={() => loadDanmakuWindow(playPosition)}
                     jump={(id, ms) => void jumpToChat(id, ms)}
                     close={() => { setChat(false); chatTrigger.current?.focus(); }}
                   />

@@ -11,6 +11,10 @@ export type ViewSlotInfo = {
  */
 slot: number, roomId: string,
 /**
+ * 本次打开的观看标识，重连、换画质与换线不变。
+ */
+viewGeneration: string | null,
+/**
  * starting | playing | reconnecting | error
  */
 status: string, url: string | null,

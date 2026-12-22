@@ -198,3 +198,35 @@ test("watch starts compact and restores an explicit opt-out independently of the
   assert.equal(old.compact, false);
   assert.equal(old.danmakuList, false);
 });
+
+test("A → B → A and same-room reentry discard the old batch even through the new listener", async () => {
+  const sessions = [["A", "1"], ["B", "2"], ["A", "3"], ["A", "4"]];
+  let stops = 0;
+  const deliveries = [];
+  for (const [roomId, generation] of sessions) {
+    const feed = createLiveDanmaku(roomId, generation);
+    feed.setHistoryEnabled(true);
+    const overlay = [];
+    const off = feed.subscribe(messages => overlay.push(...messages));
+    const disconnect = feed.connect(async handler => {
+      deliveries.push(handler);
+      return () => { stops++; };
+    });
+    await Promise.resolve();
+    for (const send of deliveries) {
+      for (const [room, viewGeneration] of [...sessions, [roomId, null], [roomId, undefined], ["other", generation]]) {
+        send({ roomId: room, viewGeneration, messages: [chat(room + viewGeneration)] });
+      }
+    }
+    assert.deepEqual(feed.getSnapshot().map(row => row.message.content), [roomId + generation]);
+    assert.deepEqual(overlay.map(row => row.content), [roomId + generation]);
+    disconnect();
+    disconnect();
+    deliveries.at(-1)({ roomId, viewGeneration: generation, messages: [chat("after close")] });
+    assert.equal(overlay.length, 1);
+    off();
+    feed.setHistoryEnabled(false);
+    assert.equal(feed.getSnapshot().length, 0);
+  }
+  assert.equal(stops, sessions.length);
+});

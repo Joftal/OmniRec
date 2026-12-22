@@ -7596,6 +7596,7 @@ mod tests {
         assert_eq!(old.actual_qn, 10_000);
         assert_eq!(old.error_code, None);
         assert_eq!(old.waiting_reason, None);
+        assert_eq!(old.view_generation, None);
         assert_eq!(old.source_generation, None);
         assert_eq!(old.actual_label, None);
         assert_eq!(old.target_label, None);
@@ -7616,6 +7617,7 @@ mod tests {
             "preferredLine": null,
             "error": null,
             "retryAt": null,
+            "viewGeneration": "42",
             "sourceGeneration": "gen-7",
             "actualLabel": "1080P 高码率（高帧率）",
             "targetLabel": "2K 原画（高帧率）",
@@ -7625,6 +7627,7 @@ mod tests {
             "actualFormat": "flv"
         }))
         .expect("新 ViewSlotInfo 字段应可反序列化");
+        assert_eq!(fresh.view_generation.as_deref(), Some("42"));
         assert_eq!(fresh.source_generation.as_deref(), Some("gen-7"));
         assert_eq!(
             fresh.actual_label.as_deref(),
@@ -7637,6 +7640,7 @@ mod tests {
         assert_eq!(fresh.actual_format.as_deref(), Some("flv"));
 
         let serialized = serde_json::to_value(&fresh).unwrap();
+        assert_eq!(serialized["viewGeneration"], "42");
         assert_eq!(serialized["sourceGeneration"], "gen-7");
         assert_eq!(serialized["actualLabel"], "1080P 高码率（高帧率）");
         assert_eq!(serialized["targetLabel"], "2K 原画（高帧率）");
@@ -8425,10 +8429,21 @@ pub async fn media_danmaku(
     Ok(messages)
 }
 
+#[tauri::command]
+pub fn media_begin_danmaku_search() -> u64 {
+    crate::replay_index::search::new_request()
+}
+
+#[tauri::command]
+pub fn media_end_danmaku_search(request: u64) {
+    crate::replay_index::search::close(request);
+}
+
 /// 只检索库内可回放的时间轨。分组不受媒体库筛选和分页影响。
 #[tauri::command]
 pub async fn media_search_danmaku(
     state: State<'_, AppState>,
+    request: u64,
     group_id: String,
     session_id: Option<String>,
     query: String,
@@ -8436,16 +8451,26 @@ pub async fn media_search_danmaku(
     limit: usize,
 ) -> Result<omnirec_ipc::ReplayChatPage, AppError> {
     let db = state.db.clone();
-    let request = crate::replay_index::search::new_request();
     tokio::task::spawn_blocking(move || {
+        let cancelled = || omnirec_ipc::ReplayChatPage {
+            hits: vec![],
+            total: 0,
+            failed_clips: 0,
+        };
+        if !crate::replay_index::search::active(request) {
+            return Ok(cancelled());
+        }
         let clips = db.media_group_items(&group_id)?;
         let tracks = clips
             .into_iter()
             .filter(|clip| session_id.as_ref().is_none_or(|id| *id == clip.id))
             .filter_map(crate::replay_index::search::Track::from_clip)
             .collect::<Vec<_>>();
-        crate::replay_index::search::page(&tracks, &query, offset, limit, request)
-            .map_err(|err| AppError::Internal(err.to_string()))
+        match crate::replay_index::search::page(&tracks, &query, offset, limit, request) {
+            Ok(result) => Ok(result),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => Ok(cancelled()),
+            Err(err) => Err(AppError::Internal(err.to_string())),
+        }
     })
     .await
     .map_err(|err| AppError::Internal(err.to_string()))?

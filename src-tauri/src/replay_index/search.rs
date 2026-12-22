@@ -51,11 +51,33 @@ static LAST: Mutex<(String, Vec<Arc<Cached>>)> = Mutex::new((String::new(), Vec:
 static REQUEST: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn new_request() -> u64 {
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    *last = Default::default();
     REQUEST.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+pub(crate) fn close(request: u64) {
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    // 旧组件迟到的清理不能中止新组件的查询。
+    if REQUEST
+        .compare_exchange(
+            request,
+            request.wrapping_add(1),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        )
+        .is_ok()
+    {
+        *last = Default::default();
+    }
+}
+
+pub(crate) fn active(request: u64) -> bool {
+    request != 0 && REQUEST.load(Ordering::Relaxed) == request
+}
+
 fn check(request: u64) -> io::Result<()> {
-    if REQUEST.load(Ordering::Relaxed) != request {
+    if !active(request) {
         return Err(io::Error::from(io::ErrorKind::Interrupted));
     }
     Ok(())
@@ -264,7 +286,15 @@ invalid
         let p = page(&tracks, "绕后", 0, 1000, current).unwrap();
         assert_eq!((p.total, p.hits.len()), (122, 100));
         assert_eq!(page(&tracks, "  ", 0, 10, current).unwrap().total, 0);
-        new_request();
+        let newer = new_request();
+        close(current);
+        assert!(active(newer));
+        assert_eq!(page(&tracks, "绕后", 0, 3, newer).unwrap().total, 122);
+        assert!(!LAST.lock().unwrap().1.is_empty());
+        close(newer);
+        assert!(!active(newer));
+        assert!(LAST.lock().unwrap().1.is_empty());
+        assert!(LAST.lock().unwrap().0.is_empty());
         assert_eq!(
             page(&tracks, "adc", 0, 2, current).unwrap_err().kind(),
             io::ErrorKind::Interrupted

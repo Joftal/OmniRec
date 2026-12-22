@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
-  FOLLOW_LIMIT, REPLAY_PAGE, matchPieces, replayCursor, replayPageOffset,
+  FOLLOW_LIMIT, REPLAY_PAGE, createReplaySearch, currentReplayWindow, matchPieces, replayCursor, replayPageOffset,
   replayTarget, replayTime, searchStep,
 } from "../src/features/media/replayChat.ts";
 
@@ -91,7 +91,8 @@ test("定位未完成就查看更早弹幕时，迟到的 seeked 不会重建列
   assert.match(page, /onManualSeek=\{followReplayChat\}/);
   assert.match(page, /onSeeked=\{\(\) => setSeekRevision/);
   assert.match(page, /<ReplayDanmakuList\b[^]*?revision=\{chatRevision\}/);
-  assert.match(list, /<Timeline key=\{props.sessionId \+ ":" \+ props.revision\}/);
+  assert.match(list, /const timelineKey = JSON.stringify\(\[props.sessionId, props.trackSource, props.revision\]\)/);
+  assert.match(list, /<Timeline key=\{timelineKey\}/);
   assert.match(player, /if \(target !== null\) onManualSeek\?\.\(\)/);
   assert.match(player, /const seekBy = [^]*?onManualSeek\?\.\(\)/);
   assert.doesNotMatch(player.slice(player.indexOf("onSeeked={(event)")), /onManualSeek/);
@@ -99,8 +100,9 @@ test("定位未完成就查看更早弹幕时，迟到的 seeked 不会重建列
 
 test("输入后立即按回车等待本次结果，清空、切换范围或隐藏侧栏不沿用待跳转项", () => {
   const list = readFileSync(new URL("../src/features/media/ReplayDanmakuList.tsx", import.meta.url), "utf8");
-  assert.match(list, /setPending\(direction === 1 \? "first" : "last"\)/);
-  assert.match(list, /if \(!visible\) \{\s*setPending\(null\)/);
+  assert.match(list, /pending.current = direction === 1 \? "first" : "last"/);
+  assert.match(list, /pending.current = null;\s*\}, \[timelineKey, visible, switching\]\)/);
+  assert.match(list, /if \(target === null \|\| !visible \|\| !page\) return/);
   assert.match(list, /<Results key=\{JSON.stringify\(\[props.groupId, scopeId, word\]\)/);
   assert.match(list, /if \(e.nativeEvent.isComposing \|\| composing.current \|\| e.keyCode === 229\) return/);
 });
@@ -123,4 +125,59 @@ test("跨段跳转期间关闭、改点别段或拖回当前画面，旧任务�
   assert.match(page, /retainCurrentPlayback\(\+\+playSeqRef.current\)/);
   assert.match(page, /if \(desiredPlayRef.current\?\.id === playing.item.id\) void seekTo/);
   assert.doesNotMatch(page, /desiredPlayRef.current = prevDesired/);
+});
+
+test("回放窗口只向本次播放、当前轨道和覆盖时间内的列表与画面提供数据", () => {
+  const source = JSON.stringify(["first", "A", "trackA"]);
+  const loaded = { source, from: 300, to: 120300, messages: [{ offsetMs: 350 }], failed: false };
+  for (const time of [300, 350.9, 120300]) assert.equal(currentReplayWindow(loaded, source, time), loaded);
+  for (const time of [299.9, 120301, NaN]) assert.equal(currentReplayWindow(loaded, source, time), null);
+  for (const key of [null, ...[
+    ["first", "B", "trackB"], ["first", "A", "trackC"], ["reopened", "A", "trackA"],
+  ].map(parts => JSON.stringify(parts))]) {
+    assert.equal(currentReplayWindow(loaded, key, 350), null);
+    assert.equal(currentReplayWindow({ ...loaded, failed: true }, key, 350), null);
+  }
+  assert.equal(currentReplayWindow(null, source, 350), null);
+});
+
+test("翻页复用本次查询，关闭后迟到的申请只释放自身，重复关闭无副作用", async () => {
+  let start;
+  const closed = [];
+  const search = createReplaySearch(() => new Promise(resolve => { start = resolve; }), async id => { closed.push(id); });
+  const first = search.acquire();
+  const finishFirst = start;
+  assert.equal(search.acquire(), first);
+  search.dispose();
+  search.dispose();
+  const second = search.acquire();
+  start(2);
+  finishFirst(1);
+  await Promise.all([first, second]);
+  assert.deepEqual(closed, [1]);
+  assert.equal(search.acquire(), second);
+  search.dispose();
+  search.dispose();
+  await Promise.resolve();
+  assert.deepEqual(closed, [1, 2]);
+});
+
+test("旧搜索申请失败不能清空新句柄，当前申请失败后允许重试", async () => {
+  let fail;
+  let count = 0;
+  const search = createReplaySearch(() => {
+    count += 1;
+    return count === 3 ? Promise.resolve(3) : new Promise((_, reject) => { fail = reject; });
+  }, async () => {});
+  const first = search.acquire();
+  const rejectOld = fail;
+  search.dispose();
+  const next = search.acquire();
+  rejectOld(new Error("old"));
+  await assert.rejects(first, /old/);
+  assert.equal(search.acquire(), next);
+  fail(new Error("current"));
+  await assert.rejects(next, /current/);
+  assert.equal(await search.acquire(), 3);
+  search.dispose();
 });

@@ -6,7 +6,7 @@ import {
   exitDocumentFullscreen,
   resolveFullscreenEscapeAction,
 } from "../../lib/fullscreenCompat";
-import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { createPortal } from "react-dom";
 import { Check, MessageSquareText } from "lucide-react";
@@ -1190,7 +1190,7 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
                 }
                 return (
                   <SlotCell
-                    key={session.roomId}
+                    key={JSON.stringify([session.roomId, session.viewGeneration])}
                     session={session}
                     room={view?.room}
                     titleMissing={view ? isLiveTitleMissing(view) : false}
@@ -1704,10 +1704,13 @@ function SlotCell({
   const [overlayWithList, setOverlayWithList] = useState(false);
   const showOverlay = showList ? overlayWithList : overlayEnabled;
   const danmaku = showList || showOverlay;
-  const live = useMemo(() => createLiveDanmaku(session.roomId), [session.roomId]);
+  const live = useMemo(() => createLiveDanmaku(session.roomId, session.viewGeneration), [session.roomId, session.viewGeneration]);
   const keepHistory = count === 1 && danmaku;
-  useEffect(() => live.setHistoryEnabled(keepHistory), [live, keepHistory]);
-  useEffect(() => {
+  useLayoutEffect(() => {
+    live.setHistoryEnabled(keepHistory);
+    return () => live.setHistoryEnabled(false);
+  }, [live, keepHistory]);
+  useLayoutEffect(() => {
     if (danmaku) return live.connect(onDanmakuBatch);
   }, [live, danmaku]);
   const danmakuConnection = useDanmakuConnection(session.roomId, danmaku);

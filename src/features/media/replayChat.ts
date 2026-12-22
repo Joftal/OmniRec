@@ -3,6 +3,41 @@ import type { DanmakuMessage } from "../../lib/bindings/DanmakuMessage";
 export const REPLAY_PAGE = 100;
 export const FOLLOW_LIMIT = 200;
 
+export type ReplayWindow = {
+  source: string;
+  from: number;
+  to: number;
+  messages: DanmakuMessage[];
+  failed: boolean;
+};
+
+// 切段、切版本或轨道路径变化后，首次渲染就隔离旧窗口，不能等异步读取结束才换掉。
+export function currentReplayWindow(window: ReplayWindow | null, source: string | null, position: number) {
+  return window && window.source === source && position >= window.from && position <= window.to
+    ? window : null;
+}
+
+// 一次搜索从第一次实际取页到清空或卸载。翻页复用句柄，异步申请晚到也要释放。
+export function createReplaySearch(begin: () => Promise<number>, end: (request: number) => Promise<void>) {
+  let pending: Promise<number> | undefined;
+  return {
+    acquire() {
+      if (pending) return pending;
+      const request = begin().catch((error) => {
+        if (pending === request) pending = undefined;
+        throw error;
+      });
+      pending = request;
+      return request;
+    },
+    dispose() {
+      const previous = pending;
+      pending = undefined;
+      void previous?.then(end).catch(() => undefined);
+    },
+  };
+}
+
 export function replayTime(ms: number) {
   const seconds = Math.max(0, Math.round(ms / 1000));
   const hours = Math.floor(seconds / 3600);

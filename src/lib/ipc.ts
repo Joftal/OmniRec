@@ -612,7 +612,7 @@ export function onViewChanged(handler: (slots: ViewSlotInfo[]) => void): Promise
 
 // ---- M3 弹幕 ----
 
-// 后端每 200ms 合并一批，前端按 roomId 分发给对应格子的画布和列表。
+// 后端每 200ms 合并一批，画布与列表只接收当前房间、本次打开的消息。
 export const EVENT_DANMAKU_BATCH = "danmaku://batch";
 
 export function onDanmakuBatch(handler: (batch: DanmakuBatch) => void): Promise<UnlistenFn> {
@@ -813,14 +813,23 @@ export async function mediaDanmaku(
   return invoke<DanmakuMessage[]>("media_danmaku", { sessionId, fromMs, toMs });
 }
 
+export function mediaBeginDanmakuSearch() {
+  return invoke<number>("media_begin_danmaku_search");
+}
+
+export function mediaEndDanmakuSearch(request: number) {
+  return invoke<void>("media_end_danmaku_search", { request });
+}
+
 export function mediaSearchDanmaku(
+  request: number,
   groupId: string,
   sessionId: string | null,
   query: string,
   offset: number,
   limit: number,
 ): Promise<ReplayChatPage> {
-  return invoke<ReplayChatPage>("media_search_danmaku", { groupId, sessionId, query, offset, limit });
+  return invoke<ReplayChatPage>("media_search_danmaku", { request, groupId, sessionId, query, offset, limit });
 }
 
 /**

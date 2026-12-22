@@ -135,6 +135,7 @@ fn scene_stamp(room_id: &str, started_at: Option<i64>) -> SceneStamp {
 }
 
 struct SlotState {
+    view_generation: u64,
     status: String,
     session_id: Option<String>,
     dir: Option<PathBuf>,
@@ -198,7 +199,10 @@ struct SlotState {
 
 impl SlotState {
     fn new(qn: u32) -> Self {
+        // 一次打开一个标识，不能沿用换源时会变化的 source_generation。
+        static NEXT_VIEW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
+            view_generation: NEXT_VIEW.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             status: "starting".into(),
             session_id: None,
             dir: None,
@@ -308,6 +312,7 @@ impl SlotState {
         ViewSlotInfo {
             slot,
             room_id: room_id.to_string(),
+            view_generation: Some(self.view_generation.to_string()),
             status: self.status.clone(),
             url: self.url.clone(),
             requested_qn: self.requested_qn,
@@ -995,7 +1000,8 @@ impl ViewManager {
         };
 
         // 先占住弹幕引用再起管道：这样弹幕能覆盖到第一帧，而不是等 ffmpeg 就绪。
-        self.danmaku.retain(room);
+        let generation = handle.lock().view_generation;
+        self.danmaku.retain(room, Some(generation));
         self.emit(app);
         tracing::info!(room_id = %room.id, room = %room.host_name, slot, "打开观看");
         self.restart_supervisor(app, broker, slot, handle.clone(), room.clone());
@@ -1065,7 +1071,8 @@ impl ViewManager {
             .lock()
             .expect("观看槽位被污染")
             .insert(slot, handle.clone());
-        self.danmaku.retain(room);
+        let generation = handle.lock().view_generation;
+        self.danmaku.retain(room, Some(generation));
         self.emit(app);
         tracing::info!(room_id = %room.id, room = %room.host_name, slot, "替换观看槽位");
         self.restart_supervisor(app, broker, slot, handle.clone(), room.clone());
@@ -1081,7 +1088,8 @@ impl ViewManager {
     ) -> tokio::sync::oneshot::Receiver<()> {
         tracing::debug!(room_id = %handle.room.id, slot, "摘除观看槽位并排后台收尾");
         self.slots.lock().expect("观看槽位被污染").remove(&slot);
-        self.danmaku.release(&handle.room.id);
+        let generation = handle.lock().view_generation;
+        self.danmaku.release(&handle.room.id, Some(generation));
         {
             let mut state = handle.lock();
             state.closed = true;
@@ -1315,7 +1323,8 @@ impl ViewManager {
         }
         tracing::info!(count = handles.len(), "离开观看页，收尾全部槽位");
         for handle in &handles {
-            self.danmaku.release(&handle.room.id);
+            let generation = handle.lock().view_generation;
+            self.danmaku.release(&handle.room.id, Some(generation));
             let mut state = handle.lock();
             state.closed = true;
             state.generation += 1;
@@ -1342,7 +1351,8 @@ impl ViewManager {
         }
 
         for handle in &handles {
-            self.danmaku.release(&handle.room.id);
+            let generation = handle.lock().view_generation;
+            self.danmaku.release(&handle.room.id, Some(generation));
             let mut state = handle.lock();
             state.closed = true;
             state.generation += 1;
@@ -3574,6 +3584,17 @@ mod tests {
         assert!(state.publish_failure(1, MAX_RETRIES + 1, "current"));
         assert!(!state.alive);
         assert!(state.claim_supervisor());
+    }
+
+    #[test]
+    fn view_generation_follows_the_slot_not_its_media_source() {
+        let mut state = SlotState::new(0);
+        let first = state.info(0, "a").view_generation.unwrap();
+        state.source_generation = Some("source".into());
+        state.generation += 1;
+        state.clear_source_result();
+        assert_eq!(state.info(0, "a").view_generation.as_ref(), Some(&first));
+        assert_ne!(SlotState::new(0).info(0, "a").view_generation, Some(first));
     }
 
     #[test]

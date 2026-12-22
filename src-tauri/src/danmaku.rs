@@ -30,7 +30,7 @@ use crate::platform::http;
 use crate::proxy::websocket::{OpenError as WsOpenError, TlsMode};
 use crate::proxy::{Blocked, Purpose, Route, Target};
 
-/// 实时弹幕事件名：前端按 roomId 分发给对应格子。
+/// 实时弹幕事件名：前端按房间和本次打开的观看标识分发。
 pub const EVENT_DANMAKU_BATCH: &str = "danmaku://batch";
 /// 弹幕连接状态失效事件：状态变化时广播快照，前端收到后调用
 /// `danmaku_connection_status` 刷新单房状态。
@@ -89,6 +89,8 @@ pub struct DanmakuHub {
 struct RoomConn {
     room: RoomRecord,
     refs: AtomicUsize,
+    /// 0 表示仅录制，没有观看者。同一房间最多有一个观看槽位。
+    view_generation: AtomicU64,
     closed: AtomicBool,
     writers: Mutex<Vec<Arc<RecordWriter>>>,
     dropped: AtomicU32,
@@ -169,6 +171,7 @@ impl RoomConn {
         Self {
             room,
             refs: AtomicUsize::new(0),
+            view_generation: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             writers: Mutex::new(Vec::new()),
             dropped: AtomicU32::new(0),
@@ -360,13 +363,13 @@ impl DanmakuHub {
     }
 
     /// 增加一个消费者（录制或观看）；第一个消费者负责拉起连接。
-    pub fn retain(&self, room: &RoomRecord) {
+    pub fn retain(&self, room: &RoomRecord, view_generation: Option<u64>) {
         if !supports(room) {
             return;
         }
         let (conn, created) = {
             let mut rooms = self.rooms.lock().expect("弹幕房间表被污染");
-            if let Some(conn) = rooms.get(&room.id) {
+            let (conn, created) = if let Some(conn) = rooms.get(&room.id) {
                 conn.refs.fetch_add(1, Ordering::SeqCst);
                 (conn.clone(), false)
             } else {
@@ -374,7 +377,11 @@ impl DanmakuHub {
                 conn.refs.store(1, Ordering::SeqCst);
                 rooms.insert(room.id.clone(), conn.clone());
                 (conn, true)
+            };
+            if let Some(generation) = view_generation {
+                conn.view_generation.store(generation, Ordering::SeqCst);
             }
+            (conn, created)
         };
         self.emit_status(&conn);
         if created {
@@ -395,12 +402,21 @@ impl DanmakuHub {
     }
 
     /// 释放一个消费者；归零时让连接任务自行退出。
-    pub fn release(&self, room_id: &str) {
+    pub fn release(&self, room_id: &str, view_generation: Option<u64>) {
         let (held, removed) = {
             let mut rooms = self.rooms.lock().expect("弹幕房间表被污染");
             let Some(conn) = rooms.get(room_id) else {
                 return;
             };
+            if let Some(generation) = view_generation {
+                if conn
+                    .view_generation
+                    .compare_exchange(generation, 0, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    return;
+                }
+            }
             let previous = conn.refs.fetch_sub(1, Ordering::SeqCst);
             if previous <= 1 {
                 conn.closed.store(true, Ordering::SeqCst);
@@ -430,7 +446,7 @@ impl DanmakuHub {
         if !supports(room) {
             return None;
         }
-        self.retain(room);
+        self.retain(room, None);
         let writer = match RecordWriter::new(path, rules) {
             Ok(writer) => writer,
             Err(err) => {
@@ -441,7 +457,7 @@ impl DanmakuHub {
                     "弹幕文件创建失败，本场不记录弹幕"
                 );
                 // retain 已经加过引用，创建失败必须释放，否则这个房间的 WS 永远不关。
-                self.release(&room.id);
+                self.release(&room.id, None);
                 return None;
             }
         };
@@ -454,7 +470,7 @@ impl DanmakuHub {
                 if count == 0 {
                     let _ = std::fs::remove_file(&finished_path);
                 }
-                self.release(&room.id);
+                self.release(&room.id, None);
                 return None;
             };
             {
@@ -1808,14 +1824,47 @@ fn drop_chat_user(platform: &str, message: &mut DanmakuMessage) {
     }
 }
 
+/// 消息到达时绑定观看者。录制可在离开观看后继续，不向新打开的同房间投递旧批次。
+#[derive(Default)]
+struct LiveBatch {
+    generation: u64,
+    messages: Vec<DanmakuMessage>,
+}
+
+impl LiveBatch {
+    fn take_current(&mut self, conn: &RoomConn) -> Option<DanmakuBatch> {
+        if self.messages.is_empty() {
+            return None;
+        }
+        if conn.closed.load(Ordering::SeqCst)
+            || self.generation != conn.view_generation.load(Ordering::SeqCst)
+        {
+            self.messages.clear();
+            return None;
+        }
+        Some(DanmakuBatch {
+            room_id: conn.room.id.clone(),
+            view_generation: Some(self.generation.to_string()),
+            messages: std::mem::take(&mut self.messages),
+        })
+    }
+}
+
 /// 单房间限速 + 打时间戳 + 写盘 + 攒批。
 fn accept(
     conn: &RoomConn,
     window_start: &mut Instant,
     count: &mut u32,
-    batch: &mut Vec<DanmakuMessage>,
+    batch: &mut LiveBatch,
     mut message: DanmakuMessage,
 ) {
+    let generation = conn.view_generation.load(Ordering::SeqCst);
+    if batch.generation != generation {
+        batch.messages.clear();
+        batch.generation = generation;
+        *count = 0;
+        *window_start = Instant::now();
+    }
     if window_start.elapsed() >= Duration::from_secs(1) {
         *window_start = Instant::now();
         *count = 0;
@@ -1825,25 +1874,24 @@ fn accept(
     // 录制落盘先于限流：爆发房间也要留下完整弹幕文件。
     // 不去重：平台重复下发的帧也原样保留，先保证事件完整。
     conn.fan_out(&message);
+    if generation == 0 {
+        return;
+    }
     if *count >= MAX_PER_SECOND {
         conn.dropped.fetch_add(1, Ordering::Relaxed);
         return;
     }
     *count += 1;
-    batch.push(message);
+    batch.messages.push(message);
 }
 
-fn flush(app: &AppHandle, conn: &RoomConn, batch: &mut Vec<DanmakuMessage>) {
+fn flush(app: &AppHandle, conn: &RoomConn, batch: &mut LiveBatch) {
     // 即使这一批没有新消息，也把上一条残留在 BufWriter 里的行落盘。
     conn.flush_writers();
-    if batch.is_empty() {
+    let Some(payload) = batch.take_current(conn) else {
         return;
-    }
-    conn.note_batch(batch.len());
-    let payload = DanmakuBatch {
-        room_id: conn.room.id.clone(),
-        messages: std::mem::take(batch),
     };
+    conn.note_batch(payload.messages.len());
     let _ = app.emit(EVENT_DANMAKU_BATCH, payload);
 }
 
@@ -2104,7 +2152,7 @@ async fn run_once(
     backoff: &mut Duration,
     state: &mut BiliSessionState,
 ) -> Result<(), DanmakuError> {
-    let mut batch: Vec<DanmakuMessage> = Vec::new();
+    let mut batch = LiveBatch::default();
     let result = run_once_inner(app, conn, ws, session, backoff, &mut batch, state).await;
     // 任何退出路径（认证失败、服务端关闭、假死、主动 release）都先把
     // 最后一批已经解析出来的消息发给前端，避免 UI 丢掉最后 200ms 的弹幕。
@@ -2118,7 +2166,7 @@ async fn run_once_inner(
     ws: &mut WsStream,
     session: &DanmuSession,
     backoff: &mut Duration,
-    batch: &mut Vec<DanmakuMessage>,
+    batch: &mut LiveBatch,
     state: &mut BiliSessionState,
 ) -> Result<(), DanmakuError> {
     send_packet(ws, 7, &auth_body(session))
@@ -3323,6 +3371,38 @@ mod tests {
     }
 
     #[test]
+    fn rejoining_a_recorded_room_never_delivers_previous_view_messages() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = RoomConn::new(test_room());
+        let writer = RecordWriter::new(&dir.join("track.jsonl"), RecordRules::default()).unwrap();
+        conn.writers.lock().unwrap().push(writer.clone());
+        let mut batch = LiveBatch::default();
+        let mut window = Instant::now();
+        let mut count = 0;
+        let mut send = |generation: u64, content: &str, batch: &mut LiveBatch| {
+            conn.view_generation.store(generation, Ordering::SeqCst);
+            let mut message = record_message("chat");
+            message.content = content.into();
+            accept(&conn, &mut window, &mut count, batch, message);
+        };
+        send(1, "first", &mut batch);
+        conn.view_generation.store(0, Ordering::SeqCst);
+        assert!(batch.take_current(&conn).is_none());
+        send(0, "record only", &mut batch);
+        assert!(batch.take_current(&conn).is_none());
+        send(2, "previous", &mut batch);
+        send(3, "current", &mut batch);
+        let payload = batch.take_current(&conn).unwrap();
+        assert_eq!(payload.view_generation.as_deref(), Some("3"));
+        assert_eq!(payload.messages.len(), 1);
+        assert_eq!(payload.messages[0].content, "current");
+        assert!(batch.take_current(&conn).is_none());
+        assert_eq!(writer.finish().1, 4);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn fan_out_keeps_same_text_and_shares_rid_rx_without_leaking_to_ipc() {
         let dir = std::env::temp_dir().join(format!("omnirec-danmaku-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
@@ -3340,20 +3420,21 @@ mod tests {
         }
         let mut window = Instant::now();
         let mut count = 0;
-        let mut batch = Vec::new();
+        conn.view_generation.store(1, Ordering::SeqCst);
+        let mut batch = LiveBatch::default();
         for user in ["甲", "乙"] {
             let mut chat = record_message("chat");
             chat.content = "666".into();
             chat.user = Some(user.into());
             accept(&conn, &mut window, &mut count, &mut batch, chat);
         }
-        assert_eq!(batch.len(), 2, "同时同文消息必须全部保留");
-        assert!(batch.iter().all(|message| message.user.is_none()));
-        let ipc = serde_json::to_string(&DanmakuBatch {
-            room_id: conn.room.id.clone(),
-            messages: batch,
-        })
-        .expect("ipc json");
+        let payload = batch.take_current(&conn).unwrap();
+        assert_eq!(payload.messages.len(), 2, "同时同文消息必须全部保留");
+        assert!(payload
+            .messages
+            .iter()
+            .all(|message| message.user.is_none()));
+        let ipc = serde_json::to_string(&payload).expect("ipc json");
         assert!(
             !ipc.contains("rid") && !ipc.contains("rx"),
             "观看 IPC 不携带接收标识: {ipc}"
@@ -4257,7 +4338,7 @@ async fn run_douyu_room(app: AppHandle, conn: Arc<RoomConn>) {
             authed,
             "斗鱼弹幕连接建立"
         );
-        let mut batch: Vec<DanmakuMessage> = Vec::new();
+        let mut batch = LiveBatch::default();
         let result = douyu_run_ws(&app, &conn, &mut ws, room_id, &mut backoff, &mut batch).await;
         flush(&app, &conn, &mut batch);
         drop(_lease);
@@ -4293,7 +4374,7 @@ async fn douyu_run_ws(
     ws: &mut WsStream,
     room_id: i64,
     backoff: &mut Duration,
-    batch: &mut Vec<DanmakuMessage>,
+    batch: &mut LiveBatch,
 ) -> Result<(), DanmakuError> {
     {
         tokio::time::timeout(
@@ -5039,7 +5120,7 @@ async fn run_huya_room(app: AppHandle, conn: Arc<RoomConn>) {
             _lease,
         } = established;
         mark_connected(&app, &conn);
-        let mut batch: Vec<DanmakuMessage> = Vec::new();
+        let mut batch = LiveBatch::default();
         let result = huya_run_ws(&app, &conn, &mut ws, &ids, &mut batch, &mut backoff).await;
         // 无论正常退出还是断线重连，先冲刷最后一批，避免丢失断连前 200ms 内的弹幕。
         flush(&app, &conn, &mut batch);
@@ -5079,7 +5160,7 @@ async fn huya_run_ws(
     conn: &Arc<RoomConn>,
     ws: &mut WsStream,
     ids: &HuyaIds,
-    batch: &mut Vec<DanmakuMessage>,
+    batch: &mut LiveBatch,
     backoff: &mut Duration,
 ) -> Result<(), DanmakuError> {
     let cookie = crate::credential::cookie_for_url("https://www.huya.com/")
@@ -6050,7 +6131,7 @@ async fn run_douyin_room(app: AppHandle, conn: Arc<RoomConn>) {
         mark_connected(&app, &conn);
         backoff = Duration::from_secs(3);
         // 与斗鱼同理：任何退出路径都先冲刷最后一批，重连不能吞掉刚收到的弹幕。
-        let mut batch: Vec<DanmakuMessage> = Vec::new();
+        let mut batch = LiveBatch::default();
         let result = douyin_session(&app, &conn, &mut stream, &mut batch).await;
         flush(&app, &conn, &mut batch);
         drop(_lease);
@@ -6117,7 +6198,7 @@ async fn douyin_session(
     app: &AppHandle,
     conn: &RoomConn,
     stream: &mut crate::douyin_ws::Stream,
-    batch: &mut Vec<DanmakuMessage>,
+    batch: &mut LiveBatch,
 ) -> Result<(), DanmakuError> {
     let mut window = Instant::now();
     let mut count = 0u32;

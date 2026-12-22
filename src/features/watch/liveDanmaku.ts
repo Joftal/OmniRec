@@ -18,7 +18,7 @@ export function atLatest({ scrollHeight, scrollTop, clientHeight }: Pick<HTMLEle
  * 生命周期跟随房间。画布只接收增量，列表读取最近的快照。
  * 切显示方式、换画质都不重订阅，也不把旧消息重新喷到画面上。
  */
-export function createLiveDanmaku(roomId: string) {
+export function createLiveDanmaku(roomId: string, viewGeneration: string | null = null) {
   const listeners = new Set<Receive>();
   let history: readonly DanmakuRow[] = [];
   let sequence = 0;
@@ -41,6 +41,7 @@ export function createLiveDanmaku(roomId: string) {
       let off: (() => void) | undefined;
       void listen((batch) => {
         if (closed || batch.roomId !== roomId || !batch.messages.length) return;
+        if ((batch.viewGeneration ?? null) !== viewGeneration) return;
         const { messages } = batch;
         if (remember) {
           // offsetMs 是连接内的相对时间，列表显示本机收到这一批的时间。
@@ -56,6 +57,7 @@ export function createLiveDanmaku(roomId: string) {
         else off = unlisten;
       }).catch(() => undefined);
       return () => {
+        if (closed) return;
         closed = true;
         off?.();
       };

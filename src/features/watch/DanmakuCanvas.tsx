@@ -1541,6 +1541,7 @@ export default function DanmakuCanvas({
       redrawRef.current = null;
       onPrefsChangeRef.current = null;
       cancelAnimationFrame(raf);
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
       observer.disconnect();
       dprQuery?.removeEventListener?.("change", onDprChange);
       off?.();

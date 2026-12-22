@@ -6,10 +6,10 @@ import { useTranslation } from "react-i18next";
 import { ScrollArea } from "../../components/arc/scroll-area/scroll-area";
 import { cx } from "../../components/ui/Controls";
 import type { ReplayChatPage } from "../../lib/bindings/ReplayChatPage";
-import { mediaDanmaku, mediaSearchDanmaku, type DanmakuMessage } from "../../lib/ipc";
+import { mediaBeginDanmakuSearch, mediaDanmaku, mediaEndDanmakuSearch, mediaSearchDanmaku, type DanmakuMessage } from "../../lib/ipc";
 import { DanmakuBody } from "../watch/DanmakuList";
 import { atLatest, createReadingAnchor } from "../watch/liveDanmaku";
-import { FOLLOW_LIMIT, matchPieces, REPLAY_PAGE, replayCursor, replayPageOffset, replayTime, searchStep } from "./replayChat";
+import { createReplaySearch, FOLLOW_LIMIT, matchPieces, REPLAY_PAGE, replayCursor, replayPageOffset, replayTime, searchStep } from "./replayChat";
 
 type Jump = (id: string, offsetMs: number) => void;
 export type ReplayChatHandle = { focus: () => void; clear: () => boolean };
@@ -21,6 +21,8 @@ type Props = {
   position: number;
   playing: boolean;
   revision: number;
+  trackSource: string | null;
+  switching: boolean;
   track: DanmakuMessage[] | null;
   hasTrack: boolean;
   from: number;
@@ -101,6 +103,7 @@ function Timeline({ track, from, position, hasTrack, sessionId, clipIndex, faile
   const content = useRef<HTMLOListElement>(null);
   const [anchor] = useState(createReadingAnchor);
   const request = useRef(0);
+  useLayoutEffect(() => () => { ++request.current; }, []);
   const page = history ?? { messages, end, from };
   const start = Math.max(0, page.end - FOLLOW_LIMIT);
   const rows = useMemo(() => page.messages.slice(start, page.end), [page.messages, start, page.end]);
@@ -155,7 +158,7 @@ function Timeline({ track, from, position, hasTrack, sessionId, clipIndex, faile
     observer.observe(node);
     observer.observe(list);
     return () => observer.disconnect();
-  }, [history, anchor, rows, visible]);
+  }, [history, anchor, rows, visible, hasTrack, failed]);
 
   if (!hasTrack) return <div className={empty}>{t("media.chat.noTrack")}</div>;
   if (failed && !history) return (
@@ -214,36 +217,45 @@ function Timeline({ track, from, position, hasTrack, sessionId, clipIndex, faile
 }
 
 type SearchHandle = { step: (direction: -1 | 1) => void };
-function Results({ groupId, sessionId, word, jump, ref, scope, visible }: {
+function Results({ groupId, sessionId, word, jump, ref, scope, visible, timelineKey, switching }: {
   groupId: string;
   sessionId: string | null;
   word: string;
   jump: Jump;
   ref: Ref<SearchHandle>;
   scope: React.ReactNode;
+  timelineKey: string;
+  switching: boolean;
   visible: boolean;
 }) {
   const { t } = useTranslation();
   const [page, setPage] = useState<ReplayChatPage | null>(null);
+  const [search] = useState(() => createReplaySearch(mediaBeginDanmakuSearch, mediaEndDanmakuSearch));
+  useLayoutEffect(() => () => search.dispose(), [search]);
   const [error, setError] = useState(false);
   const [offset, setOffset] = useState(0);
   const [attempt, setAttempt] = useState(0);
   const [index, setIndex] = useState(-1);
-  // Enter 可能早于防抖结束。只保留当前查询的定位意图，切换范围或清空时一起丢弃。
-  const [pending, setPending] = useState<number | "first" | "last" | null>(null);
+  // 同场换段保留查询和选中行，但先前按下的 Enter 不能在新片段上执行。
+  const pending = useRef<number | "first" | "last" | null>(null);
+  useLayoutEffect(() => {
+    pending.current = null;
+  }, [timelineKey, visible, switching]);
   const viewport = useRef<HTMLDivElement>(null);
   const total = page?.total ?? 0;
   const changePage = useCallback((next: number, target: number | null = null) => {
     setPage(null);
-    setPending(target);
+    pending.current = target;
     setOffset(next);
     setIndex(-1);
   }, []);
-  useEffect(() => {
+  useLayoutEffect(() => {
     let cancelled = false;
     const timer = window.setTimeout(() => {
-      void mediaSearchDanmaku(groupId, sessionId, word, offset, REPLAY_PAGE)
-        .then((result) => {
+      void search.acquire()
+        .then(async (request) => {
+          if (cancelled) return;
+          const result = await mediaSearchDanmaku(request, groupId, sessionId, word, offset, REPLAY_PAGE);
           if (cancelled) return;
           if (offset > 0 && result.total <= offset) {
             changePage(replayPageOffset(result.total - 1));
@@ -253,14 +265,14 @@ function Results({ groupId, sessionId, word, jump, ref, scope, visible }: {
         })
         .catch(() => {
           if (!cancelled) {
-            setPending(null);
+            pending.current = null;
             setError(true);
           }
         });
     }, !offset && !attempt ? 200 : 0);
     return () => { cancelled = true; window.clearTimeout(timer); };
     // 查询词和范围由父级的 key 隔离，翻页时只请求目标页。
-  }, [word, groupId, sessionId, offset, attempt, changePage]);
+  }, [word, groupId, sessionId, offset, attempt, changePage, search]);
 
   const select = useCallback((target: number) => {
     const hit = page?.hits[target - offset];
@@ -269,8 +281,8 @@ function Results({ groupId, sessionId, word, jump, ref, scope, visible }: {
     jump(hit.sessionId, hit.message.offsetMs);
   }, [jump, page, offset]);
   const step = (direction: -1 | 1) => {
-    if (!page && !error && pending === null) {
-      setPending(direction === 1 ? "first" : "last");
+    if (!page && !error && pending.current === null) {
+      pending.current = direction === 1 ? "first" : "last";
       return;
     }
     const next = searchStep(index, direction, total, offset);
@@ -280,18 +292,14 @@ function Results({ groupId, sessionId, word, jump, ref, scope, visible }: {
   };
   useImperativeHandle(ref, () => ({ step }));
   useEffect(() => {
-    if (pending === null) return;
-    if (!visible) {
-      setPending(null);
-      return;
-    }
-    if (!page) return;
-    setPending(null);
-    const next = typeof pending === "number" ? pending : searchStep(-1, pending === "first" ? 1 : -1, total, offset);
+    const target = pending.current;
+    if (target === null || !visible || !page) return;
+    pending.current = null;
+    const next = typeof target === "number" ? target : searchStep(-1, target === "first" ? 1 : -1, total, offset);
     if (next === null || next < 0 || next >= total) return;
     if (replayPageOffset(next) !== offset) changePage(replayPageOffset(next), next);
     else select(next);
-  }, [page, pending, visible, total, offset, changePage, select]);
+  }, [page, visible, total, offset, changePage, select]);
   useLayoutEffect(() => {
     if (!visible || index < 0) return;
     viewport.current?.querySelector('[aria-current="true"]')?.scrollIntoView({ block: "nearest" });
@@ -363,6 +371,7 @@ export default function ReplayDanmakuList({ ref, ...props }: Props & { ref: Ref<
   const [whole, setWhole] = useState(true);
   const composing = useRef(false);
   const scopeId = whole ? null : props.sessionId;
+  const timelineKey = JSON.stringify([props.sessionId, props.trackSource, props.revision]);
   const clear = () => {
     if (composing.current) return true;
     if (!value) return false;
@@ -418,6 +427,7 @@ export default function ReplayDanmakuList({ ref, ...props }: Props & { ref: Ref<
       </div>
       {word ? (
         <Results key={JSON.stringify([props.groupId, scopeId, word])} ref={results} word={word}
+          timelineKey={timelineKey} switching={props.switching}
           groupId={props.groupId} sessionId={scopeId} jump={jump} visible={props.visible}
           scope={([true, false] as const).map((all) => (
             <button type="button" key={String(all)} aria-pressed={whole === all} onClick={() => setWhole(all)}
@@ -427,7 +437,7 @@ export default function ReplayDanmakuList({ ref, ...props }: Props & { ref: Ref<
           ))}
         />
       ) : (
-        <Timeline key={props.sessionId + ":" + props.revision} {...props} jump={jump}/>
+        <Timeline key={timelineKey} {...props} jump={jump}/>
       )}
     </aside>
   );
