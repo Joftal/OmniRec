@@ -7,7 +7,7 @@ import { ScrollArea } from "../../components/arc/scroll-area/scroll-area";
 import { cx } from "../../components/ui/Controls";
 import type { ReplayChatPage } from "../../lib/bindings/ReplayChatPage";
 import { mediaBeginDanmakuSearch, mediaDanmaku, mediaEndDanmakuSearch, mediaSearchDanmaku, type DanmakuMessage } from "../../lib/ipc";
-import { DanmakuBody } from "../watch/DanmakuList";
+import { DanmakuListMessage } from "../watch/DanmakuList";
 import { atLatest, createReadingAnchor } from "../watch/liveDanmaku";
 import { createReplaySearch, FOLLOW_LIMIT, matchPieces, REPLAY_PAGE, replayCursor, replayPageOffset, replayTime, searchStep } from "./replayChat";
 
@@ -54,10 +54,7 @@ const ReplayRow = memo(function ReplayRow({ message, clipIndex, selected, word, 
         tabIndex={0}
         title={t("media.chat.jump", { n: clipIndex + 1, time })}
         aria-current={selected || undefined}
-        className={cx(
-          "focus-ring flex cursor-pointer select-text items-baseline gap-2.5 rounded-ctl px-2 py-1.5 leading-5 [-webkit-user-select:text]",
-          selected ? "bg-accent/15" : message.kind === "super_chat" ? "bg-accent/5 hover:bg-accent/10" : "hover:bg-white/[0.06]",
-        )}
+        className="focus-ring cursor-pointer select-text rounded-ctl [-webkit-user-select:text]"
         onPointerDown={(e) => { start.current = [e.clientX, e.clientY]; }}
         onClick={(e) => {
           const point = start.current;
@@ -75,15 +72,20 @@ const ReplayRow = memo(function ReplayRow({ message, clipIndex, selected, word, 
           if (!e.repeat) activate(index);
         }}
       >
-        <time className={cx("shrink-0 text-meta tabular-nums", selected ? "text-accent-text" : "text-white/50")}>{time}</time>
-        <span className="min-w-0 flex-1 whitespace-pre-wrap text-strong text-white/90 [overflow-wrap:anywhere]">
-          <DanmakuBody
-            message={message}
-            renderText={word ? (text) => matchPieces(text, word).map((piece, i) =>
-              i % 2 ? <mark className="rounded-sm bg-accent/15 font-medium text-accent-text" key={i}>{piece}</mark> : piece
-            ) : undefined}
-          />
-        </span>
+        <DanmakuListMessage
+          message={message}
+          time={time}
+          replay
+          selected={selected}
+          renderText={word ? (text, start, length = text.length) => {
+            const parts = matchPieces(text, word, typeof start === "number"
+              ? { content: message.content, start, length } : start);
+            return parts.map((piece, i) => i % 2
+              ? <mark key={i} className={cx("rounded-sm", message.kind === "chat"
+                ? "bg-accent/15 font-medium text-accent-text" : "bg-accent/30 text-inherit")}>{piece}</mark>
+              : piece);
+          } : undefined}
+        />
       </div>
     </li>
   );
@@ -384,11 +386,17 @@ export default function ReplayDanmakuList({ ref, ...props }: Props & { ref: Ref<
     focus() { input.current?.focus(); input.current?.select(); },
     clear,
   }));
+  // 详情只借用侧栏。保留查询词和范围，卸载消息、观察器和检索句柄，返回时按当前片段重新取数。
+  useLayoutEffect(() => {
+    if (!props.visible && composing.current) {
+      composing.current = false;
+      setValue(word);
+    }
+  }, [props.visible, word]);
+  if (!props.visible) return null;
   return (
-    <aside data-theme="dark" id="replay-chat" aria-label={t("media.chat.title")} className={cx(
-      "w-[clamp(280px,26vw,344px)] shrink-0 flex-col overflow-hidden border-l border-white/10 bg-player-chrome",
-      props.visible ? "flex" : "hidden",
-    )}>
+    <aside data-theme="dark" id="replay-chat" aria-label={t("media.chat.title")}
+      className="flex w-[clamp(280px,26vw,344px)] shrink-0 flex-col overflow-hidden border-l border-white/10 bg-player-chrome">
       <header className="flex shrink-0 items-center gap-2 py-2 pl-4 pr-2">
         <MessageSquareText size={16} className="text-accent-text"/>
         <h2 className="flex-1 whitespace-nowrap text-strong font-medium">{t("media.chat.title")}</h2>

@@ -58,10 +58,34 @@ export function replayCursor(messages: readonly DanmakuMessage[], positionMs: nu
   return left;
 }
 
-export function matchPieces(text: string, word: string) {
+// 同一条录像原文可拆成动词、礼物名、数量等多个显示片段。跨片段查询先匹配
+// 原文，再取与当前片段相交的部分。变更了写法的金额、数量按整体标亮。
+export function matchPieces(text: string, word: string, source?: "sc" | { content: string; start: number; length: number }) {
   if (!word) return [text];
+  if (source === "sc") return word.toLowerCase() === "sc" ? ["", text, ""] : [text];
   const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return text.split(new RegExp("(" + escaped + ")", "giu"));
+  const pattern = new RegExp("(" + escaped + ")", "giu");
+  if (!source) return text.split(pattern);
+  const { content, start, length } = source;
+  const end = start + length;
+  const transformed = text !== content.slice(start, end);
+  // 只对改写后的卡片金额整体高亮。正文也可能以 ¥ 开头。
+  if (transformed && start === 0 && text.startsWith("¥") && text.includes(word.replaceAll("￥", "¥"))) {
+    return ["", text, ""];
+  }
+  if (!length) return [text];
+  const pieces: string[] = [];
+  let cursor = start;
+  for (const match of content.matchAll(pattern)) {
+    if (match.index >= end) break;
+    const left = Math.max(start, match.index);
+    const right = Math.min(end, match.index + match[0].length);
+    if (left >= right) continue;
+    if (transformed) return ["", text, ""];
+    pieces.push(content.slice(cursor, left), content.slice(left, right));
+    cursor = right;
+  }
+  return pieces.length ? [...pieces, content.slice(cursor, end)] : [text];
 }
 
 export function searchStep(index: number, direction: -1 | 1, total: number, offset = 0) {

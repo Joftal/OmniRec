@@ -3,6 +3,9 @@ import { ArrowDown, Crown, Gift, MessageSquareText, PanelRightClose, Star } from
 import { useTranslation } from "react-i18next";
 import { ScrollArea } from "../../components/arc/scroll-area/scroll-area";
 import { cx } from "../../components/ui/Controls";
+import { listGift, listSuperChat } from "./danmakuListText";
+import "./danmaku-list.css";
+import type { DanmakuMessage } from "../../lib/bindings/DanmakuMessage";
 import type { DanmakuEmote } from "../../lib/bindings/DanmakuEmote";
 import { usePlatformImage } from "../../lib/platformImage";
 import { emoteFallbackText, segmentsOf } from "./danmakuSegments";
@@ -26,55 +29,103 @@ function Emote({ emote }: { emote: DanmakuEmote }) {
   );
 }
 
-export function DanmakuBody({ message, renderText, tone = "text-accent-text" }: {
-  message: DanmakuRow["message"];
-  renderText?: (text: string) => ReactNode;
-  tone?: string;
+type RenderText = (text: string, start?: number | "sc", length?: number) => ReactNode;
+
+function body(message: DanmakuMessage, renderText: RenderText) {
+  return segmentsOf(message).map((segment, i) => segment.kind === "emote"
+    ? <Emote key={i} emote={segment.emote} />
+    : <Fragment key={i}>{renderText(segment.text)}</Fragment>);
+}
+
+const plainText: RenderText = (text) => text;
+
+// 直播、回放时间线和搜索命中共用一份消息。选择、定位和键盘交互留在回放行上。
+export function DanmakuListMessage({ message, time, replay = false, selected = false, renderText = plainText }: {
+  message: DanmakuMessage;
+  time: string;
+  replay?: boolean;
+  selected?: boolean;
+  renderText?: RenderText;
 }) {
   const { t } = useTranslation();
-  const special = message.kind === "gift"
-    ? { Icon: Gift, label: t("settings.danmakuGift") }
-    : message.kind === "guard"
-      ? { Icon: Crown, label: t("settings.danmakuGuard") }
-      : message.kind === "super_chat"
-        ? { Icon: Star, label: t("settings.danmakuSuperChat") }
-        : null;
-  const segments = segmentsOf(message);
+  const timestamp = (
+    <time className={cx("shrink-0 text-meta tabular-nums",
+      selected ? "text-accent-text" : replay ? "text-white/50" : "text-muted")}
+      title={replay ? undefined : t("watch.danmakuList.received")}>
+      {time}
+    </time>
+  );
+  const guard = message.kind === "guard";
+  const gift = guard || message.kind === "gift";
+  const user = gift || message.kind === "super_chat" ? message.user?.trim() || t("watch.giftAnonymous") : "";
+  // 特殊消息的昵称独立排版，拆分表情时不再让 segmentsOf 添加昵称前缀。
+  const specialText = (content: string, start?: number) => message.emotes.length
+    ? body({ ...message, user: null, content }, renderText)
+    : renderText(content, start);
+  const textColor = replay ? "text-white/90" : "text-ink";
+  if (message.kind === "super_chat") {
+    const { amount, tier, body: content, prefixLength, bodyStart } = listSuperChat(message);
+    const label = t("settings.danmakuSuperChat");
+    return (
+      <div className={cx("dm-sc rounded-ctl text-strong", textColor)} data-tier={tier}>
+        <div className={cx("dm-sc-meta flex items-baseline gap-x-2 gap-y-0.5 leading-5",
+          Array.from(user).length > 8 && "dm-sc-long")}>
+          <div className="dm-sc-details flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+            {timestamp}
+            <span className="dm-sc-tag inline-flex shrink-0 items-center gap-1 text-caption font-bold" title={label}>
+              <Star size={12} fill="currentColor" strokeWidth={1.6} aria-hidden />
+              <span className="sr-only">{label}</span><span aria-hidden>{renderText("SC", "sc")}</span>
+            </span>
+            <bdi className="dm-sc-user min-w-0 font-semibold [overflow-wrap:anywhere]">{renderText(user)}</bdi>
+          </div>
+          {amount !== null && (
+            <strong className="dm-sc-amount ml-auto shrink-0 whitespace-nowrap font-bold tabular-nums">
+              {renderText(`¥${amount}`, 0, prefixLength)}
+            </strong>
+          )}
+        </div>
+        {(content || message.emotes.length > 0) && (
+          <div className="dm-sc-body whitespace-pre-wrap [overflow-wrap:anywhere]">{specialText(content, bodyStart)}</div>
+        )}
+      </div>
+    );
+  }
+
+  const Icon = guard ? Crown : Gift;
+  const parts = gift ? listGift(message.content) : null;
   return (
-    <>
-      {special && (
-        <span className={cx("mr-1.5 inline-flex items-center gap-1 align-middle text-caption font-medium", tone)}>
-          <special.Icon size={13} aria-hidden />
-          {special.label}
-        </span>
-      )}
-      {segments.map((segment, i) => {
-        if (segment.kind === "emote") return <Emote key={i} emote={segment.emote} />;
-        const text = renderText ? renderText(segment.text) : segment.text;
-        return special && message.user && i === 0
-          ? <bdi key={i} className={cx("font-medium", tone)}>{text}</bdi>
-          : <Fragment key={i}>{text}</Fragment>;
-      })}
-    </>
+    <div className={cx("flex items-baseline gap-2.5 rounded-ctl px-2 py-1.5 leading-5",
+      selected ? "bg-accent/15" : replay ? "hover:bg-white/[0.06]" : "hover:bg-raised",
+      gift && (guard ? "dm-guard" : "dm-gift"))}>
+      {timestamp}
+      <span className={cx("min-w-0 flex-1 whitespace-pre-wrap text-strong [overflow-wrap:anywhere]", textColor)}>
+        {gift ? (
+          <>
+            <Icon className="dm-gift-icon" size={15} strokeWidth={2.1} role="img"
+              aria-label={t(guard ? "settings.danmakuGuard" : "settings.danmakuGift")} />
+            <bdi className="font-medium">{renderText(user)}</bdi>
+            {parts ? (
+              <>
+                <span className={cx("mx-1 whitespace-nowrap text-body", replay ? "text-white/60" : "text-muted")}>
+                  {renderText(t(guard ? "watch.danmakuList.opened" : "watch.danmakuList.sent"), 0, parts.verbLength)}
+                </span>
+                <span className="dm-gift-bundle inline-flex max-w-full items-baseline gap-1">
+                  <strong className="min-w-0 font-semibold">{specialText(parts.name, parts.nameStart)}</strong>
+                  <b className="shrink-0 whitespace-nowrap text-body font-semibold tabular-nums" dir="ltr">
+                    {renderText(`× ${parts.count}`, parts.countStart, parts.countLength)}
+                  </b>
+                </span>
+              </>
+            ) : <span className="dm-gift-bundle ml-1">{specialText(message.content)}</span>}
+          </>
+        ) : body(message, renderText)}
+      </span>
+    </div>
   );
 }
 
 const MessageRow = memo(function MessageRow({ row }: { row: DanmakuRow }) {
-  const { t } = useTranslation();
-  const { message, time } = row;
-  return (
-    <li className={cx(
-      "flex items-baseline gap-2.5 rounded-ctl px-2 py-1.5 leading-5",
-      message.kind === "super_chat" ? "bg-accent-soft" : "hover:bg-raised",
-    )}>
-      <time className="shrink-0 text-meta tabular-nums text-muted" title={t("watch.danmakuList.received")}>
-        {time}
-      </time>
-      <span className="min-w-0 flex-1 whitespace-pre-wrap text-strong text-ink [overflow-wrap:anywhere]">
-        <DanmakuBody message={message} />
-      </span>
-    </li>
-  );
+  return <li><DanmakuListMessage message={row.message} time={row.time} /></li>;
 });
 
 type Props = {

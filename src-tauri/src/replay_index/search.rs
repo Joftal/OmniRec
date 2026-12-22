@@ -84,7 +84,25 @@ fn check(request: u64) -> io::Result<()> {
 }
 
 fn matches(message: &omnirec_ipc::DanmakuMessage, needle: &str) -> bool {
+    // 搜索按事件类型排除礼物和开通消息，普通时间线仍保留两者供点击跳转。
+    if matches!(message.kind.as_str(), "gift" | "guard") {
+        return false;
+    }
     let contains = |s: &str| s.to_lowercase().contains(needle);
+    if message.kind == "super_chat" {
+        if needle == "sc" {
+            return true;
+        }
+        if let Some(card) = &message.super_chat {
+            // 录像原文通常是「[100 元] …」，列表展示的是「¥100」。
+            if contains(&card.message)
+                || (card.price > 0
+                    && format!("¥{}", card.price).contains(&needle.replace('￥', "¥")))
+            {
+                return true;
+            }
+        }
+    }
     contains(&message.content)
         || (message.kind != "chat" && message.user.as_deref().is_some_and(contains))
         || message.emotes.iter().any(|e| contains(&e.alt))
@@ -224,6 +242,20 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    fn identical_text_is_filtered_by_event_kind_only() {
+        for (kind, searchable) in [
+            ("chat", true),
+            ("super_chat", true),
+            ("gift", false),
+            ("guard", false),
+        ] {
+            let row = serde_json::json!({"t": 1000, "k": kind, "c": "火箭"});
+            let message = decode(&row, 1000).unwrap();
+            assert_eq!(matches(&message, "火箭"), searchable, "{kind}");
+        }
+    }
+
+    #[test]
     fn searches_only_timed_replay_rows_and_pages_across_tracks() {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir(&dir).unwrap();
@@ -244,7 +276,16 @@ invalid
 {"t":0,"c":"adc1"}
 {"t":0,"c":"aDc2"}
 {"t":220,"u":"Adc","k":"chat","c":"no"}
-{"t":367,"u":"Adc","k":"gift","c":"礼物"}
+{"t":365,"u":"Adc","k":"gift","c":"赠送 辣条 × 3"}
+{"t":366,"u":"乙","k":"gift","c":"Adc x405"}
+{"t":367,"u":"Adc","k":"super_chat","c":"[100 元] 加油","sc":{"price":100,"message":"加油"}}
+{"t":368,"u":"甲","k":"super_chat","c":"没带卡片的留言"}
+{"t":369,"k":"chat","c":"感谢礼物"}
+{"t":370,"u":"Adc","k":"guard","c":"开通了 舰长 × 1"}
+{"t":371,"u":"舰队账号","k":"guard","c":"开通了 提督 × 2"}
+{"t":372,"u":"SC","k":"guard","c":"开通了 总督 × 3"}
+{"t":373,"k":"chat","c":"谢谢舰长上舰"}
+{"t":374,"u":"乙","k":"super_chat","c":"欢迎舰长"}
 "#,
         )
         .unwrap();
@@ -265,14 +306,47 @@ invalid
                 .iter()
                 .map(|h| h.message.content.as_str())
                 .collect::<Vec<_>>(),
-            ["adc1", "aDc2", "礼物"]
+            ["adc1", "aDc2", "[100 元] 加油"]
         );
+        assert_eq!(p.hits[2].message.offset_ms, 367);
         let p = page(&tracks, "adc", 3, 3, current).unwrap();
         assert_eq!(p.hits.len(), 2);
         assert_eq!(p.hits[0].message.offset_ms, 999);
         assert_eq!(p.hits[1].message.offset_ms, 138);
         assert_eq!(p.hits[1].session_id, "session-2");
         assert_eq!(p.hits[1].clip_index, 2);
+        let clip = &tracks[..1];
+        for query in ["辣条", "x405", "赠送", "开通了", "舰队账号", "提督", "总督"] {
+            assert_eq!(page(clip, query, 0, 1, current).unwrap().total, 0);
+        }
+        let captains = page(clip, "舰长", 0, 10, current).unwrap();
+        assert_eq!(captains.total, 2);
+        assert_eq!(captains.hits[0].message.kind, "chat");
+        assert_eq!(captains.hits[1].message.kind, "super_chat");
+        for query in ["¥100", "￥100", "100", "加油", "元"] {
+            let found = page(clip, query, 0, 1, current).unwrap();
+            assert_eq!(found.total, 1);
+            assert_eq!(found.hits[0].message.offset_ms, 367);
+        }
+        let sc = page(clip, "SC", 1, 1, current).unwrap();
+        assert_eq!(sc.total, 3);
+        assert_eq!(sc.hits[0].message.offset_ms, 368);
+        assert_eq!(
+            page(clip, "礼物", 0, 1, current).unwrap().hits[0]
+                .message
+                .kind,
+            "chat"
+        );
+        let timeline = super::super::read(&tracks[0].path, Some(365), Some(366)).unwrap();
+        assert_eq!(timeline.len(), 2);
+        assert!(timeline.iter().all(|row| row.kind == "gift"));
+        assert_eq!(timeline[1].offset_ms, 366);
+        let guards = super::super::read(&tracks[0].path, Some(370), Some(372)).unwrap();
+        assert!(guards.iter().all(|row| row.kind == "guard"));
+        assert_eq!(
+            guards.iter().map(|row| row.offset_ms).collect::<Vec<_>>(),
+            [370, 371, 372]
+        );
         assert_eq!(page(&tracks[..1], "绕后", 0, 2, current).unwrap().total, 1);
         assert!(page(&tracks, "绕后", usize::MAX, 2, current)
             .unwrap()
@@ -280,11 +354,21 @@ invalid
             .is_empty());
         let mut f = File::options().append(true).open(&tracks[0].path).unwrap();
         for n in 0..120 {
+            writeln!(f, r#"{{"t":{n},"k":"gift","c":"绕后 x1"}}"#).unwrap();
+            writeln!(
+                f,
+                r#"{{"t":{n},"k":"guard","u":"绕后","c":"开通了 舰长 × 1"}}"#
+            )
+            .unwrap();
             writeln!(f, r#"{{"t":{n},"c":"绕后"}}"#).unwrap();
         }
         drop(f);
         let p = page(&tracks, "绕后", 0, 1000, current).unwrap();
         assert_eq!((p.total, p.hits.len()), (122, 100));
+        let last = page(&tracks, "绕后", 100, 100, current).unwrap();
+        assert_eq!((last.total, last.hits.len()), (122, 22));
+        assert_eq!(last.hits[0].message.offset_ms, 100);
+        assert_eq!(last.hits[21].session_id, "session-2");
         assert_eq!(page(&tracks, "  ", 0, 10, current).unwrap().total, 0);
         let newer = new_request();
         close(current);

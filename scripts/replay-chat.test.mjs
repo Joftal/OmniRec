@@ -162,6 +162,16 @@ test("翻页复用本次查询，关闭后迟到的申请只释放自身，重�
   assert.deepEqual(closed, [1, 2]);
 });
 
+test("详情借用侧栏时卸载列表与检索，返回同场保留关键词，关闭和换场清除整个状态", () => {
+  const read = name => readFileSync(new URL("../src/features/media/" + name, import.meta.url), "utf8");
+  const page = read("RoomRecordingsPage.tsx");
+  const list = read("ReplayDanmakuList.tsx");
+  assert.match(page, /chatEnabled && \(\s*<ReplayDanmakuList\s+key=\{playingGroupId\}/);
+  assert.match(page, /const chatOpen = chatEnabled && !infoOpen/);
+  assert.match(list, /const \[word, setWord\][^]+?if \(!props.visible\) return null;\s*return \(\s*<aside/);
+  assert.match(list, /useLayoutEffect\(\(\) => \(\) => search.dispose\(\), \[search\]\)/);
+});
+
 test("旧搜索申请失败不能清空新句柄，当前申请失败后允许重试", async () => {
   let fail;
   let count = 0;

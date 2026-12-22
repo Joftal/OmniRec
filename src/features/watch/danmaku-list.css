@@ -1,0 +1,51 @@
+/* 列表与播放器共用 superChatTier 的档位。列表用浅底色，金额和标识保持高对比度。 */
+.dm-sc {
+  --sc-fill: #7585f3;
+  --sc-light: #535cc8;
+  --sc-dark: #b5bbfc;
+  --sc-ink: var(--sc-light);
+  --sc-opacity: 10%;
+  margin-block: 5px;
+  padding: 8px 10px 9px 8px;
+  background-color: color-mix(in srgb, var(--sc-fill) var(--sc-opacity), transparent);
+}
+.dm-sc[data-tier="0.01"] { --sc-fill: #1e88e5; --sc-light: #155da1; --sc-dark: #88c7ff; }
+.dm-sc[data-tier="14"] { --sc-fill: #0bbfd7; --sc-light: #006b80; --sc-dark: #61deee; }
+.dm-sc[data-tier="35"] { --sc-fill: #06be91; --sc-light: #006952; --sc-dark: #5cdeb9; }
+.dm-sc[data-tier="70"] { --sc-fill: #fcaf15; --sc-light: #925600; --sc-dark: #ffd16c; }
+.dm-sc[data-tier="140"] { --sc-fill: #f77621; --sc-light: #b23f06; --sc-dark: #ffa36b; }
+.dm-sc[data-tier="350"] { --sc-fill: #e84a91; --sc-light: #af195b; --sc-dark: #ff90bb; }
+.dm-sc[data-tier="700"] { --sc-fill: #f63a47; --sc-light: #bb2537; --sc-dark: #ff9093; }
+[data-theme="dark"] .dm-sc {
+  --sc-ink: var(--sc-dark);
+  --sc-opacity: 13%;
+}
+
+.dm-sc-meta time { margin-right: 2px; }
+.dm-sc-tag, .dm-sc-amount { color: var(--sc-ink); }
+/* 预留金额宽度，短昵称放不下时整段换行。长昵称使用完整的下一行。 */
+.dm-sc-long { flex-wrap: wrap; }
+.dm-sc-long .dm-sc-details { display: contents; }
+.dm-sc-long .dm-sc-user {
+  order: 1;
+  flex: 1 0 100%;
+  padding-left: 2px;
+}
+.dm-sc-body { padding: 3px 2px 0; line-height: 21px; }
+.dm-sc-long + .dm-sc-body { padding-top: 1px; }
+
+/* 选中和悬停只加深底色，保留金额分档和键盘焦点。 */
+#replay-chat [role="button"]:hover > .dm-sc { --sc-opacity: 21%; }
+#replay-chat [aria-current="true"] > .dm-sc { --sc-opacity: 28%; }
+#replay-chat [aria-current="true"] > .dm-sc time { color: var(--sc-ink); }
+
+.dm-gift { --gift-ink: #b73d67; }
+.dm-guard { --gift-ink: #7451bd; }
+[data-theme="dark"] .dm-gift { --gift-ink: #ff96b1; }
+[data-theme="dark"] .dm-guard { --gift-ink: #c3a5ff; }
+.dm-gift-icon, .dm-gift-bundle { color: var(--gift-ink); }
+.dm-gift-icon {
+  display: inline-block;
+  margin-right: 5px;
+  vertical-align: -2.5px;
+}

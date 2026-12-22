@@ -1467,6 +1467,8 @@
       "close": "收起弹幕列表",
       "showOverlay": "显示画面弹幕",
       "hideOverlay": "隐藏画面弹幕",
+      "sent": "赠送",
+      "opened": "开通了",
       "received": "接收时间",
       "connecting": "正在连接弹幕…",
       "empty": "等待新弹幕",

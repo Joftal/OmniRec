@@ -1467,6 +1467,8 @@
       "close": "Close chat panel",
       "showOverlay": "Show danmaku over video",
       "hideOverlay": "Hide danmaku over video",
+      "sent": "sent",
+      "opened": "purchased",
       "received": "Time received",
       "connecting": "Connecting to chat…",
       "empty": "Waiting for messages",
