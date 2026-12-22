@@ -6,10 +6,10 @@ import {
   exitDocumentFullscreen,
   resolveFullscreenEscapeAction,
 } from "../../lib/fullscreenCompat";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { createPortal } from "react-dom";
-import { Check, MessageSquareText } from "lucide-react";
+import { Check, Captions, MessageSquareText, PanelsTopLeft } from "lucide-react";
 import EmptyArt from "../../components/ui/EmptyArt";
 import InlineEmpty from "../../components/ui/InlineEmpty";
 import { ScrollArea } from "../../components/arc/scroll-area/scroll-area";
@@ -19,6 +19,9 @@ import { DropdownMenu, type DropdownItem } from "../../components/arc/dropdown-m
 import { useNotify } from "../../lib/notify";
 import AddRoomDialog from "../monitor/AddRoomDialog";
 import DanmakuCanvas from "./DanmakuCanvas";
+import { ColumnDock, type ColumnMessages } from "./ColumnDanmaku";
+import { columnLayout, createColumnReader, isColumnLayout, type ChatPlacement, type ColumnSettings, type ReadingPosition } from "./columnChat";
+import { chatLayoutKey, chatLayoutTree, selectSingleListPlacement, singleListCanvasVisible, toggleSingleList, type SingleDanmakuListMode } from "./watchChatMode";
 import DanmakuList from "./DanmakuList";
 import { canShowDanmakuList, createLiveDanmaku } from "./liveDanmaku";
 import { useSecondsLeft } from "../../lib/countdown";
@@ -106,6 +109,8 @@ import { isProxyError } from "../../lib/appNoticeFormat";
 import { usePlatformImage } from "../../lib/platformImage";
 
 const MAX_SLOTS = 4;
+
+const ignoreColumnPlacement = () => {};
 
 /** 远端头像统一经 platformImage 解析；未解析/失败/过期只显示占位，不回填远端地址。 */
 function RemoteAvatar({
@@ -235,7 +240,12 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
   const notify = useNotify();
   const loadErrorShown = useRef(false);
   const [busy, setBusy] = useState(false);
-  const { compact, setCompact, danmakuList, setDanmakuList } = useWatchPrefs();
+  const { compact, setCompact, danmakuList, setDanmakuList, danmakuListMode, setDanmakuListMode, columnChat, setColumnChat } = useWatchPrefs();
+  const chooseSinglePlacement = useCallback((placement: SingleDanmakuListMode) => {
+    const next = selectSingleListPlacement(placement);
+    setDanmakuListMode(next.mode);
+    setDanmakuList(next.enabled);
+  }, [setDanmakuListMode, setDanmakuList]);
   const listButton = useRef<HTMLButtonElement>(null);
   const [fullscreen, setFullscreen] = useState(false);
   const fullscreenRef = useRef(false);
@@ -481,14 +491,36 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
   const count = order.length;
   const single = canShowDanmakuList(order, sessions);
   const showList = single && danmakuList;
-  const floatingRail = fullscreen && !showList;
-  const listAction = t(showList ? "watch.danmakuList.collapse" : "watch.danmakuList.open");
+  const listInside = showList && danmakuListMode === "inside";
+  const showRightList = showList && !listInside;
+  const effectiveTree = leafCount(tree) === count ? tree : chatLayoutTree(count, columnChat);
+  const columnsAvailable = count >= 2 && isColumnLayout(effectiveTree);
+  const columns = columnsAvailable && columnChat;
+  const columnAction = t(!columnsAvailable ? "watch.columnChat.unavailable" :
+    columns ? "watch.columnChat.close" : "watch.columnChat.open");
+  const floatingRail = fullscreen && !showList && !columns;
+  const rightListAction = t(showRightList ? "watch.danmakuList.collapse" : "watch.danmakuList.open");
+  const insideListAction = t(listInside ? "watch.danmakuList.insideClose" : "watch.danmakuList.inside");
+  const chatKey = chatLayoutKey({
+    columns,
+    count,
+    variant: layoutVariant(effectiveTree),
+    singleList: showList,
+    listInside,
+  });
+  const toggleSingleListAt = (action: SingleDanmakuListMode) => {
+    setPanelOpen(false);
+    const next = toggleSingleList({ enabled: Boolean(showList), mode: danmakuListMode }, action);
+    setDanmakuListMode(next.mode);
+    setDanmakuList(next.enabled);
+  };
 
   // 版式树的叶子数必须与格数一致；只在真正增删格子时重建。
   useEffect(() => {
     if (count === 0) return;
-    if (leafCount(tree) !== count) setTree(buildTree(count));
-  }, [count, tree]);
+    if (leafCount(tree) !== count) setTree(chatLayoutTree(count, columnChat));
+    else if (count > 1 && columnChat && !isColumnLayout(tree)) setColumnChat(false);
+  }, [count, tree, columnChat, setColumnChat]);
 
   // 计时跟随 order 中的房间（含重连占位），而不是短暂的 slots/url：
   // 用户关房、替换或移除才结束旧计时；交换位置、换源、重连占位都保留原房间代次。
@@ -954,6 +986,7 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
   // Esc 优先关闭打开的布局浮层/候选抽屉/放置器，再逐级退出 DOM 全屏与窗口全屏；输入框里不抢键。
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      if (event.isComposing) return;
       if (event.key === "Escape") {
         if (layoutOpenRef.current && !layerHandlesKey(event, layoutMenuRef.current)) {
           event.preventDefault();
@@ -982,6 +1015,14 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
       const target = event.target as HTMLElement | null;
       if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
       if (event.key === "Escape") {
+        const active = document.activeElement?.closest("[data-watch-cell]");
+        const close = active?.querySelector<HTMLButtonElement>("[data-column-close]") ??
+          document.querySelector<HTMLButtonElement>("[data-column-close]");
+        if (close) {
+          event.preventDefault();
+          if (!event.repeat) close.click();
+          return;
+        }
         const exitedAt = domFullscreenExitedAtRef.current;
         const domRecentlyExited =
           exitedAt !== null && performance.now() - exitedAt <= DOM_FULLSCREEN_EXIT_GRACE_MS;
@@ -1144,13 +1185,13 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
           ) : (
             <SplitStage
               ref={stageRef}
-              tree={leafCount(tree) === count ? tree : buildTree(count)}
+              tree={effectiveTree}
               count={count}
               drop={drop}
               compact={compact}
               onTreeChange={(next) => setTree(next)}
               cellKey={(index) => order[index] ?? `empty-${index}`}
-              renderCell={(index) => {
+              renderCell={(index, rect) => {
                 const roomId = order[index] ?? null;
                 const session = roomId ? sessions.find((item) => item.roomId === roomId) : undefined;
                 const view = roomId ? roomById.get(roomId) : undefined;
@@ -1198,7 +1239,13 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
                     compact={compact}
                     volume={volumes[session.roomId] ?? 0}
                     danmaku={danmaku[session.roomId] ?? true}
+                    columns={columns}
+                    cellWidth={rect.width}
+                    cellHeight={rect.height}
                     showList={showList}
+                    listInside={listInside}
+                    chatLayoutKey={chatKey}
+                    onSinglePlacement={chooseSinglePlacement}
                     fullscreen={fullscreen}
                     onFullscreen={toggleFullscreen}
                     onCloseList={() => {
@@ -1395,7 +1442,7 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
                     }}
                     className="focus-ring flex flex-col items-center gap-1 rounded-card border border-line bg-raised px-1.5 py-2.5 text-meta text-muted transition-colors hover:border-accent-line hover:bg-accent-soft hover:text-accent-text"
                   >
-                    <MiniLayout tree={tree} target={index} />
+                    <MiniLayout tree={effectiveTree} target={index} />
                     <span>{t("watch.cellN", { n: index + 1 })}</span>
                   </button>
                 ))}
@@ -1410,7 +1457,7 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
                     }}
                     className="focus-ring flex flex-col items-center gap-1 rounded-card border border-dashed border-line-strong bg-surface px-1.5 py-2.5 text-meta text-muted transition-colors hover:border-accent-line hover:bg-accent-soft hover:text-accent-text"
                   >
-                    <MiniLayout tree={buildTree(count + 1)} target={count} />
+                    <MiniLayout tree={chatLayoutTree(count + 1, columnChat)} target={count} />
                     <span>{t("watch.panel.placeNew")}</span>
                   </button>
                 ) : null}
@@ -1461,22 +1508,50 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
 
         <div className="flex shrink-0 flex-col items-center gap-1 border-t border-line px-1 py-1.5">
           {single && (
-            <button
-              ref={listButton}
-              type="button"
-              aria-label={listAction}
-              title={listAction}
-              aria-controls={showList ? "watch-danmaku-list" : undefined}
+            <>
+              <button
+                ref={listButton}
+                type="button"
+                aria-label={rightListAction}
+                title={rightListAction}
+                aria-pressed={showRightList}
+                aria-controls={showRightList ? "watch-danmaku-list" : undefined}
+                onClick={() => toggleSingleListAt("right")}
+                className={cx(
+                  "focus-ring flex h-8 w-8 items-center justify-center rounded-ctl transition-colors",
+                  showRightList ? "bg-accent-soft text-accent-text" : "text-faint hover:bg-raised hover:text-ink",
+                )}
+              >
+                <MessageSquareText size={16} aria-hidden />
+              </button>
+              <button
+                type="button"
+                aria-label={insideListAction}
+                title={insideListAction}
+                aria-pressed={listInside}
+                onClick={() => toggleSingleListAt("inside")}
+                className={cx(
+                  "focus-ring flex h-8 w-8 items-center justify-center rounded-ctl transition-colors",
+                  listInside ? "bg-accent-soft text-accent-text" : "text-faint hover:bg-raised hover:text-ink",
+                )}
+              >
+                <Captions size={16} aria-hidden />
+              </button>
+            </>
+          )}
+          {count >= 2 && (
+            <button type="button" aria-pressed={columns} aria-disabled={!columnsAvailable}
+              aria-label={columnAction} title={columnAction}
               onClick={() => {
+                if (!columnsAvailable) return;
                 setPanelOpen(false);
-                setDanmakuList(!showList);
+                setLayoutOpen(false);
+                setColumnChat(!columns);
               }}
-              className={cx(
-                "focus-ring flex h-8 w-8 items-center justify-center rounded-ctl transition-colors",
-                showList ? "bg-accent-soft text-accent-text" : "text-faint hover:bg-raised hover:text-ink",
-              )}
-            >
-              <MessageSquareText size={16} aria-hidden />
+              className={cx("focus-ring flex h-8 w-8 items-center justify-center rounded-ctl transition-colors",
+                !columnsAvailable ? "cursor-not-allowed text-faint opacity-50" :
+                columns ? "bg-accent-soft text-accent-text" : "text-faint hover:bg-raised hover:text-ink")}>
+              <PanelsTopLeft size={16} aria-hidden />
             </button>
           )}
           {count >= 2 ? (
@@ -1624,7 +1699,13 @@ type CellProps = {
   compact: boolean;
   volume: number;
   danmaku: boolean;
+  columns: boolean;
+  cellWidth: number;
+  cellHeight: number;
   showList: boolean;
+  listInside: boolean;
+  chatLayoutKey: string;
+  onSinglePlacement: (placement: SingleDanmakuListMode) => void;
   fullscreen: boolean;
   onFullscreen: () => void;
   onCloseList: () => void;
@@ -1647,7 +1728,13 @@ function SlotCell({
   compact,
   volume,
   danmaku: overlayEnabled,
+  columns,
+  cellWidth,
+  cellHeight,
   showList,
+  listInside,
+  chatLayoutKey,
+  onSinglePlacement,
   fullscreen,
   onFullscreen,
   onCloseList,
@@ -1702,14 +1789,44 @@ function SlotCell({
   }
   // 侧栏默认让出画面，播放器的弹幕开关可另开叠加，不改动原来的分屏偏好。
   const [overlayWithList, setOverlayWithList] = useState(false);
-  const showOverlay = showList ? overlayWithList : overlayEnabled;
-  const danmaku = showList || showOverlay;
+  const [aspect, setAspect] = useState(0);
+  const [placement, setPlacement] = useState<ChatPlacement>("auto");
+  const [hidden, setHidden] = useState(false);
+  const [folded, setFolded] = useState(false);
+  const [reader] = useState(createColumnReader);
+  const reading = useSyncExternalStore(reader.subscribe, reader.isReading);
+  const [dockOverlay, setDockOverlay] = useState(false);
+  const historyButton = useRef<HTMLButtonElement>(null);
+  const layout = columns ? columnLayout(placement, aspect, cellWidth, cellHeight, folded) : null;
+  const columnInside = columns && layout?.inside === true;
+  const singleInside = !columns && listInside;
+  const inside = columnInside || singleInside;
+  const rightListOpen = !columns && showList && !listInside;
+  const docked = columns && layout?.inside === false && layout.videoHeight < cellHeight;
+  const showOverlay = columns
+    ? layout?.inside === false && dockOverlay
+    : singleListCanvasVisible(showList, singleInside, overlayWithList, overlayEnabled);
+  const danmaku = columns || showList || showOverlay;
+  // 切布局、切单路位置或开关列表时清理阅读与临时状态；拖列宽、全屏、换位保持原样。
+  useLayoutEffect(() => {
+    setPlacement("auto");
+    setHidden(false);
+    setFolded(false);
+    setDockOverlay(false);
+    setOverlayWithList(false);
+    if (!columns) setAspect(0);
+    reader.move(null);
+  }, [chatLayoutKey, columns, reader]);
+  const read = useCallback((position: ReadingPosition | null) => {
+    reader.move(position);
+    if (!position && inside) historyButton.current?.focus({ preventScroll: true });
+  }, [inside, reader]);
   const live = useMemo(() => createLiveDanmaku(session.roomId, session.viewGeneration), [session.roomId, session.viewGeneration]);
-  const keepHistory = count === 1 && danmaku;
+  const keepHistory = columns || (count === 1 && danmaku);
   useLayoutEffect(() => {
     live.setHistoryEnabled(keepHistory);
     return () => live.setHistoryEnabled(false);
-  }, [live, keepHistory]);
+  }, [live, keepHistory, columns]);
   useLayoutEffect(() => {
     if (danmaku) return live.connect(onDanmakuBatch);
   }, [live, danmaku]);
@@ -1941,8 +2058,52 @@ function SlotCell({
   ];
   const cellTitle = titleMissing ? t("monitor.titleMissing") : (room?.title ?? t("watch.unknownRoom"));
 
+  const playerReady = !!sourceKey && !fatal && !waitingForRetry && session.status !== "error";
+  const showColumn = columns && playerReady;
+  const showDock = showColumn && docked;
+  const showSingleChat = singleInside && playerReady;
+  const insideChatAvailable = columns ? showColumn && columnInside : showSingleChat;
+  const chatNoticeVisible = columns
+    ? showColumn && (columnInside || showDock)
+    : singleInside
+      ? hidden || showSingleChat
+      : rightListOpen;
+  const name = room?.hostName || cellTitle;
+  const messages: ColumnMessages = {
+    live, name, reading, reader, onRead: read,
+    notice: danmakuFaultKey ? t(danmakuFaultKey) :
+      danmakuConnection === "connecting" ? t("watch.danmakuList.connecting") : null,
+  };
+  const singleColumnSettings: ColumnSettings | undefined = showList ? {
+    placement: singleInside ? "inside" : "auto",
+    inside: singleInside,
+    onPlacement: ignoreColumnPlacement,
+    single: true,
+    onSinglePlacement,
+  } : undefined;
+  const columnChatSettings: ColumnSettings | undefined = columns ? {
+    placement,
+    inside: columnInside,
+    onPlacement: setPlacement,
+  } : singleColumnSettings;
+  // 只有多路分列需要测量画幅；单路右栏与画内位置都不传 onAspect。
+  const playerColumnChat = columnChatSettings ? {
+    settings: columnChatSettings,
+    messages: inside && !hidden ? messages : undefined,
+    ...(columns ? { onAspect: setAspect } : {}),
+  } : undefined;
+  const avatar = (
+    <RemoteAvatar
+      platform={room?.platform ?? ""}
+      url={room?.avatarUrl}
+      className="h-5 w-5 shrink-0 rounded-full object-cover ring-1 ring-white/20"
+      fallback={<span className="h-5 w-5 shrink-0 rounded-full bg-white/15" />}
+    />
+  );
   const video = (
     <section
+      data-watch-cell=""
+      style={showDock ? { flex: "none", height: layout.videoHeight } : undefined}
       className={[
         "group relative flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-black transition-[border-color,box-shadow] duration-200",
         compact ? "rounded-none border-0" : "rounded-card border border-white/10",
@@ -1966,12 +2127,7 @@ function SlotCell({
             <circle cx="4.5" cy="10" r="1" />
           </svg>
         </span>}
-        <RemoteAvatar
-          platform={room?.platform ?? ""}
-          url={room?.avatarUrl}
-          className="h-5 w-5 shrink-0 rounded-full object-cover ring-1 ring-white/20"
-          fallback={<span className="h-5 w-5 shrink-0 rounded-full bg-white/15" />}
-        />
+        {avatar}
         <div className="pointer-events-auto min-w-0 flex-1 leading-tight">
           <div
             className="truncate text-caption font-medium text-white/90 [text-shadow:0_1px_2px_rgba(0,0,0,0.5)]"
@@ -1981,6 +2137,17 @@ function SlotCell({
           </div>
         </div>
 
+        {insideChatAvailable && !hidden && (
+          <button ref={historyButton} type="button" aria-expanded={reading}
+            className="focus-ring pointer-events-auto flex h-7 w-7 shrink-0 items-center justify-center rounded-ctl text-white/90 hover:bg-white/10"
+            title={t("watch.columnChat.read", { room: name })} aria-label={t("watch.columnChat.read", { room: name })}
+            onClick={() => {
+              const rows = live.getSnapshot();
+              read(reading ? null : { id: rows.at(-1)?.id ?? 0, offset: 0, through: rows.at(-1)?.id ?? 0 });
+            }}>
+            <MessageSquareText size={16} aria-hidden />
+          </button>
+        )}
         <PlayerButton label={t("watch.close")} tone="danger" onClick={onClose}>
           <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden>
             <path d="M1.5 1.5l7 7M8.5 1.5l-7 7" strokeLinecap="round" />
@@ -2027,12 +2194,17 @@ function SlotCell({
             onPlaybackFeedback={onPlaybackFeedback}
             onFatal={onSourceFatal}
             workspaceFullscreen={{ active: fullscreen, toggle: onFullscreen }}
-            danmakuEnabled={showOverlay}
-            danmakuToggleLabel={showList
+            columnChat={playerColumnChat}
+            danmakuEnabled={inside ? !hidden : showOverlay}
+            danmakuToggleLabel={inside ? t(hidden ? "watch.columnChat.show" : "watch.columnChat.hide") : showList || columns
               ? t(showOverlay ? "watch.danmakuList.hideOverlay" : "watch.danmakuList.showOverlay")
               : undefined}
             danmakuIdentityPending={danmaku && danmakuConnection === "connected_unverified"}
-            onToggleDanmaku={showList ? () => setOverlayWithList((value) => !value) : onToggleDanmaku}
+            onToggleDanmaku={inside ? () => {
+              reader.move(null);
+              setHidden(!hidden);
+            } : columns ? () => setDockOverlay(!dockOverlay)
+              : showList ? () => setOverlayWithList((value) => !value) : onToggleDanmaku}
             overlay={
               <div className="pointer-events-none absolute inset-0">
                 <DanmakuCanvas live={live} enabled={showOverlay} />
@@ -2102,7 +2274,7 @@ function SlotCell({
             )}
           </div>
         )}
-        {danmakuFaultKey && !showList ? (
+        {danmakuFaultKey && !chatNoticeVisible ? (
           <div
             role="status"
             title={t(danmakuFaultKey)}
@@ -2117,9 +2289,20 @@ function SlotCell({
   );
 
   return (
-    <div className="flex h-full w-full">
+    <div className={cx("flex h-full w-full", showDock && "flex-col")}>
       {video}
-      {showList && (
+      {showDock && (
+        <ColumnDock {...messages}
+          avatar={avatar}
+          platform={room && cellWidth >= 310 ? t("platformName." + room.platform) : undefined}
+          folded={folded}
+          onFold={() => {
+            reader.move(null);
+            setFolded(!folded);
+          }}
+        />
+      )}
+      {rightListOpen && (
         <DanmakuList
           live={live}
           compact={compact}

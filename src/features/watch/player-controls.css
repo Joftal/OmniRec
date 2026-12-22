@@ -431,6 +431,22 @@
   }
 }
 
+/* 横向矮格（低于自动下置 162px 最小视频高、最低 124px 格）里，110px 音量浮层会顶出上沿。
+   紧凑档仍保留 52px 滑块与 13px 数值行，最小格内浮层高度 78px，完整落在控件上方。 */
+.player-shell[data-volume-density="compact"] .player-volume-popover {
+  height: auto;
+  padding: 5px 6px;
+}
+
+.player-shell[data-volume-density="compact"] .player-volume-popover__value {
+  line-height: 13px;
+}
+
+.player-shell[data-volume-density="compact"] .player-volume-popover .hv-volume {
+  height: 52px;
+  margin-top: 3px;
+}
+
 /* Bilibili live danmaku panel: 298px wide, always-dark glass shared with the quality menu.
    局部覆盖两套 token：--c-* 给 Tailwind 控件，Arc 变量给 Segmented/Checkbox/SelectMenu。 */
 .dm-settings-anchor {
@@ -440,6 +456,23 @@
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-color: rgba(255, 255, 255, .24) transparent;
+}
+
+/* 直播小格：设置面板通过 portal 固定到观看区可见位置，避免被播放器高度裁剪成一条。 */
+.dm-settings-anchor--floating {
+  position: fixed;
+  z-index: 60;
+  max-width: none;
+  margin: 0;
+}
+
+/* 270px 窄列里三档分段（本路弹幕位置 / 画内对比度）保持单行可读：
+   压缩左右内边距，避免「跟随画幅」拆成 3+1 行，英文标签也不从词中断开。
+   只作用于直播小格的 portal 浮动面板，回放设置保持原样。 */
+.dm-settings-anchor--floating [role="tablist"]:has(> [role="tab"]:nth-of-type(3):last-of-type) [role="tab"] {
+  gap: 0;
+  padding-inline: 3px;
+  white-space: nowrap;
 }
 
 .dm-settings {

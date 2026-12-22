@@ -1,13 +1,24 @@
 import Hls from "hls.js";
 import { Check, ChevronDown, ChevronLeft, ChevronRight, Expand, Maximize2, Minimize2, Scan } from "lucide-react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import { useImperativeHandle, type Ref, useCallback, useEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { useImperativeHandle, type Ref, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { DropdownMenu, type DropdownItem } from "../../components/arc/dropdown-menu/dropdown-menu";
 import { cx } from "../../components/ui/Controls";
+import { layerHandlesKey } from "../../lib/keyboard";
 import { replayTime as clock } from "../media/replayChat";
+import { ColumnOverlay, type ColumnMessages } from "./ColumnDanmaku";
+import type { ColumnSettings } from "./columnChat";
 import DanmakuSettingsPanel from "./DanmakuSettingsPanel";
 import { resolveStageClickAction } from "./danmakuPanel";
+import {
+  placePlayerSettingsPanel,
+  resolvePlayerVolumeEscape,
+  resolveVolumePopoverDensity,
+  selectOpenVolumeLayerOwner,
+  type PlayerSettingsPanelPlacement,
+} from "./playerChatInteraction";
 import {
   DanmakuSwitchIcon,
   DanmakuToggleIcon,
@@ -86,6 +97,11 @@ type Props = {
   onPlaybackFeedback?: (decoded: boolean) => void;
   /** 叠在画面上的弹幕层（由外部注入，播放器本身不关心实现）。 */
   overlay?: ReactNode | ((readPositionMs: () => number | undefined) => ReactNode);
+  columnChat?: {
+    settings: ColumnSettings;
+    messages?: ColumnMessages;
+    onAspect?: (ratio: number) => void;
+  };
   danmakuEnabled?: boolean;
   danmakuToggleLabel?: string;
   /** 观看区和回放剧院由父容器管理窗口全屏，独立播放器可用 DOM 全屏。 */
@@ -188,6 +204,20 @@ function containsSeekTarget(ranges: TimeRanges, target: number): boolean {
   return false;
 }
 
+/** 输入法/可编辑控件里的 Escape 不归播放器浮层处理。 */
+function isEditableEventTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (
+    target.isContentEditable ||
+    target.tagName === "INPUT" ||
+    target.tagName === "TEXTAREA" ||
+    target.tagName === "SELECT"
+  ) {
+    return true;
+  }
+  return target.closest('[contenteditable="true"]') !== null;
+}
+
 type PlayerButtonProps = {
   children: ReactNode;
   label: string;
@@ -197,6 +227,7 @@ type PlayerButtonProps = {
   size?: "sm" | "md";
   tone?: "default" | "danger";
   activeAppearance?: "plate" | "icon";
+  buttonRef?: Ref<HTMLButtonElement>;
   onClick?: () => void;
   className?: string;
 };
@@ -211,11 +242,13 @@ export function PlayerButton({
   size = "sm",
   tone = "default",
   activeAppearance = "plate",
+  buttonRef,
   onClick,
   className,
 }: PlayerButtonProps) {
   return (
     <button
+      ref={buttonRef}
       type="button"
       onClick={onClick}
       aria-label={label}
@@ -311,6 +344,7 @@ export default function Player({
   onFatal,
   onPlaybackFeedback,
   overlay,
+  columnChat,
   danmakuEnabled = true,
   danmakuToggleLabel,
   workspaceFullscreen,
@@ -418,7 +452,16 @@ export default function Player({
   // 丢帧数与总帧数都是累计值；保存上一秒采样，换算成每秒增量与窗口占比。
   const lastQualityRef = useRef<{ dropped: number; total: number; at: number } | null>(null);
   useEffect(() => () => statsChangeRef.current?.(null), []);
-  // 视频按 object-contain 居中，黑边不属于画面；弹幕要贴着画面走，不能画在黑边上。
+  // 只接收当前源可呈现的帧。换档或转屏时让短暂的中间尺寸稳定后再调整布局。
+  const onAspect = columnChat?.onAspect;
+  const aspect = frameConfirmed && stats.width && stats.height ? stats.width / stats.height : 0;
+  useEffect(() => {
+    if (!aspect || !onAspect) return;
+    const timer = window.setTimeout(() => onAspect(aspect), 300);
+    return () => window.clearTimeout(timer);
+  }, [onAspect, aspect, sourceToken]);
+
+  // 视频按 object-contain 居中，黑边不属于画面。
   const [box, setBox] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
   // 点播（回放）才有进度条；拖动时先用 scrubMs 显示预览位置，松手再决定要不要换窗口。
   const vod = durationMs !== undefined && durationMs > 0;
@@ -513,19 +556,142 @@ export default function Player({
   }, []);
   const fullscreenActive = workspaceFullscreen?.active ?? domFullscreenActive;
   const portalContainer = domFullscreenActive ? shellRef.current : null;
-  const chromeShown = chromeVisible || volOpen || prefsOpen || qualityOpen;
-  // 直播间面板或其他格子接管交互前先收起当前设置，避免两个独立弹层互相阻挡 Esc。
+  // 交互增强（音量 Esc 分层、设置浮层 portal、矮格音量紧凑）只作用于直播工作区。
   const inWorkspace = !!workspaceFullscreen;
+  const liveWorkspace = inWorkspace && !vod;
+  const chromeShown = chromeVisible || volOpen || prefsOpen || qualityOpen;
+  const volumeWrapperRef = useRef<HTMLDivElement | null>(null);
+  const volumePopoverRef = useRef<HTMLDivElement | null>(null);
+  const volumeSuppressFocusRef = useRef(false);
+  const settingsLayerRef = useRef<HTMLDivElement | null>(null);
+  const settingsButtonRef = useRef<HTMLButtonElement | null>(null);
+  const settingsEscapeCloseRef = useRef(false);
+  const volOpenRef = useRef(volOpen);
+  volOpenRef.current = volOpen;
+  const prefsOpenRef = useRef(prefsOpen);
+  prefsOpenRef.current = prefsOpen;
+  const qualityOpenRef = useRef(qualityOpen);
+  qualityOpenRef.current = qualityOpen;
+  const [settingsPlacement, setSettingsPlacement] = useState<PlayerSettingsPanelPlacement | null>(null);
+  const measureSettingsPlacement = () => {
+    const shell = shellRef.current;
+    if (!shell) return null;
+    const rect = shell.getBoundingClientRect();
+    const appShell = domFullscreenActive ? null : shell.closest<HTMLElement>("[data-app-shell]");
+    const headerRect = appShell?.querySelector<HTMLElement>(":scope > header")?.getBoundingClientRect();
+    const topInset = headerRect && headerRect.height > 0 ? headerRect.bottom : 0;
+    return placePlayerSettingsPanel({
+      shell: { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      topInset,
+    });
+  };
+  // 直播间面板或其他格子接管交互前先收起当前设置，避免两个独立弹层互相阻挡 Esc。
   useEffect(() => {
     if (!inWorkspace || !prefsOpen) return;
     const dismissOutside = (event: MouseEvent) => {
       const target = event.target;
-      if (!(target instanceof Element) || shellRef.current?.contains(target)) return;
-      if (!target.closest('[role="listbox"],[role="menu"]')) setPrefsOpen(false);
+      if (!(target instanceof Element)) return;
+      if (settingsLayerRef.current?.contains(target)) return;
+      // 触发按钮的再次点击由它自己的 onClick 切换，避免捕获阶段先关又重开。
+      if (settingsButtonRef.current?.contains(target)) return;
+      if (target.closest('[role="listbox"],[role="menu"]')) return;
+      setPrefsOpen(false);
     };
     document.addEventListener("click", dismissOutside, true);
     return () => document.removeEventListener("click", dismissOutside, true);
   }, [inWorkspace, prefsOpen]);
+  // 直播小格的设置经 portal 固定到观看区可见位置；尺寸/全屏变化时重新夹取。
+  useLayoutEffect(() => {
+    if (!liveWorkspace || !prefsOpen) {
+      setSettingsPlacement(null);
+      return;
+    }
+    const shell = shellRef.current;
+    if (!shell) return;
+    const update = () => setSettingsPlacement(measureSettingsPlacement());
+    update();
+    const viewport = window.visualViewport;
+    window.addEventListener("resize", update);
+    viewport?.addEventListener("resize", update);
+    document.addEventListener("fullscreenchange", update);
+    document.addEventListener("webkitfullscreenchange", update);
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(update);
+      observer.observe(shell);
+    }
+    return () => {
+      window.removeEventListener("resize", update);
+      viewport?.removeEventListener("resize", update);
+      document.removeEventListener("fullscreenchange", update);
+      document.removeEventListener("webkitfullscreenchange", update);
+      observer?.disconnect();
+    };
+  }, [liveWorkspace, prefsOpen, domFullscreenActive]);
+  // 弹幕设置经 Esc 关闭后，若焦点随面板卸载落到 body，则回到设置触发按钮；
+  // 外部点击关闭不抢焦点，本列正在阅读时由历史层布局效应优先接收焦点。
+  useLayoutEffect(() => {
+    if (prefsOpen || !settingsEscapeCloseRef.current) return;
+    settingsEscapeCloseRef.current = false;
+    const active = document.activeElement;
+    if (!active || active === document.body) settingsButtonRef.current?.focus({ preventScroll: true });
+  }, [prefsOpen]);
+  // 音量浮层在直播工作区优先消耗一次 Esc：先收音量并恢复本列历史阅读层，
+  // 阅读退出与全屏退出仍由 WatchPage 的 window 冒泡分层继续处理。
+  useEffect(() => {
+    if (!liveWorkspace) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || !volOpenRef.current) return;
+      const result = resolvePlayerVolumeEscape({
+        key: event.key,
+        liveWorkspace: true,
+        volumeOpen: true,
+        higherLayer: prefsOpenRef.current || qualityOpenRef.current || layerHandlesKey(event),
+        composing: event.isComposing || event.keyCode === 229,
+        editable: isEditableEventTarget(event.target) || isEditableEventTarget(document.activeElement),
+        defaultPrevented: event.defaultPrevented,
+        metaKey: event.metaKey,
+        ctrlKey: event.ctrlKey,
+        altKey: event.altKey,
+      });
+      if (result !== "close-volume") return;
+      const layer = volumeWrapperRef.current;
+      if (!layer) return;
+      const layers = Array.from(
+        document.querySelectorAll<HTMLElement>('[data-player-volume][data-volume-open="true"]'),
+      );
+      const owner = selectOpenVolumeLayerOwner(
+        layers,
+        (candidate) => Boolean(document.activeElement && candidate.contains(document.activeElement)),
+        (candidate) => {
+          try {
+            return candidate.matches(":hover");
+          } catch {
+            return false;
+          }
+        },
+      );
+      if (owner !== layer) return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      const active = document.activeElement;
+      const restoreFocus = Boolean(
+        volumePopoverRef.current && active && volumePopoverRef.current.contains(active),
+      );
+      volOpenRef.current = false;
+      setVolOpen(false);
+      if (restoreFocus) {
+        // 关闭后焦点回到音量按钮；抑制这次聚焦重新触发 onFocusCapture 打开浮层。
+        volumeSuppressFocusRef.current = true;
+        layer.querySelector<HTMLButtonElement>(".player-controls__button")?.focus({ preventScroll: true });
+        volumeSuppressFocusRef.current = false;
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [liveWorkspace]);
   const startAtRef = useRef(startAtSec ?? 0);
   startAtRef.current = startAtSec ?? 0;
   // HLS 切源时 currentTime 会先返回 0，再应用起播偏移。只有用户回拖才播放预留的前段。
@@ -544,6 +710,8 @@ export default function Player({
     const measure = () => {
       const cw = shell.clientWidth;
       const ch = shell.clientHeight;
+      if (liveWorkspace && ch > 0) shell.dataset.volumeDensity = resolveVolumePopoverDensity(ch);
+      else delete shell.dataset.volumeDensity;
       if (!cw || !ch) return;
       // 铺满模式没有黑边，弹幕直接铺满整个格子。
       if (fit === "cover") {
@@ -568,7 +736,7 @@ export default function Player({
       video.removeEventListener("loadedmetadata", measure);
       video.removeEventListener("resize", measure);
     };
-  }, [url, reloadKey, fit]);
+  }, [url, reloadKey, fit, liveWorkspace]);
 
   const volumeRef = useRef(volume);
   volumeRef.current = volume;
@@ -1431,6 +1599,11 @@ export default function Player({
     window.clearTimeout(clickTimer.current);
     if (workspaceFullscreen && event.detail > 1) return;
     dismissedOnClick.current = false;
+    if (!qualityOpen && !prefsOpen && columnChat?.messages?.reading) {
+      dismissedOnClick.current = true;
+      columnChat.messages.onRead(null);
+      return;
+    }
     if (resolveStageClickAction({ prefsOpen, qualityOpen }) === "dismiss-overlays") {
       dismissedOnClick.current = true;
       dismissOverlays();
@@ -1761,8 +1934,28 @@ export default function Player({
     target.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, [lineMode, qualityOpen]);
 
+  const floatingSettings = liveWorkspace;
+  const settingsPortalHost =
+    floatingSettings && prefsOpen
+      ? (domFullscreenActive
+          ? shellRef.current
+          : shellRef.current?.closest<HTMLElement>("[data-app-shell]") ?? null)
+      : null;
+  const floatingSettingsStyle: CSSProperties = settingsPlacement
+    ? {
+        position: "fixed",
+        zIndex: 60,
+        left: settingsPlacement.left,
+        width: settingsPlacement.width,
+        maxHeight: settingsPlacement.maxHeight,
+        ...(settingsPlacement.side === "above"
+          ? { bottom: settingsPlacement.bottom ?? 0 }
+          : { top: settingsPlacement.top ?? 0 }),
+      }
+    : { position: "fixed", zIndex: 60, left: 0, top: 0, visibility: "hidden", pointerEvents: "none" };
+
   return (
-    <div ref={shellRef} onPointerEnter={wakeChrome} onPointerMove={wakeChrome} onPointerLeave={hideChrome} className="relative h-full w-full overflow-hidden bg-black">
+    <div ref={shellRef} data-player-shell="" onPointerEnter={wakeChrome} onPointerMove={wakeChrome} onPointerLeave={hideChrome} className="player-shell relative h-full w-full overflow-hidden bg-black">
       {/* 不要把 url 放进 key：每 3 分钟换窗都会销毁 <video>，强制退出画中画
           并闪黑屏；换源交给 hls effect。只有卡死自救才重挂元素。 */}
       <video
@@ -1976,6 +2169,10 @@ export default function Player({
         </div>
       ) : null}
 
+      {columnChat?.messages && box && frameConfirmed && !qualityOpen && !prefsOpen && !volOpen && (
+        <ColumnOverlay box={box} messages={columnChat.messages} />
+      )}
+
       {/* 剧院模式：WebView 拦下自动播放时画面是静止的，给一个明确的起播入口。 */}
       {hotkeys && !playing && stats.width > 0 ? (
         <button
@@ -2006,24 +2203,55 @@ export default function Player({
         </div>
       ) : null}
 
-      {/* 弹幕设置：298px 主题玻璃浮层，主面板与高级设置共用同一锚点。 */}
-      <AnimatePresence>
-        {prefsOpen ? (
-          <motion.div
-            className="dm-settings-anchor absolute bottom-[38px] right-[18px] z-30"
-            initial={reducedMotion ? false : { opacity: 0, y: 5, scale: 0.97 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 3, scale: 0.985, transition: { duration: 0.16 } }}
-            transition={reducedMotion ? { duration: 0 } : { type: "spring", stiffness: 520, damping: 44 }}
-          >
-            <DanmakuSettingsPanel
-              identityPending={danmakuIdentityPending}
-              portalContainer={portalContainer}
-              onClose={() => setPrefsOpen(false)}
-            />
-          </motion.div>
-        ) : null}
-      </AnimatePresence>
+      {/* 弹幕设置：298px 主题玻璃浮层，主面板与高级设置共用同一锚点。
+          直播工作区经 portal 固定到观看区可见处，小格不被播放器高度裁剪；回放保持原锚点。 */}
+      {floatingSettings && settingsPortalHost && prefsOpen
+        ? createPortal(
+            <motion.div
+              ref={settingsLayerRef}
+              className="dm-settings-anchor dm-settings-anchor--floating"
+              style={floatingSettingsStyle}
+              initial={reducedMotion ? false : { opacity: 0, y: 5, scale: 0.97 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              transition={reducedMotion ? { duration: 0 } : { type: "spring", stiffness: 520, damping: 44 }}
+            >
+              <DanmakuSettingsPanel
+                column={columnChat?.settings}
+                identityPending={danmakuIdentityPending}
+                portalContainer={portalContainer}
+                onClose={() => {
+                  settingsEscapeCloseRef.current = true;
+                  setPrefsOpen(false);
+                }}
+              />
+            </motion.div>,
+            settingsPortalHost,
+          )
+        : null}
+      {!(floatingSettings && settingsPortalHost && prefsOpen) ? (
+        <AnimatePresence>
+          {prefsOpen && !(floatingSettings && settingsPortalHost) ? (
+            <motion.div
+              ref={settingsLayerRef}
+              className="dm-settings-anchor absolute bottom-[38px] right-[18px] z-30"
+              initial={reducedMotion ? false : { opacity: 0, y: 5, scale: 0.97 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 3, scale: 0.985, transition: { duration: 0.16 } }}
+              transition={reducedMotion ? { duration: 0 } : { type: "spring", stiffness: 520, damping: 44 }}
+            >
+              <DanmakuSettingsPanel
+                column={columnChat?.settings}
+                identityPending={danmakuIdentityPending}
+                portalContainer={portalContainer}
+                onClose={() => {
+                  settingsEscapeCloseRef.current = true;
+                  setPrefsOpen(false);
+                }}
+              />
+            </motion.div>
+          ) : null}
+        </AnimatePresence>
+      ) : null}
 
       {/* 控制条：对齐 B 站网页直播：56px 渐变底、30px 图标、左右两组。 */}
       <div
@@ -2110,10 +2338,16 @@ export default function Player({
           </PlayerButton>
 
           <div
+            ref={volumeWrapperRef}
+            data-player-volume=""
+            data-volume-open={volOpen ? "true" : undefined}
             className="player-controls__volume"
             onMouseEnter={() => setVolOpen(true)}
             onMouseLeave={() => setVolOpen(false)}
-            onFocusCapture={() => setVolOpen(true)}
+            onFocusCapture={() => {
+              if (volumeSuppressFocusRef.current) return;
+              setVolOpen(true);
+            }}
             onBlurCapture={(event) => {
               if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setVolOpen(false);
             }}
@@ -2135,7 +2369,7 @@ export default function Player({
                   exit={{ opacity: 0, y: 3, scale: 0.985, transition: { duration: 0.16 } }}
                   transition={reducedMotion ? { duration: 0 } : { type: "spring", stiffness: 520, damping: 44 }}
                 >
-                  <div className="player-volume-popover">
+                  <div ref={volumePopoverRef} className="player-volume-popover">
                     <span className="player-volume-popover__value">{Math.round(volume * 100)}</span>
                     <VolumeSlider volume={volume} onChange={onVolumeChange} label={t("watch.audioOn")} />
                   </div>
@@ -2213,13 +2447,18 @@ export default function Player({
             </PlayerButton>
 
             <PlayerButton
+              buttonRef={settingsButtonRef}
               label={t("watch.danmakuSettings")}
               active={prefsOpen}
               activeAppearance="icon"
               className="player-controls__button"
               onClick={() => {
                 setQualityOpen(false);
-                setPrefsOpen(!prefsOpen);
+                const next = !prefsOpen;
+                if (next && liveWorkspace) setSettingsPlacement(measureSettingsPlacement());
+                else if (!next) setSettingsPlacement(null);
+                setPrefsOpen(next);
+                if (!next) settingsButtonRef.current?.focus({ preventScroll: true });
               }}
             >
               <span className={cx("player-danmaku-settings-glyph", prefsOpen && "is-open")}>

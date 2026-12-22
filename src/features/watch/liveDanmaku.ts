@@ -31,10 +31,14 @@ export function createLiveDanmaku(roomId: string, viewGeneration: string | null 
       listeners.add(listener);
       return () => { listeners.delete(listener); };
     },
-    // 多路时不为各个格子构建列表。
+    // 只为正在使用列表的房间保留有界历史。清历史时序号一并回绕，避免重新开启后
+    // 空列表的阅读锚点（id/through 为 0）把此前累计的旧序号误算成未读数。
     setHistoryEnabled(enabled: boolean) {
       remember = enabled;
-      if (!enabled) history = [];
+      if (!enabled) {
+        history = [];
+        sequence = 0;
+      }
     },
     connect(listen: Listen) {
       let closed = false;

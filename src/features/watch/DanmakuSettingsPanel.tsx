@@ -4,6 +4,8 @@ import { useTranslation } from "react-i18next";
 import { Checkbox } from "../../components/arc/checkbox/checkbox";
 import { Button, Segmented, cx } from "../../components/ui/Controls";
 import { SelectMenu } from "../../components/ui/SelectMenu";
+import { useWatchPrefs } from "../../lib/watchPrefs";
+import type { ColumnSettings } from "./columnChat";
 import { activateFocusTrap } from "../../lib/focusTrap";
 import { shouldCloseDanmakuPanelOnEscape } from "./danmakuPanel";
 import DanmakuFontPreview from "./DanmakuFontPreview";
@@ -95,16 +97,71 @@ type Props = {
   /** 嵌在设置页里时不要伪装成 modal dialog。 */
   embedded?: boolean;
   identityPending?: boolean;
+  column?: ColumnSettings;
   /** 全屏容器：传给内部 SelectMenu Portal，避免被浏览器 Top Layer 盖住。 */
   portalContainer?: HTMLElement | null;
   /** 非嵌入的浮层面板：Escape 关闭时通知外层收起，不能在剧院/全屏里死锁。 */
   onClose?: () => void;
 };
 
+const SINGLE_PLACEMENTS = ["right", "inside"] as const;
+
+function PlacementControls(column: ColumnSettings) {
+  const { t } = useTranslation();
+  const contrast = useWatchPrefs(state => state.chatContrast);
+  const setContrast = useWatchPrefs(state => state.setChatContrast);
+  if (column.single) {
+    const current = column.inside ? "inside" : "right";
+    return (
+      <>
+        <div className="dm-settings__block">
+          <div className="dm-settings__field-label">{t("watch.columnChat.singlePlacement")}</div>
+          <Segmented fullWidth ariaLabel={t("watch.columnChat.singlePlacement")} value={current}
+            onChange={(next) => column.onSinglePlacement?.(next)} items={SINGLE_PLACEMENTS.map(key => ({
+              key, label: t(`watch.columnChat.${key}`),
+            }))} />
+        </div>
+        {column.inside && (
+          <div className="dm-settings__block">
+            <div className="dm-settings__field-label">{t("watch.columnChat.contrastSingle")}</div>
+            <Segmented fullWidth ariaLabel={t("watch.columnChat.contrastSingle")} value={contrast}
+              onChange={setContrast} items={(["light", "standard", "strong"] as const).map(key => ({
+                key, label: t(`watch.columnChat.${key}`),
+              }))} />
+            <div className="column-sample" data-contrast={contrast}><span>{t("watch.columnChat.sample")}</span></div>
+          </div>
+        )}
+      </>
+    );
+  }
+  return (
+    <>
+      <div className="dm-settings__block">
+        <div className="dm-settings__field-label">{t("watch.columnChat.placement")}</div>
+        <Segmented fullWidth ariaLabel={t("watch.columnChat.placement")} value={column.placement}
+          onChange={column.onPlacement} items={(["auto", "inside", "below"] as const).map(key => ({
+            key, label: t(`watch.columnChat.${key}`),
+          }))} />
+      </div>
+      {column.inside && (
+        <div className="dm-settings__block">
+          <div className="dm-settings__field-label">{t("watch.columnChat.contrast")}</div>
+          <Segmented fullWidth ariaLabel={t("watch.columnChat.contrast")} value={contrast}
+            onChange={setContrast} items={(["light", "standard", "strong"] as const).map(key => ({
+              key, label: t(`watch.columnChat.${key}`),
+            }))} />
+          <div className="column-sample" data-contrast={contrast}><span>{t("watch.columnChat.sample")}</span></div>
+        </div>
+      )}
+    </>
+  );
+}
+
 export default function DanmakuSettingsPanel({
   scope = "session",
   embedded = false,
   identityPending = false,
+  column,
   portalContainer = null,
   onClose,
 }: Props) {
@@ -159,6 +216,17 @@ export default function DanmakuSettingsPanel({
       </button>
     </div>
   ) : null;
+
+  if (column?.inside) {
+    return (
+      <section ref={panelRef} tabIndex={-1} className="dm-settings outline-none" role="dialog"
+        aria-label={t("watch.danmakuSettings")}>
+        <div className="dm-settings__body">
+          <PlacementControls {...column} />
+        </div>
+      </section>
+    );
+  }
 
   if (advanced) {
     return (
@@ -249,6 +317,7 @@ export default function DanmakuSettingsPanel({
             <span>{t("watch.danmakuStatus.huyaPending")}</span>
           </div>
         ) : null}
+        {column && <PlacementControls {...column} />}
         {scope === "session" && prefs.hasOverride ? (
           <div className="dm-settings__scope">
             <span>{t("watch.danmakuSessionOverride")}</span>
