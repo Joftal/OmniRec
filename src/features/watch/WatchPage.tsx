@@ -27,7 +27,6 @@ import { canShowDanmakuList, createLiveDanmaku } from "./liveDanmaku";
 import { useSecondsLeft } from "../../lib/countdown";
 import { useDanmakuPrefs } from "../../lib/danmakuPrefs";
 import Player, { PlayerButton } from "./Player";
-import WatchSkeleton from "./WatchSkeleton";
 import SplitStage, { type DragPayload, type DropZone, type SplitStageHandle } from "./SplitStage";
 import {
   beginDragTrack,
@@ -203,6 +202,7 @@ function useDanmakuConnection(roomId: string, enabled: boolean): DanmakuConnecti
 export type WatchSeed = { ids: string[]; nonce: number; kind?: LayoutKind };
 
 type Props = {
+  loadingFallback: ReactNode;
   /** 从监控页多选进入时带过来的房间；nonce 变化才会重新应用。 */
   seed?: WatchSeed | null;
   /** 应用完立刻通知上层清空 seed，避免切回本页时又覆盖一次。 */
@@ -211,7 +211,7 @@ type Props = {
   onImmersiveChange?: (immersive: boolean) => void;
 };
 
-export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Props) {
+export default function WatchPage({ loadingFallback, seed, onSeedApplied, onImmersiveChange }: Props) {
   const { t } = useTranslation();
   // 播放器面板的修改是整页临时的：离开观看页就恢复全局默认，不带给回放/下次启动。
   useEffect(() => () => useDanmakuPrefs.getState().resetOverride(), []);
@@ -1089,8 +1089,8 @@ export default function WatchPage({ seed, onSeedApplied, onImmersiveChange }: Pr
   const variant = layoutVariant(tree);
   const currentLayout = layoutOptions.find((option) => option.kind === variant) ?? layoutOptions[0];
 
-  // 布局还没恢复前先显示页面骨架：否则 count 初始为 0，会先闪一帧「还没有在观看」。
-  if (!booted) return <WatchSkeleton />;
+  // 布局恢复前，初始的空列表还不能代表实际观看状态。
+  if (!booted) return loadingFallback;
 
   return (
     <div className="relative flex h-full min-h-0 min-w-0 overflow-hidden bg-canvas text-ink">

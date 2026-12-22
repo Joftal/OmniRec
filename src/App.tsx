@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState, type ComponentProps } from "react";
 import { useTranslation } from "react-i18next";
 import { motion, useReducedMotion } from "motion/react";
 import { Button, IconButton, cx } from "./components/ui/Controls";
@@ -9,7 +9,6 @@ import ResizeHandles from "./components/ResizeHandles";
 import MonitorPage from "./features/monitor/MonitorPage";
 import type { PageKey } from "./features/settings/SettingsView";
 import type { WatchSeed } from "./features/watch/WatchPage";
-import WatchSkeleton from "./features/watch/WatchSkeleton";
 import { detectSystemLanguage, setLanguage, setLanguagePreference, type Language } from "./i18n";
 import {
   formatAppNotice,
@@ -104,6 +103,22 @@ function PageLoadingFallback() {
         className="h-5 w-5 animate-spin rounded-full border-2 border-line border-t-accent motion-reduce:animate-none"
       />
     </div>
+  );
+}
+
+// 从进入观看页开始计时，模块加载和布局恢复共用同一次等待。
+function WatchTab(props: Omit<ComponentProps<typeof WatchPage>, "loadingFallback">) {
+  const [showLoading, setShowLoading] = useState(false);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setShowLoading(true), 200);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  const fallback = showLoading ? <PageLoadingFallback /> : null;
+  return (
+    <Suspense fallback={fallback}>
+      <WatchPage {...props} loadingFallback={fallback} />
+    </Suspense>
   );
 }
 
@@ -278,7 +293,7 @@ export default function App() {
   }, [refreshFfmpeg]);
 
   // 观看页仍按 chunk 懒加载（播放器依赖较重），但在空闲时先取回来；
-  // 这样第一次点顶部“观看”通常不用再等，点得很快时还有页面骨架兜底。
+  // 缩短首次进入观看页的等待时间。
   useEffect(() => {
     if (!isTauri()) return;
     type IdleWindow = Window & {
@@ -792,13 +807,11 @@ export default function App() {
             />
           )
         ) : tab === "watch" ? (
-          <Suspense fallback={<WatchSkeleton />}>
-            <WatchPage
-              seed={watchSeed}
-              onSeedApplied={(nonce) => setWatchSeed((current) => current?.nonce === nonce ? null : current)}
-              onImmersiveChange={setImmersive}
-            />
-          </Suspense>
+          <WatchTab
+            seed={watchSeed}
+            onSeedApplied={(nonce) => setWatchSeed((current) => current?.nonce === nonce ? null : current)}
+            onImmersiveChange={setImmersive}
+          />
         ) : tab === "tasks" ? (
           <Suspense fallback={<PageLoadingFallback />}>
             <TasksPage
