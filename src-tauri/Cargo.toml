@@ -50,7 +50,7 @@ sha2 = "=0.11.1"
 rand = "=0.10.4"
 tauri-plugin-dialog = "=2.8.4"
 qrcode = { version = "=0.15.0", features = ["svg"], default-features = false }
-rquickjs = "=0.14.0"
+rquickjs = "=0.15.0"
 
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.191"
