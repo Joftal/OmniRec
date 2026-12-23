@@ -1,4 +1,4 @@
-// Node 24 的 globSync 也能在 Windows 上发现新增用例，无需依赖 shell 通配符。
+// 用 Node 内置的 globSync 在各平台发现新增用例，无需依赖 shell 通配符。
 import { execFileSync } from "node:child_process";
 import { globSync } from "node:fs";
 

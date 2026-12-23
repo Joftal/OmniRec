@@ -5,6 +5,33 @@ import { join } from "node:path";
 import test from "node:test";
 import { checkReferences } from "../check-dead-code.mjs";
 
+test("Node 运行时、项目声明与 .node-version 一致，类型包匹配主版本", () => {
+  const version = readFileSync(new URL("../../.node-version", import.meta.url), "utf8").trim();
+  const pkg = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
+  assert.equal(process.versions.node, version);
+  assert.equal(pkg.engines.node, version);
+  assert.equal(pkg.devDependencies["@types/node"].split(".")[0], version.split(".")[0]);
+  assert.match(pkg.packageManager, /^pnpm@\d+\.\d+\.\d+$/);
+});
+
+test("CI 和发布构建从项目文件读取 Node 和 pnpm 版本", () => {
+  for (const file of ["ci.yml", "build-release.yml"]) {
+    const source = readFileSync(new URL("../../.github/workflows/" + file, import.meta.url), "utf8");
+    const steps = source.split(/^      - /m);
+    for (const [action, input] of [
+      ["actions/setup-node", "node-version-file: .node-version"],
+      ["pnpm/action-setup", "package_json_file: package.json"],
+    ]) {
+      const setup = steps.filter(step => step.includes(`uses: ${action}@`));
+      assert.ok(setup.length > 0, `${file} ${action}`);
+      for (const step of setup) {
+        assert.ok(step.includes(input), `${file} ${input}`);
+        assert.doesNotMatch(step, /^\s*(?:node-)?version:/m, file);
+      }
+    }
+  }
+});
+
 test("CI、发布流程和本地依赖检查共用测试入口", () => {
   for (const file of [".github/workflows/ci.yml", ".github/workflows/build-release.yml", "scripts/check-deps.sh"]) {
     const source = readFileSync(new URL("../../" + file, import.meta.url), "utf8");

@@ -38,16 +38,15 @@ OmniRec 面向需要长期跟踪直播间的用户，提供跨平台房间监控
 
 ## 系统要求
 
-- macOS 13.3 或更高版本
-- Windows 桌面环境
-- Node.js 24
-- pnpm 12
-- Rust 工具链
-- FFmpeg
-
-开发和构建会使用 Tauri 所需的系统编译工具。不同操作系统的安装要求请参考 Tauri 官方文档。
+OmniRec 支持 macOS 13.3 或更高版本和 Windows 桌面环境。录制、回放等媒体功能需要 FFmpeg。
 
 ## 开始开发
+
+开发和构建需要以下工具。使用 Node.js 官方发行版在 macOS 上开发时，系统版本至少为 13.5。
+
+- Node.js 26.15.1（与 `.node-version` 和 CI 一致）
+- pnpm 12.23.0
+- Rust 工具链和 Tauri 所需的系统编译工具（见 [Tauri 开发准备](https://v2.tauri.app/zh-cn/start/prerequisites/)）
 
 ```bash
 pnpm install
