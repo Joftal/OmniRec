@@ -96,6 +96,15 @@ jobs:
           cargo clippy --manifest-path installer-win/Cargo.toml --all-targets --locked -- -D warnings
           cargo test --manifest-path installer-win/Cargo.toml --locked
 
+      - name: Verify macOS danmaku burn-in with libass
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path src-tauri/Cargo.toml --locked --lib post::tests::burn_ -- --ignored --test-threads=1 \
+            | tee "$RUNNER_TEMP/burn-tests.log"
+          grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed' "$RUNNER_TEMP/burn-tests.log"
+
       - name: Verify Windows FFmpeg recording and graceful stop
         if: runner.os == 'Windows'
         shell: pwsh

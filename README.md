@@ -38,7 +38,20 @@ OmniRec 面向需要长期跟踪直播间的用户，提供跨平台房间监控
 
 ## 系统要求
 
-OmniRec 支持 macOS 13.3 或更高版本和 Windows 桌面环境。录制、回放等媒体功能需要 FFmpeg。
+OmniRec 支持 macOS 13.3 或更高版本和 Windows 桌面环境。录制、回放等媒体功能需要 FFmpeg 和 ffprobe。将弹幕烧录到视频画面还需要 FFmpeg 提供 `ass` 滤镜（libass）和 `libx264` 编码器。单独导出 `.ass` 字幕文件无需 libass。
+
+macOS 推荐安装 Homebrew 的完整版，与 CI 和发布构建使用同一套工具。
+
+```bash
+brew install ffmpeg-full
+"$(brew --prefix ffmpeg-full)/bin/ffmpeg" -hide_banner -filters | grep -w ass
+```
+
+OmniRec 会自动查找 Homebrew 默认安装位置中的 `ffmpeg-full`。若未识别，可在「设置 → 存储」中指定 FFmpeg 路径。
+
+- Apple 芯片的 Mac 通常使用 `/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg`。
+- Intel 芯片的 Mac 通常使用 `/usr/local/opt/ffmpeg-full/bin/ffmpeg`。
+- Windows 用户可选择带上述功能的 `ffmpeg.exe`，并将 `ffprobe.exe` 放在同一目录。
 
 ## 开始开发
 
@@ -49,7 +62,7 @@ OmniRec 支持 macOS 13.3 或更高版本和 Windows 桌面环境。录制、回
 - Rust 工具链和 Tauri 所需的系统编译工具（见 [Tauri 开发准备](https://v2.tauri.app/zh-cn/start/prerequisites/)）
 
 ```bash
-pnpm install
+pnpm install --frozen-lockfile
 pnpm app:dev
 ```
 
@@ -63,10 +76,10 @@ pnpm check:i18n       # 检查中英文案键
 pnpm check:design     # 检查界面设计约束
 ```
 
-录制、回放和部分媒体测试依赖 FFmpeg。macOS 可以使用 Homebrew 安装。
+在 macOS 上可单独运行弹幕烧录测试，覆盖旋转、竖屏、分辨率和像素宽高比。
 
 ```bash
-brew install ffmpeg
+cargo test --manifest-path src-tauri/Cargo.toml --locked --lib post::tests::burn_ -- --ignored --test-threads=1
 ```
 
 ## 数据和隐私

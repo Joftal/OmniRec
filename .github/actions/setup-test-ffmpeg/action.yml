@@ -1,16 +1,27 @@
 name: Set up FFmpeg for Rust tests
-description: Provide FFmpeg and ffprobe before spawning recording processes
+description: Provide FFmpeg and ffprobe for recording and macOS subtitle burn-in tests
 runs:
   using: composite
   steps:
     - if: runner.os == 'macOS'
       shell: bash
       run: |
-        if ! command -v ffmpeg || ! command -v ffprobe; then
-          HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg
+        set -euo pipefail
+        if ! brew list --versions ffmpeg-full >/dev/null; then
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg-full
         fi
+        # The runner may already have the regular ffmpeg ahead of this keg.
+        bin="$(brew --prefix ffmpeg-full)/bin"
+        if [[ ! -x "$bin/ffmpeg" || ! -x "$bin/ffprobe" ]]; then
+          echo "::error::Missing ffmpeg or ffprobe in $bin"
+          exit 1
+        fi
+        export PATH="$bin:$PATH"
+        echo "$bin" >> "$GITHUB_PATH"
         ffmpeg -version
         ffprobe -version
+        ffmpeg -hide_banner -filters | awk '$2 == "ass" { print; found = 1 } END { exit !found }'
+        ffmpeg -hide_banner -encoders | awk '$2 == "libx264" { print; found = 1 } END { exit !found }'
     - if: runner.os == 'Windows'
       shell: pwsh
       run: |
