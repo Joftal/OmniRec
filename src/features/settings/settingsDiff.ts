@@ -45,9 +45,21 @@ export function countDeferredSettingChanges(
   base: Record<string, unknown>,
   current: Record<string, unknown>,
 ): number {
-  return Object.keys(current).filter(
-    (key) => !IMMEDIATE_SETTING_KEYS.has(key) && !settingValuesEqual(key, base[key], current[key]),
-  ).length;
+  return Object.keys(deferredSettingsChanges(base, current)).length;
+}
+
+/**
+ * 返回 after 中相对 before 真正发生变化的延迟设置字段（排除即时落库键，走统一规范化比较）。
+ * 脏状态、保存请求内容与保存期间的新草稿判定都必须使用这一口径。
+ */
+export function deferredSettingsChanges<T extends object>(before: T, after: T): Partial<T> {
+  const changed = settingsChanges(before, after);
+  for (const key of IMMEDIATE_SETTING_KEYS) delete (changed as Record<string, unknown>)[key];
+  return changed;
+}
+
+export function hasDeferredSettingChanges<T extends object>(before: T, after: T): boolean {
+  return Object.keys(deferredSettingsChanges(before, after)).length > 0;
 }
 
 /**

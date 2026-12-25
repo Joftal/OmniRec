@@ -9,7 +9,14 @@ import {
 const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
 const zh = JSON.parse(read("../src/i18n/zh-CN.json"));
 const en = JSON.parse(read("../src/i18n/en-US.json"));
-const tasksSource = read("../src/features/tasks/TasksPage.tsx");
+const taskListSource = read("../src/features/tasks/TaskListRows.tsx");
+const tasksSource = [
+  read("../src/features/tasks/TasksPage.tsx"),
+  read("../src/features/tasks/TaskPresentation.tsx"),
+  read("../src/features/tasks/TaskDetailDrawer.tsx"),
+  read("../src/features/tasks/TaskEventSearchDialog.tsx"),
+  taskListSource,
+].join("\n");
 const helperSource = read("../src/features/tasks/taskEventText.ts");
 
 const CJK = /[\u3000-\u303f\u3400-\u9fff\uff00-\uffef]/;
@@ -324,9 +331,9 @@ test("291 task detail and event search render localized, wrapped messages", () =
   assert.match(tasksSource, /from "\.\/taskEventText"/);
   assert.match(tasksSource, /whitespace-pre-line break-words/);
 
-  // 运行中任务卡：实时进度消息也要本地化。
-  assert.match(tasksSource, /localizedTaskText\(t, language, task\?\.message\)/);
-  assert.match(tasksSource, /localizedTaskText\(t, language, task\?\.detail\)/);
+  // 运行中任务列表：实时进度消息也要本地化。
+  assert.match(taskListSource, /localizedTaskText\(t, language, task\?\.message\)/);
+  assert.match(taskListSource, /localizedTaskText\(t, language, task\?\.detail\)/);
 
   // 详情时间线、阶段详情、任务列表与搜索命中都经过统一格式化。
   assert.match(tasksSource, /message=\{stage\.detail\}/);

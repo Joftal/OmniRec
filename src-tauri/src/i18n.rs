@@ -232,6 +232,9 @@ fn exact(msg: &str) -> Option<&'static str> {
             "Logs cannot be written inside the .app bundle. Choose a folder outside it."
         }
         "会话已取消" => "The session was cancelled.",
+        "停录会话不能为空" => "The recording session to stop cannot be empty.",
+        "录制会话已结束" => "The recording session has ended.",
+        "录制会话已变更" => "The recording session has changed.",
         "凭据加密失败" => "Failed to encrypt credentials.",
         "凭据密钥初始化失败" => "Failed to initialize the credential key.",
         "只支持 http/https 链接" => "Only http/https links are supported.",
@@ -449,6 +452,7 @@ fn exact(msg: &str) -> Option<&'static str> {
         "这段录像没有主文件" => "This recording has no main file.",
         "这段录像没有文件" => "This recording has no file.",
         "这段录像没有可处理的源文件" => "This recording has no processable source file.",
+        "这段录像没有可重试的源文件" => "This recording has no source file available to retry.",
         "这段录像没有弹幕文件" => "This recording has no danmaku file.",
         "这段录像没有待恢复的收尾清单，可能已经收尾完成" => {
             "This recording has no pending finalize manifest; it may already be finalized."
@@ -1276,11 +1280,35 @@ mod tests {
             translate("成品已保存在 /tmp/a，登记失败：db。重新合并同一组片段可重试登记。"),
             "The output was saved to /tmp/a, but registration failed: db. Merge the same segments again to retry registration."
         );
+        let post_retry_error = crate::error::AppError::User("这段录像没有可重试的源文件".into());
+        assert_eq!(
+            post_retry_error.localized_message(),
+            "This recording has no source file available to retry."
+        );
+        let serialized = serde_json::to_value(&post_retry_error).expect("序列化 AppError 失败");
+        assert_eq!(serialized["code"], "user");
+        assert_eq!(
+            serialized["message"],
+            "This recording has no source file available to retry."
+        );
         set_effective("zh-CN");
         let mut chinese = Some("上次烧录已取消".to_owned());
         localize_burn_message("burn", &mut chinese);
         assert_eq!(chinese.as_deref(), Some("上次烧录已取消"));
         set_effective(if previous { "en-US" } else { "zh-CN" });
+    }
+
+    #[test]
+    fn localizes_post_retry_missing_source_error_through_app_error() {
+        let error = crate::error::AppError::User("这段录像没有可重试的源文件".into());
+        assert_eq!(
+            error.localized_message_for(true),
+            "This recording has no source file available to retry."
+        );
+        assert_eq!(
+            error.localized_message_for(false),
+            "这段录像没有可重试的源文件"
+        );
     }
 
     #[test]
@@ -1380,6 +1408,18 @@ mod tests {
             (
                 "本场已手动停止录制",
                 "Recording was stopped manually for this session.",
+            ),
+            (
+                "停录会话不能为空",
+                "The recording session to stop cannot be empty.",
+            ),
+            (
+                "录制会话已结束",
+                "The recording session has ended.",
+            ),
+            (
+                "录制会话已变更",
+                "The recording session has changed.",
             ),
             (
                 "登录状态正在变更，请稍后重试录制",

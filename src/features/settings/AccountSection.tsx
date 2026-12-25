@@ -41,9 +41,11 @@ import { useNotify } from "../../lib/notify";
 import { addBusyKey, removeBusyKey } from "../../lib/busySet";
 import { useProxyRuntime } from "../../lib/proxy";
 
-type Platform = "bilibili" | "douyu" | "huya" | "douyin";
+export type AccountFocusTarget = { platform: string; nonce: number };
+
 type FilterKey = "all" | "connected" | "expired" | "disconnected";
 type AuthTab = "qr" | "cookie";
+type Platform = "bilibili" | "douyu" | "huya" | "douyin";
 
 type PlatformSpec = {
   id: Platform;
@@ -232,7 +234,13 @@ function isRefreshWarning(status: RefreshStatus): boolean {
   );
 }
 
-export default function AccountSection() {
+export default function AccountSection({
+  accountFocus = null,
+  onAccountFocusHandled,
+}: {
+  accountFocus?: AccountFocusTarget | null;
+  onAccountFocusHandled?: () => void;
+} = {}) {
   const { t, i18n } = useTranslation();
   const notify = useNotify();
   const proxyRuntime = useProxyRuntime();
@@ -257,6 +265,9 @@ export default function AccountSection() {
   const [checkingAll, setCheckingAll] = useState(false);
   const [loggingOut, setLoggingOut] = useState<Set<Platform>>(() => new Set());
   const [confirming, setConfirming] = useState<Platform | null>(null);
+  const handledAccountFocusRef = useRef<string | null>(null);
+  const [highlightAccount, setHighlightAccount] = useState<AccountFocusTarget | null>(null);
+  const accountFocusKey = accountFocus ? `${accountFocus.platform}:${accountFocus.nonce}` : null;
 
   /** 每次打开/关闭/刷新二维码或组件卸载递增，丢弃迟到的 generate/poll 响应。 */
   const qrSeq = useRef(0);
@@ -823,6 +834,41 @@ export default function AccountSection() {
     return [...matched].sort((a, b) => rank(a) - rank(b));
   }, [credMap, filter, query, t]);
 
+  // 定向只消费一次：等平台卡片就绪后滚动并把焦点移到目标卡片，不筛选、不打开登录弹窗、不发登录请求。
+  useEffect(() => {
+    if (!accountFocus || !accountFocusKey) return;
+    if (handledAccountFocusRef.current === accountFocusKey) return;
+    if (items === null) return;
+    handledAccountFocusRef.current = accountFocusKey;
+    const rawPlatform = accountFocus.platform.trim();
+    const platform = PLATFORM_SPECS.find((spec) => spec.id === rawPlatform)?.id ?? null;
+    if (!platform) {
+      setHighlightAccount(null);
+      onAccountFocusHandled?.();
+      return;
+    }
+    setHighlightAccount({ platform, nonce: accountFocus.nonce });
+    onAccountFocusHandled?.();
+  }, [accountFocus, accountFocusKey, items, onAccountFocusHandled]);
+
+  // 高亮沿用设置页搜索定位的 ring-2 ring-accent 与 1600ms 时序；父级清空定向不会打断本次提示。
+  useEffect(() => {
+    if (!highlightAccount) return;
+    const node = document.getElementById(`account-platform-${highlightAccount.platform}`);
+    if (!node) {
+      setHighlightAccount(null);
+      return;
+    }
+    node.focus({ preventScroll: true });
+    node.scrollIntoView({ block: "center", behavior: "smooth" });
+    const timer = window.setTimeout(() => {
+      setHighlightAccount((current) =>
+        current && current.nonce === highlightAccount.nonce ? null : current,
+      );
+    }, 1600);
+    return () => window.clearTimeout(timer);
+  }, [highlightAccount]);
+
   if (!isTauri()) return null;
 
   const modalSpec = modalPlatform ? SPEC_MAP[modalPlatform] : null;
@@ -949,14 +995,25 @@ export default function AccountSection() {
             {visibleSpecs.map((spec) => {
               const item = credMap.get(spec.id);
               const name = t("platformName." + spec.id, { defaultValue: spec.id });
+              const highlighted = highlightAccount?.platform === spec.id;
+              const cardFocusProps = {
+                id: `account-platform-${spec.id}`,
+                "data-account-platform": spec.id,
+                tabIndex: -1,
+                "aria-label": name,
+              } as const;
 
               if (!item) {
                 const hint = t(spec.hintKey);
                 return (
                   <article
                     key={spec.id}
+                    {...cardFocusProps}
                     style={platformBrandStyle(spec.id)}
-                    className="platform-tile flex h-full flex-col rounded-panel border border-line bg-surface p-3.5 shadow-[var(--shadow-card)] transition-all hover:-translate-y-px hover:border-line-strong"
+                    className={cx(
+                      "platform-tile flex h-full flex-col rounded-panel border border-line bg-surface p-3.5 shadow-[var(--shadow-card)] transition-all hover:-translate-y-px hover:border-line-strong",
+                      highlighted && "ring-2 ring-accent",
+                    )}
                   >
                     <div className="flex items-center gap-2.5">
                       <PlatformBadge platform={spec.id} size="sm" />
@@ -1033,12 +1090,14 @@ export default function AccountSection() {
               return (
                 <article
                   key={spec.id}
+                  {...cardFocusProps}
                   style={platformBrandStyle(spec.id)}
                   className={cx(
                     "platform-tile flex h-full flex-col rounded-panel border p-3.5 shadow-[var(--shadow-card)] transition-all hover:-translate-y-px",
                     expired
                       ? "border-warn/40 bg-warn/[0.035]"
                       : "border-line bg-surface hover:border-line-strong",
+                    highlighted && "ring-2 ring-accent",
                   )}
                 >
                   <div className="flex items-center gap-2.5">

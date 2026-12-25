@@ -4,7 +4,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { AnimatePresence, LayoutGroup, motion, useReducedMotion } from "motion/react";
 import { Check, Undo2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import i18n, { detectSystemLanguage, setLanguagePreference, type Language } from "../../i18n";
+import i18n, { detectSystemLanguage, type Language } from "../../i18n";
 import {
   appInfo,
   ffmpegStatus,
@@ -16,8 +16,6 @@ import {
   trashInfo,
   trashOpen,
   settingsUpdate,
-  settingsPreferences,
-  type Preferences,
   type AppInfo,
   type FfmpegStatus,
   type FilenamePreview,
@@ -35,7 +33,7 @@ import { SearchField } from "../../components/arc/search-field/search-field";
 import { SelectMenu } from "../../components/ui/SelectMenu";
 import InfoTip from "../../components/ui/InfoTip";
 import InlineAlert from "../../components/ui/InlineAlert";
-import AccountSection from "./AccountSection";
+import AccountSection, { type AccountFocusTarget } from "./AccountSection";
 import ProxySection from "./ProxySection";
 import DanmakuSettingsPanel from "../watch/DanmakuSettingsPanel";
 import "../watch/player-controls.css";
@@ -51,13 +49,34 @@ import {
 import { unsignedSetting } from "./numberInput";
 import {
   countDeferredSettingChanges,
-  IMMEDIATE_SETTING_KEYS,
   PROXY_SETTING_KEYS,
   settingValuesEqual,
-  settingsChanges,
 } from "./settingsDiff";
 import { invalidateRequestSeq, isLatestRequestSeq, nextRequestSeq } from "../../lib/requestSequence";
-import { buildSettingsUndo, type SettingsUndo } from "./settingsUndo.ts";
+import type { createImmediatePreferenceWriter, ImmediateKey } from "./preferenceSync.ts";
+import type { SettingsUndo } from "./settingsUndo.ts";
+import type { SettingsLeaveSaveResult } from "../../lib/settingsLeaveGuard.ts";
+import {
+  followProxyRuntimeSettings,
+  parseSettingsBaseline,
+  planProxyRuntimeSync,
+} from "./settingsDraft.ts";
+import {
+  createSettingsEditJournal,
+  createSettingsSaveFlow,
+  type SettingsSyncBridge,
+} from "./settingsSaveFlow.ts";
+import type { SettingsConfirmationTracker } from "./settingsConfirmation.ts";
+
+export type { SettingsSyncBridge } from "./settingsSaveFlow.ts";
+
+/**
+ * 设置保存结果：
+ * - ok=false 表示保存被代理冲突/校验/异常拦下，草稿保持不变；
+ * - hasPendingDraft 表示保存期间又新增了未保存草稿，离页协调器必须留在设置页保留新增修改，
+ *   不得用这次保存结果清脏或继续切页。
+ */
+export type SettingsSaveResult = SettingsLeaveSaveResult<SettingsUndo>;
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
@@ -374,27 +393,65 @@ function Section({ id, focus, title, tip, children }: {
 
 type Props = {
   initialPage?: PageKey;
-  onSaved: (settings: Settings) => void;
+  /** 从任务中心账号入口传入的一次性平台定向；只在账号页消费一次。 */
+  accountFocus?: AccountFocusTarget | null;
+  onAccountFocusHandled?: () => void;
+  /** 后端确认的保存结果与写入顺序；返回当前界面实际语言用于保存提示。 */
+  onSaved: (settings: Settings, writeOrder: number) => string | void;
+  /** 本次保存已提交落库（等待运行快照之前），用于作废更早的暂存离页撤销。 */
+  onSaveCommitted?: () => void;
   onDirtyChange?: (dirty: boolean, changedCount: number) => void;
   /** 把保存动作交给 App：离开设置时先默认保存，并记住保存前的值用于撤销。 */
-  onRegisterSave?: (save: ((options?: { quiet?: boolean }) => Promise<SettingsUndo | null>) | null) => void;
-  /** 顶栏改了主题/语言后，把新值同步进来，避免保存时用旧值覆盖。 */
-  onRegisterSync?: (sync: ((patch: Partial<Settings>) => void) | null) => void;
+  onRegisterSave?: (save: ((options?: { quiet?: boolean }) => Promise<SettingsSaveResult>) | null) => void;
+  /** 顶栏改了主题/语言后，把乐观值、成功确认与失败权威回填同步进来。 */
+  onRegisterSync?: (sync: SettingsSyncBridge | null) => void;
+  /** 与 App 共享的已落库确认快照（按字段提交顺序保护）。 */
+  settingsConfirmation: SettingsConfirmationTracker;
+  writeImmediate: ReturnType<typeof createImmediatePreferenceWriter>;
 };
 
 export default function SettingsView({
   initialPage,
+  accountFocus,
+  onAccountFocusHandled,
   onSaved,
+  onSaveCommitted,
   onDirtyChange,
   onRegisterSave,
   onRegisterSync,
+  writeImmediate,
+  settingsConfirmation,
 }: Props) {
   const { t, i18n: i18nInstance } = useTranslation();
   const previewLanguage = i18nInstance.resolvedLanguage ?? i18nInstance.language;
   const [page, setPage] = useState<PageKey>(initialPage ?? "account");
-  const [settings, setSettings] = useState<Settings | null>(null);
+  const [settings, setSettingsValue] = useState<Settings | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
-  const [initial, setInitial] = useState("");
+  const [initial, setInitialValue] = useState("");
+  // 同步维护最新表单与基线引用，异步保存/等待期间也能准确判断实际草稿差异。
+  const settingsRef = useRef<Settings | null>(null);
+  const initialRef = useRef("");
+  const setSettings = useCallback(
+    (next: Settings | null | ((current: Settings | null) => Settings | null)) => {
+      const value = typeof next === "function" ? next(settingsRef.current) : next;
+      settingsRef.current = value;
+      setSettingsValue(value);
+    },
+    [],
+  );
+  const setInitial = useCallback((next: string | ((current: string) => string)) => {
+    const value = typeof next === "function" ? next(initialRef.current) : next;
+    initialRef.current = value;
+    setInitialValue(value);
+  }, []);
+  // 保存/重新加载的单调递增序号：只有重新加载或卸载会让在途保存回包失效；顶栏外部同步不作废保存结果。
+  const saveSeq = useRef(0);
+  const mountedRef = useRef(true);
+  const savingRef = useRef<Promise<SettingsSaveResult> | null>(null);
+  // 记录一次保存发起后的表单写入与顶栏外部同步，用于合并回包、保留二次草稿与剔除不该撤销的字段。
+  const journal = useMemo(() => createSettingsEditJournal(), []);
+  const loadFailedRef = useRef(loadFailed);
+  loadFailedRef.current = loadFailed;
   const [saving, setSaving] = useState(false);
   const [pickerBusy, setPickerBusy] = useState(false);
   const pickerBusyRef = useRef(false);
@@ -414,10 +471,21 @@ export default function SettingsView({
   const [proxyRevision, setProxyRevision] = useState<number | null>(null);
   const proxyRevisionRef = useRef<number | null>(null);
   const [proxyConflict, setProxyConflict] = useState(false);
+  const proxyConflictRef = useRef(proxyConflict);
+  proxyConflictRef.current = proxyConflict;
 
   const rememberProxyRevision = useCallback((revision: number | null) => {
     proxyRevisionRef.current = revision;
     setProxyRevision(revision);
+  }, []);
+
+  // 卸载时作废在途保存，避免迟到回包提示或改写已卸载组件；StrictMode 重新挂载时恢复。
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      invalidateRequestSeq(saveSeq);
+    };
   }, []);
 
   const changedCount = useMemo(() => {
@@ -441,15 +509,27 @@ export default function SettingsView({
       return false;
     }
   }, [settings, initial]);
-  const proxyDirtyRef = useRef(proxyDirty);
-  proxyDirtyRef.current = proxyDirty;
+  // 异步回包落地时读取最新 refs，判断代理表单是否仍相对基线有草稿。
+  const hasProxyDraftFromRefs = useCallback(() => {
+    const currentForm = settingsRef.current;
+    const currentBaseline = parseSettingsBaseline(initialRef.current);
+    if (!currentForm || !currentBaseline) return false;
+    return PROXY_SETTING_KEYS.some(
+      (key) =>
+        !settingValuesEqual(
+          key,
+          currentBaseline[key as keyof Settings],
+          currentForm[key as keyof Settings],
+        ),
+    );
+  }, []);
   const reduceMotion = useReducedMotion();
   const isWindows = /Win/.test(navigator.platform || navigator.userAgent);
   const isMac = info?.platform
     ? /mac|darwin/i.test(info.platform)
     : /Mac/i.test(navigator.platform || navigator.userAgent);
 
-  // App 负责拿这个状态决定切页前是否要确认保存/放弃。
+  // 初始加载失败且没有任何表单/草稿时允许直接离页；save 仍会拒绝写入未加载表单。
   useEffect(() => {
     onDirtyChange?.(dirty, changedCount);
   }, [changedCount, dirty, onDirtyChange]);
@@ -469,24 +549,42 @@ export default function SettingsView({
     return t("settings.ffmpegSourceMissing");
   }, [ffmpeg, t]);
 
+  const readSettingsConfirmed = useCallback(
+    (current: () => boolean) => settingsConfirmation.readIfCurrent(settingsGet, current),
+    [settingsConfirmation],
+  );
+
   const load = useCallback(async () => {
     if (!isTauri()) return;
+    // 重新加载会替换表单与基线：作废此前在途保存的回包，防止旧结果覆盖新读到的设置。
+    const seq = invalidateRequestSeq(saveSeq);
+    const current = () => mountedRef.current && isLatestRequestSeq(saveSeq, seq);
+    journal.clear();
     setLoadFailed(false);
     try {
       // 先取运行快照里的配置版本再读设置：基准版本宁可比设置旧（保存时由后端拒绝并要求核对），
       // 也不能比设置新，否则基于旧地址的草稿会被误放行。
       const snapshot = await proxyRuntime().catch(() => null);
-      const loaded = await settingsGet();
+      const loaded = await readSettingsConfirmed(current);
+      if (!loaded || !current()) return;
+      // 加载期间到达的外部预览/确认写入已记入 journal（开始时已 clear）：
+      // 叠加到刚读到的旧基线上，避免挂载瞬间覆盖更晚的外部预览。
+      const pendingExternal = journal.snapshot().externalWrites;
+      const merged =
+        Object.keys(pendingExternal).length > 0
+          ? ({ ...loaded, ...pendingExternal } as Settings)
+          : loaded;
       rememberProxyRevision(snapshot?.configRevision ?? null);
-      setSettings(loaded);
-      setInitial(JSON.stringify(loaded));
+      setSettings(merged);
+      setInitial(JSON.stringify(merged));
       setSizeDraft(null);
       setProxyConflict(false);
     } catch (err) {
+      if (!current()) return;
       setLoadFailed(true);
       notify.error(err);
     }
-  }, [notify, rememberProxyRevision]);
+  }, [journal, notify, readSettingsConfirmed, rememberProxyRevision, setInitial, setSettings]);
 
   const loadFfmpeg = useCallback(async () => {
     if (!isTauri()) return;
@@ -506,10 +604,92 @@ export default function SettingsView({
     }
   }, []);
 
+  const onSavedRef = useRef(onSaved);
+  onSavedRef.current = onSaved;
+  const onSaveCommittedRef = useRef(onSaveCommitted);
+  onSaveCommittedRef.current = onSaveCommitted;
+  const translate = useCallback(
+    (key: string, params?: Record<string, unknown>) => i18n.t(key, params as never) as unknown as string,
+    [],
+  );
+  const openProxyPage = useCallback(() => {
+    setPage("proxy");
+    setQuery("");
+  }, []);
+  const resolveSavedLanguage = useCallback((confirmed: Settings) => {
+    const preference =
+      confirmed.language === "system" ? "system" : (confirmed.language as Language);
+    return preference === "system" ? detectSystemLanguage() : preference;
+  }, []);
+  const refreshAfterSave = useCallback(() => {
+    void loadLogs();
+    void loadFfmpeg();
+  }, [loadLogs, loadFfmpeg]);
+  const saveFlow = useMemo(
+    () =>
+      createSettingsSaveFlow({
+        nextSaveSeq: () => nextRequestSeq(saveSeq),
+        isLatestSave: (seq) => isLatestRequestSeq(saveSeq, seq),
+        isMounted: () => mountedRef.current,
+        getLoadFailed: () => loadFailedRef.current,
+        getProxyConflict: () => proxyConflictRef.current,
+        getForm: () => settingsRef.current,
+        getBaselineJson: () => initialRef.current,
+        getProxyRevision: () => proxyRevisionRef.current,
+        applyForm: setSettings,
+        applyBaseline: setInitial,
+        setSaving,
+        rememberProxyRevision,
+        setProxyConflict,
+        openProxyPage,
+        notifyError: notify.error,
+        notifySuccess: notify.success,
+        translate,
+        settingsUpdate,
+        proxyRuntime,
+        checkProxyUrl,
+        onSaved: (next, order) => onSavedRef.current(next, order),
+        onSaveCommitted: () => onSaveCommittedRef.current?.(),
+        onAfterSavedRefresh: refreshAfterSave,
+        resolveSavedLanguage,
+        confirmation: settingsConfirmation,
+        journal,
+        savingRef,
+      }),
+    [
+      journal,
+      notify,
+      openProxyPage,
+      refreshAfterSave,
+      rememberProxyRevision,
+      resolveSavedLanguage,
+      setInitial,
+      setSettings,
+      settingsConfirmation,
+      translate,
+    ],
+  );
+
   // 从「找不到 ffmpeg」横幅进入时直接落到存储页，省掉一次导航。
   useEffect(() => {
     if (initialPage) setPage(initialPage);
   }, [initialPage]);
+
+  // 账号入口带平台时切到账号页并清空搜索，避免搜索面板/其他子页遮住目标卡片。
+  useEffect(() => {
+    if (!accountFocus) return;
+    setPage("account");
+    setQuery("");
+    setFocusId(null);
+  }, [accountFocus?.nonce, accountFocus?.platform]);
+
+  // 从账号页切换到其他设置页时丢弃尚未消费的定向，避免之后回到账号页残留上次高亮。
+  const previousSettingsPageRef = useRef(page);
+  useEffect(() => {
+    const previous = previousSettingsPageRef.current;
+    previousSettingsPageRef.current = page;
+    if (previous === "account" && page !== "account") onAccountFocusHandled?.();
+  }, [page, onAccountFocusHandled]);
 
   // 应用内通知「设置 → 代理」：P2N 在 App 侧派发 CustomEvent 并写入 sessionStorage 一次性标记；
   // 首次进入设置页补查并消费，兼容 'omnirec:open-proxy'='1' 与共享入口 openPage='proxy' 两种写法。
@@ -556,250 +736,161 @@ export default function SettingsView({
     return () => stopPolling();
   }, [load, loadLogs, loadFfmpeg]);
 
+  // 同值 patch 或编辑后复原都由相邻基线实际差异判定，不再用编辑次数推断草稿。
   const patch = (next: Partial<Settings>) => {
-    setSettings((current) => (current ? { ...current, ...next } : current));
+    saveFlow.patchForm(next);
   };
 
-  // Each response advances the persisted baseline. Only roll back a control if
-  // the user has not selected another value while its write was in flight.
   const saveImmediate = useCallback(
-    async (next: Preferences) => {
-      if (!settings || !isTauri()) return;
-      setSettings((current) => current && { ...current, ...next });
-      try {
-        await settingsPreferences(next);
-        setInitial((base) => base && JSON.stringify({ ...JSON.parse(base), ...next }));
-      } catch (err) {
-        const stored = await settingsGet().catch(() => settings);
-        setSettings((current) => {
-          if (!current) return current;
-          const rollback = Object.fromEntries(Object.entries(next)
-            .filter(([key, value]) => current[key as keyof Preferences] === value)
-            .map(([key]) => [key, stored[key as keyof Preferences]]));
-          return { ...current, ...rollback };
-        });
-        notify.error(err);
-      }
+    <K extends ImmediateKey,>(key: K, value: Settings[K]) => {
+      const current = settingsRef.current;
+      if (!current || !isTauri()) return;
+      const before = parseSettingsBaseline(initialRef.current)?.[key] ?? current[key];
+      saveFlow.patchForm({ [key]: value });
+      return writeImmediate(key, value, before);
     },
-    [notify, settings],
+    [saveFlow, writeImmediate],
   );
 
-  // 保存/外部同步的单调递增序号：过时的 settingsUpdate 回包不能再把界面拉回旧主题/语言。
-  const saveSeq = useRef(0);
-
-  // 顶栏是设置页之外的另一个写入口：它改主题/语言时，把新值同步到本地
-  // settings 和 initial，否则保存会把顶栏刚写入的旧值覆盖回去。
-  const syncExternal = useCallback((next: Partial<Settings>) => {
-    invalidateRequestSeq(saveSeq);
-    setSettings((current) => (current ? { ...current, ...next } : current));
-    setInitial((current) => {
-      if (!current) return current;
-      try {
-        return JSON.stringify({ ...(JSON.parse(current) as Settings), ...next });
-      } catch {
-        return current;
-      }
-    });
-  }, []);
-
-  const savingRef = useRef<Promise<SettingsUndo | null> | null>(null);
+  // 顶栏是设置页之外的另一个写入口：把新值同步到本地 settings 与持久基线，并记录为外部覆盖；
+  // 不再作废正在进行的保存结果（写库顺序由 IPC 串行队列保证）。
+  const syncExternal = useCallback(
+    (next: Partial<Settings>) => {
+      saveFlow.syncExternal(next);
+    },
+    [saveFlow],
+  );
+  const syncBridge = useMemo<SettingsSyncBridge>(
+    () => ({
+      syncExternal,
+      confirmExternal: saveFlow.confirmExternal,
+      reconcileExternal: saveFlow.reconcileExternal,
+    }),
+    [saveFlow, syncExternal],
+  );
 
   // 运行快照的配置版本变了，但不是我方保存：草稿没碰代理字段就跟随最新已保存配置；
   // 草稿已改代理字段则只标记并发冲突并保留草稿，避免旧地址覆盖别处刚保存的新地址。
   useEffect(() => {
     if (!runtime) return;
-    // 版本一致不自动清除冲突标记：只有「重新核对」、重新载入或干净草稿自动跟随成功才解除，
-    // 避免快照刷新迟到时把后端刚拒绝的冲突提示提前抹掉。
-    if (runtime.configRevision === proxyRevision) return;
-    if (savingRef.current || saving) return;
-    if (proxyDirty) {
+    // 版本一致或运行快照落后于本地已绑定版本时不自动清除/标记冲突：
+    // 只有「重新核对」、重新载入或干净草稿自动跟随成功才解除，避免旧快照误报冲突；
+    // 快照确实更新且有代理草稿时才提示冲突，避免外部新配置覆盖草稿。
+    const decision = planProxyRuntimeSync({
+      runtimeRevision: runtime.configRevision,
+      localRevision: proxyRevision,
+      saving: savingRef.current !== null || saving,
+      proxyDirty,
+    });
+    if (decision === "ignore") return;
+    if (decision === "conflict") {
       setProxyConflict(true);
       return;
     }
     let cancelled = false;
-    void settingsGet()
-      .then((fresh) => {
-        // 读取期间用户开始编辑代理草稿：不能用最新已保存值覆盖正在输入的内容。
-        if (cancelled || proxyDirtyRef.current) return;
-        rememberProxyRevision(runtime.configRevision);
+    const seq = saveSeq.current;
+    const current = () =>
+      !cancelled && mountedRef.current && isLatestRequestSeq(saveSeq, seq) &&
+      proxyRevisionRef.current === proxyRevision && !savingRef.current;
+    void followProxyRuntimeSettings({
+      targetRevision: runtime.configRevision,
+      getLocalRevision: () => proxyRevisionRef.current,
+      hasProxyDraft: hasProxyDraftFromRefs,
+      isCancelled: () => !current(),
+      isSaving: () => savingRef.current !== null,
+      load: () => readSettingsConfirmed(current),
+      apply: (fresh, revision) => {
+        rememberProxyRevision(revision);
         setProxyConflict(false);
-        setSettings((current) =>
-          current
-            ? {
-                ...current,
-                proxyEnabled: fresh.proxyEnabled,
-                proxyUrl: fresh.proxyUrl,
-                proxyPlatforms: fresh.proxyPlatforms,
-              }
-            : current,
-        );
+        const freshProxy = {
+          proxyEnabled: fresh.proxyEnabled,
+          proxyUrl: fresh.proxyUrl,
+          proxyPlatforms: fresh.proxyPlatforms,
+        };
+        journal.recordForm(freshProxy);
+        journal.recordBaseline(freshProxy);
+        setSettings((current) => (current ? { ...current, ...freshProxy } : current));
         setInitial((current) => {
           if (!current) return current;
           try {
             return JSON.stringify({
               ...(JSON.parse(current) as Settings),
-              proxyEnabled: fresh.proxyEnabled,
-              proxyUrl: fresh.proxyUrl,
-              proxyPlatforms: fresh.proxyPlatforms,
+              ...freshProxy,
             });
           } catch {
             return current;
           }
         });
-      })
-      .catch(() => {
-        if (!cancelled) setProxyConflict(true);
-      });
+      },
+      onError: () => setProxyConflict(true),
+    });
     return () => {
       cancelled = true;
     };
-  }, [runtime, proxyRevision, proxyDirty, saving, rememberProxyRevision]);
+  }, [
+    runtime,
+    proxyRevision,
+    proxyDirty,
+    saving,
+    rememberProxyRevision,
+    hasProxyDraftFromRefs,
+    setInitial,
+    setSettings,
+    journal,
+    readSettingsConfirmed,
+  ]);
 
   // 并发冲突后的「重新核对」：先读版本再读设置，只刷新基线里的代理字段，保留用户草稿与其他字段基线。
+  const recheckSeq = useRef(0);
   const reloadSavedBaseline = useCallback(async () => {
-    const snapshot = await proxyRuntime();
-    const fresh = await settingsGet();
+    const seq = saveSeq.current;
+    const request = nextRequestSeq(recheckSeq);
+    const revision = proxyRevisionRef.current;
+    const current = () =>
+      mountedRef.current && isLatestRequestSeq(saveSeq, seq) &&
+      isLatestRequestSeq(recheckSeq, request) && proxyRevisionRef.current === revision;
+    const snapshot = await proxyRuntime().catch((error) => {
+      if (current()) throw error;
+      return null;
+    });
+    if (!snapshot || !current() || (revision !== null && snapshot.configRevision < revision)) return;
+    const fresh = await readSettingsConfirmed(current);
+    if (!fresh || !current()) return;
     rememberProxyRevision(snapshot.configRevision);
+    const freshProxy = {
+      proxyEnabled: fresh.proxyEnabled,
+      proxyUrl: fresh.proxyUrl,
+      proxyPlatforms: fresh.proxyPlatforms,
+    };
+    // 读取按发起前的确认水位合并；表单/基线只刷新代理三键，保留其他字段的用户草稿。
+    journal.recordBaseline(freshProxy);
     setInitial((current) => {
       if (!current) return JSON.stringify(fresh);
       try {
         return JSON.stringify({
           ...(JSON.parse(current) as Settings),
-          proxyEnabled: fresh.proxyEnabled,
-          proxyUrl: fresh.proxyUrl,
-          proxyPlatforms: fresh.proxyPlatforms,
+          ...freshProxy,
         });
       } catch {
         return JSON.stringify(fresh);
       }
     });
     setProxyConflict(false);
-  }, [rememberProxyRevision]);
+  }, [journal, readSettingsConfirmed, rememberProxyRevision, setInitial]);
 
-  // 返回本次保存的撤销快照（失败返回 null）；App 用它做「撤销本次保存」。
-  const save = useCallback((options?: { quiet?: boolean }): Promise<SettingsUndo | null> => {
-    const running = savingRef.current;
-    if (running) return running;
-    if (!settings || !initial) return Promise.resolve(null);
-    const seq = nextRequestSeq(saveSeq);
-    // 撤销要回到「保存前的数据库值」，也就是脏状态基线 initial；settings 里已经是本次修改后的值。
-    let previous: Settings;
-    try {
-      previous = JSON.parse(initial) as Settings;
-    } catch {
-      return Promise.resolve(null);
-    }
-    const task = (async () => {
-      setSaving(true);
-      try {
-        const changed = settingsChanges(previous, settings);
-        for (const key of IMMEDIATE_SETTING_KEYS) delete (changed as Record<string, unknown>)[key];
-        if (Object.keys(changed).length === 0) {
-          return null;
-        }
-        const proxyChanged = PROXY_SETTING_KEYS.some((key) => key in changed);
-        const proxyRevision = proxyRevisionRef.current;
-        if (proxyChanged) {
-          // 并发冲突未核对前不写库：保留草稿并留在页面；离开设置触发的自动保存同样会被拦下。
-          if (proxyConflict || proxyRevision === null) {
-            setProxyConflict(true);
-            notify.error(i18n.t("proxy.conflict.toast"));
-            setPage("proxy");
-            setQuery("");
-            return null;
-          }
-          // 非空地址（包括关闭状态）必须先通过格式校验；校验失败不发送 IPC，后端仍是最终裁决。
-          const urlCheck = checkProxyUrl(settings.proxyEnabled ?? false, settings.proxyUrl ?? "");
-          if (urlCheck?.blocking) {
-            notify.error(
-              i18n.t(`proxy.issues.${urlCheck.issue}`, {
-                defaultValue: i18n.t("proxy.issues.invalid"),
-              }),
-            );
-            // 跳回代理页让用户直接看到对应字段的错误提示与粘贴拦截结果。
-            setPage("proxy");
-            setQuery("");
-            return null;
-          }
-        }
-        const savedResult = await settingsUpdate(changed, {
-          changedKeys: Object.keys(changed),
-          ...(proxyChanged && proxyRevision !== null ? { proxyRevision } : {}),
-        });
-        // 新一次保存或顶栏外改已发生：旧回包直接丢弃，不应用旧状态/语言/回调。
-        if (!isLatestRequestSeq(saveSeq, seq)) return null;
-        const result = savedResult.settings;
-        // 原子回包给出的是本次提交后的精确版本；旧版后端没有该字段时绝不能事后读快照猜测。
-        const savedProxyRevision = savedResult.proxyRevision;
-        setSettings((current) => current && { ...result, ...settingsChanges(settings, current) });
-        setInitial((current) => {
-          // 基线 = 后端保存结果 + 保存期间基线本身被外部同步的字段（例如顶栏切换主题/语言）。
-          if (!current) return JSON.stringify(result);
-          try {
-            return JSON.stringify({
-              ...result,
-              ...settingsChanges(previous, JSON.parse(current) as Settings),
-            });
-          } catch {
-            return JSON.stringify(result);
-          }
-        });
-        if (proxyChanged) {
-          // 版本缺失时需要重新核对，不能猜测此后读到的版本仍属于这份草稿。
-          rememberProxyRevision(savedProxyRevision);
-          await proxyRuntime().catch(() => undefined);
-        }
-        // 存活的是「偏好」而不是解析后的语言：选「跟随系统」后再次保存也要把 system 写进 localStorage，
-        // 否则下次启动仍会读到上一次的具体语言。
-        const savedLanguage = result.language === "system" ? detectSystemLanguage() : (result.language as Language);
-        setLanguagePreference(result.language === "system" ? "system" : savedLanguage);
-        onSaved(result);
-        void loadLogs();
-        void loadFfmpeg();
-        // save 闭包捕获的是切换语言前的 t；提示文案要按刚保存的语言取，否则会滞后一版。
-        if (!options?.quiet) notify.success(i18n.t("settings.savedAll", { lng: savedLanguage }));
-        return buildSettingsUndo(previous, changed, savedProxyRevision);
-      } catch (err) {
-        if (isLatestRequestSeq(saveSeq, seq)) {
-          const code =
-            err && typeof err === "object" ? (err as { code?: unknown }).code : undefined;
-          if (code === "proxy_conflict") {
-            // 后端拒绝旧版本代理草稿：用本地化文案提示，并立即重读快照显示重新核对入口。
-            setProxyConflict(true);
-            setPage("proxy");
-            setQuery("");
-            notify.error(i18n.t("proxy.conflict.toast"));
-            void proxyRuntime().catch(() => undefined);
-          } else {
-            notify.error(err);
-            // 代理字段可能因并发版本冲突被后端拒绝：立刻重读快照，让冲突提示与重新核对入口出现。
-            if (PROXY_SETTING_KEYS.some((key) => key in settingsChanges(previous, settings))) {
-              void proxyRuntime().catch(() => undefined);
-            }
-          }
-        }
-        return null;
-      } finally {
-        setSaving(false);
-      }
-    })();
-    savingRef.current = task;
-    void task.finally(() => {
-      if (savingRef.current === task) savingRef.current = null;
-    });
-    return task;
-  }, [settings, initial, onSaved, loadLogs, loadFfmpeg, notify, proxyConflict, rememberProxyRevision]);
+  // 返回本次保存结果与撤销快照：按实际未保存差异判断草稿，不把版本号变化等同于新草稿；
+  // 保存期间出现真实新修改时标记 hasPendingDraft，让离页协调器留在设置页保留修改。
+  const save = useCallback(
+    (options?: { quiet?: boolean }): Promise<SettingsSaveResult> => saveFlow.save(options),
+    [saveFlow],
+  );
 
-  // 浮层里的「撤销」只回滚本地草稿，不写库；用户随后可以继续编辑或保存。
+  // 浮层里的「撤销」只回滚本地草稿，不写库；保留未确认外部偏好来源，避免失败回填被误判为草稿。
   const undoChanges = useCallback(() => {
-    if (!initial) return;
-    try {
-      setSettings(JSON.parse(initial) as Settings);
-      setSizeDraft(null);
-    } catch {
-      // initial 只由 JSON.stringify 写入，解析失败时保持现状即可。
-    }
-  }, [initial]);
+    if (!parseSettingsBaseline(initialRef.current)) return;
+    saveFlow.discardFormDrafts();
+    setSizeDraft(null);
+  }, [saveFlow]);
 
   const saveItems = useMemo<ButtonGroupItem[]>(
     () => [
@@ -828,9 +919,9 @@ export default function SettingsView({
   }, [onRegisterSave, save]);
 
   useEffect(() => {
-    onRegisterSync?.(syncExternal);
+    onRegisterSync?.(syncBridge);
     return () => onRegisterSync?.(null);
-  }, [onRegisterSync, syncExternal]);
+  }, [onRegisterSync, syncBridge]);
 
   useEffect(() => {
     if (!focusId) return;
@@ -1039,7 +1130,12 @@ export default function SettingsView({
     }
 
     if (page === "account") {
-      return <AccountSection />;
+      return (
+        <AccountSection
+          accountFocus={accountFocus}
+          onAccountFocusHandled={onAccountFocusHandled}
+        />
+      );
     }
 
     if (page === "danmaku") {
@@ -2076,7 +2172,7 @@ export default function SettingsView({
                   { key: "quit", label: t("settings.closeQuit") },
                 ]}
                 value={closeIsQuit ? "quit" : "tray"}
-                onChange={(next) => saveImmediate({ closeAction: next })}
+                onChange={(next) => saveImmediate("closeAction", next)}
               />
             </Row>
           </Section>
@@ -2090,7 +2186,7 @@ export default function SettingsView({
             >
               <Switch
                 checked={settings.preventSleep}
-                onChange={(next) => saveImmediate({ preventSleep: next })}
+                onChange={(next) => saveImmediate("preventSleep", next)}
                 label={t("settings.preventSleep")}
               />
             </Row>

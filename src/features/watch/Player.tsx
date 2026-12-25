@@ -30,9 +30,12 @@ import {
 } from "./PlayerIcons";
 import {
   computeInitialStartPosition,
+  containsSeekTarget,
   isManifestStageError,
   MANIFEST_BOOT_TIMEOUT_MS,
   manifestRetryDelayMs,
+  prepareNativeReplayStart,
+  prepareReplayStart,
   stepPlaybackWatchdog,
   type PlaybackWatchdogState,
 } from "./hlsRecovery";
@@ -196,13 +199,6 @@ const EMPTY_STATS: PlayerStats = {
   dropRate: 0,
   dropRatio: 0,
 };
-
-function containsSeekTarget(ranges: TimeRanges, target: number): boolean {
-  for (let index = 0; index < ranges.length; index += 1) {
-    if (ranges.start(index) <= target && target <= ranges.end(index)) return true;
-  }
-  return false;
-}
 
 /** 输入法/可编辑控件里的 Escape 不归播放器浮层处理。 */
 function isEditableEventTarget(target: EventTarget | null): boolean {
@@ -696,8 +692,12 @@ export default function Player({
   startAtRef.current = startAtSec ?? 0;
   // HLS 切源时 currentTime 会先返回 0，再应用起播偏移。只有用户回拖才播放预留的前段。
   const seekFloorRef = useRef(startAtRef.current);
+  const replayStartRef = useRef<ReturnType<
+    typeof prepareReplayStart | typeof prepareNativeReplayStart
+  > | null>(null);
   const readPositionMs = (video = videoRef.current) => {
     if (!video || video !== videoRef.current || video.readyState < 1) return undefined;
+    if (replayStartRef.current && !replayStartRef.current.aligned()) return undefined;
     if (!video.seeking) seekFloorRef.current = Math.max(seekFloorRef.current, video.currentTime);
     return Math.min(windowEndMs, startMs + seekFloorRef.current * 1000);
   };
@@ -754,9 +754,9 @@ export default function Player({
   const startPausedRef = useRef(startPaused);
   startPausedRef.current = startPaused;
 
-  const startPlayback = (video: HTMLVideoElement) => {
+  const startPlayback = (video: HTMLVideoElement, paused = startPausedRef.current) => {
     const gen = ++playGenRef.current;
-    if (startPausedRef.current) return;
+    if (paused) return;
     startingRef.current = true;
     video.muted = true;
     void video
@@ -1029,6 +1029,17 @@ export default function Player({
       let retryTimer: number | undefined;
       let bootTimeout: number | undefined;
       let wd = 0;
+      const replayStart = initialStartSec > 0
+        ? prepareReplayStart(
+            video,
+            initialStartSec,
+            startPausedRef.current,
+            () => !destroyed && !fatalFired && sourceRef.current.token === sourceToken &&
+              video === videoRef.current,
+            () => startPlayback(video, false),
+          )
+        : null;
+      replayStartRef.current = replayStart;
       const clearRecoveryCycleTimer = () => {
         if (recoveryCycleTimer !== undefined) {
           window.clearTimeout(recoveryCycleTimer);
@@ -1038,6 +1049,8 @@ export default function Player({
       const reportFatal = (detail: string) => {
         if (destroyed || fatalFired || sourceRef.current.token !== sourceToken) return;
         fatalFired = true;
+        replayStart?.cancel();
+        if (replayStart) setPlaying(false);
         clearRecoveryCycleTimer();
         window.clearInterval(wd);
         window.clearTimeout(retryTimer);
@@ -1089,6 +1102,7 @@ export default function Player({
           recoveryState = clearMediaRecoveryCycle(recoveryState);
         }, MEDIA_RECOVERY_DEDUPE_MS);
         reportClockRecovery("hls-media-recovery", video);
+        replayStart?.resetMedia();
         hls.recoverMediaError();
       };
       const onHlsVideoError = () => {
@@ -1102,22 +1116,26 @@ export default function Player({
       const onHlsMediaRecovered = () => {
         clearRecoveryCycleTimer();
         recoveryState = createMediaRecoveryState();
+        replayStart?.onBuffered();
       };
       hlsRef.current = hls;
       video.addEventListener("error", onHlsVideoError);
       hls.on(Hls.Events.MEDIA_ATTACHED, closeRecoveryCycle);
       hls.on(Hls.Events.FRAG_BUFFERED, onHlsMediaRecovered);
+      if (replayStart) hls.on(Hls.Events.LEVEL_UPDATED, replayStart.tryStart);
       hls.attachMedia(video);
       hls.loadSource(url);
       bootTimeout = window.setTimeout(() => {
         if (!manifestLoaded) reportFatal("manifestLoadTimeOut");
       }, MANIFEST_BOOT_TIMEOUT_MS);
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        if (destroyed || fatalFired || sourceRef.current.token !== sourceToken) return;
         manifestLoaded = true;
         manifestRetries = 0;
         window.clearTimeout(bootTimeout);
         window.clearTimeout(retryTimer);
-        startPlayback(video);
+        if (!replayStart) startPlayback(video);
+        else if (replayStart.pendingTarget !== null) setPlaying(!replayStart.paused);
       });
       hls.on(Hls.Events.ERROR, (_event, data) => {
         if (!data.fatal || destroyed || fatalFired || sourceRef.current.token !== sourceToken) return;
@@ -1146,7 +1164,7 @@ export default function Player({
           if (hlsNetworkErrorAction(networkRecoveries) === "retry") {
             networkRecoveries += 1;
             reportClockRecovery("hls-network-recovery", video);
-            hls.startLoad();
+            hls.startLoad(replayStart?.pendingTarget ?? -1);
             return;
           }
           reportFatal(data.details);
@@ -1159,6 +1177,8 @@ export default function Player({
       let watchdog: PlaybackWatchdogState = { lastTime: -1, stalls: 0, stableTicks: 0 };
       wd = window.setInterval(() => {
         if (destroyed || fatalFired) return;
+        replayStart?.tryStart();
+        const pendingTarget = replayStart?.pendingTarget;
         const step = stepPlaybackWatchdog(watchdog, {
           manifestReady: manifestLoaded,
           readyState: video.readyState,
@@ -1166,6 +1186,7 @@ export default function Player({
           seeking: video.seeking,
           currentTime: video.currentTime,
           starting: startingRef.current,
+          waitingForPosition: pendingTarget != null,
           startPaused: startPausedRef.current,
         });
         watchdog = step.state;
@@ -1176,17 +1197,18 @@ export default function Player({
           reloadsRef.current = 0;
         }
         if (step.action === "nudge") {
-          hls.startLoad();
+          hls.startLoad(pendingTarget ?? -1);
           if (!step.awaitingFirstFrame) {
             // 点播没有「直播边缘」可回，卡住只能重载分片。
             const live = vod ? null : hls.liveSyncPosition;
             if (live !== null && Math.abs(live - video.currentTime) > 2) video.currentTime = live;
           }
         } else if (step.action === "reload") {
-          if (reloadsRef.current < 2) {
+          if (reloadsRef.current < 2 && !(pendingTarget != null && replayStart?.paused)) {
             reloadsRef.current += 1;
-            if (vod && Number.isFinite(video.currentTime) && video.currentTime > 0) {
-              resumeAtSecRef.current = video.currentTime;
+            const position = pendingTarget ?? video.currentTime;
+            if (vod && Number.isFinite(position) && (position > 0 || pendingTarget === 0)) {
+              resumeAtSecRef.current = position;
             }
             window.clearInterval(wd);
             pendingReloadCauseRef.current = "watchdog-reload";
@@ -1199,6 +1221,8 @@ export default function Player({
       }, 2000);
       return () => {
         destroyed = true;
+        replayStart?.cancel();
+        replayStartRef.current = null;
         playGenRef.current += 1;
         clearRecoveryCycleTimer();
         window.clearInterval(wd);
@@ -1213,18 +1237,32 @@ export default function Player({
     // Safari 走原生 HLS。首个分片就绪时 seekable 可能只到 2s，必须等
     // 目标位置进入 seekable 再 seek 起播；否则 currentTime 被夹回窗口头，
     // seekFloorRef 会把进度条和弹幕冻结几十秒。
-    let stopWaiting: (() => void) | undefined;
     let destroyed = false;
     let fatalFired = false;
     let metadataLoaded = false;
     let recoveryScheduled = false;
     let wd = 0;
+    const nativeStart = initialStartSec > 0
+      ? prepareNativeReplayStart(
+          video,
+          initialStartSec,
+          startPausedRef.current,
+          () => !destroyed && !fatalFired && !recoveryScheduled &&
+            sourceRef.current.token === sourceToken && video === videoRef.current,
+          () => startPlayback(video, false),
+        )
+      : null;
+    replayStartRef.current = nativeStart;
     const reportFatal = (detail: string) => {
       if (destroyed || fatalFired || sourceRef.current.token !== sourceToken) return;
       fatalFired = true;
       window.clearInterval(wd);
       window.clearTimeout(bootTimeout);
-      stopWaiting?.();
+      if (nativeStart) {
+        nativeStart.cancel();
+        window.clearTimeout(clickTimer.current);
+        setPlaying(false);
+      }
       try {
         hlsRef.current?.stopLoad();
       } catch {
@@ -1271,56 +1309,11 @@ export default function Player({
       reportFatal(code ? `mediaError:${code}` : "mediaError");
     };
     const onLoaded = () => {
+      if (destroyed || fatalFired || recoveryScheduled || sourceRef.current.token !== sourceToken) return;
       metadataLoaded = true;
       window.clearTimeout(bootTimeout);
-      stopWaiting?.();
-      const target = vod ? initialStartSec : 0;
-      if (target <= 0) {
-        startPlayback(video);
-        return;
-      }
-      let started = false;
-      let timer = 0;
-      let deadline = 0;
-      const finish = () => {
-        window.clearInterval(timer);
-        window.clearTimeout(deadline);
-        video.removeEventListener("progress", tryStart);
-        video.removeEventListener("durationchange", tryStart);
-        video.removeEventListener("loadedmetadata", tryStart);
-      };
-      const tryStart = () => {
-        if (started || !containsSeekTarget(video.seekable, target)) return;
-        try {
-          video.currentTime = target;
-          seekFloorRef.current = target;
-        } catch {
-          // WebKit 的范围可能刚变化，等下一次更新后再尝试。
-          return;
-        }
-        started = true;
-        finish();
-        startPlayback(video);
-      };
-      timer = window.setInterval(tryStart, 150);
-      // 极慢盘/异常 HLS：8 秒内 seekable 仍不覆盖目标时先按当前位置起播，
-      // 总比黑屏等待好。
-      deadline = window.setTimeout(() => {
-        if (started) return;
-        started = true;
-        // 无法再等 seekable：从当前位置起播，进度基准跟实际画面走。
-        seekFloorRef.current = video.currentTime;
-        const position = startMs + video.currentTime * 1000;
-        setPositionMs(position);
-        onPositionChange?.(position);
-        finish();
-        startPlayback(video);
-      }, 8_000);
-      stopWaiting = finish;
-      video.addEventListener("progress", tryStart);
-      video.addEventListener("durationchange", tryStart);
-      video.addEventListener("loadedmetadata", tryStart);
-      tryStart();
+      if (nativeStart) nativeStart.waitForSeekable(window, () => reportFatal("stalled"));
+      else startPlayback(video);
     };
     let nativeWatchdog: PlaybackWatchdogState = { lastTime: -1, stalls: 0, stableTicks: 0 };
     wd = window.setInterval(() => {
@@ -1359,7 +1352,8 @@ export default function Player({
       playGenRef.current += 1;
       window.clearInterval(wd);
       window.clearTimeout(bootTimeout);
-      stopWaiting?.();
+      nativeStart?.cancel();
+      replayStartRef.current = null;
       video.removeEventListener("loadedmetadata", onLoaded);
       video.removeEventListener("error", onNativeError);
       video.removeAttribute("src");
@@ -1371,7 +1365,7 @@ export default function Player({
   // 必须由 startAtSec 变化把 local currentTime 拉到新位置。
   // 仅在 url 未变时触发，避免新 url 首次起播时与 hls.js / Safari onLoaded 竞态。
   const lastStartUrlRef = useRef<string | undefined>(undefined);
-  const lastSeekTargetRef = useRef<{ url: string; startAtSec: number | undefined } | null>(null);
+  const lastSeekTargetRef = useRef<{ url: string; startAtSec?: number; seekRevision?: number } | null>(null);
   const localSeekTargetRef = useRef<number | null>(null);
   const skipRevisionSeekRef = useRef(false);
   useEffect(() => {
@@ -1379,7 +1373,9 @@ export default function Player({
     lastStartUrlRef.current = url;
     const previousTarget = lastSeekTargetRef.current;
     const sameTarget = previousTarget?.url === url && previousTarget.startAtSec === startAtSec;
-    lastSeekTargetRef.current = { url, startAtSec };
+    lastSeekTargetRef.current = { url, startAtSec, seekRevision };
+    // StrictMode 首挂会重复执行 effect，不是用户发起的同窗定位。
+    if (sameTarget && previousTarget.seekRevision === seekRevision) return;
     if (!sameTarget) localSeekTargetRef.current = null;
     // 窗内拖动/快进退会触发 onSeeked 并顺带推进 seekRevision；那次定位已经由本地完成，
     // 不能因为同值 startAtSec 又把视频拉回窗口起点。
@@ -1388,6 +1384,7 @@ export default function Player({
     if (skipRevisionOnly) return;
     const video = videoRef.current;
     if (!sameUrl || !video || !vod || startAtSec === undefined || startAtSec < 0) return;
+    replayStartRef.current?.cancel();
     const target = startAtSec;
     initialSeekGuardRef.current = false;
     emitWatchUpdate(
@@ -1550,12 +1547,19 @@ export default function Player({
 
   const seekWithinWindow = (video: HTMLVideoElement, targetMs: number) => {
     seekFloorRef.current = Math.max(0, (targetMs - startMs) / 1000);
+    replayStartRef.current?.seekTo(seekFloorRef.current);
     localSeekTargetRef.current = seekFloorRef.current;
     video.currentTime = seekFloorRef.current;
   };
 
+  // 等待非零起播定位时元素仍是 paused，窗口跳转应沿用用户的播放意图。
+  const replayPaused = () => {
+    const startup = replayStartRef.current;
+    return startup?.pendingTarget != null ? startup.paused : videoRef.current?.paused ?? !playing;
+  };
+
   useImperativeHandle(replayControls, () => ({
-    paused: () => videoRef.current?.paused ?? !playing,
+    paused: replayPaused,
     seekLocal(targetMs) {
       const video = videoRef.current;
       if (!vod || !video || video.readyState < 1 || !withinWindow(targetMs)) return false;
@@ -1574,14 +1578,21 @@ export default function Player({
     setScrubMs(null);
     if (target !== null) onManualSeek?.();
     if (target !== null && onSeek && !withinWindow(target)) {
-      const pausedNow = videoRef.current ? videoRef.current.paused : !playing;
-      onSeek(target, { startPaused: pausedNow });
+      onSeek(target, { startPaused: replayPaused() });
     }
   };
 
   const toggle = () => {
     const video = videoRef.current;
     if (!video) return;
+    const startup = replayStartRef.current;
+    if (startup && "waitForSeekable" in startup) window.clearTimeout(clickTimer.current);
+    if (startup?.pendingTarget != null) {
+      startup.togglePause();
+      setPlaying(!startup.paused);
+      return;
+    }
+    startup?.cancel();
     if (video.paused) void video.play().catch(() => setPlaying(false));
     else video.pause();
   };
@@ -1609,8 +1620,17 @@ export default function Player({
       dismissOverlays();
       return;
     }
-    if (workspaceFullscreen) clickTimer.current = window.setTimeout(toggle, 300);
-    else toggle();
+    if (!workspaceFullscreen) return toggle();
+    const startup = replayStartRef.current;
+    if (startup?.pendingTarget != null && "waitForSeekable" in startup) {
+      // 单击延迟期间可能刚好完成自动续播。以点击时显示的按钮为准，避免再次反转。
+      clickTimer.current = window.setTimeout(() => {
+        if (startup !== replayStartRef.current) return;
+        if (startup.pendingTarget != null || videoRef.current?.paused === !playing) toggle();
+      }, 300);
+    } else {
+      clickTimer.current = window.setTimeout(toggle, 300);
+    }
   };
 
   const toggleMute = () => {
@@ -1643,8 +1663,7 @@ export default function Player({
       setPositionMs(target);
       onPositionChange?.(target);
     } else {
-      const pausedNow = video ? video.paused : !playing;
-      onSeek(target, { startPaused: pausedNow });
+      onSeek(target, { startPaused: replayPaused() });
     }
   };
 
@@ -2014,6 +2033,7 @@ export default function Player({
         }}
         onSeeked={(event) => {
           if (event.currentTarget !== videoRef.current) return;
+          if (replayStartRef.current && !replayStartRef.current.aligned()) return;
           // 关键帧回退时 currentTime 可能比目标略早；先修正进度基准，
           // 否则暂停拖动后进度条会继续按旧 seekFloor 卡住/回弹。
           const current = event.currentTarget.currentTime;
@@ -2114,6 +2134,8 @@ export default function Player({
         }}
         onEnded={(event) => {
           if (event.currentTarget !== videoRef.current) return;
+          if (replayStartRef.current && !replayStartRef.current.aligned()) return;
+          setPlaying(false);
           clockFreeze("ended", event.currentTarget);
           let continueAt: number | null = null;
           let actualEndMs = windowEndMs;

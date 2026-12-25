@@ -481,6 +481,81 @@ fn load_links_for_group(
     Ok(links)
 }
 
+/// 在收尾校正事务内恢复被 finalize_failed 覆盖的正式交接。返回旧会话片段 ID，
+/// None 表示交接证据冲突，调用方应回滚整组。没有正式关系时绝不猜测升档原因。
+pub(super) fn recover_handover_in(
+    conn: &Connection,
+    group: &str,
+) -> Result<Option<Vec<String>>, AppError> {
+    let links = load_links_for_group(conn, group)?;
+    // load_links_for_group 按新根的当前分组查找。若新根已移走，不能把失联的旧根当作单段。
+    let expected: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM clip_link WHERE group_id=?1",
+            [group],
+            |row| row.get(0),
+        )
+        .map_err(db_err)?;
+    if expected != links.len() as i64 {
+        return Ok(None);
+    }
+    let mut upgraded = Vec::new();
+    if links.is_empty() {
+        return Ok(Some(upgraded));
+    }
+    let members = load_group(conn, group)?;
+    if !indices_contiguous(&members) || shared_room(&members).is_none() {
+        return Ok(None);
+    }
+    let position = |id: &str| members.iter().position(|m| m.id == id);
+    let recovering =
+        |m: &Clip| m.status == "failed" && m.reason.as_deref() == Some("finalize_failed");
+    for link in links.values() {
+        let (Some(start), Some(end)) = (position(&link.old_root), position(&link.new_root)) else {
+            return Ok(None);
+        };
+        if link.group_id != group || start >= end {
+            return Ok(None);
+        }
+        let old = &members[start..end];
+        if !old.iter().any(recovering) {
+            continue;
+        }
+        let tail = &members[end - 1];
+        let new = &members[end];
+        // 旧根到新根间只能有本次录制的分割片段。不能跨过另一次交接或覆盖已绑定的尾段。
+        if new.split_reason.as_deref() != Some("quality_upgrade")
+            || !ordered(tail, new)
+            || members[start].started_at > new.started_at
+            || link.old_tail.as_ref().is_some_and(|id| id != &tail.id)
+            || !old.iter().all(|m| {
+                recovering(m) || (m.ready() && m.reason.as_deref() == Some("quality_upgrade"))
+            })
+            || old.iter().skip(1).any(|m| {
+                links.contains_key(&m.id)
+                    || !matches!(
+                        m.split_reason.as_deref(),
+                        Some("title" | "duration" | "size")
+                    )
+            })
+        {
+            return Ok(None);
+        }
+        if link.old_tail.is_none() {
+            conn.execute(
+                "UPDATE clip_link SET old_tail=?2, updated_at=?3 WHERE old_root=?1 AND old_tail IS NULL",
+                params![link.old_root, tail.id, now_ts()],
+            )
+            .map_err(db_err)?;
+        }
+        upgraded.extend(old.iter().filter(|m| recovering(m)).map(|m| m.id.clone()));
+    }
+    if !upgraded.is_empty() {
+        set_pending(conn, group, true, now_ts())?;
+    }
+    Ok(Some(upgraded))
+}
+
 fn pairs_from(
     conn: &Connection,
     group: &str,

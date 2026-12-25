@@ -23,6 +23,10 @@ queued: Array<TaskView>,
  */
 history: Array<RunView>,
 /**
+ * 普通 history 之外的全部额外近 24 小时失败或待处理关联场次；与 history 按 id 去重即完整可定位清单。
+ */
+attentionRuns: Array<RunView>,
+/**
  * 当前 history 之外是否还有更早的已结束分组
  */
 historyHasMore: boolean, incidents: Array<Incident>, };

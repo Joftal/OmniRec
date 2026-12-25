@@ -343,8 +343,11 @@ export async function recordStart(id: string): Promise<void> {
   return invoke("record_start", { id });
 }
 
-export async function recordStop(id: string): Promise<void> {
-  return invoke("record_stop", { id });
+export async function recordStop(id: string, expectedSessionId?: string): Promise<void> {
+  return invoke(
+    "record_stop",
+    expectedSessionId === undefined ? { id } : { id, expectedSessionId },
+  );
 }
 
 export async function sessionSummary(roomId: string): Promise<SessionSummary> {
@@ -387,8 +390,17 @@ export async function sessionBurnRetry(sessionId: string): Promise<PostResult> {
 }
 
 /** 重试一条失败/已取消的后处理。 */
-export async function postRetry(sessionId: string): Promise<PostResult> {
-  return invoke<PostResult>("post_retry", { sessionId });
+export async function postRetry(
+  sessionId: string,
+  expected?: {
+    runId: string;
+    taskId: string;
+    taskKind: string;
+    clipIndex: number | null;
+    clipCount: number;
+  },
+): Promise<PostResult> {
+  return invoke<PostResult>("post_retry", { sessionId, expected });
 }
 
 /** 重试一次失败的录制收尾（仍按场次留下的分割清单恢复）。 */
@@ -397,8 +409,8 @@ export async function finalizeRetry(sessionId: string): Promise<void> {
 }
 
 /** 取消一条排队/执行中的后处理，返回命中的任务数。 */
-export async function postCancel(sessionId: string): Promise<number> {
-  return invoke<number>("post_cancel", { sessionId });
+export async function postCancel(sessionId: string, taskId?: string): Promise<number> {
+  return invoke<number>("post_cancel", { sessionId, taskId });
 }
 
 export const EVENT_RECORDING_REPORT_CHANGED = "recording://report-changed";
@@ -447,6 +459,13 @@ export async function mediaClipSummary(groupId: string) {
   return invoke<{ overlapMs: number; count: number; checked: number; confirmed: number; insufficient: number; noOverlap: number; complete: boolean }>("media_clip_summary", { groupId });
 }
 
+export interface MergeSpace {
+  minBytes: number;
+  maxBytes: number;
+  requiredBytes: number;
+  availableBytes: number | null;
+}
+
 export async function mergePreview(sessionIds: string[]) {
   return invoke<{
     token: string;
@@ -462,6 +481,7 @@ export async function mergePreview(sessionIds: string[]) {
     retainedCut: number;
     durationMs: number;
     inputBytes: number;
+    space: MergeSpace;
     /** 成片需独立保存的原始弹幕体积估算（字节）。 */
     archiveBytes: number;
     /** 仅有旧版回放弹幕、没有原始记录的输入段数。 */
@@ -690,7 +710,7 @@ export function settingsUpdate(
     const args: Record<string, unknown> = { settings: merged, changedKeys };
     if (options?.proxyRevision !== undefined) args.proxyRevision = options.proxyRevision;
     const raw = await invoke<SettingsUpdateResult>("settings_update", args);
-    return normalizeSettingsUpdateResult(raw);
+    return { ...normalizeSettingsUpdateResult(raw), previousSettings: current };
   });
 }
 

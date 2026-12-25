@@ -222,7 +222,14 @@ impl Jobs {
         let mut event = None;
         if let Ok(mut guard) = self.inner.lock() {
             if let Some(job) = guard.iter_mut().find(|job| job.id == id) {
-                job.percent = percent.clamp(0, 100);
+                // 合并可能在接缝校验后保留重合区重新渲染。仅成功登记才能到 100%。
+                let merge = job.kind == "merge" && state == "running";
+                let merge_stage_changed = merge && job.stage.as_deref() != Some(stage);
+                job.percent = if merge {
+                    percent.clamp(0, 99).max(job.percent)
+                } else {
+                    percent.clamp(0, 100)
+                };
                 job.stage = Some(stage.to_string());
                 job.state = state.to_string();
                 job.message = message.map(str::to_string);
@@ -238,7 +245,11 @@ impl Jobs {
                         job.last_event_key = key;
                         event = Some((job.clone(), now));
                     }
-                    if now_ms - job.last_write_ms >= 1_000 || job.percent == 100 || started_edge {
+                    if now_ms - job.last_write_ms >= 1_000
+                        || job.percent == 100
+                        || started_edge
+                        || merge_stage_changed
+                    {
                         job.last_write_ms = now_ms;
                         to_persist = Some(job.record());
                     }
@@ -358,7 +369,12 @@ impl Jobs {
                 tracing::warn!(task = id, error = %err, "写入合并任务结束状态失败");
             }
         } else {
-            if let Err(err) = db.task_finish(id, state, message, now) {
+            // 失败/取消可能落在两次节流写入之间，历史和最终事件须显示相同进度。
+            let last_percent = finished
+                .as_ref()
+                .filter(|job| job.kind == "merge")
+                .map(|job| job.percent);
+            if let Err(err) = db.task_finish(id, state, message, now, last_percent) {
                 tracing::warn!(task = id, error = %err, "写入任务结束状态失败");
             }
             if let Some(event) = final_event {
@@ -448,6 +464,10 @@ pub struct JobGuard {
 }
 
 impl JobGuard {
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
     /// 给包装型任务推进阶段（录制收尾用它把「收尾中」显示出来）。
     pub fn progress(&self, percent: i64, stage: &str, message: Option<&str>) {
         self.jobs
@@ -644,6 +664,44 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_merge_progress_is_scoped_to_attempt_and_commit() {
+        let db = Arc::new(Db::open(std::path::Path::new(":memory:")).unwrap());
+        let jobs = Jobs::new();
+        jobs.attach_db(db.clone());
+        let start =
+            |key: &str| jobs.begin_for("merge", key, None, Some(format!("merge:{key}")), None);
+        let a = start("a");
+        let b = start("b");
+        let old = a.id().to_owned();
+        a.progress(34, "converting", Some("1 / 2"));
+        b.progress(88, "converting", Some("2 / 2"));
+        a.progress(41, "converting", Some("1 / 2"));
+        a.finish("cancelled", None);
+        let next = start("a");
+        jobs.progress(&old, 99, "validating", "running", None);
+        b.progress(100, "validating", None);
+        b.progress(10, "converting", None);
+        let running = jobs.running_records();
+        assert_eq!(running.len(), 2);
+        assert_eq!(
+            running.iter().find(|r| r.id == next.id()).unwrap().percent,
+            0
+        );
+        assert_eq!(running.iter().find(|r| r.id == b.id()).unwrap().percent, 99);
+        b.finish_merge_success("output-b", None);
+        next.finish("failed", None);
+        let history = db.task_history(10).unwrap();
+        let cancelled = history.iter().find(|r| r.id == old).unwrap();
+        assert_eq!(cancelled.state, "cancelled");
+        assert_eq!(cancelled.percent, 41);
+        assert!(history
+            .iter()
+            .filter(|r| r.state != "done")
+            .all(|r| r.percent < 100));
+        assert_eq!(history.iter().filter(|r| r.percent == 100).count(), 1);
+    }
+
+    #[test]
     fn merge_success_finish_moves_task_and_events_but_keeps_failure_and_legacy_rows() {
         let db = Arc::new(Db::open(std::path::Path::new(":memory:")).unwrap());
         let jobs = Jobs::new();
@@ -685,7 +743,8 @@ mod tests {
             finished_at: Some(20),
         };
         db.task_start(&legacy).unwrap();
-        db.task_finish("legacy-merge", "done", None, 20).unwrap();
+        db.task_finish("legacy-merge", "done", None, 20, None)
+            .unwrap();
         db.task_event(&TaskEvent {
             id: 0,
             task_id: "legacy-merge".into(),

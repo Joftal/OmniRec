@@ -299,16 +299,19 @@ test("monitor, task center, and recordings reuse structured restore/overlap stat
   assert.match(read("../src/features/monitor/roomStatus.ts"), /recordingWaitKind\(recording\)/);
 
   const tasks = read("../src/features/tasks/TasksPage.tsx");
-  assert.match(tasks, /useTaskDurationMs\(recording, run\.durationMs\)/);
-  assert.match(tasks, /taskRestoreCopy\(t, recording\)/);
-  assert.match(tasks, /parseRestoreInfo\(recording\)/);
-  assert.match(tasks, /formatRestore\(/);
-  assert.match(tasks, /restore\.detail/);
-  assert.match(tasks, /recordingTaskId\(recording\)/);
-  assert.match(tasks, /data-task-id=/);
+  const taskList = read("../src/features/tasks/TaskList.tsx");
+  const rows = read("../src/features/tasks/TaskListRows.tsx");
+  const presentation = read("../src/features/tasks/TaskPresentation.tsx");
+  assert.match(rows, /useTaskDurationMs\(recording, run\.durationMs\)/);
+  assert.match(rows, /taskRestoreCopy\(t, recording\)/);
+  assert.match(presentation, /parseRestoreInfo\(recording\)/);
+  assert.match(presentation, /formatRestore\(/);
+  assert.match(rows, /restore\.detail/);
+  assert.match(rows, /recordingTaskId\(recording\)/);
+  assert.match(rows, /data-task-id=/);
   // 历史表格仍使用已保存的 run.durationMs，不用进行中的任务基数改写文件时长。
-  assert.match(tasks, /formatDuration\(run\.durationMs\)/);
-  assert.doesNotMatch(tasks, /recording\.mediaDurationMs != null \? recording\.mediaDurationMs/);
+  assert.match(rows, /formatDuration\(run\.durationMs\)/);
+  assert.doesNotMatch([tasks, taskList, rows, presentation].join("\n"), /recording\.mediaDurationMs != null \? recording\.mediaDurationMs/);
 
   const recordings = read("../src/features/media/RoomRecordingsPage.tsx");
   assert.match(recordings, /resolveRetainNotice/);

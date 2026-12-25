@@ -9,11 +9,12 @@ import type { Transition } from "motion/react";
 import { X } from "lucide-react";
 import { motionTokens } from "../lib/motion-tokens";
 import styles from "./dialog.module.css";
+import { createDialogFocusRestore } from "./dialogFocus.ts";
 
 /** Mirrors the open state so the content can stay mounted while it animates out, and retarget mid-flight if it is reopened or closed early. */
 const OpenContext = createContext<boolean | null>(null);
 
-export function Dialog({ open: openProp, defaultOpen = false, onOpenChange, ...props }: ComponentPropsWithoutRef<typeof DialogPrimitive.Root>) {
+export function Dialog({ open: openProp, defaultOpen = false, onOpenChange, restoreFocus = true, ...props }: ComponentPropsWithoutRef<typeof DialogPrimitive.Root> & { restoreFocus?: boolean }) {
   const [uncontrolled, setUncontrolled] = useState(defaultOpen);
   const open = openProp ?? uncontrolled;
   const setOpen = useCallback((next: boolean) => { if (openProp === undefined) setUncontrolled(next); onOpenChange?.(next); }, [openProp, onOpenChange]);
@@ -21,30 +22,14 @@ export function Dialog({ open: openProp, defaultOpen = false, onOpenChange, ...p
   // Radix 只有在使用 Trigger 时才会自动把焦点还给触发器；项目里的弹窗
   // 大多是受控 open + 页面上的普通 Button，所以在这里补一次“打开前焦点”快照。
   // useInsertionEffect 必须早于 Radix 的 onOpenAutoFocus，否则拿到的是弹窗输入框。
-  const returnFocus = useRef<HTMLElement | null>(null);
-  const restoreTimer = useRef<number | null>(null);
-  const wasOpen = useRef(open);
+  // 每次重开/关闭由共享控制器清理旧目标与旧定时器，并在恢复前校验顶层模态、新焦点和可用性。
+  const focusRestoreRef = useRef<ReturnType<typeof createDialogFocusRestore> | null>(null);
+  if (!focusRestoreRef.current) focusRestoreRef.current = createDialogFocusRestore();
+  const focusRestore = focusRestoreRef.current;
   useInsertionEffect(() => {
-    if (open && !wasOpen.current) {
-      const active = document.activeElement;
-      if (active instanceof HTMLElement && active !== document.body && active !== document.documentElement) {
-        returnFocus.current = active;
-      }
-    } else if (!open && wasOpen.current) {
-      const target = returnFocus.current;
-      if (target) {
-        if (restoreTimer.current !== null) window.clearTimeout(restoreTimer.current);
-        restoreTimer.current = window.setTimeout(() => {
-          restoreTimer.current = null;
-          if (target.isConnected) target.focus({ preventScroll: true });
-        }, 0);
-      }
-    }
-    wasOpen.current = open;
-  }, [open]);
-  useEffect(() => () => {
-    if (restoreTimer.current !== null) window.clearTimeout(restoreTimer.current);
-  }, []);
+    focusRestore.sync(open, restoreFocus);
+  }, [focusRestore, open, restoreFocus]);
+  useEffect(() => () => focusRestore.dispose(), [focusRestore]);
 
   return <OpenContext.Provider value={open}><DialogPrimitive.Root {...props} open={open} onOpenChange={setOpen}/></OpenContext.Provider>;
 }

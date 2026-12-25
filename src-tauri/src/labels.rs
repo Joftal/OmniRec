@@ -20,6 +20,8 @@ pub const STAGE_LABELS: &[(&str, &str)] = &[
     ("starting", "开录中"),
     ("recording", "录制中"),
     ("finalizing", "收尾中"),
+    ("checking_media", "检查录像"),
+    ("internal_repair", "录像修复"),
     ("preparing", "准备中"),
     ("converting", "转换中"),
     ("validating", "校验中"),
@@ -52,6 +54,8 @@ pub const STAGE_LABELS_EN: &[(&str, &str)] = &[
     ("starting", "Starting"),
     ("recording", "Recording"),
     ("finalizing", "Finalizing"),
+    ("checking_media", "Checking recording"),
+    ("internal_repair", "Recording repair"),
     ("preparing", "Preparing"),
     ("converting", "Converting"),
     ("validating", "Validating"),
@@ -190,6 +194,16 @@ mod tests {
             state_label_for(Some("en-US"), "partial"),
             "Partially completed"
         );
+        assert_eq!(stage_label_for(None, "checking_media"), "检查录像");
+        assert_eq!(stage_label_for(None, "internal_repair"), "录像修复");
+        assert_eq!(
+            stage_label_for(Some("en-US"), "checking_media"),
+            "Checking recording"
+        );
+        assert_eq!(
+            stage_label_for(Some("en-US"), "internal_repair"),
+            "Recording repair"
+        );
         assert_eq!(state_label_for(None, "custom"), "custom");
     }
 
@@ -200,7 +214,15 @@ mod tests {
         assert_eq!(matching_stages("cover"), vec!["thumbnail"]);
         assert_eq!(matching_stages("后处理"), vec!["post", "postprocessing"]);
         assert_eq!(matching_stages("post-processing"), vec!["postprocessing"]);
-        assert_eq!(matching_stages("record"), vec!["record", "recording"]);
+        assert_eq!(matching_stages("录制"), vec!["record", "recording"]);
+        assert_eq!(matching_stages("检查录像"), vec!["checking_media"]);
+        assert_eq!(matching_stages("录像修复"), vec!["internal_repair"]);
+        assert_eq!(
+            matching_stages("Checking recording"),
+            vec!["checking_media"]
+        );
+        assert_eq!(matching_stages("Recording repair"), vec!["internal_repair"]);
+        assert_eq!(matching_stages("recording repair"), vec!["internal_repair"]);
         assert_eq!(matching_states("Running"), vec!["running", "active"]);
         assert_eq!(matching_states("部分完成"), vec!["partial"]);
         assert!(matching_stages("zzz").is_empty());

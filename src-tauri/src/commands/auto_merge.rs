@@ -61,21 +61,54 @@ fn output_specs_for_sessions(
 }
 
 #[tauri::command]
-pub(crate) fn auto_merge_items(state: State<'_, AppState>) -> Result<Vec<Item>, AppError> {
-    let db = &state.db;
-    let mut items = Vec::new();
-    for row in db.auto_rows()? {
-        if !matches!(row.state.as_str(), "confirm" | "failed") {
-            continue;
+pub(crate) async fn auto_merge_items(state: State<'_, AppState>) -> Result<Vec<Item>, AppError> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || collect_auto_merge_items(&db))
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+fn collect_auto_merge_items(db: &Db) -> Result<Vec<Item>, AppError> {
+    let rows: Vec<AutoMergeRow> = db
+        .auto_rows()?
+        .into_iter()
+        .filter(|row| matches!(row.state.as_str(), "confirm" | "failed"))
+        .collect();
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut wanted: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for row in &rows {
+        for id in std::iter::once(&row.group_id).chain(row.ids.iter()) {
+            if seen.insert(id.clone()) {
+                wanted.push(id.clone());
+            }
         }
-        let Some(root) = db.get_session(&row.group_id)? else {
-            continue;
-        };
-        let mut sessions = Vec::with_capacity(row.ids.len());
+    }
+    let sessions = db.sessions_by_ids(&wanted)?;
+    let roots: Vec<(AutoMergeRow, omnirec_ipc::RecordSession)> = rows
+        .into_iter()
+        .filter_map(|row| {
+            let root = sessions.get(&row.group_id).cloned()?;
+            Some((row, root))
+        })
+        .collect();
+    let mut room_ids: Vec<String> = Vec::new();
+    let mut seen_rooms: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (_, root) in &roots {
+        if seen_rooms.insert(root.room_id.clone()) {
+            room_ids.push(root.room_id.clone());
+        }
+    }
+    let platforms = db.room_platforms_by_ids(&room_ids)?;
+    let mut items = Vec::with_capacity(roots.len());
+    for (row, root) in roots {
+        let mut members = Vec::with_capacity(row.ids.len());
         let mut complete = true;
         for id in &row.ids {
-            match db.get_session(id)? {
-                Some(session) => sessions.push(session),
+            match sessions.get(id) {
+                Some(session) => members.push(session.clone()),
                 None => {
                     complete = false;
                     break;
@@ -83,7 +116,7 @@ pub(crate) fn auto_merge_items(state: State<'_, AppState>) -> Result<Vec<Item>, 
             }
         }
         let (output_width, output_height, mixed_dimensions) = if complete {
-            output_specs_for_sessions(&sessions)
+            output_specs_for_sessions(&members)
         } else {
             (None, None, None)
         };
@@ -95,7 +128,7 @@ pub(crate) fn auto_merge_items(state: State<'_, AppState>) -> Result<Vec<Item>, 
             .unwrap_or_else(|| root.room_id.clone());
         items.push(Item {
             group_id: row.group_id,
-            platform: db.get_room(&root.room_id)?.map(|room| room.platform),
+            platform: platforms.get(&root.room_id).cloned(),
             room_id: root.room_id,
             title,
             session_ids: row.ids,
@@ -110,19 +143,24 @@ pub(crate) fn auto_merge_items(state: State<'_, AppState>) -> Result<Vec<Item>, 
 }
 
 #[tauri::command]
-pub(crate) fn auto_merge_dismiss(
+pub(crate) async fn auto_merge_dismiss(
     app: AppHandle,
     state: State<'_, AppState>,
     group_id: String,
 ) -> Result<(), AppError> {
-    for from in ["confirm", "failed"] {
-        if state
-            .db
-            .auto_transition(&group_id, from, "ignored", None, None)?
-        {
-            let _ = app.emit(CHANGED, ());
-            break;
+    let db = state.db.clone();
+    let changed = tauri::async_runtime::spawn_blocking(move || -> Result<bool, AppError> {
+        for from in ["confirm", "failed"] {
+            if db.auto_transition(&group_id, from, "ignored", None, None)? {
+                return Ok(true);
+            }
         }
+        Ok(false)
+    })
+    .await
+    .map_err(|err| AppError::Internal(err.to_string()))??;
+    if changed {
+        let _ = app.emit(CHANGED, ());
     }
     Ok(())
 }
@@ -309,7 +347,7 @@ fn library_bytes(db: &Db) -> Result<u64, AppError> {
 
 fn check_space(preview: &Preview, free: u64, used: u64, limit_gb: u32) -> Result<(), AppError> {
     let size = preview.input_bytes.saturating_add(preview.archive_bytes);
-    if size == 0 || free < size.saturating_mul(2).saturating_add(64 * 1024 * 1024) {
+    if size == 0 || size == u64::MAX || preview.space.required_bytes == 0 {
         return Err(AppError::User(
             text(
                 "临时空间不足，已保留原片",
@@ -318,6 +356,7 @@ fn check_space(preview: &Preview, free: u64, used: u64, limit_gb: u32) -> Result
             .into(),
         ));
     }
+    crate::cross_clip::space::check(Some(free), preview.space.required_bytes)?;
     check_capacity(size, used, limit_gb)
 }
 
@@ -418,6 +457,10 @@ mod tests {
             duration_ms: 30000,
             input_bytes: 500_000_000,
             archive_bytes: 10_000_000,
+            space: crate::cross_clip::space::Space {
+                required_bytes: 637_108_864,
+                ..Default::default()
+            },
             legacy_clips: 0,
         }
     }
@@ -437,6 +480,9 @@ mod tests {
         assert!(check_space(&p, 2_000_000_000, 569_000_000, 1).is_err());
         assert!(check_space(&p, 2_000_000_000, 569_000_000, 0).is_ok());
         assert!(check_space(&p, 2_000_000_000, 560_000_000, 1).is_ok());
+        assert!(check_space(&p, p.space.required_bytes - 1, 0, 0).is_err());
+        assert!(check_space(&p, p.space.required_bytes, 0, 0).is_ok());
+        p.space.required_bytes = 1_187_108_864;
         assert!(check_space(&p, 1_050_000_000, 0, 0).is_err());
         p.input_bytes = u64::MAX;
         assert!(check_space(&p, 2_000_000_000, 0, 0).is_err());
@@ -492,6 +538,45 @@ mod tests {
         assert_eq!(
             output_specs_for_sessions(&[make("a", Some((1920, 1080))), make("b", None)]),
             (None, None, None)
+        );
+    }
+
+    #[test]
+    fn batched_pending_items_keep_order_metadata_and_specs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("auto-merge-items.db")).unwrap();
+        db.init_auto_merge().unwrap();
+        db.exec_batch_for_test(
+            "INSERT INTO room(id,platform,room_key,canonical_url,host_name,title,created_at,updated_at)
+             VALUES ('r1','bilibili','1','https://live.bilibili.com/1','主播','标题',1,1);
+             INSERT INTO record_session(id,room_id,started_at,ended_at,status,file_path,file_size,duration_ms,video_width,video_height,post_mode,post_state)
+             VALUES ('g1','r1',1,2,'finished','/tmp/clip-a.mp4',100,1000,1280,720,'source','done'),
+                    ('g2','r1',3,4,'finished','/tmp/clip-b.mp4',100,1000,1280,720,'source','done');
+             INSERT INTO auto_merge(group_id,state,quality_changed,blocked,message,token,created_at,updated_at)
+             VALUES ('g1','confirm',1,0,'等待确认','tok',1,1),
+                    ('ignore-me','ignored',1,0,NULL,NULL,2,2);
+             INSERT INTO auto_merge_member(session_id,group_id,ordinal)
+             VALUES ('g1','g1',0),('g2','g1',1);",
+        )
+        .unwrap();
+        let items = collect_auto_merge_items(&db).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].group_id, "g1");
+        assert_eq!(items[0].title, "clip-a");
+        assert_eq!(items[0].platform.as_deref(), Some("bilibili"));
+        assert_eq!(
+            items[0].session_ids,
+            vec!["g1".to_string(), "g2".to_string()]
+        );
+        assert_eq!(items[0].state, "confirm");
+        assert_eq!(items[0].message.as_deref(), Some("等待确认"));
+        assert_eq!(
+            (
+                items[0].output_width,
+                items[0].output_height,
+                items[0].mixed_dimensions
+            ),
+            (Some(1280), Some(720), Some(false))
         );
     }
 }

@@ -60,6 +60,8 @@ pub(super) struct Profile {
     pub(super) pix_fmt: String,
     pub(super) sample_aspect: String,
     pub(super) frame_rate: String,
+    /// VFR 转码的帧数估计，不能用于判断是否允许无损拼接。
+    pub(super) average_frame_rate: Option<String>,
     pub(super) field_order: String,
     pub(super) color_range: String,
     pub(super) color_space: String,
@@ -625,8 +627,9 @@ fn parse_profile(value: &Value) -> Option<Profile> {
     if pix_fmt.is_empty() {
         return None;
     }
+    let average_frame_rate = canonical_ratio(&json_text(video, "avg_frame_rate"));
     let frame_rate = canonical_ratio(&json_text(video, "r_frame_rate"))
-        .or_else(|| canonical_ratio(&json_text(video, "avg_frame_rate")))
+        .or_else(|| average_frame_rate.clone())
         .unwrap_or_default();
     let format_start = json_seconds_us(format, "start_time");
     let raw_video_start = json_seconds_us(video, "start_time");
@@ -684,6 +687,7 @@ fn parse_profile(value: &Value) -> Option<Profile> {
         pix_fmt,
         sample_aspect: sample_aspect(video)?,
         frame_rate,
+        average_frame_rate,
         field_order,
         color_range: json_clean(video, "color_range"),
         color_space: json_clean(video, "color_space"),
@@ -1279,6 +1283,20 @@ mod tests {
                 }
             ]
         })
+    }
+
+    #[test]
+    fn vfr_average_is_independent_of_copy_compatibility() {
+        let mut input = profile_fixture();
+        input["streams"][0]["r_frame_rate"] = json!("1000/1");
+        input["streams"][0]["avg_frame_rate"] = json!("60000/1001");
+        let p = parse_profile(&input).unwrap();
+        assert_eq!(p.average_frame_rate.as_deref(), Some("60000/1001"));
+        assert_eq!(p.frame_rate, "1000/1");
+        input["streams"][0]["avg_frame_rate"] = json!("0/0");
+        let missing = parse_profile(&input).unwrap();
+        assert!(missing.average_frame_rate.is_none());
+        assert!(compatible(&p, &missing));
     }
 
     #[test]

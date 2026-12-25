@@ -1,6 +1,7 @@
 import type { RecordingInfo } from "../../lib/bindings/RecordingInfo";
 import type { RunClipSpec } from "../../lib/bindings/RunClipSpec";
 import type { RunView } from "../../lib/bindings/RunView";
+import type { TaskView } from "../../lib/bindings/TaskView";
 import {
   qualityIdentityKey,
   stripQualityMediaSuffix,
@@ -28,6 +29,123 @@ export function mergedSelection(current: string | null, runs: RunView[]): string
     run.tasks.some((task) => task.id === jobId && task.kind === "merge" && task.state === "done"),
   );
   return output?.id ?? current;
+}
+
+function isStartedRecordingSession(run: RunView): boolean {
+  if (!run.id.startsWith("session:") || run.state !== "recording" || run.stage === "starting") {
+    return false;
+  }
+  const activeClip =
+    Array.isArray(run.clips) && run.clips.some((clip) => clip.active === true);
+  const runningRecord =
+    Array.isArray(run.tasks) &&
+    run.tasks.some(
+      (task) => task.kind === "record" && task.state === "running" && !!task.sessionId,
+    );
+  return activeClip || runningRecord;
+}
+
+export type StartingHandoffMemory = {
+  /** 当前跟踪的开录占位 id；为空表示没有正在进行的衔接。 */
+  readonly startingId: string | null;
+  /** 本次开录占位期间新出现且仍在录制中的同房 session id。 */
+  readonly candidates: readonly string[];
+};
+
+export function createStartingHandoffMemory(): StartingHandoffMemory {
+  return { startingId: null, candidates: [] };
+}
+
+export type SelectionTransition = {
+  selectedId: string | null;
+  memory: StartingHandoffMemory;
+};
+
+function isRecordingSessionObservation(run: RunView): boolean {
+  return run.id.startsWith("session:") && run.state === "recording";
+}
+
+/**
+ * 纯函数的选择衔接：返回新的选中项与衔接记忆，不修改任何入参。
+ * - 合并任务→成片保持原有切换；
+ * - 开录占位（starting:{roomId}）只跟随同房、本次占位期间新出现或已记住且仍在录制的唯一正式会话；
+ * - 历史旧场、先前已存在的正式场次、失败/合并结束后不再录制的线索与多个候选都不猜测跳转；
+ * - 仅把当前录制中的同房新会话纳入记忆，历史翻页新翻出的旧场不会误记。
+ */
+export function transitionSelection(
+  current: string | null,
+  runs: RunView[],
+  previousRuns: readonly Pick<RunView, "id">[] = [],
+  memory: StartingHandoffMemory = createStartingHandoffMemory(),
+): SelectionTransition {
+  const merged = mergedSelection(current, runs);
+  if (merged !== current) {
+    return { selectedId: merged, memory: createStartingHandoffMemory() };
+  }
+  if (!current?.startsWith("starting:")) {
+    return { selectedId: current, memory: createStartingHandoffMemory() };
+  }
+  const roomId = current.slice("starting:".length);
+  if (!roomId) {
+    return { selectedId: current, memory: createStartingHandoffMemory() };
+  }
+  const currentStillPresent = runs.some((run) => run.id === current);
+  const previousIds = new Set(previousRuns.map((run) => run.id));
+  const sameRoomSessions = runs.filter(
+    (run) => run.id.startsWith("session:") && run.room?.id === roomId,
+  );
+  const recordingSessions = sameRoomSessions.filter(isRecordingSessionObservation);
+  const recordingIds = new Set(recordingSessions.map((run) => run.id));
+  const candidates: string[] = [];
+  if (memory.startingId === current) {
+    for (const id of memory.candidates) {
+      if (recordingIds.has(id) && !candidates.includes(id)) candidates.push(id);
+    }
+  }
+  for (const run of recordingSessions) {
+    if (!previousIds.has(run.id) && !candidates.includes(run.id)) {
+      candidates.push(run.id);
+    }
+  }
+  const candidateSet = new Set(candidates);
+  const startedCandidates = sameRoomSessions.filter(
+    (run) =>
+      isStartedRecordingSession(run) &&
+      (!previousIds.has(run.id) || candidateSet.has(run.id)),
+  );
+  if (startedCandidates.length === 1) {
+    // 占位与正式会话重叠时立即切入正式详情；切换完成后不再保留本次占位记忆。
+    return {
+      selectedId: startedCandidates[0].id,
+      memory: createStartingHandoffMemory(),
+    };
+  }
+  if (!currentStillPresent) {
+    // 占位已消失且没有唯一安全候选：本次尝试结束或无法判定，丢弃关联记忆。
+    return { selectedId: current, memory: createStartingHandoffMemory() };
+  }
+  return {
+    selectedId: current,
+    memory: { startingId: current, candidates },
+  };
+}
+
+/** 兼容旧调用：以空记忆执行一次纯选择衔接，只返回选中项。 */
+export function startingSelection(
+  current: string | null,
+  runs: RunView[],
+  previousRuns: readonly Pick<RunView, "id">[] = [],
+): string | null {
+  return transitionSelection(current, runs, previousRuns).selectedId;
+}
+
+/** 任务详情选择衔接：先处理合并任务→成片，再处理开录中占位→正式录制。 */
+export function handoffSelection(
+  current: string | null,
+  runs: RunView[],
+  previousRuns: readonly Pick<RunView, "id">[] = [],
+): string | null {
+  return transitionSelection(current, runs, previousRuns).selectedId;
 }
 
 type RunSpecSource = Pick<
@@ -287,6 +405,31 @@ const POST_MODE_KEYS: Record<string, string> = {
   convert: "tasks.postModeConvert",
   custom: "tasks.postModeCustom",
 };
+
+export const TASK_KIND_KEYS: Record<string, string> = {
+  record: "tasks.kindRecord",
+  post: "tasks.kindPost",
+  remux: "tasks.kindRemux",
+  merge: "tasks.kindMerge",
+  danmaku: "tasks.kindDanmaku",
+  burn: "tasks.kindBurn",
+  finalize: "tasks.kindFinalize",
+};
+
+/** 任务类型展示的统一入口：仅当 post 任务带有精确 custom 证据时使用自定义后处理语义。 */
+export function taskKindKey(
+  task: Pick<TaskView, "kind" | "detail"> | null | undefined,
+): string {
+  if (task?.kind === "post" && task?.detail === "custom") return "tasks.postModeCustom";
+  return TASK_KIND_KEYS[task?.kind ?? ""] ?? "tasks.kindPost";
+}
+
+export function taskKindLabel(
+  t: (key: string) => string,
+  task: Pick<TaskView, "kind" | "detail"> | null | undefined,
+): string {
+  return t(taskKindKey(task));
+}
 
 const MEDIA_TOKEN_LABELS: Record<string, string> = {
   flv: "FLV",
@@ -595,10 +738,26 @@ export function resolveClipDisplayState(
   return { state: null, active: false };
 }
 
+type RunTimeSource = Pick<
+  RunView,
+  "id" | "mediaKind" | "state" | "tasks" | "stages" | "endedAt" | "captureEndedAt"
+>;
+
+/** 原录制的 endedAt 包含后续活动，仅用于排序。旧快照缺少停录时间时保留未知。 */
+export function displayRunEnd(run: RunTimeSource): number | null {
+  const recording =
+    run.mediaKind === "recording" ||
+    (run.mediaKind == null && run.id.startsWith("session:") && mergeRunKind(run) !== "output");
+  if (!recording) return run.endedAt;
+  if (run.state === "recording") return null;
+  const end = run.captureEndedAt;
+  return end != null && Number.isFinite(end) && end > 0 ? end : null;
+}
+
 /** 生成任务详情复制诊断文本，完整保留规格、每段规格、目标/线路/编码与录制报告。 */
 export function formatRunDiagnostics(
-  run: RunSpecSource &
-    Pick<RunView, "state" | "stage" | "room" | "startedAt" | "endedAt" | "durationMs" | "bytes">,
+  run: RunSpecSource & RunTimeSource &
+    Pick<RunView, "stage" | "room" | "startedAt" | "durationMs" | "bytes">,
   options: RunDiagnosticsOptions,
 ): string {
   const localizeQuality = options.localizeQuality ?? ((value: string) => value);
@@ -620,7 +779,7 @@ export function formatRunDiagnostics(
     `room: ${run.room?.id ?? "-"} (${run.room?.roomKey ?? "-"})`,
     `host: ${run.room?.hostName ?? "-"}`,
     `started: ${options.formatTime(run.startedAt)}`,
-    `ended: ${options.formatTime(run.endedAt)}`,
+    `ended: ${options.formatTime(displayRunEnd(run))}`,
     `duration: ${options.formatDuration(run.durationMs)}`,
     `bytes: ${run.bytes}`,
     `quality: ${qualityValue}`,

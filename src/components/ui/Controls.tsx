@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import type { MouseEvent as ReactMouseEvent, ReactNode } from "react";
 import { Loader2 } from "lucide-react";
 import { Switch as ArcSwitch } from "../arc/switch/switch";
 import { Button as ArcButton, type ButtonVariant as ArcButtonVariant } from "../arc/button/button";
@@ -8,7 +8,7 @@ export { cx };
 
 type ButtonProps = {
   children: ReactNode;
-  onClick?: () => void;
+  onClick?: (event: ReactMouseEvent<HTMLButtonElement>) => void;
   onBlur?: () => void;
   variant?: "primary" | "secondary" | "ghost" | "danger" | "recording";
   size?: "sm" | "md" | "lg";
@@ -50,17 +50,25 @@ export function Button({
   className,
 }: ButtonProps) {
   const keepLabel = Boolean(loading && loadingLabel);
-  const blocked = Boolean(loading || ariaDisabled);
+  const blocked = Boolean(disabled || loading || ariaDisabled);
+  const handleClick = (event: ReactMouseEvent<HTMLButtonElement>) => {
+    if (blocked) {
+      event.preventDefault();
+      return;
+    }
+    if (event.defaultPrevented) return;
+    onClick?.(event);
+  };
   return (
     <ArcButton
       type={type}
       title={title}
-      onClick={blocked ? (event) => event.preventDefault() : onClick}
+      onClick={handleClick}
       onBlur={onBlur}
       disabled={Boolean(disabled || loading)}
       aria-label={ariaLabel}
       aria-busy={loading || undefined}
-      aria-disabled={blocked || undefined}
+      aria-disabled={Boolean(loading || ariaDisabled) || undefined}
       loading={loading && !keepLabel}
       variant={BUTTON_VARIANT[variant]}
       size={size}

@@ -1,6 +1,8 @@
 // 298 自动合并待办：复用录像页合并预览的规格、空间与弹幕副本文案；
 // 所有格式化都保持纯函数，便于在无需 Tauri/DOM 的前端测试中核对。
 
+import type { MergeSpace } from "../../lib/ipc";
+
 export type AutoMergeTranslate = (key: string, params?: Record<string, string>) => string;
 
 export type AutoMergePreviewLike = {
@@ -11,6 +13,7 @@ export type AutoMergePreviewLike = {
   retained: number;
   durationMs: number;
   inputBytes: number;
+  space?: MergeSpace;
   archiveBytes: number;
   legacyClips: number;
 };
@@ -45,33 +48,32 @@ export function formatAutoMergeSeconds(ms: number): string {
   return String(Number((Math.max(0, ms) / 1000).toFixed(2)));
 }
 
-/** 转码成片体积粗估：H.264 按 0.08 bit/像素/帧、30fps，AAC 按 192kbps，仅用于空间提示。 */
-export function estimateAutoMergeTranscodeBytes(
-  width: number,
-  height: number,
-  durationMs: number,
-): number {
-  if (!(width > 0 && height > 0 && durationMs > 0)) return 0;
-  const bitsPerSecond = width * height * 30 * 0.08 + 192_000;
-  return Math.ceil((bitsPerSecond * (durationMs / 1000)) / 8);
-}
-
+/** 两个确认入口直接展示同一份后端预检。实际开始合并时再次核对目标卷。 */
 export function autoMergeSpaceText(
   preview: AutoMergePreviewLike,
   translate: AutoMergeTranslate,
+  showAvailable = true,
 ): string {
-  const estimatedBytes = estimateAutoMergeTranscodeBytes(
-    preview.width,
-    preview.height,
-    preview.durationMs,
-  );
   const input = formatAutoMergeSize(preview.inputBytes);
-  return estimatedBytes > 0
-    ? translate("media.mergeSpecSpaceValue", {
-        input,
-        output: formatAutoMergeSize(estimatedBytes),
-      })
-    : translate("media.mergeSpecSpaceUnknown", { input });
+  const space = preview.space;
+  if (!space || !(space.maxBytes >= space.minBytes && space.minBytes > 0 && space.requiredBytes > 0)) {
+    return translate("media.mergeSpecSpaceUnknown", { input });
+  }
+  const estimate = translate("media.mergeSpecSpaceValue", {
+    input,
+    min: formatAutoMergeSize(space.minBytes),
+    max: formatAutoMergeSize(space.maxBytes),
+    required: formatAutoMergeSize(space.requiredBytes),
+  });
+  // 提交后磁盘占用可能已变化。重试重新预检后再显示可用量。
+  if (!showAvailable) return estimate;
+  const available = space.availableBytes;
+  const free = available == null
+    ? translate("media.mergeSpaceUnavailable")
+    : translate(available < space.requiredBytes ? "media.mergeSpaceLow" : "media.mergeSpaceFree", {
+        free: available === 0 ? "0 B" : formatAutoMergeSize(available),
+      });
+  return [estimate, free].join(" ");
 }
 
 export function autoMergeArchiveText(
@@ -94,6 +96,26 @@ export type AutoMergeRefreshTimers = {
   setTimeout(handler: () => void, delayMs: number): number;
   clearTimeout(handle: number): void;
 };
+
+/**
+ * 预检弹窗标题/说明：预览未返回前使用中性“合并方案”，避免先显示“这些录像需要转码”
+ * 再在无损预检返回后闪切；拿到明确方案后才显示转码/无损结论。
+ */
+export function autoMergeDialogPresentation(input: {
+  hasPreview: boolean;
+  transcode: boolean;
+}): { titleKey: string; descriptionKey: string | null } {
+  if (!input.hasPreview) {
+    return { titleKey: "tasks.autoMergePlanTitle", descriptionKey: null };
+  }
+  if (input.transcode) {
+    return {
+      titleKey: "media.mergeTranscodeTitle",
+      descriptionKey: "media.mergeTranscodeDesc",
+    };
+  }
+  return { titleKey: "tasks.autoMergeLosslessTitle", descriptionKey: null };
+}
 
 /**
  * auto-merge://changed 可能成串到达：只在前台合并成一次刷新。

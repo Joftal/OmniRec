@@ -45,6 +45,8 @@ pub struct AppState {
     pub(crate) media_commands: tokio::sync::RwLock<()>,
     /// 监控排期快照：详情抽屉轮询下次检查/退避/失败计数。
     pub monitor_status: monitor::MonitorStatusMap,
+    /// 监控检查的近 24 小时内存统计（本进程内有效，重启清空）。
+    pub monitor_stats: monitor::MonitorStats,
     /// 演示流只生成一次，之后复用同一份缓存目录（真实会话在 M2 才会按槽位隔离）。
     #[cfg(debug_assertions)]
     pub demo: tokio::sync::Mutex<Option<StreamDescriptor>>,
@@ -52,6 +54,30 @@ pub struct AppState {
     pub media_fallback: Option<(String, String)>,
     /// 启动时日志目录不可用、被迫回落：(设置里的路径, 真正用的路径)。只在启动那一刻有值。
     pub log_fallback: Option<(String, String)>,
+}
+
+pub(crate) async fn recover_recordings(
+    db: &Db,
+    jobs: &Arc<crate::jobs::Jobs>,
+    deferred: &std::collections::HashSet<String>,
+    registered_post: bool,
+    emit: impl FnMut(&'static str),
+) {
+    let recovery_job = jobs.begin_silent(
+        "finalize",
+        crate::i18n::text("恢复上次录制", "Recovering previous recordings"),
+        None,
+    );
+    let (recovered, recovered_bytes, changed) =
+        crate::recorder::recover_parts_with_changes(db, deferred).await;
+    if recovered > 0 {
+        tracing::info!(recovered, recovered_bytes, "恢复上次崩溃遗留的录像");
+    }
+    // 先释放启动恢复对手动重试的互斥，再通知已打开的房间与媒体页面。
+    recovery_job.finish("done", None);
+    if registered_post || changed {
+        crate::recorder::notify_recovery_changes(emit);
+    }
 }
 
 impl AppState {
@@ -182,10 +208,12 @@ impl AppState {
             Err(err) => tracing::warn!(%err, "恢复烧录成品登记任务失败"),
         }
         let post_db = db.clone();
+        let mut registered_post = false;
         match tauri::async_runtime::spawn_blocking(move || post_db.recover_pending_post_outputs())
             .await
         {
             Ok(Ok(count)) if count > 0 => {
+                registered_post = true;
                 tracing::info!(count, "恢复待登记的手动后处理成品");
             }
             Ok(Ok(_)) => {}
@@ -213,18 +241,16 @@ impl AppState {
         let recovery_jobs = jobs.clone();
         let (recovery_done_tx, recovery_done_rx) = tokio::sync::oneshot::channel::<()>();
         tauri::async_runtime::spawn(async move {
-            let _recovery_job = recovery_jobs.begin_silent(
-                "finalize",
-                crate::i18n::text("恢复上次录制", "Recovering previous recordings"),
-                None,
-            );
-            let (recovered, recovered_bytes) =
-                crate::recorder::recover_parts(&recovery_db, &deferred).await;
-            if recovered > 0 {
-                tracing::info!(recovered, recovered_bytes, "恢复上次崩溃遗留的录像");
-                // 媒体库可能已经打开并拉过列表：合并完成后让它重新取一次。
-                let _ = recovery_app.emit(crate::recorder::EVENT_MEDIA_CHANGED, ());
-            }
+            recover_recordings(
+                &recovery_db,
+                &recovery_jobs,
+                &deferred,
+                registered_post,
+                |event| {
+                    let _ = recovery_app.emit(event, ());
+                },
+            )
+            .await;
             crate::cross_clip::schedule(&recovery_db, None);
             let _ = recovery_done_tx.send(());
             crate::commands::auto_merge::schedule(&recovery_app, None);
@@ -428,12 +454,14 @@ impl AppState {
         recorder.attach_thumbs(thumbs.clone());
 
         let monitor_status = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let monitor_stats = monitor::MonitorStats::new();
         monitor::spawn(
             app.clone(),
             db.clone(),
             broker.clone(),
             recorder.clone(),
             monitor_status.clone(),
+            monitor_stats.clone(),
         );
 
         let info = AppInfo {
@@ -472,6 +500,7 @@ impl AppState {
             jobs,
             media_commands: tokio::sync::RwLock::new(()),
             monitor_status,
+            monitor_stats,
             #[cfg(debug_assertions)]
             demo: tokio::sync::Mutex::new(None),
             media_fallback,

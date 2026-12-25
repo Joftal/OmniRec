@@ -73,6 +73,7 @@ import {
   mergeDouyinFollow,
 } from "../src/features/monitor/douyinFollowMerge.ts";
 import { activateFocusTrap, resolveFocusTrapTarget } from "../src/lib/focusTrap.ts";
+import { createTaskFocusController } from "../src/features/tasks/taskFocus.ts";
 import {
   connectNoticeBridge,
   DEFAULT_NOTICE_PREFS,
@@ -869,10 +870,14 @@ test("focus trap cycles Tab within container, marks background inert, and yields
     querySelectorAll: () => [first, last],
   };
   let layers = [container];
+  const selectors = [];
   const doc = {
     activeElement: last,
     getElementById: () => root,
-    querySelectorAll: () => layers,
+    querySelectorAll: (selector) => {
+      selectors.push(selector);
+      return layers;
+    },
   };
   const oldWin = Object.getOwnPropertyDescriptor(globalThis, "window");
   const oldDoc = Object.getOwnPropertyDescriptor(globalThis, "document");
@@ -893,13 +898,17 @@ test("focus trap cycles Tab within container, marks background inert, and yields
   assert.equal(prevented, true);
   assert.equal(focused, first);
 
-  // Nested dialog on top (e.g. BurnDialog): trap yields to Radix focus management.
+  // Nested dialog/alertdialog on top (e.g. BurnDialog, task confirm): trap yields to Radix focus management.
   layers = [container, { contains: () => false }];
   prevented = false;
   focused = null;
   listeners.get("keydown")({ key: "Tab", shiftKey: false, defaultPrevented: false, preventDefault: () => { prevented = true; } });
   assert.equal(prevented, false);
   assert.equal(focused, null);
+  assert.ok(
+    selectors.some((selector) => selector.includes('[role="alertdialog"]')),
+    "layer detection must include top-level alertdialogs",
+  );
 
   deactivate();
   assert.equal(root.inert, false);
@@ -1229,8 +1238,8 @@ function sampleRoomRecord(overrides = {}) {
 
 test("F-48 modal detail drawers have dialog semantics and focus traps, and UndoToast ignores modal hotkeys", (t) => {
   const monitor = readFileSync(new URL("../src/features/monitor/MonitorPage.tsx", import.meta.url), "utf8");
-  const tasks = readFileSync(new URL("../src/features/tasks/TasksPage.tsx", import.meta.url), "utf8");
-  for (const source of [monitor, tasks]) {
+  const tasks = readFileSync(new URL("../src/features/tasks/TaskDetailDrawer.tsx", import.meta.url), "utf8");
+  for (const source of [monitor]) {
     assert.match(source, /role="dialog"/);
     assert.match(source, /aria-modal="true"/);
     assert.match(source, /activateFocusTrap\(/);
@@ -1238,6 +1247,87 @@ test("F-48 modal detail drawers have dialog semantics and focus traps, and UndoT
     assert.match(source, /previous\.focus/);
     assert.match(source, /layerHandlesKey\(event, (drawerRef|panelRef)\.current\)/);
   }
+  for (const source of [tasks]) {
+    assert.match(source, /role="dialog"/);
+    assert.match(source, /aria-modal="true"/);
+    assert.match(source, /activateFocusTrap\(/);
+    assert.match(source, /tabIndex=\{-1\}/);
+    assert.match(source, /layerHandlesKey\(event, panelRef\.current\)/);
+  }
+  const tasksPage = readFileSync(new URL("../src/features/tasks/TasksPage.tsx", import.meta.url), "utf8");
+  assert.match(tasksPage, /from "\.\/taskFocus(?:\.ts)?"/);
+
+  // 共享 Dialog 默认保留回焦；仅列表直开的任务确认框由任务控制器独占，其他共用弹窗不受影响。
+  const dialog = readFileSync(new URL("../src/components/arc/dialog/dialog.tsx", import.meta.url), "utf8");
+  assert.match(dialog, /restoreFocus = true/);
+  assert.match(dialog, /createDialogFocusRestore\(\)/);
+  const taskActions = readFileSync(new URL("../src/features/tasks/TaskActions.tsx", import.meta.url), "utf8");
+  assert.match(taskActions, /restoreFocus=\{restoreFocus\}/);
+  assert.match(tasksPage, /restoreFocus=\{!confirmFocusOwnedRef\.current\}/);
+  const closeDialog = readFileSync(new URL("../src/features/close/CloseDialog.tsx", import.meta.url), "utf8");
+  assert.match(closeDialog, /<Dialog open=\{open\} onOpenChange=/);
+  assert.doesNotMatch(closeDialog, /restoreFocus=\{false\}/);
+
+  // 任务抽屉焦点归还不依赖抽屉内的旧 previous.focus 缓存，由父级控制器解析来源并真实归还。
+  const row = {
+    tagName: "DIV",
+    tabIndex: 0,
+    isConnected: true,
+    hidden: false,
+    disabled: false,
+    getAttribute(name) {
+      return name === "data-run-id" ? "session:1" : null;
+    },
+    closest(selector) {
+      return selector === "[data-run-id]" ? this : null;
+    },
+    getClientRects() {
+      return [{ width: 1, height: 1 }];
+    },
+    focusCalls: [],
+    focus(options) {
+      this.focusCalls.push(options);
+      doc.activeElement = this;
+    },
+  };
+  const doc = {
+    activeElement: null,
+    body: { tagName: "BODY" },
+    documentElement: { tagName: "HTML" },
+    defaultView: null,
+    querySelectorAll() {
+      return [];
+    },
+    getElementById() {
+      return null;
+    },
+    querySelector() {
+      return null;
+    },
+  };
+  doc.activeElement = doc.body;
+  const frames = [];
+  const win = {
+    requestAnimationFrame(callback) {
+      frames.push(callback);
+      return frames.length;
+    },
+    cancelAnimationFrame() {},
+  };
+  const focusController = createTaskFocusController({ window: win, document: doc });
+  focusController.begin({
+    entry: "list",
+    platform: null,
+    initialRunId: "session:1",
+    runId: "session:1",
+    source: row,
+  });
+  focusController.close(true, { tab: "running" });
+  assert.equal(frames.length, 1);
+  frames.shift()(0);
+  assert.equal(doc.activeElement, row);
+  assert.deepEqual(row.focusCalls, [{ preventScroll: true }]);
+
   const undoToast = readFileSync(new URL("../src/components/arc/undo-toast/undo-toast.tsx", import.meta.url), "utf8");
   assert.match(undoToast, /data-undo-toast=""/);
 
@@ -1407,7 +1497,13 @@ test("F-51 stale settings/language responses are ignored, dropdown footer is key
   assert.match(settingsView, /invalidateRequestSeq\(saveSeq\)/);
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
   assert.match(app, /const persistSeq = useRef\(0\)/);
-  assert.match(app, /isLatestRequestSeq\(persistSeq, seq\)/);
+  assert.match(app, /preferencePersistence\.persist\(patch, seq\)/);
+  const preferenceSync = readFileSync(
+    new URL("../src/features/settings/preferenceSync.ts", import.meta.url),
+    "utf8",
+  );
+  assert.match(preferenceSync, /latestByField\[field\] = id;/);
+  assert.match(preferenceSync, /if \(latestByField\[field\] !== id\) continue;/);
 
   assert.equal(cycleMenuFocusIndex(-1, 4, false), 0);
   assert.equal(cycleMenuFocusIndex(3, 4, false), 0);
@@ -1899,7 +1995,7 @@ test("F-57 F-66 new copy is localized in both locales and business callers pass 
   const en = JSON.parse(readFileSync(new URL("../src/i18n/en-US.json", import.meta.url), "utf8"));
   const zh = JSON.parse(readFileSync(new URL("../src/i18n/zh-CN.json", import.meta.url), "utf8"));
   const at = (obj, path) => path.split(".").reduce((value, key) => value?.[key], obj);
-  assert.equal(at(en, "tasks.runState"), "Run · {{state}}");
+  assert.equal(at(en, "tasks.runState"), "Session · {{state}}");
   assert.equal(at(zh, "tasks.runState"), "本次运行 · {{state}}");
   for (const [path, enValue, zhValue] of [
     ["settings.aboutPlatformDesktop", "Desktop", "桌面端"],
@@ -1923,9 +2019,9 @@ test("F-57 F-66 new copy is localized in both locales and business callers pass 
   assert.match(at(en, "monitor.holdRemoveHint"), /\{\{seconds\}\}/);
   assert.match(at(zh, "monitor.holdRemoveHint"), /\{\{seconds\}\}/);
 
-  const tasks = readFileSync(new URL("../src/features/tasks/TasksPage.tsx", import.meta.url), "utf8");
+  const tasks = readFileSync(new URL("../src/features/tasks/TaskDetailDrawer.tsx", import.meta.url), "utf8");
   assert.doesNotMatch(tasks, /run · \{stateLabel/);
-  assert.match(tasks, /t\("tasks\.runState", \{ state: status.label \}\)/);
+  assert.match(tasks, /t\("tasks\.runState", \{ state: status\.label \}\)/);
 
   const about = readFileSync(new URL("../src/features/settings/AboutSection.tsx", import.meta.url), "utf8");
   for (const literal of [
@@ -2010,7 +2106,7 @@ test("remote images use platformImage routing and never fall back to original UR
   assert.match(pool, /usePlatformImage\("douyin", item\.avatarUrl\)/);
   assert.doesNotMatch(pool, /src=\{item\.avatarUrl\}/);
 
-  const tasks = read("../src/features/tasks/TasksPage.tsx");
+  const tasks = read("../src/features/tasks/TaskPresentation.tsx");
   assert.match(tasks, /usePlatformImage\(room\?\.platform \?\? "", room\?\.avatarUrl\)/);
   assert.doesNotMatch(tasks, /src=\{room\.avatarUrl\}/);
 
@@ -2081,13 +2177,22 @@ test("monitor and task center show frozen media duration, waiting countdown and 
   assert.match(read("../src/features/monitor/roomStatus.ts"), /recordingWaitKind\(recording\)/);
   assert.match(monitor, /toggleRecording\(view\)/);
 
-  const tasks = read("../src/features/tasks/TasksPage.tsx");
-  assert.match(tasks, /roomsList\(\)/);
-  assert.match(tasks, /useTaskDurationMs\(recording, run\.durationMs\)/);
-  assert.match(tasks, /<WaitingRemaining /);
-  assert.match(tasks, /monitor\.timeRecorded/);
-  assert.match(tasks, /await recordStop\(roomId\)/);
-  assert.match(tasks, /tasks\.stopRecording/);
+  const tasksPage = read("../src/features/tasks/TasksPage.tsx");
+  const taskList = read("../src/features/tasks/TaskList.tsx");
+  const taskRows = read("../src/features/tasks/TaskListRows.tsx");
+  const taskActions = read("../src/features/tasks/TaskActions.tsx");
+  assert.match(tasksPage, /roomsList\(\)/);
+  assert.match(taskRows, /useTaskDurationMs\(recording, run\.durationMs\)/);
+  assert.match(taskList, /<ActiveRunRow/);
+  assert.match(taskRows, /<WaitingRemaining /);
+  assert.match(taskRows, /monitor\.timeRecorded/);
+  assert.match(tasksPage, /await recordStop\(roomId, request\.recordingSessionId\)/);
+  assert.match(tasksPage, /!expectedSessionId \|\|\s*!expectedSessionId\.trim\(\)/);
+  assert.match(tasksPage, /recording\.sessionId !== expectedSessionId/);
+  assert.doesNotMatch(tasksPage, /await recordStop\(roomId\)/);
+  assert.match(taskRows, /tasks\.stopRecording/);
+  assert.match(read("../src/features/tasks/taskListLogic.ts"), /tasks\.stopRecording/);
+  assert.match(taskActions, /TaskActionConfirmDialog|taskActionCopy\(t, request\)/);
 });
 
 test("live duration events reuse one watcher and one frontend IPC listener per app", async () => {

@@ -1544,6 +1544,9 @@ pub struct TaskCenter {
     pub queued: Vec<TaskView>,
     /// 最近完成的 Run（按结束时间倒序）
     pub history: Vec<RunView>,
+    /// 普通 history 之外的全部额外近 24 小时失败或待处理关联场次；与 history 按 id 去重即完整可定位清单。
+    #[serde(default)]
+    pub attention_runs: Vec<RunView>,
     /// 当前 history 之外是否还有更早的已结束分组
     pub history_has_more: bool,
     pub incidents: Vec<Incident>,
@@ -1645,8 +1648,13 @@ pub struct RunView {
     pub stage: String,
     #[ts(type = "number")]
     pub started_at: i64,
+    /// 全组最后活动时间，包含后处理和导出，用于历史排序；独立任务和合并成片沿用此结束时间。
     #[ts(type = "number | null")]
     pub ended_at: Option<i64>,
+    /// 原录制全组实际停录时间。采集未结束、时间未知、独立任务和合并成片均为 None。
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub capture_ended_at: Option<i64>,
     /// 与任务中心汇总使用同一快照和 24 小时失败判据。
     pub failed_recently: bool,
     #[ts(type = "number")]
@@ -1708,6 +1716,35 @@ pub struct TaskView {
     pub queue: String,
     #[ts(type = "number | null")]
     pub queued_at: Option<i64>,
+    /// post/remux 任务按目标 session 判断是否满足 post_retry 的后端条件；其它任务不返回。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub post_retry_eligible: Option<bool>,
+}
+
+/// 单个房间的监控/直播快照；录制字段独立来自活动录制快照，不反推房态或检查结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../src/lib/bindings/")]
+pub struct PlatformRoomState {
+    pub room_id: String,
+    /// live | offline | unknown
+    pub live_state: String,
+    /// 已知房态为 None；未知时为 paused / disabled / unavailable / pending / stale /
+    /// throttled / failed / retry / network / unknown。
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// batch | single | fallback | snapshot | unknown；记录最近一次有效派发的实际检查路径。
+    #[serde(default = "default_unknown_route")]
+    pub route: String,
+    /// 与平台 recording 计数使用同一份本次活动录制快照。
+    pub recording: bool,
+    pub checking: bool,
+    pub backoff: bool,
+}
+
+fn default_unknown_route() -> String {
+    "unknown".to_string()
 }
 
 /// 四平台运行态势：登录态、房间/直播/录制数、批量关注与监控退避。
@@ -1716,7 +1753,7 @@ pub struct TaskView {
 #[ts(export, export_to = "../../../src/lib/bindings/")]
 pub struct PlatformHealth {
     pub platform: String,
-    /// ok | expired | none
+    /// ok | expired | none | unknown
     pub auth: String,
     #[ts(type = "number")]
     pub rooms: i64,
@@ -1737,6 +1774,54 @@ pub struct PlatformHealth {
     /// ok | warn | error | idle
     pub level: String,
     pub message: Option<String>,
+    /// 全局自动监控开关；无法读取时为 None。
+    #[serde(default)]
+    pub monitor_enabled: Option<bool>,
+    /// 本次运行近 24 小时内落入调度器的有效房间检查数（暂停不计）。
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub check_count_24h: i64,
+    /// 上述有效检查中结果为 Ok 的次数。
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub check_ok_24h: i64,
+    /// 有效且带派发起点的检查平均耗时（毫秒）；无样本时为 None。
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub check_latency_ms: Option<i64>,
+    /// 上述有效检查中的异常结果次数（Throttled/Failed/Retry/RetryAt/Unknown）。
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub check_alerts_24h: i64,
+    /// 本次采集统计起始 Unix 秒，最早限近 24 小时；未知时为 None。
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub metrics_since: Option<i64>,
+    /// 活动房间最近检查最需要关注的结果：ok | throttled | failed | retry | paused | unknown | stale；无结果为 None。
+    #[serde(default)]
+    pub monitor_outcome: Option<String>,
+    /// 未确认当前直播状态的房间 ID（暂停、检测关闭、初次未检查、过期或失败等）。
+    #[serde(default)]
+    pub unconfirmed_room_ids: Vec<String>,
+    /// 各活动房间的房态、未知原因、最近实际检查路径与活动录制/检查状态。
+    #[serde(default)]
+    pub room_states: Vec<PlatformRoomState>,
+    /// 近 24 小时限流检查次数。
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub check_throttled_24h: i64,
+    /// 近 24 小时失败检查次数。
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub check_failed_24h: i64,
+    /// 近 24 小时重试检查次数。
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub check_retry_24h: i64,
+    /// 近 24 小时未知结果检查次数。
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub check_unknown_24h: i64,
 }
 
 /// 需要处理的一条异常；id 稳定，前端可去重。

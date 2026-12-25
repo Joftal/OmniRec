@@ -38,7 +38,6 @@ const MAX_SLICE_BYTES: u64 = 48 * 1024 * 1024;
 const MAX_RAW_AUDIO_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_RAW_VIDEO_BYTES: u64 = 2 * 1024 * 1024;
 const TAIL_SCAN_BYTES: u64 = 4 * 1024 * 1024;
-const MISSING_TRACK_MIN_BYTES: u64 = 256 * 1024;
 
 const AUDIO_BYTES_PER_MS: usize = 16;
 const VIDEO_BYTES_PER_FRAME: usize = 32 * 18;
@@ -171,7 +170,7 @@ pub(super) async fn prove(old: &Path, new: &Path, deadline: Instant) -> Result<P
         }
         let wait = match attempt(old, new, deadline).await {
             Ok(proof) => {
-                if proof.still_valid() {
+                if proof.still_valid() && Instant::now() < deadline {
                     return Ok(proof);
                 }
                 timeout = Failure::Temporary;
@@ -692,40 +691,33 @@ impl ScanInfo {
 
 #[derive(Clone, Debug, Default)]
 struct SpsScanner {
-    tail: [u8; 5],
-    len: usize,
+    zeros: u8,
+    expect_header: bool,
     found: bool,
 }
 
 impl SpsScanner {
     fn reset(&mut self) {
-        self.tail = [0; 5];
-        self.len = 0;
-        self.found = false;
+        *self = Self::default();
     }
 
     fn feed(&mut self, bytes: &[u8]) {
-        if self.found {
+        if self.found || (!self.expect_header && self.zeros == 0 && !bytes.contains(&0)) {
             return;
         }
+        // Annex B 的三、四字节起始码都以 00 00 01 结束，可以跨 TS 包。
+        // 只保留前缀状态，避免为高码率帧中的每个字节搬移滑窗。
         for &byte in bytes {
-            self.tail.copy_within(1.., 0);
-            self.tail[4] = byte;
-            self.len = (self.len + 1).min(5);
-            if self.len < 4 {
-                continue;
-            }
-            let three =
-                self.len >= 4 && self.tail[1] == 0 && self.tail[2] == 0 && self.tail[3] == 1;
-            let four = self.len >= 5
-                && self.tail[0] == 0
-                && self.tail[1] == 0
-                && self.tail[2] == 0
-                && self.tail[3] == 1;
-            if (three || four) && (byte & 0x1f == 7 || ((byte >> 1) & 0x3f) == 33) {
+            if self.expect_header && (byte & 0x1f == 7 || ((byte >> 1) & 0x3f) == 33) {
                 self.found = true;
                 return;
             }
+            self.expect_header = self.zeros >= 2 && byte == 1;
+            self.zeros = if byte == 0 {
+                self.zeros.saturating_add(1)
+            } else {
+                0
+            };
         }
     }
 }
@@ -990,8 +982,7 @@ fn slice_bounds_tail(complete_len: u64, budget: u64) -> (u64, u64) {
     if budget >= complete_len {
         return (0, complete_len);
     }
-    let raw_start = complete_len.saturating_sub(budget);
-    ((raw_start / TS_PACKET) * TS_PACKET, complete_len)
+    (complete_len - budget / TS_PACKET * TS_PACKET, complete_len)
 }
 
 fn slice_bounds_head(complete_len: u64, budget: u64) -> (u64, u64) {
@@ -1084,17 +1075,29 @@ fn work_path(dir: &Path, tag: &str) -> PathBuf {
     dir.join(format!("{tag}-{id}"))
 }
 
-fn check_scan_errors(prepared: &PreparedSlice, part: &PartSnapshot) -> Attempt<()> {
-    if prepared.scan.sync_bad || prepared.scan.ambiguous_pid || prepared.scan.discontinuity {
+fn check_scan_errors(scan: &ScanInfo, whole: bool, capped: bool) -> Attempt<()> {
+    if scan.sync_bad || scan.ambiguous_pid || scan.discontinuity {
         return Err(AttemptError::hard());
     }
-    if prepared.scan.video_pes == 0 || prepared.scan.audio_pes == 0 {
-        if part.raw_len >= MISSING_TRACK_MIN_BYTES {
+    // 一个大视频 PES 可能覆盖整个取样窗口。缺轨时先扩读，正在写的最新片
+    // 即使读到当前末尾仍可能补齐。已封片或用尽字节预算才确定无法取证。
+    if scan.video_pes == 0 || scan.audio_pes == 0 {
+        if capped || (whole && scan.keep_last) {
             return Err(AttemptError::hard());
         }
-        return Err(AttemptError::temp(SHORT_POLL_MS));
+        if whole {
+            return Err(AttemptError::temp(SHORT_POLL_MS));
+        }
     }
     Ok(())
+}
+
+/// 只用于预估扩读量。短窗口提前扩读，避免对同一段高码率视频反复解码。
+/// 真正的覆盖时长、重合及领先量仍按 FFmpeg 解码结果核对。
+fn estimated_coverage_ms(scan: &ScanInfo) -> Option<i64> {
+    let audio = scan.latest_audio_pts? - scan.audio_start_pts()?;
+    let video = scan.latest_video_pts? - scan.video_start_pts()?;
+    Some(pts_ticks_to_ms(audio.max(video)))
 }
 
 fn classify_prep_io(err: io::Error) -> AttemptError {
@@ -1173,8 +1176,9 @@ async fn decode_prepared(
         "-y",
     ])
     .arg(&apath);
-    let timeout = remaining.min(Duration::from_secs(5));
-    let output = match process::media_probe(&mut cmd, timeout).await {
+    // 两侧并行，共用本次试录的绝对截止时间。高码率窗口单次解码可能超过
+    // 5 秒，提前杀掉再从头解码只会用尽剩余时间。
+    let output = match process::media_probe(&mut cmd, remaining).await {
         Ok(output) => output,
         Err(err)
             if matches!(
@@ -1273,84 +1277,14 @@ fn align_decoded_tracks(
     })
 }
 
-async fn decode_part_old(
-    part: &PartSnapshot,
-    need_ms: i64,
-    keep_last: bool,
-    workdir: &Path,
-    binary: &str,
-    deadline: Instant,
-) -> Attempt<DecodedPart> {
-    let mut budget = INITIAL_SLICE_BYTES.min(part.complete_len).max(TS_PACKET);
-    loop {
-        if Instant::now() >= deadline {
-            return Err(AttemptError::temp(0));
-        }
-        let (start, end) = slice_bounds_tail(part.complete_len, budget);
-        if end <= start || end - start < 2 * TS_PACKET {
-            return Err(AttemptError::temp(SHORT_POLL_MS));
-        }
-        let out_path = work_path(workdir, "old-window.ts");
-        let src = part.path.clone();
-        let out = out_path.clone();
-        let prepared = tokio::task::spawn_blocking(move || {
-            prepare_filtered_slice(&src, start, end, &out, keep_last, true)
-        })
-        .await
-        .map_err(|_| AttemptError::temp(DEFAULT_POLL_MS))?
-        .map_err(classify_prep_io)?;
-        check_scan_errors(&prepared, part)?;
-        let whole = start == 0;
-        let cap = MAX_SLICE_BYTES.min(part.complete_len);
-        let capped = budget >= cap;
-        let used = end - start;
-        let Some(path) = prepared.output.as_ref() else {
-            if whole || capped {
-                return Err(AttemptError::temp(SHORT_POLL_MS));
-            }
-            let Some(next) = next_slice_budget(used, need_ms, 0, part.complete_len) else {
-                return Err(AttemptError::temp(SHORT_POLL_MS));
-            };
-            budget = next;
-            continue;
-        };
-        let raw = decode_prepared(binary, path, true, workdir, deadline).await?;
-        let audio_ms = (raw.audio.len() / AUDIO_BYTES_PER_MS) as i64;
-        let video_ms = (raw.video.len() / VIDEO_BYTES_PER_FRAME) as i64 * 100;
-        let coverage = audio_ms.max(video_ms);
-        if whole || coverage + 1_500 >= need_ms {
-            let aligned = align_decoded_tracks(
-                raw.audio,
-                raw.video,
-                prepared.scan.audio_start_pts(),
-                prepared.scan.video_start_pts(),
-            )?;
-            return Ok(DecodedPart {
-                audio: aligned.audio,
-                video: aligned.video,
-                captured: CapturedSlice {
-                    part: part.clone(),
-                    start,
-                    end,
-                    digest: prepared.digest,
-                },
-                scan: prepared.scan,
-                audio_end_ms: aligned.audio_end_ms,
-                video_end_ms: aligned.video_end_ms,
-                target_ms: aligned.target_ms,
-            });
-        }
-        if capped {
-            return Err(AttemptError::temp(DEFAULT_POLL_MS));
-        }
-        let Some(next) = next_slice_budget(used, need_ms, coverage, part.complete_len) else {
-            return Err(AttemptError::temp(DEFAULT_POLL_MS));
-        };
-        budget = next;
-    }
+#[derive(Clone, Copy)]
+enum WindowSide {
+    OldTail,
+    NewHead,
 }
 
-async fn decode_part_new(
+async fn decode_part(
+    side: WindowSide,
     part: &PartSnapshot,
     need_ms: i64,
     keep_last: bool,
@@ -1358,44 +1292,60 @@ async fn decode_part_new(
     binary: &str,
     deadline: Instant,
 ) -> Attempt<DecodedPart> {
+    let old = matches!(side, WindowSide::OldTail);
+    let slack_ms = if old { 1_500 } else { 1_000 };
+    let out_path = work_path(
+        workdir,
+        if old {
+            "old-window.ts"
+        } else {
+            "new-window.ts"
+        },
+    );
     let mut budget = INITIAL_SLICE_BYTES.min(part.complete_len).max(TS_PACKET);
     loop {
         if Instant::now() >= deadline {
             return Err(AttemptError::temp(0));
         }
-        let (start, end) = slice_bounds_head(part.complete_len, budget);
+        let (start, end) = match side {
+            WindowSide::OldTail => slice_bounds_tail(part.complete_len, budget),
+            WindowSide::NewHead => slice_bounds_head(part.complete_len, budget),
+        };
         if end <= start || end - start < 2 * TS_PACKET {
             return Err(AttemptError::temp(SHORT_POLL_MS));
         }
-        let out_path = work_path(workdir, "new-window.ts");
         let src = part.path.clone();
         let out = out_path.clone();
         let prepared = tokio::task::spawn_blocking(move || {
-            prepare_filtered_slice(&src, start, end, &out, keep_last, false)
+            prepare_filtered_slice(&src, start, end, &out, keep_last, old)
         })
         .await
         .map_err(|_| AttemptError::temp(DEFAULT_POLL_MS))?
         .map_err(classify_prep_io)?;
-        check_scan_errors(&prepared, part)?;
-        let whole = end == part.complete_len;
-        let cap = MAX_SLICE_BYTES.min(part.complete_len);
-        let capped = budget >= cap;
+        if Instant::now() >= deadline {
+            return Err(AttemptError::temp(0));
+        }
         let used = end - start;
-        let Some(path) = prepared.output.as_ref() else {
-            if whole || capped {
-                return Err(AttemptError::temp(SHORT_POLL_MS));
+        let whole = used == part.complete_len;
+        let capped = budget >= MAX_SLICE_BYTES;
+        check_scan_errors(&prepared.scan, whole, capped)?;
+        if !whole && !capped {
+            let estimate = estimated_coverage_ms(&prepared.scan);
+            if prepared.output.is_none() || estimate.is_some_and(|ms| ms + slack_ms < need_ms) {
+                budget = next_slice_budget(used, need_ms, estimate.unwrap_or(0), part.complete_len)
+                    .ok_or_else(|| AttemptError::temp(SHORT_POLL_MS))?;
+                continue;
             }
-            let Some(next) = next_slice_budget(used, need_ms, 0, part.complete_len) else {
-                return Err(AttemptError::temp(SHORT_POLL_MS));
-            };
-            budget = next;
-            continue;
-        };
-        let raw = decode_prepared(binary, path, false, workdir, deadline).await?;
+        }
+        let path = prepared
+            .output
+            .as_ref()
+            .ok_or_else(|| AttemptError::temp(SHORT_POLL_MS))?;
+        let raw = decode_prepared(binary, path, old, workdir, deadline).await?;
         let audio_ms = (raw.audio.len() / AUDIO_BYTES_PER_MS) as i64;
         let video_ms = (raw.video.len() / VIDEO_BYTES_PER_FRAME) as i64 * 100;
         let coverage = audio_ms.max(video_ms);
-        if whole || coverage + 1_000 >= need_ms {
+        if whole || coverage + slack_ms >= need_ms {
             let aligned = align_decoded_tracks(
                 raw.audio,
                 raw.video,
@@ -1470,7 +1420,16 @@ async fn load_old_window(
         }
         let need_ms = (TARGET_OLD_MS - total_target).clamp(1_500, 22_000);
         let keep_last = part.index < snap.max_index;
-        let segment = decode_part_old(part, need_ms, keep_last, workdir, binary, deadline).await?;
+        let segment = decode_part(
+            WindowSide::OldTail,
+            part,
+            need_ms,
+            keep_last,
+            workdir,
+            binary,
+            deadline,
+        )
+        .await?;
         total_target += segment.target_ms;
         segments_rev.push(segment);
         if total_target >= WINDOW_MS + 500 {
@@ -1529,7 +1488,16 @@ async fn load_new_window(
         }
         let need_ms = (WINDOW_MS - total_target).clamp(500, WINDOW_MS);
         let keep_last = part.index < snap.max_index;
-        let segment = decode_part_new(part, need_ms, keep_last, workdir, binary, deadline).await?;
+        let segment = decode_part(
+            WindowSide::NewHead,
+            part,
+            need_ms,
+            keep_last,
+            workdir,
+            binary,
+            deadline,
+        )
+        .await?;
         total_target += segment.target_ms;
         segments.push(segment);
         if total_target >= WINDOW_MS {
@@ -1715,7 +1683,133 @@ mod tests {
     }
 
     #[test]
+    fn partial_single_track_windows_expand_at_both_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("trial.ts");
+        let out = dir.path().join("filtered.ts");
+        // 首尾均有超过 1 MiB 的视频，音频 PES 仅在中间，两轨均有完整 PES。
+        let mut file = File::create(&src).unwrap();
+        let continuation = ts_continuation(0x100, &[0xaa; 184]);
+        for i in 0..2 {
+            file.write_all(&ts_pes_packet(0x100, 0xe0, i * 90_000))
+                .unwrap();
+            for _ in 0..5800 {
+                file.write_all(&continuation).unwrap();
+            }
+            if i == 0 {
+                for pts in [0, 90_000] {
+                    file.write_all(&ts_pes_packet(0x101, 0xc0, pts)).unwrap();
+                }
+            }
+        }
+        drop(file);
+        let len = src.metadata().unwrap().len();
+        for tail in [false, true] {
+            let bounds = if tail {
+                slice_bounds_tail
+            } else {
+                slice_bounds_head
+            };
+            let (start, end) = bounds(len, INITIAL_SLICE_BYTES);
+            let first = prepare_filtered_slice(&src, start, end, &out, false, tail).unwrap();
+            assert_eq!(first.scan.audio_pes, 0);
+            assert!(first.output.is_none());
+            check_scan_errors(&first.scan, false, false).unwrap();
+            let next = next_slice_budget(end - start, WINDOW_MS, 0, len).unwrap();
+            let (start, end) = bounds(len, next);
+            let expanded = prepare_filtered_slice(&src, start, end, &out, false, tail).unwrap();
+            assert!(expanded.scan.audio_pes > 0);
+            check_scan_errors(&expanded.scan, false, false).unwrap();
+            let full = prepare_filtered_slice(&src, 0, len, &out, false, tail).unwrap();
+            assert!(full.output.is_some());
+            assert_eq!(estimated_coverage_ms(&full.scan), Some(1000));
+        }
+    }
+
+    #[test]
+    fn single_track_can_wait_only_while_growing_and_within_budget() {
+        for id in [0xe0, 0xc0] {
+            let mut scan = ScanInfo::default();
+            scan.observe_packet(0, &ts_pes_packet(0x100, id, 90_000));
+            assert_eq!(estimated_coverage_ms(&scan), None);
+            assert_eq!(
+                check_scan_errors(&scan, true, false).unwrap_err().kind,
+                Failure::Temporary
+            );
+            assert_eq!(
+                check_scan_errors(&scan, false, true).unwrap_err().kind,
+                Failure::Unsafe
+            );
+            scan.keep_last = true;
+            check_scan_errors(&scan, false, false).unwrap();
+            assert_eq!(
+                check_scan_errors(&scan, true, false).unwrap_err().kind,
+                Failure::Unsafe
+            );
+        }
+    }
+
+    #[test]
+    fn partial_windows_never_hide_corruption_or_pid_conflicts() {
+        for scan in [
+            ScanInfo {
+                sync_bad: true,
+                ..Default::default()
+            },
+            ScanInfo {
+                ambiguous_pid: true,
+                ..Default::default()
+            },
+            ScanInfo {
+                discontinuity: true,
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                check_scan_errors(&scan, false, false).unwrap_err().kind,
+                Failure::Unsafe
+            );
+        }
+    }
+
+    #[test]
+    fn start_codes_survive_all_packet_splits_but_not_a_new_pes() {
+        for header in [0x67, 0x42] {
+            for zeros in [2, 3, 300] {
+                let mut bytes = vec![0; zeros];
+                bytes.extend_from_slice(&[1, header]);
+                for split in 0..=bytes.len() {
+                    let mut scanner = SpsScanner::default();
+                    scanner.feed(&bytes[..split]);
+                    scanner.feed(&bytes[split..]);
+                    assert!(scanner.found);
+                    scanner.reset();
+                    scanner.feed(&[0, 0, 1]);
+                    scanner.reset();
+                    scanner.feed(&[header, 0, 0, 3, 1, header, 0, 1, header]);
+                    assert!(!scanner.found);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_deadline_does_not_start_a_probe() {
+        let result = prove(Path::new("old"), Path::new("new"), Instant::now()).await;
+        assert!(matches!(result, Err(Failure::Temporary)));
+    }
+
+    #[test]
     fn slice_budget_is_adaptive_and_bounded() {
+        let len = TS_PACKET * 1_000_000;
+        for (start, end) in [
+            slice_bounds_head(len, MAX_SLICE_BYTES),
+            slice_bounds_tail(len, MAX_SLICE_BYTES),
+        ] {
+            assert!(end - start <= MAX_SLICE_BYTES);
+            assert!(end - start > MAX_SLICE_BYTES - TS_PACKET);
+            assert_eq!(start % TS_PACKET + end % TS_PACKET, 0);
+        }
         assert_eq!(next_slice_budget(0, 20_000, 0, 100), None);
         let next = next_slice_budget(1_000_000, 20_000, 2_000, 100_000_000).expect("should grow");
         assert!(next > 1_000_000);
@@ -1883,5 +1977,6 @@ mod tests {
             proof.overlap_ms
         );
         assert!(proof.still_valid(), "提交前最后复查应通过");
+        eprintln!("overlap_ms={}", proof.overlap_ms);
     }
 }

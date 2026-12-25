@@ -24,7 +24,15 @@ state: string,
 /**
  * recording / starting / finalizing / postprocessing / merging / exporting / queued / done / failed / cancelled / interrupted
  */
-stage: string, startedAt: number, endedAt: number | null,
+stage: string, startedAt: number,
+/**
+ * 全组最后活动时间，包含后处理和导出，用于历史排序；独立任务和合并成片沿用此结束时间。
+ */
+endedAt: number | null,
+/**
+ * 原录制全组实际停录时间。采集未结束、时间未知、独立任务和合并成片均为 None。
+ */
+captureEndedAt: number | null,
 /**
  * 与任务中心汇总使用同一快照和 24 小时失败判据。
  */

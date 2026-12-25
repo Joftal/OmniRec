@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import { createInstance } from "i18next";
+import { createSettingsConfirmationTracker } from "../src/features/settings/settingsConfirmation.ts";
 import {
   chooseProxyNoticeChannel,
   formatAppNotice,
@@ -626,6 +627,40 @@ test("proxy coordinator handles claim failure, disposal during claim, and non-pr
   gate.resolve(notice());
   await pending;
   assert.equal(disposedToasts, 0, "销毁后迟到领取不能弹出");
+});
+
+test("I-1 启动慢读在外部确认或卸载后不能先污染共享快照，也不应再提示或重试", async () => {
+  for (const end of ["accept", "dispose", "complete"]) {
+    const c = createSettingsConfirmationTracker();
+    const pending = deferred();
+    const old = { ...DEFAULT_NOTICE_PREFS, theme: "light" };
+    const saved = { ...DEFAULT_NOTICE_PREFS, theme: "system", notifyEnabled: false };
+    const loaded = [], errors = [];
+    const fake = createFakeScheduler();
+    const loader = createProxyPreferenceLoader({
+      // 旧加载器不传有效性判断，等价于始终接受启动回读。
+      load: (current = () => true) => c.readIfCurrent(() => pending.promise, current),
+      onLoaded: (value) => loaded.push(value),
+      onError: (error) => errors.push(error),
+      retry: { scheduler: fake.scheduler },
+    });
+    loader.ensureLoaded();
+    if (end === "accept") {
+      c.rememberMissingFields(saved);
+      loader.accept(saved);
+    }
+    if (end === "dispose") loader.dispose();
+    pending.resolve(old);
+    await settle();
+    const expected = end === "accept" ? saved : end === "complete" ? old : null;
+    assert.deepEqual(loader.getPreferences(), expected);
+    assert.equal(c.getConfirmedField("theme"), expected?.theme);
+    assert.equal(c.getConfirmedField("notifyEnabled"), expected?.notifyEnabled);
+    assert.deepEqual(loaded, end === "complete" ? [old] : []);
+    assert.deepEqual(errors, []);
+    assert.equal(fake.size, 0);
+    loader.dispose();
+  }
 });
 
 test("proxy preference loader retries failed startup and signal reads with backoff", async () => {

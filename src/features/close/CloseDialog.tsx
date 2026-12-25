@@ -22,7 +22,36 @@ const KIND_KEY: Record<string, string> = {
   merge: "close.kindMerge",
   danmaku: "close.kindDanmaku",
   burn: "close.kindBurn",
+  finalize: "tasks.kindFinalize",
 };
+
+// 仅复用现有中英文键，不把任务中心展示模块带入主包。
+const POST_MODE_KEY: Record<string, string> = {
+  source: "tasks.postModeSource",
+  convert: "tasks.postModeConvert",
+  custom: "tasks.postModeCustom",
+};
+
+function postModeKey(detail: string | null | undefined): string | null {
+  const raw = typeof detail === "string" ? detail.trim() : "";
+  if (!raw || !Object.prototype.hasOwnProperty.call(POST_MODE_KEY, raw)) return null;
+  return POST_MODE_KEY[raw];
+}
+
+function closeTaskKindKey(task: Pick<ActiveTask, "kind" | "detail">): string {
+  if (task.kind === "post") return postModeKey(task.detail) ?? "tasks.kindPost";
+  return KIND_KEY[task.kind] ?? "close.kindTask";
+}
+
+function closeTaskDetail(task: Pick<ActiveTask, "kind" | "detail">): string | null {
+  const detail = task.detail;
+  if (!detail) return null;
+  // post/remux 的 detail 是模式枚举：作为类型展示或按原义保留，不再重复原始英文枚举。
+  if ((task.kind === "post" || task.kind === "remux") && postModeKey(detail)) {
+    return null;
+  }
+  return qualityText(detail);
+}
 
 /// 退出被任务拦下时的提示；任务清空后同一块面板切成「可以安全退出」。
 export default function CloseDialog({
@@ -47,19 +76,22 @@ export default function CloseDialog({
       >
         {ready ? null : (
           <ul className="max-h-[220px] divide-y divide-line overflow-auto rounded-card border border-line">
-            {tasks.map((task) => (
-              <li key={task.id} className="flex items-center gap-3 px-3 py-2.5">
-                <span className="shrink-0 rounded-badge bg-raised px-1.5 py-0.5 text-meta text-muted">
-                  {t(KIND_KEY[task.kind] ?? "close.kindTask")}
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate text-body text-ink">{task.title}</span>
-                  {task.detail ? (
-                    <span className="mt-0.5 block truncate text-meta text-faint">{qualityText(task.detail)}</span>
-                  ) : null}
-                </span>
-              </li>
-            ))}
+            {tasks.map((task) => {
+              const detail = closeTaskDetail(task);
+              return (
+                <li key={task.id} className="flex items-center gap-3 px-3 py-2.5">
+                  <span className="shrink-0 rounded-badge bg-raised px-1.5 py-0.5 text-meta text-muted">
+                    {t(closeTaskKindKey(task))}
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-body text-ink">{task.title}</span>
+                    {detail ? (
+                      <span className="mt-0.5 block truncate text-meta text-faint">{detail}</span>
+                    ) : null}
+                  </span>
+                </li>
+              );
+            })}
           </ul>
         )}
 

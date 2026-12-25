@@ -93,14 +93,23 @@ pub(crate) async fn render(
         let tmp = dir.path().join(format!("{i}.mp4"));
         cmd.push(tmp.as_os_str().to_owned());
         let current = progress.map(|p| Progress {
-            app: p.app,
-            task: p.task,
             total_ms,
             offset_ms,
+            stage: if canvas.is_some() {
+                "converting"
+            } else {
+                "merging"
+            },
+            part: Some((i + 1, inputs.len())),
+            ..*p
         });
+        if let Some(p) = current {
+            p.report(super::percent_for(offset_ms * 1000, total_ms));
+        }
         run_merge_ffmpeg_until(
             &binary,
             cmd,
+            Some(&tmp),
             current.as_ref(),
             process::subscribe_shutdown(),
             cancel.clone(),
@@ -114,6 +123,9 @@ pub(crate) async fn render(
         }
         offset_ms += end - start;
         parts.push(tmp);
+    }
+    if let Some(p) = progress {
+        p.job.progress(99, "merging", None);
     }
     merge_into_with_cancel(out.to_owned(), &parts, None, None, cancel).await?;
     super::verify_merge_packets(&parts, out).await
@@ -239,7 +251,15 @@ async fn run_decode_window(
     cancel: Option<Receiver<bool>>,
 ) -> Result<(), AppError> {
     let cmd = decode_command_args(out, window);
-    run_merge_ffmpeg_until(binary, cmd, None, process::subscribe_shutdown(), cancel).await?;
+    run_merge_ffmpeg_until(
+        binary,
+        cmd,
+        None,
+        None,
+        process::subscribe_shutdown(),
+        cancel,
+    )
+    .await?;
     Ok(())
 }
 

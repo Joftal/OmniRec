@@ -191,7 +191,7 @@ test("WebView 图片消费者与预加载：按来源平台解析，不直接绑
     for (const m of src.matchAll(/\bsrc=\{\s*([^}]+?)\s*\}/g)) assert.doesNotMatch(flat(m[1]), remoteRef, `${path} 不得把远端原地址直接写入 img src`);
     for (const m of src.matchAll(/\.src\s*=\s*([^;\n]+)/g)) assert.doesNotMatch(flat(m[1]), remoteRef, `${path} 不得把远端原地址直接写入 Image.src`);
   }
-  for (const path of ["src/features/monitor/MonitorPage.tsx", "src/features/monitor/ImportFollowsDialog.tsx", "src/features/watch/WatchPage.tsx", "src/features/tasks/TasksPage.tsx", "src/features/media/RoomRecordingsPage.tsx"]) {
+  for (const path of ["src/features/monitor/MonitorPage.tsx", "src/features/monitor/ImportFollowsDialog.tsx", "src/features/watch/WatchPage.tsx", "src/features/tasks/TaskPresentation.tsx", "src/features/media/RoomRecordingsPage.tsx"]) {
     assert.match(flat(read(path)), /usePlatformImage\([^,)]*platform[^,)]*,/i, `${path} 必须把来源平台传给 usePlatformImage`);
   }
   const monitor = read("src/features/monitor/MonitorPage.tsx");

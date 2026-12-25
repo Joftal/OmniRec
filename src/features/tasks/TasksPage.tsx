@@ -1,85 +1,152 @@
-import { pollWhileVisible } from "../../lib/windowPolling";
-import { onWindowVisibility } from "../../lib/ipc";
-import { layerHandlesKey } from "../../lib/keyboard";
-import { activateFocusTrap } from "../../lib/focusTrap";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
-import type { TFunction } from "i18next";
+import { ListTodo, Monitor, Radio, UserCheck, Video } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { Dialog, DialogContent } from "../../components/arc/dialog/dialog";
-import { SearchField } from "../../components/arc/search-field/search-field";
-import { Button, Chip, Switch, cx } from "../../components/ui/Controls";
+import { Button, cx } from "../../components/ui/Controls";
 import EmptyArt from "../../components/ui/EmptyArt";
-import InlineEmpty from "../../components/ui/InlineEmpty";
 import PageEmpty from "../../components/ui/PageEmpty";
-import { PageBody, PageChip, PageShell, PageToolbar } from "../../components/ui/PageShell";
+import { PageShell } from "../../components/ui/PageShell";
 import {
   autoMergeItems,
+  finalizeRetry,
   isTauri,
   onAutoMergeChanged,
+  onWindowVisibility,
   postCancel,
   postRetry,
-  finalizeRetry,
   recordStop,
   roomsList,
   sessionBurnRetry,
   taskCenter,
-  taskEventSearch,
-  taskEventsExport,
   taskRunEvents,
   type AutoMergeItem,
   type Incident,
-  type PlatformHealth,
-  type RecordingReport,
-  type RunRoom,
-  type RunView,
   type TaskCenter,
   type TaskEvent,
   type TaskEventHit,
-  type TaskEventSearch,
   type TaskView,
 } from "../../lib/ipc";
+import { pollWhileVisible } from "../../lib/windowPolling";
 import { useNotify } from "../../lib/notify";
-import { lineText, qualityPendingText, qualityText } from "../../lib/platformText";
+import { lineText, qualityText } from "../../lib/platformText";
+import { isProxyError } from "../../lib/appNoticeFormat";
 import { recordingCodecLabel, sourceFormatLabel } from "../../lib/codecSupport";
 import type { RecordingInfo } from "../../lib/bindings/RecordingInfo";
 import type { RoomView } from "../../lib/bindings/RoomView";
-import { clockMs, datetime as formatTime, recordedClock } from "../recording/recordingTime";
-import { StatusLabel, STATUS_TEXT, WaitingRemaining } from "../recording/RecordingStatus";
-import { recordingForRun, runStatus, stateLabel, taskStatus } from "./runStatus";
-import { isProxyError } from "../../lib/appNoticeFormat";
-import { usePlatformImage } from "../../lib/platformImage";
-import {
-  formatRestore,
-  parseRestoreInfo,
-} from "../monitor/restoreState";
-import { usableQualityName } from "../monitor/streamChoiceText";
+import type { RunRoom } from "../../lib/bindings/RunRoom";
+import type { RunView } from "../../lib/bindings/RunView";
+import { datetime as formatTime } from "../recording/recordingTime";
+import { formatRecordingReport, reportIdForRun } from "../recording/recordingReport";
+import { useRecordingReports } from "../recording/useRecordingReports";
+import { mediaSpecLabel } from "../recording/mediaSpec";
 import { recordingTaskId } from "../monitor/liveDuration";
-import { useTaskDurationMs } from "../monitor/useTaskDuration";
+import { recordingForRun } from "./runStatus";
 import {
-  formatTaskMessage,
-  localizeTaskMessage,
-  type TaskMessageTranslate,
-} from "./taskEventText";
-import {
+  createStartingHandoffMemory,
   expandTaskReportChangedIds,
   formatRunDiagnostics,
-  formatTaskDetailText,
-  mergedSelection,
-  mergeRunKind,
-  resolveClipDisplayState,
-  resolveClipMediaSpec,
   resolveRunMediaSpec,
-  type TaskDetailContext,
+  transitionSelection,
 } from "./mergePresentation";
-import AutoMergeTodos from "./AutoMergeTodos";
 import { createAutoMergeRefresh } from "./autoMergePlan";
-import { mediaSpecLabel } from "../recording/mediaSpec";
-import { recordingSpecLines, stripQualityMediaSuffix, type MediaSpecInput } from "../recording/mediaSpecCore";
-import { formatActualLineLabel, roomTimeLabel } from "../monitor/roomMediaSpec";
-import { formatRecordingReport, reportIdForRun } from "../recording/recordingReport";
-import { RecordingReportNotice } from "../recording/RecordingReportNotice";
-import { useRecordingReports } from "../recording/useRecordingReports";
+import { subscribeAutoMergeRefresh } from "./autoMergeRuntime";
+import PlatformOverview from "./PlatformOverview";
+import TaskDetailDrawer from "./TaskDetailDrawer";
+import TaskEventSearchDialog from "./TaskEventSearchDialog";
+import TaskActionConfirmDialog from "./TaskActions";
+import TaskList from "./TaskList";
+import {
+  acquireSessionRetry,
+  activeRetryBusyKeys,
+  cancelFeedbackKey,
+  hasSessionRetry,
+  releaseSessionRetry,
+  retryDoneNoticeKey,
+  retryRevealDecision,
+  retryStartedNoticeKey,
+  runDetailBusy,
+  startRetryAction,
+  subscribeRetryGuards,
+} from "./taskActionFlow";
+import {
+  cancelModeOf,
+  currentAutoPost,
+  isCancelableTask,
+  retryActionKindOf,
+  retryActionLabelKey,
+  retryableTaskAllowed,
+} from "./taskDetail";
+import {
+  createTaskLoadScheduler,
+  historyLimitAfterLoadFailure,
+  type TaskLoadKind,
+} from "./taskLoadScheduler";
+import {
+  appendTimelineWindow,
+  emptyTimelineWindow,
+  initialDetailFetchDecision,
+  initialTimelineWindow,
+  prependTimelineWindow,
+  shouldPollTimelineWindow,
+  TIMELINE_CATCHUP_PAGE_LIMIT,
+  type TimelineWindow,
+} from "./taskTimeline";
+import {
+  canSettleRoomViewsRestore,
+  fetchIdleTaskPageData,
+  shouldFetchRoomViews,
+} from "./taskPolling";
+import { recallTasksView, rememberTasksViewIfActive } from "./tasksViewMemory";
+import {
+  ACTIVE_RUN_STATES,
+  clipOrdinal,
+  clipText,
+  formatBytes,
+  formatDuration,
+  formatElapsed,
+  localizedTaskText,
+  platformName,
+  progressOf,
+  taskKindLabel,
+  taskMessageTranslator,
+} from "./TaskPresentation";
+import {
+  accountMetricDisplay,
+  actionLockKey,
+  allLocationRuns,
+  createDefaultSorts,
+  DEFAULT_FILTERS,
+  fallbackPlatformLabel,
+  findRunForHit,
+  findRunInCenter,
+  incompletePendingLabel,
+  incidentDetailText,
+  incidentTitleText,
+  knownPlatformIds,
+  nextSort,
+  normalizePlatformFilter,
+  pickSeedTab,
+  platformMetricSummary,
+  platformRoomMetricSummary,
+  retryRevealState,
+  revealRouteForRun,
+  selectionAutoCloseReason,
+  selectionAutoCloseReturnsPlatformFocus,
+  showRecordingsFilters,
+  summaryCounts,
+  validateActionRequest,
+  validQueuedAt,
+  type ActionRequest,
+  type ListFilters,
+  type SortMap,
+  type TaskTab,
+} from "./taskListLogic";
+import {
+  createTaskDrawerFocusOrigin,
+  createTaskFocusController,
+  createTaskListFocusOrigin,
+  type TaskListFocusSource,
+} from "./taskFocus.ts";
+import "./tasksPage.css";
 
 const HISTORY_PAGE = 100;
 const HISTORY_MAX = 1_000;
@@ -87,1553 +154,31 @@ const EVENT_PAGE = 200;
 const HISTORY_VIEWPORT = 420;
 const HISTORY_ROW = 56;
 const HISTORY_OVERSCAN = 6;
-const ACTIVE_RUN_STATES = new Set(["recording", "running", "finalizing", "queued"]);
+const RETRY_REVEAL_POLL_MS = 250;
+const RETRY_REVEAL_MAX_ATTEMPTS = 12;
 
-/// 老数据或事件写入失败时，至少用任务结果补一条可读时间线。
-/// 事件存在时永远优先真实事件，不用结果摘要覆盖更细的阶段信息。
-function resultTimeline(run: RunView): TaskEvent[] {
-  return run.tasks
-    .map((task, index) => ({
-      id: -(index + 1),
-      taskId: task.id,
-      runId: run.id,
-      kind: task.kind,
-      stage: task.stage || task.state,
-      state: task.state,
-      percent: task.percent,
-      message: task.message || task.detail || null,
-      at: task.finishedAt ?? task.startedAt,
-    }))
-    .sort((a, b) => a.at - b.at || a.id - b.id);
-}
+type DetailTab = "overview" | "timeline" | "segments" | "diagnostics";
+type LoadResult = {
+  ok: boolean;
+  stale: boolean;
+  partial?: boolean;
+  center?: TaskCenter;
+};
 
-/** 合并两段按时间正序的事件，按 id 去重；后传入的覆盖旧状态。 */
-function mergeEvents(current: TaskEvent[], incoming: TaskEvent[]): TaskEvent[] {
-  const map = new Map<number, TaskEvent>();
-  for (const event of current) map.set(event.id, event);
-  for (const event of incoming) map.set(event.id, event);
-  return [...map.values()].sort((a, b) => a.at - b.at || a.id - b.id);
-}
+const EMPTY_VIEWS: Record<string, RoomView> = {};
 
 const EMPTY_CENTER: TaskCenter = {
   generatedAt: 0,
   summary: { rooms: 0, live: 0, recording: 0, queued: 0, running: 0, failed: 0, incidents: 0 },
   platforms: [],
-  system: { ffmpegOk: true, diskFreeBytes: null, diskLow: false, mediaRoot: "" },
+  system: { ffmpegOk: false, diskFreeBytes: null, diskLow: false, mediaRoot: "" },
   running: [],
   queued: [],
   history: [],
+  attentionRuns: [],
   historyHasMore: false,
   incidents: [],
 };
-
-const STAGE_KEYS: Record<string, string> = {
-  record: "tasks.stageRecord",
-  finalize: "tasks.stageFinalize",
-  fallback: "tasks.stageFallback",
-  incomplete: "tasks.stageIncomplete",
-  post: "tasks.stagePost",
-  burn: "tasks.stageBurn",
-  commit: "tasks.stageCommit",
-  merging: "tasks.stageMerging",
-  splitting: "tasks.stageSplitting",
-  danmaku: "tasks.stageDanmaku",
-  thumbnail: "tasks.stageThumbnail",
-  exporting: "tasks.stageExporting",
-  postprocessing: "tasks.stagePostprocessing",
-  starting: "tasks.stageStarting",
-  recording: "tasks.stageRecording",
-  finalizing: "tasks.stageFinalizing",
-  checking_media: "tasks.stageCheckingMedia",
-  internal_repair: "tasks.stageInternalRepair",
-  preparing: "tasks.stagePreparing",
-  converting: "tasks.stageConverting",
-  validating: "tasks.stageValidating",
-  committing: "tasks.stageCommitting",
-  queued: "tasks.stageQueued",
-  done: "tasks.stageDone",
-  failed: "tasks.stageFailed",
-  cancelled: "tasks.stageCancelled",
-  interrupted: "tasks.stageInterrupted",
-  pending: "tasks.stagePending",
-  skipped: "tasks.stageSkipped",
-  partial: "tasks.stagePartial",
-};
-
-const KIND_KEYS: Record<string, string> = {
-  record: "tasks.kindRecord",
-  post: "tasks.kindPost",
-  remux: "tasks.kindRemux",
-  merge: "tasks.kindMerge",
-  danmaku: "tasks.kindDanmaku",
-  burn: "tasks.kindBurn",
-  finalize: "tasks.kindFinalize",
-};
-
-const INCIDENT_KEYS: Record<string, string> = {
-  task_failed: "tasks.incidentTaskFailed",
-  record_failed: "tasks.incidentRecordFailed",
-  monitor_backoff: "tasks.incidentMonitorBackoff",
-  login_expired: "tasks.incidentLoginExpired",
-  ffmpeg_missing: "tasks.incidentFfmpegMissing",
-  disk_low: "tasks.incidentDiskLow",
-};
-
-type Filter = "all" | "running" | "queued" | "incidents";
-
-function formatDuration(ms: number): string {
-  return ms > 0 ? recordedClock(ms) : "—";
-}
-
-function formatClock(seconds: number): string {
-  if (!seconds) return "—";
-  const date = new Date(seconds * 1000);
-  if (Number.isNaN(date.getTime())) return "—";
-  return date.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-}
-
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "—";
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  let value = bytes;
-  let index = 0;
-  while (value >= 1024 && index < units.length - 1) {
-    value /= 1024;
-    index += 1;
-  }
-  return `${value >= 100 || index === 0 ? Math.round(value) : value.toFixed(1)} ${units[index]}`;
-}
-
-function formatElapsed(seconds: number): string {
-  return clockMs(seconds * 1000);
-}
-
-function recordingQualityName(recording: RecordingInfo, target: boolean): string {
-  const raw = target ? recording.targetQuality : recording.quality;
-  const cleaned = stripQualityMediaSuffix(raw);
-  const label = usableQualityName(cleaned);
-  return (label ? qualityText(label) || label : "") || qualityPendingText();
-}
-
-function taskRestoreCopy(t: TFunction, recording: RecordingInfo | null | undefined) {
-  const info = parseRestoreInfo(recording);
-  if (!info || !recording) return null;
-  return formatRestore(
-    info,
-    {
-      target: recordingQualityName(recording, true),
-      actual: recordingQualityName(recording, false),
-      line: formatActualLineLabel(recording.line, t, lineText),
-    },
-    (key, params) => (params ? t(key, params) : t(key)),
-  );
-}
-
-function stageLabel(t: (key: string) => string, stage: string | null | undefined): string {
-  if (!stage) return "—";
-  return t(STAGE_KEYS[stage] ?? "tasks.stageUnknown");
-}
-
-function taskMessageTranslator(t: TFunction): TaskMessageTranslate {
-  return (key, params) => (params ? t(key, params) : t(key));
-}
-
-function localizedTaskText(
-  t: TFunction,
-  language: string | undefined,
-  message: string | null | undefined,
-): string | null {
-  return localizeTaskMessage(message, taskMessageTranslator(t), language);
-}
-
-function localizedTaskDetail(
-  context: TaskDetailContext | null | undefined,
-  t: TFunction,
-  language: string | undefined,
-): string | null {
-  return formatTaskDetailText(context, taskMessageTranslator(t), {
-    lang: language,
-    localizeQuality: qualityText,
-  });
-}
-
-/// 任务事件消息统一走纯文本渲染：291 修复结果按语言重排并拆出位置行，旧消息原样显示。
-function TaskMessage({
-  message,
-  detailContext,
-  className,
-}: {
-  message: string | null | undefined;
-  detailContext?: TaskDetailContext | null;
-  className?: string;
-}) {
-  const { t, i18n } = useTranslation();
-  const language = i18n.resolvedLanguage ?? i18n.language;
-  const formattedDetail = detailContext ? localizedTaskDetail(detailContext, t, language) : null;
-  const resolvedMessage =
-    formattedDetail && formattedDetail !== detailContext?.detail ? formattedDetail : message;
-  const display = formatTaskMessage(
-    resolvedMessage,
-    taskMessageTranslator(t),
-    language,
-  );
-  if (!display) return null;
-  if (display.lines.length === 1) return <span className={className}>{display.lines[0]}</span>;
-  return (
-    <span className={className}>
-      {display.lines.map((line, index) => (
-        <span key={index} className={cx("block", index > 0 && "mt-0.5")}>
-          {line}
-        </span>
-      ))}
-    </span>
-  );
-}
-
-function MergeKindBadge({ run }: { run: RunView }) {
-  const { t } = useTranslation();
-  const kind = mergeRunKind(run);
-  if (!kind) return null;
-  return (
-    <Chip
-      size="sm"
-      tone={kind === "output" ? "accent" : "neutral"}
-      className="whitespace-nowrap"
-    >
-      {kind === "output" ? t("tasks.mergeOutput") : t("tasks.mergeTask")}
-    </Chip>
-  );
-}
-
-function TaskSpec({ spec, compact = false }: { spec: MediaSpecInput | null; compact?: boolean }) {
-  const { t, i18n } = useTranslation();
-  if (!spec) return <span className="text-caption text-faint">—</span>;
-  const label = mediaSpecLabel(spec);
-  const lines = spec.mediaKind === "merge" || spec.specsMixed
-    ? null
-    : recordingSpecLines(spec, key => t(key), { localizeQuality: qualityText });
-  const english = i18n.resolvedLanguage === "en-US";
-  const quality = lines?.quality ?? label;
-  return (
-    <span className="flex min-w-0 flex-col gap-0.5 leading-4" title={label}>
-      <span className={cx(
-        "text-ink-soft",
-        compact ? "truncate" : "wrap-anywhere",
-        english || compact ? "text-caption" : "text-body",
-      )}>
-        {english && compact ? quality.replace(t("watch.qualityText.highFrameRate"), "HFR") : quality}
-      </span>
-      {lines ? <span className="tnum text-caption text-muted">{lines.resolution}</span> : null}
-    </span>
-  );
-}
-
-function platformName(t: (key: string) => string, platform: string | null | undefined): string {
-  return platform ? t("platformName." + platform) : "—";
-}
-
-function activeTask(run: RunView): TaskView | undefined {
-  return run.tasks.find((task) => task.state === "running");
-}
-
-function queuedTasks(run: RunView): TaskView[] {
-  return run.tasks.filter((task) => task.state === "queued");
-}
-
-function queuedTask(run: RunView): TaskView | undefined {
-  return queuedTasks(run)[0];
-}
-
-function progressOf(run: RunView): number | null {
-  const values = run.tasks
-    .filter((task) => task.state === "running")
-    .map((task) => Math.round(Number(task.percent)))
-    .filter((value) => Number.isFinite(value) && value > 0);
-  if (values.length === 0) return null;
-  return Math.max(0, Math.min(100, Math.max(...values)));
-}
-
-function canCancel(run: RunView): TaskView | undefined {
-  return run.tasks.find(
-    (task) =>
-      (task.state === "running" || task.state === "queued") &&
-      !!task.sessionId &&
-      (task.kind === "post" || task.kind === "remux" || task.kind === "burn" || task.kind === "merge"),
-  );
-}
-
-function failedTask(run: RunView): TaskView | undefined {
-  return run.tasks.find(
-    (task) =>
-      (task.state === "failed" || task.state === "interrupted") &&
-      !!task.sessionId &&
-      (task.kind === "burn" ||
-        ((task.kind === "post" || task.kind === "remux") && run.bytes > 0)),
-  );
-}
-
-/// 收尾失败可能已经重试过：先找最新一条收尾任务，只有它仍失败才允许重试。
-function failedFinalizeTask(run: RunView): TaskView | undefined {
-  if (!run.finalizeRetryReady) return undefined;
-  const latest = run.tasks
-    .filter((task) => task.kind === "finalize" && !!task.sessionId)
-    .sort((a, b) => a.startedAt - b.startedAt)
-    .at(-1);
-  return latest && (latest.state === "failed" || latest.state === "interrupted")
-    ? latest
-    : undefined;
-}
-
-function clipText(t: TFunction, task: TaskView): string | null {
-  if (!task.clipIndex || task.clipCount <= 1) return null;
-  return t("tasks.clipOf", { index: task.clipIndex, count: task.clipCount });
-}
-
-function Avatar({ room }: { room: RunRoom | null }) {
-  const src = usePlatformImage(room?.platform ?? "", room?.avatarUrl);
-  const [failed, setFailed] = useState<string | null>(null);
-  const name = room?.hostName?.trim() || room?.title?.trim() || "?";
-  const initial = Array.from(name)[0] ?? "?";
-  if (src && failed !== src) {
-    return (
-      <img
-        referrerPolicy="no-referrer"
-        src={src}
-        alt=""
-        className="h-9 w-9 shrink-0 rounded-full border border-line object-cover"
-        onError={() => setFailed(src)}
-      />
-    );
-  }
-  return (
-    <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-line bg-raised text-strong font-semibold text-muted">
-      {initial}
-    </span>
-  );
-}
-
-const STAGE_DOT = "flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full border text-meta font-semibold";
-
-type CurrentStatus = ReturnType<typeof runStatus>;
-
-function stageDotTone(state: string, tone: CurrentStatus["tone"]): string {
-  switch (state) {
-    case "done":
-      return "border-live/40 bg-live text-accent-ink";
-    case "active":
-      if (tone === "recording") return "border-rec bg-rec text-accent-ink";
-      if (tone === "warning") return "border-warn bg-warn text-accent-ink";
-      return "border-accent bg-accent text-accent-ink";
-    case "failed":
-      return "border-rec bg-rec text-accent-ink";
-    case "partial":
-      return "border-warn/40 bg-warn text-accent-ink";
-    case "cancelled":
-      return "border-line bg-raised text-faint";
-    default:
-      return "border-line bg-surface text-faint";
-  }
-}
-
-function StageRail({ run, status }: { run: RunView; status: CurrentStatus }) {
-  const { t } = useTranslation();
-  return (
-    <div className="flex items-center gap-1.5">
-      {run.stages.map((stage, index) => {
-        return (
-          <div key={stage.key} className={cx("flex min-w-0 items-center gap-1.5", index > 0 && "flex-1")}>
-            {index > 0 ? (
-              <span
-                className={cx(
-                  "h-px min-w-3 flex-1",
-                  run.stages[index - 1]?.state === "done" ? "bg-live/35" : "bg-line",
-                )}
-              />
-            ) : null}
-            <span
-              className={cx(
-                STAGE_DOT,
-                stageDotTone(stage.state, stage.key === "record" ? status.tone : "processing"),
-              )}
-              aria-hidden
-            >
-              {stage.state === "done"
-                ? "✓"
-                : stage.state === "failed"
-                  ? "!"
-                  : stage.state === "partial"
-                    ? "~"
-                    : stage.state === "active"
-                      ? "•"
-                      : ""}
-            </span>
-            <span
-              className={cx(
-                "shrink-0 text-caption",
-                stage.state === "active"
-                  ? cx("font-medium", stage.key === "record" ? STATUS_TEXT[status.tone] : "text-accent-text")
-                  : stage.state === "failed"
-                    ? "text-rec"
-                    : stage.state === "partial"
-                      ? "text-warn"
-                      : stage.state === "done"
-                      ? "text-ink-soft"
-                      : "text-faint",
-              )}
-            >
-              {stageLabel(t, stage.key)}
-            </span>
-          </div>
-        );
-      })}
-    </div>
-  );
-}
-
-function PlatformCard({
-  health,
-  active,
-  onSelect,
-}: {
-  health: PlatformHealth;
-  active: boolean;
-  onSelect: () => void;
-}) {
-  const { t } = useTranslation();
-  const levelClass =
-    health.level === "error"
-      ? "text-rec"
-      : health.level === "warn"
-        ? "text-warn"
-        : health.level === "idle"
-          ? "text-faint"
-          : "text-live";
-  const authText =
-    health.auth === "ok"
-      ? t("tasks.authOk")
-      : health.auth === "expired"
-        ? t("tasks.authExpired")
-        : t("tasks.authNone");
-  return (
-    <button
-      type="button"
-      onClick={onSelect}
-      aria-pressed={active}
-      className={cx(
-        "focus-ring min-w-0 rounded-panel border bg-surface px-3.5 py-3 text-left transition-colors",
-        active ? "border-accent-line bg-accent-soft/45" : "border-line hover:border-line-strong",
-      )}
-    >
-      <div className="flex items-center gap-2">
-        <span className={cx("h-1.5 w-1.5 shrink-0 rounded-full", health.level === "error" ? "bg-rec" : health.level === "warn" ? "bg-warn" : health.level === "idle" ? "bg-faint" : "bg-live")} />
-        <span className="truncate text-body font-semibold text-ink">{platformName(t, health.platform)}</span>
-        <span className={cx("ml-auto shrink-0 text-meta", levelClass)}>
-          {health.checking ? t("tasks.checking") : health.backoff ? t("tasks.backoff") : authText}
-        </span>
-      </div>
-      <div className="mt-1.5 truncate text-meta text-muted">
-        {t("tasks.platformStats", { rooms: health.rooms, live: health.live, recording: health.recording })}
-      </div>
-      <div className="mt-1 flex items-center gap-2 text-meta text-faint">
-        <span className="truncate">{t("tasks.batchFollow", { count: health.batchRooms })}</span>
-        {health.paused > 0 ? <span>· {t("tasks.paused", { count: health.paused })}</span> : null}
-        {health.nextCheckInSecs != null ? (
-          <span className="ml-auto shrink-0 tabular-nums">{formatElapsed(health.nextCheckInSecs)}</span>
-        ) : null}
-      </div>
-    </button>
-  );
-}
-
-function RunCard({
-  run,
-  view,
-  recording,
-  report,
-  now,
-  busy,
-  onCancel,
-  onStopRecording,
-  onOpen,
-}: {
-  run: RunView;
-  view?: RoomView;
-  recording: RecordingInfo | null;
-  report?: RecordingReport | null;
-  now: number;
-  busy: boolean;
-  onCancel: (task: TaskView) => void;
-  onStopRecording: () => void;
-  onOpen: () => void;
-}) {
-  const { t, i18n } = useTranslation();
-  const task = activeTask(run);
-  const queued = queuedTask(run);
-  const percent = progressOf(run);
-  const wait = queued ? Math.max(0, now - (queued.queuedAt ?? queued.startedAt)) : 0;
-  const status = runStatus(t, run, recording);
-  const language = i18n.resolvedLanguage ?? i18n.language;
-  const durationMs = useTaskDurationMs(recording, run.durationMs);
-  const restore = taskRestoreCopy(t, recording);
-  const runSpec = run.stage === "starting" ? {} : resolveRunMediaSpec(run, recording);
-  const start = view && (recording || run.stage === "starting")
-    ? roomTimeLabel(view.room, recording, undefined)
-    : null;
-  const formattedDetail = localizedTaskDetail(task, t, language);
-  const qualityOnly = task?.kind === "record" && task.detail &&
-    (task.detail === recording?.quality || task.detail === run.quality);
-  const detail = localizedTaskText(t, language, task?.message) ||
-    (!qualityOnly && (formattedDetail && formattedDetail !== task?.detail
-      ? formattedDetail
-      : localizedTaskText(t, language, task?.detail))) ||
-    (queued ? t("tasks.waitingSlot", { time: formatElapsed(wait) }) : null);
-  const clip = run.tasks.map((item) => clipText(t, item)).find(Boolean) ?? null;
-  const cancelTask = canCancel(run);
-  const taskId = recording ? recordingTaskId(recording) : null;
-  const roomName = run.room?.hostName || run.room?.title || t("tasks.detailNoRoom");
-  return (
-    <article
-      data-task-id={taskId ?? undefined}
-      className="rounded-panel border border-line bg-surface p-3.5 shadow-card"
-    >
-      <div className="grid grid-cols-[minmax(0,1fr)_18%_20%_226px] items-center gap-4">
-        <div className="flex min-w-0 items-center gap-3">
-          <Avatar room={run.room} />
-          <div className="min-w-0 flex-1">
-            <div className="flex min-w-0 items-center gap-2">
-              <h3 className="min-w-0 truncate text-strong font-semibold text-ink">
-                {roomName}
-              </h3>
-              <MergeKindBadge run={run} />
-            </div>
-            <p className="mt-0.5 truncate text-caption text-muted" title={run.room?.title}>
-              {run.room?.title ?? "—"}
-            </p>
-            <div className="mt-0.5 truncate text-meta text-faint">
-              {platformName(t, run.room?.platform)} · {run.room?.roomKey ?? "—"}
-            </div>
-          </div>
-        </div>
-        <div className="flex min-w-0 flex-col gap-0.5">
-          <StatusLabel status={status} />
-          {status.detail ? <span className="wrap-anywhere text-caption text-muted">{status.detail}</span> : null}
-        </div>
-        <TaskSpec spec={runSpec} />
-        <div className="tnum flex flex-col gap-0.5 text-caption leading-4 text-muted">
-          {start || run.stage !== "starting" ? (
-            <div
-              className="flex items-baseline justify-between gap-2 whitespace-nowrap"
-              title={recording && start?.key === "monitor.timeLiveStart"
-                ? t("monitor.timeRecordingStart") + " " + formatTime(recording.startedAt)
-                : undefined}
-            >
-              <span>{t(start?.key ?? (recording ? "monitor.timeRecordingStart" : "tasks.detailStarted"))}</span>
-              <span className="text-ink-soft">{formatTime(start?.seconds ?? recording?.startedAt ?? run.startedAt)}</span>
-            </div>
-          ) : null}
-          {run.stage !== "starting" ? (
-            <div className="flex items-baseline justify-between gap-2">
-              <span>{t(recording ? "monitor.timeRecorded" : "tasks.detailDuration")}</span>
-              <span className={cx("text-body", recording ? STATUS_TEXT[status.tone] : "text-ink-soft")}>
-                {recording ? clockMs(durationMs) : formatDuration(durationMs)}
-              </span>
-            </div>
-          ) : null}
-          {recording?.deadlineMs != null ? (
-            <WaitingRemaining deadlineMs={recording.deadlineMs} layout="row" />
-          ) : null}
-        </div>
-      </div>
-
-      <div className="mt-3">
-        <StageRail run={run} status={status} />
-      </div>
-
-      {detail || percent != null ? (
-        <div className="mt-2 flex min-w-0 items-center gap-2 text-caption text-muted">
-          <span className="min-w-0 flex-1 truncate" title={detail || undefined}>{detail}</span>
-          {percent != null ? <span className="shrink-0 tabular-nums">{percent}%</span> : null}
-        </div>
-      ) : null}
-      {restore ? (
-        <div
-          role="status"
-          className={cx(
-            "mt-1 break-words text-meta leading-4",
-            restore.tone === "warn"
-              ? "text-warn"
-              : restore.tone === "success"
-                ? "text-live"
-                : "text-muted",
-          )}
-        >
-          {restore.detail}
-          {restore.meta.length > 0 ? ` · ${restore.meta.join(" · ")}` : ""}
-        </div>
-      ) : null}
-      {report ? (
-        <RecordingReportNotice report={report} variant="light" className="mt-2" />
-      ) : null}
-      {percent != null ? (
-        <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-raised">
-          <div className="h-full rounded-full bg-accent transition-[width] duration-500" style={{ width: percent + "%" }} />
-        </div>
-      ) : null}
-
-      <div className="mt-2 flex flex-wrap items-center gap-2">
-        {clip ? <span className="text-meta tabular-nums text-muted">{clip}</span> : null}
-        {run.bytes > 0 ? <span className="text-meta tabular-nums text-faint">{formatBytes(run.bytes)}</span> : null}
-        <div className="ml-auto flex flex-wrap items-center justify-end gap-1">
-          {recording ? (
-            <Button size="sm" variant="secondary" disabled={busy} onClick={onStopRecording}
-              aria-label={t("tasks.stopRecording") + " " + roomName}>
-              {t("tasks.stopRecording")}
-            </Button>
-          ) : null}
-          <Button size="sm" variant="ghost" onClick={onOpen} aria-label={t("tasks.detailOpen") + " " + roomName}>
-            {t("tasks.detailOpen")}
-          </Button>
-          {cancelTask ? (
-            <Button size="sm" variant="secondary" disabled={busy} onClick={() => onCancel(cancelTask)}>
-              {t("tasks.cancel")}
-            </Button>
-          ) : null}
-        </div>
-      </div>
-    </article>
-  );
-}
-
-function QueuedRow({
-  run,
-  now,
-  busy,
-  onCancel,
-  onOpen,
-}: {
-  run: RunView;
-  now: number;
-  busy: boolean;
-  onCancel: (task: TaskView) => void;
-  onOpen: () => void;
-}) {
-  const { t } = useTranslation();
-  const tasks = queuedTasks(run);
-  const task = tasks[0];
-  const wait = task ? Math.max(0, now - (task.queuedAt ?? task.startedAt)) : 0;
-  const kind = task ? t(KIND_KEYS[task.kind] ?? "tasks.kindPost") : t("tasks.stateQueued");
-  const clip = task ? clipText(t, task) : null;
-  const runSpec = resolveRunMediaSpec(run, null);
-  const more = tasks.length > 1 ? ` +${tasks.length - 1}` : "";
-  const waiting = t("tasks.waitingSlot", { time: formatElapsed(wait) });
-  return (
-    <div className="flex w-full items-center border-b border-line last:border-b-0 hover:bg-raised/50">
-      <button
-        type="button"
-        onClick={onOpen}
-        className="focus-ring flex min-w-0 flex-1 items-center gap-3 px-4 py-2.5 text-left"
-      >
-        <span className="min-w-0 flex-1">
-          <span className="flex min-w-0 items-center gap-2">
-            <span className="min-w-0 flex-1 truncate text-body text-ink">
-              {run.room?.hostName || run.room?.title || t("tasks.detailNoRoom")}
-            </span>
-            <MergeKindBadge run={run} />
-          </span>
-          <span className="mt-0.5 block truncate text-meta text-faint">
-            {kind}{clip ? ` · ${clip}` : ""}{more} · {waiting}
-          </span>
-        </span>
-        <StatusLabel status={taskStatus(t, "queued")} />
-        <span className="w-[20%]"><TaskSpec spec={runSpec} compact /></span>
-        <span className="w-[92px] shrink-0 truncate text-right text-meta text-faint">{platformName(t, run.room?.platform)}</span>
-      </button>
-      {task ? (
-        <Button
-          size="sm"
-          variant="ghost"
-          className="mr-2 shrink-0"
-          disabled={busy}
-          onClick={() => onCancel(task)}
-        >
-          {t("tasks.cancel")}
-        </Button>
-      ) : null}
-    </div>
-  );
-}
-
-function IncidentRow({
-  incident,
-  run,
-  busy,
-  onRetry,
-  onOpenSettings,
-  onOpenRun,
-  onOpenRoom,
-}: {
-  incident: Incident;
-  run: RunView | undefined;
-  busy: boolean;
-  onRetry: (task: TaskView) => void;
-  onOpenSettings: (page: "account" | "storage" | "system") => void;
-  onOpenRun: (run: RunView) => void;
-  onOpenRoom: (roomId: string) => void;
-}) {
-  const { t, i18n } = useTranslation();
-  const task = incident.taskId ? run?.tasks.find((item) => item.id === incident.taskId) : undefined;
-  const title =
-    incident.code === "login_expired"
-      ? t("tasks.incidentLoginExpiredPlatform", { platform: platformName(t, incident.platform) })
-      : incident.code === "monitor_backoff" || incident.code === "record_failed"
-        ? run?.room?.hostName
-          ? t(
-              incident.code === "record_failed"
-                ? "tasks.incidentRecordFailedHost"
-                : "tasks.incidentMonitorBackoffHost",
-              { host: run.room.hostName },
-            )
-          : t(INCIDENT_KEYS[incident.code] ?? "tasks.incidentUnknown")
-        : incident.code === "task_failed" && task?.kind === "merge"
-          ? t("tasks.incidentMergeFailed")
-          : t(INCIDENT_KEYS[incident.code] ?? "tasks.incidentUnknown");
-  // last_outcome 是内部枚举（failed/retry/throttled），不是给用户看的文案。
-  const backoffDetail =
-    incident.detail && !["failed", "retry", "throttled"].includes(incident.detail)
-      ? incident.detail
-      : t("tasks.incidentMonitorBackoffDetail");
-  const detail =
-    incident.code === "login_expired"
-      ? t("tasks.incidentLoginExpiredDetail")
-      : incident.code === "monitor_backoff"
-        ? backoffDetail
-        : incident.code === "disk_low"
-          ? t("tasks.incidentDiskLowDetail")
-          : incident.detail;
-  const localizedDetail = localizedTaskText(
-    t,
-    i18n.resolvedLanguage ?? i18n.language,
-    detail,
-  );
-  const action =
-    incident.action === "retry_finalize" && task?.sessionId
-      ? { label: t("tasks.retryFinalize"), run: () => onRetry(task) }
-      : incident.action === "retry_post" && task?.sessionId
-        ? { label: t("tasks.retry"), run: () => onRetry(task) }
-        : incident.action === "retry_burn" && task?.sessionId
-          ? { label: t("tasks.retryBurn"), run: () => onRetry(task) }
-        : incident.action === "open_account"
-        ? { label: t("tasks.actionOpenAccount"), run: () => onOpenSettings("account") }
-        : incident.action === "open_storage"
-          ? { label: t("tasks.actionOpenStorage"), run: () => onOpenSettings("storage") }
-          : incident.action === "open_room" && incident.roomId
-            ? { label: t("tasks.actionOpenRoom"), run: () => onOpenRoom(incident.roomId!) }
-            : incident.action === "open_task" && run
-              ? { label: t("tasks.actionOpenTask"), run: () => onOpenRun(run) }
-              : null;
-  return (
-    <div className="flex items-start gap-3 border-b border-line px-4 py-3 last:border-b-0">
-      <span
-        className={cx(
-          "mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full",
-          incident.severity === "error" ? "bg-rec" : "bg-warn",
-        )}
-      />
-      <div className="min-w-0 flex-1">
-        <div className="truncate text-body font-medium text-ink">{title}</div>
-        {localizedDetail ? <div className="mt-0.5 truncate text-meta text-muted">{localizedDetail}</div> : null}
-      </div>
-      {action ? (
-        <Button size="sm" variant="ghost" disabled={busy} onClick={action.run}>
-          {action.label}
-        </Button>
-      ) : null}
-    </div>
-  );
-}
-
-function DetailDrawer({
-  run,
-  recording,
-  report,
-  events,
-  eventsHasMore,
-  eventsLoading,
-  eventsLoadingMore,
-  eventsError,
-  onLoadEarlier,
-  busy,
-  canOpenFiles,
-  onClose,
-  onCancel,
-  onRetry,
-  onStopRecording,
-  onOpenFiles,
-  onCopy,
-}: {
-  run: RunView;
-  recording: RecordingInfo | null;
-  report?: RecordingReport | null;
-  events: TaskEvent[];
-  eventsHasMore: boolean;
-  eventsLoading: boolean;
-  eventsLoadingMore: boolean;
-  eventsError: boolean;
-  onLoadEarlier: () => Promise<boolean>;
-  busy: boolean;
-  canOpenFiles: boolean;
-  onClose: () => void;
-  onCancel: (task: TaskView) => void;
-  onRetry: (task: TaskView) => void;
-  onStopRecording: () => void;
-  onOpenFiles: () => void;
-  onCopy: () => void;
-}) {
-  const { t } = useTranslation();
-  const cancelTask = canCancel(run);
-  const status = runStatus(t, run, recording);
-  const durationMs = useTaskDurationMs(recording, run.durationMs);
-  const restore = taskRestoreCopy(t, recording);
-  const runSpec = run.stage === "starting" ? {} : resolveRunMediaSpec(run, recording);
-  const isMergeOutput = run.mediaKind === "merge" || mergeRunKind(run) === "output";
-  const detailClips = Array.isArray(run.clips) ? run.clips : [];
-  const retryTask = failedTask(run);
-  const retryFinalizeTask = failedFinalizeTask(run);
-  const reportId = reportIdForRun(run, recording);
-  // 不再做 200 条滑动窗口：用户点「加载更早」后把已取到的全部事件留在时间线里。
-  // 行本身有 content-visibility，浏览器只布局视口附近的行；这里只在插入更早页时
-  // 记录并恢复滚动位置，避免用户刚翻上去就被新内容顶回底部。
-  const timelineScrollRef = useRef<HTMLDivElement | null>(null);
-  const panelRef = useRef<HTMLElement | null>(null);
-  // 记录当前最上面一条事件在视口中的位置，而不是只记 scrollHeight：
-  // 运行中的 Run 可能在加载更早页的同时从底部追加新事件，单看高度会把视口带偏。
-  const timelineAnchor = useRef<{ id: number; top: number; offset: number } | null>(null);
-  const resultEvents = useMemo(() => resultTimeline(run), [run]);
-  const resultTaskById = useMemo(
-    () => new Map(run.tasks.map((task) => [task.id, task])),
-    [run.tasks],
-  );
-  // 只对“已结束且确实没有事件”的 Run 回退，运行中或加载中/加载失败时保持原提示。
-  const usingResultEvents =
-    !ACTIVE_RUN_STATES.has(run.state) &&
-    events.length === 0 &&
-    !eventsLoading &&
-    !eventsError &&
-    resultEvents.length > 0;
-  const visibleTimeline = usingResultEvents ? resultEvents : events;
-  const repair = events.find((event) => event.stage === "internal_repair");
-  const loadOlder = async () => {
-    const element = timelineScrollRef.current;
-    const first = events[0];
-    const row =
-      element && first
-        ? element.querySelector<HTMLElement>(`[data-event-id="${first.id}"]`)
-        : null;
-    timelineAnchor.current =
-      element && first && row
-        ? { id: first.id, top: element.scrollTop, offset: row.offsetTop }
-        : null;
-    if (!(await onLoadEarlier())) timelineAnchor.current = null;
-  };
-  useLayoutEffect(() => {
-    const anchor = timelineAnchor.current;
-    const element = timelineScrollRef.current;
-    if (!anchor || !element) return;
-    timelineAnchor.current = null;
-    const row = element.querySelector<HTMLElement>(`[data-event-id="${anchor.id}"]`);
-    if (row) element.scrollTop = anchor.top + (row.offsetTop - anchor.offset);
-  }, [events.length]);
-  // Run id 的前缀是内部键：session:/task:/starting:。详情里不要把技术前缀直接当「场次」。
-  const runRef = run.id.startsWith("session:")
-    ? { label: t("tasks.detailSession"), value: run.id.slice("session:".length) }
-    : run.id.startsWith("task:")
-      ? { label: t("tasks.detailTask"), value: run.id.slice("task:".length) }
-      : { label: t("tasks.detailStarting"), value: run.id.slice("starting:".length) };
-  useEffect(() => {
-    const panel = panelRef.current;
-    if (!panel) return;
-    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const release = activateFocusTrap(panel);
-    panel.focus({ preventScroll: true });
-    return () => {
-      release();
-      if (previous?.isConnected && !panel.contains(previous)) {
-        window.requestAnimationFrame(() => {
-          if (previous.isConnected) previous.focus({ preventScroll: true });
-        });
-      }
-    };
-  }, []);
-  useEffect(() => {
-    const handler = (event: KeyboardEvent) => {
-      if (layerHandlesKey(event, panelRef.current)) return;
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  }, [onClose]);
-
-  return createPortal(
-    <div className="fixed inset-0 z-50 flex justify-end">
-      <button
-        type="button"
-        aria-label={t("tasks.close")}
-        onClick={onClose}
-        className="absolute inset-0 animate-fade-in bg-black/35 backdrop-blur-[2px]"
-      />
-      <aside
-        ref={panelRef}
-        data-task-id={recording ? recordingTaskId(recording) : undefined}
-        role="dialog"
-        aria-modal="true"
-        aria-label={t("tasks.detailOpen")}
-        tabIndex={-1}
-        className="relative flex h-full w-[min(460px,94vw)] animate-sheet flex-col border-l border-line bg-surface shadow-pop outline-none"
-      >
-        <div className="flex items-start justify-between gap-3 border-b border-line px-5 py-4">
-          <div className="min-w-0">
-            <div className={cx("text-body font-medium", STATUS_TEXT[status.tone])}>
-              {t("tasks.runState", { state: status.label })}
-            </div>
-            <h2 className="mt-1 truncate text-heading font-semibold text-ink">
-              {run.room?.hostName || run.room?.title || t("tasks.detailNoRoom")}
-            </h2>
-            <p className="mt-0.5 truncate text-caption text-muted">
-              {platformName(t, run.room?.platform)} · {run.room?.roomKey ?? "—"}
-            </p>
-          </div>
-          <div className="flex shrink-0 items-center gap-1">
-            <Button size="sm" variant="ghost" onClick={onCopy}>
-              {t("tasks.copyDiagnostics")}
-            </Button>
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label={t("tasks.close") + " · " + t("tasks.detailOpen")}
-              className="focus-ring flex h-7 w-7 shrink-0 items-center justify-center rounded-ctl text-faint transition-colors hover:bg-raised hover:text-ink"
-            >
-              ×
-            </button>
-          </div>
-        </div>
-
-        <div ref={timelineScrollRef} className="min-h-0 flex-1 overflow-auto px-5 py-4">
-          <div className="flex flex-wrap items-center gap-2">
-            <MergeKindBadge run={run} />
-            {status.detail ? <span className="text-caption text-muted">{status.detail}</span> : null}
-            {run.state === "running" && run.stage !== run.state ? (
-              <span className="text-caption text-muted">{stageLabel(t, run.stage)}</span>
-            ) : null}
-            {recording?.deadlineMs != null ? (
-              <WaitingRemaining deadlineMs={recording.deadlineMs} layout="inline" />
-            ) : null}
-          </div>
-
-          {repair?.message ? (
-            <div className="mt-2 rounded-panel border border-line bg-surface px-3 py-2 text-caption text-ink">
-              <TaskMessage message={repair.message} className="break-words" />
-            </div>
-          ) : null}
-
-          {restore ? (
-            <div
-              role="status"
-              className={cx(
-                "mt-2 rounded-panel border px-3 py-2 text-caption leading-4",
-                restore.tone === "success"
-                  ? "border-live/25 bg-live/10 text-live"
-                  : restore.tone === "warn"
-                    ? "border-warn/30 bg-warn/10 text-warn"
-                    : "border-line bg-raised/40 text-ink-soft",
-              )}
-            >
-              <div className="break-words">{restore.detail}</div>
-              {restore.meta.length > 0 ? (
-                <div className="mt-0.5 text-meta text-muted">{restore.meta.join(" · ")}</div>
-              ) : null}
-            </div>
-          ) : null}
-
-          {reportId ? (
-            <RecordingReportNotice report={report} variant="light" detail className="mt-2" />
-          ) : null}
-
-          <div className="mt-3 grid grid-cols-[1fr_1fr_1.6fr] gap-2 rounded-panel border border-line bg-canvas/40 px-3 py-2.5">
-            <div>
-              <div className="text-meta text-faint">{t(recording ? "monitor.timeRecorded" : "tasks.detailDuration")}</div>
-              <div className={cx("mt-0.5 text-body font-medium tabular-nums", recording ? STATUS_TEXT[status.tone] : "text-ink")}>
-                {recording ? clockMs(durationMs) : formatDuration(durationMs)}
-              </div>
-            </div>
-            <div>
-              <div className="text-meta text-faint">{t("tasks.detailBytes")}</div>
-              <div className="mt-0.5 text-body font-medium tabular-nums text-ink">{formatBytes(run.bytes)}</div>
-            </div>
-            <div>
-              <div className="text-meta text-faint">{t(recording ? "monitor.timeRecordingStart" : run.endedAt ? "tasks.detailEnded" : "tasks.detailStarted")}</div>
-              <div className="mt-0.5 text-caption tabular-nums text-ink">
-                {run.stage === "starting" ? "—" : formatTime(recording?.startedAt ?? run.endedAt ?? run.startedAt)}
-              </div>
-            </div>
-          </div>
-
-          {runSpec || recording ? (
-            <div className="mt-2 overflow-hidden rounded-panel border border-line bg-canvas/40">
-              {runSpec ? (
-                <div className="flex items-start gap-3 px-3 py-2">
-                  <span className="w-[96px] shrink-0 text-meta text-faint">
-                    {isMergeOutput ? t("tasks.detailOutputSpec") : t("tasks.detailSpec")}
-                  </span>
-                  <span className="min-w-0 flex-1 break-words text-right text-caption text-ink">
-                    <TaskSpec spec={runSpec} />
-                  </span>
-                </div>
-              ) : null}
-              {recording ? (
-                <>
-                  <div className={cx("flex items-start gap-3 px-3 py-2", runSpec && "border-t border-line")}>
-                    <span className="w-[96px] shrink-0 text-meta text-faint">{t("tasks.detailTargetQuality")}</span>
-                    <span className="min-w-0 flex-1 break-words text-right text-caption text-ink-soft">
-                      {recordingQualityName(recording, true)}
-                    </span>
-                  </div>
-                  <div className="flex items-start gap-3 border-t border-line px-3 py-2">
-                    <span className="w-[96px] shrink-0 text-meta text-faint">{t("tasks.detailLine")}</span>
-                    <span className="min-w-0 flex-1 break-words text-right text-caption text-ink-soft">
-                      {formatActualLineLabel(recording.line, t, lineText)}
-                    </span>
-                  </div>
-                  <div className="flex items-start gap-3 border-t border-line px-3 py-2">
-                    <span className="w-[96px] shrink-0 text-meta text-faint">{t("tasks.detailCodec")}</span>
-                    <span className="min-w-0 flex-1 break-words text-right text-caption text-ink-soft">
-                      {recordingCodecLabel(recording.codec) || t("monitor.pendingValue")}
-                    </span>
-                  </div>
-                  <div className="flex items-start gap-3 border-t border-line px-3 py-2">
-                    <span className="w-[96px] shrink-0 text-meta text-faint">{t("tasks.detailSourceFormat")}</span>
-                    <span className="min-w-0 flex-1 break-words text-right text-caption text-ink-soft">
-                      {sourceFormatLabel(recording.sourceFormat) || t("monitor.pendingValue")}
-                    </span>
-                  </div>
-                </>
-              ) : null}
-            </div>
-          ) : null}
-
-          {detailClips.length > 0 ? (
-            <section className="mt-4">
-              <div className="flex items-baseline gap-2">
-                <h3 className="text-body font-semibold text-ink">{t("tasks.detailClips")}</h3>
-                <span className="text-meta tabular-nums text-faint">{detailClips.length}</span>
-              </div>
-              <div className="mt-2 overflow-hidden rounded-panel border border-line">
-                {detailClips.map((clip) => {
-                  const clipLabel =
-                    detailClips.length > 1
-                      ? t("tasks.clipOf", { index: clip.clipIndex, count: detailClips.length })
-                      : t("tasks.detailClipItem", { index: clip.clipIndex });
-                  const clipSpec = resolveClipMediaSpec(clip, recording);
-                  const clipDisplay = resolveClipDisplayState(run, clip, recording);
-                  return (
-                    <div
-                      key={clip.sessionId}
-                      className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-line px-3 py-2 last:border-b-0"
-                    >
-                      <span className="shrink-0 text-caption font-medium tabular-nums text-ink">
-                        {clipLabel}
-                      </span>
-                      {clipDisplay.state ? (
-                        <StatusLabel status={clipDisplay.active ? status : taskStatus(t, clipDisplay.state)} />
-                      ) : null}
-                      <span className="ml-auto min-w-0 text-right">
-                        <TaskSpec spec={clipSpec} />
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-            </section>
-          ) : null}
-
-          <section className="mt-5">
-            <h3 className="text-body font-semibold text-ink">{t("tasks.detailStages")}</h3>
-            <div className="mt-2 space-y-0">
-              {run.stages.map((stage, index) => {
-                const tone = stageDotTone(stage.state, stage.key === "record" ? status.tone : "processing");
-                return (
-                  <div key={stage.key} className="flex gap-3">
-                    <div className="flex flex-col items-center">
-                      <span className={cx(STAGE_DOT, tone)}>
-                        {stage.state === "done"
-                          ? "✓"
-                          : stage.state === "failed"
-                            ? "!"
-                            : stage.state === "partial"
-                              ? "~"
-                              : stage.state === "active"
-                                ? "•"
-                                : index + 1}
-                      </span>
-                      {index < run.stages.length - 1 ? <span className="my-1 w-px flex-1 bg-line" /> : null}
-                    </div>
-                    <div className="min-w-0 flex-1 pb-4">
-                      <div className="flex items-baseline gap-2">
-                        <span className="text-body font-medium text-ink">{stageLabel(t, stage.key)}</span>
-                        {stage.key === "record" && stage.state === "active" ? (
-                          <span className={cx("text-meta", STATUS_TEXT[status.tone])}>{status.label}</span>
-                        ) : (
-                          <span className="text-meta text-faint">{stateLabel(t, stage.state)}</span>
-                        )}
-                        {stage.percent != null ? <span className="ml-auto text-meta tabular-nums text-faint">{stage.percent}%</span> : null}
-                      </div>
-                      {stage.detail ? (
-                        <TaskMessage
-                          message={stage.detail}
-                          detailContext={{ kind: stage.key, stage: stage.key, state: stage.state, detail: stage.detail }}
-                          className="mt-0.5 block whitespace-pre-line break-words text-meta leading-4 text-muted"
-                        />
-                      ) : null}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </section>
-
-          <section className="mt-4">
-            <h3 className="text-body font-semibold text-ink">{t("tasks.detailTimeline")}</h3>
-            <div className="mt-2">
-              {visibleTimeline.length > 0 ? (
-                <div className="mb-2 flex items-center gap-1.5">
-                  {!usingResultEvents && eventsHasMore ? (
-                    <Button size="sm" variant="ghost" disabled={eventsLoadingMore} onClick={() => void loadOlder()}>
-                      {eventsLoadingMore ? t("tasks.timelineLoadingEarlier") : t("tasks.timelineLoadEarlier")}
-                    </Button>
-                  ) : null}
-                  <span className="ml-auto text-meta tabular-nums text-faint">
-                    {usingResultEvents
-                      ? t("tasks.timelineFromResult")
-                      : t("tasks.timelineLoaded", { n: events.length })}
-                  </span>
-                </div>
-              ) : null}
-              {eventsError && events.length > 0 ? (
-                <div className="mb-2 text-caption text-muted">{t("tasks.timelineError")}</div>
-              ) : null}
-              {events.length === 0 && eventsLoading ? (
-                <div className="px-1 py-2 text-caption text-faint">{t("tasks.timelineLoading")}</div>
-              ) : events.length === 0 && eventsError ? (
-                <div className="px-1 py-2 text-caption text-muted">{t("tasks.timelineError")}</div>
-              ) : visibleTimeline.length === 0 ? (
-                <div className="px-1 py-2 text-caption text-faint">{t("tasks.timelineEmpty")}</div>
-              ) : (
-                visibleTimeline.map((event, index) => {
-                  const tone =
-                    event.state === "failed"
-                      ? "bg-rec"
-                      : event.state === "partial"
-                        ? "bg-warn"
-                        : event.state === "done"
-                          ? "bg-live"
-                          : event.state === "queued"
-                            ? "bg-line-strong"
-                            : "bg-accent";
-                  return (
-                    <div
-                      key={event.id}
-                      data-event-id={event.id}
-                      className="flex gap-2.5"
-                      style={{ contentVisibility: "auto", containIntrinsicSize: "auto 44px" }}
-                    >
-                      <div className="flex flex-col items-center">
-                        <span className={cx("mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full", tone)} />
-                        {index < visibleTimeline.length - 1 ? <span className="my-1 w-px flex-1 bg-line" /> : null}
-                      </div>
-                      <div className="min-w-0 flex-1 pb-2.5">
-                        <div className="flex items-baseline gap-2">
-                          <span className="text-caption font-medium text-ink">
-                            {stageLabel(t, event.stage)}
-                          </span>
-                          <span className="text-meta text-faint">{stateLabel(t, event.state)}</span>
-                          {event.percent > 0 && event.percent < 100 ? (
-                            <span className="text-meta tabular-nums text-faint">{event.percent}%</span>
-                          ) : null}
-                          <span className="ml-auto shrink-0 text-meta tabular-nums text-faint">
-                            {formatClock(event.at)}
-                          </span>
-                        </div>
-                        {event.message ? (
-                          <TaskMessage
-                            message={event.message}
-                            detailContext={
-                              usingResultEvents && !resultTaskById.get(event.taskId)?.message
-                                ? resultTaskById.get(event.taskId)
-                                : null
-                            }
-                            className="mt-0.5 block whitespace-pre-line break-words text-meta leading-4 text-muted"
-                          />
-                        ) : null}
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          </section>
-
-          <section className="mt-4">
-            <h3 className="text-body font-semibold text-ink">{t("tasks.detailTasks")}</h3>
-            <div className="mt-2 overflow-hidden rounded-panel border border-line">
-              {run.tasks.length === 0 ? (
-                <div className="px-3 py-3 text-caption text-faint">{t("tasks.detailNoTasks")}</div>
-              ) : (
-                run.tasks.map((task) => (
-                  <div key={task.id} className="border-b border-line px-3 py-2.5 last:border-b-0">
-                    <div className="flex items-center gap-2">
-                      <span className="shrink-0 text-meta text-muted">
-                        {t(KIND_KEYS[task.kind] ?? "tasks.kindPost")}
-                      </span>
-                      <span className="min-w-0 flex-1 truncate text-caption text-ink" title={task.title}>
-                        {task.title}
-                      </span>
-                      <StatusLabel status={task.kind === "record" && task.state === "running" ? status : taskStatus(t, task.state)} />
-                    </div>
-                    <div className="mt-1 flex items-start gap-2 text-meta text-faint">
-                      {clipText(t, task) ? <span className="shrink-0 tabular-nums">{clipText(t, task)}</span> : null}
-                      <span className="min-w-0 flex-1 whitespace-pre-line break-words text-muted">
-                        {task.message || task.detail ? (
-                          <TaskMessage
-                            message={task.message || task.detail}
-                            detailContext={task.message ? null : task}
-                          />
-                        ) : (
-                          task.stage !== "starting" ? stageLabel(t, task.stage) : null
-                        )}
-                      </span>
-                      {task.percent > 0 ? <span className="shrink-0 tabular-nums">{task.percent}%</span> : null}
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-          </section>
-
-          <section className="mt-4">
-            <h3 className="text-body font-semibold text-ink">{t("tasks.detailContext")}</h3>
-            <dl className="mt-2 space-y-2 text-caption">
-              <div className="flex gap-3">
-                <dt className="w-[64px] shrink-0 text-faint">{runRef.label}</dt>
-                <dd className="min-w-0 flex-1 break-all text-muted">{runRef.value}</dd>
-              </div>
-              <div className="flex gap-3">
-                <dt className="w-[64px] shrink-0 text-faint">{t("tasks.detailStarted")}</dt>
-                <dd className="min-w-0 flex-1 text-muted">{run.stage === "starting" ? "—" : formatTime(run.startedAt)}</dd>
-              </div>
-              <div className="flex gap-3">
-                <dt className="w-[64px] shrink-0 text-faint">{t("tasks.detailRoom")}</dt>
-                <dd className="min-w-0 flex-1 break-all text-muted">{run.room?.id ?? "—"}</dd>
-              </div>
-            </dl>
-          </section>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2 border-t border-line px-5 py-3">
-          {canOpenFiles ? (
-            <Button size="sm" variant="secondary" onClick={onOpenFiles}>
-              {t("tasks.openFiles")}
-            </Button>
-          ) : null}
-          <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
-            {recording ? (
-              <Button size="sm" variant="secondary" disabled={busy} onClick={onStopRecording}>
-                {t("tasks.stopRecording")}
-              </Button>
-            ) : null}
-            {retryFinalizeTask ? (
-              <Button
-                size="sm"
-                variant="secondary"
-                disabled={busy}
-                onClick={() => onRetry(retryFinalizeTask)}
-              >
-                {t("tasks.retryFinalize")}
-              </Button>
-            ) : null}
-            {retryTask ? (
-              <Button size="sm" variant="secondary" disabled={busy} onClick={() => onRetry(retryTask)}>
-                {retryTask.kind === "burn" ? t("tasks.retryBurn") : t("tasks.retry")}
-              </Button>
-            ) : null}
-            {cancelTask ? (
-              <Button size="sm" variant="secondary" disabled={busy} onClick={() => onCancel(cancelTask)}>
-                {t("tasks.cancel")}
-              </Button>
-            ) : null}
-            <Button size="sm" variant="primary" onClick={onClose}>
-              {t("tasks.close")}
-            </Button>
-          </div>
-        </div>
-      </aside>
-    </div>,
-    document.body,
-  );
-}
-
-function EventSearchDialog({
-  open,
-  onOpenChange,
-  initialPlatform,
-  onOpenFiles,
-}: {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  initialPlatform: string | null;
-  onOpenFiles?: (roomId: string) => void;
-}) {
-  const { t, i18n } = useTranslation();
-  const notify = useNotify();
-  const [query, setQuery] = useState("");
-  const [onlyFailed, setOnlyFailed] = useState(false);
-  const [platform, setPlatform] = useState<string | null>(initialPlatform);
-  const [result, setResult] = useState<TaskEventSearch | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [exporting, setExporting] = useState(false);
-  const [failed, setFailed] = useState(false);
-  const seq = useRef(0);
-  const searchTimer = useRef<number | undefined>(undefined);
-  const exportLock = useRef(false);
-  const wasOpen = useRef(false);
-
-  // 每次打开都从当前平台筛选开始，但不要在输入过程中被外部筛选重置。
-  useLayoutEffect(() => {
-    if (open && !wasOpen.current) {
-      setQuery("");
-      setOnlyFailed(false);
-      setPlatform(initialPlatform);
-      setResult(null);
-      setFailed(false);
-    }
-    wasOpen.current = open;
-  }, [open, initialPlatform]);
-
-  const runSearch = useCallback(async () => {
-    if (!isTauri()) return;
-    window.clearTimeout(searchTimer.current);
-    const id = ++seq.current;
-    setLoading(true);
-    setFailed(false);
-    setResult(null);
-    try {
-      const next = await taskEventSearch(query, onlyFailed, platform);
-      if (id === seq.current) setResult(next);
-    } catch {
-      if (id === seq.current) setFailed(true);
-    } finally {
-      if (id === seq.current) setLoading(false);
-    }
-  }, [query, onlyFailed, platform]);
-
-  useLayoutEffect(() => {
-    setResult(null);
-    setFailed(false);
-    setLoading(false);
-    if (!open || !isTauri()) return;
-    searchTimer.current = window.setTimeout(() => void runSearch(), 250);
-    return () => {
-      ++seq.current;
-      window.clearTimeout(searchTimer.current);
-    };
-  }, [open, runSearch]);
-
-  const exportCsv = async () => {
-    if (!isTauri() || !open || !result?.total || loading || failed || exportLock.current) return;
-    const id = seq.current;
-    exportLock.current = true;
-    setExporting(true);
-    try {
-      const { save } = await import("@tauri-apps/plugin-dialog");
-      const stamp = new Date().toISOString().slice(0, 10);
-      const path = await save({
-        defaultPath: `omnirec-events-${stamp}.csv`,
-        filters: [{ name: "CSV", extensions: ["csv"] }],
-      });
-      if (typeof path !== "string" || !path || id !== seq.current) return;
-      const result = await taskEventsExport(path, query, onlyFailed, platform, i18n.language);
-      if (result.total > result.written) {
-        notify.warning(
-          t("tasks.eventSearchExportTruncated", { written: result.written, total: result.total }),
-        );
-      } else {
-        notify.success(t("tasks.eventSearchExported", { n: result.written }));
-      }
-    } catch (err) {
-      notify.error(err);
-    } finally {
-      exportLock.current = false;
-      setExporting(false);
-    }
-  };
-
-  const platforms: Array<string | null> = [null, "bilibili", "douyu", "douyin", "huya"];
-  const hitLabel = (hit: TaskEventHit) =>
-    hit.hostName || hit.roomTitle || t("tasks.eventSearchNoRoom");
-
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent
-        title={t("tasks.eventSearchTitle")}
-        description={t("tasks.eventSearchHint")}
-        size="lg"
-        enterScale={1}
-      >
-        <form
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (!loading) void runSearch();
-          }}
-          className="flex gap-2"
-        >
-          <SearchField
-            autoFocus
-            label={t("tasks.eventSearchPlaceholder")}
-            hideLabel
-            value={query}
-            onValueChange={setQuery}
-            placeholder={t("tasks.eventSearchPlaceholder")}
-            clearLabel={t("common.clear")}
-            spellCheck={false}
-            rootClassName="min-w-0 flex-1"
-          />
-          <Button
-            size="md"
-            type="submit"
-            variant="primary"
-            loading={loading}
-            loadingLabel={t("tasks.eventSearchLoading")}
-            disabled={loading}
-          >
-            {t("tasks.eventSearchAction")}
-          </Button>
-        </form>
-
-        <div className="mt-3 flex flex-wrap items-center gap-2">
-          {platforms.map((item) => (
-            <PageChip key={item ?? "all"} active={platform === item} onClick={() => setPlatform(item)}>
-              {item ? platformName(t, item) : t("tasks.eventSearchAllPlatforms")}
-            </PageChip>
-          ))}
-          <label className="ml-1 flex items-center gap-2 text-caption text-muted">
-            <Switch
-              checked={onlyFailed}
-              onChange={setOnlyFailed}
-              label={t("tasks.eventSearchOnlyFailed")}
-            />
-            {t("tasks.eventSearchOnlyFailed")}
-          </label>
-          <Button
-            size="sm"
-            variant="secondary"
-            className="ml-auto"
-            loading={exporting}
-            loadingLabel={t("tasks.eventSearchExporting")}
-            disabled={!result || result.total === 0 || exporting || loading}
-            onClick={() => void exportCsv()}
-          >
-            {t("tasks.eventSearchExport")}
-          </Button>
-        </div>
-
-        <div className="mt-3 flex items-baseline justify-between gap-3">
-          <span className="text-caption text-muted">
-            {result
-              ? t("tasks.eventSearchCount", { total: result.total, shown: result.hits.length })
-              : t("tasks.eventSearchLoading")}
-          </span>
-          {failed ? <span className="text-caption text-rec">{t("tasks.eventSearchError")}</span> : null}
-        </div>
-
-        {/* 固定结果区高度，加载和结果到达时弹窗不抽高。 */}
-        <div className="mt-2 h-[42vh] max-h-[420px] min-h-[200px] overflow-auto rounded-panel border border-line bg-surface">
-          {!result ? (
-            <div className="flex h-full items-center justify-center px-4 text-center text-body text-faint">
-              {failed ? t("tasks.eventSearchError") : t("tasks.eventSearchLoading")}
-            </div>
-          ) : result.hits.length === 0 ? (
-            <div className="flex h-full items-center justify-center px-4 text-center text-body text-faint">
-              {t("tasks.eventSearchEmpty")}
-            </div>
-          ) : null}
-          {result?.hits.map((hit) => {
-            const message = hit.message
-              ? formatTaskMessage(
-                  hit.message,
-                  taskMessageTranslator(t),
-                  i18n.resolvedLanguage ?? i18n.language,
-                )
-              : null;
-            return (
-              <div
-                key={hit.id}
-                className="flex items-start gap-3 border-b border-line px-3 py-2.5 last:border-b-0"
-              >
-                <div className="w-[86px] shrink-0 pt-0.5 font-mono text-meta tabular-nums text-faint">
-                  {formatTime(hit.at)}
-                </div>
-                <div className="min-w-0 flex-1">
-                  <div className="flex min-w-0 items-center gap-2 text-caption">
-                    <span className="shrink-0 text-faint">{platformName(t, hit.platform)}</span>
-                    <span className="min-w-0 truncate font-medium text-ink" title={hitLabel(hit)}>
-                      {hitLabel(hit)}
-                    </span>
-                    <span className="shrink-0 text-meta text-faint">
-                      {stageLabel(t, hit.stage)} · {stateLabel(t, hit.state)}
-                      {hit.percent > 0 && hit.percent < 100 ? ` ${hit.percent}%` : ""}
-                    </span>
-                  </div>
-                  <div
-                    className="mt-0.5 whitespace-pre-line break-words text-caption leading-5 text-ink-soft"
-                    title={message?.text ?? undefined}
-                  >
-                    {message
-                      ? message.lines.map((line, index) => (
-                          <span
-                            key={index}
-                            className={cx("block", index > 0 && "mt-0.5 text-muted")}
-                          >
-                            {line}
-                          </span>
-                        ))
-                      : "—"}
-                  </div>
-                  <div className="mt-0.5 truncate font-mono text-meta text-faint">
-                    {hit.runId ?? hit.taskId}
-                  </div>
-                </div>
-                {hit.roomId && onOpenFiles ? (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => {
-                      onOpenChange(false);
-                      onOpenFiles(hit.roomId!);
-                    }}
-                  >
-                    {t("tasks.eventSearchFiles")}
-                  </Button>
-                ) : null}
-              </div>
-            );
-          })}
-        </div>
-      </DialogContent>
-    </Dialog>
-  );
-}
 
 export default function TasksPage({
   seed,
@@ -1645,106 +190,475 @@ export default function TasksPage({
 }: {
   seed?: { roomId: string; nonce: number } | null;
   onSeedApplied?: () => void;
-  onOpenSettings?: (page: "account" | "storage" | "system") => void;
+  onOpenSettings?: (page: "account" | "storage" | "system", platform?: string) => void;
   onOpenRoomFiles?: (roomId: string) => void;
   onOpenMonitor?: () => void;
   onOpenRoom?: (roomId: string) => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const notify = useNotify();
+  // 切离主页面再返回时恢复上次页签/筛选上下文；显式从房间进入的应用临时视图
+  // 只覆盖当前展示，排序/分页与离页后返回的长期视图记忆仍沿用上次状态。
+  const rememberedViewRef = useRef<ReturnType<typeof recallTasksView> | undefined>(undefined);
+  if (rememberedViewRef.current === undefined) {
+    rememberedViewRef.current = recallTasksView();
+  }
+  const rememberedView = rememberedViewRef.current;
+  const [seededView, setSeededView] = useState(() => Boolean(seed));
+  const endSeededView = useCallback(() => setSeededView(false), []);
   const [center, setCenter] = useState<TaskCenter>(EMPTY_CENTER);
   const [allAutoMergeTodos, setAutoMergeTodos] = useState<AutoMergeItem[]>([]);
   const [views, setViews] = useState<Record<string, RoomView>>({});
   const [loaded, setLoaded] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
-  const [filter, setFilter] = useState<Filter>("all");
-  const [platformFilter, setPlatformFilter] = useState<string | null>(null);
-  const [roomFilter, setRoomFilter] = useState<string | null>(null);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [searchOpen, setSearchOpen] = useState(false);
-  const [busyId, setBusyId] = useState<string | null>(null);
-  const [historyLimit, setHistoryLimit] = useState(HISTORY_PAGE);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const [historyScrollTop, setHistoryScrollTop] = useState(0);
-  const historyScrollRef = useRef<HTMLDivElement | null>(null);
-  const historyLimitRef = useRef(HISTORY_PAGE);
-  const mountedRef = useRef(true);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
+  const [stale, setStale] = useState(false);
+  const [viewsUnavailable, setViewsUnavailable] = useState(true);
+  const [autoMergeUnavailable, setAutoMergeUnavailable] = useState(true);
+  const [unsupported, setUnsupported] = useState(() => !isTauri());
+  const [tab, setTab] = useState<TaskTab>(rememberedView?.tab ?? "running");
+  const [filters, setFilters] = useState<ListFilters>(() =>
+    rememberedView ? { ...rememberedView.filters } : { ...DEFAULT_FILTERS },
+  );
+  const [sorts, setSorts] = useState<SortMap>(() => {
+    if (!rememberedView) return createDefaultSorts();
+    return {
+      running: { ...rememberedView.sorts.running },
+      queued: { ...rememberedView.sorts.queued },
+      pending: { ...rememberedView.sorts.pending },
+      history: { ...rememberedView.sorts.history },
     };
-  }, []);
-  // 烧录重试是数分钟的后台任务；不需要全局 busy 锁，但必须防同一张卡连点。
-  const burnRetryRef = useRef(new Set<string>());
+  });
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [detailTab, setDetailTab] = useState<DetailTab>("overview");
+  const [locatedEventId, setLocatedEventId] = useState<number | undefined>(undefined);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [centerLoaded, setCenterLoaded] = useState(false);
+  const [historyLimit, setHistoryLimit] = useState(() => {
+    const remembered = rememberedView?.historyLimit ?? HISTORY_PAGE;
+    return Math.min(HISTORY_MAX, Math.max(HISTORY_PAGE, remembered));
+  });
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [seedRoom, setSeedRoom] = useState<string | null>(null);
+  const [confirmRequest, setConfirmRequest] = useState<ActionRequest | null>(null);
+  const [busyKeys, setBusyKeys] = useState<Set<string>>(
+    () => new Set(activeRetryBusyKeys()),
+  );
+  const recordingsReturnRef = useRef<{ tab: TaskTab; filters: ListFilters } | null>(
+    rememberedView?.recordingsReturn ?? null,
+  );
+  const [detailEvents, setDetailEvents] = useState<TaskEvent[]>([]);
+  const [detailEventsHasMore, setDetailEventsHasMore] = useState(false);
+  const [detailEventsLoading, setDetailEventsLoading] = useState(false);
+  const [detailEventsLoadingMore, setDetailEventsLoadingMore] = useState(false);
+  const [detailEventsError, setDetailEventsError] = useState(false);
+  const [detailHasNewer, setDetailHasNewer] = useState(false);
+  const [detailHistoryPinned, setDetailHistoryPinned] = useState(false);
+  const [detailLatestLoading, setDetailLatestLoading] = useState(false);
+  const [detailLatestError, setDetailLatestError] = useState(false);
+  const [detailLatestRevision, setDetailLatestRevision] = useState(0);
+  const detailWindowRef = useRef<TimelineWindow>(emptyTimelineWindow());
+  const detailLatestBusyRef = useRef(false);
+  const detailTimelineOpRef = useRef(0);
+  const detailOlderLoadingRef = useRef<number | null>(null);
+  const detailSkipInitialFetchRef = useRef(false);
+  const [detailCatchupRevision, setDetailCatchupRevision] = useState(0);
+
+  const historyLimitRef = useRef(historyLimit);
+  const confirmedHistoryLimitRef = useRef(historyLimit);
+  const tabRef = useRef(tab);
+  tabRef.current = tab;
+  const mountedRef = useRef(true);
+  const focusControllerRef = useRef<ReturnType<typeof createTaskFocusController> | null>(null);
+  const focusController =
+    focusControllerRef.current ??
+    (focusControllerRef.current = createTaskFocusController({
+      isAlive: () => mountedRef.current,
+    }));
+  const confirmFocusControllerRef = useRef<ReturnType<typeof createTaskFocusController> | null>(
+    null,
+  );
+  const confirmFocusController =
+    confirmFocusControllerRef.current ??
+    (confirmFocusControllerRef.current = createTaskFocusController({
+      isAlive: () => mountedRef.current,
+    }));
+  const confirmFocusOwnedRef = useRef(false);
+  const actionLocks = useRef(new Set<string>());
+  const userNavSeqRef = useRef(0);
+  const revealSeqRef = useRef(0);
   const loadingMoreRef = useRef(false);
   const loadErrorShown = useRef(false);
   const loadSeq = useRef(0);
   const appliedLoadSeq = useRef(0);
   const settledLoadSeq = useRef(0);
+  const hasCenterRef = useRef(false);
+  const staleRef = useRef(stale);
+  const viewsUnavailableRef = useRef(viewsUnavailable);
+  const autoMergeUnavailableRef = useRef(autoMergeUnavailable);
+  const windowVisibleRef = useRef(true);
+  const autoMergeRefreshRef = useRef<ReturnType<typeof createAutoMergeRefresh> | null>(null);
+  const centerRef = useRef(center);
+  const viewsRef = useRef(views);
+  const filtersRef = useRef(filters);
+  const appliedRunsRef = useRef<RunView[]>([]);
+  const startingHandoffRef = useRef(createStartingHandoffMemory());
+  // 所有选中项入口都同步更新 ref，供确认快照的纯转移与异步详情请求读取。
+  const selectedIdRef = useRef<string | null>(selectedId);
+  const lastRoomsFetchAtRef = useRef<number | null>(null);
+  const roomsRestorePendingRef = useRef(true);
+  const visibilityEpochRef = useRef(0);
+  const reloadForRestoredViewsRef = useRef<(() => void) | null>(null);
+  const revealTimerRef = useRef<number | null>(null);
+  const revealResolveRef = useRef<(() => void) | null>(null);
+  centerRef.current = center;
+  viewsRef.current = views;
+  filtersRef.current = filters;
+  staleRef.current = stale;
+  viewsUnavailableRef.current = viewsUnavailable;
+  autoMergeUnavailableRef.current = autoMergeUnavailable;
+
+  const cancelTaskFocusReturn = useCallback(() => {
+    focusController.cancelReturn();
+    confirmFocusController.cancelReturn();
+  }, [focusController, confirmFocusController]);
+
+  const closeConfirmRequest = useCallback(() => {
+    const searchTrigger = document.querySelector<HTMLElement>(".tasks-top-actions button");
+    confirmFocusController.close(true, { tab: tabRef.current, searchTrigger });
+    setConfirmRequest(null);
+  }, [confirmFocusController]);
+
+  const armListConfirmFocus = (runId: string, source?: TaskListFocusSource) => {
+    confirmFocusOwnedRef.current = Boolean(source);
+    if (source) {
+      focusController.cancelReturn();
+      confirmFocusController.begin(
+        source.drawer
+          ? createTaskDrawerFocusOrigin(runId, source.trigger ?? null)
+          : createTaskListFocusOrigin(runId, source),
+      );
+    } else {
+      confirmFocusController.cancelReturn();
+    }
+  };
+
+  // 统一关闭清理：清空来源焦点记录、定位事件、开录衔接记忆与待执行焦点回调；
+  // 仅任务自动消失/手动关闭时按入口归还焦点，主动筛选关闭不抢控件焦点。
+  const clearRunSelection = useCallback(
+    (returnFocus: boolean) => {
+      selectedIdRef.current = null;
+      setSelectedId(null);
+      setLocatedEventId(undefined);
+      startingHandoffRef.current = createStartingHandoffMemory();
+      const searchTrigger = document.querySelector<HTMLElement>(".tasks-top-actions button");
+      focusController.close(returnFocus, { tab: tabRef.current, searchTrigger });
+    },
+    [focusController],
+  );
 
   useEffect(() => {
-    setHistoryScrollTop(0);
-    historyScrollRef.current?.scrollTo({ top: 0 });
-  }, [platformFilter, roomFilter, filter]);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (revealTimerRef.current !== null) window.clearTimeout(revealTimerRef.current);
+      revealTimerRef.current = null;
+      revealResolveRef.current?.();
+      revealResolveRef.current = null;
+      focusController.dispose();
+      confirmFocusController.dispose();
+    };
+  }, [focusController, confirmFocusController]);
+
+  // 窗口/文档隐藏后恢复可见时，下一次快照必须补齐房间快照，避免复用隐藏前的本地视图。
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        visibilityEpochRef.current += 1;
+        roomsRestorePendingRef.current = true;
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, []);
+
+  // 同会话重试锁保存在模块级；重新进入任务页时同步在途重试键并随终态释放。
+  useEffect(
+    () =>
+      subscribeRetryGuards(() => {
+        if (!mountedRef.current) return;
+        setBusyKeys((current) => {
+          const next = new Set(
+            [...current].filter(
+              (key) => !key.startsWith("retry:") && !key.startsWith("retry-session:"),
+            ),
+          );
+          for (const key of activeRetryBusyKeys()) next.add(key);
+          if (next.size === current.size && [...next].every((key) => current.has(key))) {
+            return current;
+          }
+          return next;
+        });
+      }),
+    [],
+  );
 
   useEffect(() => {
     if (!seed) return;
-    setRoomFilter(seed.roomId);
-    setFilter("all");
+    setSeedRoom(seed.roomId);
+    setSeededView(true);
+    recordingsReturnRef.current = null;
+    setFilters({ ...DEFAULT_FILTERS, roomId: seed.roomId });
+    setTab("running");
     onSeedApplied?.();
     // 只响应新的跳转请求，避免 onSeedApplied 每次渲染换引用导致循环。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [seed?.nonce]);
 
-  const load = useCallback(async (limit = historyLimitRef.current) => {
-    if (!isTauri()) {
-      setLoaded(true);
-      return { ok: true, stale: false };
-    }
-    // 轮询可能跑得比查询快。先展示已完成的快照，只拒绝比已展示结果旧的响应。
-    const seq = ++loadSeq.current;
-    try {
-      const [next, roomViews, mergeTodos] = await Promise.all([
-        taskCenter(limit),
-        roomsList().catch(() => null),
-        autoMergeItems().catch(() => null),
-      ]);
-      if (!mountedRef.current || seq <= appliedLoadSeq.current) return { ok: false, stale: true };
-      appliedLoadSeq.current = seq;
-      setCenter(next);
-      if (mergeTodos) setAutoMergeTodos(mergeTodos);
-      setSelectedId((current) => mergedSelection(current, next.history));
-      setViews(Object.fromEntries((roomViews ?? []).map(view => [view.room.id, view])));
-      setLoadFailed(false);
-      loadErrorShown.current = false;
-      return { ok: true, stale: false };
-    } catch (err) {
-      if (!mountedRef.current || seq <= appliedLoadSeq.current) return { ok: false, stale: true };
-      if (appliedLoadSeq.current === 0) setLoadFailed(true);
-      if (seq > settledLoadSeq.current && !loadErrorShown.current) {
-        loadErrorShown.current = true;
-        if (!isProxyError(err)) notify.error(err);
-      }
-      return { ok: false, stale: false };
-    } finally {
-      if (mountedRef.current && seq > settledLoadSeq.current) {
-        settledLoadSeq.current = seq;
-        setLoaded(true);
-      }
-    }
-  }, [notify]);
+  useEffect(() => {
+    if (!seedRoom || !loaded || loadFailed) return;
+    setTab(pickSeedTab(center, seedRoom, allAutoMergeTodos));
+    setSeedRoom(null);
+  }, [seedRoom, loaded, loadFailed, center, allAutoMergeTodos]);
 
   useEffect(() => {
-    void load();
+    rememberTasksViewIfActive(!seededView, {
+      tab,
+      filters,
+      sorts,
+      historyLimit,
+      recordingsReturn: recordingsReturnRef.current,
+    });
+  }, [seededView, tab, filters, sorts, historyLimit]);
+
+  const performLoad = useCallback(
+    async (limit: number, kind: TaskLoadKind = "poll"): Promise<LoadResult> => {
+      if (!isTauri()) {
+        // 非 Tauri 预览不展示任何假零或空数据。
+        setUnsupported(true);
+        return { ok: false, stale: false };
+      }
+      if (!mountedRef.current) return { ok: false, stale: true };
+      // 轮询可能跑得比查询快。先展示已完成的快照，只拒绝比已展示结果旧的响应。
+      const seq = ++loadSeq.current;
+      const isWindowHidden = () =>
+        (typeof document !== "undefined" && document.hidden) || !windowVisibleRef.current;
+      const startedVisible = !isWindowHidden();
+      const visibilityEpochAtStart = visibilityEpochRef.current;
+      try {
+        const roomsPrefetch = shouldFetchRoomViews({
+          kind,
+          viewsLoaded: !viewsUnavailableRef.current,
+          center: centerRef.current,
+          lastRoomsFetchAt: lastRoomsFetchAtRef.current,
+          now: Date.now(),
+          visibilityRestored: roomsRestorePendingRef.current,
+        });
+        let centerResult: PromiseSettledResult<TaskCenter>;
+        let mergeResult: PromiseSettledResult<AutoMergeItem[]>;
+        let roomsResult: PromiseSettledResult<RoomView[]> | "skipped";
+        if (roomsPrefetch) {
+          const [centerSettled, roomsSettled, mergeSettled] = await Promise.allSettled([
+            taskCenter(limit),
+            roomsList(),
+            autoMergeItems(),
+          ]);
+          centerResult = centerSettled;
+          roomsResult = roomsSettled;
+          mergeResult = mergeSettled;
+        } else {
+          // 空闲轮询不重复拉全量房间：先看本次任务中心是否出现录制活动，
+          // 出现则在同一拍内补读房间快照，保证停录/录制状态不延迟。
+          // 等待期间离开/过期/隐藏由共享助手守卫，不会追加 roomsList 请求。
+          const idle = await fetchIdleTaskPageData({
+            fetchCenter: () => taskCenter(limit),
+            fetchMerge: () => autoMergeItems(),
+            fetchRooms: roomsList,
+            isMounted: () => mountedRef.current,
+            isStale: () => seq <= appliedLoadSeq.current,
+            isHidden: isWindowHidden,
+            shouldFetchRooms: (freshCenter) =>
+              shouldFetchRoomViews({
+                kind: "poll",
+                viewsLoaded: !viewsUnavailableRef.current,
+                center: freshCenter,
+                lastRoomsFetchAt: lastRoomsFetchAtRef.current,
+                now: Date.now(),
+                visibilityRestored: roomsRestorePendingRef.current,
+              }),
+          });
+          if (idle.stale) return { ok: false, stale: true };
+          centerResult = idle.centerResult;
+          mergeResult = idle.mergeResult;
+          roomsResult = idle.roomsResult;
+        }
+        if (!mountedRef.current || seq <= appliedLoadSeq.current) {
+          return { ok: false, stale: true };
+        }
+        appliedLoadSeq.current = seq;
+        let centerOk = false;
+        let partial = false;
+        let appliedCenter: TaskCenter | undefined;
+        if (centerResult.status === "fulfilled") {
+          const next = centerResult.value;
+          centerOk = true;
+          appliedCenter = next;
+          hasCenterRef.current = true;
+          centerRef.current = next;
+          setCenter(next);
+          setCenterLoaded(true);
+          // 排队/刷新按更大分页上限成功后，不能因先前“加载更多”失败回滚而停在旧上限。
+          const appliedLimit = Math.min(HISTORY_MAX, Math.max(HISTORY_PAGE, limit));
+          if (appliedLimit > confirmedHistoryLimitRef.current) {
+            confirmedHistoryLimitRef.current = appliedLimit;
+          }
+          if (appliedLimit > historyLimitRef.current) {
+            historyLimitRef.current = appliedLimit;
+            setHistoryLimit(appliedLimit);
+          }
+          const nextRuns = allLocationRuns(next);
+          const previousRuns = appliedRunsRef.current;
+          appliedRunsRef.current = nextRuns;
+          // 确认快照的唯一入口先做纯转移并同步更新记忆/选中项，不在 React 更新器里写外部状态。
+          const previousSelection = selectedIdRef.current;
+          const transition = transitionSelection(
+            previousSelection,
+            nextRuns,
+            previousRuns,
+            startingHandoffRef.current,
+          );
+          startingHandoffRef.current = transition.memory;
+          selectedIdRef.current = transition.selectedId;
+          if (transition.selectedId !== previousSelection) {
+            focusController.updateSelection(previousSelection, transition.selectedId);
+            confirmFocusController.updateSelection(previousSelection, transition.selectedId);
+            setSelectedId(transition.selectedId);
+          }
+          setLoadFailed(false);
+          staleRef.current = false;
+          setStale(false);
+          loadErrorShown.current = false;
+        } else {
+          partial = true;
+          if (!hasCenterRef.current) {
+            setLoadFailed(true);
+          } else {
+            // 保留上一份快照时间并标记过期，由界面禁用依赖旧状态的操作。
+            staleRef.current = true;
+            setStale(true);
+          }
+          if (!loadErrorShown.current) {
+            loadErrorShown.current = true;
+            if (!isProxyError(centerResult.reason)) notify.error(centerResult.reason);
+          }
+        }
+        if (roomsResult === "skipped") {
+          // 保留上一份有效房间快照；没有读取动作就不产生部分失败提示。
+        } else if (roomsResult.status === "fulfilled") {
+          const nextViews = Object.fromEntries(
+            roomsResult.value.map((view) => [view.room.id, view]),
+          );
+          viewsRef.current = nextViews;
+          viewsUnavailableRef.current = false;
+          lastRoomsFetchAtRef.current = Date.now();
+          if (
+            canSettleRoomViewsRestore({
+              startedVisible,
+              startEpoch: visibilityEpochAtStart,
+              currentEpoch: visibilityEpochRef.current,
+              hiddenNow: isWindowHidden(),
+            })
+          ) {
+            roomsRestorePendingRef.current = false;
+          } else if (roomsRestorePendingRef.current && !isWindowHidden()) {
+            // 隐藏前发起的请求在恢复可见后才完成：保留恢复标记并排队一次单飞刷新，
+            // 立即补新快照，而不是等下一拍轮询。
+            reloadForRestoredViewsRef.current?.();
+          }
+          setViews(nextViews);
+          setViewsUnavailable(false);
+        } else {
+          partial = true;
+          // 不保留旧房间快照，避免用过期会话提供停录等操作。
+          viewsRef.current = EMPTY_VIEWS;
+          viewsUnavailableRef.current = true;
+          setViews(EMPTY_VIEWS);
+          setViewsUnavailable(true);
+        }
+        if (mergeResult.status === "fulfilled") {
+          autoMergeUnavailableRef.current = false;
+          setAutoMergeTodos(mergeResult.value);
+          setAutoMergeUnavailable(false);
+        } else {
+          partial = true;
+          // 不把旧自动合并待办冒充当前，也不当作 0 条。
+          autoMergeUnavailableRef.current = true;
+          setAutoMergeTodos([]);
+          setAutoMergeUnavailable(true);
+        }
+        const superseded = seq < loadSeq.current;
+        return centerOk && appliedCenter
+          ? { ok: true, stale: false, partial, center: appliedCenter }
+          : { ok: false, stale: superseded, partial };
+      } catch (err) {
+        if (!mountedRef.current || seq <= appliedLoadSeq.current) {
+          return { ok: false, stale: true };
+        }
+        if (!loadErrorShown.current) {
+          loadErrorShown.current = true;
+          if (!isProxyError(err)) notify.error(err);
+        }
+        if (!hasCenterRef.current) setLoadFailed(true);
+        else {
+          staleRef.current = true;
+          setStale(true);
+        }
+        return { ok: false, stale: seq < loadSeq.current };
+      } finally {
+        if (mountedRef.current && seq > settledLoadSeq.current) {
+          settledLoadSeq.current = seq;
+          setLoaded(true);
+        }
+      }
+    },
+    [notify, focusController],
+  );
+
+  // 手动刷新、事件刷新、轮询、首载与分页共用单飞调度：在途请求不重叠，
+  // 后续刷新/更大分页上限合并到唯一排队请求，StrictMode 重复首载共享同一请求。
+  const performLoadRef = useRef(performLoad);
+  performLoadRef.current = performLoad;
+  const loadSchedulerRef = useRef<ReturnType<typeof createTaskLoadScheduler<LoadResult>> | null>(
+    null,
+  );
+  if (!loadSchedulerRef.current) {
+    loadSchedulerRef.current = createTaskLoadScheduler<LoadResult>({
+      run: (limit, kind) => {
+        if (!mountedRef.current) return Promise.resolve({ ok: false, stale: true });
+        return performLoadRef.current(limit, kind);
+      },
+    });
+  }
+  const load = useCallback(
+    (limit?: number, kind: TaskLoadKind = "poll"): Promise<LoadResult> => {
+      const targetLimit = limit ?? historyLimitRef.current;
+      return loadSchedulerRef.current!.load(targetLimit, kind);
+    },
+    [],
+  );
+  reloadForRestoredViewsRef.current = () => {
+    if (!mountedRef.current) return;
+    void load(undefined, "refresh");
+  };
+
+  useEffect(() => {
+    void load(undefined, "initial");
     if (!isTauri()) return;
     const stopPolling = pollWhileVisible(load, 2000, onWindowVisibility);
     return () => stopPolling();
   }, [load]);
 
   // 自动合并事件只在前台合并成一次刷新；后台不反复补刷，回到前台由可见性轮询刷新。
-  const autoMergeRefreshRef = useRef<ReturnType<typeof createAutoMergeRefresh> | null>(null);
-  const windowVisibleRef = useRef(true);
   useEffect(() => {
     if (!isTauri()) return;
     let disposed = false;
@@ -1753,7 +667,7 @@ export default function TasksPage({
     windowVisibleRef.current = true;
     const refresher = createAutoMergeRefresh(
       () => {
-        if (!disposed) void load();
+        if (!disposed) void load(undefined, "event");
       },
       {
         isBackground: () => document.hidden || !windowVisibleRef.current,
@@ -1764,9 +678,16 @@ export default function TasksPage({
       },
     );
     autoMergeRefreshRef.current = refresher;
+    const offRefresh = subscribeAutoMergeRefresh(() => {
+      if (!disposed) refresher.triggerNow();
+    });
     void onWindowVisibility((visible) => {
       if (disposed) return;
       windowVisibleRef.current = visible;
+      if (!visible) {
+        visibilityEpochRef.current += 1;
+        roomsRestorePendingRef.current = true;
+      }
       refresher.setBackground(!visible);
     })
       .then((off) => {
@@ -1784,6 +705,7 @@ export default function TasksPage({
       .catch(() => undefined);
     return () => {
       disposed = true;
+      offRefresh();
       if (autoMergeRefreshRef.current === refresher) autoMergeRefreshRef.current = null;
       refresher.dispose();
       offEvent?.();
@@ -1792,17 +714,16 @@ export default function TasksPage({
   }, [load]);
 
   const refreshAutoMerge = useCallback(() => {
+    cancelTaskFocusReturn();
     const current = autoMergeRefreshRef.current;
     if (current) current.triggerNow();
-    else void load();
-  }, [load]);
+    else void load(undefined, "refresh");
+  }, [load, cancelTaskFocusReturn]);
 
-  // 历史分页：先拿 100 场，按钮每次多取 100 场；轮询始终沿用当前已展开的数量，
-  // 避免加载更多后下一次轮询又缩回 100 场。
   const loadMore = useCallback(async () => {
-    // 双击「加载更多」时两次点击都会进到这里；用 ref 而不是 state 拦截，
-    // 避免第二次在 setLoadingMore 生效前又把上限推进一页。
     if (loadingMoreRef.current) return;
+    cancelTaskFocusReturn();
+    endSeededView();
     const previous = historyLimitRef.current;
     const next = Math.min(previous + HISTORY_PAGE, HISTORY_MAX);
     if (next <= previous) return;
@@ -1811,160 +732,81 @@ export default function TasksPage({
     setLoadingMore(true);
     loadingMoreRef.current = true;
     try {
-      const result = await load(next);
-      // 请求真的失败时把上限退回：否则下一次点击会从 200 直接跳到 300，
-      // 中间那一页被永久跳过。旧快照（stale）说明另一拍已经用新上限取到数据，
-      // 保留推进后的值，等下一拍继续。
+      const result = await load(next, "more");
       if (!result.ok && !result.stale) {
-        historyLimitRef.current = previous;
-        setHistoryLimit(previous);
+        const rollback = historyLimitAfterLoadFailure({
+          previous,
+          requested: next,
+          current: historyLimitRef.current,
+          confirmed: confirmedHistoryLimitRef.current,
+        });
+        if (historyLimitRef.current !== rollback) {
+          historyLimitRef.current = rollback;
+          setHistoryLimit(rollback);
+        }
       }
     } finally {
       loadingMoreRef.current = false;
-      setLoadingMore(false);
+      if (mountedRef.current) setLoadingMore(false);
     }
-  }, [load]);
+  }, [endSeededView, load, cancelTaskFocusReturn]);
 
-  const allRuns = useMemo(() => [...center.running, ...center.history], [center.running, center.history]);
-  const selected = useMemo(() => allRuns.find((run) => run.id === selectedId) ?? null, [allRuns, selectedId]);
-
-  const matches = useCallback(
-    (run: RunView) =>
-      (!platformFilter || run.room?.platform === platformFilter) &&
-      (!roomFilter || run.room?.id === roomFilter),
-    [platformFilter, roomFilter],
+  const platformLabel = useCallback(
+    (platform: string) =>
+      fallbackPlatformLabel(platform, platformName(t, platform)),
+    [t],
   );
 
-  // 筛选变化后，已经打开的抽屉如果不再属于当前筛选，就关掉，避免
-  // 背景列表显示斗鱼、右侧却还挂着哔哩哔哩的 Run。
-  useEffect(() => {
-    if (selectedId && (!selected || !matches(selected))) setSelectedId(null);
-  }, [matches, selected, selectedId]);
-
-  // 时间线按需读取：首屏不再携带上千场的事件。抽屉打开时先取最近 200 条，
-  // 之后只有运行中的 Run 每 5 秒刷新；已结束的 Run 只取一次，避免无意义轮询。
-  const [detailEvents, setDetailEvents] = useState<TaskEvent[]>([]);
-  const [detailEventsHasMore, setDetailEventsHasMore] = useState(false);
-  const [detailEventsLoading, setDetailEventsLoading] = useState(false);
-  const [detailEventsLoadingMore, setDetailEventsLoadingMore] = useState(false);
-  const [detailEventsError, setDetailEventsError] = useState(false);
-  const detailActive = selected ? ACTIVE_RUN_STATES.has(selected.state) : false;
-  const selectedIdRef = useRef(selectedId);
-  selectedIdRef.current = selectedId;
-  const lastDetailRun = useRef<string | null>(null);
-  const detailAfter = useRef<number | null>(null);
-  const detailBefore = useRef<TaskEvent | undefined>(undefined);
-  const detailScope = useRef(0);
-  useLayoutEffect(() => () => { detailScope.current += 1; }, [selectedId]);
-  useEffect(() => {
-    if (!selectedId || !isTauri()) {
-      lastDetailRun.current = null;
-      setDetailEvents([]);
-      setDetailEventsHasMore(false);
-      setDetailEventsLoading(false);
-      setDetailEventsLoadingMore(false);
-      setDetailEventsError(false);
-      return;
-    }
-    let cancelled = false;
-    const isNewRun = lastDetailRun.current !== selectedId;
-    lastDetailRun.current = selectedId;
-    if (isNewRun) {
-      detailAfter.current = null;
-      detailBefore.current = undefined;
-      setDetailEvents([]);
-      setDetailEventsHasMore(false);
-      setDetailEventsLoading(true);
-      setDetailEventsLoadingMore(false);
-      setDetailEventsError(false);
-    }
-    let fetching = false;
-    const fetchLatest = async () => {
-      if (fetching) return;
-      fetching = true;
-      try {
-        if (detailAfter.current === null) {
-          const page = await taskRunEvents(selectedId, undefined, EVENT_PAGE);
-          if (cancelled) return;
-          detailBefore.current = page.events[0];
-          detailAfter.current = page.events.reduce((id, event) => Math.max(id, event.id), 0);
-          setDetailEvents(page.events);
-          setDetailEventsHasMore(page.hasMore);
-        } else {
-          do {
-            const page = await taskRunEvents(selectedId, undefined, EVENT_PAGE, detailAfter.current);
-            if (cancelled) return;
-            const last = page.events.at(-1);
-            if (!last) break;
-            detailAfter.current = last.id;
-            setDetailEvents((previous) => mergeEvents(previous, page.events));
-            if (!page.hasMore) break;
-          } while (true);
-        }
-        setDetailEventsError(false);
-      } catch {
-        if (!cancelled) setDetailEventsError(true);
-      } finally {
-        fetching = false;
-        if (!cancelled) setDetailEventsLoading(false);
+  const openSettingsFromTasks = useCallback(
+    (page: "account" | "storage" | "system", platform?: string | null) => {
+      if (page === "account" && platform) {
+        const valid = normalizePlatformFilter(platform, centerRef.current);
+        onOpenSettings?.(page, valid ?? undefined);
+        return;
       }
-    };
-    void fetchLatest();
-    if (!detailActive) {
-      return () => {
-        cancelled = true;
-      };
-    }
-    const stopPolling = pollWhileVisible(fetchLatest, 5_000, onWindowVisibility);
-    return () => {
-      cancelled = true;
-      stopPolling();
-    };
-  }, [selectedId, detailActive]);
-
-  const loadEarlierDetailEvents = async (): Promise<boolean> => {
-    const oldest = detailBefore.current;
-    const runId = selectedId;
-    if (!runId || !oldest || detailEventsLoadingMore) return false;
-    const scope = detailScope.current;
-    const isCurrent = () => selectedIdRef.current === runId && detailScope.current === scope;
-    setDetailEventsLoadingMore(true);
-    try {
-      const page = await taskRunEvents(runId, { at: oldest.at, id: oldest.id }, EVENT_PAGE);
-      if (!isCurrent()) return false;
-      detailBefore.current = page.events[0] ?? oldest;
-      setDetailEvents((previous) => mergeEvents(page.events, previous));
-      setDetailEventsHasMore(page.hasMore);
-      setDetailEventsError(false);
-      return page.events.length > 0;
-    } catch {
-      if (isCurrent()) setDetailEventsError(true);
-      return false;
-    } finally {
-      if (isCurrent()) setDetailEventsLoadingMore(false);
-    }
-  };
-
-  const activeRuns = useMemo(
-    () =>
-      center.running.filter(
-        (run) =>
-          matches(run) &&
-          (run.state === "running" || run.state === "recording" || run.state === "finalizing"),
-      ),
-    [center.running, matches],
+      onOpenSettings?.(page);
+    },
+    [onOpenSettings],
   );
-  // 仅对当前可见的任务卡和已打开的详情抽屉批量按需加载录制报告；摘要与详情共用同一份结果。
-  const reportTargetRuns = useMemo(() => {
-    const list = [...activeRuns];
-    if (selected && !list.some((item) => item.id === selected.id)) list.push(selected);
-    return list;
-  }, [activeRuns, selected]);
+
+  const allRuns = useMemo(() => allLocationRuns(center), [center]);
+  const selected = useMemo(
+    () => allRuns.find((run) => run.id === selectedId) ?? null,
+    [allRuns, selectedId],
+  );
+  const platformIds = useMemo(() => knownPlatformIds(center), [center]);
+  const currentViews = viewsUnavailable ? EMPTY_VIEWS : views;
+
+  useEffect(() => {
+    if (!centerLoaded) return;
+    setFilters((current) => {
+      if (current.platform && !platformIds.includes(current.platform)) {
+        return { ...current, platform: null, recordingsOnly: false };
+      }
+      return current;
+    });
+  }, [centerLoaded, platformIds]);
+
+  // 筛选项变化或任务从刷新快照消失后统一关闭：清空平台返回引用/定位/待执行回调；
+  // 任务消失时归还平台焦点，用户主动换筛选导致不匹配时不抢控件焦点。
+  useEffect(() => {
+    const reason = selectionAutoCloseReason(
+      selectedId,
+      selected !== null,
+      filters,
+      selected?.room,
+    );
+    if (!reason) return;
+    clearRunSelection(selectionAutoCloseReturnsPlatformFocus(reason));
+  }, [filters.platform, filters.roomId, selected, selectedId, clearRunSelection]);
+
+  // 仅打开的详情抽屉按需加载录制报告；关闭详情或切去其他页签时不拉取、不订阅。
+  const reportTargetRuns = useMemo(() => (selected ? [selected] : []), [selected]);
   const recordingByRunId = useMemo(() => {
     const map: Record<string, RecordingInfo | null> = {};
-    for (const run of reportTargetRuns) map[run.id] = recordingForRun(run, views);
+    for (const run of reportTargetRuns) map[run.id] = recordingForRun(run, currentViews);
     return map;
-  }, [reportTargetRuns, views]);
+  }, [reportTargetRuns, currentViews]);
   const reportIds = useMemo(
     () => reportTargetRuns.map((run) => reportIdForRun(run, recordingByRunId[run.id])),
     [reportTargetRuns, recordingByRunId],
@@ -1974,172 +816,902 @@ export default function TasksPage({
     [reportTargetRuns, recordingByRunId],
   );
   const reportsById = useRecordingReports(reportIds, {
+    enabled: selected != null,
     expandChangedIds: expandReportEventIds,
   });
-  const queuedRuns = useMemo(
-    () => center.running.filter((run) => run.state === "queued" && matches(run)),
-    [center.running, matches],
-  );
-  const historyRuns = useMemo(() => center.history.filter(matches), [center.history, matches]);
-  // 历史最多 1000 场，全量 DOM 在低配机器上首次布局开销明显。
-  // 表格保持原生语义，用上下 spacer 行撑出滚动高度，只渲染视口附近的行。
-  const historyStart = Math.min(
-    historyRuns.length,
-    Math.max(0, Math.floor(historyScrollTop / HISTORY_ROW) - HISTORY_OVERSCAN),
-  );
-  const historyEnd = Math.max(
-    historyStart,
-    Math.min(
-      historyRuns.length,
-      Math.ceil((historyScrollTop + HISTORY_VIEWPORT) / HISTORY_ROW) + HISTORY_OVERSCAN,
-    ),
-  );
-  const visibleHistory = historyRuns.slice(historyStart, historyEnd);
-  const incidents = useMemo(
-    () =>
-      center.incidents.filter((incident) => {
-        if (platformFilter && incident.platform !== platformFilter) return false;
-        if (roomFilter && incident.roomId !== roomFilter) return false;
-        return true;
-      }),
-    [center.incidents, platformFilter, roomFilter],
-  );
-  const autoMergeTodos = useMemo(
-    () => allAutoMergeTodos.filter((item) =>
-      (!platformFilter || item.platform === platformFilter) &&
-      (!roomFilter || item.roomId === roomFilter),
-    ),
-    [allAutoMergeTodos, platformFilter, roomFilter],
-  );
-  const queuedCount = queuedRuns.length;
-  const runCount = activeRuns.length + queuedCount;
-  // 失败 Run 同时出现在「需要处理」和历史里，不能把两张卡算成两条记录。
-  // 只有找不到对应 Run 的异常（例如登录失效）才是额外的一条。
-  const orphanIncidentCount = useMemo(
-    () =>
-      incidents.filter((incident) => {
-        if (incident.taskId) {
-          return !allRuns.some((run) => run.tasks.some((task) => task.id === incident.taskId));
-        }
-        if (incident.roomId) return !allRuns.some((run) => run.room?.id === incident.roomId);
-        return true;
-      }).length,
-    [allRuns, incidents],
-  );
 
-  // 平台/直播间筛选后，顶部统计卡必须跟着筛选走；否则会出现
-  // 「列表 0 条，但统计仍显示 1 个房间在录」的自相矛盾。
-  const shownSummary = useMemo(() => {
-    if (!platformFilter && !roomFilter) return center.summary;
-    const health = platformFilter
-      ? center.platforms.find((item) => item.platform === platformFilter)
-      : undefined;
-    const room = roomFilter
-      ? allRuns.map((run) => run.room).find((item) => item?.id === roomFilter)
-      : undefined;
-    const recentFailed = historyRuns.filter((run) => run.failedRecently).length;
-    // 直播间筛选可能和平台筛选同时存在（从设置页跳转后又会点平台卡），
-    // 此时房间必须同时属于该平台，否则统计会和列表一样归零。
-    const roomMatches = !!room && (!platformFilter || room.platform === platformFilter);
-    return {
-      ...center.summary,
-      rooms: roomFilter ? (roomMatches ? 1 : 0) : (health?.rooms ?? 0),
-      live: roomFilter ? (roomMatches && room?.isLive ? 1 : 0) : (health?.live ?? 0),
-      recording: roomFilter
-        ? Number(roomMatches && activeRuns.some(run => recordingForRun(run, views)))
-        : (health?.recording ?? 0),
-      queued: queuedCount,
-      failed: recentFailed,
-    };
-  }, [
-    activeRuns,
-    views,
-    allRuns,
-    center.platforms,
-    center.summary,
-    historyRuns,
-    platformFilter,
-    queuedCount,
-    roomFilter,
-  ]);
-
-  const refresh = async () => {
-    if ((await load()).ok) notify.success(t("tasks.refreshed"));
-  };
-
-  const cancel = async (task: TaskView) => {
-    if (!task.sessionId) return;
-    setBusyId(task.id);
-    try {
-      await postCancel(task.sessionId);
-      notify.info(t("tasks.cancelRequested"));
-      await load();
-    } catch (err) {
-      notify.error(err);
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  const stopRecording = async (run: RunView) => {
-    const roomId = run.room?.id;
-    if (!roomId || busyId) return;
-    setBusyId(`record:${roomId}`);
-    try {
-      await recordStop(roomId);
-      await load();
-    } catch (err) {
-      if (!isProxyError(err)) notify.error(err);
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  const retry = async (task: TaskView) => {
-    if (!task.sessionId) return;
-    // 烧录重试会在后端跑整场 x264 编码，可能持续数分钟。不能一直持有
-    // 全局 busyId，否则任务页所有取消/重试按钮会被锁死；后台派发后立即
-    // 放开 UI，取消按钮仍能命中 post::TASKS 里的真实任务。
-    if (task.kind === "burn") {
-      if (burnRetryRef.current.has(task.id)) return;
-      burnRetryRef.current.add(task.id);
-      notify.info(t("tasks.retryRequested"));
-      window.setTimeout(() => {
-        if (mountedRef.current) void load();
-      }, 250);
-      void sessionBurnRetry(task.sessionId)
-        .then(() => {
-          if (!mountedRef.current) return;
-          notify.success(t("tasks.retryBurnDone"));
-          return load();
-        })
-        .catch((err) => {
-          if (mountedRef.current) notify.error(err);
-        })
-        .finally(() => {
-          burnRetryRef.current.delete(task.id);
-        });
+  // 时间线按需读取：首屏不再携带上千场的事件。抽屉打开时先取最近 200 条，
+  // 之后只有运行中的 Run 每 5 秒刷新；已结束的 Run 只取一次，避免无意义轮询。
+  // 大量新事件按有界分页追赶，内存只保留最新窗口；更早历史仍可继续加载，
+  // 用户手动查看更早历史时暂停自动追加，避免定时轮询顶走刚查看的旧事件。
+  const lastDetailRun = useRef<string | null>(null);
+  const detailScope = useRef(0);
+  const detailActive = selected ? ACTIVE_RUN_STATES.has(selected.state) : false;
+  const detailPolling = shouldPollTimelineWindow(
+    detailHistoryPinned,
+    detailActive,
+    detailHasNewer,
+  );
+  const replaceDetailEvents = useCallback((next: TaskEvent[]) => {
+    setDetailEvents(next);
+  }, []);
+  useLayoutEffect(() => () => { detailScope.current += 1; }, [selectedId]);
+  useEffect(() => {
+    if (!selectedId || !isTauri()) {
+      lastDetailRun.current = null;
+      detailWindowRef.current = emptyTimelineWindow();
+      detailTimelineOpRef.current += 1;
+      detailLatestBusyRef.current = false;
+      detailOlderLoadingRef.current = null;
+      detailSkipInitialFetchRef.current = false;
+      replaceDetailEvents([]);
+      setDetailEventsHasMore(false);
+      setDetailEventsLoading(false);
+      setDetailEventsLoadingMore(false);
+      setDetailEventsError(false);
+      setDetailHasNewer(false);
+      setDetailHistoryPinned(false);
+      setDetailLatestLoading(false);
+      setDetailLatestError(false);
       return;
     }
-    setBusyId(task.id);
-    try {
-      if (task.kind === "finalize") {
-        await finalizeRetry(task.sessionId);
-        notify.info(t("tasks.retryFinalizeRequested"));
-      } else {
-        await postRetry(task.sessionId);
-        notify.info(t("tasks.retryRequested"));
-      }
-      await load();
-    } catch (err) {
-      notify.error(err);
-    } finally {
-      setBusyId(null);
+    const runId = selectedId;
+    let cancelled = false;
+    let followUp: number | undefined;
+    const isNewRun = lastDetailRun.current !== runId;
+    lastDetailRun.current = runId;
+    if (isNewRun) {
+      detailWindowRef.current = emptyTimelineWindow();
+      detailTimelineOpRef.current += 1;
+      detailLatestBusyRef.current = false;
+      detailOlderLoadingRef.current = null;
+      detailSkipInitialFetchRef.current = false;
+      replaceDetailEvents([]);
+      setDetailEventsHasMore(false);
+      setDetailEventsLoading(true);
+      setDetailEventsLoadingMore(false);
+      setDetailEventsError(false);
+      setDetailHasNewer(false);
+      setDetailHistoryPinned(false);
+      setDetailLatestLoading(false);
+      setDetailLatestError(false);
     }
+    if (detailHistoryPinned) {
+      return () => {
+        cancelled = true;
+      };
+    }
+    let fetching = false;
+    function applyLatest(incoming: TaskEvent[], after: number) {
+      const merged = appendTimelineWindow(detailWindowRef.current, incoming, after);
+      detailWindowRef.current = merged.window;
+      replaceDetailEvents(merged.window.events);
+      if (merged.droppedOlder) setDetailEventsHasMore(true);
+    }
+    function scheduleFollowUp() {
+      if (cancelled || followUp !== undefined) return;
+      followUp = window.setTimeout(() => {
+        followUp = undefined;
+        if (cancelled || detailWindowRef.current.pinnedOlder) return;
+        if (document.hidden || !windowVisibleRef.current) return;
+        void fetchLatest();
+      }, 50);
+    }
+    async function fetchLatest() {
+      if (fetching) return;
+      // 加载更早页或手动回到最新在途时不重复发追赶请求；操作序号变化后旧回包也直接忽略。
+      if (detailLatestBusyRef.current || detailOlderLoadingRef.current !== null) return;
+      const op = detailTimelineOpRef.current;
+      const isCurrent = () =>
+        !cancelled &&
+        detailTimelineOpRef.current === op &&
+        detailOlderLoadingRef.current === null;
+      fetching = true;
+      try {
+        if (detailWindowRef.current.pinnedOlder) return;
+        if (detailWindowRef.current.after === null) {
+          const page = await taskRunEvents(runId, undefined, EVENT_PAGE);
+          if (!isCurrent()) return;
+          const next = initialTimelineWindow(page);
+          detailWindowRef.current = next;
+          replaceDetailEvents(next.events);
+          setDetailEventsHasMore(next.hasOlder);
+          setDetailHasNewer(false);
+          setDetailHistoryPinned(next.pinnedOlder);
+        } else {
+          let after = detailWindowRef.current.after;
+          const collected: TaskEvent[] = [];
+          let hasNewer = false;
+          let failure: unknown;
+          let failed = false;
+          try {
+            for (let index = 0; index < TIMELINE_CATCHUP_PAGE_LIMIT; index += 1) {
+              const page = await taskRunEvents(runId, undefined, EVENT_PAGE, after);
+              if (!isCurrent()) return;
+              const last = page.events.at(-1);
+              if (!last) {
+                hasNewer = false;
+                break;
+              }
+              after = last.id;
+              collected.push(...page.events);
+              if (!page.hasMore) {
+                hasNewer = false;
+                break;
+              }
+              hasNewer = index === TIMELINE_CATCHUP_PAGE_LIMIT - 1;
+            }
+          } catch (err) {
+            failed = true;
+            failure = err;
+          } finally {
+            if (isCurrent() && collected.length > 0) applyLatest(collected, after);
+          }
+          if (!isCurrent()) return;
+          if (detailWindowRef.current.pinnedOlder) {
+            setDetailHistoryPinned(true);
+            return;
+          }
+          if (failed) {
+            setDetailEventsError(true);
+            if (collected.length > 0) setDetailHasNewer(true);
+            throw failure;
+          }
+          setDetailHasNewer(hasNewer);
+          if (hasNewer) scheduleFollowUp();
+        }
+        if (isCurrent()) setDetailEventsError(false);
+      } catch {
+        if (isCurrent()) setDetailEventsError(true);
+      } finally {
+        fetching = false;
+        if (!cancelled) setDetailEventsLoading(false);
+      }
+    }
+    // 延后到微任务再发首个详情读取：StrictMode 的 setup→cleanup→setup 中
+    // 第一次调度会被取消，只发出一次 IPC，不产生重复首载读请求。
+    // 手动“回到最新”刚取完同一最新页时，跳过紧随其后的重复初始追赶。
+    queueMicrotask(() => {
+      if (initialDetailFetchDecision(cancelled, detailSkipInitialFetchRef)) {
+        void fetchLatest();
+      }
+    });
+    if (!detailPolling) {
+      return () => {
+        cancelled = true;
+        if (followUp !== undefined) window.clearTimeout(followUp);
+      };
+    }
+    const stopPolling = pollWhileVisible(fetchLatest, 5_000, onWindowVisibility);
+    return () => {
+      cancelled = true;
+      if (followUp !== undefined) window.clearTimeout(followUp);
+      stopPolling();
+    };
+  }, [
+    selectedId,
+    detailPolling,
+    detailHistoryPinned,
+    detailCatchupRevision,
+    replaceDetailEvents,
+  ]);
+
+  const loadEarlierDetailEvents = async (): Promise<boolean> => {
+    const oldest = detailWindowRef.current.before;
+    const runId = selectedId;
+    if (!runId || !oldest || detailEventsLoadingMore || detailLatestBusyRef.current) return false;
+    const scope = detailScope.current;
+    const op = ++detailTimelineOpRef.current;
+    detailOlderLoadingRef.current = op;
+    const isCurrentRun = () => selectedIdRef.current === runId && detailScope.current === scope;
+    const isCurrent = () =>
+      isCurrentRun() &&
+      detailTimelineOpRef.current === op &&
+      detailOlderLoadingRef.current === op;
+    setDetailEventsLoadingMore(true);
+    try {
+      let page = await taskRunEvents(runId, { at: oldest.at, id: oldest.id }, EVENT_PAGE);
+      if (!isCurrent()) return false;
+      // 在途期间窗口若仍被推进，按当前首项边界重取，绝不把更早页拼到已淘汰的窗口上形成缺口。
+      const currentBefore = detailWindowRef.current.before;
+      if (currentBefore && currentBefore.id !== oldest.id) {
+        page = await taskRunEvents(runId, { at: currentBefore.at, id: currentBefore.id }, EVENT_PAGE);
+        if (!isCurrent()) return false;
+      }
+      const result = prependTimelineWindow(detailWindowRef.current, page);
+      detailWindowRef.current = result.window;
+      replaceDetailEvents(result.window.events);
+      setDetailEventsHasMore(result.window.hasOlder);
+      if (result.window.pinnedOlder) setDetailHistoryPinned(true);
+      setDetailEventsError(false);
+      return result.added;
+    } catch {
+      if (isCurrent()) {
+        setDetailEventsError(true);
+        // 旧页失败后恢复自动追赶（沿用原游标，不丢在途期间到达的新事件）。
+        if (!detailWindowRef.current.pinnedOlder) {
+          setDetailCatchupRevision((value) => value + 1);
+        }
+      }
+      return false;
+    } finally {
+      if (detailOlderLoadingRef.current === op) detailOlderLoadingRef.current = null;
+      if (isCurrentRun() && detailTimelineOpRef.current === op) {
+        setDetailEventsLoadingMore(false);
+      }
+    }
+  };
+
+  // 从暂停自动追加的更早历史回到最新：重取最新一页、恢复轮询并把界面定位到最新。
+  // 用 Run/作用域/操作序号三重校验，离页、切场次或被新操作取代后的迟到回包不回写；
+  // 失败时仅置错误标记，保留当前历史与窗口，按钮仍可重试。
+  const loadLatestDetailEvents = async (): Promise<boolean> => {
+    const runId = selectedId;
+    if (!runId || detailLatestBusyRef.current) return false;
+    const scope = detailScope.current;
+    const op = ++detailTimelineOpRef.current;
+    detailOlderLoadingRef.current = null;
+    detailLatestBusyRef.current = true;
+    const isCurrentRun = () => selectedIdRef.current === runId && detailScope.current === scope;
+    const isCurrent = () => isCurrentRun() && detailTimelineOpRef.current === op;
+    setDetailLatestLoading(true);
+    setDetailLatestError(false);
+    setDetailEventsLoadingMore(false);
+    try {
+      const page = await taskRunEvents(runId, undefined, EVENT_PAGE);
+      if (!isCurrent()) return false;
+      const wasPinned = detailWindowRef.current.pinnedOlder;
+      const next = initialTimelineWindow(page);
+      if (wasPinned) detailSkipInitialFetchRef.current = true;
+      detailWindowRef.current = next;
+      replaceDetailEvents(next.events);
+      setDetailEventsHasMore(next.hasOlder);
+      setDetailHistoryPinned(false);
+      setDetailHasNewer(false);
+      setDetailEventsError(false);
+      setDetailLatestError(false);
+      setDetailEventsLoading(false);
+      setDetailLatestRevision((value) => value + 1);
+      return true;
+    } catch {
+      if (isCurrent()) setDetailLatestError(true);
+      return false;
+    } finally {
+      if (detailLatestBusyRef.current && detailTimelineOpRef.current === op) {
+        detailLatestBusyRef.current = false;
+        if (isCurrentRun()) setDetailLatestLoading(false);
+      }
+    }
+  };
+
+  const refresh = async () => {
+    cancelTaskFocusReturn();
+    const result = await load(undefined, "refresh");
+    if (result.ok && !result.partial) notify.success(t("tasks.refreshed"));
+  };
+
+  const changeFilters = useCallback(
+    (rawPatch: Partial<ListFilters>) => {
+      const patch: Partial<ListFilters> = { ...rawPatch };
+      if ("platform" in patch) {
+        if (patch.platform) {
+          const valid = normalizePlatformFilter(patch.platform, centerRef.current);
+          if (!valid) return;
+          patch.platform = valid;
+        } else {
+          patch.platform = null;
+        }
+        // 工具条切换平台按普通平台筛选处理，不再保留“仅看实际录制”。
+        patch.recordingsOnly = false;
+        recordingsReturnRef.current = null;
+      }
+      endSeededView();
+      cancelTaskFocusReturn();
+      userNavSeqRef.current += 1;
+      setFilters((current) => ({ ...current, ...patch }));
+    },
+    [endSeededView, cancelTaskFocusReturn],
+  );
+
+  const changeTab = useCallback(
+    (nextTab: TaskTab) => {
+      endSeededView();
+      cancelTaskFocusReturn();
+      userNavSeqRef.current += 1;
+      recordingsReturnRef.current = null;
+      setTab(nextTab);
+      setFilters((current) => ({
+        ...current,
+        kind: "all",
+        result: "all",
+        recordingsOnly: false,
+      }));
+    },
+    [endSeededView, cancelTaskFocusReturn],
+  );
+
+  const clearFilters = useCallback(() => {
+    endSeededView();
+    cancelTaskFocusReturn();
+    userNavSeqRef.current += 1;
+    recordingsReturnRef.current = null;
+    setFilters((current) => ({
+      ...current,
+      query: "",
+      platform: null,
+      roomId: null,
+      kind: "all",
+      result: "all",
+      recordingsOnly: false,
+    }));
+  }, [endSeededView, cancelTaskFocusReturn]);
+
+  const showPlatformRecordings = useCallback(
+    (platform: string) => {
+      const valid = normalizePlatformFilter(platform, centerRef.current);
+      if (!valid) return;
+      endSeededView();
+      cancelTaskFocusReturn();
+      userNavSeqRef.current += 1;
+      if (!filtersRef.current.recordingsOnly) {
+        recordingsReturnRef.current = {
+          tab,
+          filters: { ...filtersRef.current },
+        };
+      }
+      setTab("running");
+      setFilters(showRecordingsFilters(valid));
+    },
+    [endSeededView, tab, cancelTaskFocusReturn],
+  );
+
+  const exitRecordingsOnly = useCallback(() => {
+    endSeededView();
+    cancelTaskFocusReturn();
+    userNavSeqRef.current += 1;
+    const previous = recordingsReturnRef.current;
+    recordingsReturnRef.current = null;
+    if (previous) {
+      setTab(previous.tab);
+      setFilters({ ...previous.filters, recordingsOnly: false });
+      return;
+    }
+    setFilters((current) => ({ ...current, recordingsOnly: false }));
+  }, [endSeededView, cancelTaskFocusReturn]);
+
+  const showRecentFailures = useCallback(() => {
+    endSeededView();
+    cancelTaskFocusReturn();
+    userNavSeqRef.current += 1;
+    recordingsReturnRef.current = null;
+    setTab("history");
+    setFilters((current) => ({
+      ...current,
+      query: "",
+      kind: "all",
+      result: "recentFailed",
+      recordingsOnly: false,
+    }));
+  }, [endSeededView, cancelTaskFocusReturn]);
+
+  const selectPlatformFilter = useCallback(
+    (next: string | null) => {
+      recordingsReturnRef.current = null;
+      if (!next) {
+        endSeededView();
+        cancelTaskFocusReturn();
+        userNavSeqRef.current += 1;
+        setFilters((current) => ({
+          ...current,
+          platform: null,
+          recordingsOnly: false,
+        }));
+        return;
+      }
+      const valid = normalizePlatformFilter(next, centerRef.current);
+      if (!valid) return;
+      endSeededView();
+      cancelTaskFocusReturn();
+      userNavSeqRef.current += 1;
+      setFilters((current) => ({
+        ...current,
+        platform: valid,
+        recordingsOnly: false,
+      }));
+    },
+    [endSeededView, cancelTaskFocusReturn],
+  );
+
+  const handleSortChange = useCallback(
+    (targetTab: TaskTab, key: string) => {
+      endSeededView();
+      cancelTaskFocusReturn();
+      setSorts((current) => ({
+        ...current,
+        [targetTab]: nextSort(current[targetTab], key),
+      }));
+    },
+    [endSeededView, cancelTaskFocusReturn],
+  );
+
+  const openRun = useCallback(
+    (runId: string, source?: TaskListFocusSource) => {
+      userNavSeqRef.current += 1;
+      confirmFocusController.cancelReturn();
+      focusController.begin(createTaskListFocusOrigin(runId, source));
+      startingHandoffRef.current = createStartingHandoffMemory();
+      setDetailTab("overview");
+      setLocatedEventId(undefined);
+      selectedIdRef.current = runId;
+      setSelectedId(runId);
+    },
+    [focusController, confirmFocusController],
+  );
+
+  const openRunFromPlatform = useCallback(
+    (runId: string) => {
+      const centerNow = centerRef.current;
+      const run = findRunInCenter(centerNow, runId);
+      userNavSeqRef.current += 1;
+      confirmFocusController.cancelReturn();
+      focusController.begin({
+        entry: "platform",
+        platform: run?.room?.platform ?? null,
+        initialRunId: runId,
+        runId,
+        incidentId: null,
+        source: null,
+      });
+      startingHandoffRef.current = createStartingHandoffMemory();
+      recordingsReturnRef.current = null;
+      if (run) {
+        const route = revealRouteForRun(run, centerNow);
+        setFilters((current) => ({
+          ...current,
+          query: "",
+          kind: "all",
+          result: route.result,
+          recordingsOnly: false,
+          platform:
+            current.platform && run.room?.platform !== current.platform ? null : current.platform,
+          roomId: current.roomId && run.room?.id !== current.roomId ? null : current.roomId,
+        }));
+        setTab(route.tab);
+      }
+      setDetailTab("overview");
+      setLocatedEventId(undefined);
+      selectedIdRef.current = runId;
+      setSelectedId(runId);
+    },
+    [focusController, confirmFocusController],
+  );
+
+  const closeRunDrawer = useCallback(() => {
+    clearRunSelection(true);
+  }, [clearRunSelection]);
+
+  const locateHit = useCallback(
+    (hit: TaskEventHit) => {
+      const centerNow = centerRef.current;
+      const runs = allLocationRuns(centerNow);
+      const run = findRunForHit(hit, runs);
+      if (!run) {
+        notify.warning(t("tasks.eventLocateMissing"));
+        // 保留事件检索弹窗，事件行上的文件入口仍可继续使用。
+        setSearchOpen(true);
+        return;
+      }
+      const route = revealRouteForRun(run, centerNow);
+      userNavSeqRef.current += 1;
+      confirmFocusController.cancelReturn();
+      focusController.begin({
+        entry: "search",
+        platform: null,
+        initialRunId: run.id,
+        runId: run.id,
+        incidentId: null,
+        source: null,
+      });
+      startingHandoffRef.current = createStartingHandoffMemory();
+      recordingsReturnRef.current = null;
+      setFilters((current) => ({
+        ...current,
+        query: "",
+        kind: "all",
+        result: route.result,
+        recordingsOnly: false,
+        platform:
+          current.platform && run.room?.platform !== current.platform ? null : current.platform,
+        roomId: current.roomId && run.room?.id !== current.roomId ? null : current.roomId,
+      }));
+      setTab(route.tab);
+      setDetailTab("timeline");
+      setLocatedEventId(hit.id);
+      selectedIdRef.current = run.id;
+      setSelectedId(run.id);
+      setSearchOpen(false);
+    },
+    [notify, t, focusController, confirmFocusController],
+  );
+
+  const acquireActionLock = useCallback((key: string, visual: boolean): boolean => {
+    if (actionLocks.current.has(key)) return false;
+    actionLocks.current.add(key);
+    if (visual) {
+      setBusyKeys((current) => {
+        const next = new Set(current);
+        next.add(key);
+        return next;
+      });
+    }
+    return true;
+  }, []);
+
+  const releaseActionLock = useCallback((key: string, visual: boolean) => {
+    actionLocks.current.delete(key);
+    if (visual && mountedRef.current) {
+      setBusyKeys((current) => {
+        if (!current.has(key)) return current;
+        const next = new Set(current);
+        next.delete(key);
+        return next;
+      });
+    }
+  }, []);
+
+  const isBusy = useCallback(
+    (key: string) => stale || busyKeys.has(key),
+    [busyKeys, stale],
+  );
+
+  const blockStaleAction = useCallback((): boolean => {
+    if (!staleRef.current) return false;
+    notify.warning(t("tasks.snapshotStaleAction"));
+    return true;
+  }, [notify, t]);
+
+  const requestStop = (run: RunView, source?: TaskListFocusSource) => {
+    if (blockStaleAction()) return;
+    if (viewsUnavailableRef.current) {
+      notify.warning(t("tasks.viewsUnavailableAction"));
+      return;
+    }
+    const recording = recordingForRun(run, viewsRef.current);
+    const roomId = run.room?.id;
+    if (!recording || !roomId) return;
+    const roomName = run.room?.hostName || run.room?.title || t("tasks.detailNoRoom");
+    const spec = resolveRunMediaSpec(run, recording);
+    const specText = spec ? mediaSpecLabel(spec) : "";
+    const liveMs = Math.max(
+      0,
+      (recording.taskElapsedBaseMs ?? 0) + (recording.mediaDurationMs ?? 0),
+    );
+    const lines = [
+      t("tasks.confirmStopSaveLine", {
+        duration: formatDuration(Math.max(run.durationMs, liveMs)),
+        size: formatBytes(run.bytes),
+      }),
+    ];
+    if (specText && specText !== "—") {
+      lines.push(t("tasks.confirmStopSpecLine", { spec: specText }));
+    }
+    armListConfirmFocus(run.id, source);
+    setConfirmRequest({
+      kind: "stop",
+      runId: run.id,
+      roomId,
+      recordingSessionId: recording.sessionId,
+      recordingTaskId: recordingTaskId(recording),
+      host: roomName,
+      title: run.room?.title ?? "—",
+      platform: run.room?.platform ?? "",
+      platformLabel: run.room?.platform ? platformLabel(run.room.platform) : "—",
+      roomKey: run.room?.roomKey ?? "—",
+      kindLabel: "",
+      lines,
+    });
+  };
+
+  const requestCancel = (run: RunView, task: TaskView, source?: TaskListFocusSource) => {
+    if (blockStaleAction()) return;
+    const mode = cancelModeOf(task);
+    if (!mode || !isCancelableTask(task)) {
+      notify.warning(t("tasks.confirmStale"));
+      return;
+    }
+    const roomName = run.room?.hostName || run.room?.title || t("tasks.detailNoRoom");
+    const kindLabel = taskKindLabel(t, task);
+    const lines: string[] = [];
+    const current = currentAutoPost(run);
+    const autoPost = current?.task.id === task.id ? current : null;
+    const clip = autoPost && clipOrdinal(t, task);
+    if (clip) lines.push(clip);
+    const spec = resolveRunMediaSpec(run, null);
+    const specText = spec ? mediaSpecLabel(spec) : "";
+    const specLabel = specText && specText !== "—" ? specText : "—";
+    if (mode === "queue") {
+      if (autoPost?.percent != null) lines.push(`${autoPost.percent}%`);
+      const queuedAt = validQueuedAt(task.queuedAt);
+      if (queuedAt == null) {
+        lines.push(t("tasks.confirmQueueNoTimeLine", { kind: kindLabel }));
+      } else {
+        const now = centerRef.current.generatedAt || Math.floor(Date.now() / 1000);
+        lines.push(
+          t("tasks.confirmQueueLine", {
+            kind: kindLabel,
+            wait: formatElapsed(Math.max(0, now - queuedAt)),
+          }),
+        );
+      }
+    } else {
+      const percent = autoPost ? autoPost.percent : progressOf(run);
+      lines.push(
+        percent != null
+          ? t("tasks.confirmCancelLine", {
+              percent: String(percent),
+              spec: specLabel,
+            })
+          : t("tasks.confirmCancelLineNoProgress", { spec: specLabel }),
+      );
+    }
+    armListConfirmFocus(run.id, source);
+    setConfirmRequest({
+      kind: "cancel",
+      runId: run.id,
+      taskId: task.id,
+      sessionId: task.sessionId,
+      taskKind: task.kind,
+      mode,
+      host: roomName,
+      title: run.room?.title ?? "—",
+      platform: run.room?.platform ?? "",
+      platformLabel: run.room?.platform ? platformLabel(run.room.platform) : "—",
+      roomKey: run.room?.roomKey ?? "—",
+      kindLabel,
+      lines,
+    });
+  };
+
+  const requestRetry = (task: TaskView, run?: RunView, source?: TaskListFocusSource) => {
+    if (blockStaleAction()) return;
+    const owner =
+      run ?? allRuns.find((item) => item.tasks.some((candidate) => candidate.id === task.id));
+    if (!owner || !task.sessionId || !retryableTaskAllowed(owner, task)) {
+      notify.warning(t("tasks.confirmStale"));
+      return;
+    }
+    if (hasSessionRetry(task.id, task.sessionId)) {
+      notify.warning(t("tasks.retryBusy"));
+      return;
+    }
+    const language = i18n.resolvedLanguage ?? i18n.language;
+    const roomName = owner.room?.hostName || owner.room?.title || t("tasks.detailNoRoom");
+    const kindLabel = taskKindLabel(t, task);
+    const actionLabel = t(retryActionLabelKey(task));
+    const clipLabel = clipText(t, task);
+    const failure =
+      localizedTaskText(t, language, task.message) || localizedTaskText(t, language, task.detail);
+    armListConfirmFocus(owner.id, source);
+    setConfirmRequest({
+      kind: "retry",
+      runId: owner.id,
+      taskId: task.id,
+      sessionId: task.sessionId,
+      taskKind: task.kind,
+      host: roomName,
+      title: owner.room?.title ?? "—",
+      platform: owner.room?.platform ?? "",
+      platformLabel: owner.room?.platform ? platformLabel(owner.room.platform) : "—",
+      roomKey: owner.room?.roomKey ?? "—",
+      kindLabel,
+      actionLabel,
+      clipLabel,
+      clipIndex: task.clipIndex,
+      clipCount: task.clipCount,
+      lines: failure ? [failure] : [],
+    });
+  };
+
+  const revealAfterRetry = async (
+    runId: string,
+    beforeRun: RunView,
+    isPending: () => boolean,
+  ) => {
+    if (!mountedRef.current) return;
+    const reveal = retryRevealState(filtersRef.current, beforeRun);
+    const navToken = userNavSeqRef.current;
+    const revealToken = ++revealSeqRef.current;
+    const selectedAtStart = selectedIdRef.current;
+    const tabAtStart = tabRef.current;
+    const isCurrent = () =>
+      mountedRef.current &&
+      userNavSeqRef.current === navToken &&
+      revealSeqRef.current === revealToken &&
+      selectedIdRef.current === selectedAtStart &&
+      tabRef.current === tabAtStart;
+    if (!isCurrent()) return;
+    let attempts = 0;
+    for (;;) {
+      const result = await load(undefined, "refresh");
+      if (!isCurrent()) return;
+      const freshCenter = result.ok && result.center ? result.center : centerRef.current;
+      const fresh = findRunInCenter(freshCenter, runId);
+      const decision = retryRevealDecision(fresh, isPending());
+      if (decision === "stop") return;
+      if (decision === "reveal" && fresh) {
+        const route = revealRouteForRun(fresh, freshCenter);
+        cancelTaskFocusReturn();
+        recordingsReturnRef.current = null;
+        setFilters(reveal.filters);
+        setTab(route.tab);
+        if (route.tab === "history" && route.result !== "all") {
+          setFilters((current) => ({
+            ...current,
+            result: route.result,
+            recordingsOnly: false,
+          }));
+        }
+        return;
+      }
+      attempts += 1;
+      if (attempts >= RETRY_REVEAL_MAX_ATTEMPTS) return;
+      // 烧录预检等慢启动：任务尚未登记前留在当前页，等待期间继续守护导航/任务/页签。
+      await new Promise<void>((resolve) => {
+        let timer = 0;
+        const finish = () => {
+          if (timer) window.clearTimeout(timer);
+          if (revealTimerRef.current === timer) revealTimerRef.current = null;
+          if (revealResolveRef.current === finish) revealResolveRef.current = null;
+          resolve();
+        };
+        timer = window.setTimeout(finish, RETRY_REVEAL_POLL_MS);
+        revealTimerRef.current = timer;
+        revealResolveRef.current = finish;
+      });
+      if (!isCurrent()) return;
+    }
+  };
+
+  const runConfirmAction = async () => {
+    const request = confirmRequest;
+    if (!request) return;
+    if (blockStaleAction() || (request.kind === "stop" && viewsUnavailableRef.current)) {
+      closeConfirmRequest();
+      if (request.kind === "stop" && viewsUnavailableRef.current && !staleRef.current) {
+        notify.warning(t("tasks.viewsUnavailableAction"));
+      }
+      void load(undefined, "refresh");
+      return;
+    }
+    const latestCenter = centerRef.current;
+    const runs = allLocationRuns(latestCenter);
+    const run = runs.find((item) => item.id === request.runId) ?? null;
+    const recording = run
+      ? viewsUnavailableRef.current
+        ? null
+        : recordingForRun(run, viewsRef.current)
+      : null;
+    if (!run || !validateActionRequest(request, run, recording)) {
+      closeConfirmRequest();
+      notify.warning(t("tasks.confirmStale"));
+      void load(undefined, "refresh");
+      return;
+    }
+    const key = actionLockKey(request);
+    if (request.kind === "stop") {
+      const expectedSessionId = request.recordingSessionId;
+      const roomId = run.room?.id;
+      if (
+        !expectedSessionId ||
+        !expectedSessionId.trim() ||
+        !roomId ||
+        !recording ||
+        recording.sessionId !== expectedSessionId ||
+        recording.roomId !== roomId
+      ) {
+        closeConfirmRequest();
+        notify.warning(t("tasks.confirmStale"));
+        void load(undefined, "refresh");
+        return;
+      }
+      if (!acquireActionLock(key, true)) {
+        closeConfirmRequest();
+        return;
+      }
+      closeConfirmRequest();
+      try {
+        await recordStop(roomId, request.recordingSessionId);
+        await load(undefined, "refresh");
+      } catch (err) {
+        if (!isProxyError(err)) notify.error(err);
+        void load(undefined, "refresh");
+      } finally {
+        releaseActionLock(key, true);
+      }
+      return;
+    }
+    const task = run.tasks.find((item) => item.id === request.taskId);
+    if (!task || !task.sessionId) {
+      closeConfirmRequest();
+      notify.warning(t("tasks.confirmStale"));
+      void load(undefined, "refresh");
+      return;
+    }
+    if (request.kind === "cancel") {
+      if (!acquireActionLock(key, true)) {
+        closeConfirmRequest();
+        return;
+      }
+      closeConfirmRequest();
+      try {
+        const count = await postCancel(task.sessionId, task.kind === "merge" ? undefined : task.id);
+        notify.info(t(cancelFeedbackKey(count)));
+        await load(undefined, "refresh");
+      } catch (err) {
+        notify.error(err);
+        void load(undefined, "refresh");
+      } finally {
+        releaseActionLock(key, true);
+      }
+      return;
+    }
+    // retry：提交后立刻反馈并切换到「进行中」；完成/取消/失败只通知一次且不再改写导航。
+    // 同会话重试锁在模块级，离页返回后即使旧失败任务仍在快照里也不能再次进入重试。
+    const retryKind = retryActionKindOf(task);
+    if (!retryKind) {
+      closeConfirmRequest();
+      notify.warning(t("tasks.confirmStale"));
+      void load(undefined, "refresh");
+      return;
+    }
+    const retrySessionId = task.sessionId;
+    if (!acquireSessionRetry(task.id, retrySessionId)) {
+      closeConfirmRequest();
+      notify.warning(t("tasks.retryBusy"));
+      return;
+    }
+    closeConfirmRequest();
+    const retryCommand = async () => {
+      if (retryKind === "finalize") {
+        if (!task.sessionId) return;
+        await finalizeRetry(task.sessionId);
+        return;
+      }
+      if (retryKind === "burn") {
+        if (!task.sessionId) return;
+        await sessionBurnRetry(task.sessionId);
+        return;
+      }
+      if (!task.sessionId) return;
+      await postRetry(task.sessionId, {
+        runId: request.runId,
+        taskId: task.id,
+        taskKind: task.kind,
+        clipIndex: task.clipIndex,
+        clipCount: task.clipCount,
+      });
+    };
+    startRetryAction({
+      kind: retryKind,
+      run: retryCommand,
+      notifyStarted: (kind) => notify.info(t(retryStartedNoticeKey(kind))),
+      notifySucceeded: (kind) => notify.success(t(retryDoneNoticeKey(kind))),
+      notifyCancelled: () => notify.info(t("tasks.retryCancelled")),
+      notifyFailed: (_kind, err) => notify.error(err, t("tasks.retryFailed")),
+      reveal: (isPending) => {
+        void revealAfterRetry(request.runId, run, isPending);
+      },
+      refresh: () => {
+        void load(undefined, "event");
+      },
+      release: () => releaseSessionRetry(task.id, retrySessionId),
+      isMounted: () => mountedRef.current,
+      navigationToken: () => userNavSeqRef.current,
+    });
   };
 
   const copyDiagnostics = async (run: RunView) => {
-    const recording = recordingForRun(run, views);
+    const recording = viewsUnavailableRef.current ? null : recordingForRun(run, views);
     const reportId = reportIdForRun(run, recording);
     const report = reportId ? reportsById[reportId] : undefined;
     const reportLines = formatRecordingReport(report, taskMessageTranslator(t), {
@@ -2167,416 +1739,376 @@ export default function TasksPage({
     }
   };
 
-  const incidentRun = (incident: Incident): RunView | undefined =>
-    incident.taskId
-      ? allRuns.find((run) => run.tasks.some((task) => task.id === incident.taskId))
-      : incident.roomId
-        ? allRuns.find((run) => run.room?.id === incident.roomId)
-        : undefined;
+  const incidentTitle = useCallback(
+    (incident: Incident, run: RunView | undefined, room?: RunRoom | null) =>
+      incidentTitleText(
+        incident,
+        run,
+        room,
+        (key, params) => (params ? t(key, params) : t(key)),
+        platformLabel,
+      ),
+    [platformLabel, t],
+  );
 
-  const showRunning = filter === "all" || filter === "running";
-  const showQueued = filter === "all" || filter === "queued";
-  const showIncidents = filter === "all" || filter === "incidents";
-  const showAutoMerge = filter === "all" || filter === "incidents";
-  const showHistory = filter === "all";
+  const incidentDetail = useCallback(
+    (incident: Incident) => {
+      const language = i18n.resolvedLanguage ?? i18n.language;
+      return incidentDetailText(
+        incident,
+        (key, params) => (params ? t(key, params) : t(key)),
+        (detail) => localizedTaskText(t, language, detail),
+      );
+    },
+    [i18n.language, i18n.resolvedLanguage, t],
+  );
+
+  const ready = loaded && !loadFailed && !unsupported;
+  const summary = summaryCounts(center, autoMergeUnavailable ? 0 : allAutoMergeTodos.length);
+  const metrics = platformMetricSummary(center);
+  const roomMetrics = platformRoomMetricSummary(center);
+  const accountMetric = accountMetricDisplay(metrics);
+  const accountTone = accountMetric.tone;
+  const pendingTone =
+    autoMergeUnavailable || summary.pending > 0 ? "warn" : "ok";
+  const pendingValue = autoMergeUnavailable
+    ? incompletePendingLabel(summary.pending)
+    : String(summary.pending);
+  // 待确认提示只使用互斥房态口径（不含暂停），避免旧快照 unconfirmedRoomIds 把暂停重复计入。
+  const pendingRooms = roomMetrics.unknown;
+  const liveHintBase =
+    pendingRooms > 0
+      ? `${t("tasks.kpiLiveHint")} ${t("tasks.kpiUnconfirmedUnit", {
+          n: pendingRooms,
+        })}`
+      : t("tasks.kpiLiveHint");
+  const liveHint =
+    roomMetrics.paused > 0
+      ? `${liveHintBase} ${t("tasks.kpiPausedUnit", { n: roomMetrics.paused })}`
+      : liveHintBase;
+  const partialNotices: string[] = [];
+  if (ready && stale) {
+    partialNotices.push(
+      t("tasks.partialSnapshotStale", {
+        time: center.generatedAt ? formatTime(center.generatedAt) : "—",
+      }),
+    );
+  }
+  if (ready && viewsUnavailable) partialNotices.push(t("tasks.partialViewsUnavailable"));
+  if (ready && autoMergeUnavailable) {
+    partialNotices.push(t("tasks.partialAutoMergeUnavailable"));
+  }
+  const kpiItems = [
+    {
+      key: "accounts",
+      icon: <UserCheck size={14} strokeWidth={1.7} aria-hidden="true" />,
+      label: t("tasks.kpiAccounts"),
+      value: accountMetric.value,
+      unit:
+        metrics.authUnknown > 0 ? t("tasks.kpiUnknownUnit", { n: metrics.authUnknown }) : null,
+      iconTone: accountTone === "ok" ? "ok" : accountTone === "warn" ? "warn" : "neutral",
+      valueTone: accountTone === "ok" ? "ok" : accountTone === "warn" ? "warn" : undefined,
+      hint:
+        metrics.authUnknown > 0
+          ? t("tasks.kpiAccountsUnknownHint")
+          : t("tasks.kpiAccountsHint"),
+    },
+    {
+      key: "rooms",
+      icon: <Monitor size={14} strokeWidth={1.7} aria-hidden="true" />,
+      label: t("tasks.summaryRooms"),
+      value: String(summary.rooms),
+      unit: null,
+      iconTone: "neutral",
+      valueTone: undefined,
+      hint: t("tasks.kpiRoomsHint"),
+    },
+    {
+      key: "live",
+      icon: <Radio size={14} strokeWidth={1.7} aria-hidden="true" />,
+      label: t("tasks.summaryLive"),
+      value: String(summary.live),
+      unit: null,
+      iconTone: "live",
+      valueTone: undefined,
+      hint: liveHint,
+    },
+    {
+      key: "recording",
+      icon: <Video size={14} strokeWidth={1.7} aria-hidden="true" />,
+      label: t("tasks.summaryRecording"),
+      value: String(summary.recording),
+      unit: null,
+      iconTone: "rec",
+      valueTone: undefined,
+      hint: t("tasks.kpiRecordingHint"),
+    },
+    {
+      key: "pending",
+      icon: <ListTodo size={14} strokeWidth={1.7} aria-hidden="true" />,
+      label: t("tasks.kpiPending"),
+      value: pendingValue,
+      unit: autoMergeUnavailable && summary.pending === 0 ? null : t("tasks.unitItems"),
+      iconTone: pendingTone,
+      valueTone: pendingTone === "warn" ? "warn" : "ok",
+      hint: autoMergeUnavailable
+        ? t("tasks.kpiPendingUnavailableHint")
+        : t("tasks.kpiPendingHint"),
+    },
+  ];
+  const snapshotText =
+    ready && center.generatedAt
+      ? stale
+        ? t("tasks.snapshotStale", { time: formatTime(center.generatedAt) })
+        : t("tasks.snapshotUpdated", { time: formatTime(center.generatedAt) })
+      : "—";
+  const diskText =
+    center.system.diskFreeBytes != null ? formatBytes(center.system.diskFreeBytes) : "—";
+  const detailBusy = runDetailBusy(selected, busyKeys, stale);
 
   return (
-    <PageShell>
-      <PageToolbar className="pt-4">
-        <PageChip active={filter === "all"} onClick={() => setFilter("all")}>
-          {t("tasks.filterAll")}
-          <span className="tnum ml-1.5 text-caption opacity-60">{runCount + historyRuns.length + orphanIncidentCount + autoMergeTodos.length}</span>
-        </PageChip>
-        <PageChip active={filter === "running"} onClick={() => setFilter("running")}>
-          {t("tasks.filterRunning")}
-          <span className="tnum ml-1.5 text-caption opacity-60">{activeRuns.length}</span>
-        </PageChip>
-        <PageChip active={filter === "queued"} onClick={() => setFilter("queued")}>
-          {t("tasks.filterQueued")}
-          <span className="tnum ml-1.5 text-caption opacity-60">{queuedCount}</span>
-        </PageChip>
-        <PageChip active={filter === "incidents"} onClick={() => setFilter("incidents")}>
-          {t("tasks.filterIncidents")}
-          <span className="tnum ml-1.5 text-caption opacity-60">{incidents.length + autoMergeTodos.length}</span>
-        </PageChip>
-        {platformFilter ? (
-          <PageChip active onClick={() => setPlatformFilter(null)}>
-            {platformName(t, platformFilter)}
-            <span className="ml-1.5 opacity-60">×</span>
-          </PageChip>
-        ) : null}
-        {roomFilter ? (
-          <PageChip active onClick={() => setRoomFilter(null)}>
-            {t("tasks.filterRoom")}
-            <span className="ml-1.5 opacity-60">×</span>
-          </PageChip>
-        ) : null}
-        <div className="ml-auto flex shrink-0 items-center gap-2">
-          <Button size="sm" variant="secondary" onClick={() => setSearchOpen(true)}>
-            {t("tasks.eventSearch")}
-          </Button>
-          <Button size="sm" variant="secondary" onClick={() => void refresh()}>
-            {t("tasks.refresh")}
-          </Button>
-        </div>
-      </PageToolbar>
+    <PageShell className="tasks-page">
+      <div className="tasks-main">
+        <h1 className="sr-only">{t("tasks.title")}</h1>
 
-      <PageBody className="pb-8">
-        {!loaded ? (
-          // 首帧 center 还是 EMPTY_CENTER；先别拿它渲染统计和平台卡，
-          // 否则会在真实数据到达前闪一下全 0 的仪表盘，再切到空态。
-          <div className="flex flex-1 items-center justify-center" aria-live="polite">
-            <span className="sr-only">{t("tasks.loading")}</span>
-          </div>
+        {ready ? (
+          <>
+            {partialNotices.length > 0 ? (
+              <div className="tasks-inline-notice" role="status">
+                <span className="tasks-inline-notice-text">{partialNotices.join(" ")}</span>
+                <Button size="sm" variant="secondary" onClick={() => void refresh()}>
+                  {t("common.retry")}
+                </Button>
+              </div>
+            ) : null}
+            <div className="tasks-topline">
+              <section className="tasks-kpi" aria-label={t("tasks.summaryLabel")}>
+                {kpiItems.map((item) => (
+                  <div key={item.key} className="tasks-kpi-item" title={item.hint}>
+                    <span
+                      className="tasks-kpi-icon"
+                      data-tone={item.iconTone}
+                      aria-hidden="true"
+                    >
+                      {item.icon}
+                    </span>
+                    <span className="tasks-kpi-label">{item.label}</span>
+                    <span className="tasks-kpi-value" data-tone={item.valueTone}>
+                      {item.value}
+                      {item.unit ? <small>{item.unit}</small> : null}
+                    </span>
+                    <span className="sr-only">{item.hint}</span>
+                  </div>
+                ))}
+              </section>
+              <div className="tasks-top-actions">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => {
+                    cancelTaskFocusReturn();
+                    setSearchOpen(true);
+                  }}
+                >
+                  {t("tasks.eventSearch")}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => void refresh()}
+                >
+                  {t("tasks.refresh")}
+                </Button>
+              </div>
+            </div>
+
+            <div className="tasks-platform">
+              <PlatformOverview
+                center={center}
+                views={views}
+                viewsUnavailable={viewsUnavailable}
+                stale={stale}
+                platformFilter={filters.platform}
+                onFilter={selectPlatformFilter}
+                onShowRecordings={showPlatformRecordings}
+                onOpenRun={openRunFromPlatform}
+                onOpenAccount={(platform) => openSettingsFromTasks("account", platform)}
+                onOpenRoom={(roomId) => onOpenRoom?.(roomId)}
+                onDetailOpen={cancelTaskFocusReturn}
+              />
+            </div>
+
+            <TaskList
+              center={center}
+              views={currentViews}
+              autoMergeTodos={autoMergeUnavailable ? [] : allAutoMergeTodos}
+              autoMergeUnavailable={autoMergeUnavailable}
+              tab={tab}
+              onTabChange={changeTab}
+              filters={filters}
+              onFiltersChange={changeFilters}
+              onClearFilters={clearFilters}
+              onExitRecordingsOnly={exitRecordingsOnly}
+              onRetryLoad={() => void refresh()}
+              sorts={sorts}
+              onSortChange={handleSortChange}
+              selectedId={selectedId}
+              onOpenRun={openRun}
+              onStopRecording={requestStop}
+              onCancelTask={requestCancel}
+              onRetryTask={requestRetry}
+              onOpenSettings={openSettingsFromTasks}
+              onOpenRoom={(roomId) => onOpenRoom?.(roomId)}
+              onOpenRoomFiles={
+                onOpenRoomFiles ? (roomId) => onOpenRoomFiles(roomId) : undefined
+              }
+              onOpenMonitor={onOpenMonitor}
+              onShowRecentFailures={showRecentFailures}
+              refreshAutoMerge={refreshAutoMerge}
+              isBusy={isBusy}
+              incidentTitle={incidentTitle}
+              incidentDetail={incidentDetail}
+              historyLimit={historyLimit}
+              historyMax={HISTORY_MAX}
+              historyRowHeight={HISTORY_ROW}
+              historyViewport={HISTORY_VIEWPORT}
+              historyOverscan={HISTORY_OVERSCAN}
+              loadingMore={loadingMore}
+              onLoadMore={() => void loadMore()}
+            />
+          </>
+        ) : unsupported ? (
+          <PageEmpty
+            className="tasks-load-error"
+            title={t("tasks.desktopOnlyTitle")}
+            description={t("tasks.desktopOnlyBody")}
+            icon={<EmptyArt kind="tasks" />}
+          />
         ) : loadFailed ? (
           <PageEmpty
-            className="flex-1"
+            className="tasks-load-error"
             title={t("tasks.loadFailedTitle")}
             description={t("tasks.loadFailedBody")}
             icon={<EmptyArt kind="tasks" />}
             action={
-              <Button size="sm" variant="secondary" onClick={() => void load()}>
+              <Button size="sm" variant="secondary" onClick={() => void load(undefined, "refresh")}>
                 {t("common.retry")}
               </Button>
             }
           />
-        ) : center.summary.rooms === 0 &&
-          allRuns.length === 0 &&
-          center.incidents.length === 0 &&
-          autoMergeTodos.length === 0 ? (
-          <PageEmpty
-            className="flex-1"
-            title={t("tasks.emptyTitle")}
-            description={t("tasks.emptyBody")}
-            icon={<EmptyArt kind="tasks" />}
-            action={
-              onOpenMonitor ? (
-                <Button size="sm" variant="secondary" onClick={onOpenMonitor}>
-                  {t("tasks.emptyAction")}
-                </Button>
-              ) : undefined
-            }
-          />
         ) : (
-          <>
-            <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
-              {[
-                { label: t("tasks.summaryRooms"), value: shownSummary.rooms, tone: "text-ink" },
-                { label: t("tasks.summaryLive"), value: shownSummary.live, tone: "text-live" },
-                { label: t("tasks.summaryRecording"), value: shownSummary.recording, tone: "text-rec" },
-                { label: t("tasks.summaryQueued"), value: shownSummary.queued, tone: "text-warn" },
-                { label: t("tasks.summaryFailed"), value: shownSummary.failed, tone: shownSummary.failed > 0 ? "text-rec" : "text-ink" },
-              ].map((item) => (
-                <div key={item.label} className="rounded-panel border border-line bg-surface px-3 py-2.5">
-                  <div className="text-meta text-faint">{item.label}</div>
-                  <div className={cx("mt-0.5 text-metric font-semibold leading-6 tabular-nums", item.tone)}>{item.value}</div>
-                </div>
-              ))}
-            </div>
-
-            <section className="mt-4">
-              <div className="mb-2 flex items-baseline gap-2">
-                <h2 className="text-caption font-semibold uppercase tracking-[0.12em] text-faint">{t("tasks.platformTitle")}</h2>
-                <span className="text-meta text-faint">{t("tasks.platformHint")}</span>
-              </div>
-              <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
-                {center.platforms.map((health) => (
-                  <PlatformCard
-                    key={health.platform}
-                    health={health}
-                    active={platformFilter === health.platform}
-                    onSelect={() => setPlatformFilter((current) => (current === health.platform ? null : health.platform))}
-                  />
-                ))}
-              </div>
-              <div className="mt-2 flex min-w-0 items-center gap-3 rounded-panel border border-line bg-surface px-3.5 py-2 text-meta text-muted">
-                <span className="shrink-0 font-mono uppercase tracking-[0.12em] text-faint">{t("tasks.systemTitle")}</span>
-                <span className="inline-flex shrink-0 items-center gap-1.5">
-                  <span className={cx("h-1.5 w-1.5 rounded-full", center.system.ffmpegOk ? "bg-live" : "bg-rec")} />
-                  {center.system.ffmpegOk ? t("tasks.systemFfmpegOk") : t("tasks.systemFfmpegMissing")}
-                </span>
-                <span className="shrink-0 text-faint">·</span>
-                <span className={cx("shrink-0", center.system.diskLow && "text-warn")}>
-                  {t("tasks.systemDisk")}{" "}
-                  {center.system.diskFreeBytes != null ? formatBytes(center.system.diskFreeBytes) : "—"}
-                </span>
-                {center.system.mediaRoot ? (
-                  <span className="min-w-0 flex-1 truncate text-right text-meta text-faint" title={center.system.mediaRoot}>
-                    {center.system.mediaRoot}
-                  </span>
-                ) : null}
-              </div>
-            </section>
-
-            {showAutoMerge && autoMergeTodos.length > 0 ? (
-              <AutoMergeTodos items={autoMergeTodos} onRefresh={refreshAutoMerge} />
-            ) : null}
-
-            {showIncidents && incidents.length > 0 ? (
-              <section className="mt-5">
-                <div className="mb-2 flex items-baseline gap-2">
-                  <h2 className="text-body font-semibold text-ink">{t("tasks.incidentsTitle")}</h2>
-                  <span className="text-caption tabular-nums text-faint">{incidents.length}</span>
-                  <span className="ml-auto text-meta text-faint">{t("tasks.incidentsHint")}</span>
-                </div>
-                <div className="overflow-hidden rounded-panel border border-line bg-surface">
-                  {incidents.map((incident) => (
-                    <IncidentRow
-                      key={incident.id}
-                      incident={incident}
-                      run={incidentRun(incident)}
-                      busy={busyId != null}
-                      onRetry={(task) => void retry(task)}
-                      onOpenSettings={(page) => onOpenSettings?.(page)}
-                      onOpenRun={(run) => setSelectedId(run.id)}
-                      onOpenRoom={(roomId) => onOpenRoom?.(roomId)}
-                    />
-                  ))}
-                </div>
-              </section>
-            ) : null}
-
-            {showIncidents &&
-            filter === "incidents" &&
-            incidents.length === 0 &&
-            autoMergeTodos.length === 0 ? (
-              <section className="mt-5">
-                <div className="mb-2 flex items-baseline gap-2">
-                  <h2 className="text-body font-semibold text-ink">{t("tasks.incidentsTitle")}</h2>
-                  <span className="text-caption tabular-nums text-faint">0</span>
-                </div>
-                <div className="rounded-panel border border-line bg-surface">
-                  <InlineEmpty
-                    icon="search"
-                    title={t("tasks.emptyIncidents")}
-                    description={t("tasks.emptyIncidentsHint")}
-                  />
-                </div>
-              </section>
-            ) : null}
-
-            {showRunning ? (
-              <section className="mt-5">
-                <div className="mb-2 flex items-baseline gap-2">
-                  <h2 className="text-body font-semibold text-ink">{t("tasks.running")}</h2>
-                  <span className="text-caption tabular-nums text-faint">{activeRuns.length}</span>
-                </div>
-                {activeRuns.length === 0 ? (
-                  <div className="rounded-panel border border-line bg-surface">
-                    <InlineEmpty
-                      icon="tasks"
-                      title={t("tasks.emptyRunning")}
-                      description={t("tasks.emptyRunningHint")}
-                    />
-                  </div>
-                ) : (
-                  <div className="space-y-2">
-                    {activeRuns.map((run) => {
-                      const runRecording = recordingForRun(run, views);
-                      const runReportId = reportIdForRun(run, runRecording);
-                      return (
-                        <RunCard
-                          key={run.id}
-                          run={run}
-                          view={run.room ? views[run.room.id] : undefined}
-                          recording={runRecording}
-                          report={runReportId ? reportsById[runReportId] : undefined}
-                          now={center.generatedAt || Math.floor(Date.now() / 1000)}
-                          busy={busyId != null}
-                          onCancel={(task) => void cancel(task)}
-                          onStopRecording={() => void stopRecording(run)}
-                          onOpen={() => setSelectedId(run.id)}
-                        />
-                      );
-                    })}
-                  </div>
-                )}
-              </section>
-            ) : null}
-
-            {showQueued && (queuedRuns.length > 0 || filter === "queued") ? (
-              <section className="mt-5">
-                <div className="mb-2 flex items-baseline gap-2">
-                  <h2 className="text-body font-semibold text-ink">{t("tasks.queuedTitle")}</h2>
-                  <span className="text-caption tabular-nums text-faint">{queuedCount}</span>
-                </div>
-                {queuedRuns.length === 0 ? (
-                  <div className="rounded-panel border border-line bg-surface">
-                    <InlineEmpty icon={null} title={t("tasks.emptyQueued")} className="py-4" />
-                  </div>
-                ) : (
-                  <div className="overflow-hidden rounded-panel border border-line bg-surface">
-                    {queuedRuns.map((run) => (
-                      <QueuedRow
-                        key={run.id}
-                        run={run}
-                        now={center.generatedAt || Math.floor(Date.now() / 1000)}
-                        busy={busyId != null}
-                        onCancel={(task) => void cancel(task)}
-                        onOpen={() => setSelectedId(run.id)}
-                      />
-                    ))}
-                  </div>
-                )}
-              </section>
-            ) : null}
-
-            {showHistory ? (
-              <section className="mt-5">
-                <div className="mb-2 flex items-baseline gap-2">
-                  <h2 className="text-body font-semibold text-ink">{t("tasks.history")}</h2>
-                  <span className="text-caption tabular-nums text-faint">{historyRuns.length}</span>
-                </div>
-                {!loaded ? (
-                  <div className="rounded-panel border border-line bg-surface px-5 py-8 text-center text-body text-faint">
-                    {t("tasks.loading")}
-                  </div>
-                ) : historyRuns.length === 0 ? (
-                  <div className="rounded-panel border border-line bg-surface">
-                    <InlineEmpty
-                      icon="tasks"
-                      title={t("tasks.emptyHistory")}
-                      description={t("tasks.emptyHistoryHint")}
-                    />
-                  </div>
-                ) : (
-                  <div className="overflow-hidden rounded-panel border border-line bg-surface">
-                    <div
-                      ref={historyScrollRef}
-                      onScroll={(event) => setHistoryScrollTop(event.currentTarget.scrollTop)}
-                      className="max-h-[420px] overflow-auto"
-                    >
-                    <table className="w-full table-fixed border-collapse">
-                      <thead className="sticky top-0 z-10 bg-surface">
-                        <tr className="border-b border-line text-left text-meta text-faint">
-                          <th className="w-[26%] px-4 py-2 font-medium">{t("tasks.colRoom")}</th>
-                          <th className="w-[20%] px-2 py-2 font-medium">{t("monitor.colQuality")}</th>
-                          <th className="w-[10%] px-2 py-2 font-medium">{t("tasks.colDuration")}</th>
-                          <th className="w-[9%] px-2 py-2 font-medium">{t("tasks.colBytes")}</th>
-                          <th className="w-[18%] px-2 py-2 font-medium">{t("tasks.colEnded")}</th>
-                          <th className="w-[17%] px-4 py-2 text-right font-medium">{t("tasks.colState")}</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {historyStart > 0 ? (
-                          <tr aria-hidden="true">
-                            <td colSpan={6} style={{ height: historyStart * HISTORY_ROW, padding: 0, border: 0 }} />
-                          </tr>
-                        ) : null}
-                        {visibleHistory.map((run) => {
-                          const runSpec = resolveRunMediaSpec(run, null);
-                          return (
-                          <tr
-                            key={run.id}
-                            tabIndex={0}
-                            onClick={() => setSelectedId(run.id)}
-                            onKeyDown={(event) => {
-                              if (
-                                (event.key !== "Enter" && event.key !== " ") ||
-                                event.target !== event.currentTarget
-                              )
-                                return;
-                              event.preventDefault();
-                              setSelectedId(run.id);
-                            }}
-                            className="h-14 cursor-pointer border-b border-line hover:bg-raised/50 focus-visible:bg-raised/60 focus-visible:outline-none"
-                          >
-                            <td className="min-w-0 px-4 py-1.5">
-                              <div className="flex min-w-0 items-center gap-2">
-                                <span className="shrink-0 text-meta text-faint">{platformName(t, run.room?.platform)}</span>
-                                <span className="min-w-0 flex-1 truncate text-caption text-ink">
-                                  {run.room?.hostName || run.room?.title || t("tasks.detailNoRoom")}
-                                </span>
-                                <MergeKindBadge run={run} />
-                              </div>
-                              <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-meta text-faint">
-                                <span className="min-w-0 flex-1 truncate">{run.room?.title ?? "—"}</span>
-                              </div>
-                            </td>
-                            <td className="px-2 py-1.5"><TaskSpec spec={runSpec} compact /></td>
-                            <td className="truncate px-2 py-1.5 text-meta tabular-nums text-muted">{formatDuration(run.durationMs)}</td>
-                            <td className="truncate px-2 py-1.5 text-meta tabular-nums text-muted">{formatBytes(run.bytes)}</td>
-                            <td className="truncate px-2 py-1.5 text-meta tabular-nums text-faint">{formatTime(run.endedAt)}</td>
-                            <td className="px-4 py-1.5 text-right">
-                              <div className="flex items-center justify-end gap-1.5">
-                                <StatusLabel status={taskStatus(t, run.state)} />
-                                <button
-                                  type="button"
-                                  aria-label={`${t("tasks.detailOpen")} ${run.room?.hostName || run.room?.title || run.id}`}
-                                  onClick={(event) => {
-                                    event.stopPropagation();
-                                    setSelectedId(run.id);
-                                  }}
-                                  className="focus-ring flex h-6 w-6 shrink-0 items-center justify-center rounded-ctl text-strong leading-none text-faint transition-colors hover:bg-raised hover:text-ink"
-                                >
-                                  <span aria-hidden="true">›</span>
-                                </button>
-                              </div>
-                            </td>
-                          </tr>
-                          );
-                        })}
-                        {historyEnd < historyRuns.length ? (
-                          <tr aria-hidden="true">
-                            <td colSpan={6} style={{ height: (historyRuns.length - historyEnd) * HISTORY_ROW, padding: 0, border: 0 }} />
-                          </tr>
-                        ) : null}
-                      </tbody>
-                    </table>
-                    </div>
-                  </div>
-                )}
-                {loaded && center.historyHasMore ? (
-                  <div className="mt-3 flex justify-center">
-                    {historyLimit < HISTORY_MAX ? (
-                      <Button size="sm" variant="secondary" disabled={loadingMore} onClick={() => void loadMore()}>
-                        {loadingMore ? t("tasks.loadingMore") : t("tasks.loadMore")}
-                      </Button>
-                    ) : (
-                      <span className="text-meta text-faint">{t("tasks.historyMax", { n: HISTORY_MAX })}</span>
-                    )}
-                  </div>
-                ) : null}
-              </section>
-            ) : null}
-          </>
+          <div className="tasks-loading" role="status" aria-live="polite">
+            {t("tasks.loading")}
+          </div>
         )}
-      </PageBody>
+      </div>
 
-      <EventSearchDialog
+      <footer className="tasks-statusbar" aria-label={t("tasks.systemStatusLabel")}>
+        {ready ? (
+          <div className="tasks-statusbar-left">
+            <span
+              className={cx("tasks-status-item", center.system.ffmpegOk ? "is-ok" : "is-bad")}
+              title={
+                center.system.ffmpegOk
+                  ? t("tasks.systemFfmpegOk")
+                  : t("tasks.incidentFfmpegMissing")
+              }
+            >
+              {center.system.ffmpegOk
+                ? t("tasks.systemFfmpegOk")
+                : t("tasks.systemFfmpegMissing")}
+            </span>
+            <span className="tasks-status-divider" aria-hidden="true" />
+            <span
+              className={cx("tasks-status-item", center.system.diskLow && "is-warn")}
+              title={
+                center.system.diskLow
+                  ? t("tasks.incidentDiskLowDetail")
+                  : t("tasks.systemDisk")
+              }
+            >
+              {t("tasks.systemDisk")} {diskText}
+              {center.system.diskLow ? ` ${t("tasks.incidentDiskLow")}` : ""}
+            </span>
+            <span className="tasks-status-divider" aria-hidden="true" />
+            <span
+              className="tasks-status-item tasks-status-path"
+              title={center.system.mediaRoot || undefined}
+            >
+              {t("tasks.mediaDir")} {center.system.mediaRoot || "—"}
+            </span>
+          </div>
+        ) : (
+          <span className="tasks-status-item">
+            {unsupported
+              ? t("tasks.desktopOnlyTitle")
+              : loadFailed
+                ? t("tasks.loadFailedTitle")
+                : snapshotText}
+          </span>
+        )}
+        <span className="tasks-status-snapshot">{snapshotText}</span>
+      </footer>
+
+      <TaskEventSearchDialog
         open={searchOpen}
         onOpenChange={setSearchOpen}
-        initialPlatform={platformFilter}
-        onOpenFiles={onOpenRoomFiles}
+        initialPlatform={filters.platform}
+        platformIds={platformIds}
+        onLocate={locateHit}
+        onOpenFiles={onOpenRoomFiles ? (roomId) => onOpenRoomFiles(roomId) : undefined}
       />
 
-      {selected ? (() => {
-        const selectedRecording = recordingForRun(selected, views);
-        const selectedReportId = reportIdForRun(selected, selectedRecording);
-        return (
-          <DetailDrawer
-            run={selected}
-            recording={selectedRecording}
-            report={selectedReportId ? reportsById[selectedReportId] : undefined}
-            events={detailEvents}
-            eventsHasMore={detailEventsHasMore}
-            eventsLoading={detailEventsLoading}
-            eventsLoadingMore={detailEventsLoadingMore}
-            eventsError={detailEventsError}
-            onLoadEarlier={loadEarlierDetailEvents}
-            busy={busyId != null}
-            canOpenFiles={!!selected.room && !!onOpenRoomFiles}
-            onClose={() => setSelectedId(null)}
-            onCancel={(task) => void cancel(task)}
-            onRetry={(task) => void retry(task)}
-            onStopRecording={() => void stopRecording(selected)}
-            onOpenFiles={() => {
-              if (selected.room && onOpenRoomFiles) onOpenRoomFiles(selected.room.id);
-            }}
-            onCopy={() => void copyDiagnostics(selected)}
-          />
-        );
-      })() : null}
+      <TaskActionConfirmDialog
+        request={confirmRequest}
+        restoreFocus={!confirmFocusOwnedRef.current}
+        onConfirm={() => void runConfirmAction()}
+        onCancel={() => closeConfirmRequest()}
+      />
+
+      {selected
+        ? (() => {
+            const selectedRecording = recordingForRun(selected, currentViews);
+            const selectedReportId = reportIdForRun(selected, selectedRecording);
+            return (
+              <TaskDetailDrawer
+                key={selected.id}
+                run={selected}
+                recording={selectedRecording}
+                report={selectedReportId ? reportsById[selectedReportId] : undefined}
+                events={detailEvents}
+                eventsHasMore={detailEventsHasMore}
+                eventsLoading={detailEventsLoading}
+                eventsLoadingMore={detailEventsLoadingMore}
+                eventsError={detailEventsError}
+                onLoadEarlier={loadEarlierDetailEvents}
+                eventsOlderPinned={detailHistoryPinned}
+                eventsLoadingLatest={detailLatestLoading}
+                eventsLatestError={detailLatestError}
+                eventsLatestRevision={detailLatestRevision}
+                onLoadLatest={loadLatestDetailEvents}
+                busy={detailBusy}
+                busyKeys={busyKeys}
+                stale={stale}
+                canOpenFiles={!!selected.room && !!onOpenRoomFiles}
+                onClose={closeRunDrawer}
+                onCancel={(task, trigger) =>
+                  requestCancel(selected, task, { trigger, drawer: true })
+                }
+                onRetry={(task, trigger) =>
+                  requestRetry(task, selected, { trigger, drawer: true })
+                }
+                onStopRecording={(trigger) => requestStop(selected, { trigger, drawer: true })}
+                onOpenFiles={() => {
+                  if (selected.room && onOpenRoomFiles) onOpenRoomFiles(selected.room.id);
+                }}
+                onCopy={() => void copyDiagnostics(selected)}
+                initialTab={detailTab}
+                initialEventId={locatedEventId}
+              />
+            );
+          })()
+        : null}
     </PageShell>
   );
 }

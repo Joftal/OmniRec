@@ -45,6 +45,8 @@ export function useRecordingReports(
   activeKeyRef.current = normalizedKey;
   const expandChangedIdsRef = useRef(options?.expandChangedIds);
   expandChangedIdsRef.current = options?.expandChangedIds;
+  const anyEventRef = useRef(anyEvent);
+  anyEventRef.current = anyEvent;
   const idTokensRef = useRef(new Map<string, number>());
   const tokenSeqRef = useRef(0);
   const mountedRef = useRef(true);
@@ -99,19 +101,23 @@ export function useRecordingReports(
     load(ids, normalizedKey);
   }, [enabled, ids, normalizedKey, load]);
 
+  const hasIds = ids.length > 0;
+  // 事件订阅只随“是否启用/是否有关注项”切换，不随所选 Run 的 ID 变化反复重建。
   useEffect(() => {
-    if (!enabled || ids.length === 0 || !isTauri()) return;
+    if (!enabled || !hasIds || !isTauri()) return;
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void listen<string>(EVENT_RECORDING_REPORT_CHANGED, (event) => {
       if (disposed) return;
+      const currentIds = activeIdsRef.current;
+      if (currentIds.length === 0) return;
       const changedId = typeof event.payload === "string" ? event.payload.trim() : "";
       const expanded = expandChangedIdsRef.current?.(changedId) ?? [changedId];
-      const targets = ids.filter((id) => expanded.includes(id));
+      const targets = currentIds.filter((id) => expanded.includes(id));
       if (targets.length > 0) {
-        load(targets, normalizedKey);
-      } else if (anyEvent) {
-        load(ids, normalizedKey);
+        load(targets, activeKeyRef.current);
+      } else if (anyEventRef.current) {
+        load(currentIds, activeKeyRef.current);
       }
     })
       .then((off) => {
@@ -123,7 +129,7 @@ export function useRecordingReports(
       disposed = true;
       unlisten?.();
     };
-  }, [enabled, ids, normalizedKey, anyEvent, load]);
+  }, [enabled, hasIds, load]);
 
   return reports;
 }

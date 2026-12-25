@@ -329,7 +329,8 @@ impl Recorder {
             .starting
             .lock()
             .expect("开录标记被污染")
-            .contains(&room.id);
+            .attempts
+            .contains_key(&room.id);
         if starting {
             self.cancel_start(&room.id);
         }
@@ -869,7 +870,8 @@ impl Recorder {
             .starting
             .lock()
             .expect("开录标记被污染")
-            .contains(room_id);
+            .attempts
+            .contains_key(room_id);
         if starting {
             self.cancel_start(room_id);
         }
@@ -1154,7 +1156,8 @@ impl Recorder {
             .starting
             .lock()
             .expect("开录标记被污染")
-            .contains(room_id)
+            .attempts
+            .contains_key(room_id)
         {
             return;
         }
@@ -1335,7 +1338,8 @@ impl Recorder {
                 .starting
                 .lock()
                 .expect("开录标记被污染")
-                .contains(room_id)
+                .attempts
+                .contains_key(room_id)
         {
             return;
         }

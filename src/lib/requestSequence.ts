@@ -17,3 +17,13 @@ export function invalidateRequestSeq(holder: RequestSeqHolder): number {
 export function isLatestRequestSeq(holder: RequestSeqHolder, seq: number): boolean {
   return seq === holder.current;
 }
+
+/** 请求既要仍为最新导航，也要用户点击后仍停留在发起时页签，防止慢回包抢回页面。 */
+export function isOriginRequestCurrent(
+  holder: RequestSeqHolder,
+  seq: number,
+  originTab: string,
+  currentTab: string,
+): boolean {
+  return isLatestRequestSeq(holder, seq) && originTab === currentTab;
+}

@@ -515,6 +515,10 @@ test("304 task report expansion and diagnostics copy cover clips, target/line/co
 test("304 MonitorPage and TasksPage reuse shared report/spec components and keep locale copy clean", () => {
   const monitor = read("../src/features/monitor/MonitorPage.tsx");
   const tasks = read("../src/features/tasks/TasksPage.tsx");
+  const rows = read("../src/features/tasks/TaskListRows.tsx");
+  const presentation = read("../src/features/tasks/TaskPresentation.tsx");
+  const detail = read("../src/features/tasks/TaskDetailDrawer.tsx");
+  const mergeTodos = read("../src/features/tasks/AutoMergeTodos.tsx");
 
   assert.match(monitor, /useRecordingReports\(/);
   assert.match(monitor, /<RecordingReportNotice/);
@@ -526,14 +530,20 @@ test("304 MonitorPage and TasksPage reuse shared report/spec components and keep
   assert.doesNotMatch(monitor, /recording\?\.quality \|\| room\.lastSessionQuality/);
   assert.doesNotMatch(monitor, /activeTargetQuality !== actualQuality/);
 
+  // 页面继续复用录制报告与规格组件；报告在详情、待办与规格展示中各有真实入口。
   assert.match(tasks, /useRecordingReports\(/);
-  assert.match(tasks, /<RecordingReportNotice/);
-  assert.doesNotMatch(tasks, /SingleRecordingReport/);
+  assert.doesNotMatch([tasks, rows, presentation, detail].join("\n"), /SingleRecordingReport/);
+  assert.match(mergeTodos, /<RecordingReportNotice/);
+  assert.match(detail, /function TaskReportNotice\(/);
+  assert.match(detail, /<TaskReportNotice report=\{report\}/);
+  assert.match(detail, /formatRecordingReport\(/);
   assert.match(tasks, /mediaSpecLabel\(/);
   assert.match(tasks, /resolveRunMediaSpec\(/);
-  assert.match(tasks, /resolveClipMediaSpec\(/);
+  assert.match(detail, /resolveRunMediaSpec\(/);
+  assert.match(rows, /resolveRunMediaSpec\(/);
+  assert.match(detail, /resolveClipMediaSpec\(/);
   assert.match(tasks, /formatRunDiagnostics\(/);
-  assert.match(tasks, /tasks\.detailClips/);
+  assert.match(detail, /tasks\.detailClips/);
 
   for (const key of ["actualSpec", "lastSessionSpec", "notRecordedYet"]) {
     assert.equal(typeof zhJson.monitor[key], "string", `zh missing monitor.${key}`);
@@ -559,8 +569,10 @@ test("304 MonitorPage and TasksPage reuse shared report/spec components and keep
     assert.doesNotMatch(enJson.tasks[key], CJK, `en leaks CJK in tasks.${key}`);
   }
 
-  assert.match(tasks, /localizedTaskDetail\(/);
-  assert.match(tasks, /resolveClipDisplayState\(run, clip, recording\)/);
+  assert.match(presentation, /localizedTaskDetail\(/);
+  assert.match(rows, /localizedTaskText\(t, language, task\?\.message\)/);
+  assert.match(rows, /localizedTaskText\(t, language, task\?\.detail\)/);
+  assert.match(detail, /resolveClipDisplayState\(run, clip, recording\)/);
   const states = read("../src/features/tasks/runStatus.ts");
   assert.match(states, /finished:\s*"tasks\.stateDone"/);
   assert.match(states, /aborted:\s*"tasks\.stateInterrupted"/);
@@ -875,6 +887,7 @@ test("304 actual line labels redact internal codes, strip format suffixes, and n
 
   const monitor = read("../src/features/monitor/MonitorPage.tsx");
   const tasks = read("../src/features/tasks/TasksPage.tsx");
+  const presentation = read("../src/features/tasks/TaskPresentation.tsx");
   const report = read("../src/features/recording/recordingReport.ts");
 
   assert.match(report, /export function safeLineName\(/);
@@ -886,8 +899,8 @@ test("304 actual line labels redact internal codes, strip format suffixes, and n
   assert.match(monitor, /stripQualityMediaSuffix\(recording\?\.quality\)/);
   assert.doesNotMatch(monitor, /activeTargetQuality !== actualQuality/);
 
-  assert.match(tasks, /formatActualLineLabel\(recording\.line, t, lineText\)/);
-  assert.doesNotMatch(tasks, /lineText\(recording\.line\) \|\| t\("monitor\.lineAuto"\)/);
-  assert.match(tasks, /stripQualityMediaSuffix\(raw\)/);
+  assert.match(presentation, /formatActualLineLabel\(recording\.line, t, lineText\)/);
+  assert.doesNotMatch(presentation, /lineText\(recording\.line\) \|\| t\("monitor\.lineAuto"\)/);
+  assert.match(presentation, /stripQualityMediaSuffix\(raw\)/);
   assert.match(tasks, /missingLineLabel: t\("monitor\.lineNameUnavailable"\)/);
 });

@@ -3,6 +3,8 @@
 //! 只读写自动合并自己的表，不改录制、交接或合并记录。状态以组根会话为键，
 //! 成员按正式交接顺序保存；删除会话或撤销未执行安排时一并清理成员，避免悬空。
 
+use std::collections::HashMap;
+
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::{db_err, now_ts, Db};
@@ -524,6 +526,29 @@ impl Db {
     /// 返回 tasks 中心需要展示的状态行，新到旧排序，ids 为预期输入顺序。
     pub(crate) fn auto_rows(&self) -> Result<Vec<AutoMergeRow>, AppError> {
         let conn = self.lock();
+        // 先一次取齐待办行的成员，避免每个待办各跑一条 load_members。
+        let members: HashMap<String, Vec<String>> = {
+            let mut member_stmt = conn
+                .prepare(
+                    "SELECT m.group_id, m.session_id
+                       FROM auto_merge_member m
+                       JOIN auto_merge a ON a.group_id = m.group_id
+                      WHERE a.state IN ('waiting', 'running', 'confirm', 'failed')
+                      ORDER BY m.group_id, m.ordinal, m.session_id",
+                )
+                .map_err(db_err)?;
+            let rows = member_stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(db_err)?;
+            let mut grouped: HashMap<String, Vec<String>> = HashMap::new();
+            for row in rows {
+                let (group_id, session_id) = row.map_err(db_err)?;
+                grouped.entry(group_id).or_default().push(session_id);
+            }
+            grouped
+        };
         let mut stmt = conn
             .prepare(
                 "SELECT group_id, state, message, token FROM auto_merge
@@ -542,9 +567,10 @@ impl Db {
             })
             .map_err(db_err)?;
         let mut out = Vec::new();
+        let mut members = members;
         for row in rows {
             let (group_id, state, message, token) = row.map_err(db_err)?;
-            let ids = load_members(&conn, &group_id)?;
+            let ids = members.remove(&group_id).unwrap_or_default();
             out.push(AutoMergeRow {
                 group_id,
                 state,

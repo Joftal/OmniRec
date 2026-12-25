@@ -1,0 +1,232 @@
+/* 平台概览：全宽可折叠表、局部滚动、吸顶表头与吸底汇总。 */
+.po-scroll {
+  max-height: 243px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+.po-table {
+  width: 100%;
+  min-width: 0;
+  border-collapse: separate;
+  border-spacing: 0;
+  table-layout: fixed;
+  font-size: var(--text-field);
+}
+
+.po-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  height: 30px;
+  padding: 0 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  background: var(--c-raised);
+  border-bottom: 1px solid var(--c-line);
+  font-size: var(--text-caption);
+  line-height: 14px;
+  font-weight: 550;
+  letter-spacing: 0.01em;
+  color: var(--c-muted);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.po-table thead th > span {
+  max-width: 100%;
+}
+
+.po-table thead th > span > span:first-child {
+  min-width: 0;
+}
+
+.po-table thead th:first-child,
+.po-table tbody td:first-child,
+.po-table tfoot td:first-child {
+  padding-left: 18px;
+}
+
+.po-table thead th:last-child,
+.po-table tbody td:last-child,
+.po-table tfoot td:last-child {
+  padding-right: 14px;
+}
+
+.po-table th.po-center,
+.po-table td.po-center {
+  text-align: center;
+}
+
+.po-table th.po-right,
+.po-table td.po-right {
+  text-align: right;
+}
+
+.po-table tbody td {
+  height: 45px;
+  padding: 0 6px;
+  overflow: hidden;
+  background: var(--c-surface);
+  border-bottom: 1px solid var(--c-line);
+  vertical-align: middle;
+  color: var(--c-ink-soft);
+  white-space: nowrap;
+  transition: background-color 120ms ease;
+}
+
+.po-row {
+  cursor: pointer;
+  outline: none;
+}
+
+.po-row:hover td {
+  background: var(--c-raised);
+}
+
+.po-row.is-active td {
+  background: var(--c-accent-soft);
+}
+
+.po-row.is-active td:first-child,
+.po-row:focus-visible td:first-child {
+  border-left: 3px solid var(--c-accent);
+  padding-left: 15px;
+}
+
+.po-row:focus-visible td {
+  background: var(--c-raised);
+}
+
+.po-table tfoot td {
+  position: sticky;
+  bottom: 0;
+  z-index: 4;
+  height: 32px;
+  padding: 0 6px;
+  background: var(--c-raised);
+  border-top: 1px solid var(--c-line-strong);
+  font-size: var(--text-caption);
+  line-height: 15px;
+  font-weight: 550;
+  color: var(--c-ink-soft);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.po-table tbody td.po-empty-cell {
+  height: 92px;
+  padding: 14px 18px;
+  text-align: center;
+  white-space: normal;
+  color: var(--c-muted);
+  font-size: var(--text-body);
+  line-height: 1.65;
+}
+
+.po-row.is-active:focus-visible td {
+  background: var(--c-accent-soft);
+}
+
+.pov-head {
+  min-height: 42px;
+}
+
+/* 复用 PlatformBadge 的图标与兜底标识，仅按表格/抽屉行内尺寸覆盖外观。 */
+.pov-platform-mark-sm {
+  width: 24px !important;
+  height: 24px !important;
+  border-radius: var(--radius-ctl) !important;
+}
+
+.pov-platform-mark-md {
+  width: 40px !important;
+  height: 40px !important;
+  border-radius: var(--radius-panel) !important;
+}
+
+.pov-chart-grid {
+  stroke: var(--c-line);
+  stroke-width: 1;
+}
+
+.pov-chart-line {
+  fill: none;
+  stroke: var(--c-accent);
+  stroke-width: 1.7;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  vector-effect: non-scaling-stroke;
+}
+
+.pov-chart-area {
+  fill: color-mix(in oklab, var(--c-accent) 12%, transparent);
+}
+
+.pov-chart-dot {
+  fill: var(--c-accent);
+}
+
+@media (max-width: 1240px) {
+  .po-table thead th,
+  .po-table tbody td,
+  .po-table tfoot td {
+    padding-left: 4px;
+    padding-right: 4px;
+  }
+  .po-table thead th:first-child,
+  .po-table tbody td:first-child,
+  .po-table tfoot td:first-child {
+    padding-left: 14px;
+  }
+  .po-table thead th:last-child,
+  .po-table tbody td:last-child,
+  .po-table tfoot td:last-child {
+    padding-right: 10px;
+  }
+  .po-row.is-active td:first-child,
+  .po-row:focus-visible td:first-child {
+    padding-left: 11px;
+  }
+}
+
+@media (max-height: 760px) {
+  .po-scroll {
+    max-height: 233px;
+  }
+  .po-table thead th {
+    height: 29px;
+  }
+  .po-table tbody td {
+    height: 43px;
+    font-size: var(--text-caption);
+  }
+  .po-table tfoot td {
+    height: 31px;
+  }
+  .pov-head {
+    min-height: 38px;
+  }
+}
+
+@media (max-height: 700px) {
+  /* 27px 表头 + 4×41px 平台行 + 29px 吸底汇总 = 220px，保证第四平台与汇总完整可见。 */
+  .po-scroll {
+    max-height: 220px;
+  }
+  .po-table thead th {
+    height: 27px;
+  }
+  .po-table tbody td {
+    height: 41px;
+  }
+  .po-table tfoot td {
+    height: 29px;
+  }
+  .pov-head {
+    min-height: 36px;
+  }
+}

@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useRef, useState, type ComponentProps } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 import { useTranslation } from "react-i18next";
 import { motion, useReducedMotion } from "motion/react";
 import { Button, IconButton, cx } from "./components/ui/Controls";
@@ -7,7 +7,8 @@ import { ToastStack } from "./components/arc/toast-stack/toast-stack";
 import { UndoToast } from "./components/arc/undo-toast/undo-toast";
 import ResizeHandles from "./components/ResizeHandles";
 import MonitorPage from "./features/monitor/MonitorPage";
-import type { PageKey } from "./features/settings/SettingsView";
+import type { PageKey, SettingsSaveResult, SettingsSyncBridge } from "./features/settings/SettingsView";
+import type { AccountFocusTarget } from "./features/settings/AccountSection";
 import type { WatchSeed } from "./features/watch/WatchPage";
 import { detectSystemLanguage, setLanguage, setLanguagePreference, type Language } from "./i18n";
 import {
@@ -42,6 +43,7 @@ import {
   isTauri,
   onAppNotice,
   proxyClaimNotice,
+  removedRooms,
   roomsList,
   onCloseBlocked,
   settingsGet,
@@ -56,12 +58,27 @@ import {
 import { suspendViews } from "./lib/viewLifecycle";
 import {
   buildUndoSettingsUpdate,
+  createSettingsUndoGate,
   isProxyConflictError,
+  removePendingPreferenceUndoKeys,
+  removeSettingsUndoKeys,
+  runWhenSettingsUndoIdle,
   type SettingsUndo,
 } from "./features/settings/settingsUndo.ts";
+import {
+  applyConfirmedSettingsPreferences,
+  applyUndoSettingsResult,
+  createImmediatePreferenceWriter,
+  createPreferenceIntents,
+  createPreferencePersistence,
+  createThemeCoordinator,
+} from "./features/settings/preferenceSync.ts";
+import { createSettingsConfirmationTracker } from "./features/settings/settingsConfirmation.ts";
+import { createAutoPlayPreferenceController } from "./features/settings/autoPlayPreference.ts";
 import { useNotify } from "./lib/notify";
-import { applyTheme, watchSystemTheme, type ThemeMode } from "./lib/theme";
+import { applyTheme, resolveTheme, watchSystemTheme, type ThemeMode } from "./lib/theme";
 import { isLatestRequestSeq, nextRequestSeq } from "./lib/requestSequence";
+import { createTabNavigator } from "./lib/tabNavigation";
 import { ThemeSwitch, type Theme, type ThemeSwitchVariant } from "@/components/arc/theme-switch/theme-switch";
 
 const loadWatchPage = () => import("./features/watch/WatchPage");
@@ -87,6 +104,38 @@ function preloadRoomRecordingsPage() {
 
 function preloadSettingsView() {
   void loadSettingsView().catch(() => undefined);
+}
+
+function resolveLanguagePreference(raw: unknown): {
+  preference: "system" | Language;
+  resolved: Language;
+} {
+  if (raw === "system") return { preference: "system", resolved: detectSystemLanguage() };
+  if (raw === "zh-CN" || raw === "en-US") return { preference: raw, resolved: raw };
+  const resolved = detectSystemLanguage();
+  return { preference: resolved, resolved };
+}
+
+function resolveThemeModePreference(raw: unknown, fallback: ThemeMode = "light"): ThemeMode {
+  return raw === "light" || raw === "dark" || raw === "system" ? raw : fallback;
+}
+
+// 顶栏切换的 320ms 动画结束后写 DOM（或直接应用撤销/保存回包主题）；逻辑主题 system 由 applyTheme 解析实际明暗。
+function applyThemeToDomPreference(
+  mode: ThemeMode,
+  origin?: { x: string; y: string },
+): "light" | "dark" {
+  if (
+    !origin ||
+    !document.startViewTransition ||
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  ) {
+    return applyTheme(mode);
+  }
+  document.documentElement.style.setProperty("--x", origin.x);
+  document.documentElement.style.setProperty("--y", origin.y);
+  document.startViewTransition(() => applyTheme(mode));
+  return resolveTheme(mode);
 }
 
 function PageLoadingFallback() {
@@ -131,15 +180,17 @@ export default function App() {
   const [tab, setTab] = useState<TabKey>("monitor");
   // 从缺失提示进入设置时落到存储页；null = 普通打开。
   const [settingsPage, setSettingsPage] = useState<PageKey | null>(null);
-  const [settingsDirty, setSettingsDirty] = useState(false);
-  const [settingsChangedCount, setSettingsChangedCount] = useState(0);
-  const [settingsSaving, setSettingsSaving] = useState(false);
+  // 账号页一次性定向：只由任务中心明确传入真实平台 ID 时设置，消费或离开后清除。
+  const [settingsAccountFocus, setSettingsAccountFocus] = useState<AccountFocusTarget | null>(null);
+  const settingsAccountFocusSeq = useRef(0);
+  // 未保存状态只供离页协调器实时读取，不需要触发 App 重渲染。
+  const settingsDirtyRef = useRef(false);
   // 未保存时离开设置：先默认保存，再用底部 Undo toast 给一次反悔机会。
   const [settingsUndo, setSettingsUndo] = useState<SettingsUndo | null>(null);
-  // SettingsView 把保存函数注册到这里；返回本次保存的撤销快照，失败返回 null。
-  const settingsSaveRef = useRef<((options?: { quiet?: boolean }) => Promise<SettingsUndo | null>) | null>(null);
-  // 顶栏改主题/语言时，通知设置页同步本地副本，避免保存时把旧值写回。
-  const settingsSyncRef = useRef<((patch: Partial<Settings>) => void) | null>(null);
+  // SettingsView 把保存函数注册到这里；返回保存结果（含是否仍有保存期间新增草稿）。
+  const settingsSaveRef = useRef<((options?: { quiet?: boolean }) => Promise<SettingsSaveResult>) | null>(null);
+  // 顶栏改主题/语言时，通知设置页同步乐观值、成功确认与失败权威回填。
+  const settingsSyncRef = useRef<SettingsSyncBridge | null>(null);
   // 代理通知：监听与偏好都就绪前绝不领取，控制器负责原子领取和前后台单通道。
   const proxyPrefsReadyRef = useRef(false);
   const proxyPrefsLoaderRef = useRef<ProxyPreferenceLoader<Settings> | null>(null);
@@ -168,11 +219,38 @@ export default function App() {
   const [autoPlaySameGroup, setAutoPlaySameGroup] = useState(false);
   const autoPlaySameGroupRef = useRef(false);
   autoPlaySameGroupRef.current = autoPlaySameGroup;
-  const autoPlaySaveSeqRef = useRef(0);
-  const autoPlayWriteRef = useRef(Promise.resolve());
+  // 顶栏主题/语言的用户操作版本：撤销或持久化回包不能用旧值覆盖更新的顶栏操作。
+  const preferenceIntentsRef = useRef<ReturnType<typeof createPreferenceIntents> | null>(null);
+  if (!preferenceIntentsRef.current) preferenceIntentsRef.current = createPreferenceIntents();
+  const preferenceIntents = preferenceIntentsRef.current;
   // 实际生效的明暗（theme=system 时取系统值），顶栏的 ThemeSwitch 只看这个。
   const [appearance, setAppearance] = useState<Theme>("light");
-  const themeTimer = useRef<number | null>(null);
+  // 统一管理顶栏 320ms 延迟应用、撤销即时应用与回包校正，保证逻辑主题、实际明暗和 DOM 一致。
+  const themeCoordinatorRef = useRef<ReturnType<typeof createThemeCoordinator> | null>(null);
+  if (!themeCoordinatorRef.current) {
+    themeCoordinatorRef.current = createThemeCoordinator({
+      intents: preferenceIntents,
+      setThemeState: (nextTheme, nextAppearance) => {
+        setTheme(nextTheme);
+        setAppearance(nextAppearance);
+      },
+      resolveTheme,
+      applyThemeToDom: applyThemeToDomPreference,
+      getAppliedDomTheme: () =>
+        typeof document !== "undefined" && document.documentElement.dataset.theme === "dark"
+          ? "dark"
+          : "light",
+      scheduleTimer: (run, delayMs) => window.setTimeout(run, delayMs),
+      cancelTimer: (handle) => window.clearTimeout(handle as number),
+    });
+  }
+  const themeCoordinator = themeCoordinatorRef.current;
+  // 已落库确认快照：与设置保存/偏好协调/撤销共享，严格隔离前端乐观预览与后端确认值。
+  const settingsConfirmationRef = useRef<ReturnType<typeof createSettingsConfirmationTracker> | null>(null);
+  if (!settingsConfirmationRef.current) {
+    settingsConfirmationRef.current = createSettingsConfirmationTracker();
+  }
+  const settingsConfirmation = settingsConfirmationRef.current;
   // 监控页多选后带进观看页；nonce 让同一批房间再点一次也能重新应用。
   const [watchSeed, setWatchSeed] = useState<WatchSeed | null>(null);
   // 监控页推入的“录制文件”页；null 时显示监控列表。
@@ -186,6 +264,30 @@ export default function App() {
   const [closeArmed, setCloseArmed] = useState(false);
   const [closeBusy, setCloseBusy] = useState(false);
   const prevTab = useRef<TabKey>(tab);
+  // 任务页发起的异步跳转共用序号：用户再次导航或切换主 Tab 后，迟到回包不再抢回页面。
+  const taskNavigationSeq = useRef(0);
+  const tabRef = useRef<TabKey>(tab);
+  tabRef.current = tab;
+  const roomFilesRef = useRef<RoomRecord | null>(roomFiles);
+  roomFilesRef.current = roomFiles;
+  // 应用卸载后不再应用迟到的跨页保存/通知结果。
+  const appMountedRef = useRef(true);
+  useEffect(() => {
+    appMountedRef.current = true;
+    return () => {
+      appMountedRef.current = false;
+    };
+  }, []);
+  // 撤销在途期间延迟重入设置，等写库与副作用结束再挂载设置页，避免旧回包覆盖新页面。
+  const settingsUndoGateRef = useRef<ReturnType<typeof createSettingsUndoGate> | null>(null);
+  const settingsUndoGate =
+    settingsUndoGateRef.current ?? (settingsUndoGateRef.current = createSettingsUndoGate());
+  const tRef = useRef(t);
+  tRef.current = t;
+  const reportErrorRef = useRef(reportError);
+  reportErrorRef.current = reportError;
+  const notifyErrorRef = useRef(notify.error);
+  notifyErrorRef.current = notify.error;
   const reduceMotion = useReducedMotion() ?? false;
   const lang = i18n.resolvedLanguage === "zh-CN" ? "zh-CN" : "en-US";
 
@@ -199,31 +301,62 @@ export default function App() {
   }, []);
 
   const openSettings = useCallback(
-    (page: PageKey | null = null) => {
+    (page: PageKey | null = null, accountPlatform?: string | null) => {
+      const seq = nextRequestSeq(taskNavigationSeq);
       clearProxyEntry();
-      if (tab !== "settings") lastTab.current = tab;
-      setSettingsPage(page);
-      setSettingsUndo(null);
-      setTab("settings");
+      const platform = typeof accountPlatform === "string" ? accountPlatform.trim() : "";
+      const apply = () => {
+        const originTab = tabRef.current;
+        if (originTab !== "settings") lastTab.current = originTab;
+        setSettingsPage(page);
+        if (page === "account" && platform) {
+          settingsAccountFocusSeq.current += 1;
+          setSettingsAccountFocus({ platform, nonce: settingsAccountFocusSeq.current });
+        } else {
+          setSettingsAccountFocus(null);
+        }
+        setSettingsUndo(null);
+        setTab("settings");
+        tabNavigatorRef.current?.cancelPendingLeave?.();
+      };
+      runWhenSettingsUndoIdle({
+        gate: settingsUndoGate,
+        isMounted: () => appMountedRef.current,
+        isCurrent: () => isLatestRequestSeq(taskNavigationSeq, seq),
+        run: apply,
+      });
     },
-    [tab, clearProxyEntry],
+    [clearProxyEntry, settingsUndoGate],
   );
+  const clearSettingsAccountFocus = useCallback(() => setSettingsAccountFocus(null), []);
   const openSettingsRef = useRef(openSettings);
   openSettingsRef.current = openSettings;
 
   // 打开代理设置：写入一次性页面入口并切到设置；其他页面可通过 omnirec:open-proxy 事件触发。
   const openProxySettings = useCallback(() => {
-    try {
-      window.sessionStorage.setItem(PROXY_SETTINGS_ENTRY_KEY, PROXY_SETTINGS_PAGE);
-      window.localStorage.setItem(PROXY_SETTINGS_ENTRY_KEY, PROXY_SETTINGS_PAGE);
-    } catch {
-      // 存储异常仍通过页面参数切换。
-    }
-    if (tab !== "settings") lastTab.current = tab;
-    setSettingsPage(PROXY_SETTINGS_PAGE_KEY);
-    setSettingsUndo(null);
-    setTab("settings");
-  }, [tab]);
+    const seq = nextRequestSeq(taskNavigationSeq);
+    const apply = () => {
+      try {
+        window.sessionStorage.setItem(PROXY_SETTINGS_ENTRY_KEY, PROXY_SETTINGS_PAGE);
+        window.localStorage.setItem(PROXY_SETTINGS_ENTRY_KEY, PROXY_SETTINGS_PAGE);
+      } catch {
+        // 存储异常仍通过页面参数切换。
+      }
+      const originTab = tabRef.current;
+      if (originTab !== "settings") lastTab.current = originTab;
+      setSettingsPage(PROXY_SETTINGS_PAGE_KEY);
+      setSettingsAccountFocus(null);
+      setSettingsUndo(null);
+      setTab("settings");
+      tabNavigatorRef.current?.cancelPendingLeave?.();
+    };
+    runWhenSettingsUndoIdle({
+      gate: settingsUndoGate,
+      isMounted: () => appMountedRef.current,
+      isCurrent: () => isLatestRequestSeq(taskNavigationSeq, seq),
+      run: apply,
+    });
+  }, [settingsUndoGate]);
   openProxyRef.current = openProxySettings;
 
   useEffect(() => {
@@ -231,49 +364,104 @@ export default function App() {
     window.addEventListener(OPEN_PROXY_EVENT, handleOpenProxy);
     return () => window.removeEventListener(OPEN_PROXY_EVENT, handleOpenProxy);
   }, []);
-  const tRef = useRef(t);
-  tRef.current = t;
 
-  const markSettingsDirty = useCallback((dirty: boolean, changedCount: number) => {
-    setSettingsDirty(dirty);
-    setSettingsChangedCount(changedCount);
+  const markSettingsDirty = useCallback((dirty: boolean, _changedCount: number) => {
+    settingsDirtyRef.current = dirty;
   }, []);
 
-  const registerSettingsSave = useCallback((save: ((options?: { quiet?: boolean }) => Promise<SettingsUndo | null>) | null) => {
+  const registerSettingsSave = useCallback((save: ((options?: { quiet?: boolean }) => Promise<SettingsSaveResult>) | null) => {
     settingsSaveRef.current = save;
   }, []);
 
-  const registerSettingsSync = useCallback((sync: ((patch: Partial<Settings>) => void) | null) => {
+  const registerSettingsSync = useCallback((sync: SettingsSyncBridge | null) => {
     settingsSyncRef.current = sync;
   }, []);
 
-  const requestTab = useCallback(
-    async (next: TabKey) => {
-      if (next === tab) {
-        // “录制文件”是监控 tab 的子页；再点当前 tab 应回到监控列表根级。
-        if (next === "monitor" && roomFiles) setRoomFiles(null);
-        return;
-      }
-      // 离开监控去别的 tab 时收起子页，避免下次回来还停在某个房间的录像里。
-      if (tab === "monitor" && roomFiles) setRoomFiles(null);
-      if (tab === "settings" && settingsDirty) {
-        // 未保存就离开：默认保存，成功后才切页；失败则留在设置页由页面错误提示接管。
-        if (settingsSaving) return;
-        setSettingsSaving(true);
-        const undo = (await settingsSaveRef.current?.({ quiet: true })) ?? null;
-        setSettingsSaving(false);
-        if (!undo) return;
-        setSettingsDirty(false);
-        setTab(next);
+  // 普通切页与全局通知的“录制文件”跳转共用同一套离页保存和导航序号保护。
+  const tabNavigatorRef = useRef<ReturnType<
+    typeof createTabNavigator<TabKey, RoomRecord, SettingsUndo>
+  > | null>(null);
+  if (!tabNavigatorRef.current) {
+    tabNavigatorRef.current = createTabNavigator<TabKey, RoomRecord, SettingsUndo>({
+      navSeq: taskNavigationSeq,
+      isMounted: () => appMountedRef.current,
+      getTab: () => tabRef.current,
+      getRoomFiles: () => roomFilesRef.current,
+      getSettingsDirty: () => settingsDirtyRef.current,
+      saveSettings: () => settingsSaveRef.current?.({ quiet: true }) ?? null,
+      onSettingsSaved: (undo, pendingDraft) => {
+        if (pendingDraft) {
+          // 保存期间又有新草稿：保留未保存状态，离页协调器也不会清脏或切页。
+          settingsDirtyRef.current = true;
+          return;
+        }
+        settingsDirtyRef.current = false;
+        if (!appMountedRef.current) return;
         // 旧版后端无法精确绑定代理版本时快照可能为空（count=0），此时仍切页但不提供撤销。
-        if (undo.count > 0) setSettingsUndo(undo);
-        return;
-      }
-      if (next === "settings") setSettingsUndo(null);
-      setTab(next);
-    },
-    [tab, roomFiles, settingsDirty, settingsSaving, settingsChangedCount],
+        if (undo && undo.count > 0) setSettingsUndo(undo);
+      },
+      onSettingsClean: () => {
+        settingsDirtyRef.current = false;
+      },
+      filterUndo: (undo, keys, order) => removeSettingsUndoKeys(undo, keys, order),
+      clearSettingsUndo: () => {
+        if (appMountedRef.current) setSettingsUndo(null);
+      },
+      setTab: (next) => {
+        if (appMountedRef.current) setTab(next);
+      },
+      setRoomFiles: (room) => {
+        if (appMountedRef.current) {
+          roomFilesRef.current = room;
+          setRoomFiles(room);
+        }
+      },
+      preloadFilesPage: preloadRoomRecordingsPage,
+      listRooms: roomsList,
+      listRemovedRooms: removedRooms,
+      onMissingRoomFiles: () => {
+        if (appMountedRef.current) notifyErrorRef.current(tRef.current("tasks.openFilesMissing"));
+      },
+      onError: (err) => {
+        if (appMountedRef.current) reportErrorRef.current(err);
+      },
+    });
+  }
+  const requestTab = tabNavigatorRef.current.requestTab;
+  const openTaskRoomFiles = tabNavigatorRef.current.openTaskRoomFiles;
+
+  const discardUndoKeys = useCallback((keys: readonly string[], order?: number) => {
+    if (keys.length === 0) return;
+    setSettingsUndo((current) => removeSettingsUndoKeys(current, keys, order));
+    tabNavigatorRef.current?.discardUndoKeys(keys, order);
+  }, []);
+
+  // 顶栏/播放器等外部入口写偏好时只同步设置页预览，不提前剔除撤销：
+  // 外部写入确认成功后再按写入顺序剔除撤销字段，未确认或最终失败时保留原撤销。
+  const syncExternalSettings = useCallback((patch: Partial<Settings>) => {
+    settingsSyncRef.current?.syncExternal(patch);
+  }, []);
+
+  const writeImmediate = useMemo(
+    () => createImmediatePreferenceWriter({
+      confirmation: settingsConfirmation,
+      write: settingsPreferences,
+      readSettings: settingsGet,
+      sync: syncExternalSettings,
+      reconcile: (patch) => {
+        settingsSyncRef.current?.reconcileExternal(patch);
+      },
+      onError: (error) => reportErrorRef.current(error),
+    }),
+    [settingsConfirmation, syncExternalSettings],
   );
+
+  // 主动关闭录制文件子页返回监控根列表时也推进导航序号，避免慢查询回来重新打开子页。
+  const closeRoomFiles = useCallback(() => {
+    nextRequestSeq(taskNavigationSeq);
+    roomFilesRef.current = null;
+    setRoomFiles(null);
+  }, []);
 
   const dismissSettingsUndo = useCallback(() => setSettingsUndo(null), []);
 
@@ -310,39 +498,31 @@ export default function App() {
   }, []);
 
   // 播放器里的同场连播开关：只提交这一个字段，由 settings_update 在最新值上合并，
-  // 不覆盖设置页草稿或其他入口刚写入的字段；快速连点时只让最后一次回包生效。
+  // 不覆盖设置页草稿或其他入口刚写入的字段；写入顺序/确认快照/失败回读统一接入协调器。
+  const autoPlayControllerRef = useRef<ReturnType<typeof createAutoPlayPreferenceController> | null>(null);
+  if (!autoPlayControllerRef.current) {
+    autoPlayControllerRef.current = createAutoPlayPreferenceController({
+      isTauri,
+      getCurrent: () => autoPlaySameGroupRef.current,
+      setUi: setAutoPlaySameGroup,
+      syncOptimistic: (patch) => syncExternalSettings(patch),
+      confirmExternal: (patch, order, options) => {
+        settingsSyncRef.current?.confirmExternal(patch, order, options);
+      },
+      reconcileExternal: (patch) => {
+        settingsSyncRef.current?.reconcileExternal(patch);
+      },
+      discardUndoKeys,
+      write: settingsUpdate,
+      read: settingsGet,
+      confirmation: settingsConfirmation,
+      reportError: (error) => reportErrorRef.current(error),
+    });
+  }
+  const autoPlayController = autoPlayControllerRef.current;
   const changeAutoPlaySameGroup = useCallback(
-    async (next: boolean) => {
-      const seq = ++autoPlaySaveSeqRef.current;
-      const previous = autoPlaySameGroupRef.current;
-      setAutoPlaySameGroup(next);
-      settingsSyncRef.current?.({ autoPlaySameGroup: next });
-      if (!isTauri()) return;
-      try {
-        // 保证连续点击按用户操作顺序写库，前一次失败不阻断下一次。
-        const write = autoPlayWriteRef.current.then(() =>
-          settingsUpdate({ autoPlaySameGroup: next }, { changedKeys: ["autoPlaySameGroup"] }),
-        );
-        autoPlayWriteRef.current = write.then(() => undefined, () => undefined);
-        const { settings } = await write;
-        if (seq !== autoPlaySaveSeqRef.current) return;
-        setAutoPlaySameGroup(settings.autoPlaySameGroup === true);
-      } catch (err) {
-        if (seq !== autoPlaySaveSeqRef.current) return;
-        let restored = previous;
-        try {
-          const fresh = await settingsGet();
-          restored = fresh.autoPlaySameGroup === true;
-        } catch {
-          // 读取失败时退回点击前的值，避免界面与保存结果相反。
-        }
-        if (seq !== autoPlaySaveSeqRef.current) return;
-        setAutoPlaySameGroup(restored);
-        settingsSyncRef.current?.({ autoPlaySameGroup: restored });
-        reportError(err);
-      }
-    },
-    [reportError],
+    (next: boolean) => autoPlayController.change(next),
+    [autoPlayController],
   );
 
   // 保存、撤销或同步回包都是更新后的权威偏好：标记就绪并让仍在途的旧读取失效。
@@ -353,36 +533,112 @@ export default function App() {
     proxyKickRef.current?.();
   }, []);
 
+  // 顶栏偏好持久化：按字段隔离请求与失败，回读权威值同步回 UI、设置表单基线和在途保存。
+  const preferencePersistence = useMemo(
+    () =>
+      createPreferencePersistence({
+        writePreferences: settingsPreferences,
+        readSettings: settingsGet,
+        getIntentVersion: (field) => preferenceIntents.version(field),
+        confirmation: settingsConfirmation,
+        getKnownSettings: () => notifyRef.current,
+        acceptSettings: acceptNoticePreferences,
+        onExternalConfirmed: (patch, order, info) => {
+          settingsSyncRef.current?.confirmExternal(patch, order, {
+            supersededKeys: info?.supersededFields,
+          });
+          // 只有写入顺序晚于撤销所属保存的外部覆盖才剔除撤销字段；更早写入迟到回包不能剔除。
+          discardUndoKeys(Object.keys(patch), order);
+        },
+        onSettingsAuthoritative: (patch) => {
+          settingsSyncRef.current?.reconcileExternal(patch);
+          if (notifyRef.current) {
+            acceptNoticePreferences({ ...notifyRef.current, ...patch });
+          }
+        },
+        onError: (error) => reportErrorRef.current(error),
+        onThemeSuccess: (savedTheme, info) => {
+          themeCoordinator.reconcileSavedTheme(
+            resolveThemeModePreference(savedTheme),
+            info.intentAtRequest,
+          );
+        },
+        onLanguageSuccess: (savedLanguage, info) => {
+          if (!info.intentUnchanged) return;
+          setLanguagePreference(resolveLanguagePreference(savedLanguage).preference);
+        },
+        onThemeReconcile: (storedTheme, info) => {
+          if (!info.intentUnchanged) return;
+          themeCoordinator.commitTheme(resolveThemeModePreference(storedTheme));
+        },
+        onLanguageReconcile: (storedLanguage, info) => {
+          if (!info.intentUnchanged) return;
+          setLanguagePreference(resolveLanguagePreference(storedLanguage).preference);
+        },
+      }),
+    [acceptNoticePreferences, discardUndoKeys, preferenceIntents, settingsConfirmation, themeCoordinator],
+  );
+
   // 撤销刚刚的默认保存：把保存前的快照写回，并同步主题/语言与通知开关。
   const undoSettingsSave = useCallback(async () => {
     const pending = settingsUndo;
     if (!pending) return;
+    if (settingsUndoGate.isBusy()) return;
     setSettingsUndo(null);
-    const request = buildUndoSettingsUpdate(pending);
+    // 同字段仍有更晚的外部偏好/播放器写入在途：撤销不能在其后再次写同键，保留“后改优先”。
+    const effectiveUndo = removePendingPreferenceUndoKeys(pending, {
+      theme: preferencePersistence.getLatestPendingOrder("theme"),
+      language: preferencePersistence.getLatestPendingOrder("language"),
+      autoPlaySameGroup: autoPlayController.getLatestPendingOrder(),
+    });
+    if (!effectiveUndo) return;
+    const request = buildUndoSettingsUpdate(effectiveUndo);
     if (!request) return;
+    const intentsAtStart = preferenceIntents.snapshot();
+    const writeOrder = settingsConfirmation.nextWriteOrder();
+    const snapshotStart = settingsConfirmation.beginRead();
+    const release = settingsUndoGate.begin();
     try {
-      const { settings: result } = await settingsUpdate(request.patch, request.options);
-      autoPlaySaveSeqRef.current += 1;
-      setAutoPlaySameGroup(result.autoPlaySameGroup === true);
+      const { settings: saved } = await settingsUpdate(request.patch, request.options);
+      settingsConfirmation.rememberConfirmedFields(saved, Object.keys(request.patch), writeOrder);
+      const result = settingsConfirmation.mergeWriteSnapshot(saved, writeOrder, snapshotStart);
+      autoPlayController.applyCommitted(result.autoPlaySameGroup === true, writeOrder);
       acceptNoticePreferences(result);
-      const mode = (result.theme as ThemeMode) ?? "light";
-      if (mode !== theme) {
-        setTheme(mode);
-        setAppearance(applyTheme(mode));
-      }
-      const restoredLanguage =
-        result.language === "system" ? detectSystemLanguage() : (result.language as Language);
-      setLanguagePreference(result.language === "system" ? "system" : restoredLanguage);
+      // 撤销在途若用户点过顶栏主题/语言，保留更新后的顶栏操作，不让旧撤销回包把界面和 DOM 拉回去。
+      const { toastLanguage } = applyUndoSettingsResult({
+        intents: preferenceIntents,
+        intentsAtStart,
+        resultTheme: result.theme,
+        resultLanguage: result.language,
+        theme: themeCoordinator,
+        resolveLanguagePreference,
+        applyLanguagePreference: setLanguagePreference,
+        currentLanguage: () => (i18n.resolvedLanguage === "zh-CN" ? "zh-CN" : "en-US"),
+      });
       refreshFfmpeg();
-      notify.success(i18n.t("settings.undoDone", { lng: restoredLanguage }));
+      notify.success(i18n.t("settings.undoDone", { lng: toastLanguage }));
     } catch (err) {
       if (isProxyConflictError(err)) {
         notify.error(i18n.t("proxy.conflict.toast"));
         return;
       }
       reportError(err);
+    } finally {
+      release();
     }
-  }, [settingsUndo, theme, notify, refreshFfmpeg, reportError, acceptNoticePreferences]);
+  }, [
+    settingsUndo,
+    preferenceIntents,
+    themeCoordinator,
+    notify,
+    refreshFfmpeg,
+    reportError,
+    acceptNoticePreferences,
+    autoPlayController,
+    preferencePersistence,
+    settingsConfirmation,
+    settingsUndoGate,
+  ]);
 
 
   // ffmpeg 缺失是持久环境问题：用一条不自动消失的顶层 warning toast 代替页面内的横条。
@@ -413,21 +669,28 @@ export default function App() {
     if (!isTauri()) return;
     let fallbackThemeApplied = false;
     const loader = createProxyPreferenceLoader<Settings>({
-      load: settingsGet,
+      load: (current) => settingsConfirmation.readIfCurrent(settingsGet, current),
       onLoaded: (settings) => {
+        // 读取回包已按读取开始时的每键确认代次合并：读取期间的新确认优先，读取前已确认的新值可正常读到。
         notifyRef.current = settings;
         proxyPrefsReadyRef.current = true;
-        if (autoPlaySaveSeqRef.current === 0) {
+        if (!autoPlayController.hasUserAction()) {
           setAutoPlaySameGroup(settings.autoPlaySameGroup === true);
         }
-        setLanguagePreference(settings.language === "system" ? "system" : (settings.language as Language));
-        const mode = (settings.theme as ThemeMode) ?? "light";
-        setTheme(mode);
-        setAppearance(applyTheme(mode));
+        if (preferenceIntents.version("language") === 0) {
+          setLanguagePreference(resolveLanguagePreference(settings.language).preference);
+        }
+        if (preferenceIntents.version("theme") === 0) {
+          themeCoordinator.commitTheme(resolveThemeModePreference(settings.theme));
+        }
       },
       onReady: () => proxyKickRef.current?.(),
       onError: (err) => {
-        if (!proxyPrefsReadyRef.current && !fallbackThemeApplied) {
+        if (
+          !proxyPrefsReadyRef.current &&
+          !fallbackThemeApplied &&
+          preferenceIntents.version("theme") === 0
+        ) {
           fallbackThemeApplied = true;
           applyTheme("light");
         }
@@ -508,14 +771,16 @@ export default function App() {
   // 离开设置就把未保存状态与一次性代理入口清掉；下次进入是干净的一页。
   useEffect(() => {
     if (tab !== "settings") {
-      setSettingsDirty(false);
+      settingsDirtyRef.current = false;
       setSettingsPage(null);
+      setSettingsAccountFocus(null);
       clearProxyEntry();
     }
   }, [tab, clearProxyEntry]);
 
   // 离开观看页就停掉所有观看管道：不拉流、不转封装，但房间与布局留在本地。
   useEffect(() => {
+    nextRequestSeq(taskNavigationSeq);
     if (prevTab.current === "watch" && tab !== "watch") void suspendViews();
     if (tab !== "watch") setImmersive(false);
     prevTab.current = tab;
@@ -524,34 +789,24 @@ export default function App() {
   // 跟随系统时，系统换主题要跟着换。
   useEffect(() => {
     if (theme !== "system") return;
-    return watchSystemTheme(() => setAppearance(applyTheme("system")));
-  }, [theme]);
+    return watchSystemTheme(() => themeCoordinator.syncSystemTheme());
+  }, [theme, themeCoordinator]);
 
   // 卸载时清掉还在等待的明暗扩散，避免定时器回调用在已卸载的窗口上。
-  useEffect(
-    () => () => {
-      if (themeTimer.current !== null) window.clearTimeout(themeTimer.current);
-    },
-    [],
-  );
+  useEffect(() => () => themeCoordinator.dispose(), [themeCoordinator]);
 
   const persist = (patch: Preferences) => {
-    if (!isTauri()) return;
     const seq = nextRequestSeq(persistSeq);
-    void settingsPreferences(patch).then((saved) => {
-      // 连点语言/主题时只认最后一次请求的响应，避免旧回包把界面拉回旧值。
-      if (!isLatestRequestSeq(persistSeq, seq)) return;
-      acceptNoticePreferences(saved);
-      if (patch.language) setLanguagePreference(saved.language as Language | "system");
-    }).catch((err) => {
-      if (isLatestRequestSeq(persistSeq, seq)) reportError(err);
-    });
+    if (!isTauri()) return;
+    // 字段隔离、失败回读与权威同步都在生产协调器内完成，保留真实 IPC 串行队列。
+    preferencePersistence.persist(patch, seq);
   };
 
   // 顶栏语言切换也写回设置，免得重启后被设置里的旧值覆盖。
   const pickLanguage = (code: Language) => {
+    preferenceIntents.mark("language");
     setLanguage(code);
-    settingsSyncRef.current?.({ language: code });
+    syncExternalSettings({ language: code });
     persist({ language: code });
   };
 
@@ -559,28 +814,16 @@ export default function App() {
   // View Transition 会把整页冻结成快照：如果图标 spring 还在跑，过渡结束的一瞬间才落到终态，看起来会抖一下。
   // 所以先让图标（260ms spring）跑完，再开始整页扩散，快照里的图标已经是终态。
   const changeTheme = (next: Theme, _variant: ThemeSwitchVariant, trigger: HTMLElement) => {
-    if (themeTimer.current !== null) window.clearTimeout(themeTimer.current);
     const { left, top, width, height } = trigger.getBoundingClientRect();
-    const x = `${left + width / 2}px`;
-    const y = `${top + height / 2}px`;
-    setTheme(next);
-    setAppearance(next);
+    const origin = {
+      x: `${left + width / 2}px`,
+      y: `${top + height / 2}px`,
+    };
+    // 协调器记录用户主题意图、更新逻辑主题/实际明暗状态，并安排 320ms 后写 DOM。
+    themeCoordinator.changeTheme(next, origin);
     // 设置页可能正开着：同步它的本地副本，保存时才不会把旧主题写回去。
-    settingsSyncRef.current?.({ theme: next });
+    syncExternalSettings({ theme: next });
     persist({ theme: next });
-    themeTimer.current = window.setTimeout(() => {
-      themeTimer.current = null;
-      const apply = () => {
-        applyTheme(next);
-      };
-      if (!document.startViewTransition || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-        apply();
-        return;
-      }
-      document.documentElement.style.setProperty("--x", x);
-      document.documentElement.style.setProperty("--y", y);
-      document.startViewTransition(apply);
-    }, 320);
   };
 
   // 录制播报：应用内 Toast 立即订阅，系统通知权限探测独立异步执行，互不阻塞。
@@ -674,6 +917,43 @@ export default function App() {
       bridge.dispose();
     };
   }, [notify]);
+
+  // 打开直播间前先核对仍存在；已移除房间给出明确引导（可直接打开其历史录制文件）。
+  const openTaskRoom = useCallback(async (roomId: string) => {
+    const seq = nextRequestSeq(taskNavigationSeq);
+    const isCurrent = () =>
+      isLatestRequestSeq(taskNavigationSeq, seq) && tabRef.current === "tasks";
+    try {
+      const view = (await roomsList()).find((item) => item.room.id === roomId);
+      if (!isCurrent()) return;
+      if (view) {
+        roomFilesRef.current = null;
+        setRoomFiles(null);
+        setMonitorSeed({ roomId, nonce: Date.now() });
+        setTab("monitor");
+        return;
+      }
+      const removed = await removedRooms();
+      if (!isCurrent()) return;
+      const removedView = removed.find((item) => item.room.id === roomId);
+      if (removedView) {
+        notify.toast({
+          type: "warning",
+          title: t("tasks.openRoomRemoved"),
+          action: {
+            label: t("tasks.openFiles"),
+            onClick: () => {
+              void openTaskRoomFiles(roomId);
+            },
+          },
+        });
+        return;
+      }
+      notify.error(t("tasks.openRoomMissing"));
+    } catch (err) {
+      if (isCurrent()) reportError(err);
+    }
+  }, [notify, openTaskRoomFiles, reportError, t]);
 
   const dark = appearance === "dark";
   // macOS 用 Overlay 标题栏，红绿灯浮在自绘顶栏左侧，需要给它让位。
@@ -783,7 +1063,7 @@ export default function App() {
               <RoomRecordingsPage
                 key={roomFiles.id}
                 room={roomFiles}
-                onClose={() => setRoomFiles(null)}
+                onClose={closeRoomFiles}
                 autoPlaySameGroup={autoPlaySameGroup}
                 onAutoPlaySameGroupChange={changeAutoPlaySameGroup}
               />
@@ -793,14 +1073,18 @@ export default function App() {
               seed={monitorSeed}
               onSeedApplied={() => setMonitorSeed(null)}
               onOpenWatch={(ids, kind) => {
+                nextRequestSeq(taskNavigationSeq);
                 if (ids && ids.length > 0) setWatchSeed({ ids, nonce: Date.now(), kind });
                 setTab("watch");
               }}
               onOpenRoomFiles={(room) => {
+                nextRequestSeq(taskNavigationSeq);
                 preloadRoomRecordingsPage();
+                roomFilesRef.current = room;
                 setRoomFiles(room);
               }}
               onOpenTasks={(roomId) => {
+                nextRequestSeq(taskNavigationSeq);
                 setTaskSeed({ roomId, nonce: Date.now() });
                 setTab("tasks");
               }}
@@ -817,47 +1101,53 @@ export default function App() {
             <TasksPage
               seed={taskSeed}
               onSeedApplied={() => setTaskSeed(null)}
-              onOpenSettings={(page) => openSettings(page)}
-              onOpenMonitor={() => setTab("monitor")}
-              onOpenRoom={(roomId) => {
-                setRoomFiles(null);
-                setMonitorSeed({ roomId, nonce: Date.now() });
+              onOpenSettings={(page, platform) => openSettings(page, platform)}
+              onOpenMonitor={() => {
+                nextRequestSeq(taskNavigationSeq);
                 setTab("monitor");
               }}
-              onOpenRoomFiles={async (roomId) => {
-                preloadRoomRecordingsPage();
-                try {
-                  const view = (await roomsList()).find((item) => item.room.id === roomId);
-                  if (!view) {
-                    notify.error(t("tasks.openFilesMissing"));
-                    return;
-                  }
-                  setRoomFiles(view.room);
-                  setTab("monitor");
-                } catch (err) {
-                  reportError(err);
-                }
-              }}
+              onOpenRoom={(roomId) => void openTaskRoom(roomId)}
+              onOpenRoomFiles={(roomId) => void openTaskRoomFiles(roomId)}
             />
           </Suspense>
         ) : (
           <Suspense fallback={<PageLoadingFallback />}>
             <SettingsView
               initialPage={settingsPage ?? undefined}
+              accountFocus={settingsAccountFocus}
+              onAccountFocusHandled={clearSettingsAccountFocus}
               onDirtyChange={markSettingsDirty}
               onRegisterSave={registerSettingsSave}
               onRegisterSync={registerSettingsSync}
-              onSaved={(settings) => {
-                autoPlaySaveSeqRef.current += 1;
-                setAutoPlaySameGroup(settings.autoPlaySameGroup === true);
+              writeImmediate={writeImmediate}
+              settingsConfirmation={settingsConfirmation}
+              onSaveCommitted={() => tabNavigatorRef.current?.invalidatePendingUndo?.()}
+              onSaved={(settings, writeOrder) => {
+                autoPlayController.applyCommitted(settings.autoPlaySameGroup === true, writeOrder);
                 acceptNoticePreferences(settings);
-                const mode = (settings.theme as ThemeMode) ?? "light";
-                // 保存其他字段时不要重放主题：只在主题真的变化时应用，避免整页闪一下。
-                if (mode !== theme) {
-                  setTheme(mode);
-                  setAppearance(applyTheme(mode));
-                }
+                // 只应用后端确认值；仅当同字段在途顶栏写入晚于本次保存时才保留预览，
+                // 更早的顶栏写入即使回包迟到也不能压过本次已确认保存。
+                const pendingThemeOrder = preferencePersistence.getLatestPendingOrder("theme");
+                const pendingLanguageOrder =
+                  preferencePersistence.getLatestPendingOrder("language");
+                const themePending =
+                  pendingThemeOrder !== null &&
+                  pendingThemeOrder > writeOrder;
+                const languagePending =
+                  pendingLanguageOrder !== null &&
+                  pendingLanguageOrder > writeOrder;
+                const toastLanguage = applyConfirmedSettingsPreferences({
+                  settings,
+                  themePending,
+                  languagePending,
+                  theme: themeCoordinator,
+                  resolveLanguagePreference,
+                  applyLanguagePreference: setLanguagePreference,
+                  currentLanguage: () =>
+                    i18n.resolvedLanguage === "zh-CN" ? "zh-CN" : "en-US",
+                });
                 refreshFfmpeg();
+                return toastLanguage;
               }}
             />
           </Suspense>

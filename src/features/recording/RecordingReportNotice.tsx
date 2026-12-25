@@ -13,6 +13,8 @@ type NoticeProps = {
   detail?: boolean;
   /** 大于 1 时补充“已保存 N 段”。 */
   segments?: number;
+  /** 默认保留既有 warn/info 圆点；任务中心等无点界面可传 false。 */
+  showDots?: boolean;
   className?: string;
 };
 
@@ -42,6 +44,7 @@ export function RecordingReportNotice({
   variant = "light",
   detail = false,
   segments,
+  showDots = true,
   className,
 }: NoticeProps) {
   const { t } = useTranslation();
@@ -80,7 +83,7 @@ export function RecordingReportNotice({
       {lines.length > 0 ? (
         <div className={detail ? "space-y-1" : "space-y-0.5"}>
           {lines.map((line, index) => {
-            const dotClass = lineDotClassName(line, dark);
+            const dotClass = showDots ? lineDotClassName(line, dark) : null;
             return (
               <div key={`${line.kind}-${index}`} className="flex min-w-0 items-start gap-1.5">
                 {dotClass ? (

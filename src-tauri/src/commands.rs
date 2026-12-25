@@ -89,17 +89,35 @@ pub async fn demo_stream(state: State<'_, AppState>) -> Result<StreamDescriptor,
 
 #[tauri::command]
 pub async fn rooms_list(state: State<'_, AppState>) -> Result<Vec<RoomView>, AppError> {
-    let rooms = state.db.list_rooms()?;
-    Ok(rooms
-        .into_iter()
-        .map(|room| state.recorder.view_for_room(room))
-        .collect())
+    let db = state.db.clone();
+    let recorder = state.recorder.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let rooms = db.list_rooms()?;
+        Ok(rooms
+            .into_iter()
+            .map(|room| recorder.view_for_room(room))
+            .collect())
+    })
+    .await
+    .map_err(|err| AppError::Internal(err.to_string()))?
 }
 
 /// 已移除的直播间：房间信息 + 剩余录像汇总，供监控页底部入口找回。
 #[tauri::command]
 pub async fn removed_rooms(state: State<'_, AppState>) -> Result<Vec<RemovedRoom>, AppError> {
-    state.db.list_removed_rooms()
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || db.list_removed_rooms())
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
+/// 配置/暂停/身份边界到来时清掉该房间的检查统计与排期快照，避免展示旧状态或旧路径。
+fn forget_monitor_progress(state: &AppState, room_id: &str) {
+    state.monitor_stats.forget_room(room_id);
+    if let Ok(mut statuses) = state.monitor_status.lock() {
+        statuses.remove(room_id);
+    }
+    crate::monitor::note_room_snapshot_changed_for(room_id);
 }
 
 /// 恢复一个已移除的直播间；下一次监控轮询会立刻刷新它。
@@ -114,6 +132,7 @@ pub async fn room_restore(
     // 恢复视作新身份：清掉旧证据与代次，旧回包/旧任务不得接续；旧在播快照不触发自动开录。
     crate::monitor::bump_room_epoch(&id);
     crate::monitor::forget_room_evidence(&id);
+    forget_monitor_progress(&state, &id);
     let room = state
         .db
         .get_room(&id)?
@@ -177,6 +196,8 @@ fn room_auto_start_on_add(room: &RoomRecord, trusted_title: Option<&str>) -> boo
 /// 新建或软删重加都算新身份：先清掉旧刷新/旧任务/旧离线证据，再登记本次新鲜房态响应，
 /// 让 start_checked 能取到本场真实标题与开播时间来源；旧观测不得污染重加。
 fn register_fresh_room_observation(room: &RoomRecord, info: &crate::platform::RoomInfo) -> bool {
+    // 先使旧缓存快照失效，再推进身份代次，避免旧缓存行配新 epoch。
+    crate::monitor::note_room_snapshot_changed_for(&room.id);
     crate::monitor::bump_room_epoch(&room.id);
     crate::monitor::forget_room_evidence(&room.id);
     crate::monitor::evidence::observe(room, info) != crate::monitor::evidence::Verdict::Stale
@@ -440,8 +461,9 @@ pub async fn room_add(
     };
 
     let room = state.db.insert_room(&draft, &info)?;
-    // 新建或软删重加都算新身份：先清掉旧证据，再登记本次新鲜房态响应，
+    // 新建或软删重加都算新身份：先清掉旧监控进度与证据，再登记本次新鲜房态响应，
     // 保留真实标题与开播时间来源（与手动开录的 observe 语义一致）。
+    forget_monitor_progress(&state, &room.id);
     let observed = register_fresh_room_observation(&room, &info);
     state.recorder.clear_detect_error(&room.id);
     tracing::info!(
@@ -1430,7 +1452,8 @@ pub async fn room_remove(
     tracing::info!(target: "omnirec_lib::commands", room_id = %id, "移除房间");
     // 先记下 broker 清理所需的平台/房间键；mark_room_removed 之后房间行已被软删。
     let target = room_broker_target(&state.db, &id)?;
-    // 删除重加后旧刷新/旧任务不得接管新房间：递增身份代次并清空房态证据与通知成员。
+    // 删除重加后旧刷新/旧任务不得接管新房间：先让旧缓存失效，再递增身份代次并清空证据与通知成员。
+    forget_monitor_progress(&state, &id);
     crate::monitor::bump_room_epoch(&id);
     crate::monitor::forget_room_evidence(&id);
     crate::proxy::notice::remove_room(&id);
@@ -1473,6 +1496,7 @@ pub async fn room_refresh(
         .filter(|room| room.removed_at.is_none())
         .ok_or_else(|| AppError::Internal("房间不存在".into()))?;
     let epoch = crate::monitor::room_epoch(&room.id);
+    let generation = crate::monitor::room_check_generation(&room.id);
     let reference = room_ref(&room);
     state.broker.invalidate(&reference);
     let fetched =
@@ -1481,9 +1505,15 @@ pub async fn room_refresh(
     let info = match fetched {
         Ok(info) => info,
         Err(err) => {
-            // 失败只留尝试记录：保留上次有效资料与成功时间、在播状态和录制状态。
+            // 失败只留尝试记录（仅 updated_at）：保留上次有效资料与成功时间、在播状态和录制状态，
+            // 也不失效健康快照或伪造调度成功；与成功落库按同房提交锁串行。
             if crate::monitor::room_epoch(&room.id) == epoch {
-                let _ = state.db.touch_room(&room.id);
+                let _commit = state.recorder.room_commit(&room.id).await;
+                if crate::monitor::room_epoch(&room.id) == epoch
+                    && !state.db.room_removed(&id).unwrap_or(true)
+                {
+                    let _ = state.db.touch_room(&room.id);
+                }
             }
             return Err(err.into());
         }
@@ -1497,7 +1527,7 @@ pub async fn room_refresh(
         &state.recorder,
         &room,
         info,
-        Some(epoch),
+        Some(crate::monitor::CheckIdentity { epoch, generation }),
     )
     .await;
 
@@ -1530,7 +1560,12 @@ pub async fn room_set_auto_record(
             "监控已暂停，恢复监控后才能开启自动录制".into(),
         ));
     }
+    let changed = room.auto_record != enabled;
     state.db.set_auto_record(&id, enabled)?;
+    if changed {
+        // 自动录制开关影响监控判断：旧检查状态、路径与在途回包不得跨配置复用。
+        forget_monitor_progress(&state, &id);
+    }
     let mut room = room;
     room.auto_record = enabled;
 
@@ -1564,7 +1599,17 @@ pub async fn room_set_monitor(
 ) -> Result<(), AppError> {
     tracing::info!(target: "omnirec_lib::commands", room_id = %id, paused, "设置房间监控");
     let _commit = state.recorder.room_commit(&id).await;
+    let current = state
+        .db
+        .get_room(&id)?
+        .ok_or_else(|| AppError::Internal("房间不存在".into()))?;
+    let changed = current.monitor_paused != paused;
     state.db.set_monitor_paused(&id, paused)?;
+    if changed {
+        // 暂停/恢复都是边界：旧在途检查、旧监控状态与最近检查路径不得跨暂停复用。
+        // 重复设置相同暂停值不清空当前健康状态。
+        forget_monitor_progress(&state, &id);
+    }
     if paused {
         // 暂停监控只撤销待启动/补试，不打断正在录制的健康会话。
         state.recorder.cancel_scene_start(&id);
@@ -1687,6 +1732,7 @@ pub async fn room_set_rules(
     if keywords_changed {
         // 正式录制中实质修改规则：结束尚未完成的首次标题核对，不拿新规则追删当前录像。
         state.recorder.cancel_title_review(&id);
+        forget_monitor_progress(&state, &id);
     }
     state.recorder.broadcast_room(&app, &id);
     if keywords_changed {
@@ -2041,9 +2087,18 @@ pub async fn record_stop(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
+    expected_session_id: Option<String>,
 ) -> Result<(), AppError> {
     tracing::info!(target: "omnirec_lib::commands", room_id = %id, "手动停止录制");
-    state.recorder.stop(&app, &id, "stopped").await?;
+    match expected_session_id {
+        Some(expected_session_id) => {
+            state
+                .recorder
+                .stop_expected_session(&app, &id, &expected_session_id, "stopped")
+                .await?;
+        }
+        None => state.recorder.stop(&app, &id, "stopped").await?,
+    }
     Ok(())
 }
 
@@ -2302,6 +2357,41 @@ async fn stop_local_playback_for_session(state: &AppState, session_id: &str) {
     }
 }
 
+fn notify_recovery_changes(app: &AppHandle) {
+    crate::recorder::notify_recovery_changes(|event| {
+        let _ = app.emit(event, ());
+    });
+}
+
+pub(crate) fn manual_post_changes(
+    session: &RecordSession,
+    outcome: &crate::post::PostOutcome,
+    mut emit: impl FnMut(&'static str, Option<&str>),
+) {
+    if outcome.state == crate::post::STATE_DONE {
+        let group = session.group_id.as_deref().unwrap_or(&session.id);
+        emit("recording://report-changed", Some(group));
+        crate::recorder::notify_recovery_changes(|event| emit(event, None));
+    } else {
+        emit(EVENT_ROOMS_CHANGED, None);
+    }
+}
+
+fn notify_manual_post(
+    app: &AppHandle,
+    state: &AppState,
+    session: &RecordSession,
+    outcome: &crate::post::PostOutcome,
+) {
+    manual_post_changes(session, outcome, |event, group| {
+        let _ = app.emit(event, group);
+    });
+    if outcome.recovered_finalize {
+        crate::cross_clip::schedule(&state.db, Some(&session.id));
+        auto_merge::schedule(app, Some(session.id.clone()));
+    }
+}
+
 /// 转封装成 mp4（只换容器，不重编码）。
 #[tauri::command]
 pub async fn session_remux(
@@ -2342,7 +2432,8 @@ pub async fn session_remux(
         crate::post::ManualPost::Remux,
     )
     .await;
-    let _ = app.emit(EVENT_ROOMS_CHANGED, ());
+    drop(_media);
+    notify_manual_post(&app, &state, &session, &outcome);
     if outcome.state != crate::post::STATE_DONE {
         let reason = outcome.error.unwrap_or_else(|| "转封装失败".to_string());
         return Err(if outcome.state == crate::post::STATE_CANCELLED {
@@ -2848,8 +2939,9 @@ pub async fn finalize_retry(
                 let group = row.group_id.unwrap_or(row.id);
                 let _ = app.emit("recording://report-changed", &group);
             }
+            crate::cross_clip::schedule(&state.db, Some(&owner));
             auto_merge::schedule(&app, Some(owner));
-            let _ = app.emit(EVENT_ROOMS_CHANGED, ());
+            notify_recovery_changes(&app);
             Ok(())
         }
         Err(err) => {
@@ -2859,12 +2951,43 @@ pub async fn finalize_retry(
     }
 }
 
+pub(crate) fn post_retry_source(
+    db: &crate::db::Db,
+    session: &RecordSession,
+) -> Result<PathBuf, AppError> {
+    if session.status == "recording" {
+        return Err(AppError::User("这段还在录制，先停下再处理".into()));
+    }
+    let pending_output = db.has_pending_post_output(&session.id)?;
+    if !matches!(
+        session.post_state.as_str(),
+        crate::post::STATE_FAILED | crate::post::STATE_CANCELLED
+    ) && !pending_output
+    {
+        return Err(AppError::User("只有失败或已取消的后处理才能重试".into()));
+    }
+    if !pending_output && (session.reason.as_deref() == Some("empty") || session.file_size <= 0) {
+        return Err(AppError::User("这段录像没有可重试的源文件".into()));
+    }
+    let source = session
+        .source_path
+        .clone()
+        .or_else(|| session.file_path.clone())
+        .ok_or_else(|| AppError::User("这段录像没有可处理的源文件".into()))?;
+    let source_path = PathBuf::from(&source);
+    if !pending_output && (!source_path.is_absolute() || !source_path.is_file()) {
+        return Err(AppError::User("源封装文件已不存在，无法重试".into()));
+    }
+    Ok(source_path)
+}
+
 /// 重试一条失败/取消的后处理：仍按当前设置执行，成功的派生文件重新写库。
 #[tauri::command]
 pub async fn post_retry(
     app: AppHandle,
     state: State<'_, AppState>,
     session_id: String,
+    expected: Option<crate::task_center::PostRetryTarget>,
 ) -> Result<PostResult, AppError> {
     let _command = state.admit_media_command().await?;
     stop_local_playback_for_session(&state, &session_id).await;
@@ -2876,26 +2999,10 @@ pub async fn post_retry(
         .try_write_owned()
         .map_err(|_| AppError::User("这场录像还有媒体任务，先结束任务再操作".into()))?;
     let session = session_file(&state, &session_id)?;
-    if session.status == "recording" {
-        return Err(AppError::User("这段还在录制，先停下再处理".into()));
+    if let Some(expected) = expected {
+        expected.verify(&state.db, &session)?;
     }
-    let pending_output = state.db.has_pending_post_output(&session_id)?;
-    if !matches!(
-        session.post_state.as_str(),
-        crate::post::STATE_FAILED | crate::post::STATE_CANCELLED
-    ) && !pending_output
-    {
-        return Err(AppError::User("只有失败或已取消的后处理才能重试".into()));
-    }
-    let source = session
-        .source_path
-        .clone()
-        .or_else(|| session.file_path.clone())
-        .ok_or_else(|| AppError::User("这段录像没有可处理的源文件".into()))?;
-    let source_path = PathBuf::from(&source);
-    if !pending_output && (!source_path.is_absolute() || !source_path.is_file()) {
-        return Err(AppError::User("源封装文件已不存在，无法重试".into()));
-    }
+    let source_path = post_retry_source(&state.db, &session)?;
     let settings = crate::settings::load(&state.db);
     let mut cfg = crate::post::PostConfig::from_settings(&settings);
     if matches!(
@@ -2918,7 +3025,7 @@ pub async fn post_retry(
     .await;
     if outcome.state != crate::post::STATE_DONE {
         // 失败/取消必须冒泡成错误：前端此前只按 Ok 提示成功，会把失败说成完成（文档 196-11）。
-        let _ = app.emit(EVENT_ROOMS_CHANGED, ());
+        notify_manual_post(&app, &state, &session, &outcome);
         let message = outcome.error.unwrap_or_else(|| "后处理未完成".to_string());
         return Err(if outcome.state == crate::post::STATE_CANCELLED {
             AppError::User(message)
@@ -2938,7 +3045,8 @@ pub async fn post_retry(
             }
         }
     }
-    let _ = app.emit(EVENT_ROOMS_CHANGED, ());
+    drop(_media);
+    notify_manual_post(&app, &state, &session, &outcome);
     Ok(PostResult {
         overlap_message: None,
         kind: "post".into(),
@@ -2956,7 +3064,10 @@ pub async fn post_retry(
 
 /// 取消一条正在排队/执行的后处理。
 #[tauri::command]
-pub fn post_cancel(session_id: String) -> usize {
+pub fn post_cancel(session_id: String, task_id: Option<String>) -> usize {
+    if let Some(task_id) = task_id {
+        return crate::post::cancel_task(&session_id, &task_id);
+    }
     let post = crate::post::cancel_session(&session_id);
     let merge = crate::postprocess::cancel_merge(&session_id);
     post + merge
@@ -3123,27 +3234,31 @@ pub async fn recording_reports(
     if session_ids.len() > 256 || session_ids.iter().any(|id| id.len() > 128) {
         return Err(AppError::User("请分批查询录像详情".into()));
     }
-    let keys = state
-        .db
-        .report_groups(&deduplicate_session_ids(session_ids))?;
-    let mut groups = HashMap::new();
-    let mut reports = serde_json::Map::new();
-    for (id, group) in keys {
-        let report = match groups.entry(group.clone()) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let mut report = state.db.recording_report(&group)?;
-                if let Some(obj) = report.as_object_mut() {
-                    state.db.annotate_delivery(&group, obj)?;
+    let db = state.db.clone();
+    let session_ids = deduplicate_session_ids(session_ids);
+    tauri::async_runtime::spawn_blocking(move || {
+        let keys = db.report_groups(&session_ids)?;
+        let mut groups: HashMap<String, serde_json::Value> = HashMap::new();
+        let mut reports = serde_json::Map::new();
+        for (id, group) in keys {
+            let report = match groups.entry(group.clone()) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let mut report = db.recording_report(&group)?;
+                    if let Some(obj) = report.as_object_mut() {
+                        db.annotate_delivery(&group, obj)?;
+                    }
+                    entry.insert(report)
                 }
-                entry.insert(report)
+            };
+            if !report.is_null() {
+                reports.insert(id, report.clone());
             }
-        };
-        if !report.is_null() {
-            reports.insert(id, report.clone());
         }
-    }
-    Ok(reports.into())
+        Ok(serde_json::Value::Object(reports))
+    })
+    .await
+    .map_err(|err| AppError::Internal(err.to_string()))?
 }
 
 #[tauri::command]
@@ -3695,8 +3810,26 @@ pub(crate) async fn run_merge_inner(
         Option<String>,
     ) -> crate::jobs::JobGuard = crate::jobs::Jobs::begin;
     let job = jobs.begin_for("merge", title, None, Some(merge_cancel_id.clone()), room_id);
-    let result =
-        execute_merge_with_cancel(db, &receipt, plan, app, Some(cancel_rx.clone()), &request).await;
+    let progress = postprocess::Progress {
+        job: &job,
+        app,
+        session: &merge_cancel_id,
+        clip_ms: &[],
+        total_ms: 0,
+        offset_ms: 0,
+        stage: "merging",
+        part: None,
+    };
+    job.progress(0, "preparing", None);
+    let result = execute_merge_with_cancel(
+        db,
+        &receipt,
+        plan,
+        Some(progress),
+        Some(cancel_rx.clone()),
+        &request,
+    )
+    .await;
     // 登记成功后到达的取消请求不能把已保存的成片标成取消。
     let cancelled = result
         .as_ref()
@@ -3787,9 +3920,9 @@ async fn execute_merge(
     db: &crate::db::Db,
     receipt: &Path,
     plan: MergePlan,
-    app: Option<&AppHandle>,
+    _app: Option<&AppHandle>,
 ) -> Result<PostResult, AppError> {
-    execute_merge_with_cancel(db, receipt, plan, app, None, &MergeRequest::Manual(None))
+    execute_merge_with_cancel(db, receipt, plan, None, None, &MergeRequest::Manual(None))
         .await
         .map(|(merged, _)| merged)
 }
@@ -3798,7 +3931,7 @@ async fn execute_merge_with_cancel(
     db: &crate::db::Db,
     receipt: &Path,
     plan: MergePlan,
-    app: Option<&AppHandle>,
+    progress: Option<postprocess::Progress<'_>>,
     cancel: Option<tokio::sync::watch::Receiver<bool>>,
     request: &MergeRequest,
 ) -> Result<(PostResult, String), AppError> {
@@ -3812,6 +3945,11 @@ async fn execute_merge_with_cancel(
         .output_dir
         .as_deref()
         .ok_or_else(|| missing_files_error(&plan.missing))?;
+    let committing = || {
+        if let Some(p) = progress {
+            p.job.progress(99, "committing", None);
+        }
+    };
     let journal = merge_publication::load(receipt)?;
     if merge_cancel_requested(cancel.as_ref()) {
         let work_id = match &journal {
@@ -3825,6 +3963,7 @@ async fn execute_merge_with_cancel(
         merge_publication::Journal::Ready(pending) => {
             match merge_publication::resume(parent, &pending)? {
                 merge_publication::Resume::Publish => {
+                    committing();
                     return finish_merge_registration(db, receipt, parent, *pending).await;
                 }
                 merge_publication::Resume::Restart => {
@@ -3840,6 +3979,7 @@ async fn execute_merge_with_cancel(
         let resumable = pending.session.id == work_id
             && merge_publication::resume(parent, &pending)? == merge_publication::Resume::Publish;
         if resumable {
+            committing();
             return finish_merge_registration(db, receipt, parent, pending).await;
         }
         // ready.json 存在但成品与 out.mp4 都不在了：这次暂存已失效。
@@ -3870,12 +4010,7 @@ async fn execute_merge_with_cancel(
         return Err(err);
     }
     let total_ms = edit.preview.duration_ms;
-    let progress = app.map(|app| postprocess::Progress {
-        app,
-        task: "merge",
-        total_ms,
-        offset_ms: 0,
-    });
+    let progress = progress.map(|p| postprocess::Progress { total_ms, ..p });
     let saved = {
         let dir = dir.clone();
         let token = edit.preview.token.clone();
@@ -3903,8 +4038,9 @@ async fn execute_merge_with_cancel(
         {
             Ok(merged) => merged,
             Err(err) => {
+                // 此分支尚无可恢复的视频检查点，只清理本次未完成的暂存。
+                discard_merge_work(receipt, parent, &work_id);
                 if merge_cancel_requested(cancel.as_ref()) || is_merge_cancel_error(&err) {
-                    discard_merge_work(receipt, parent, &work_id);
                     return Err(AppError::User("合并已取消".into()));
                 }
                 return Err(err);
@@ -3915,6 +4051,9 @@ async fn execute_merge_with_cancel(
     if merge_cancel_requested(cancel.as_ref()) {
         discard_merge_work(receipt, parent, &work_id);
         return Err(AppError::User("合并已取消".into()));
+    }
+    if let Some(p) = progress {
+        p.job.progress(99, "validating", None);
     }
     edit.ensure_current(&plan.rows, &plan.files).await?;
     let archives = plan
@@ -4004,6 +4143,7 @@ async fn execute_merge_with_cancel(
             return Err(err);
         }
     }
+    committing();
     finish_merge_registration(db, receipt, parent, pending).await
 }
 
@@ -7145,6 +7285,146 @@ mod tests {
     }
 
     #[test]
+    fn csv_export_headers_and_columns_stay_stable_in_chinese_and_english() {
+        let folder = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(Path::new(":memory:")).unwrap();
+        db.exec_batch_for_test(
+            "INSERT INTO room (id,platform,room_key,canonical_url,host_name,title,created_at,updated_at)
+             VALUES ('r1','bilibili','100','https://live.bilibili.com/100','主播','直播间',1,1);
+             INSERT INTO record_session (id,room_id,started_at,ended_at,status,file_path,file_size,post_mode,post_state)
+             VALUES ('s1','r1',1,2,'finished','/tmp/a.flv',10,'custom','failed');
+             INSERT INTO task_history (id,kind,title,state,session_id,room_id,started_at,finished_at)
+             VALUES ('manual:s1:retry:1','post','转码','failed','s1','r1',3,4);
+             INSERT INTO task_event (task_id,run_id,kind,stage,state,percent,message,at)
+             VALUES ('manual:s1:retry:1','session:s1','post','post','failed',40,'自定义转码失败',100);",
+        )
+        .unwrap();
+        for (lang, expected_header, expected_stage, expected_state, expected_message) in [
+            (
+                "zh-CN",
+                "时间,平台,房间号,主播,直播间标题,阶段,状态,进度,消息,任务,场次",
+                "后处理",
+                "失败",
+                "自定义转码失败",
+            ),
+            (
+                "en-US",
+                "Time,Platform,Room,Streamer,Title,Stage,State,Progress,Message,Task,Run",
+                "Post",
+                "Failed",
+                "自定义转码失败",
+            ),
+        ] {
+            let target = folder.path().join(format!("events_{lang}.csv"));
+            let exported = write_task_events_csv(
+                &db,
+                target.to_str().unwrap().into(),
+                None,
+                None,
+                None,
+                Some(lang.into()),
+            )
+            .unwrap();
+            assert_eq!((exported.written, exported.total), (1, 1));
+            let content = std::fs::read_to_string(&target).unwrap();
+            let lines: Vec<&str> = content.lines().collect();
+            assert_eq!(lines.len(), 2, "{lang}: {content}");
+            assert_eq!(lines[0], format!("\u{feff}{expected_header}"));
+            let columns: Vec<&str> = lines[1].split(',').collect();
+            assert_eq!(columns.len(), 11, "{lang}: {lines:?}");
+            assert_eq!(columns[1], "\"bilibili\"");
+            assert_eq!(columns[2], "\"100\"");
+            assert_eq!(columns[3], "\"主播\"");
+            assert_eq!(columns[4], "\"直播间\"");
+            assert_eq!(columns[5], format!("\"{expected_stage}\""));
+            assert_eq!(columns[6], format!("\"{expected_state}\""));
+            assert_eq!(columns[7], "40");
+            assert_eq!(columns[8], format!("\"{expected_message}\""));
+            assert_eq!(columns[9], "\"manual:s1:retry:1\"");
+            assert_eq!(columns[10], "\"session:s1\"");
+        }
+    }
+
+    #[test]
+    fn csv_export_localizes_checking_media_and_internal_repair_stages() {
+        let folder = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(Path::new(":memory:")).unwrap();
+        db.exec_batch_for_test(
+            "INSERT INTO room (id,platform,room_key,canonical_url,host_name,title,created_at,updated_at)
+             VALUES ('r1','bilibili','100','https://live.bilibili.com/100','主播','直播间',1,1);
+             INSERT INTO record_session (id,room_id,started_at,ended_at,status,file_path,file_size,post_mode,post_state)
+             VALUES ('s1','r1',1,2,'finished','/tmp/a.flv',10,'custom','failed');
+             INSERT INTO task_event (task_id,run_id,kind,stage,state,percent,message,at)
+             VALUES ('phase:check','session:s1','record','checking_media','failed',40,'中性正文甲',100),
+                    ('phase:repair','session:s1','record','internal_repair','done',100,'中性正文乙',200);",
+        )
+        .unwrap();
+
+        for (lang, check_label, repair_label, check_query, repair_query) in [
+            ("zh-CN", "检查录像", "录像修复", "检查录像", "录像修复"),
+            (
+                "en-US",
+                "Checking recording",
+                "Recording repair",
+                "Checking recording",
+                "Recording repair",
+            ),
+        ] {
+            let all_path = folder.path().join(format!("all_{lang}.csv"));
+            let all = write_task_events_csv(
+                &db,
+                all_path.to_str().unwrap().into(),
+                None,
+                None,
+                None,
+                Some(lang.into()),
+            )
+            .unwrap();
+            assert_eq!((all.written, all.total), (2, 2), "{lang}");
+            let content = std::fs::read_to_string(&all_path).unwrap();
+            assert!(
+                content.contains(&format!("\"{check_label}\"")),
+                "{lang}: {content}"
+            );
+            assert!(
+                content.contains(&format!("\"{repair_label}\"")),
+                "{lang}: {content}"
+            );
+            assert!(!content.contains("\"checking_media\""));
+            assert!(!content.contains("\"internal_repair\""));
+
+            // 正文不含阶段词时，按中英文阶段名检索并导出仍命中对应行。
+            for (query, expected_stage, expected_task, expected_message) in [
+                (check_query, check_label, "phase:check", "中性正文甲"),
+                (repair_query, repair_label, "phase:repair", "中性正文乙"),
+            ] {
+                let target =
+                    folder
+                        .path()
+                        .join(format!("{}_{}.csv", expected_task.replace(':', "_"), lang));
+                let exported = write_task_events_csv(
+                    &db,
+                    target.to_str().unwrap().into(),
+                    Some(query.into()),
+                    None,
+                    Some("bilibili".into()),
+                    Some(lang.into()),
+                )
+                .unwrap();
+                assert_eq!((exported.written, exported.total), (1, 1), "{lang}/{query}");
+                let csv = std::fs::read_to_string(&target).unwrap();
+                let lines: Vec<&str> = csv.lines().collect();
+                assert_eq!(lines.len(), 2, "{lang}/{query}: {csv}");
+                let columns: Vec<&str> = lines[1].split(',').collect();
+                assert_eq!(columns.len(), 11);
+                assert_eq!(columns[5], format!("\"{expected_stage}\""));
+                assert_eq!(columns[8], format!("\"{expected_message}\""));
+                assert_eq!(columns[9], format!("\"{expected_task}\""));
+            }
+        }
+    }
+
+    #[test]
     fn csv_export_uses_readable_labels_and_blocks_formulas() {
         assert_eq!(csv_stage(None, "merging"), "合并");
         assert_eq!(csv_stage(None, "postprocessing"), "后处理");
@@ -7159,8 +7439,14 @@ mod tests {
         assert_eq!(csv_stage(Some("en-US"), "thumbnail"), "Cover");
         assert_eq!(csv_state(Some("en-US"), "running"), "Running");
         assert_eq!(csv_state(Some("en-US"), "partial"), "Partially completed");
-        assert!(csv_header(None).starts_with("时间,平台"));
-        assert!(csv_header(Some("en-US")).starts_with("Time,Platform"));
+        assert_eq!(
+            csv_header(None),
+            "时间,平台,房间号,主播,直播间标题,阶段,状态,进度,消息,任务,场次"
+        );
+        assert_eq!(
+            csv_header(Some("en-US")),
+            "Time,Platform,Room,Streamer,Title,Stage,State,Progress,Message,Task,Run"
+        );
 
         assert_eq!(csv_cell("=1+1"), "\"'=1+1\"");
         assert_eq!(csv_cell("  @cmd"), "\"'  @cmd\"");
@@ -7722,10 +8008,15 @@ pub fn proxy_claim_notice() -> Option<omnirec_ipc::AppNotice> {
 // ---- 设置 ----
 
 #[tauri::command]
-pub fn settings_get(state: State<'_, AppState>) -> Result<Settings, AppError> {
-    let settings = crate::settings::load_strict(&state.db)?;
-    crate::settings::sync_proxy_after_reread(&state.db);
-    Ok(settings)
+pub async fn settings_get(state: State<'_, AppState>) -> Result<Settings, AppError> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let settings = crate::settings::load_strict(&db)?;
+        crate::settings::sync_proxy_after_reread(&db);
+        Ok(settings)
+    })
+    .await
+    .map_err(|err| AppError::Internal(err.to_string()))?
 }
 
 #[tauri::command]
@@ -8797,16 +9088,19 @@ pub async fn task_center(
     let recorder = state.recorder.clone();
     let jobs = state.jobs.clone();
     let monitor_status = state.monitor_status.clone();
+    let monitor_stats = state.monitor_stats.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let ffmpeg_path = crate::ffmpeg::path_string();
-        crate::task_center::build(
+        let mut center = crate::task_center::build(
             &db,
             &recorder,
             &jobs,
             &monitor_status,
             ffmpeg_path.as_deref(),
             history.unwrap_or(100),
-        )
+        )?;
+        crate::task_center::apply_monitor_stats(&mut center, &monitor_stats);
+        Ok(center)
     })
     .await
     .map_err(|e| AppError::Internal(e.to_string()))?
@@ -8815,7 +9109,7 @@ pub async fn task_center(
 /// 任务中心详情的时间线：只读当前 Run，避免首屏把上千场事件全部拉进内存。
 /// session:group 会展开为同组所有片段的 session 事件；按 (at, id) 游标向更早翻页。
 #[tauri::command]
-pub fn task_run_events(
+pub async fn task_run_events(
     state: State<'_, AppState>,
     run_id: String,
     before_at: Option<i64>,
@@ -8823,46 +9117,56 @@ pub fn task_run_events(
     after_id: Option<i64>,
     limit: Option<usize>,
 ) -> Result<omnirec_ipc::TaskEventPage, AppError> {
-    let mut event_run_ids = vec![run_id.clone()];
-    if let Some(group_id) = run_id.strip_prefix("session:") {
-        for member in state.db.session_group_ids(group_id)? {
-            let alias = format!("session:{member}");
-            if !event_run_ids.contains(&alias) {
-                event_run_ids.push(alias);
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut event_run_ids = vec![run_id.clone()];
+        if let Some(group_id) = run_id.strip_prefix("session:") {
+            for member in db.session_group_ids(group_id)? {
+                let alias = format!("session:{member}");
+                if !event_run_ids.contains(&alias) {
+                    event_run_ids.push(alias);
+                }
             }
         }
-    }
-    let before = before_at.zip(before_id);
-    let limit = limit.unwrap_or(200);
-    let mut page = match after_id {
-        Some(id) => state.db.task_event_after(&event_run_ids, id, limit)?,
-        None => state.db.task_event_page(&event_run_ids, before, limit)?,
-    };
-    for event in &mut page.events {
-        crate::i18n::localize_task_message(&mut event.message);
-    }
-    Ok(page)
+        let before = before_at.zip(before_id);
+        let limit = limit.unwrap_or(200);
+        let mut page = match after_id {
+            Some(id) => db.task_event_after(&event_run_ids, id, limit)?,
+            None => db.task_event_page(&event_run_ids, before, limit)?,
+        };
+        for event in &mut page.events {
+            crate::i18n::localize_task_message(&mut event.message);
+        }
+        Ok(page)
+    })
+    .await
+    .map_err(|err| AppError::Internal(err.to_string()))?
 }
 
 /// 跨 Run 检索阶段事件，供任务页搜索；结果带房间信息，不受历史窗口限制。
 #[tauri::command]
-pub fn task_event_search(
+pub async fn task_event_search(
     state: State<'_, AppState>,
     query: Option<String>,
     only_failed: Option<bool>,
     platform: Option<String>,
     limit: Option<usize>,
 ) -> Result<TaskEventSearch, AppError> {
-    let mut result = state.db.task_event_search(
-        query.as_deref().unwrap_or_default(),
-        only_failed.unwrap_or(false),
-        platform.as_deref(),
-        limit.unwrap_or(200),
-    )?;
-    for hit in &mut result.hits {
-        crate::i18n::localize_task_message(&mut hit.message);
-    }
-    Ok(result)
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut result = db.task_event_search(
+            query.as_deref().unwrap_or_default(),
+            only_failed.unwrap_or(false),
+            platform.as_deref(),
+            limit.unwrap_or(200),
+        )?;
+        for hit in &mut result.hits {
+            crate::i18n::localize_task_message(&mut hit.message);
+        }
+        Ok(result)
+    })
+    .await
+    .map_err(|err| AppError::Internal(err.to_string()))?
 }
 
 /// 导出的是给人看的 CSV，阶段/状态不能再写内部枚举。
@@ -8879,7 +9183,7 @@ fn csv_header(lang: Option<&str>) -> &'static str {
     if crate::labels::is_english(lang) {
         "Time,Platform,Room,Streamer,Title,Stage,State,Progress,Message,Task,Run"
     } else {
-        "时间,平台,房间号,主播,直播间标题,阶段,状态,进度,消息,任务,Run"
+        "时间,平台,房间号,主播,直播间标题,阶段,状态,进度,消息,任务,场次"
     }
 }
 

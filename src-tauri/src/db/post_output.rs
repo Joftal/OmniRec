@@ -34,6 +34,18 @@ impl Db {
             .map_err(db_err)
     }
 
+    /// 一次读取所有已登记待发布的后处理输出，任务中心据此批量判断可恢复性，
+    /// 不在轮询时按片段逐条查库。
+    pub(crate) fn pending_post_output_ids(&self) -> Result<Vec<String>, AppError> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare("SELECT session_id FROM post_output_receipt")
+            .map_err(db_err)?;
+        let rows = stmt.query_map([], |row| row.get(0)).map_err(db_err)?;
+        rows.collect::<rusqlite::Result<Vec<String>>>()
+            .map_err(db_err)
+    }
+
     #[cfg(test)]
     pub(crate) fn publish_post_output(
         &self,

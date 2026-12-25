@@ -4,6 +4,7 @@ import type { RunView } from "../../lib/bindings/RunView";
 import type { RecordingInfo } from "../../lib/bindings/RecordingInfo";
 import { activeRecordingStatus, phaseStatus, type RoomStatus } from "../monitor/roomStatus.ts";
 import { recordingTaskId } from "../monitor/liveDuration.ts";
+import { recordingWaitKind } from "../recording/recordingWaitKind.ts";
 
 export function recordingForRun(
   run: RunView,
@@ -71,4 +72,28 @@ export function taskStatus(t: TFunction, state: string): RoomStatus {
     default:
       return { label, tone: "neutral" };
   }
+}
+
+export const RECORDING_QUALITY_STATES = ["lower", "higher", "deferred", "alternate"] as const;
+export type RecordingQualityState = (typeof RECORDING_QUALITY_STATES)[number];
+
+/** 仅采信后端确认的 qualityState；未知或缺失值不据此推断降档/替代线路。 */
+export function recordingQualityState(
+  recording: Pick<RecordingInfo, "qualityState"> | null | undefined,
+): RecordingQualityState | null {
+  const raw =
+    typeof recording?.qualityState === "string"
+      ? recording.qualityState.trim().toLowerCase()
+      : "";
+  return (RECORDING_QUALITY_STATES as readonly string[]).includes(raw)
+    ? (raw as RecordingQualityState)
+    : null;
+}
+
+/** 等待网络/修复或正在重连时，等待状态优先于录制/降档文案。 */
+export function recordingWaiting(
+  recording: Pick<RecordingInfo, "phase" | "waitingReason" | "deadlineMs"> | null | undefined,
+): boolean {
+  if (!recording) return false;
+  return recordingWaitKind(recording) != null || recording.phase === "reconnecting";
 }

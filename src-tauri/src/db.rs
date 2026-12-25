@@ -186,6 +186,13 @@ CREATE INDEX IF NOT EXISTS idx_task_event_run_id
 CREATE INDEX IF NOT EXISTS idx_task_event_task
     ON task_event (task_id, at);
 
+-- 事件检索按 (at, id) 倒序取命中与统计；失败筛选索引同时覆盖排序，避免全表排序。
+CREATE INDEX IF NOT EXISTS idx_task_event_at_id
+    ON task_event (at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_task_event_state_at_id
+    ON task_event (state, at DESC, id DESC);
+
 -- 一条录像登记在册的全部文件：主文件、源封装母带、后处理派生文件。
 -- record_session 的 file_path/source_path 仍是播放与兼容的主索引，这张表负责完整清单。
 CREATE TABLE IF NOT EXISTS media_root_history (path TEXT PRIMARY KEY);
@@ -249,6 +256,17 @@ tasks AS (
 pub struct PrunedTaskData {
     pub history: usize,
     pub events: usize,
+}
+
+/// 任务中心一页数据：普通历史页 + 分页之外仍需关注的近 24 小时失败/中断候选。
+#[derive(Debug, Default)]
+pub(crate) struct TaskCenterPage {
+    pub sessions: Vec<RecordSession>,
+    pub tasks: Vec<TaskRecord>,
+    pub attention_sessions: Vec<RecordSession>,
+    pub attention_tasks: Vec<TaskRecord>,
+    /// 后处理取消但全组主文件均已登记，且没有待处理清单或发布回执。
+    pub registered_cancel_groups: std::collections::HashSet<String>,
 }
 
 /// 媒体库筛选条件：全部下推到 SQL，前端不再把 200 条拉回来自己过滤。
@@ -360,6 +378,53 @@ pub struct Db {
 
 type OrphanSessionRow = (String, Option<String>, i64, String, Option<i64>);
 
+/// 监控快照真正依赖的房间字段：不含 updated_at/online_written_at 等纯展示或节流时间。
+/// 写库后对比前后快照，避免 SQLite 对同值 UPDATE 也报告 changed>0 而制造无用作废。
+#[derive(Clone, PartialEq, Eq)]
+struct RoomSnapshotFields {
+    title: String,
+    host_name: String,
+    avatar_url: Option<String>,
+    cover_url: Option<String>,
+    area_name: Option<String>,
+    is_live: bool,
+    started_at: Option<i64>,
+    online: Option<i64>,
+    platform_uid: Option<String>,
+    internal_room_id: Option<String>,
+    batch_follow: bool,
+    last_checked_at: Option<i64>,
+}
+
+fn read_room_snapshot_fields(
+    conn: &Connection,
+    id: &str,
+) -> rusqlite::Result<Option<RoomSnapshotFields>> {
+    conn.query_row(
+        "SELECT title, host_name, avatar_url, cover_url, area_name, is_live, started_at,
+                online, platform_uid, internal_room_id, batch_follow, last_checked_at
+           FROM room WHERE id = ?1",
+        params![id],
+        |row| {
+            Ok(RoomSnapshotFields {
+                title: row.get(0)?,
+                host_name: row.get(1)?,
+                avatar_url: row.get(2)?,
+                cover_url: row.get(3)?,
+                area_name: row.get(4)?,
+                is_live: row.get::<_, i64>(5)? != 0,
+                started_at: row.get(6)?,
+                online: row.get(7)?,
+                platform_uid: row.get(8)?,
+                internal_room_id: row.get(9)?,
+                batch_follow: row.get::<_, i64>(10)? != 0,
+                last_checked_at: row.get(11)?,
+            })
+        },
+    )
+    .optional()
+}
+
 impl Db {
     pub fn open(path: &Path) -> Result<Self, AppError> {
         tracing::debug!(path = %path.display(), "打开数据库");
@@ -385,7 +450,9 @@ impl Db {
             "CREATE INDEX IF NOT EXISTS idx_record_session_group_key
                             ON record_session (COALESCE(group_id, id));
              CREATE INDEX IF NOT EXISTS idx_task_history_session_state_finished
-                            ON task_history (session_id, state, finished_at);",
+                            ON task_history (session_id, state, finished_at);
+             CREATE INDEX IF NOT EXISTS idx_task_history_state_finished
+                            ON task_history (state, finished_at);",
         )
         .map_err(db_err)?;
         // 密钥跟库文件放一起；内存库（单测）落到临时目录，避免在仓库里生成文件。
@@ -626,12 +693,28 @@ impl Db {
         room_key: &str,
         canonical_url: &str,
     ) -> Result<(), AppError> {
-        self.lock()
+        let conn = self.lock();
+        let previous: Option<(String, String)> = conn
+            .query_row(
+                "SELECT room_key, canonical_url FROM room WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(db_err)?;
+        let changed = conn
             .execute(
                 "UPDATE room SET room_key = ?2, canonical_url = ?3 WHERE id = ?1",
                 params![id, room_key, canonical_url],
             )
             .map_err(db_err)?;
+        if changed > 0
+            && previous
+                .as_ref()
+                .is_some_and(|(old_key, old_url)| old_key != room_key || old_url != canonical_url)
+        {
+            crate::monitor::note_room_snapshot_changed_for(id);
+        }
         Ok(())
     }
 
@@ -682,14 +765,30 @@ impl Db {
             .map_err(db_err)?;
         tx.commit().map_err(db_err)?;
         refresh_room_last_session(&conn, keep_id).map_err(db_err)?;
+        // 合并同时改了保留行的配置字段并移除了被并行走：两者都必须及时使缓存失效。
+        crate::monitor::note_room_snapshot_changed_for(keep_id);
+        crate::monitor::note_room_snapshot_changed_for(drop_id);
+        crate::monitor::note_room_membership_changed();
         Ok(())
     }
 
     /// 新房间入库；同平台同房间号视为同一条，更新展示信息并返回。
     pub fn insert_room(&self, room: &RoomRecord, info: &RoomInfo) -> Result<RoomRecord, AppError> {
+        let previous_removed = self
+            .find_room(&room.platform, &room.room_key)?
+            .is_some_and(|existing| existing.removed_at.is_some());
         Self::write_room(&self.lock(), room, info)?;
-        self.find_room(&room.platform, &room.room_key)?
-            .ok_or_else(|| AppError::Internal("房间写入后读取失败".into()))
+        let saved = self
+            .find_room(&room.platform, &room.room_key)?
+            .ok_or_else(|| AppError::Internal("房间写入后读取失败".into()))?;
+        crate::monitor::note_room_snapshot_changed_for(&saved.id);
+        crate::monitor::note_room_membership_changed();
+        // 软删重加等同于恢复：旧身份代次与监控检查代次都不得接续新房间。
+        if previous_removed {
+            crate::monitor::bump_room_epoch(&saved.id);
+            crate::monitor::bump_room_check_generation(&saved.id);
+        }
+        Ok(saved)
     }
 
     fn write_room(conn: &Connection, room: &RoomRecord, info: &RoomInfo) -> Result<(), AppError> {
@@ -802,6 +901,9 @@ impl Db {
         draft.auto_record = auto_record;
         let existing = tx.query_row("SELECT id, removed_at IS NULL, monitor_paused, auto_record FROM room WHERE platform='douyin' AND room_key=?1",
             [&draft.room_key], |r| Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?,r.get::<_,bool>(2)?,r.get::<_,bool>(3)?))).optional().map_err(db_err)?;
+        let restored_removed = existing
+            .as_ref()
+            .is_some_and(|(_, visible, _, _)| !*visible);
         if let Some((id, visible, paused, record)) = existing {
             draft.id = id;
             if visible {
@@ -812,6 +914,13 @@ impl Db {
         Self::write_room(&tx, &draft, info)?;
         tx.execute("UPDATE douyin_follow SET promoted_room_id=?2, is_live=1, updated_at=?3, last_checked_at=?3 WHERE uid=?1", params![uid,draft.id,now_ts()]).map_err(db_err)?;
         tx.commit().map_err(db_err)?;
+        crate::monitor::note_room_snapshot_changed_for(&draft.id);
+        crate::monitor::note_room_membership_changed();
+        crate::monitor::note_douyin_follows_changed();
+        if restored_removed {
+            crate::monitor::bump_room_epoch(&draft.id);
+            crate::monitor::bump_room_check_generation(&draft.id);
+        }
         Ok(Some(draft.id))
     }
 
@@ -842,14 +951,10 @@ impl Db {
         mark_douyin_batch: bool,
     ) -> Result<(), AppError> {
         let conn = self.lock();
-        let existing_host: Option<String> = conn
-            .query_row(
-                "SELECT host_name FROM room WHERE id = ?1",
-                params![id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(db_err)?;
+        let previous_snapshot = read_room_snapshot_fields(&conn, id).map_err(db_err)?;
+        let existing_host: Option<String> = previous_snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.host_name.clone());
         let has_history = existing_host
             .as_deref()
             .is_some_and(|name| !name.trim().is_empty());
@@ -870,8 +975,9 @@ impl Db {
             .filter(|uid| !uid.is_empty())
             .map(str::to_owned)
             .or_else(|| platform_uid_of(info));
-        conn.execute(
-            "UPDATE room SET
+        let changed = conn
+            .execute(
+                "UPDATE room SET
                 title = CASE WHEN ?2 <> '' THEN ?2 ELSE title END,
                 host_name = CASE WHEN ?3 <> '' THEN ?3 ELSE host_name END,
                 avatar_url = COALESCE(?4, avatar_url),
@@ -889,23 +995,29 @@ impl Db {
                 batch_follow = CASE WHEN ?13 = 1 AND platform = 'douyin' THEN 1 ELSE batch_follow END,
                 last_checked_at = ?10, updated_at = ?10
               WHERE id = ?1",
-            params![
-                id,
-                info.room_name,
-                host_name,
-                info.avatar_url,
-                info.cover_url,
-                info.area_name,
-                info.is_live as i64,
-                info.started_at,
-                info.online.map(|value| value as i64),
-                now,
-                platform_uid,
-                internal_room_id_of(info),
-                mark_douyin_batch as i64,
-            ],
-        )
-        .map_err(db_err)?;
+                params![
+                    id,
+                    info.room_name,
+                    host_name,
+                    info.avatar_url,
+                    info.cover_url,
+                    info.area_name,
+                    info.is_live as i64,
+                    info.started_at,
+                    info.online.map(|value| value as i64),
+                    now,
+                    platform_uid,
+                    internal_room_id_of(info),
+                    mark_douyin_batch as i64,
+                ],
+            )
+            .map_err(db_err)?;
+        if changed > 0 {
+            let current_snapshot = read_room_snapshot_fields(&conn, id).map_err(db_err)?;
+            if previous_snapshot != current_snapshot {
+                crate::monitor::note_room_snapshot_changed_for(id);
+            }
+        }
         Ok(())
     }
 
@@ -974,6 +1086,7 @@ impl Db {
                 ],
             )
             .map_err(db_err)?;
+        crate::monitor::note_douyin_follows_changed();
         Ok(())
     }
 
@@ -1066,6 +1179,7 @@ impl Db {
                 ],
             )
             .map_err(db_err)?;
+        crate::monitor::note_douyin_follows_changed();
         Ok(())
     }
 
@@ -1086,6 +1200,9 @@ impl Db {
                 params![uid, monitor as i64, (monitor && auto_record) as i64, now],
             )
             .map_err(db_err)?;
+        if changed > 0 {
+            crate::monitor::note_douyin_follows_changed();
+        }
         Ok(changed > 0)
     }
 
@@ -1103,6 +1220,9 @@ impl Db {
                 .map_err(db_err)?;
         }
         tx.commit().map_err(db_err)?;
+        if removed > 0 {
+            crate::monitor::note_douyin_follows_changed();
+        }
         Ok(removed)
     }
 
@@ -1113,7 +1233,8 @@ impl Db {
         promoted_room_id: &str,
     ) -> Result<(), AppError> {
         let now = now_ts();
-        self.lock()
+        let changed = self
+            .lock()
             .execute(
                 "UPDATE douyin_follow
                     SET promoted_room_id = ?2, is_live = 1, last_checked_at = ?3, updated_at = ?3
@@ -1121,6 +1242,9 @@ impl Db {
                 params![uid, promoted_room_id, now],
             )
             .map_err(db_err)?;
+        if changed > 0 {
+            crate::monitor::note_douyin_follows_changed();
+        }
         Ok(())
     }
 
@@ -1136,7 +1260,20 @@ impl Db {
         internal_room_id: Option<&str>,
     ) -> Result<(), AppError> {
         let now = now_ts();
-        self.lock()
+        let conn = self.lock();
+        let previous: Option<(bool, Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT batch_follow, platform_uid, internal_room_id
+                   FROM room WHERE id = ?1 AND platform = 'douyin'",
+                params![room_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(db_err)?;
+        let Some((old_batch, old_uid, old_internal)) = previous else {
+            return Ok(());
+        };
+        let changed = conn
             .execute(
                 "UPDATE room SET
                     batch_follow = 1,
@@ -1147,6 +1284,13 @@ impl Db {
                 params![room_id, uid, internal_room_id, now],
             )
             .map_err(db_err)?;
+        let next_uid = uid.map(str::to_string).or(old_uid.clone());
+        let next_internal = internal_room_id
+            .map(str::to_string)
+            .or(old_internal.clone());
+        if changed > 0 && (!old_batch || next_uid != old_uid || next_internal != old_internal) {
+            crate::monitor::note_room_snapshot_changed_for(room_id);
+        }
         Ok(())
     }
 
@@ -1161,7 +1305,19 @@ impl Db {
         uid: Option<&str>,
     ) -> Result<(), AppError> {
         let now = now_ts();
-        self.lock()
+        let conn = self.lock();
+        let previous: Option<(bool, Option<String>)> = conn
+            .query_row(
+                "SELECT batch_follow, platform_uid FROM room WHERE id = ?1 AND platform = ?2",
+                params![room_id, platform],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(db_err)?;
+        let Some((old_batch, old_uid)) = previous else {
+            return Ok(());
+        };
+        let changed = conn
             .execute(
                 "UPDATE room SET
                     batch_follow = 1,
@@ -1171,6 +1327,10 @@ impl Db {
                 params![room_id, platform, uid, now],
             )
             .map_err(db_err)?;
+        let next_uid = uid.map(str::to_string).or(old_uid.clone());
+        if changed > 0 && (!old_batch || next_uid != old_uid) {
+            crate::monitor::note_room_snapshot_changed_for(room_id);
+        }
         Ok(())
     }
 
@@ -1180,12 +1340,24 @@ impl Db {
     /// 单房接口。用户重新导入关注时会再次补上标记。
     pub fn clear_batch_follow(&self, room_id: &str) -> Result<(), AppError> {
         let now = now_ts();
-        self.lock()
+        let conn = self.lock();
+        let previous: Option<bool> = conn
+            .query_row(
+                "SELECT batch_follow FROM room WHERE id = ?1",
+                params![room_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        let changed = conn
             .execute(
                 "UPDATE room SET batch_follow = 0, updated_at = ?2 WHERE id = ?1",
                 params![room_id, now],
             )
             .map_err(db_err)?;
+        if changed > 0 && previous == Some(true) {
+            crate::monitor::note_room_snapshot_changed_for(room_id);
+        }
         Ok(())
     }
 
@@ -1237,26 +1409,26 @@ impl Db {
         now: i64,
     ) -> Result<RoomTouchOutcome, AppError> {
         let conn = self.lock();
+        let previous: Option<(Option<i64>, Option<i64>, Option<i64>)> = conn
+            .query_row(
+                "SELECT online, online_written_at, last_checked_at FROM room WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(db_err)?;
+        let Some((old_online_raw, last_written_at, old_checked_at)) = previous else {
+            return Ok(RoomTouchOutcome::default());
+        };
         let new_online = online.map(|value| value as i64);
         let (write_online, online_changed) = match online {
             None => (false, false),
             Some(value) => {
-                let previous: Option<(Option<i64>, Option<i64>)> = conn
-                    .query_row(
-                        "SELECT online, online_written_at FROM room WHERE id = ?1",
-                        params![id],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .optional()
-                    .map_err(db_err)?;
-                let Some((old_online, last_written_at)) = previous else {
-                    return Ok(RoomTouchOutcome::default());
-                };
                 let interval = min_interval.max(0);
                 // 时钟回拨（记录时间在未来）时立即允许重写并校正时间戳，避免人数卡死。
                 let due =
                     last_written_at.is_none_or(|at| at > now || at <= now.saturating_sub(interval));
-                let old_online = old_online.map(|old| old.max(0) as u64);
+                let old_online = old_online_raw.map(|old| old.max(0) as u64);
                 (due, due && old_online != Some(value))
             }
         };
@@ -1270,6 +1442,11 @@ impl Db {
                 params![id, write_online as i64, new_online, now],
             )
             .map_err(db_err)?;
+        // 只有成功时间或在线人数真的变化才使快照失效；同一秒重复写入同一人数
+        // 只动 updated_at，不应让健康状态或缓存无谓重读。
+        if changed > 0 && (old_checked_at != Some(now) || (write_online && online_changed)) {
+            crate::monitor::note_room_snapshot_changed_for(id);
+        }
         Ok(RoomTouchOutcome {
             online_written: changed > 0 && write_online,
             online_changed: changed > 0 && online_changed,
@@ -1277,50 +1454,97 @@ impl Db {
     }
 
     pub fn set_auto_record(&self, id: &str, enabled: bool) -> Result<(), AppError> {
-        self.lock()
+        let changed = self
+            .lock()
             .execute(
-                "UPDATE room SET auto_record = ?2, updated_at = ?3 WHERE id = ?1",
+                "UPDATE room SET auto_record = ?2, updated_at = ?3
+                  WHERE id = ?1 AND auto_record <> ?2",
                 params![id, enabled as i64, now_ts()],
             )
             .map_err(db_err)?;
+        if changed > 0 {
+            // 先标快照版本再推进代次：任何在两步之间读到旧缓存行的调度器
+            // 都会因版本不匹配被拒，不会出现旧行配新代次令牌。
+            crate::monitor::note_room_snapshot_changed_for(id);
+            crate::monitor::bump_room_check_generation(id);
+        }
         Ok(())
     }
 
     /// 暂停/恢复定时监控；暂停只停轮询，不影响已有录制。
     pub fn set_monitor_paused(&self, id: &str, paused: bool) -> Result<(), AppError> {
-        self.lock()
+        let changed = self
+            .lock()
             .execute(
-                "UPDATE room SET monitor_paused = ?2, updated_at = ?3 WHERE id = ?1",
+                "UPDATE room SET monitor_paused = ?2, updated_at = ?3
+                  WHERE id = ?1 AND monitor_paused <> ?2",
                 params![id, paused as i64, now_ts()],
             )
             .map_err(db_err)?;
+        if changed > 0 {
+            crate::monitor::note_room_snapshot_changed_for(id);
+            crate::monitor::bump_room_check_generation(id);
+        }
         Ok(())
     }
 
+    /// 画质偏好只影响下一次观看/开录取流，不改变监控检测结果或自动开录策略；
+    /// 仍按真实更新时间写入 updated_at，但不推进监控检查代次。
     pub fn set_quality(
         &self,
         id: &str,
         record_qn: Option<u32>,
         view_qn: Option<u32>,
     ) -> Result<(), AppError> {
-        self.lock()
+        let conn = self.lock();
+        let previous: Option<(Option<i64>, Option<i64>)> = conn
+            .query_row(
+                "SELECT record_qn, view_qn FROM room WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(db_err)?;
+        let changed = conn
             .execute(
                 "UPDATE room SET record_qn = COALESCE(?2,record_qn), view_qn = COALESCE(?3,view_qn), updated_at = ?4 WHERE id = ?1",
                 params![id, record_qn, view_qn, now_ts()],
             )
             .map_err(db_err)?;
+        if let Some((old_record, _)) = previous {
+            let next_record = record_qn.map(i64::from).or(old_record);
+            // 观看画质不进监控快照；只有录制画质真实变化才需要刷新调度缓存。
+            if changed > 0 && next_record != old_record {
+                crate::monitor::note_room_snapshot_changed_for(id);
+            }
+        }
         Ok(())
     }
 
-    /// 录制线路偏好；None 表示自动选最优。
+    /// 录制线路偏好；None 表示自动选最优。只影响下一次取流，不改变监控判断；
+    /// 仍写入真实 updated_at，但不推进监控检查代次。
     pub fn set_record_line(&self, id: &str, line: Option<&str>) -> Result<(), AppError> {
-        let now = now_ts();
-        self.lock()
+        let conn = self.lock();
+        let previous: Option<(Option<String>,)> = conn
+            .query_row(
+                "SELECT record_line FROM room WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?,)),
+            )
+            .optional()
+            .map_err(db_err)?;
+        let changed = conn
             .execute(
                 "UPDATE room SET record_line = ?2, updated_at = ?3 WHERE id = ?1",
-                params![id, line, now],
+                params![id, line, now_ts()],
             )
             .map_err(db_err)?;
+        if let Some((old_line,)) = previous {
+            let next_line = line.map(str::to_string);
+            if changed > 0 && next_line != old_line {
+                crate::monitor::note_room_snapshot_changed_for(id);
+            }
+        }
         Ok(())
     }
 
@@ -1332,23 +1556,36 @@ impl Db {
     /// 重新添加同一房间会清掉标记并恢复它。
     pub fn delete_room(&self, id: &str) -> Result<usize, AppError> {
         let now = now_ts();
-        let mut conn = self.lock();
-        let tx = conn.transaction().map_err(db_err)?;
-        let removed = Self::delete_douyin_follow_for_room_in(&tx, id)?;
-        tx.execute(
-            "UPDATE room SET removed_at = ?2, monitor_paused = 1, updated_at = ?2
-                  WHERE id = ?1",
-            params![id, now],
-        )
-        .map_err(db_err)?;
-        tx.commit().map_err(db_err)?;
-        Ok(removed)
+        let removed = {
+            let mut conn = self.lock();
+            let tx = conn.transaction().map_err(db_err)?;
+            let removed = Self::delete_douyin_follow_for_room_in(&tx, id)?;
+            let changed = tx
+                .execute(
+                    "UPDATE room SET removed_at = ?2, monitor_paused = 1, updated_at = ?2
+                          WHERE id = ?1",
+                    params![id, now],
+                )
+                .map_err(db_err)?;
+            tx.commit().map_err(db_err)?;
+            (removed, changed)
+        };
+        if removed.1 > 0 {
+            crate::monitor::note_room_snapshot_changed_for(id);
+            crate::monitor::bump_room_epoch(id);
+            crate::monitor::bump_room_check_generation(id);
+        }
+        if removed.0 > 0 {
+            crate::monitor::note_douyin_follows_changed();
+        }
+        Ok(removed.0)
     }
 
     /// 恢复一个软删除的房间：重新进入监控列表，并马上安排一次检查。
     pub fn restore_room(&self, id: &str) -> Result<(), AppError> {
         let now = now_ts();
-        self.lock()
+        let changed = self
+            .lock()
             .execute(
                 "UPDATE room
                     SET removed_at = NULL, monitor_paused = 0,
@@ -1358,6 +1595,12 @@ impl Db {
                 params![id, now],
             )
             .map_err(db_err)?;
+        if changed > 0 {
+            crate::monitor::note_room_snapshot_changed_for(id);
+            crate::monitor::bump_room_epoch(id);
+            crate::monitor::bump_room_check_generation(id);
+            crate::monitor::note_room_membership_changed();
+        }
         Ok(())
     }
 
@@ -1716,6 +1959,83 @@ impl Db {
         conn.commit().map_err(db_err)
     }
 
+    /// 磁盘检查在事务外执行。提交时复核同组成员、主文件身份与登记状态，
+    /// 只更新单纯收尾失败的行，保留原先已完成的片段、独立烧录与任务历史。
+    pub(crate) fn converge_recovered_finalize_sessions(
+        &self,
+        members: &[RecordSession],
+    ) -> Result<usize, AppError> {
+        let Some(first) = members.first() else {
+            return Ok(0);
+        };
+        let group = first.group_id.as_deref().unwrap_or(&first.id);
+        let mut guard = self.lock();
+        let conn = guard.transaction().map_err(db_err)?;
+        let current: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM record_session
+                  WHERE COALESCE(group_id,id)=?1 AND status <> 'absorbed'
+                    AND NOT EXISTS (SELECT 1 FROM source_pending WHERE group_id=?1)",
+                [group],
+                |row| row.get(0),
+            )
+            .map_err(db_err)?;
+        if current != members.len() as i64 {
+            return Ok(0);
+        }
+        let mut seen = std::collections::HashSet::new();
+        for member in members {
+            if !seen.insert(&member.id) {
+                return Ok(0);
+            }
+            let valid: bool = conn
+                .query_row(
+                    "SELECT EXISTS (
+                        SELECT 1 FROM record_session r
+                        JOIN media_file m ON m.session_id=r.id AND m.role='main'
+                          AND m.state='present' AND m.path=r.file_path AND m.size=r.file_size
+                        WHERE r.id=?1 AND COALESCE(r.group_id,r.id)=?2 AND r.room_id=?3
+                          AND r.status=?4 AND r.reason IS ?5
+                          AND r.file_path=?6 AND r.file_size=?7 AND r.file_size > 0
+                          AND r.post_state='done' AND r.post_error IS NULL
+                          AND (r.split_manifest IS NULL OR TRIM(r.split_manifest)='')
+                          AND NOT EXISTS (SELECT 1 FROM post_output_receipt WHERE session_id=r.id)
+                    )",
+                    params![
+                        member.id,
+                        group,
+                        first.room_id,
+                        member.status,
+                        member.reason,
+                        member.file_path,
+                        member.file_size
+                    ],
+                    |row| row.get(0),
+                )
+                .map_err(db_err)?;
+            if !valid {
+                return Ok(0);
+            }
+        }
+        let Some(upgraded) = clip_links::recover_handover_in(&conn, group)? else {
+            return Ok(0);
+        };
+        let updated = conn
+            .execute(
+                "UPDATE record_session SET status='finished', error=NULL,
+                        reason=CASE WHEN id IN (SELECT value FROM json_each(?2))
+                                    THEN 'quality_upgrade' ELSE 'stream_interrupted' END
+                  WHERE COALESCE(group_id,id)=?1 AND status='failed' AND reason='finalize_failed'",
+                params![group, serde_json::Value::from(upgraded).to_string()],
+            )
+            .map_err(db_err)?;
+        if updated > 0 {
+            refresh_room_last_session(&conn, &first.room_id).map_err(db_err)?;
+        }
+        conn.commit().map_err(db_err)?;
+        Ok(updated)
+    }
+
     /// 整场收尾完成后才能补充保存说明，避免覆盖其他失败或后续的恢复结果。
     pub(crate) fn confirm_interrupted_recording_saved(
         &self,
@@ -1997,6 +2317,59 @@ impl Db {
         }
     }
 
+    /// 一次查询取回多条录像；供自动合并待办等批量展示，避免逐条 get_session 的 N+1。
+    pub(crate) fn sessions_by_ids(
+        &self,
+        ids: &[String],
+    ) -> Result<HashMap<String, RecordSession>, AppError> {
+        let mut out = HashMap::new();
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        let conn = self.lock();
+        let keys = serde_json::Value::from(ids.to_vec()).to_string();
+        let mut stmt = conn
+            .prepare(&format!(
+                "{SESSION_SELECT} WHERE id IN (SELECT value FROM json_each(?1))"
+            ))
+            .map_err(db_err)?;
+        let rows = stmt.query_map([keys], map_session).map_err(db_err)?;
+        for row in rows {
+            let session = row.map_err(db_err)?;
+            out.insert(session.id.clone(), session);
+        }
+        Ok(out)
+    }
+
+    /// 一次查询取回多个房间的平台，供批量待办展示，避免逐条 get_room。
+    pub(crate) fn room_platforms_by_ids(
+        &self,
+        ids: &[String],
+    ) -> Result<HashMap<String, String>, AppError> {
+        let mut out = HashMap::new();
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        let conn = self.lock();
+        let keys = serde_json::Value::from(ids.to_vec()).to_string();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, platform FROM room
+                  WHERE id IN (SELECT value FROM json_each(?1))",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([keys], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(db_err)?;
+        for row in rows {
+            let (id, platform) = row.map_err(db_err)?;
+            out.insert(id, platform);
+        }
+        Ok(out)
+    }
+
     pub fn list_sessions(
         &self,
         room_id: Option<&str>,
@@ -2074,6 +2447,8 @@ impl Db {
 
     /// 单房间规则/备注：一次写回，避免每个字段拆成单独命令。
     // 逐列写回房间规则；拆结构体只会多一层搬运。
+    // 普通备注/标签/通知等仍按真实更新时间写入 updated_at；
+    // 只有标题包含/排除词真正变化才影响自动开录判断并推进监控检查代次。
     #[allow(clippy::too_many_arguments)]
     pub fn set_room_rules(
         &self,
@@ -2087,29 +2462,71 @@ impl Db {
         notify_live: Option<bool>,
         notify_error: Option<bool>,
     ) -> Result<(), AppError> {
-        self.lock()
-            .execute(
-                "UPDATE room SET
-                    note = ?2, tags = ?3,
-                    title_include = ?4, title_exclude = ?5,
-                    split_max_duration_sec = ?6, split_max_size_mb = ?7,
-                    notify_live = ?8, notify_error = ?9,
-                    updated_at = ?10
-                  WHERE id = ?1",
-                params![
-                    id,
-                    note,
-                    tags,
-                    title_include,
-                    title_exclude,
-                    split_max_duration_sec,
-                    split_max_size_mb,
-                    notify_live.map(|value| value as i64),
-                    notify_error.map(|value| value as i64),
-                    now_ts(),
-                ],
-            )
-            .map_err(db_err)?;
+        let (changed, monitor_changed, snapshot_changed) = {
+            let conn = self.lock();
+            let previous = conn
+                .query_row(
+                    "SELECT title_include, title_exclude, split_max_duration_sec, split_max_size_mb
+                       FROM room WHERE id = ?1",
+                    params![id],
+                    |row| {
+                        Ok((
+                            row.get::<_, Option<String>>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, Option<i64>>(2)?,
+                            row.get::<_, Option<i64>>(3)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(db_err)?;
+            let Some((
+                previous_include,
+                previous_exclude,
+                previous_split_duration,
+                previous_split_size,
+            )) = previous
+            else {
+                return Ok(());
+            };
+            let monitor_changed = crate::monitor::normalized_keywords(previous_include.as_deref())
+                != crate::monitor::normalized_keywords(title_include)
+                || crate::monitor::normalized_keywords(previous_exclude.as_deref())
+                    != crate::monitor::normalized_keywords(title_exclude);
+            let split_changed = previous_split_duration != split_max_duration_sec
+                || previous_split_size != split_max_size_mb;
+            let changed = conn
+                .execute(
+                    "UPDATE room SET
+                        note = ?2, tags = ?3,
+                        title_include = ?4, title_exclude = ?5,
+                        split_max_duration_sec = ?6, split_max_size_mb = ?7,
+                        notify_live = ?8, notify_error = ?9,
+                        updated_at = ?10
+                      WHERE id = ?1",
+                    params![
+                        id,
+                        note,
+                        tags,
+                        title_include,
+                        title_exclude,
+                        split_max_duration_sec,
+                        split_max_size_mb,
+                        notify_live.map(|value| value as i64),
+                        notify_error.map(|value| value as i64),
+                        now_ts(),
+                    ],
+                )
+                .map_err(db_err)?;
+            (changed, monitor_changed, monitor_changed || split_changed)
+        };
+        // 备注/标签/通知等非监控偏好只写真实 updated_at，不清监控缓存或健康状态。
+        if changed > 0 && snapshot_changed {
+            crate::monitor::note_room_snapshot_changed_for(id);
+        }
+        if changed > 0 && monitor_changed {
+            crate::monitor::bump_room_check_generation(id);
+        }
         Ok(())
     }
 
@@ -3043,6 +3460,61 @@ impl Db {
 
 /// 任务中心与文件登记：与录制历史同库，但独立成表，删除录像不会连带删任务历史。
 impl Db {
+    /// 自动收尾的作业以采集会话为取消域。片段登记成功后才把已结束的任务和
+    /// 事件归到实际片段。保留作业 ID 和全部时间戳，清单重复恢复时可安全重入。
+    pub(crate) fn bind_split_post_task(
+        &self,
+        head: &str,
+        index: usize,
+        clip_id: &str,
+    ) -> Result<(), AppError> {
+        if index == 0 || head == clip_id {
+            return Ok(());
+        }
+        let task_id = format!("auto:{head}:{index}");
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(db_err)?;
+        let bound = tx
+            .execute(
+                "UPDATE task_history SET session_id = ?3
+             WHERE id = ?1 AND session_id = ?2 AND kind IN ('post','remux')
+               AND state NOT IN ('running','queued')
+               AND EXISTS (
+                 SELECT 1 FROM record_session h JOIN record_session c ON c.room_id=h.room_id
+                  WHERE h.id=?2 AND c.id=?3 AND COALESCE(h.group_id,h.id)=c.group_id
+                    AND h.status <> 'absorbed' AND c.status <> 'absorbed'
+               )",
+                params![task_id, head, clip_id],
+            )
+            .map_err(db_err)?;
+        if bound == 1 {
+            tx.execute(
+                "UPDATE task_event SET run_id = 'session:' || ?3
+                 WHERE task_id = ?1 AND run_id = 'session:' || ?2",
+                params![task_id, head, clip_id],
+            )
+            .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)
+    }
+
+    /// 按当前分组读取重试确认所需的任务，使用与任务中心相同的同秒顺序。
+    pub(crate) fn group_task_records(&self, group: &str) -> Result<Vec<TaskRecord>, AppError> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, kind, title, detail, state, percent, stage, message,
+                    session_id, room_id, started_at, queued_at, started_running_at, finished_at
+               FROM task_history
+              WHERE session_id IN (SELECT id FROM record_session
+                      WHERE COALESCE(group_id,id)=?1 AND status <> 'absorbed')
+              ORDER BY started_at DESC, rowid DESC",
+            )
+            .map_err(db_err)?;
+        let rows = stmt.query_map(params![group], map_task).map_err(db_err)?;
+        rows.collect::<Result<_, _>>().map_err(db_err)
+    }
+
     pub fn task_start(&self, task: &TaskRecord) -> Result<(), AppError> {
         self.lock()
             .execute(
@@ -3291,6 +3763,189 @@ impl Db {
         })
     }
 
+    fn task_event_search_sql(
+        query: &str,
+        only_failed: bool,
+        platform: Option<&str>,
+        limit: usize,
+        use_fts: bool,
+    ) -> TaskEventSearchSql {
+        let platform = platform.unwrap_or("").trim();
+        let limit = limit.clamp(1, 50_000);
+        let mut args: Vec<SqlValue> = Vec::new();
+        let mut clauses: Vec<String> = Vec::new();
+        // 界面显示的是「录制 / 封面 / Running」，数据库存的是 record/thumbnail/running。
+        // 阶段/状态先按中英文标签映射回内部枚举，用 IN 走索引；消息等自由文本才进 FTS。
+        if !query.is_empty() {
+            let pattern_index = args.len() + 1;
+            args.push(SqlValue::Text(like_pattern(query)));
+            let mut matches = Vec::new();
+            if use_fts {
+                let fts_index = args.len() + 1;
+                // 整体加引号做短语匹配；内部双引号按 FTS5 规则翻倍。
+                args.push(SqlValue::Text(format!(
+                    "\"{}\"",
+                    query.replace('"', "\"\"")
+                )));
+                matches.push(format!(
+                    "e.id IN (SELECT rowid FROM task_event_fts WHERE task_event_fts MATCH ?{fts_index})"
+                ));
+            } else {
+                matches.push(format!(r"e.message LIKE ?{pattern_index} ESCAPE '\'"));
+            }
+            if let Some(clause) = enum_in_clause("e.stage", &crate::labels::matching_stages(query))
+            {
+                matches.push(clause);
+            }
+            if let Some(clause) = enum_in_clause("e.state", &crate::labels::matching_states(query))
+            {
+                matches.push(clause);
+            }
+            // 房间名改走 room 小表 + run_id/task_id 索引，避免 JOIN 后对事件表全表 LIKE。
+            matches.push(format!(
+                r"e.run_id IN (
+                    SELECT 'session:' || s2.id FROM record_session s2
+                      JOIN room r2 ON r2.id = s2.room_id
+                     WHERE r2.host_name LIKE ?{pattern_index} ESCAPE '\'
+                        OR r2.title LIKE ?{pattern_index} ESCAPE '\'
+                  )"
+            ));
+            matches.push(format!(
+                r"e.task_id IN (
+                    SELECT th2.id FROM task_history th2
+                      JOIN room r3 ON r3.id = th2.room_id
+                     WHERE r3.host_name LIKE ?{pattern_index} ESCAPE '\'
+                        OR r3.title LIKE ?{pattern_index} ESCAPE '\'
+                  )"
+            ));
+            clauses.push(format!("({})", matches.join(" OR ")));
+        }
+        let absorbed_filter = "(e.run_id IS NULL OR e.run_id NOT IN (
+                  SELECT 'session:' || sa.id FROM record_session sa
+                   WHERE sa.status = 'absorbed'
+              ))";
+        if only_failed {
+            clauses.push("e.state IN ('failed', 'interrupted', 'partial')".to_string());
+        }
+        // 平台为空时不需要外部 s/th/r 连接；吸收场次过滤保留 NULL run_id 历史事件。
+        clauses.push(absorbed_filter.to_string());
+        let base_filter = format!("WHERE {}", clauses.join("\n              AND "));
+        let platform_index = if platform.is_empty() {
+            None
+        } else {
+            let index = args.len() + 1;
+            args.push(SqlValue::Text(platform.to_string()));
+            Some(index)
+        };
+        // 空查询的命中按 (at, id) 倒序直接取最近 N 条。非仅失败查询强制走排序索引，
+        // 避免先把全部平台匹配事件排序后再 LIMIT；仅失败空查询改由下方按状态索引
+        // 分别取最近 N 条合并，稀疏失败或零命中平台时不再沿时间索引扫完整表。
+        let ordered_scan = if query.is_empty() && !only_failed {
+            " INDEXED BY idx_task_event_at_id"
+        } else {
+            ""
+        };
+        let limit_index = args.len() + 1;
+        let (filter, count_sql) = match platform_index {
+            None => (
+                base_filter.clone(),
+                // 未指定平台时计数无需外部元数据连接。
+                format!("SELECT COUNT(*) FROM task_event e {base_filter}"),
+            ),
+            Some(index) => {
+                let filter = format!(
+                    "{base_filter}\n              AND (r.platform = ?{index} OR r.platform IS NULL)"
+                );
+                // 平台筛选等价于「总数 - 明确属于其它平台的会话事件 - 无会话且属于
+                // 其它平台的任务事件」。先按小表物化平台集合，避免对每条事件做三路
+                // 主键关联；房间缺失/平台 NULL 的事件始终保留。
+                let count_sql = format!(
+                    "WITH mismatch_session_runs(run_id) AS MATERIALIZED (
+                       SELECT 'session:' || s.id FROM record_session s
+                         JOIN room r ON r.id = s.room_id
+                        WHERE r.platform IS NOT NULL AND r.platform <> ?{index}
+                     ), all_session_runs(run_id) AS MATERIALIZED (
+                       SELECT 'session:' || s.id FROM record_session s
+                     ), mismatch_task_ids(task_id) AS MATERIALIZED (
+                       SELECT th.id FROM task_history th
+                         JOIN room r ON r.id = th.room_id
+                        WHERE r.platform IS NOT NULL AND r.platform <> ?{index}
+                     )
+                     SELECT COUNT(*) FROM task_event e
+                     {base_filter}
+                       AND (e.run_id IS NULL OR e.run_id NOT IN (
+                           SELECT run_id FROM mismatch_session_runs
+                       ))
+                       AND (
+                           (e.run_id IS NOT NULL AND e.run_id IN (
+                               SELECT run_id FROM all_session_runs
+                           ))
+                           OR e.task_id NOT IN (SELECT task_id FROM mismatch_task_ids)
+                       )"
+                );
+                (filter, count_sql)
+            }
+        };
+        let hits_sql = if query.is_empty() && only_failed {
+            // 仅失败筛选严格包含 failed/interrupted/partial 三个状态。每个分支以
+            // state 等值条件走 idx_task_event_state_at_id（state, at DESC, id DESC），
+            // 在分支内应用吸收场次与平台过滤并直接产出完整命中列；UNION ALL 交给
+            // SQLite 的 MERGE (UNION ALL) 按 (at, id) 有序归并，顶层 LIMIT 提前停止，
+            // 不再需要外层临时排序或二次补齐元数据，稀疏/密集分布均无需新索引。
+            let platform_clause = match platform_index {
+                None => String::new(),
+                Some(index) => {
+                    format!("\n                AND (r.platform = ?{index} OR r.platform IS NULL)")
+                }
+            };
+            let state_arm = |state: &str| {
+                format!(
+                    "{TASK_EVENT_HIT_SELECT}
+                       FROM task_event e INDEXED BY idx_task_event_state_at_id
+                       {TASK_EVENT_METADATA_JOINS}
+                      WHERE e.state = '{state}'
+                        AND {absorbed_filter}{platform_clause}"
+                )
+            };
+            format!(
+                "{}\n                       UNION ALL\n                       {}\n                       UNION ALL\n                       {}\n                  ORDER BY at DESC, id DESC\n                  LIMIT ?{limit_index}",
+                state_arm("failed"),
+                state_arm("interrupted"),
+                state_arm("partial")
+            )
+        } else if platform_index.is_none() {
+            // 先在事件表完成过滤/排序/LIMIT，再只为最终命中行补齐录像/任务/房间元数据。
+            format!(
+                "{TASK_EVENT_HIT_SELECT}
+                   FROM (
+                       SELECT e.id, e.task_id, e.run_id, e.kind, e.stage, e.state, e.percent, e.message, e.at
+                         FROM task_event e{ordered_scan}
+                         {base_filter}
+                        ORDER BY e.at DESC, e.id DESC
+                        LIMIT ?{limit_index}
+                   ) e
+                   {TASK_EVENT_METADATA_JOINS}
+                  ORDER BY e.at DESC, e.id DESC"
+            )
+        } else {
+            // 指定平台筛选依赖房间元数据；命中仍按 (at, id) 顺序扫描并提前 LIMIT。
+            format!(
+                "{TASK_EVENT_HIT_SELECT}
+                   FROM task_event e{ordered_scan}
+                   {TASK_EVENT_METADATA_JOINS}
+                   {filter}
+                  ORDER BY e.at DESC, e.id DESC
+                  LIMIT ?{limit_index}"
+            )
+        };
+        TaskEventSearchSql {
+            count_sql,
+            hits_sql,
+            args,
+            limit,
+        }
+    }
+
     fn query_task_events(
         conn: &Connection,
         query: &str,
@@ -3299,110 +3954,28 @@ impl Db {
         limit: usize,
         use_fts: bool,
     ) -> rusqlite::Result<omnirec_ipc::TaskEventSearch> {
-        let pattern = like_pattern(query);
-        let has_query = i64::from(!query.is_empty());
-        let only_failed = i64::from(only_failed);
-        let platform = platform.unwrap_or("").trim();
-        let limit = limit.clamp(1, 50_000);
-        let from = "FROM task_event e
-            LEFT JOIN record_session s ON e.run_id = 'session:' || s.id
-            LEFT JOIN task_history th ON th.id = e.task_id
-            LEFT JOIN room r ON r.id = COALESCE(s.room_id, th.room_id)";
-        // 界面显示的是「录制 / 封面 / Running」，数据库存的是 record/thumbnail/running。
-        // 阶段/状态先按中英文标签映射回内部枚举，用 IN 走索引；消息等自由文本才进 FTS。
-        let stage_values = crate::labels::matching_stages(query);
-        let state_values = crate::labels::matching_states(query);
-        let mut clauses = vec!["?2 = 0".to_string()];
-        if use_fts {
-            clauses.push(
-                "e.id IN (SELECT rowid FROM task_event_fts WHERE task_event_fts MATCH ?5)"
-                    .to_string(),
-            );
-        } else {
-            clauses.push(r"e.message LIKE ?1 ESCAPE '\'".to_string());
-        }
-        if let Some(clause) = enum_in_clause("e.stage", &stage_values) {
-            clauses.push(clause);
-        }
-        if let Some(clause) = enum_in_clause("e.state", &state_values) {
-            clauses.push(clause);
-        }
-        // 房间名改走 room 小表 + run_id/task_id 索引，避免 JOIN 后对事件表全表 LIKE。
-        clauses.push(
-            r"e.run_id IN (
-                SELECT 'session:' || s2.id FROM record_session s2
-                  JOIN room r2 ON r2.id = s2.room_id
-                 WHERE r2.host_name LIKE ?1 ESCAPE '\' OR r2.title LIKE ?1 ESCAPE '\'
-              )"
-            .to_string(),
-        );
-        clauses.push(
-            r"e.task_id IN (
-                SELECT th2.id FROM task_history th2
-                  JOIN room r3 ON r3.id = th2.room_id
-                 WHERE r3.host_name LIKE ?1 ESCAPE '\' OR r3.title LIKE ?1 ESCAPE '\'
-              )"
-            .to_string(),
-        );
-        let filter = format!(
-            "WHERE ({})
-              AND (?3 = 0 OR e.state IN ('failed', 'interrupted', 'partial'))
-              AND (?4 = '' OR r.platform = ?4 OR r.platform IS NULL)
-              AND e.run_id NOT IN (
-                  SELECT 'session:' || sa.id FROM record_session sa
-                   WHERE sa.status = 'absorbed'
-              )",
-            clauses.join(" OR ")
-        );
-        let mut args = vec![
-            SqlValue::Text(pattern),
-            SqlValue::Integer(has_query),
-            SqlValue::Integer(only_failed),
-            SqlValue::Text(platform.to_string()),
-        ];
-        if use_fts {
-            // 整体加引号做短语匹配；内部双引号按 FTS5 规则翻倍。
-            args.push(SqlValue::Text(format!(
-                "\"{}\"",
-                query.replace('"', "\"\"")
-            )));
-        }
+        let built = Self::task_event_search_sql(query, only_failed, platform, limit, use_fts);
         let total: i64 = conn.query_row(
-            &format!("SELECT COUNT(*) {from} {filter}"),
-            rusqlite::params_from_iter(args.iter()),
+            &built.count_sql,
+            rusqlite::params_from_iter(built.args.iter()),
             |row| row.get(0),
         )?;
-        let sql = format!(
-            "SELECT e.id, e.task_id, e.run_id, e.kind, e.stage, e.state, e.percent, e.message, e.at,
-                    s.id, s.group_id, COALESCE(s.room_id, th.room_id),
-                    r.room_key, r.platform, r.host_name, r.title
-               {from} {filter}
-              ORDER BY e.at DESC, e.id DESC LIMIT ?{}",
-            args.len() + 1
-        );
-        let mut hit_args = args;
-        hit_args.push(SqlValue::Integer(limit as i64));
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(hit_args.iter()), |row| {
-            Ok(omnirec_ipc::TaskEventHit {
-                id: row.get(0)?,
-                task_id: row.get(1)?,
-                run_id: row.get(2)?,
-                kind: row.get(3)?,
-                stage: row.get(4)?,
-                state: row.get(5)?,
-                percent: row.get(6)?,
-                message: row.get(7)?,
-                at: row.get(8)?,
-                session_id: row.get(9)?,
-                group_id: row.get(10)?,
-                room_id: row.get(11)?,
-                room_key: row.get(12)?,
-                platform: row.get(13)?,
-                host_name: row.get(14)?,
-                room_title: row.get(15)?,
-            })
-        })?;
+        // COUNT 与命中 SQL 对同一过滤条件（三态、吸收、平台、文本与 NULL 归属）语义等价；
+        // 总数为 0 时命中必为空，直接短路避免零命中平台/空结果再扫描并回填整段命中。
+        // 此处仍在任务事件索引操作与 FTS/LIKE 降级路径内，异常时由外层正常切换 LIKE。
+        if total == 0 {
+            return Ok(omnirec_ipc::TaskEventSearch {
+                total,
+                hits: Vec::new(),
+            });
+        }
+        let mut hit_args = built.args;
+        hit_args.push(SqlValue::Integer(built.limit as i64));
+        let mut stmt = conn.prepare(&built.hits_sql)?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(hit_args.iter()),
+            task_event_hit_from_row,
+        )?;
         let hits = rows.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(omnirec_ipc::TaskEventSearch { total, hits })
     }
@@ -3510,16 +4083,17 @@ impl Db {
         state: &str,
         message: Option<&str>,
         finished_at: i64,
+        final_percent: Option<i64>,
     ) -> Result<(), AppError> {
         self.lock()
             .execute(
                 "UPDATE task_history SET
                     state = ?2,
-                    percent = CASE WHEN ?2 = 'done' THEN 100 ELSE percent END,
+                    percent = CASE WHEN ?2 = 'done' THEN 100 ELSE COALESCE(?5, percent) END,
                     stage = CASE WHEN ?2 = 'done' THEN 'done' ELSE stage END,
                     message = ?3, finished_at = ?4
                   WHERE id = ?1",
-                params![id, state, message, finished_at],
+                params![id, state, message, finished_at, final_percent],
             )
             .map_err(db_err)?;
         Ok(())
@@ -3660,12 +4234,14 @@ impl Db {
         Ok(pruned)
     }
 
-    /// 按整场的最后活动选页，再取该场全部片段和任务。多读一场供分页判断。
-    pub(crate) fn task_center_page(
+    /// 任务中心分页 + 近 24 小时失败/中断候选：普通分页保持原有限制，
+    /// 额外候选按时间窗与状态过滤后合并到独立列表，不拉取全库历史。
+    pub(crate) fn task_center_page_with_attention(
         &self,
         history: usize,
         active_ids: &[&str],
-    ) -> Result<(Vec<RecordSession>, Vec<TaskRecord>), AppError> {
+        since: i64,
+    ) -> Result<TaskCenterPage, AppError> {
         let conn = self.lock();
         let active =
             serde_json::to_string(active_ids).map_err(|e| AppError::Internal(e.to_string()))?;
@@ -3696,7 +4272,7 @@ impl Db {
             .map_err(db_err)?;
         let ids: Vec<_> = sessions.iter().map(|s| s.id.as_str()).collect();
         let ids = serde_json::to_string(&ids).map_err(|e| AppError::Internal(e.to_string()))?;
-        let tasks = conn.prepare(
+        let tasks: Vec<TaskRecord> = conn.prepare(
             "WITH standalone AS (
                 SELECT t.id FROM task_history t WHERE t.state NOT IN ('running','queued')
                 AND NOT EXISTS (SELECT 1 FROM record_session s WHERE s.id=t.session_id)
@@ -3709,7 +4285,127 @@ impl Db {
             ORDER BY started_at DESC, rowid DESC"
         ).map_err(db_err)?.query_map(params![ids,limit], map_task).map_err(db_err)?
             .collect::<Result<_,_>>().map_err(db_err)?;
-        Ok((sessions, tasks))
+        let normal_gids: Vec<String> = sessions
+            .iter()
+            .map(|session| {
+                session
+                    .group_id
+                    .clone()
+                    .unwrap_or_else(|| session.id.clone())
+            })
+            .collect();
+        let normal_gids =
+            serde_json::to_string(&normal_gids).map_err(|e| AppError::Internal(e.to_string()))?;
+        let attention_sessions: Vec<RecordSession> = conn
+            .prepare(&format!(
+                "WITH recent_task_groups AS (
+                            SELECT DISTINCT COALESCE(s.group_id,s.id) AS gid
+                            FROM task_history t JOIN record_session s ON s.id=t.session_id
+                            WHERE t.state IN ('failed','interrupted')
+                              AND COALESCE(t.finished_at,t.started_at) >= ?2
+                              AND s.status <> 'absorbed'
+                         ), recent_session_groups AS (
+                            SELECT DISTINCT COALESCE(group_id,id) AS gid
+                            FROM record_session
+                            WHERE status <> 'absorbed' AND (
+                                ((status = 'failed'
+                                  OR (status = 'aborted' AND COALESCE(reason,'') <> 'app_exit'))
+                                 AND COALESCE(ended_at,started_at) >= ?2)
+                                OR (post_state = 'failed' AND file_size > 0
+                                    AND COALESCE(reason,'') <> 'empty'
+                                    AND COALESCE(ended_at,started_at) >= ?2)
+                                OR (burn_state = 'failed'
+                                    AND COALESCE(ended_at,started_at) >= ?2)
+                                OR (split_manifest IS NOT NULL AND split_manifest <> ''
+                                    AND COALESCE(ended_at,started_at) >= ?2)
+                            )
+                         ), attention_groups AS (
+                            SELECT gid FROM recent_task_groups
+                            UNION SELECT gid FROM recent_session_groups
+                         )
+                         {SESSION_SELECT}
+                         WHERE status <> 'absorbed'
+                           AND COALESCE(group_id,id) IN (SELECT gid FROM attention_groups)
+                           AND COALESCE(group_id,id) NOT IN (SELECT value FROM json_each(?1))
+                         ORDER BY started_at DESC, id DESC"
+            ))
+            .map_err(db_err)?
+            .query_map(params![normal_gids, since], map_session)
+            .map_err(db_err)?
+            .collect::<Result<_, _>>()
+            .map_err(db_err)?;
+        let attention_ids: Vec<_> = attention_sessions.iter().map(|s| s.id.as_str()).collect();
+        let attention_ids =
+            serde_json::to_string(&attention_ids).map_err(|e| AppError::Internal(e.to_string()))?;
+        let normal_task_ids: Vec<_> = tasks.iter().map(|t| t.id.as_str()).collect();
+        let normal_task_ids = serde_json::to_string(&normal_task_ids)
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let attention_tasks: Vec<TaskRecord> = conn
+                    .prepare(
+                        "SELECT id, kind, title, detail, state, percent, stage, message,
+                               session_id, room_id, started_at, queued_at, started_running_at, finished_at
+                        FROM task_history
+                        WHERE state NOT IN ('running','queued')
+                          AND (
+                            session_id IN (SELECT value FROM json_each(?1))
+                            OR (
+                                state IN ('failed','interrupted')
+                                AND COALESCE(finished_at, started_at) >= ?2
+                                AND NOT EXISTS (
+                                    SELECT 1 FROM record_session s WHERE s.id = task_history.session_id
+                                )
+                            )
+                          )
+                          AND id NOT IN (SELECT value FROM json_each(?3))
+                        ORDER BY started_at DESC, rowid DESC",
+                    )
+                    .map_err(db_err)?
+                    .query_map(params![attention_ids, since, normal_task_ids], map_task)
+                    .map_err(db_err)?
+                    .collect::<Result<_, _>>()
+                    .map_err(db_err)?;
+        // 与分页持有同一把锁。仅逐组索引查找本页有取消结果的候选，不能在刷新时逐片读盘。
+        let cancelled: std::collections::HashSet<_> = sessions
+            .iter()
+            .chain(&attention_sessions)
+            .filter(|s| s.post_state == "cancelled")
+            .map(|s| s.group_id.as_deref().unwrap_or(&s.id))
+            .collect();
+        let registered_cancel_groups = if cancelled.is_empty() {
+            Default::default()
+        } else {
+            let groups =
+                serde_json::to_string(&cancelled).map_err(|e| AppError::Internal(e.to_string()))?;
+            conn.prepare(
+                "SELECT g.value FROM json_each(?1) g
+                 WHERE NOT EXISTS (SELECT 1 FROM source_pending WHERE group_id=g.value)
+                   AND NOT EXISTS (
+                     SELECT 1 FROM record_session s
+                     WHERE COALESCE(s.group_id,s.id)=g.value AND s.status <> 'absorbed'
+                       AND (s.status <> 'finished' OR s.ended_at IS NULL
+                            OR s.post_state NOT IN ('done','cancelled')
+                            OR COALESCE(s.split_manifest,'') <> ''
+                            OR EXISTS (SELECT 1 FROM post_output_receipt WHERE session_id=s.id)
+                            OR NOT EXISTS (
+                              SELECT 1 FROM media_file m
+                              WHERE m.session_id=s.id AND m.role='main' AND m.state='present'
+                                AND m.deleted_at IS NULL AND m.path=s.file_path
+                                AND m.size=s.file_size AND m.size>0
+                            )))",
+            )
+            .map_err(db_err)?
+            .query_map([groups], |row| row.get(0))
+            .map_err(db_err)?
+            .collect::<Result<_, _>>()
+            .map_err(db_err)?
+        };
+        Ok(TaskCenterPage {
+            sessions,
+            tasks,
+            attention_sessions,
+            attention_tasks,
+            registered_cancel_groups,
+        })
     }
 
     #[cfg(test)]
@@ -5372,6 +6068,52 @@ fn parse_room_spec_summary(raw: Option<String>) -> (Option<u32>, Option<u32>, bo
     let height = parts.next().and_then(|s| s.parse::<i64>().ok());
     let (width, height) = read_dim_pair(width, height);
     (width, height, false)
+}
+
+/// 任务事件检索的录像关联：先严格匹配 8 字符小写 `session:` 前缀，再按剩余 id 查主键，
+/// 让 `record_session.id` 索引可用于关联，同时保持大小写敏感与伪前缀不误命中语义。
+const TASK_EVENT_METADATA_JOINS: &str = "LEFT JOIN record_session s
+              ON substr(e.run_id, 1, 8) = 'session:'
+             AND s.id = substr(e.run_id, 9)
+            LEFT JOIN task_history th ON th.id = e.task_id
+            LEFT JOIN room r ON r.id = COALESCE(s.room_id, th.room_id)";
+
+const TASK_EVENT_HIT_SELECT: &str =
+    "SELECT e.id AS id, e.task_id AS task_id, e.run_id AS run_id, e.kind AS kind,
+                    e.stage AS stage, e.state AS state, e.percent AS percent,
+                    e.message AS message, e.at AS at,
+                    s.id AS session_id, s.group_id AS group_id,
+                    COALESCE(s.room_id, th.room_id) AS room_id,
+                    r.room_key AS room_key, r.platform AS platform,
+                    r.host_name AS host_name, r.title AS room_title";
+
+fn task_event_hit_from_row(row: &Row<'_>) -> rusqlite::Result<omnirec_ipc::TaskEventHit> {
+    Ok(omnirec_ipc::TaskEventHit {
+        id: row.get(0)?,
+        task_id: row.get(1)?,
+        run_id: row.get(2)?,
+        kind: row.get(3)?,
+        stage: row.get(4)?,
+        state: row.get(5)?,
+        percent: row.get(6)?,
+        message: row.get(7)?,
+        at: row.get(8)?,
+        session_id: row.get(9)?,
+        group_id: row.get(10)?,
+        room_id: row.get(11)?,
+        room_key: row.get(12)?,
+        platform: row.get(13)?,
+        host_name: row.get(14)?,
+        room_title: row.get(15)?,
+    })
+}
+
+/// 一次任务事件检索实际执行的计数/命中 SQL 与公共参数；独立出来便于测试执行计划。
+struct TaskEventSearchSql {
+    count_sql: String,
+    hits_sql: String,
+    args: Vec<SqlValue>,
+    limit: usize,
 }
 
 const SESSION_SELECT: &str = "SELECT
@@ -7571,7 +8313,7 @@ mod tests {
             })
             .expect("写事件失败");
         }
-        db.task_finish("finalize:s1", "done", None, 200)
+        db.task_finish("finalize:s1", "done", None, 200, None)
             .expect("写结束失败");
 
         let events = db
@@ -7811,6 +8553,1455 @@ mod tests {
     }
 
     #[test]
+    fn task_event_search_session_join_is_exact_for_prefix_case_and_absorbed_rows() {
+        let (db, _path) = temp_db("task-event-join-exact");
+        seed_media(&db);
+        db.exec_batch_for_test(
+            "UPDATE record_session SET group_id = 's-a1' WHERE id IN ('s-a1', 's-a2');
+             INSERT INTO record_session (id, room_id, started_at, status, file_path, file_size, duration_ms)
+             VALUES
+                ('s-absorbed', 'rm-a', 5000, 'absorbed', '/tmp/absorbed.flv', 10, 0),
+                ('Case-S', 'rm-a', 6000, 'finished', '/tmp/case-upper.flv', 10, 100),
+                ('case-s', 'rm-b', 7000, 'finished', '/tmp/case-lower.flv', 10, 100);",
+        )
+        .unwrap();
+        let events: Vec<(&str, Option<&str>, &str, i64)> = vec![
+            ("post:s-a1", Some("session:s-a1"), "done", 100),
+            ("post:s-a2", Some("session:s-a2"), "done", 120),
+            ("merge:orphan", Some("task:orphan"), "done", 110),
+            ("post:absorbed", Some("session:s-absorbed"), "done", 130),
+            ("post:pseudo", Some("sessionX:s-a1"), "done", 140),
+            ("post:xpseudo", Some("xsession:s-a1"), "done", 145),
+            ("post:tail", Some("session:s-a1:tail"), "done", 150),
+            ("post:up1", Some("Session:Case-S"), "done", 160),
+            ("post:up2", Some("SESSION:Case-S"), "done", 161),
+            ("post:case-upper", Some("session:Case-S"), "failed", 170),
+            ("post:case-lower", Some("session:case-s"), "done", 175),
+            ("post:nullrun", None, "done", 180),
+            ("post:tie", Some("session:s-a1"), "done", 120),
+        ];
+        for (task_id, run_id, state, at) in events {
+            db.task_event(&omnirec_ipc::TaskEvent {
+                id: 0,
+                task_id: task_id.into(),
+                run_id: run_id.map(str::to_string),
+                kind: "post".into(),
+                stage: "post".into(),
+                state: state.into(),
+                percent: 100,
+                message: Some(format!("joincase {task_id}")),
+                at,
+            })
+            .expect("写事件失败");
+        }
+        let expected_order = vec![
+            "post:nullrun",
+            "post:case-lower",
+            "post:case-upper",
+            "post:up2",
+            "post:up1",
+            "post:tail",
+            "post:xpseudo",
+            "post:pseudo",
+            "post:tie",
+            "post:s-a2",
+            "merge:orphan",
+            "post:s-a1",
+        ];
+        let fts = db
+            .task_event_search("joincase", false, None, 100)
+            .expect("FTS 检索失败");
+        assert_eq!(fts.total, 12);
+        assert_eq!(
+            fts.hits
+                .iter()
+                .map(|hit| hit.task_id.as_str())
+                .collect::<Vec<_>>(),
+            expected_order,
+            "FTS 检索按时间与 id 倒序；缺失 run_id 的历史事件保留，已吸收与伪前缀不误入"
+        );
+        fn hit<'a>(
+            result: &'a omnirec_ipc::TaskEventSearch,
+            task_id: &str,
+        ) -> &'a omnirec_ipc::TaskEventHit {
+            result
+                .hits
+                .iter()
+                .find(|hit| hit.task_id == task_id)
+                .unwrap_or_else(|| panic!("missing hit {task_id}"))
+        }
+
+        // 同组片段都关联到同一 group_id/房间；任务级无归属事件保持无房间。
+        let a1 = hit(&fts, "post:s-a1");
+        assert_eq!(a1.session_id.as_deref(), Some("s-a1"));
+        assert_eq!(a1.group_id.as_deref(), Some("s-a1"));
+        assert_eq!(a1.room_id.as_deref(), Some("rm-a"));
+        assert_eq!(a1.room_key.as_deref(), Some("1"));
+        assert_eq!(a1.platform.as_deref(), Some("bilibili"));
+        assert_eq!(a1.host_name.as_deref(), Some("主播甲"));
+        assert_eq!(a1.room_title.as_deref(), Some("房间甲"));
+        let a2 = hit(&fts, "post:s-a2");
+        assert_eq!(a2.session_id.as_deref(), Some("s-a2"));
+        assert_eq!(a2.group_id.as_deref(), Some("s-a1"));
+        assert_eq!(a2.room_id.as_deref(), Some("rm-a"));
+        let orphan = hit(&fts, "merge:orphan");
+        assert_eq!(orphan.session_id, None);
+        assert_eq!(orphan.room_id, None);
+        assert_eq!(orphan.platform, None);
+
+        // 仅严格小写 session: 前缀且完整 id 精确匹配才关联；大小写与伪前缀不得串房/串平台。
+        let upper = hit(&fts, "post:case-upper");
+        assert_eq!(upper.session_id.as_deref(), Some("Case-S"));
+        assert_eq!(upper.room_id.as_deref(), Some("rm-a"));
+        assert_eq!(upper.platform.as_deref(), Some("bilibili"));
+        let lower = hit(&fts, "post:case-lower");
+        assert_eq!(lower.session_id.as_deref(), Some("case-s"));
+        assert_eq!(lower.room_id.as_deref(), Some("rm-b"));
+        assert_eq!(lower.platform.as_deref(), Some("douyu"));
+        for plain in [
+            "post:pseudo",
+            "post:xpseudo",
+            "post:tail",
+            "post:up1",
+            "post:up2",
+        ] {
+            let row = hit(&fts, plain);
+            assert_eq!(row.session_id, None, "{plain} 不得关联录像");
+            assert_eq!(row.group_id, None, "{plain} 不得继承分组");
+            assert_eq!(row.room_id, None, "{plain} 不得继承房间");
+            assert_eq!(row.platform, None, "{plain} 不得继承平台");
+            assert_eq!(row.room_key, None, "{plain} 不得继承房间号");
+        }
+        assert!(fts.hits.iter().all(|row| row.task_id != "post:absorbed"));
+        assert_eq!(
+            hit(&fts, "post:nullrun").run_id,
+            None,
+            "缺少 run_id 的历史事件保留但无房间归属"
+        );
+
+        // 2 字短词走 LIKE 回退，结果集合、排序与元数据与 FTS 一致。
+        let like = db
+            .task_event_search("jo", false, None, 100)
+            .expect("LIKE 检索失败");
+        assert_eq!(like.total, fts.total);
+        assert_eq!(
+            like.hits
+                .iter()
+                .map(|hit| hit.task_id.as_str())
+                .collect::<Vec<_>>(),
+            expected_order
+        );
+        assert_eq!(
+            like.hits
+                .iter()
+                .find(|row| row.task_id == "post:case-lower")
+                .and_then(|row| row.platform.as_deref()),
+            Some("douyu")
+        );
+
+        // 平台筛选保留无房间独立 Run 与无 run_id 历史事件，排除已吸收及另一平台录像。
+        let bili = db
+            .task_event_search("joincase", false, Some("bilibili"), 100)
+            .expect("平台筛选失败");
+        assert_eq!(bili.total, 11);
+        assert!(bili.hits.iter().all(|row| row.task_id != "post:case-lower"));
+        assert!(bili.hits.iter().all(|row| row.task_id != "post:absorbed"));
+        assert!(bili.hits.iter().any(|row| row.task_id == "merge:orphan"));
+        assert!(bili.hits.iter().any(|row| row.task_id == "post:nullrun"));
+        let douyu = db
+            .task_event_search("joincase", false, Some("douyu"), 100)
+            .expect("平台筛选失败");
+        assert_eq!(douyu.total, 8);
+        assert!(douyu
+            .hits
+            .iter()
+            .any(|row| row.task_id == "post:case-lower"));
+        assert!(douyu.hits.iter().any(|row| row.task_id == "post:pseudo"));
+        assert!(douyu.hits.iter().any(|row| row.task_id == "post:nullrun"));
+
+        // 失效记录不会因 join 可命中而泄露进结果；无标识历史事件保留。
+        assert_eq!(
+            db.task_event_search("absorbed", false, None, 100)
+                .unwrap()
+                .total,
+            0
+        );
+        assert_eq!(
+            db.task_event_search("nullrun", false, None, 100)
+                .unwrap()
+                .total,
+            1
+        );
+        // 仅失败筛选、总数与分页顺序保持一致。
+        let failed = db
+            .task_event_search("joincase", true, None, 100)
+            .expect("失败筛选失败");
+        assert_eq!(failed.total, 1);
+        assert_eq!(failed.hits[0].task_id, "post:case-upper");
+        assert_eq!(failed.hits[0].platform.as_deref(), Some("bilibili"));
+        let all = db
+            .task_event_search("", false, None, 100)
+            .expect("空查询失败");
+        assert_eq!(all.total, 12);
+        let limited = db
+            .task_event_search("joincase", false, None, 2)
+            .expect("分页失败");
+        assert_eq!(limited.total, 12);
+        assert_eq!(
+            limited
+                .hits
+                .iter()
+                .map(|hit| hit.task_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["post:nullrun", "post:case-lower"]
+        );
+        // CSV 导出走同一检索入口的 50k 上限路径，仍拿到完整排序集合与总数。
+        let export = db
+            .task_event_search("joincase", false, Some("douyu"), 50_000)
+            .expect("导出检索失败");
+        assert_eq!(export.total, 8);
+        assert_eq!(export.hits.len(), 8);
+
+        // FTS 索引不可用时自动回退 LIKE，关联与排序语义保持不变。
+        db.exec_batch_for_test("DROP TABLE task_event_fts;")
+            .unwrap();
+        let fallback = db
+            .task_event_search("joincase", false, None, 100)
+            .expect("FTS 回退检索失败");
+        assert_eq!(fallback.total, 12);
+        assert_eq!(
+            fallback
+                .hits
+                .iter()
+                .map(|hit| hit.task_id.as_str())
+                .collect::<Vec<_>>(),
+            expected_order
+        );
+        assert_eq!(
+            hit(&fallback, "post:case-upper").session_id.as_deref(),
+            Some("Case-S")
+        );
+    }
+
+    #[test]
+    fn task_event_search_retains_null_run_id_with_or_without_absorbed_rows() {
+        let (db, _path) = temp_db("task-event-null-run");
+        for (task_id, run_id, at) in [
+            ("post:null-empty", None, 100),
+            ("post:orphan-task", Some("task:orphan"), 200),
+        ] {
+            db.task_event(&omnirec_ipc::TaskEvent {
+                id: 0,
+                task_id: task_id.into(),
+                run_id: run_id.map(str::to_string),
+                kind: "post".into(),
+                stage: "post".into(),
+                state: "done".into(),
+                percent: 100,
+                message: Some("nullcheck".into()),
+                at,
+            })
+            .unwrap();
+        }
+        let empty = db.task_event_search("nullcheck", false, None, 10).unwrap();
+        assert_eq!(empty.total, 2);
+        assert_eq!(
+            empty
+                .hits
+                .iter()
+                .map(|hit| hit.task_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["post:orphan-task", "post:null-empty"]
+        );
+        let platform = db
+            .task_event_search("nullcheck", false, Some("bilibili"), 10)
+            .unwrap();
+        assert_eq!(platform.total, 2);
+        assert_eq!(
+            platform
+                .hits
+                .iter()
+                .map(|hit| hit.task_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["post:orphan-task", "post:null-empty"]
+        );
+
+        // 存在任意已吸收会话及其事件时，缺失 run_id 的历史事件仍保留，已吸收场次事件排除。
+        db.exec_batch_for_test(
+            "INSERT INTO room (id, platform, room_key, canonical_url, host_name, title, created_at, updated_at)
+             VALUES ('r-abs', 'bilibili', '9', 'https://live.bilibili.com/9', 'h', 't', 0, 0);
+             INSERT INTO record_session (id, room_id, started_at, status, file_path, file_size, duration_ms)
+             VALUES ('abs1', 'r-abs', 1000, 'absorbed', '/tmp/abs.flv', 10, 100);
+             INSERT INTO task_event (task_id, run_id, kind, stage, state, percent, message, at)
+             VALUES ('post:absorbed', 'session:abs1', 'post', 'post', 'done', 100, 'nullcheck', 300);"
+        )
+        .unwrap();
+        let absorbed = db.task_event_search("nullcheck", false, None, 10).unwrap();
+        assert_eq!(absorbed.total, 2);
+        assert_eq!(
+            absorbed
+                .hits
+                .iter()
+                .map(|hit| hit.task_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["post:orphan-task", "post:null-empty"]
+        );
+        let absorbed_platform = db
+            .task_event_search("nullcheck", false, Some("bilibili"), 10)
+            .unwrap();
+        assert_eq!(absorbed_platform.total, 2);
+        assert_eq!(
+            absorbed_platform
+                .hits
+                .iter()
+                .map(|hit| hit.task_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["post:orphan-task", "post:null-empty"]
+        );
+    }
+
+    #[test]
+    fn task_event_search_only_failed_empty_query_keeps_states_platforms_and_order() {
+        let (db, _path) = temp_db("task-event-search-failed-empty");
+        db.exec_batch_for_test(
+            "INSERT INTO room (id, platform, room_key, canonical_url, host_name, title, created_at, updated_at)
+             VALUES
+                ('rm-bili', 'bilibili', '1', 'https://live.bilibili.com/1', '主播甲', '房间甲', 0, 0),
+                ('rm-douyu', 'douyu', '2', 'https://www.douyu.com/2', '主播乙', '房间乙', 0, 0),
+                ('rm-huya', 'huya', '3', 'https://www.huya.com/3', '主播丙', '房间丙', 0, 0);
+             INSERT INTO record_session (id, room_id, started_at, status, file_path, file_size, duration_ms)
+             VALUES
+                ('s-bili', 'rm-bili', 1000, 'finished', '/tmp/b.flv', 10, 1000),
+                ('s-douyu', 'rm-douyu', 2000, 'finished', '/tmp/d.flv', 10, 1000),
+                ('s-absorbed', 'rm-bili', 3000, 'absorbed', '/tmp/a.flv', 10, 1000);
+             INSERT INTO task_history (id, kind, title, state, started_at, room_id)
+             VALUES
+                ('ev-task-bili', 'post', 'x', 'done', 1, 'rm-bili'),
+                ('ev-task-douyu', 'post', 'x', 'done', 1, 'rm-douyu'),
+                ('ev-null-room', 'post', 'x', 'done', 1, NULL);",
+        )
+        .unwrap();
+        // 顺序中同 at 的两条按 id 倒序稳定排列；含三态失败、取消/完成/运行中边界、
+        // 已吸收场次、无 run_id、任务回退房间与平台缺失事件。
+        for (task_id, run_id, state, at) in [
+            ("ev-b-fail", Some("session:s-bili"), "failed", 100),
+            ("ev-b-int", Some("session:s-bili"), "interrupted", 200),
+            ("ev-b-partial", Some("session:s-bili"), "partial", 300),
+            ("ev-b-cancelled", Some("session:s-bili"), "cancelled", 400),
+            ("ev-b-done", Some("session:s-bili"), "done", 500),
+            ("ev-b-running", Some("session:s-bili"), "running", 600),
+            ("ev-d-fail", Some("session:s-douyu"), "failed", 250),
+            ("ev-absorbed", Some("session:s-absorbed"), "failed", 700),
+            ("ev-null-run", None, "failed", 350),
+            ("ev-null-room", Some("task:payload"), "interrupted", 150),
+            ("ev-task-bili", Some("Session:s-bili"), "partial", 360),
+            ("ev-task-douyu", Some("task:payload"), "failed", 370),
+            ("ev-null-tie", None, "failed", 100),
+        ] {
+            db.task_event(&omnirec_ipc::TaskEvent {
+                id: 0,
+                task_id: task_id.into(),
+                run_id: run_id.map(str::to_string),
+                kind: "post".into(),
+                stage: "post".into(),
+                state: state.into(),
+                percent: 0,
+                message: Some(format!("only-failed {task_id}")),
+                at,
+            })
+            .expect("写事件失败");
+        }
+
+        let no_platform = db.task_event_search("", true, None, 100).unwrap();
+        assert_eq!(no_platform.total, 9);
+        assert_eq!(
+            no_platform
+                .hits
+                .iter()
+                .map(|hit| hit.task_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "ev-task-douyu",
+                "ev-task-bili",
+                "ev-null-run",
+                "ev-b-partial",
+                "ev-d-fail",
+                "ev-b-int",
+                "ev-null-room",
+                "ev-null-tie",
+                "ev-b-fail",
+            ],
+            "三类失败按 (at, id) 倒序合并，排除已吸收/取消/完成/运行中"
+        );
+        assert!(no_platform
+            .hits
+            .iter()
+            .all(|hit| !matches!(hit.state.as_str(), "cancelled" | "done" | "running")));
+        assert_eq!(
+            no_platform
+                .hits
+                .iter()
+                .find(|hit| hit.task_id == "ev-b-fail")
+                .unwrap()
+                .platform
+                .as_deref(),
+            Some("bilibili")
+        );
+        assert_eq!(
+            no_platform
+                .hits
+                .iter()
+                .find(|hit| hit.task_id == "ev-null-run")
+                .unwrap()
+                .platform,
+            None
+        );
+
+        let limited = db.task_event_search("", true, None, 2).unwrap();
+        assert_eq!(limited.total, 9);
+        assert_eq!(
+            limited
+                .hits
+                .iter()
+                .map(|hit| hit.task_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ev-task-douyu", "ev-task-bili"]
+        );
+
+        let bili = db
+            .task_event_search("", true, Some("bilibili"), 50_000)
+            .unwrap();
+        assert_eq!(bili.total, 7);
+        assert_eq!(
+            bili.hits
+                .iter()
+                .map(|hit| hit.task_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "ev-task-bili",
+                "ev-null-run",
+                "ev-b-partial",
+                "ev-b-int",
+                "ev-null-room",
+                "ev-null-tie",
+                "ev-b-fail",
+            ],
+            "平台筛选保留平台缺失/任务回退事件，排除已吸收及另一平台"
+        );
+        let douyu = db.task_event_search("", true, Some("douyu"), 100).unwrap();
+        assert_eq!(douyu.total, 5);
+        assert_eq!(
+            douyu
+                .hits
+                .iter()
+                .map(|hit| hit.task_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "ev-task-douyu",
+                "ev-null-run",
+                "ev-d-fail",
+                "ev-null-room",
+                "ev-null-tie",
+            ]
+        );
+        let huya = db.task_event_search("", true, Some("huya"), 100).unwrap();
+        assert_eq!(huya.total, 3);
+        assert_eq!(
+            huya.hits
+                .iter()
+                .map(|hit| hit.task_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ev-null-run", "ev-null-room", "ev-null-tie"],
+            "零命中平台仍保留无归属/平台缺失历史事件"
+        );
+        assert!(huya.hits.iter().all(|hit| hit.session_id.is_none()
+            && hit.room_id.is_none()
+            && hit.platform.is_none()));
+
+        // 未勾选仅失败时保持旧分支语义：包含取消/完成/运行中，仍排除已吸收。
+        let all_bili = db
+            .task_event_search("", false, Some("bilibili"), 100)
+            .unwrap();
+        assert_eq!(all_bili.total, 10);
+        assert!(all_bili
+            .hits
+            .iter()
+            .any(|hit| hit.task_id == "ev-b-cancelled"));
+        assert!(all_bili.hits.iter().all(|hit| hit.task_id != "ev-absorbed"));
+    }
+
+    #[test]
+    fn task_event_search_only_failed_count_hits_and_legacy_match_across_run_and_platform_matrix() {
+        let (db, _path) = temp_db("task-event-search-failed-parity");
+        db.exec_batch_for_test(
+            "INSERT INTO room (id, platform, room_key, canonical_url, host_name, title, created_at, updated_at)
+             VALUES
+                ('r-bili', 'bilibili', '1', 'https://live.bilibili.com/1', '主播甲', '房间甲', 0, 0),
+                ('r-douyu', 'douyu', '2', 'https://www.douyu.com/2', '主播乙', '房间乙', 0, 0),
+                ('r-huya', 'huya', '3', 'https://www.huya.com/3', '主播丙', '房间丙', 0, 0),
+                ('r-douyin', 'douyin', '4', 'https://live.douyin.com/4', '主播丁', '房间丁', 0, 0);
+             INSERT INTO record_session (id, room_id, started_at, status, file_path, file_size, duration_ms)
+             VALUES
+                ('s-bili', 'r-bili', 1, 'finished', '/tmp/b.flv', 10, 1000),
+                ('s-douyu', 'r-douyu', 1, 'finished', '/tmp/d.flv', 10, 1000),
+                ('s-huya', 'r-huya', 1, 'finished', '/tmp/h.flv', 10, 1000),
+                ('s-douyin', 'r-douyin', 1, 'finished', '/tmp/dy.flv', 10, 1000),
+                ('s-abs', 'r-bili', 1, 'absorbed', '/tmp/a.flv', 10, 1000),
+                ('Case-S', 'r-bili', 1, 'finished', '/tmp/c.flv', 10, 1000);
+             INSERT INTO task_history (id, kind, title, state, started_at, room_id)
+             VALUES
+                ('t-bili', 'post', 'x', 'done', 1, 'r-bili'),
+                ('t-douyu', 'post', 'x', 'done', 1, 'r-douyu'),
+                ('t-huya', 'post', 'x', 'done', 1, 'r-huya'),
+                ('t-noroom', 'post', 'x', 'done', 1, NULL);",
+        )
+        .unwrap();
+        for (task_id, run_id, state, at) in [
+            ("t-bili", Some("session:s-bili"), "failed", 100),
+            ("t-bili", Some("session:s-bili"), "interrupted", 200),
+            ("t-bili", Some("session:s-bili"), "partial", 300),
+            ("t-douyu", Some("session:s-douyu"), "failed", 150),
+            ("t-huya", Some("session:s-huya"), "partial", 250),
+            ("t-douyu", Some("session:s-douyu"), "cancelled", 350),
+            ("t-bili", Some("session:s-abs"), "failed", 400),
+            ("missing-task", Some("session:s-bili"), "failed", 120),
+            ("missing-task", Some("Session:s-bili"), "failed", 130),
+            ("t-douyu", Some("session:Case-S"), "interrupted", 140),
+            ("t-douyu", Some("session:missing"), "partial", 160),
+            ("missing-task", Some("session:missing"), "failed", 170),
+            ("t-noroom", Some("task:payload"), "failed", 180),
+            ("missing-task", None, "failed", 190),
+            ("t-bili", Some("session:s-bili:tail"), "interrupted", 210),
+            ("t-huya", Some("session:s-bili"), "failed", 220),
+            ("t-douyu", Some("session:s-abs"), "failed", 230),
+            ("t-huya", Some("session:s-huya"), "failed", 240),
+            ("missing-task", None, "failed", 240),
+            ("t-douyu", Some("session:s-douyu"), "running", 360),
+            ("t-bili", Some("session:s-bili"), "done", 370),
+        ] {
+            db.task_event(&omnirec_ipc::TaskEvent {
+                id: 0,
+                task_id: task_id.into(),
+                run_id: run_id.map(str::to_string),
+                kind: "post".into(),
+                stage: "post".into(),
+                state: state.into(),
+                percent: 0,
+                message: Some(format!("parity {task_id} {at}")),
+                at,
+            })
+            .expect("写事件失败");
+        }
+
+        let mut totals = Vec::new();
+        for platform in [
+            None,
+            Some("bilibili"),
+            Some("douyu"),
+            Some("huya"),
+            Some("douyin"),
+            Some("missing-platform"),
+        ] {
+            let count_built = Db::task_event_search_sql("", true, platform, 50_000, false);
+            let (count, _) = run_task_event_count(&db, &count_built);
+            let full = db
+                .task_event_search("", true, platform, 50_000)
+                .expect("全量计数检索失败");
+            assert_eq!(full.total, count, "platform={platform:?}");
+            assert_eq!(full.hits.len(), count as usize, "platform={platform:?}");
+            totals.push(count);
+            let legacy_full = legacy_failed_empty_hits_sql(platform, 50_000);
+            let (legacy_ids, _) = run_task_event_hit_ids(&db, &legacy_full);
+            assert_eq!(
+                full.hits.iter().map(|hit| hit.id).collect::<Vec<_>>(),
+                legacy_ids,
+                "platform={platform:?} 全量顺序与旧 SQL 一致"
+            );
+            for limit in [1usize, 2, 5, 17, 100] {
+                let result = db
+                    .task_event_search("", true, platform, limit)
+                    .expect("限量检索失败");
+                assert_eq!(result.total, count, "platform={platform:?} limit={limit}");
+                assert_eq!(
+                    result.hits.len(),
+                    (count as usize).min(limit),
+                    "platform={platform:?} limit={limit}"
+                );
+                let legacy = legacy_failed_empty_hits_sql(platform, limit);
+                let (legacy_ids, _) = run_task_event_hit_ids(&db, &legacy);
+                assert_eq!(
+                    result.hits.iter().map(|hit| hit.id).collect::<Vec<_>>(),
+                    legacy_ids,
+                    "platform={platform:?} limit={limit} 顺序与旧 SQL 一致"
+                );
+            }
+        }
+        assert!(
+            totals[0] > totals[1] && totals[1] > totals[2],
+            "夹具应覆盖不同平台的不同统计规模：{totals:?}"
+        );
+        assert!(totals[0] >= 10, "夹具应覆盖足够多 run_id/状态形态");
+    }
+
+    #[test]
+    fn task_event_search_only_failed_zero_total_short_circuits_empty_hits() {
+        let (db, _path) = temp_db("task-event-search-zero-total");
+        db.exec_batch_for_test(
+            "INSERT INTO room (id, platform, room_key, canonical_url, host_name, title, created_at, updated_at)
+             VALUES ('r-bili', 'bilibili', '1', 'https://live.bilibili.com/1', '主播甲', '房间甲', 0, 0),
+                    ('r-douyu', 'douyu', '2', 'https://www.douyu.com/2', '主播乙', '房间乙', 0, 0);
+             INSERT INTO record_session (id, room_id, started_at, status, file_path, file_size, duration_ms)
+             VALUES ('s-bili', 'r-bili', 1, 'finished', '/tmp/b.flv', 10, 1000);
+             INSERT INTO task_history (id, kind, title, state, started_at, room_id)
+             VALUES ('t-bili', 'post', 'x', 'done', 1, 'r-bili');",
+        )
+        .unwrap();
+        for at in 1..=5 {
+            db.task_event(&omnirec_ipc::TaskEvent {
+                id: 0,
+                task_id: "t-bili".into(),
+                run_id: Some("session:s-bili".into()),
+                kind: "post".into(),
+                stage: "post".into(),
+                state: "failed".into(),
+                percent: 0,
+                message: Some(format!("zero-total {at}")),
+                at,
+            })
+            .unwrap();
+        }
+        for (platform, limit) in [
+            (Some("douyu"), 200usize),
+            (Some("douyu"), 50_000),
+            (Some("missing-platform"), 200),
+        ] {
+            let result = db.task_event_search("", true, platform, limit).unwrap();
+            assert_eq!(result.total, 0, "platform={platform:?} limit={limit}");
+            assert!(result.hits.is_empty(), "零命中平台应直接返回空命中");
+            let legacy = legacy_failed_empty_hits_sql(platform, limit);
+            let (legacy_ids, _) = run_task_event_hit_ids(&db, &legacy);
+            assert!(legacy_ids.is_empty(), "旧 SQL 命中同样为空");
+        }
+        let bili = db
+            .task_event_search("", true, Some("bilibili"), 50_000)
+            .unwrap();
+        assert_eq!((bili.total, bili.hits.len()), (5, 5));
+        assert!(bili
+            .hits
+            .iter()
+            .all(|hit| hit.platform.as_deref() == Some("bilibili")));
+    }
+
+    fn task_event_plan_has_step(plan: &[String], step: &str, alias: &str) -> bool {
+        plan.iter().any(|line| {
+            line.split_whitespace()
+                .collect::<Vec<_>>()
+                .windows(2)
+                .any(|pair| pair == [step, alias])
+        })
+    }
+
+    fn task_event_plan_uses_session_index(plan: &[String]) -> bool {
+        task_event_plan_has_step(plan, "SEARCH", "s")
+            && plan.iter().any(|line| {
+                line.contains("SEARCH s USING INDEX")
+                    || line.contains("SEARCH s USING COVERING INDEX")
+            })
+    }
+
+    fn explain_task_event_sql(conn: &Connection, sql: &str, args: &[SqlValue]) -> Vec<String> {
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("准备执行计划失败");
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args.iter()), |row| {
+                row.get::<_, String>(3)
+            })
+            .expect("读取执行计划失败");
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .expect("收集执行计划失败")
+    }
+
+    #[test]
+    fn task_event_search_plans_use_covering_or_primary_key_index() {
+        let (db, _path) = temp_db("task-event-search-plan");
+        let conn = db.lock();
+        for use_fts in [false, true] {
+            let built = Db::task_event_search_sql("perf", true, None, 50, use_fts);
+            let mut hit_args = built.args.clone();
+            hit_args.push(SqlValue::Integer(built.limit as i64));
+            let hits_plan = explain_task_event_sql(&conn, &built.hits_sql, &hit_args);
+            assert!(
+                task_event_plan_uses_session_index(&hits_plan),
+                "use_fts={use_fts} session 关联必须走索引或覆盖索引，实际计划：{hits_plan:?}"
+            );
+            assert!(
+                !task_event_plan_has_step(&hits_plan, "SCAN", "s"),
+                "use_fts={use_fts} session 关联不得退化为逐事件全表扫描，实际计划：{hits_plan:?}"
+            );
+            let count_plan = explain_task_event_sql(&conn, &built.count_sql, &built.args);
+            assert!(
+                !count_plan.iter().any(|line| line.contains("LEFT-JOIN")),
+                "use_fts={use_fts} 未指定平台时 COUNT 不应连接外部元数据表，实际计划：{count_plan:?}"
+            );
+            for alias in ["s", "th", "r"] {
+                assert!(
+                    !task_event_plan_has_step(&count_plan, "SEARCH", alias)
+                        && !task_event_plan_has_step(&count_plan, "SCAN", alias),
+                    "use_fts={use_fts} 未指定平台时 COUNT 不应访问别名 {alias}，实际计划：{count_plan:?}"
+                );
+            }
+        }
+
+        // 指定平台需要房间元数据筛选，保留必要关联，但 session 仍必须走索引/覆盖索引。
+        let platform = Db::task_event_search_sql("perf", true, Some("bilibili"), 50, true);
+        let mut hit_args = platform.args.clone();
+        hit_args.push(SqlValue::Integer(platform.limit as i64));
+        let hits_plan = explain_task_event_sql(&conn, &platform.hits_sql, &hit_args);
+        assert!(
+            task_event_plan_uses_session_index(&hits_plan),
+            "指定平台也必须使用 session 索引，实际计划：{hits_plan:?}"
+        );
+        assert!(
+            !task_event_plan_has_step(&hits_plan, "SCAN", "s"),
+            "指定平台不得退化为逐事件扫描 session，实际计划：{hits_plan:?}"
+        );
+        let count_plan = explain_task_event_sql(&conn, &platform.count_sql, &platform.args);
+        assert!(
+            count_plan
+                .iter()
+                .any(|line| line.contains("MATERIALIZE mismatch_session_runs"))
+                && count_plan
+                    .iter()
+                    .any(|line| line.contains("MATERIALIZE all_session_runs"))
+                && count_plan
+                    .iter()
+                    .any(|line| line.contains("MATERIALIZE mismatch_task_ids")),
+            "指定平台 COUNT 应物化平台归属集合，避免逐事件三路关联，实际计划：{count_plan:?}"
+        );
+        assert!(
+            !count_plan.iter().any(|line| line.contains("LEFT-JOIN")),
+            "指定平台 COUNT 不应再逐事件 LEFT JOIN 三张元数据表，实际计划：{count_plan:?}"
+        );
+
+        // 空查询：非仅失败命中仍走 (at, id) 排序索引并提前 LIMIT；仅失败命中按三态
+        // 分别走 idx_task_event_state_at_id 并由 SQLite 有序归并，不得有全表扫描或临时排序。
+        for (label, only_failed, platform) in
+            [("all", false, None), ("platform", false, Some("bilibili"))]
+        {
+            let built = Db::task_event_search_sql("", only_failed, platform, 200, false);
+            let mut hit_args = built.args.clone();
+            hit_args.push(SqlValue::Integer(built.limit as i64));
+            let plan = explain_task_event_sql(&conn, &built.hits_sql, &hit_args);
+            assert!(
+                plan.iter()
+                    .any(|line| line.contains("idx_task_event_at_id")),
+                "{label} 命中应使用 (at, id) 排序索引，实际计划：{plan:?}"
+            );
+            assert!(
+                !plan
+                    .iter()
+                    .any(|line| line.contains("USE TEMP B-TREE FOR ORDER BY")),
+                "{label} 命中不应全量临时排序，实际计划：{plan:?}"
+            );
+        }
+        for (label, platform) in [("failed", None), ("platform+failed", Some("bilibili"))] {
+            let built = Db::task_event_search_sql("", true, platform, 200, false);
+            let mut hit_args = built.args.clone();
+            hit_args.push(SqlValue::Integer(built.limit as i64));
+            let plan = explain_task_event_sql(&conn, &built.hits_sql, &hit_args);
+            assert!(
+                plan.iter()
+                    .filter(|line| line.contains("idx_task_event_state_at_id"))
+                    .count()
+                    >= 3,
+                "{label} 命中应按 failed/interrupted/partial 分别使用状态排序索引，实际计划：{plan:?}"
+            );
+            assert!(
+                !plan
+                    .iter()
+                    .any(|line| line.contains("idx_task_event_at_id")),
+                "{label} 仅失败命中不得再强制完整时间索引扫描，实际计划：{plan:?}"
+            );
+            assert!(
+                !plan.iter().any(|line| {
+                    let tokens: Vec<_> = line.split_whitespace().collect();
+                    tokens.windows(2).any(|pair| pair == ["SCAN", "task_event"])
+                }),
+                "{label} 不得全表扫描事件表，实际计划：{plan:?}"
+            );
+            assert!(
+                plan.iter().any(|line| line.contains("MERGE (UNION ALL)")),
+                "{label} 仅失败命中应由有序分支归并，实际计划：{plan:?}"
+            );
+            assert!(
+                !plan
+                    .iter()
+                    .any(|line| line.contains("USE TEMP B-TREE FOR ORDER BY")),
+                "{label} 仅失败命中不应再有临时排序，实际计划：{plan:?}"
+            );
+        }
+    }
+
+    fn seed_task_event_benchmark_fixture(db: &Db) {
+        seed_task_event_benchmark_fixture_with_events(db, 100_000);
+    }
+
+    fn seed_task_event_benchmark_fixture_with_events(db: &Db, events: usize) {
+        db.exec_batch_for_test(&format!(
+            "INSERT INTO room (id, platform, room_key, canonical_url, host_name, title, created_at, updated_at)
+             VALUES ('rm-perf', 'bilibili', '1', 'https://example.org/1', '主播', '房间', 1, 1);
+             INSERT INTO task_history (id, kind, title, state, started_at)
+             VALUES ('job:perf', 'post', 'perf', 'done', 1);
+             WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 1000)
+             INSERT INTO record_session (id, room_id, started_at, status, file_path, file_size, duration_ms)
+             SELECT 's-' || x, 'rm-perf', x, 'finished', '/tmp/' || x || '.flv', 10, 1000 FROM n;
+             DROP TRIGGER task_event_fts_ai;
+             DROP TRIGGER task_event_fts_au;
+             WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < {events})
+             INSERT INTO task_event (task_id, run_id, kind, stage, state, percent, message, at)
+             SELECT 'job:perf', 'session:s-' || (x % 1000 + 1), 'post', 'post', 'failed', 0,
+                    'perf ' || x, x
+               FROM n;"
+        ))
+        .unwrap();
+    }
+
+    /// 20 万事件跨平台分布夹具：`done` 全无失败、`sparse` 仅 16 条三态失败
+    /// （含 huya 极稀有与 douyin 零命中失败）、`mixed` 约 1.38 万条三态混合失败。
+    fn seed_task_event_distribution_fixture(db: &Db, events: usize, mode: &str) {
+        assert_eq!(events, 200_000, "分布基准按 20 万事件构造");
+        let updates = match mode {
+            "done" => "",
+            "sparse" => {
+                "UPDATE task_event SET state = 'failed' WHERE at IN
+                     (100000,100200,110000,110200,100400,100600,120400,150700);
+                 UPDATE task_event SET state = 'interrupted' WHERE at IN
+                     (130000,130200,140000,130400,140600);
+                 UPDATE task_event SET state = 'partial' WHERE at IN
+                     (160000,160200,160400);"
+            }
+            "mixed" => {
+                "UPDATE task_event
+                    SET state = CASE
+                        WHEN at % 40 = 0 THEN 'failed'
+                        WHEN at % 40 = 1 THEN 'interrupted'
+                        WHEN at % 40 = 2 THEN 'partial'
+                        ELSE 'done'
+                    END
+                  WHERE (at % 1000 + 1) <= 900;"
+            }
+            other => panic!("未知分布夹具 {other}"),
+        };
+        db.exec_batch_for_test(&format!(
+            "INSERT INTO room (id, platform, room_key, canonical_url, host_name, title, created_at, updated_at)
+             VALUES
+                ('rm-bili', 'bilibili', '1', 'https://live.bilibili.com/1', '主播甲', '房间甲', 1, 1),
+                ('rm-douyu', 'douyu', '2', 'https://www.douyu.com/2', '主播乙', '房间乙', 1, 1),
+                ('rm-huya', 'huya', '3', 'https://www.huya.com/3', '主播丙', '房间丙', 1, 1),
+                ('rm-douyin', 'douyin', '4', 'https://live.douyin.com/4', '主播丁', '房间丁', 1, 1);
+             INSERT INTO task_history (id, kind, title, state, started_at)
+             VALUES ('job:perf', 'post', 'perf', 'done', 1);
+             WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 1000)
+             INSERT INTO record_session (id, room_id, started_at, status, file_path, file_size, duration_ms)
+             SELECT 's-' || x,
+                    CASE
+                        WHEN x <= 400 THEN 'rm-bili'
+                        WHEN x <= 700 THEN 'rm-douyu'
+                        WHEN x <= 900 THEN 'rm-huya'
+                        ELSE 'rm-douyin'
+                    END,
+                    x, 'finished', '/tmp/' || x || '.flv', 10, 1000 FROM n;
+             DROP TRIGGER task_event_fts_ai;
+             DROP TRIGGER task_event_fts_au;
+             WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < {events})
+             INSERT INTO task_event (task_id, run_id, kind, stage, state, percent, message, at)
+             SELECT 'job:perf', 'session:s-' || (x % 1000 + 1), 'post', 'post', 'done', 0,
+                    'perf ' || x, x
+               FROM n;
+             {updates}"
+        ))
+        .unwrap();
+    }
+
+    /// 旧版仅失败空查询命中 SQL（强制 idx_task_event_at_id），只用于基准对比计划/耗时与结果等价验证。
+    fn legacy_failed_empty_hits_sql(platform: Option<&str>, limit: usize) -> TaskEventSearchSql {
+        let limit = limit.clamp(1, 50_000);
+        let mut args = Vec::new();
+        let platform_index = platform.map(|value| {
+            args.push(SqlValue::Text(value.trim().to_string()));
+            args.len()
+        });
+        let limit_index = args.len() + 1;
+        let base_filter = "WHERE e.state IN ('failed', 'interrupted', 'partial')
+              AND (e.run_id IS NULL OR e.run_id NOT IN (
+                  SELECT 'session:' || sa.id FROM record_session sa
+                   WHERE sa.status = 'absorbed'
+              ))";
+        let hits_sql = if let Some(index) = platform_index {
+            format!(
+                "{TASK_EVENT_HIT_SELECT}
+                   FROM task_event e INDEXED BY idx_task_event_at_id
+                   {TASK_EVENT_METADATA_JOINS}
+                   {base_filter}
+                  AND (r.platform = ?{index} OR r.platform IS NULL)
+                  ORDER BY e.at DESC, e.id DESC
+                  LIMIT ?{limit_index}"
+            )
+        } else {
+            format!(
+                "{TASK_EVENT_HIT_SELECT}
+                   FROM (
+                       SELECT e.id, e.task_id, e.run_id, e.kind, e.stage, e.state, e.percent, e.message, e.at
+                         FROM task_event e INDEXED BY idx_task_event_at_id
+                         {base_filter}
+                        ORDER BY e.at DESC, e.id DESC
+                        LIMIT ?{limit_index}
+                   ) e
+                   {TASK_EVENT_METADATA_JOINS}
+                  ORDER BY e.at DESC, e.id DESC"
+            )
+        };
+        TaskEventSearchSql {
+            count_sql: String::new(),
+            hits_sql,
+            args,
+            limit,
+        }
+    }
+
+    #[test]
+    #[ignore = "20 万条事件及 5 万行导出计时基准，按需 --ignored --nocapture 运行"]
+    fn task_event_search_200k_and_export_benchmark_prints_timings() {
+        let (db, _path) = temp_db("task-event-search-perf-200k");
+        let setup = std::time::Instant::now();
+        seed_task_event_benchmark_fixture_with_events(&db, 200_000);
+        eprintln!("200k fixture setup: {:?}", setup.elapsed());
+        for (label, only_failed, platform, limit) in [
+            ("all limit=200", false, None, 200),
+            ("failed limit=200", true, None, 200),
+            ("platform=bilibili limit=200", false, Some("bilibili"), 200),
+            (
+                "platform=bilibili+failed limit=200",
+                true,
+                Some("bilibili"),
+                200,
+            ),
+            (
+                "export platform=bilibili+failed limit=50000",
+                true,
+                Some("bilibili"),
+                50_000,
+            ),
+        ] {
+            let attempts = if limit > 200 { 2 } else { 3 };
+            for attempt in 1..=attempts {
+                let started = std::time::Instant::now();
+                let result = db
+                    .task_event_search("", only_failed, platform, limit)
+                    .expect("基准检索失败");
+                let elapsed = started.elapsed();
+                assert_eq!(result.total, 200_000);
+                assert_eq!(result.hits.len(), limit.min(200_000));
+                assert_eq!(result.hits[0].task_id, "job:perf");
+                assert_eq!(result.hits[0].session_id.as_deref(), Some("s-1"));
+                assert_eq!(result.hits[0].platform.as_deref(), Some("bilibili"));
+                eprintln!("{label} #{attempt}: {elapsed:?}");
+            }
+        }
+    }
+
+    fn run_task_event_count(db: &Db, built: &TaskEventSearchSql) -> (i64, std::time::Duration) {
+        let started = std::time::Instant::now();
+        let count = {
+            let conn = db.lock();
+            conn.query_row(
+                &built.count_sql,
+                rusqlite::params_from_iter(built.args.iter()),
+                |row| row.get(0),
+            )
+            .expect("计数基准失败")
+        };
+        (count, started.elapsed())
+    }
+
+    fn run_task_event_hit_ids(
+        db: &Db,
+        built: &TaskEventSearchSql,
+    ) -> (Vec<i64>, std::time::Duration) {
+        let mut args = built.args.clone();
+        args.push(SqlValue::Integer(built.limit as i64));
+        let started = std::time::Instant::now();
+        let ids = {
+            let conn = db.lock();
+            let mut stmt = conn.prepare(&built.hits_sql).expect("准备命中基准失败");
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(args.iter()), |row| {
+                    row.get::<_, i64>(0)
+                })
+                .expect("命中基准查询失败");
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .expect("收集命中基准失败")
+        };
+        (ids, started.elapsed())
+    }
+
+    fn run_real_task_event_query(
+        db: &Db,
+        platform: Option<&str>,
+        limit: usize,
+    ) -> (omnirec_ipc::TaskEventSearch, std::time::Duration) {
+        let started = std::time::Instant::now();
+        let result = db
+            .with_task_event_index(|conn, ready| {
+                Db::query_task_events(conn, "", true, platform, limit, ready)
+            })
+            .expect("真实 query_task_events 基准失败");
+        (result, started.elapsed())
+    }
+
+    fn run_legacy_task_event_query(
+        db: &Db,
+        platform: Option<&str>,
+        limit: usize,
+    ) -> (omnirec_ipc::TaskEventSearch, std::time::Duration) {
+        let started = std::time::Instant::now();
+        let built = Db::task_event_search_sql("", true, platform, limit, false);
+        let legacy = legacy_failed_empty_hits_sql(platform, limit);
+        let result = {
+            let conn = db.lock();
+            let total: i64 = conn
+                .query_row(
+                    &built.count_sql,
+                    rusqlite::params_from_iter(built.args.iter()),
+                    |row| row.get(0),
+                )
+                .expect("旧路径计数基准失败");
+            let mut args = legacy.args.clone();
+            args.push(SqlValue::Integer(legacy.limit as i64));
+            let mut stmt = conn
+                .prepare(&legacy.hits_sql)
+                .expect("准备旧路径命中基准失败");
+            let rows = stmt
+                .query_map(
+                    rusqlite::params_from_iter(args.iter()),
+                    task_event_hit_from_row,
+                )
+                .expect("旧路径命中基准查询失败");
+            let hits = rows
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .expect("收集旧路径命中基准失败");
+            omnirec_ipc::TaskEventSearch { total, hits }
+        };
+        (result, started.elapsed())
+    }
+
+    #[test]
+    #[ignore = "稀疏/混合/无失败/全失败与零命中平台的可重跑用时基准，按需 --ignored --nocapture 运行"]
+    fn task_event_search_distribution_benchmark_prints_timings() {
+        for mode in ["done", "sparse", "mixed"] {
+            let (db, _path) = temp_db(&format!("task-event-search-dist-{mode}"));
+            let setup = std::time::Instant::now();
+            seed_task_event_distribution_fixture(&db, 200_000, mode);
+            eprintln!("\n[{mode}] fixture setup: {:?}", setup.elapsed());
+            for (label, platform) in [
+                ("no-platform", None),
+                ("platform=bilibili", Some("bilibili")),
+                ("platform=douyu", Some("douyu")),
+                ("platform=huya (rare)", Some("huya")),
+                ("platform=douyin (zero-hit)", Some("douyin")),
+            ] {
+                let built = Db::task_event_search_sql("", true, platform, 200, false);
+                let (count, count_elapsed) = run_task_event_count(&db, &built);
+                let (new_ids, new_hits_elapsed) = run_task_event_hit_ids(&db, &built);
+                let legacy = legacy_failed_empty_hits_sql(platform, 200);
+                let (legacy_ids, legacy_hits_elapsed) = run_task_event_hit_ids(&db, &legacy);
+                assert_eq!(
+                    legacy_ids, new_ids,
+                    "[{mode}] {label} 优化前后 200 命中 ID 顺序一致"
+                );
+                let (result, real_query200_elapsed) = run_real_task_event_query(&db, platform, 200);
+                let (legacy_result, legacy_query200_elapsed) =
+                    run_legacy_task_event_query(&db, platform, 200);
+                assert_eq!(result.total, count);
+                assert_eq!(legacy_result.total, count);
+                assert_eq!(
+                    result.hits.iter().map(|hit| hit.id).collect::<Vec<_>>(),
+                    new_ids,
+                    "[{mode}] {label} 真实 200 命中与 SQL 结果一致"
+                );
+                assert_eq!(
+                    legacy_result
+                        .hits
+                        .iter()
+                        .map(|hit| hit.id)
+                        .collect::<Vec<_>>(),
+                    legacy_ids,
+                    "[{mode}] {label} 旧真实 200 命中与旧 SQL 结果一致"
+                );
+                assert_eq!(result.hits.len(), new_ids.len().min(200));
+                assert_eq!(result.hits.len(), (count as usize).min(200));
+                if mode == "done" {
+                    assert_eq!(result.total, 0);
+                }
+                if mode == "sparse" {
+                    let expected_total = match platform {
+                        None => 16,
+                        Some("bilibili") => 9,
+                        Some("douyu") => 6,
+                        Some("huya") => 1,
+                        _ => 0,
+                    };
+                    assert_eq!(result.total, expected_total, "[sparse] {label}");
+                }
+                if platform == Some("douyin") {
+                    assert_eq!(result.total, 0, "[{mode}] douyin 零命中失败");
+                }
+                if mode == "mixed" && platform.is_some() && platform != Some("douyin") {
+                    assert!(result.total > 0 && result.total < 200_000);
+                }
+                let export_built = Db::task_event_search_sql("", true, platform, 50_000, false);
+                let (export_ids, new_hits50k_elapsed) = run_task_event_hit_ids(&db, &export_built);
+                let legacy_export = legacy_failed_empty_hits_sql(platform, 50_000);
+                let (legacy_export_ids, legacy_hits50k_elapsed) =
+                    run_task_event_hit_ids(&db, &legacy_export);
+                assert_eq!(
+                    legacy_export_ids, export_ids,
+                    "[{mode}] {label} 优化前后 5 万导出行一致"
+                );
+                assert_eq!(export_ids.len(), (result.total as usize).min(50_000));
+                let (export_result, real_query50k_elapsed) =
+                    run_real_task_event_query(&db, platform, 50_000);
+                let (legacy_export_result, legacy_query50k_elapsed) =
+                    run_legacy_task_event_query(&db, platform, 50_000);
+                assert_eq!(export_result.total, result.total);
+                assert_eq!(legacy_export_result.total, result.total);
+                assert_eq!(
+                    export_result
+                        .hits
+                        .iter()
+                        .map(|hit| hit.id)
+                        .collect::<Vec<_>>(),
+                    export_ids,
+                    "[{mode}] {label} 真实 5 万命中与 SQL 结果一致"
+                );
+                assert_eq!(
+                    legacy_export_result
+                        .hits
+                        .iter()
+                        .map(|hit| hit.id)
+                        .collect::<Vec<_>>(),
+                    legacy_export_ids,
+                    "[{mode}] {label} 旧真实 5 万命中与旧 SQL 结果一致"
+                );
+                eprintln!(
+                    "[{mode}] {label}: count={count_elapsed:?} newHits200={new_hits_elapsed:?} legacyHits200={legacy_hits_elapsed:?} newHits50k={new_hits50k_elapsed:?} legacyHits50k={legacy_hits50k_elapsed:?} newQuery200={real_query200_elapsed:?} legacyQuery200={legacy_query200_elapsed:?} newQuery50k={real_query50k_elapsed:?} legacyQuery50k={legacy_query50k_elapsed:?} total={}",
+                    result.total
+                );
+                if (mode == "sparse" || mode == "mixed")
+                    && (platform.is_none() || platform == Some("douyin"))
+                {
+                    let conn = db.lock();
+                    let new_plan = explain_task_event_sql(&conn, &built.hits_sql, &{
+                        let mut args = built.args.clone();
+                        args.push(SqlValue::Integer(built.limit as i64));
+                        args
+                    });
+                    let legacy_plan = explain_task_event_sql(&conn, &legacy.hits_sql, &{
+                        let mut args = legacy.args.clone();
+                        args.push(SqlValue::Integer(legacy.limit as i64));
+                        args
+                    });
+                    eprintln!("  new hits plan: {new_plan:?}");
+                    eprintln!("  legacy hits plan: {legacy_plan:?}");
+                }
+            }
+        }
+        // 全失败单平台夹具补充零命中平台对照（其余同旧基准测试）。
+        let (db, _path) = temp_db("task-event-search-dist-all-failed");
+        let setup = std::time::Instant::now();
+        seed_task_event_benchmark_fixture_with_events(&db, 200_000);
+        eprintln!("\n[all_failed] fixture setup: {:?}", setup.elapsed());
+        for (label, platform, expected_total) in [
+            ("no-platform", None, 200_000i64),
+            ("platform=bilibili", Some("bilibili"), 200_000),
+            ("platform=douyu (zero-hit)", Some("douyu"), 0),
+        ] {
+            let built = Db::task_event_search_sql("", true, platform, 200, false);
+            let (count, count_elapsed) = run_task_event_count(&db, &built);
+            let (new_ids, new_hits_elapsed) = run_task_event_hit_ids(&db, &built);
+            let legacy = legacy_failed_empty_hits_sql(platform, 200);
+            let (legacy_ids, legacy_hits_elapsed) = run_task_event_hit_ids(&db, &legacy);
+            assert_eq!(count, expected_total);
+            assert_eq!(legacy_ids, new_ids);
+            assert_eq!(new_ids.len(), expected_total.min(200) as usize);
+            let (result, real_query200_elapsed) = run_real_task_event_query(&db, platform, 200);
+            let (legacy_result, legacy_query200_elapsed) =
+                run_legacy_task_event_query(&db, platform, 200);
+            assert_eq!(result.total, expected_total);
+            assert_eq!(legacy_result.total, expected_total);
+            assert_eq!(result.hits.len(), expected_total.min(200) as usize);
+            assert_eq!(
+                result.hits.iter().map(|hit| hit.id).collect::<Vec<_>>(),
+                new_ids
+            );
+            assert_eq!(
+                legacy_result
+                    .hits
+                    .iter()
+                    .map(|hit| hit.id)
+                    .collect::<Vec<_>>(),
+                legacy_ids
+            );
+            let export_built = Db::task_event_search_sql("", true, platform, 50_000, false);
+            let (export_ids, new_hits50k_elapsed) = run_task_event_hit_ids(&db, &export_built);
+            let legacy_export = legacy_failed_empty_hits_sql(platform, 50_000);
+            let (legacy_export_ids, legacy_hits50k_elapsed) =
+                run_task_event_hit_ids(&db, &legacy_export);
+            assert_eq!(legacy_export_ids, export_ids);
+            assert_eq!(export_ids.len(), expected_total.min(50_000) as usize);
+            let (export_result, real_query50k_elapsed) =
+                run_real_task_event_query(&db, platform, 50_000);
+            let (legacy_export_result, legacy_query50k_elapsed) =
+                run_legacy_task_event_query(&db, platform, 50_000);
+            assert_eq!(export_result.total, expected_total);
+            assert_eq!(legacy_export_result.total, expected_total);
+            assert_eq!(
+                export_result
+                    .hits
+                    .iter()
+                    .map(|hit| hit.id)
+                    .collect::<Vec<_>>(),
+                export_ids
+            );
+            assert_eq!(
+                legacy_export_result
+                    .hits
+                    .iter()
+                    .map(|hit| hit.id)
+                    .collect::<Vec<_>>(),
+                legacy_export_ids
+            );
+            eprintln!(
+                "[all_failed] {label}: count={count_elapsed:?} newHits200={new_hits_elapsed:?} legacyHits200={legacy_hits_elapsed:?} newHits50k={new_hits50k_elapsed:?} legacyHits50k={legacy_hits50k_elapsed:?} newQuery200={real_query200_elapsed:?} legacyQuery200={legacy_query200_elapsed:?} newQuery50k={real_query50k_elapsed:?} legacyQuery50k={legacy_query50k_elapsed:?} total={}",
+                result.total
+            );
+            if platform.is_none() {
+                let conn = db.lock();
+                let new_plan = explain_task_event_sql(&conn, &built.hits_sql, &{
+                    let mut args = built.args.clone();
+                    args.push(SqlValue::Integer(built.limit as i64));
+                    args
+                });
+                let legacy_plan = explain_task_event_sql(&conn, &legacy.hits_sql, &{
+                    let mut args = legacy.args.clone();
+                    args.push(SqlValue::Integer(legacy.limit as i64));
+                    args
+                });
+                eprintln!("  new hits plan: {new_plan:?}");
+                eprintln!("  legacy hits plan: {legacy_plan:?}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "本地合成并发基准：稀疏失败与零命中平台检索和写入争用同一连接，按需 --ignored --nocapture 运行"]
+    fn task_event_search_sparse_lock_contention_benchmark_prints_timings() {
+        let (db, _path) = temp_db("task-event-search-sparse-lock-contention");
+        let db = std::sync::Arc::new(db);
+        seed_task_event_distribution_fixture(&db, 200_000, "sparse");
+        for (label, platform, expected_total) in [
+            ("solo sparse failed", None, 16i64),
+            ("solo zero-hit failed", Some("douyin"), 0),
+        ] {
+            let started = std::time::Instant::now();
+            let result = db.task_event_search("", true, platform, 200).unwrap();
+            assert_eq!(result.total, expected_total);
+            assert_eq!(result.hits.len(), expected_total.min(200) as usize);
+            eprintln!("{label}: {:?}", started.elapsed());
+        }
+
+        let writer_db = db.clone();
+        let writer = std::thread::spawn(move || {
+            for n in 0..300 {
+                writer_db
+                    .task_event(&omnirec_ipc::TaskEvent {
+                        id: 0,
+                        task_id: "job:perf".into(),
+                        run_id: Some(format!("session:s-{}", n % 1000 + 1)),
+                        kind: "post".into(),
+                        stage: "post".into(),
+                        state: "failed".into(),
+                        percent: 0,
+                        message: Some(format!("concurrent sparse write {n}")),
+                        at: 200_000 + n,
+                    })
+                    .unwrap();
+            }
+        });
+        let mut no_platform_timings = Vec::new();
+        let mut zero_hit_timings = Vec::new();
+        for round in 0..40 {
+            let expected_platform_total = 0;
+            let zero_start = std::time::Instant::now();
+            let zero = db
+                .task_event_search("", true, Some("douyin"), 200)
+                .expect("零命中并发检索失败");
+            zero_hit_timings.push(zero_start.elapsed());
+            assert_eq!(zero.total, expected_platform_total);
+            assert!(zero.hits.is_empty());
+
+            let no_start = std::time::Instant::now();
+            let no_platform = db
+                .task_event_search("", true, None, 200)
+                .expect("稀疏并发检索失败");
+            no_platform_timings.push(no_start.elapsed());
+            assert!(no_platform.total >= 16);
+            assert_eq!(
+                no_platform.hits.len(),
+                (no_platform.total as usize).min(200)
+            );
+            if round == 39 {
+                let export_start = std::time::Instant::now();
+                let export = db.task_event_search("", true, None, 50_000).unwrap();
+                assert_eq!(export.total, no_platform.total);
+                assert_eq!(export.hits.len(), export.total as usize);
+                eprintln!(
+                    "concurrent sparse export50k: {:?} total={}",
+                    export_start.elapsed(),
+                    export.total
+                );
+            }
+            std::thread::yield_now();
+        }
+        writer.join().expect("并发写入线程异常");
+        for (label, mut timings) in [
+            ("solo/failed no-platform", no_platform_timings),
+            ("zero-hit platform", zero_hit_timings),
+        ] {
+            timings.sort();
+            let avg = timings.iter().sum::<std::time::Duration>() / timings.len() as u32;
+            eprintln!(
+                "under concurrent writes {label}: avg={avg:?} p95={:?} max={:?}",
+                timings[timings.len() * 95 / 100],
+                timings.last().unwrap()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "本地合成并发基准：写入与检索争用同一连接时记录等待，按需 --ignored --nocapture 运行"]
+    fn task_event_search_lock_contention_benchmark_prints_timings() {
+        let (db, _path) = temp_db("task-event-search-lock-contention");
+        let db = std::sync::Arc::new(db);
+        seed_task_event_benchmark_fixture(&db);
+        let reader_db = db.clone();
+        let baseline_start = std::time::Instant::now();
+        let baseline = reader_db
+            .task_event_search("", false, Some("bilibili"), 200)
+            .unwrap();
+        assert_eq!(baseline.total, 100_000);
+        eprintln!("solo search: {:?}", baseline_start.elapsed());
+
+        let writer_db = db.clone();
+        let writer = std::thread::spawn(move || {
+            for n in 0..300 {
+                writer_db
+                    .task_event(&omnirec_ipc::TaskEvent {
+                        id: 0,
+                        task_id: "job:perf".into(),
+                        run_id: Some(format!("session:s-{}", n % 1000 + 1)),
+                        kind: "post".into(),
+                        stage: "post".into(),
+                        state: "failed".into(),
+                        percent: 0,
+                        message: Some(format!("concurrent write {n}")),
+                        at: 200_000 + n,
+                    })
+                    .unwrap();
+            }
+        });
+        let mut timings = Vec::new();
+        for _ in 0..40 {
+            let started = std::time::Instant::now();
+            let result = db
+                .task_event_search("", true, Some("bilibili"), 200)
+                .expect("并发检索失败");
+            timings.push(started.elapsed());
+            assert!(result.total >= 100_000);
+            assert_eq!(result.hits.len(), 200);
+            std::thread::yield_now();
+        }
+        writer.join().expect("并发写入线程异常");
+        timings.sort();
+        let avg = timings.iter().sum::<std::time::Duration>() / timings.len() as u32;
+        eprintln!(
+            "under concurrent writes: avg={:?} p95={:?} max={:?}",
+            avg,
+            timings[timings.len() * 95 / 100],
+            timings.last().unwrap()
+        );
+    }
+
+    #[test]
+    #[ignore = "输出任务事件检索真实 SQL 的 EXPLAIN QUERY PLAN，按需 --ignored --nocapture 运行"]
+    fn task_event_search_explain_plans_prints_plans() {
+        let (db, _path) = temp_db("task-event-search-explain");
+        let conn = db.lock();
+        for (label, query, only_failed, platform) in [
+            ("all", "", false, None),
+            ("failed", "", true, None),
+            ("platform=bilibili", "", false, Some("bilibili")),
+            ("platform=bilibili+failed", "", true, Some("bilibili")),
+            ("like-query", "perf", false, Some("bilibili")),
+        ] {
+            let built = Db::task_event_search_sql(query, only_failed, platform, 200, true);
+            let count_plan = explain_task_event_sql(&conn, &built.count_sql, &built.args);
+            let mut hit_args = built.args.clone();
+            hit_args.push(SqlValue::Integer(built.limit as i64));
+            let hits_plan = explain_task_event_sql(&conn, &built.hits_sql, &hit_args);
+            eprintln!("[{label}] COUNT PLAN:");
+            for line in count_plan {
+                eprintln!("  {line}");
+            }
+            eprintln!("[{label}] HITS PLAN:");
+            for line in hits_plan {
+                eprintln!("  {line}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "1000 组/100000 条事件检索计时基准，按需 --ignored --nocapture 运行"]
+    fn task_event_search_performance_benchmark_prints_timings() {
+        let (db, _path) = temp_db("task-event-search-perf-benchmark");
+        let setup = std::time::Instant::now();
+        seed_task_event_benchmark_fixture(&db);
+        eprintln!("fixture setup: {:?}", setup.elapsed());
+        for (label, platform, only_failed) in [
+            ("all", None, false),
+            ("failed", None, true),
+            ("platform=bilibili", Some("bilibili"), false),
+            ("platform=bilibili+failed", Some("bilibili"), true),
+        ] {
+            for attempt in 1..=3 {
+                let started = std::time::Instant::now();
+                let result = db
+                    .task_event_search("", only_failed, platform, 200)
+                    .expect("基准检索失败");
+                let elapsed = started.elapsed();
+                assert_eq!(result.total, 100_000);
+                assert_eq!(result.hits.len(), 200);
+                assert_eq!(result.hits[0].task_id, "job:perf");
+                assert_eq!(result.hits[0].session_id.as_deref(), Some("s-1"));
+                assert_eq!(result.hits[0].room_id.as_deref(), Some("rm-perf"));
+                assert_eq!(result.hits[0].platform.as_deref(), Some("bilibili"));
+                eprintln!("{label} #{attempt}: {elapsed:?}");
+            }
+        }
+    }
+
+    #[test]
     fn task_event_search_matches_english_labels_and_short_chinese() {
         let (db, _path) = temp_db("task-event-search-labels");
         for (stage, state, message, at) in [
@@ -7850,6 +10041,132 @@ mod tests {
             .expect("检索失败");
         assert_eq!(short.total, 1);
         assert_eq!(short.hits[0].stage, "recording");
+    }
+
+    #[test]
+    fn task_event_search_matches_localized_media_repair_stages_fts_and_like() {
+        let (db, _path) = temp_db("task-event-search-media-repair");
+        seed_media(&db);
+        for (task_id, run_id, stage, state, message, at) in [
+            (
+                "phase:check",
+                Some("session:s-a1"),
+                "checking_media",
+                "failed",
+                "alpha body",
+                100,
+            ),
+            (
+                "phase:repair-douyu",
+                Some("session:s-b1"),
+                "internal_repair",
+                "done",
+                "beta body",
+                200,
+            ),
+            (
+                "phase:repair-bili",
+                Some("session:s-a1"),
+                "internal_repair",
+                "failed",
+                "gamma body",
+                300,
+            ),
+            (
+                "phase:repair-orphan",
+                None,
+                "internal_repair",
+                "failed",
+                "delta body",
+                400,
+            ),
+        ] {
+            db.task_event(&omnirec_ipc::TaskEvent {
+                id: 0,
+                task_id: task_id.into(),
+                run_id: run_id.map(str::to_string),
+                kind: "record".into(),
+                stage: stage.into(),
+                state: state.into(),
+                percent: 100,
+                message: Some(message.into()),
+                at,
+            })
+            .expect("写事件失败");
+        }
+
+        let find = |query: &str, only_failed: bool, platform: Option<&str>, limit: usize| {
+            db.task_event_search(query, only_failed, platform, limit)
+                .expect("检索失败")
+        };
+        // 阶段名通过中英文标签命中，事件正文不包含检索词；长词走 FTS。
+        let zh_check = find("检查录像", false, None, 100);
+        assert_eq!((zh_check.total, zh_check.hits.len()), (1, 1));
+        assert_eq!(zh_check.hits[0].stage, "checking_media");
+        let zh_repair = find("录像修复", false, None, 100);
+        assert_eq!((zh_repair.total, zh_repair.hits.len()), (3, 3));
+        assert!(zh_repair
+            .hits
+            .iter()
+            .all(|hit| hit.stage == "internal_repair"));
+        let en_check = find("Checking recording", false, None, 100);
+        assert_eq!((en_check.total, en_check.hits.len()), (1, 1));
+        assert_eq!(en_check.hits[0].stage, "checking_media");
+        let en_repair = find("Recording repair", false, None, 100);
+        assert_eq!((en_repair.total, en_repair.hits.len()), (3, 3));
+        assert!(en_repair
+            .hits
+            .iter()
+            .all(|hit| hit.stage == "internal_repair"));
+
+        // 两字中文低于 trigram 下限，走 LIKE 回退 + 阶段枚举，同样不依赖正文。
+        let like_check = find("检查", false, None, 100);
+        assert_eq!((like_check.total, like_check.hits.len()), (1, 1));
+        assert_eq!(like_check.hits[0].stage, "checking_media");
+        let like_repair = find("修复", false, None, 100);
+        assert_eq!((like_repair.total, like_repair.hits.len()), (3, 3));
+        assert!(like_repair
+            .hits
+            .iter()
+            .all(|hit| hit.stage == "internal_repair"));
+
+        // 平台筛选沿用房间归属，并保留无平台归属的历史事件。
+        let bili_repair = find("录像修复", false, Some("bilibili"), 100);
+        assert_eq!(bili_repair.total, 2);
+        assert_eq!(
+            bili_repair
+                .hits
+                .iter()
+                .map(|hit| hit.task_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["phase:repair-orphan", "phase:repair-bili"]
+        );
+        let douyu_repair = find("录像修复", false, Some("douyu"), 100);
+        assert_eq!(douyu_repair.total, 2);
+        assert_eq!(
+            douyu_repair
+                .hits
+                .iter()
+                .map(|hit| hit.task_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["phase:repair-orphan", "phase:repair-douyu"]
+        );
+        let bili_failed = find("录像修复", true, Some("bilibili"), 100);
+        assert_eq!(bili_failed.total, 2);
+        assert!(bili_failed.hits.iter().all(|hit| hit.state == "failed"));
+
+        // FTS 缺失时自动退回 LIKE，阶段映射命中语义保持一致。
+        db.exec_batch_for_test("DROP TABLE task_event_fts;")
+            .unwrap();
+        let fallback = find("Recording repair", false, None, 100);
+        assert_eq!((fallback.total, fallback.hits.len()), (3, 3));
+        assert!(fallback
+            .hits
+            .iter()
+            .all(|hit| hit.stage == "internal_repair"));
+        let fallback_platform = find("检查录像", true, Some("bilibili"), 100);
+        assert_eq!(fallback_platform.total, 1);
+        assert_eq!(fallback_platform.hits[0].task_id.as_str(), "phase:check");
     }
 
     #[test]
@@ -9788,5 +12105,135 @@ mod tests {
         assert!(joined.contains("idx_record_session_room_group"), "{joined}");
         assert!(!joined.contains("SCAN record_session"), "{joined}");
         assert!(!joined.contains("SCAN room"), "{joined}");
+    }
+
+    #[test]
+    fn room_snapshot_versions_change_only_after_real_snapshot_writes() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        let id = "rm-db-snapshot-version";
+        db.exec_batch_for_test(
+            "INSERT INTO room (id, platform, room_key, platform_uid, canonical_url, host_name, title,
+                               is_live, auto_record, monitor_paused, batch_follow, created_at, updated_at)
+             VALUES ('rm-db-snapshot-version', 'bilibili', '8831', 'U8831',
+                     'https://example.org/8831', '主播', '旧标题', 0, 1, 0, 0, 100, 100)",
+        )
+        .unwrap();
+        let room = db.get_room(id).unwrap().unwrap();
+        let version = || crate::monitor::room_snapshot_room_revision(id);
+
+        // 只改 updated_at 的失败记录不清缓存版本。
+        let initial = version();
+        db.touch_room_at(id, 1_000).unwrap();
+        assert_eq!(version(), initial);
+        // 无变化的质量/规则/批次标记不制造新版本。
+        db.set_quality(id, Some(room.record_qn), Some(400)).unwrap();
+        assert_eq!(version(), initial);
+        db.set_record_line(id, room.record_line.as_deref()).unwrap();
+        assert_eq!(version(), initial);
+        db.set_room_rules(id, "备注", "标签", None, None, None, None, None, None)
+            .unwrap();
+        assert_eq!(version(), initial);
+        db.set_monitor_paused(id, true).unwrap();
+        let paused_version = version();
+        db.set_monitor_paused(id, true).unwrap();
+        assert_eq!(version(), paused_version, "重复同值暂停不得刷新快照");
+        let paused_generation = crate::monitor::room_check_generation(id);
+        db.set_monitor_paused(id, true).unwrap();
+        assert_eq!(crate::monitor::room_check_generation(id), paused_generation);
+
+        // 实际会影响监控快照的写入推进版本。
+        let before_quality = version();
+        db.set_quality(id, Some(150), None).unwrap();
+        assert!(version() > before_quality);
+        let before_line = version();
+        db.set_record_line(id, Some("B")).unwrap();
+        assert!(version() > before_line);
+        let before_rules = version();
+        db.set_room_rules(
+            id,
+            "备注",
+            "标签",
+            None,
+            None,
+            Some(120),
+            Some(64),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(version() > before_rules);
+        let before_shape = version();
+        db.mark_platform_batch_room(id, "bilibili", Some("U8831"))
+            .unwrap();
+        assert!(version() > before_shape);
+        let before_touch = version();
+        db.touch_room_throttled_at(id, Some(8), 10, 2_000).unwrap();
+        assert!(version() > before_touch);
+        let same_touch = version();
+        db.touch_room_throttled_at(id, Some(8), 10, 2_000).unwrap();
+        assert_eq!(version(), same_touch, "同秒同人数的重复触达不得刷新快照");
+        let before_info = version();
+        let info = RoomInfo {
+            host_name: "主播".into(),
+            room_name: "新标题".into(),
+            avatar_url: None,
+            cover_url: None,
+            area_name: None,
+            is_live: true,
+            started_at: Some(200),
+            online: Some(9),
+            stable_id: Some("8831".into()),
+            extra: serde_json::json!({}),
+        };
+        db.update_room_info(id, &info).unwrap();
+        assert!(version() > before_info);
+    }
+
+    #[test]
+    fn update_room_info_same_snapshot_with_only_updated_at_change_is_not_invalidated() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        let id = "rm-db-snapshot-only-updated";
+        db.exec_batch_for_test(
+            "INSERT INTO room (id, platform, room_key, platform_uid, canonical_url, host_name, title,
+                               is_live, auto_record, monitor_paused, batch_follow, last_checked_at,
+                               created_at, updated_at)
+             VALUES ('rm-db-snapshot-only-updated', 'bilibili', '8851', 'U8851',
+                     'https://example.org/8851', '主播', '标题', 0, 1, 0, 0, 100, 100, 50)",
+        )
+        .unwrap();
+        let version = || crate::monitor::room_snapshot_room_revision(id);
+        let info = RoomInfo {
+            host_name: "主播".into(),
+            room_name: "标题".into(),
+            avatar_url: None,
+            cover_url: None,
+            area_name: None,
+            is_live: false,
+            started_at: None,
+            online: None,
+            stable_id: Some("8851".into()),
+            extra: serde_json::json!({}),
+        };
+        let initial = version();
+        // 同秒同值 UPDATE 只把 updated_at 从 50 改到 100：快照字段与成功时间完全一致。
+        db.update_room_info_at(id, &info, 100).unwrap();
+        let unchanged = db.get_room(id).unwrap().unwrap();
+        assert_eq!(unchanged.updated_at, 100);
+        assert_eq!(unchanged.last_checked_at, Some(100));
+        assert_eq!(version(), initial, "仅 updated_at 变化不得作废监控快照");
+
+        db.update_room_info_at(id, &info, 101).unwrap();
+        assert!(version() > initial, "成功房态时间推进必须刷新快照");
+        let after_success = version();
+        db.update_room_info_at(
+            id,
+            &RoomInfo {
+                room_name: "新标题".into(),
+                ..info
+            },
+            101,
+        )
+        .unwrap();
+        assert!(version() > after_success, "标题变化必须刷新快照");
     }
 }

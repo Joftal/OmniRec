@@ -217,15 +217,22 @@ test("monitor separates the local date and start time without losing seconds or 
   }
 });
 
-test("task cards, drawer, clips and history share status text and keep the stage rail", () => {
+test("task list, drawer, clips and history share status text and keep the stage rail", () => {
   const tasks = read("../src/features/tasks/TasksPage.tsx");
-  assert.doesNotMatch(tasks, /<Chip[^>]*dot|stateTone\(|recordingPhaseLabel/);
-  assert.match(tasks, /clipDisplay.active \? status : taskStatus/);
-  assert.match(tasks, /<StageRail /);
-  assert.match(tasks, /recordingSpecLines\(/);
-  assert.match(tasks, /recording \? clockMs\(durationMs\) : formatDuration\(durationMs\)/);
-  assert.match(tasks, /roomTimeLabel\(view.room, recording, undefined\)/);
-  assert.equal((tasks.match(/colSpan=\{6\}/g) ?? []).length, 2);
+  const taskList = read("../src/features/tasks/TaskList.tsx");
+  const rows = read("../src/features/tasks/TaskListRows.tsx");
+  const presentation = read("../src/features/tasks/TaskPresentation.tsx");
+  const detail = read("../src/features/tasks/TaskDetailDrawer.tsx");
+  const combined = [tasks, taskList, rows, presentation, detail].join("\n");
+  assert.doesNotMatch(combined, /<Chip[^>]*dot|stateTone\(|recordingPhaseLabel/);
+  assert.match(detail, /clipDisplay\.active \? status : taskStatus/);
+  assert.match(detail, /<StageRail /);
+  assert.match(presentation, /recordingSpecLines\(/);
+  assert.match(rows, /recording \? clockMs\(durationMs\) : formatDuration\(durationMs\)/);
+  assert.match(rows, /roomTimeLabel\(view\.room, recording, undefined\)/);
+  // 历史列表改为原生网格 + 虚拟滚动：保留上下占位行（按行高与总行数计算），不再使用旧表格 colSpan。
+  assert.match(taskList, /style=\{\{ height: historyStart \* historyRowHeight \}\}/);
+  assert.match(taskList, /style=\{\{ height: \(historyTotal - historyEnd\) \* historyRowHeight \}\}/);
 });
 
 test("a new start never inherits the previous recording's dimensions or report", () => {

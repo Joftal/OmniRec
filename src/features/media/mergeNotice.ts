@@ -1,7 +1,18 @@
 import type { BurnPreflight } from "../../lib/bindings/BurnPreflight";
 import type { MediaItem } from "../../lib/bindings/MediaItem";
 import type { PostResult } from "../../lib/bindings/PostResult";
+import { isRetryCancellation } from "../../lib/retryCancellation.ts";
 import type { MediaSpecInput } from "../recording/mediaSpecCore";
+
+/** 合并结果通知统一分级：明确用户取消是 info，真实失败才是 error。 */
+export function mergeFailureNotice(error: unknown): {
+  level: "info" | "error";
+  titleKey: "media.mergeCancelled" | "media.mergeFailed";
+} {
+  return isRetryCancellation(error)
+    ? { level: "info", titleKey: "media.mergeCancelled" }
+    : { level: "error", titleKey: "media.mergeFailed" };
+}
 
 type MediaItemSpecLike = Pick<
   MediaItem,

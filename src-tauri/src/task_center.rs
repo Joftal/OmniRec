@@ -4,12 +4,13 @@
 //! 这里统一成同一条链路：录制 → 收尾 → 后处理 → 入库。这样做的好处是任务页不需要知道
 //! post::run 的 id 规则，也不会出现「录制在跑、转封装在跑，但页面只有两行互不相关的任务」。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use omnirec_ipc::{
-    CredentialInfo, Incident, MediaKind, PlatformHealth, RecordSession, RoomRecord, RunClipSpec,
-    RunRoom, RunView, StageView, SystemHealth, TaskCenter, TaskSummary, TaskView,
+    CredentialInfo, Incident, MediaKind, MonitorStatus, PlatformHealth, PlatformRoomState,
+    RecordSession, RoomRecord, RunClipSpec, RunRoom, RunView, StageView, SystemHealth, TaskCenter,
+    TaskSummary, TaskView,
 };
 
 use crate::db::Db;
@@ -18,8 +19,250 @@ use crate::jobs::Jobs;
 use crate::monitor::MonitorStatusMap;
 use crate::recorder::Recorder;
 
-const PLATFORMS: [&str; 4] = ["bilibili", "douyu", "douyin", "huya"];
+/// 已有任务页的平台展示顺序；新增但未列出的已注册平台按注册表顺序附后。
+const PLATFORM_ORDER: [&str; 4] = ["bilibili", "douyu", "douyin", "huya"];
 const DAY_SECS: i64 = 24 * 60 * 60;
+
+/// 本次快照的监控上下文：开关与当前间隔。读取失败时均保持未知，不伪装关闭。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MonitorContext {
+    enabled: Option<bool>,
+    interval_secs: Option<i64>,
+}
+
+impl MonitorContext {
+    fn load(db: &Db) -> Self {
+        match crate::settings::load_strict(db) {
+            Ok(settings) => Self {
+                enabled: Some(settings.monitor_interval_sec > 0),
+                interval_secs: Some(i64::from(settings.monitor_interval_sec)),
+            },
+            Err(_) => Self {
+                enabled: None,
+                interval_secs: None,
+            },
+        }
+    }
+}
+
+/// 正式平台只取适配器注册表，同时保持既有任务页顺序。
+fn registered_platforms() -> Vec<String> {
+    let mut ids = crate::platform::registered_ids();
+    ids.sort_by_key(|id| {
+        PLATFORM_ORDER
+            .iter()
+            .position(|known| known == id)
+            .unwrap_or(PLATFORM_ORDER.len())
+    });
+    ids
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LiveConfirmation {
+    ConfirmedLive,
+    ConfirmedOffline,
+    Unconfirmed,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RoomMonitorView {
+    outcome: Option<&'static str>,
+    live: LiveConfirmation,
+    /// 房态未知时的原因；已确认直播/离线为 None。
+    reason: Option<&'static str>,
+    backoff: bool,
+    checking: bool,
+    next_check_in_secs: Option<i64>,
+}
+
+impl RoomMonitorView {
+    fn live_state(self) -> &'static str {
+        match self.live {
+            LiveConfirmation::ConfirmedLive => "live",
+            LiveConfirmation::ConfirmedOffline => "offline",
+            LiveConfirmation::Unconfirmed => "unknown",
+        }
+    }
+}
+
+fn check_is_fresh(last_checked_at: Option<i64>, monitor: MonitorContext, now: i64) -> bool {
+    if monitor.enabled != Some(true) {
+        return false;
+    }
+    let Some(interval) = monitor.interval_secs.filter(|secs| *secs > 0) else {
+        return false;
+    };
+    let Some(checked_at) = last_checked_at else {
+        return false;
+    };
+    if checked_at > now {
+        return false;
+    }
+    // 正常一次 Ok 后下一拍约在 interval + 最多 10% 抖动；额外留 5 秒调度/快照余量。
+    let max_age = (interval.saturating_mul(11) / 10).saturating_add(5);
+    now.saturating_sub(checked_at) <= max_age
+}
+
+/// 平台请求总超时 10 秒；仅在调度器确有在途检查时，把旧结果的新鲜窗口
+/// 顺延一个受限请求余量。结算后（inflight=false）仍严格使用 check_is_fresh。
+const INFLIGHT_REQUEST_GRACE_SECS: i64 = 10;
+
+fn check_is_fresh_with_inflight(
+    last_checked_at: Option<i64>,
+    monitor: MonitorContext,
+    now: i64,
+    inflight: bool,
+) -> bool {
+    if check_is_fresh(last_checked_at, monitor, now) {
+        return true;
+    }
+    if !inflight || monitor.enabled != Some(true) {
+        return false;
+    }
+    let Some(interval) = monitor.interval_secs.filter(|secs| *secs > 0) else {
+        return false;
+    };
+    let Some(checked_at) = last_checked_at else {
+        return false;
+    };
+    if checked_at > now {
+        return false;
+    }
+    let max_age = (interval.saturating_mul(11) / 10)
+        .saturating_add(5)
+        .saturating_add(INFLIGHT_REQUEST_GRACE_SECS);
+    now.saturating_sub(checked_at) <= max_age
+}
+
+fn effective_monitor_outcome(
+    status: Option<&MonitorStatus>,
+    room_last_checked_at: Option<i64>,
+    room_is_live: bool,
+    monitor: MonitorContext,
+    now: i64,
+) -> Option<&'static str> {
+    // 检测关闭或设置未知时不能沿用旧结果（包括失败/限流）；房态未知原因由调用方区分。
+    if monitor.enabled != Some(true) {
+        return None;
+    }
+    let status = status?;
+    match status.last_outcome.as_deref()? {
+        "ok" => {
+            // 调度器可能因过期回包/身份不匹配返回 Discarded/Unknown；真正的 Ok 必须调度时间新鲜。
+            // 缓存 is_live=true 还须核对房间表最近一次有效房态时间；持续已确认离线不写库，
+            // 旧 DB 时间不能把健康离线误判成过期。
+            let scheduler_fresh =
+                check_is_fresh_with_inflight(status.last_checked_at, monitor, now, status.inflight);
+            let room_fresh = !room_is_live
+                || check_is_fresh_with_inflight(
+                    room_last_checked_at,
+                    monitor,
+                    now,
+                    status.inflight,
+                );
+            Some(if scheduler_fresh && room_fresh {
+                "ok"
+            } else {
+                "stale"
+            })
+        }
+        "throttled" => Some("throttled"),
+        "failed" => Some("failed"),
+        "retry" => Some("retry"),
+        "paused" => Some("paused"),
+        "unknown" => Some("unknown"),
+        _ => Some("unknown"),
+    }
+}
+
+fn room_monitor_view(
+    room: &RoomRecord,
+    status: Option<&MonitorStatus>,
+    monitor: MonitorContext,
+    now: i64,
+) -> RoomMonitorView {
+    let paused = room.monitor_paused;
+    let outcome = if paused {
+        None
+    } else {
+        effective_monitor_outcome(status, room.last_checked_at, room.is_live, monitor, now)
+    };
+    let live = if paused {
+        LiveConfirmation::Unconfirmed
+    } else {
+        match outcome {
+            Some("ok") if room.is_live => LiveConfirmation::ConfirmedLive,
+            Some("ok") => LiveConfirmation::ConfirmedOffline,
+            _ => LiveConfirmation::Unconfirmed,
+        }
+    };
+    // 仅确认监控开启且房间未暂停时才沿用排期里的退避/检查中/下次检查；
+    // 检测关闭/未知或暂停时去掉旧排期痕迹。
+    let monitoring_active = !paused && monitor.enabled == Some(true);
+    let backoff =
+        monitoring_active && status.is_some_and(|status| status.backoff) && outcome != Some("ok");
+    let checking = monitoring_active && status.is_some_and(|status| status.inflight);
+    let next_check_in_secs = if monitoring_active {
+        status
+            .and_then(|status| (status.next_check_in_secs > 0).then_some(status.next_check_in_secs))
+    } else {
+        None
+    };
+    let reason = match live {
+        LiveConfirmation::Unconfirmed => {
+            Some(unknown_live_reason(paused, monitor.enabled, outcome))
+        }
+        _ => None,
+    };
+    RoomMonitorView {
+        outcome,
+        live,
+        reason,
+        backoff,
+        checking,
+        next_check_in_secs,
+    }
+}
+
+/// 房态未知原因按「房间暂停 → 全局检测关闭 → 设置不可用 → 具体结果/首检」归类；
+/// 消息里的网络暂停对应监控排期的 paused 结果。
+fn unknown_live_reason(
+    paused: bool,
+    enabled: Option<bool>,
+    outcome: Option<&'static str>,
+) -> &'static str {
+    if paused {
+        return "paused";
+    }
+    match enabled {
+        Some(false) => return "disabled",
+        None => return "unavailable",
+        Some(true) => {}
+    }
+    match outcome {
+        Some("stale") => "stale",
+        Some("throttled") => "throttled",
+        Some("failed") => "failed",
+        Some("retry") => "retry",
+        Some("paused") => "network",
+        Some("unknown") => "unknown",
+        None => "pending",
+        Some(_) => "unknown",
+    }
+}
+
+fn monitor_outcome_rank(outcome: &str) -> u8 {
+    match outcome {
+        "ok" => 0,
+        "stale" => 1,
+        "unknown" => 2,
+        "paused" => 3,
+        "retry" => 4,
+        "throttled" => 5,
+        "failed" => 6,
+        _ => 2,
+    }
+}
 
 /// 聚合任务中心首屏。history 只影响历史场次与任务历史的读取量。
 pub fn build(
@@ -34,6 +277,8 @@ pub fn build(
     let media_root = root.as_path();
     let now = now_ts();
     let history = history.clamp(1, 1_000);
+    let monitor = MonitorContext::load(db);
+    let registered = registered_platforms();
 
     // 房间缓存：主列表只含未移除的房间；历史场次所属房间可能已经移除，需要按 id 补查。
     let mut room_cache: HashMap<String, RoomRecord> = db
@@ -42,15 +287,93 @@ pub fn build(
         .map(|room| (room.id.clone(), room))
         .collect();
 
-    let recordings = recorder.active_all();
-    let active_sessions: HashSet<&str> = recordings.iter().map(|r| r.session_id.as_str()).collect();
     let mut running_tasks = jobs.running_records();
-    let active_ids: Vec<&str> = running_tasks
+    // 先完成数据库分页，再读取录制侧快照：试录会话建行/清理与 active 接管交错时，
+    // 由下面的尝试会话关联与丢弃标记决定是否展示，避免快照分步读到两条。
+    let page = {
+        let active_before = recorder.active_session_ids();
+        let active_ids: Vec<&str> = running_tasks
+            .iter()
+            .filter_map(|task| task.session_id.as_deref())
+            .chain(active_before.iter().map(String::as_str))
+            .collect();
+        db.task_center_page_with_attention(history, &active_ids, now.saturating_sub(DAY_SECS))?
+    };
+    let recording_state = recorder.task_center_recording_state();
+    let recordings = recording_state.recordings;
+    let starting_attempts = recording_state.starting;
+    let discarded_start_sessions = recording_state.discarded_start_sessions;
+    let active_sessions: HashSet<&str> = recordings.iter().map(|r| r.session_id.as_str()).collect();
+    // 开录在途尝试已登记/已清理的试录会话：仅隐藏未被 active 确认的精确会话 ID，
+    // 不按房间号吞并同房旧场或独立收尾场次。
+    let mut hidden_start_sessions: HashSet<String> = HashSet::new();
+    for attempt in &starting_attempts {
+        for session_id in &attempt.session_ids {
+            if !active_sessions.contains(session_id.as_str()) {
+                hidden_start_sessions.insert(session_id.clone());
+            }
+        }
+    }
+    for session_id in &discarded_start_sessions {
+        if !active_sessions.contains(session_id.as_str()) {
+            hidden_start_sessions.insert(session_id.clone());
+        }
+    }
+    let pending_post_outputs: HashSet<String> = match db.pending_post_output_ids() {
+        Ok(ids) => ids.into_iter().collect(),
+        Err(err) => {
+            tracing::warn!(%err, "读取待登记后处理成品失败，任务可恢复性暂按无回执判断");
+            HashSet::new()
+        }
+    };
+    let mut page = page;
+    if !hidden_start_sessions.is_empty() {
+        page.sessions
+            .retain(|session| !hidden_start_sessions.contains(&session.id));
+        page.tasks.retain(|task| {
+            task.session_id
+                .as_deref()
+                .is_none_or(|id| !hidden_start_sessions.contains(id))
+        });
+        page.attention_sessions
+            .retain(|session| !hidden_start_sessions.contains(&session.id));
+        page.attention_tasks.retain(|task| {
+            task.session_id
+                .as_deref()
+                .is_none_or(|id| !hidden_start_sessions.contains(id))
+        });
+        running_tasks.retain(|task| {
+            task.session_id
+                .as_deref()
+                .is_none_or(|id| !hidden_start_sessions.contains(id))
+        });
+    }
+    let normal_sessions = page.sessions;
+    let mut history_tasks = page.tasks;
+    let attention_sessions = page.attention_sessions;
+    let attention_tasks = page.attention_tasks;
+    let normal_group_keys: HashSet<String> =
+        normal_sessions.iter().map(session_group_key).collect();
+    let normal_task_ids: HashSet<String> =
+        history_tasks.iter().map(|task| task.id.clone()).collect();
+    let attention_group_keys: HashSet<String> = attention_sessions
         .iter()
-        .filter_map(|task| task.session_id.as_deref())
-        .chain(recordings.iter().map(|r| r.session_id.as_str()))
+        .map(session_group_key)
+        .filter(|key| !normal_group_keys.contains(key))
         .collect();
-    let (sessions, mut history_tasks) = db.task_center_page(history, &active_ids)?;
+    let attention_task_ids: HashSet<String> = attention_tasks
+        .iter()
+        .filter(|task| !normal_task_ids.contains(&task.id))
+        .map(|task| task.id.clone())
+        .collect();
+    let mut sessions = normal_sessions;
+    sessions.extend(attention_sessions);
+    let mut seen_task_ids: HashSet<String> = history_tasks.iter().map(|t| t.id.clone()).collect();
+    for task in attention_tasks {
+        if seen_task_ids.insert(task.id.clone()) {
+            history_tasks.push(task);
+        }
+    }
     let finished_ids: HashSet<&str> = history_tasks.iter().map(|task| task.id.as_str()).collect();
     running_tasks.retain(|task| !finished_ids.contains(task.id.as_str()));
     for task in running_tasks.iter_mut().chain(&mut history_tasks) {
@@ -82,8 +405,14 @@ pub fn build(
         }
     }
 
-    let credentials = crate::account::list(db).unwrap_or_default();
+    let credentials_result = crate::account::list(db);
+    let accounts_unknown = credentials_result.is_err();
+    if accounts_unknown {
+        tracing::warn!("读取账号列表失败，平台登录态标记为未知");
+    }
+    let credentials = credentials_result.unwrap_or_default();
     let manifest_groups = db.split_manifest_groups().unwrap_or_default();
+    let mut manifest_ready_cache: HashMap<String, bool> = HashMap::new();
 
     let mut drafts: HashMap<String, RunDraft> = HashMap::new();
 
@@ -108,9 +437,8 @@ pub fn build(
         draft.live_session_id = Some(recording.session_id.clone());
         draft.capture_closed =
             closed_capture_members(&draft.sessions, &active_sessions, &capture_closed);
-        draft.finalize_manifest_ready = manifest_groups
-            .get(&group_key)
-            .is_some_and(|path| crate::recorder::split_manifest_needs_recovery(Path::new(path)));
+        draft.finalize_manifest_ready =
+            manifest_ready_for_group(&manifest_groups, &mut manifest_ready_cache, &group_key);
         let title = draft
             .room
             .as_ref()
@@ -134,6 +462,7 @@ pub fn build(
             clip_count: 0,
             queue: "record".into(),
             queued_at: None,
+            post_retry_eligible: None,
         });
         draft.started_at = recording.started_at;
         // 在录时长与监控行共用同一份有效媒体进度：等待/断流时它保持冻结，不随墙钟增长。
@@ -143,8 +472,17 @@ pub fn build(
         draft.live_video_height = recording.video_height;
     }
 
-    for room_id in recorder.starting_rooms() {
-        let room = room_of(db, &mut room_cache, &room_id);
+    for attempt in &starting_attempts {
+        // 同一尝试的会话已被 recorder 正式接管：由 active 的 session Run 展示，不再另立占位。
+        if attempt
+            .session_ids
+            .iter()
+            .any(|session_id| active_sessions.contains(session_id.as_str()))
+        {
+            continue;
+        }
+        let room_id = &attempt.room_id;
+        let room = room_of(db, &mut room_cache, room_id);
         let key = format!("starting:{room_id}");
         let draft = drafts
             .entry(key.clone())
@@ -173,6 +511,7 @@ pub fn build(
             clip_count: 0,
             queue: "record".into(),
             queued_at: None,
+            post_retry_eligible: None,
         });
         draft.started_at = now;
     }
@@ -207,9 +546,8 @@ pub fn build(
         draft.sessions = members;
         draft.capture_closed =
             closed_capture_members(&draft.sessions, &active_sessions, &capture_closed);
-        draft.finalize_manifest_ready = manifest_groups
-            .get(&group_key)
-            .is_some_and(|path| crate::recorder::split_manifest_needs_recovery(Path::new(path)));
+        draft.finalize_manifest_ready =
+            manifest_ready_for_group(&manifest_groups, &mut manifest_ready_cache, &group_key);
         draft.started_at = draft
             .sessions
             .iter()
@@ -219,7 +557,6 @@ pub fn build(
     }
 
     // 3. 历史场次：按场（group）倒序取满 history 条。最新的失败/中断也在这批里。
-    let mut history_sessions: Vec<RecordSession> = Vec::new();
     let mut seen_history_groups: HashSet<String> = HashSet::new();
     for session in &sessions {
         if session.status == "recording" {
@@ -237,15 +574,18 @@ pub fn build(
         let draft = drafts
             .entry(key.clone())
             .or_insert_with(|| RunDraft::new(key));
+        if attention_group_keys.contains(&group_key) {
+            draft.attention_only = true;
+        }
         let representative = group_representative(&members).unwrap_or_else(|| session.clone());
+        draft.registered_cancel_group = page.registered_cancel_groups.contains(&group_key);
         draft.load_group(
             db,
             &mut room_cache,
             &representative,
             members,
-            &manifest_groups,
+            manifest_ready_for_group(&manifest_groups, &mut manifest_ready_cache, &group_key),
         );
-        history_sessions.push(representative);
     }
 
     // 4. 挂任务：转封装、重试和已登记的合并任务归到对应 Run。未登记的合并与独立导出
@@ -267,6 +607,7 @@ pub fn build(
                 if let Some(draft) = drafts.get_mut(&key) {
                     // 同一 session 可能留下多条收尾记录（崩溃恢复、手动重试），
                     // 状态由最新一条决定，见 finish_run。
+                    draft.attention_only |= attention_task_ids.contains(&task.id);
                     draft.finalize_tasks.push(task_view(task));
                 }
             }
@@ -275,6 +616,7 @@ pub fn build(
 
         if let Some(key) = session_key {
             let draft = drafts.get_mut(&key).expect("session run 已存在");
+            draft.attention_only |= attention_task_ids.contains(&task.id);
             draft.tasks.push(task_view(task));
             continue;
         }
@@ -284,8 +626,19 @@ pub fn build(
         let draft = drafts
             .entry(key.clone())
             .or_insert_with(|| RunDraft::new(key));
+        if attention_task_ids.contains(&task.id) {
+            draft.attention_only = true;
+        }
         if task.kind == "merge" {
-            draft.standalone_stage = Some("merging".into());
+            let stage = match task.stage.as_deref() {
+                Some(s @ ("preparing" | "converting" | "validating" | "committing"))
+                    if task.state == "running" =>
+                {
+                    s
+                }
+                _ => "merging",
+            };
+            draft.standalone_stage = Some(stage.into());
         } else if task.kind == "danmaku" {
             draft.standalone_stage = Some("exporting".into());
         } else {
@@ -312,20 +665,28 @@ pub fn build(
 
     // 5. 把 RunDraft 变成前端契约。任务列表按「录制 → 片段序号 → 开始时间」排，
     //    详情里就不会先看到第二段再看到第一段。
+    for draft in drafts.values_mut() {
+        draft.pending_post_outputs = pending_post_outputs.clone();
+    }
     let mut running = Vec::new();
     let mut history_with_sort: Vec<(RunView, CaptureSort)> = Vec::new();
     let mut queued = Vec::new();
     let mut queued_runs = 0i64;
-    let mut finished_runs: Vec<(RunView, CaptureSort)> = drafts
-        .into_values()
-        .map(|draft| {
-            let sort = draft.capture_sort(now);
-            (finish_run(draft, now), sort)
-        })
-        .collect();
+    let mut normal_runs: Vec<(RunView, CaptureSort)> = Vec::new();
+    let mut attention_candidates: Vec<(RunView, CaptureSort)> = Vec::new();
+    for draft in drafts.into_values() {
+        let sort = draft.capture_sort(now);
+        let attention_only = draft.attention_only;
+        let run = finish_run(draft, now);
+        if attention_only {
+            attention_candidates.push((run, sort));
+        } else {
+            normal_runs.push((run, sort));
+        }
+    }
 
     // 同秒开始时由真实采集/采集结束顺序决定先后，不能落回 HashMap 或随机 UUID 顺序。
-    finished_runs.sort_by(|(a, sa), (b, sb)| {
+    normal_runs.sort_by(|(a, sa), (b, sb)| {
         b.started_at
             .cmp(&a.started_at)
             .then_with(|| sb.live.cmp(&sa.live))
@@ -337,7 +698,7 @@ pub fn build(
     // 还会让一个超长任务挤掉其它 Run 的事件。详情抽屉打开时用
     // task_run_events 只读当前 Run，首屏只保留状态与四段链路。
 
-    for (run, sort) in finished_runs {
+    for (run, sort) in normal_runs {
         if matches!(
             run.state.as_str(),
             "recording" | "finalizing" | "running" | "queued"
@@ -357,7 +718,17 @@ pub fn build(
     }
     queued.sort_by_key(|task| task.queued_at.unwrap_or(task.started_at));
 
-    let platforms = build_platforms(&room_cache, &sessions, &recordings, statuses, &credentials);
+    let platforms = build_platforms(
+        &room_cache,
+        &sessions,
+        &recordings,
+        statuses,
+        &credentials,
+        accounts_unknown,
+        &registered,
+        monitor,
+        now,
+    );
 
     // 历史名额要优先给真实录像场次，不能被没有 session 的合并/导出任务挤掉。
     // 同时先截断再算异常，避免「需要处理」引用一个列表里已经不存在的 Run。
@@ -376,10 +747,41 @@ pub fn build(
         .filter(|run| run.id.starts_with("session:"))
         .count();
     let standalone_count = history_runs.len() - closed_group_count;
-    let kept_sessions = cap_history_runs(&mut history_runs, history);
     let available_history = closed_group_count + standalone_count;
+    let (kept_sessions, dropped_history_runs) =
+        cap_history_runs_collect(&mut history_runs, history);
+
+    // 额外近 24 小时失败/待处理场次：包含正常页被截断的候选与分页外补充查询的候选，
+    // 排除已恢复（状态不再失败/待处理）和不属于近 24 小时的场次。
+    let history_ids: HashSet<String> = history_runs.iter().map(|run| run.id.clone()).collect();
+    let mut extra_runs = dropped_history_runs;
+    attention_candidates.sort_by(|(a, sa), (b, sb)| {
+        b.ended_at
+            .unwrap_or(b.started_at)
+            .cmp(&a.ended_at.unwrap_or(a.started_at))
+            .then_with(|| sb.ended_at.cmp(&sa.ended_at))
+            .then_with(|| sb.started_at.cmp(&sa.started_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    extra_runs.extend(attention_candidates.into_iter().map(|(run, _)| run));
+    extra_runs.sort_by(|a, b| {
+        b.ended_at
+            .unwrap_or(b.started_at)
+            .cmp(&a.ended_at.unwrap_or(a.started_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let mut seen_attention = HashSet::new();
+    let attention_runs: Vec<RunView> = extra_runs
+        .into_iter()
+        .filter(|run| {
+            !history_ids.contains(&run.id)
+                && seen_attention.insert(run.id.clone())
+                && run_needs_attention(run, now)
+        })
+        .collect();
     let failed_24h = history_runs
         .iter()
+        .chain(&attention_runs)
         .filter(|run| run.failed_recently)
         .count() as i64;
 
@@ -387,19 +789,36 @@ pub fn build(
         .iter()
         .filter_map(|run| run.id.strip_prefix("session:"))
         .collect();
-    history_sessions.retain(|session| kept_groups.contains(session_group_key(session).as_str()));
-    let incidents = build_incidents(
-        &history_runs,
-        &history_sessions,
+    let attention_groups: HashSet<String> = attention_runs
+        .iter()
+        .filter_map(|run| run.id.strip_prefix("session:").map(str::to_string))
+        .collect();
+    // 异常生成需要组内全部成员：空片段门禁、跨 24h 选择与同组去重都不能只看代表片段。
+    let incident_groups: HashSet<&str> = kept_groups
+        .iter()
+        .copied()
+        .chain(attention_groups.iter().map(String::as_str))
+        .collect();
+    let incident_sessions: Vec<RecordSession> = sessions
+        .iter()
+        .filter(|session| incident_groups.contains(session_group_key(session).as_str()))
+        .cloned()
+        .collect();
+    let disk_free = crate::disk::free_bytes(media_root);
+    let incidents = build_incidents_for_runs(
+        history_runs.iter().chain(attention_runs.iter()),
+        &incident_sessions,
         &room_cache,
         statuses,
         &credentials,
         ffmpeg_path,
         media_root,
+        disk_free,
         now,
+        monitor,
+        &registered,
     );
 
-    let disk_free = crate::disk::free_bytes(media_root);
     let system = SystemHealth {
         ffmpeg_ok: ffmpeg_path.is_some(),
         disk_free_bytes: disk_free.map(|free| free.min(i64::MAX as u64) as i64),
@@ -415,14 +834,8 @@ pub fn build(
     );
 
     let summary = TaskSummary {
-        rooms: room_cache
-            .values()
-            .filter(|room| room.removed_at.is_none())
-            .count() as i64,
-        live: room_cache
-            .values()
-            .filter(|room| room.removed_at.is_none() && room.is_live)
-            .count() as i64,
+        rooms: platforms.iter().map(|platform| platform.rooms).sum(),
+        live: platforms.iter().map(|platform| platform.live).sum(),
         // 与监控页按有活动快照的房间计数。启动中的 Run 仍在进行中列表里。
         recording: platforms.iter().map(|platform| platform.recording).sum(),
         // 与页面的「排队」筛选一致：按 Run 计数，而不是按片段任务计数。
@@ -440,10 +853,27 @@ pub fn build(
         running,
         queued,
         history: history_runs,
+        attention_runs,
         // 不能只比较 session 数：合并/孤立任务被截断时同样要显示“加载更多”。
         history_has_more,
         incidents,
     })
+}
+
+/// 同一轮快照内同一分组只读一次收尾清单文件，避免活跃录制/历史重复读盘。
+fn manifest_ready_for_group(
+    manifest_groups: &HashMap<String, String>,
+    cache: &mut HashMap<String, bool>,
+    group_key: &str,
+) -> bool {
+    if let Some(ready) = cache.get(group_key) {
+        return *ready;
+    }
+    let ready = manifest_groups
+        .get(group_key)
+        .is_some_and(|path| crate::recorder::split_manifest_needs_recovery(Path::new(path)));
+    cache.insert(group_key.to_string(), ready);
+    ready
 }
 
 /// 一条 Run 的中间形态；所有数据源先往这里塞，最后统一算状态。
@@ -477,6 +907,12 @@ struct RunDraft {
     capture_closed: HashMap<String, i64>,
     /// 启动恢复正在运行期间不提供并发的手动「重试收尾」。
     retry_blocked: bool,
+    /// 仅由分页外近 24 小时失败/中断候选补充出的场次，不进入普通 history 分页。
+    attention_only: bool,
+    /// 本轮快照中已登记待发布后处理输出的 session；来自一次批量查询，不按片段查库。
+    pending_post_outputs: HashSet<String>,
+    /// 本页同一数据库快照已核验全组取消后保留的主文件。
+    registered_cancel_group: bool,
     started_at: i64,
     ended_at: Option<i64>,
 }
@@ -556,12 +992,10 @@ impl RunDraft {
         rooms: &mut HashMap<String, RoomRecord>,
         representative: &RecordSession,
         members: Vec<RecordSession>,
-        manifest_groups: &HashMap<String, String>,
+        finalize_manifest_ready: bool,
     ) {
         self.room = room_of(db, rooms, &representative.room_id);
-        self.finalize_manifest_ready = manifest_groups
-            .get(&session_group_key(representative))
-            .is_some_and(|path| crate::recorder::split_manifest_needs_recovery(Path::new(path)));
+        self.finalize_manifest_ready = finalize_manifest_ready;
         self.started_at = members
             .iter()
             .map(|member| member.started_at)
@@ -594,6 +1028,9 @@ impl RunDraft {
             live_session_id: None,
             capture_closed: HashMap::new(),
             retry_blocked: false,
+            attention_only: false,
+            pending_post_outputs: HashSet::new(),
+            registered_cancel_group: false,
             started_at: 0,
             ended_at: None,
         }
@@ -635,6 +1072,96 @@ impl RunDraft {
     }
 }
 
+/// 与 `commands::post_retry` 的实际门禁保持一致：只按目标 session 的库内事实判断，
+/// 不在轮询时逐段 stat 源文件；点击重试时命令仍会校验路径存在性与媒体锁。
+fn post_retry_eligible(session: &RecordSession, pending_output: bool) -> bool {
+    if session.status == "recording" {
+        return false;
+    }
+    let source = session
+        .source_path
+        .as_deref()
+        .or(session.file_path.as_deref())
+        .map(str::trim)
+        .filter(|path| !path.is_empty());
+    let Some(source) = source else {
+        return false;
+    };
+    if !Path::new(source).is_absolute() {
+        return false;
+    }
+    if pending_output {
+        // 已登记待发布输出可凭回执恢复，即使源文件已缺失/尺寸未回写。
+        return true;
+    }
+    if session.source_deleted && session.source_path.is_some() {
+        // 独立源封装已由应用移入回收站，post_retry 会因源文件缺失失败。
+        return false;
+    }
+    if !matches!(session.post_state.as_str(), "failed" | "cancelled") {
+        return false;
+    }
+    session.reason.as_deref() != Some("empty") && session.file_size > 0
+}
+
+/// 任务中心的确认快照。媒体库按片段直接操作，不依赖任务历史。
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PostRetryTarget {
+    run_id: String,
+    task_id: String,
+    task_kind: String,
+    clip_index: Option<u32>,
+    clip_count: u32,
+}
+
+impl PostRetryTarget {
+    /// 在媒体写锁内按同一聚合规则重建当前场次，拒绝确认期间的换片、顺延或新尝试。
+    pub(crate) fn verify(&self, db: &Db, session: &RecordSession) -> Result<(), AppError> {
+        let stale = || {
+            AppError::User(
+                crate::i18n::text(
+                    "任务状态已变化，请刷新任务中心后重试",
+                    "The task has changed. Refresh the task center and try again.",
+                )
+                .into(),
+            )
+        };
+        let group = session_group_key(session);
+        if self.run_id != format!("session:{group}") {
+            return Err(stale());
+        }
+        let mut draft = RunDraft::new(self.run_id.clone());
+        draft.sessions = db.group_sessions(&group)?;
+        for task in db.group_task_records(&group)? {
+            if matches!(task.state.as_str(), "running" | "queued") {
+                return Err(stale());
+            }
+            if !is_finalize(&task) {
+                draft.tasks.push(task_view(&task));
+            }
+        }
+        if db.has_pending_post_output(&session.id)? {
+            draft.pending_post_outputs.insert(session.id.clone());
+        }
+        let run = finish_run(draft, now_ts());
+        if run.state == "recording"
+            || !run.tasks.iter().any(|task| {
+                task.id == self.task_id
+                    && task.kind == self.task_kind
+                    && task.session_id.as_deref() == Some(session.id.as_str())
+                    && task.clip_index == self.clip_index
+                    && task.clip_count == self.clip_count
+                    && matches!(task.state.as_str(), "failed" | "interrupted")
+                    && task.post_retry_eligible == Some(true)
+            })
+        {
+            return Err(stale());
+        }
+        Ok(())
+    }
+}
+
 fn closed_capture_pending_message(manifest_ready: bool) -> String {
     if manifest_ready {
         crate::i18n::text(
@@ -648,6 +1175,97 @@ fn closed_capture_pending_message(manifest_ready: bool) -> String {
             "Pending recovery: capture stopped safely, but finalization was not registered. Check the finalize manifest.",
         )
         .to_string()
+    }
+}
+
+fn group_clip_number(member: &RecordSession) -> u32 {
+    u32::try_from(member.clip_index.max(0).saturating_add(1)).unwrap_or(u32::MAX)
+}
+
+/// 自动任务 ID 记录取消域和局部序号。不能只解析尾部数字，否则未知格式也会
+/// 被当作可取源的旧分片任务。
+fn auto_post_id(id: &str) -> Option<(&str, u32)> {
+    let mut parts = id.strip_prefix("auto:")?.split(':');
+    let head = parts.next().filter(|id| !id.is_empty())?;
+    let index = match parts.next()? {
+        "manifest" => {
+            parts.next().filter(|id| !id.is_empty())?;
+            parts.next()?
+        }
+        index => index,
+    };
+    let local = index.parse::<u32>().ok()?;
+    (parts.next().is_none() && local.to_string() == index).then_some((head, local))
+}
+
+/// 新历史已在登记时绑定片段 ID。旧历史共享头会话，要在按尝试去重之前还原。
+/// 组内序号可以稀疏，也会被更早采集的延迟分片顺延，不能按数组下标取下一行。
+fn resolve_auto_post_owners(
+    tasks: &mut [TaskView],
+    by_id: &HashMap<&str, &RecordSession>,
+    by_number: &HashMap<u32, Option<&RecordSession>>,
+) {
+    let heads: BTreeSet<_> = tasks
+        .iter()
+        .filter_map(|task| auto_post_id(&task.id))
+        .filter_map(|(head, _)| by_id.get(head).map(|member| group_clip_number(member)))
+        .collect();
+    for task in tasks {
+        if !matches!(task.kind.as_str(), "post" | "remux")
+            || !task.id.starts_with("auto:")
+            || matches!(task.state.as_str(), "running" | "queued")
+        {
+            continue;
+        }
+        let Some(owner) = task
+            .session_id
+            .as_deref()
+            .and_then(|id| by_id.get(id).copied())
+        else {
+            continue;
+        };
+        let target = auto_post_id(&task.id).and_then(|(head, local)| {
+            // 局部序号 0 就是头段。非头段登记后已有独立 ID，不再叠加局部偏移。
+            if local == 0 || head != owner.id {
+                return Some(owner);
+            }
+            let first = group_clip_number(owner);
+            if by_number.get(&first)?.is_none() {
+                return None;
+            }
+            let number = first.checked_add(local)?;
+            let candidate = by_number.get(&number).copied().flatten();
+            // 老库也有以组内序号命名、没有任何媒体路径的独立记录。仅保留其
+            // 原会话下的诊断和时间，不会得到可重试资格。
+            if candidate.is_none()
+                && owner.clip_index == i64::from(local)
+                && owner.source_path.is_none()
+                && owner.file_path.is_none()
+            {
+                return Some(owner);
+            }
+            let candidate = candidate?;
+            if candidate.room_id != owner.room_id
+                || candidate.status == "recording"
+                || heads.range(first + 1..=number).next().is_some()
+            {
+                return None;
+            }
+            // 旧 Jobs 标题是输入文件名。候选文件不符时不能把缺片错绑给后来的
+            // 升档会话。没有路径的行仅用于历史展示，不能作为重试源。
+            if let Some(source) = candidate
+                .source_path
+                .as_deref()
+                .or(candidate.file_path.as_deref())
+            {
+                if Path::new(source).file_name()?.to_string_lossy() != task.title {
+                    return None;
+                }
+            }
+            Some(candidate)
+        });
+        task.session_id = target.map(|member| member.id.clone());
+        task.clip_index = target.map(group_clip_number);
     }
 }
 
@@ -680,6 +1298,19 @@ fn finish_run(mut draft: RunDraft, now: i64) -> RunView {
     let is_closed_member =
         |id: &str| capture_closed.contains_key(id) && live_member_id.as_deref() != Some(id);
 
+    let sessions_by_id: HashMap<&str, &RecordSession> = group_members
+        .iter()
+        .map(|session| (session.id.as_str(), session))
+        .collect();
+    let mut by_number = HashMap::new();
+    for member in group_members {
+        by_number
+            .entry(group_clip_number(member))
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(member));
+    }
+    resolve_auto_post_owners(&mut draft.tasks, &sessions_by_id, &by_number);
+
     // 后处理重试成功后，session.post_state 会回到 done；烧录是独立派生任务，
     // 成功后只回到 burn_state=done。两类旧失败任务分别按各自状态清理，不能互相遮挡。
     let post_done: HashSet<&str> = group_members
@@ -707,6 +1338,9 @@ fn finish_run(mut draft: RunDraft, now: i64) -> RunView {
         .iter()
         .filter(|task| {
             task.session_id.is_some()
+                // 在途尾片仍以头会话取消，不能以这个临时归属覆盖头片的结果。
+                && !(matches!(task.state.as_str(), "running" | "queued")
+                    && auto_post_id(&task.id).is_some_and(|(_, local)| local > 0))
                 && matches!(task.kind.as_str(), "post" | "remux" | "danmaku" | "burn")
         })
         .collect();
@@ -749,7 +1383,23 @@ fn finish_run(mut draft: RunDraft, now: i64) -> RunView {
             return true;
         }
         let (kind_done, all_done) = match task.kind.as_str() {
-            "post" | "remux" => (&post_done, all_members_post_done),
+            "post" | "remux" => {
+                // 进程可能在更新单片状态之后、记录新尝试之前退出。取消与失败
+                // 不能互相替代；不一致时由下方按库内终态补齐，保留真实中断记录。
+                if let Some(session) = task
+                    .session_id
+                    .as_deref()
+                    .and_then(|id| sessions_by_id.get(id))
+                {
+                    if matches!(
+                        (session.post_state.as_str(), task.state.as_str()),
+                        ("cancelled", "failed") | ("failed", "cancelled")
+                    ) {
+                        return false;
+                    }
+                }
+                (&post_done, all_members_post_done)
+            }
             "burn" => (&burn_done, all_members_burn_done),
             _ => return true,
         };
@@ -760,40 +1410,36 @@ fn finish_run(mut draft: RunDraft, now: i64) -> RunView {
         }
     });
 
-    // 极端情况下后处理已经失败并写回 session.post_state，但任务历史里没有对应的
-    // post/remux 行（例如写库前进程退出）。只凭任务状态聚合会把这条 Run 显示成
-    // 已完成，而且异常卡没有可点的重试入口。这里按场次补一条合成失败任务，让
-    // 状态与重试链路都和真实失败一致；重新入队时仍使用 session_id 定位源文件。
+    // 仅在缺少对应片段的真实历史时才补终态，避免用停录时间替换实际失败时间。
     let post_failed = group_members.iter().any(|session| {
         session.post_state == "failed"
             && session.reason.as_deref() != Some("empty")
             && session.file_size > 0
     });
     let mut synthetic_tasks = Vec::new();
-    let retryable: HashSet<_> = draft
+    let recorded_results: HashSet<_> = draft
         .tasks
         .iter()
         .filter_map(|task| {
-            if !matches!(task.state.as_str(), "failed" | "interrupted") {
+            if !matches!(task.state.as_str(), "failed" | "interrupted" | "cancelled") {
                 return None;
             }
             let kind = match task.kind.as_str() {
                 "post" | "remux" => "post",
-                "burn" => "burn",
+                "burn" if task.state != "cancelled" => "burn",
                 _ => return None,
             };
             Some((task.session_id.as_deref()?, kind))
         })
         .collect();
-    let group_clip_count = group_members.len();
     for member in group_members {
-        if member.post_state != "failed"
+        if !matches!(member.post_state.as_str(), "failed" | "cancelled")
             || member.reason.as_deref() == Some("empty")
             || member.file_size <= 0
         {
             continue;
         }
-        if retryable.contains(&(member.id.as_str(), "post")) {
+        if recorded_results.contains(&(member.id.as_str(), "post")) {
             continue;
         }
         synthetic_tasks.push(TaskView {
@@ -801,7 +1447,7 @@ fn finish_run(mut draft: RunDraft, now: i64) -> RunView {
             kind: "post".into(),
             title: crate::i18n::text("后处理", "Post-processing").into(),
             detail: Some(member.post_mode.clone()).filter(|mode| !mode.is_empty()),
-            state: "failed".into(),
+            state: member.post_state.clone(),
             stage: Some("post".into()),
             percent: 0,
             message: member.post_error.clone(),
@@ -809,10 +1455,11 @@ fn finish_run(mut draft: RunDraft, now: i64) -> RunView {
             room_id: Some(member.room_id.clone()),
             started_at: member.ended_at.unwrap_or(member.started_at),
             finished_at: member.ended_at,
-            clip_index: (group_clip_count > 1).then_some(member.clip_index.max(0) as u32 + 1),
+            clip_index: None,
             clip_count: 0,
             queue: "auto".into(),
             queued_at: None,
+            post_retry_eligible: None,
         });
     }
 
@@ -822,7 +1469,7 @@ fn finish_run(mut draft: RunDraft, now: i64) -> RunView {
         if member.burn_state != "failed" {
             continue;
         }
-        if retryable.contains(&(member.id.as_str(), "burn")) {
+        if recorded_results.contains(&(member.id.as_str(), "burn")) {
             continue;
         }
         synthetic_tasks.push(TaskView {
@@ -838,10 +1485,11 @@ fn finish_run(mut draft: RunDraft, now: i64) -> RunView {
             room_id: Some(member.room_id.clone()),
             started_at: member.ended_at.unwrap_or(member.started_at),
             finished_at: member.ended_at,
-            clip_index: (group_clip_count > 1).then_some(member.clip_index.max(0) as u32 + 1),
+            clip_index: None,
             clip_count: 0,
             queue: "manual".into(),
             queued_at: None,
+            post_retry_eligible: None,
         });
     }
 
@@ -867,19 +1515,22 @@ fn finish_run(mut draft: RunDraft, now: i64) -> RunView {
         draft.finalize_tasks.clear();
         draft.finalize_tasks.push(latest);
     }
-    // 场次全部 finished 说明收尾产物与历史已经落库。此时仍挂着 failed/interrupted
+    // 场次全部 finished 或 app_exit 中断已由恢复流程补成完整成品（后处理完成、
+    // 主文件非空且无待处理清单）说明收尾产物与历史已经落库。此时仍挂着 failed/interrupted
     // 的收尾任务只剩一种可能：进程在写库之后、post_job.finish 之前退出（或旧版本
     // 留下的重试残留）。它不是当前状态，继续把 Run 标成失败会让用户看到一条永远
-    // 无法重试的「收尾失败」。保留历史记录在 task_history，Run 本身按已完成处理。
-    let all_members_finished = !group_members.is_empty()
+    // 无法重试的「收尾失败」。保留历史记录在 task_history，Run 本身按已完成/中断处理。
+    let all_members_settled = !group_members.is_empty()
         && group_members
             .iter()
-            .all(|session| session.status == "finished");
+            .all(|session| session.status == "finished" || recovered_app_exit_settled(session));
     if let Some(task) = draft.finalize_tasks.last() {
-        let stale_failure = all_members_finished
+        let stale_failure = all_members_settled
             && !draft.finalize_manifest_ready
             && matches!(task.state.as_str(), "failed" | "interrupted");
         if stale_failure {
+            // 忽略旧收尾失败不等于本次取消之后有成功收尾的证据。
+            draft.registered_cancel_group = false;
             draft.finalize_tasks.clear();
             draft.finalizing = false;
             draft.finalize_finished = true;
@@ -897,25 +1548,27 @@ fn finish_run(mut draft: RunDraft, now: i64) -> RunView {
         }
     }
 
-    // 手动任务的 ID 不含片号，用真实所属片段补全详情。
-    let mut group_clips = 0;
-    if group_members.len() > 1 {
-        let indices: HashMap<_, _> = group_members
-            .iter()
-            .map(|member| {
-                let index = (member.clip_index.max(0) as u32).saturating_add(1);
-                (member.id.as_str(), index)
-            })
-            .collect();
-        group_clips = indices
-            .values()
-            .copied()
-            .max()
-            .unwrap_or(0)
-            .max(group_members.len() as u32);
+    // 只有在途的自动作业仍带局部序号和原始取消会话；所有终态取真实片段号。
+    let group_clips = group_members
+        .iter()
+        .map(group_clip_number)
+        .max()
+        .unwrap_or(0)
+        .max(group_members.len() as u32);
+    if group_clips > 1 {
         for task in &mut draft.tasks {
-            if let Some(index) = task.session_id.as_deref().and_then(|id| indices.get(id)) {
-                task.clip_index.get_or_insert(*index);
+            if let Some(member) = task
+                .session_id
+                .as_deref()
+                .and_then(|id| sessions_by_id.get(id))
+            {
+                let first = group_clip_number(member);
+                let local = if matches!(task.state.as_str(), "running" | "queued") {
+                    task.clip_index.unwrap_or(1)
+                } else {
+                    1
+                };
+                task.clip_index = Some(first.saturating_add(local.saturating_sub(1)));
             }
         }
     }
@@ -937,6 +1590,29 @@ fn finish_run(mut draft: RunDraft, now: i64) -> RunView {
         .max(if draft.tasks.is_empty() { 0 } else { 1 });
     for task in &mut draft.tasks {
         task.clip_count = clip_count;
+    }
+    // post/remux 按各自 session 标记可重试性；merge/burn/finalize/record 不返回该字段。
+    let pending_post_outputs = &draft.pending_post_outputs;
+    for task in &mut draft.tasks {
+        if !matches!(task.kind.as_str(), "post" | "remux") {
+            continue;
+        }
+        let eligible = task
+            .session_id
+            .as_deref()
+            .and_then(|session_id| {
+                sessions_by_id.get(session_id).map(|session| {
+                    session.clip_index >= 0
+                        && session.clip_index < i64::from(u32::MAX)
+                        && by_number
+                            .get(&group_clip_number(session))
+                            .is_some_and(Option::is_some)
+                        && !matches!(task.state.as_str(), "running" | "queued")
+                        && post_retry_eligible(session, pending_post_outputs.contains(session_id))
+                })
+            })
+            .unwrap_or(false);
+        task.post_retry_eligible = Some(eligible);
     }
 
     // 同场旧段在后台收尾时，组里仍有真实采集快照：它优先于旧 finalize 任务。
@@ -1064,6 +1740,7 @@ fn finish_run(mut draft: RunDraft, now: i64) -> RunView {
                     clip_count: 0,
                     queue: "auto".into(),
                     queued_at: None,
+                    post_retry_eligible: None,
                 });
             }
         }
@@ -1280,28 +1957,30 @@ fn finish_run(mut draft: RunDraft, now: i64) -> RunView {
             .iter()
             .any(|stage| stage.key == "finalize" && stage.state == "failed");
 
-    // 列表按全组最后活动排序；失败汇总只看失败任务或失败场次的时间。
-    // 采集已安全关闭（capture_closed_at）的 recording 行不再让 ended_at 悬空。
-    let ended_at = if live_capture || any_open_recording {
-        None
+    // 采集仍可能在写时不能将旧段的停录时间当作整场结束。已安全关闭、尚待恢复的
+    // recording 行只认 capture_closed_at，不用收尾或导出时间推算停录时间。
+    let (ended_at, capture_ended_at) = if live_capture || any_open_recording {
+        (None, None)
     } else {
-        draft
-            .ended_at
-            .or_else(|| {
-                group_members
-                    .iter()
-                    .filter_map(|member| {
-                        if member.status == "recording" {
-                            capture_closed.get(&member.id).copied()
-                        } else {
-                            member.ended_at
-                        }
-                    })
-                    .max()
+        let member_end = group_members
+            .iter()
+            .filter_map(|member| {
+                if member.status == "recording" {
+                    capture_closed.get(&member.id).copied()
+                } else {
+                    member.ended_at
+                }
             })
+            .max();
+        let capture_end = member_end.filter(|&end| !merged_output && end > 0 && end >= started_at);
+        // 保留历史分页的最后活动口径；失败汇总仍只看失败任务或失败场次的时间。
+        let last_activity = draft
+            .ended_at
+            .or(member_end)
             .into_iter()
             .chain(latest_task_finished)
-            .max()
+            .max();
+        (last_activity, capture_end)
     };
 
     let failed_recently = matches!(state, "failed" | "partial")
@@ -1323,6 +2002,7 @@ fn finish_run(mut draft: RunDraft, now: i64) -> RunView {
         stage,
         started_at,
         ended_at,
+        capture_ended_at,
         failed_recently,
         duration_ms,
         bytes: bytes.min(i64::MAX as u64) as i64,
@@ -1454,7 +2134,7 @@ fn resolve_run_media_specs(
         ));
         clips.push(RunClipSpec {
             session_id: member.id.clone(),
-            clip_index: member.clip_index.max(0) as u32 + 1,
+            clip_index: group_clip_number(member),
             quality,
             video_width,
             video_height,
@@ -1575,7 +2255,6 @@ fn build_stages(
     } else if session_active || starting_active {
         "pending"
     } else {
-        let _ = run_state;
         "skipped"
     };
 
@@ -1645,6 +2324,25 @@ fn build_stages(
         "pending"
     } else if member_post_done {
         normal_commit
+    } else if run_state == "cancelled" && post_state == "cancelled" {
+        // 后处理取消仍可登记原片。没有整组登记凭证时不展示路径，也不再永久等待。
+        if draft.registered_cancel_group
+            && finalize_state == "done"
+            && !draft.finalize_manifest_ready
+            && draft.finalize_tasks.iter().all(|task| task.state == "done")
+            && members.iter().all(|member| {
+                member.media_kind == MediaKind::Recording
+                    && member
+                        .file_path
+                        .as_deref()
+                        .is_some_and(|path| Path::new(path).is_absolute())
+                    && !draft.pending_post_outputs.contains(&member.id)
+            })
+        {
+            "done"
+        } else {
+            "cancelled"
+        }
     } else if all_ended && (post_state == "skipped" || abnormal_abort || interrupted_abort) {
         // 跳过后处理或异常中断的场次不会再有正常入库，直接给它最终态。
         normal_commit
@@ -1671,7 +2369,9 @@ fn build_stages(
                 .and_then(|task| task.detail.clone())
         });
     let post_detail = session.map(|session| session.post_mode.clone());
-    let commit_detail = session.and_then(|session| session.file_path.clone());
+    let commit_detail = session
+        .filter(|_| commit_state != "cancelled")
+        .and_then(|session| session.file_path.clone());
     let burn_active = burn_tasks.iter().any(|task| is_active(task))
         || members
             .iter()
@@ -1758,47 +2458,116 @@ fn build_stages(
     stages
 }
 
+/// 真实活动录制只包含采集及网络等待/重连；启动/收尾/后处理由其他数据源表达。
+fn active_recording_phase(phase: &str) -> bool {
+    !matches!(
+        phase,
+        "starting" | "finalizing" | "postprocessing" | "merging" | "exporting"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_platforms(
     rooms: &HashMap<String, RoomRecord>,
     _sessions: &[RecordSession],
     recordings: &[omnirec_ipc::RecordingInfo],
     statuses: &MonitorStatusMap,
     credentials: &[CredentialInfo],
+    accounts_unknown: bool,
+    platform_ids: &[String],
+    monitor: MonitorContext,
+    now: i64,
 ) -> Vec<PlatformHealth> {
     let statuses = statuses
         .lock()
         .map(|guard| guard.clone())
         .unwrap_or_default();
-    let recording_rooms: HashSet<&str> =
-        recordings.iter().map(|rec| rec.room_id.as_str()).collect();
+    // 活动录制快照按房间去重：启动/收尾/后处理阶段不计入，网络等待/重连仍算活动录制。
+    let recording_rooms: HashSet<&str> = recordings
+        .iter()
+        .filter(|rec| active_recording_phase(&rec.phase))
+        .map(|rec| rec.room_id.as_str())
+        .collect();
 
-    PLATFORMS
+    platform_ids
         .iter()
         .map(|platform| {
-            let list: Vec<&RoomRecord> = rooms
+            let mut list: Vec<&RoomRecord> = rooms
                 .values()
                 .filter(|room| room.removed_at.is_none() && room.platform == *platform)
                 .collect();
-            let room_statuses: Vec<_> = list
-                .iter()
-                .filter_map(|room| statuses.get(&room.id))
-                .collect();
-            // 暂停监控的房间可能保留最后一次退避状态；它不应继续把平台卡染成警告。
-            let active_statuses: Vec<_> = list
-                .iter()
-                .filter(|room| !room.monitor_paused)
-                .filter_map(|room| statuses.get(&room.id))
-                .collect();
-            let auth = credentials
-                .iter()
-                .find(|credential| credential.platform == *platform)
-                .map(|credential| credential.status.clone())
-                .unwrap_or_else(|| "none".into());
-            let backoff = active_statuses.iter().any(|status| status.backoff);
-            let checking = active_statuses.iter().any(|status| status.inflight);
+            list.sort_by(|a, b| a.id.cmp(&b.id));
+            let mut last_checked_at: Option<i64> = None;
+            let mut monitor_outcome: Option<&'static str> = None;
+            let mut backoff = false;
+            let mut checking = false;
+            let mut next_check_in_secs: Option<i64> = None;
+            let mut live = 0i64;
+            let mut unconfirmed_room_ids = Vec::new();
+            let mut room_states = Vec::with_capacity(list.len());
+            for room in &list {
+                let status = statuses.get(&room.id);
+                // 暂停、检测关闭或设置不可读的房间不贡献平台最近检查时间，
+                // 避免旧检查冒充当前状态。
+                if !room.monitor_paused && monitor.enabled == Some(true) {
+                    if let Some(checked_at) = status.and_then(|status| status.last_checked_at) {
+                        last_checked_at = Some(
+                            last_checked_at.map_or(checked_at, |current| current.max(checked_at)),
+                        );
+                    }
+                }
+                let view = room_monitor_view(room, status, monitor, now);
+                if let Some(outcome) = view.outcome {
+                    if monitor_outcome.is_none_or(|current| {
+                        monitor_outcome_rank(outcome) > monitor_outcome_rank(current)
+                    }) {
+                        monitor_outcome = Some(outcome);
+                    }
+                }
+                match view.live {
+                    LiveConfirmation::ConfirmedLive => live += 1,
+                    LiveConfirmation::ConfirmedOffline => {}
+                    LiveConfirmation::Unconfirmed => unconfirmed_room_ids.push(room.id.clone()),
+                }
+                backoff |= view.backoff;
+                checking |= view.checking;
+                if let Some(next) = view.next_check_in_secs {
+                    next_check_in_secs =
+                        Some(next_check_in_secs.map_or(next, |current| current.min(next)));
+                }
+                room_states.push(PlatformRoomState {
+                    room_id: room.id.clone(),
+                    live_state: view.live_state().to_string(),
+                    reason: view.reason.map(str::to_string),
+                    // 实际路径由监控 stats 派发记录在 apply_monitor_stats 中填入；
+                    // 没有可证记录时保持 unknown。
+                    route: "unknown".to_string(),
+                    recording: recording_rooms.contains(room.id.as_str()),
+                    checking: view.checking,
+                    backoff: view.backoff,
+                });
+            }
+            unconfirmed_room_ids.sort();
+            let recording = room_states.iter().filter(|state| state.recording).count() as i64;
+            let auth = if accounts_unknown {
+                "unknown".to_string()
+            } else {
+                credentials
+                    .iter()
+                    .find(|credential| credential.platform == *platform)
+                    .map(|credential| match credential.status.as_str() {
+                        "ok" => "ok",
+                        "expired" => "expired",
+                        _ => "unknown",
+                    })
+                    .unwrap_or("none")
+                    .to_string()
+            };
+            let outcome_abnormal = monitor.enabled != Some(false)
+                && monitor_outcome.is_some_and(|outcome| outcome != "ok");
             let level = if auth == "expired" {
                 "error"
-            } else if backoff {
+            } else if auth == "unknown" || backoff || outcome_abnormal {
                 "warn"
             } else if list.is_empty() {
                 "idle"
@@ -1809,29 +2578,76 @@ fn build_platforms(
                 platform: platform.to_string(),
                 auth,
                 rooms: list.len() as i64,
-                live: list.iter().filter(|room| room.is_live).count() as i64,
-                recording: list
-                    .iter()
-                    .filter(|room| recording_rooms.contains(room.id.as_str()))
-                    .count() as i64,
+                live,
+                recording,
                 paused: list.iter().filter(|room| room.monitor_paused).count() as i64,
                 batch_rooms: list.iter().filter(|room| room.batch_follow).count() as i64,
                 checking,
                 backoff,
-                last_checked_at: room_statuses
-                    .iter()
-                    .filter_map(|status| status.last_checked_at)
-                    .max(),
-                next_check_in_secs: active_statuses
-                    .iter()
-                    .map(|status| status.next_check_in_secs)
-                    .filter(|secs| *secs > 0)
-                    .min(),
+                last_checked_at,
+                next_check_in_secs,
                 level: level.into(),
                 message: None,
+                monitor_enabled: monitor.enabled,
+                check_count_24h: 0,
+                check_ok_24h: 0,
+                check_latency_ms: None,
+                check_alerts_24h: 0,
+                metrics_since: None,
+                monitor_outcome: monitor_outcome.map(str::to_string),
+                unconfirmed_room_ids,
+                room_states,
+                check_throttled_24h: 0,
+                check_failed_24h: 0,
+                check_retry_24h: 0,
+                check_unknown_24h: 0,
             }
         })
         .collect()
+}
+
+/// 用真实监控统计填充平台概览；监控开关/间隔已在 build 中读取一次并写入平台状态。
+pub fn apply_monitor_stats(center: &mut TaskCenter, stats: &crate::monitor::MonitorStats) {
+    let snapshot = stats.snapshot(center.generated_at);
+    for platform in &mut center.platforms {
+        platform.metrics_since = snapshot.metrics_since;
+        for room in &mut platform.room_states {
+            // 暂停/关闭检测/设置不可读时旧检查不得继续作为当前路径展示；恢复后需重新检查才有记录。
+            if matches!(
+                room.reason.as_deref(),
+                Some("paused" | "disabled" | "unavailable")
+            ) {
+                room.route = "unknown".to_string();
+            } else {
+                let epoch = crate::monitor::room_epoch(&room.room_id);
+                room.route = stats
+                    .room_route(&platform.platform, &room.room_id, epoch)
+                    .to_string();
+            }
+        }
+        match snapshot.platforms.get(&platform.platform) {
+            Some(metrics) => {
+                platform.check_count_24h = metrics.check_count_24h;
+                platform.check_ok_24h = metrics.check_ok_24h;
+                platform.check_latency_ms = metrics.check_latency_ms;
+                platform.check_alerts_24h = metrics.check_alerts_24h;
+                platform.check_throttled_24h = metrics.check_throttled_24h;
+                platform.check_failed_24h = metrics.check_failed_24h;
+                platform.check_retry_24h = metrics.check_retry_24h;
+                platform.check_unknown_24h = metrics.check_unknown_24h;
+            }
+            None => {
+                platform.check_count_24h = 0;
+                platform.check_ok_24h = 0;
+                platform.check_latency_ms = None;
+                platform.check_alerts_24h = 0;
+                platform.check_throttled_24h = 0;
+                platform.check_failed_24h = 0;
+                platform.check_retry_24h = 0;
+                platform.check_unknown_24h = 0;
+            }
+        }
+    }
 }
 
 /// 历史是否被截断。独立任务（合并/导出）与录像场次都要计入，
@@ -1847,7 +2663,16 @@ fn history_has_more(
 
 /// 历史截断：录像场次优先占名额，剩余名额再按时间给独立任务（合并/导出）。
 /// 返回保留的 session Run 数，用于判断是否还有真实场次没展示。
+#[cfg(test)]
 fn cap_history_runs(history_runs: &mut Vec<RunView>, history: usize) -> usize {
+    cap_history_runs_collect(history_runs, history).0
+}
+
+/// 与 `cap_history_runs` 相同的名额规则，同时保留被截断的 Run 供额外关注列表复用。
+fn cap_history_runs_collect(
+    history_runs: &mut Vec<RunView>,
+    history: usize,
+) -> (usize, Vec<RunView>) {
     let session_count = history_runs
         .iter()
         .filter(|run| run.id.starts_with("session:"))
@@ -1856,8 +2681,9 @@ fn cap_history_runs(history_runs: &mut Vec<RunView>, history: usize) -> usize {
     let standalone_quota = history.saturating_sub(session_quota);
     let mut kept_sessions = 0usize;
     let mut kept_standalone = 0usize;
+    let mut dropped = Vec::new();
     history_runs.retain(|run| {
-        if run.id.starts_with("session:") {
+        let keep = if run.id.starts_with("session:") {
             if kept_sessions < session_quota {
                 kept_sessions += 1;
                 true
@@ -1869,35 +2695,95 @@ fn cap_history_runs(history_runs: &mut Vec<RunView>, history: usize) -> usize {
             true
         } else {
             false
+        };
+        if !keep {
+            dropped.push(run.clone());
         }
+        keep
     });
-    kept_sessions
+    (kept_sessions, dropped)
+}
+
+fn incident_task_state_broken(task: &TaskView) -> bool {
+    task.state == "failed"
+        || (task.state == "interrupted"
+            && matches!(task.kind.as_str(), "post" | "remux" | "burn" | "finalize"))
+}
+
+/// 选择待处理代表时优先可实际重试的任务，避免排在前面的空片段/失联任务
+/// 把同组真正可恢复的失败任务永久遮住；没有可重试项时仍保留失败任务详情入口。
+fn incident_task_retryable(run: &RunView, task: &TaskView) -> bool {
+    match task.kind.as_str() {
+        "post" | "remux" => task.session_id.is_some() && task.post_retry_eligible == Some(true),
+        "burn" => task.session_id.is_some(),
+        "finalize" => task.session_id.is_some() && run.finalize_retry_ready,
+        _ => false,
+    }
+}
+
+fn pick_incident_task(run: &RunView, within: impl Fn(&TaskView) -> bool) -> Option<&TaskView> {
+    let post_or_burn = |task: &TaskView| matches!(task.kind.as_str(), "post" | "remux" | "burn");
+    run.tasks
+        .iter()
+        .find(|task| {
+            post_or_burn(task)
+                && incident_task_state_broken(task)
+                && within(task)
+                && incident_task_retryable(run, task)
+        })
+        .or_else(|| {
+            run.tasks.iter().find(|task| {
+                task.kind == "finalize"
+                    && incident_task_state_broken(task)
+                    && within(task)
+                    && incident_task_retryable(run, task)
+            })
+        })
+        .or_else(|| {
+            run.tasks
+                .iter()
+                .find(|task| post_or_burn(task) && incident_task_state_broken(task) && within(task))
+        })
+        .or_else(|| {
+            run.tasks
+                .iter()
+                .find(|task| task.kind == "merge" && task.state == "failed" && within(task))
+        })
+        .or_else(|| {
+            run.tasks.iter().find(|task| {
+                task.kind == "finalize" && incident_task_state_broken(task) && within(task)
+            })
+        })
 }
 
 /// 同一 Run 里可能同时有收尾失败和后处理失败。后处理失败通常更可操作
 /// （可以直接重试），先选它；只有没有后处理失败时才回落到收尾任务。
+#[cfg(test)]
 fn incident_task(run: &RunView) -> Option<&TaskView> {
-    let broken = |task: &TaskView| {
-        task.state == "failed"
-            || (task.state == "interrupted"
-                && matches!(task.kind.as_str(), "post" | "remux" | "burn" | "finalize"))
-    };
-    run.tasks
-        .iter()
-        .find(|task| matches!(task.kind.as_str(), "post" | "remux" | "burn") && broken(task))
-        .or_else(|| {
-            run.tasks
-                .iter()
-                .find(|task| task.kind == "merge" && task.state == "failed")
-        })
-        .or_else(|| {
-            run.tasks
-                .iter()
-                .find(|task| task.kind == "finalize" && broken(task))
-        })
+    pick_incident_task(run, |_| true)
+}
+
+/// 先限定 24 小时窗口与有效失败状态，再按场次挑代表，避免旧片段失败遮住同场近期失败。
+fn incident_task_recent(run: &RunView, now: i64) -> Option<&TaskView> {
+    let cutoff = now.saturating_sub(DAY_SECS);
+    pick_incident_task(run, |task| {
+        task.finished_at.unwrap_or(task.started_at) >= cutoff
+    })
+}
+
+/// 额外关注 Run 判据：近 24 小时失败场次（failed_recently），或仍有近 24 小时任务失败/中断入口。
+fn run_needs_attention(run: &RunView, now: i64) -> bool {
+    if run.failed_recently {
+        return true;
+    }
+    if !matches!(run.state.as_str(), "failed" | "partial" | "interrupted") {
+        return false;
+    }
+    incident_task_recent(run, now).is_some()
 }
 
 // 聚合入口需要同时拿到历史、会话、房间、监控状态与凭据。
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn build_incidents(
     history: &[RunView],
@@ -1909,6 +2795,40 @@ fn build_incidents(
     media_root: &Path,
     now: i64,
 ) -> Vec<Incident> {
+    let monitor = MonitorContext {
+        enabled: Some(true),
+        interval_secs: Some(30),
+    };
+    let registered = registered_platforms();
+    build_incidents_for_runs(
+        history.iter(),
+        sessions,
+        rooms,
+        statuses,
+        credentials,
+        ffmpeg_path,
+        media_root,
+        crate::disk::free_bytes(media_root),
+        now,
+        monitor,
+        &registered,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_incidents_for_runs<'a>(
+    runs: impl IntoIterator<Item = &'a RunView>,
+    sessions: &[RecordSession],
+    rooms: &HashMap<String, RoomRecord>,
+    statuses: &MonitorStatusMap,
+    credentials: &[CredentialInfo],
+    ffmpeg_path: Option<&str>,
+    media_root: &Path,
+    disk_free: Option<u64>,
+    now: i64,
+    monitor: MonitorContext,
+    registered_platforms: &[String],
+) -> Vec<Incident> {
     let mut incidents: Vec<Incident> = Vec::new();
     let mut failed_task_sessions: HashSet<String> = HashSet::new();
     let statuses = statuses
@@ -1916,13 +2836,13 @@ fn build_incidents(
         .map(|guard| guard.clone())
         .unwrap_or_default();
 
-    for run in history {
+    for run in runs {
         if !matches!(run.state.as_str(), "failed" | "partial" | "interrupted") {
             continue;
         }
         // 后处理/收尾任务被上次退出打断时，工作确实没有完成，也要给出重试入口。
         // 录制任务的中断由 session 自身表达，不能当成后处理失败去重试。
-        if let Some(task) = incident_task(run) {
+        if let Some(task) = incident_task_recent(run, now) {
             let at = task.finished_at.unwrap_or(task.started_at);
             // 以失败任务自身的时间过滤，而不是 Run 的最后活动时间：后来一次
             // 成功导出不能把几天前的失败重新算进“24 小时异常”。
@@ -1934,6 +2854,30 @@ fn build_incidents(
             }
             let mut detail = task.message.clone();
             crate::i18n::localize_task_message(&mut detail);
+            let post_retry_allowed = matches!(task.kind.as_str(), "post" | "remux")
+                && task.session_id.is_some()
+                && task.post_retry_eligible.unwrap_or_else(|| {
+                    task.session_id.as_deref().is_some_and(|sid| {
+                        sessions
+                            .iter()
+                            .find(|session| session.id == sid)
+                            .is_some_and(|session| post_retry_eligible(session, false))
+                    })
+                });
+            let action =
+                if task.kind == "finalize" && task.session_id.is_some() && run.finalize_retry_ready
+                {
+                    "retry_finalize"
+                } else if task.kind == "finalize" {
+                    // 清单已消费，没有可重试的收尾工作，只看详情即可。
+                    "open_task"
+                } else if task.kind == "burn" && task.session_id.is_some() {
+                    "retry_burn"
+                } else if post_retry_allowed {
+                    "retry_post"
+                } else {
+                    "open_task"
+                };
             incidents.push(Incident {
                 id: format!("task:{}", task.id),
                 code: "task_failed".into(),
@@ -1945,45 +2889,40 @@ fn build_incidents(
                 title: task.title.clone(),
                 detail,
                 at,
-                action: if task.kind == "finalize"
-                    && task.session_id.is_some()
-                    && run.finalize_retry_ready
-                {
-                    "retry_finalize".into()
-                } else if task.kind == "finalize" {
-                    // 清单已消费，没有可重试的收尾工作，只看详情即可。
-                    "open_task".into()
-                } else if task.kind == "burn" && task.session_id.is_some() {
-                    "retry_burn".into()
-                } else if task.session_id.as_deref().is_some_and(|sid| {
-                    run.bytes > 0
-                        && !sessions.iter().any(|s| {
-                            s.id == sid
-                                && (s.reason.as_deref() == Some("empty") || s.file_size <= 0)
-                        })
-                }) {
-                    "retry_post".into()
-                } else {
-                    "open_task".into()
-                },
+                action: action.into(),
             });
         }
     }
 
-    // 录制失败但同一场次没有任何后处理任务时，单独报一条；否则会和上面的
-    // task_failed 重复。按 session 去重，不能按房间：同一房间的另一场失败
-    // 不应把这一场的录制失败藏掉。
+    // 录制失败按组去重：先筛选真实失败、近 24 小时且未被同场任务异常覆盖的成员，
+    // 再选结束时间最新的片段。长录制可能超过 24 小时，是否「最近」看结束时间。
+    let cutoff = now.saturating_sub(DAY_SECS);
+    let mut latest_record_failures: HashMap<String, (&RecordSession, i64)> = HashMap::new();
     for session in sessions {
-        // 长录制可能超过 24 小时；失败是否「最近」要看结束时间，而不是开始时间。
-        let failed_at = session.ended_at.unwrap_or(session.started_at);
         let record_failed = session.status == "failed"
             || (session.status == "aborted" && session.reason.as_deref() != Some("app_exit"));
-        if !record_failed
-            || failed_at < now - DAY_SECS
-            || failed_task_sessions.contains(&session.id)
-        {
+        if !record_failed || failed_task_sessions.contains(&session.id) {
             continue;
         }
+        let failed_at = session.ended_at.unwrap_or(session.started_at);
+        if failed_at < cutoff {
+            continue;
+        }
+        let group_key = session_group_key(session);
+        let replace = latest_record_failures
+            .get(&group_key)
+            .is_none_or(|(current, current_at)| {
+                (failed_at, session.started_at, session.id.as_str())
+                    > (*current_at, current.started_at, current.id.as_str())
+            });
+        if replace {
+            latest_record_failures.insert(group_key, (session, failed_at));
+        }
+    }
+    let mut record_failures: Vec<(&RecordSession, i64)> =
+        latest_record_failures.into_values().collect();
+    record_failures.sort_by(|(a, at_a), (b, at_b)| at_b.cmp(at_a).then_with(|| a.id.cmp(&b.id)));
+    for (session, failed_at) in record_failures {
         let mut detail = session.error.clone();
         crate::i18n::localize_task_message(&mut detail);
         incidents.push(Incident {
@@ -2001,44 +2940,56 @@ fn build_incidents(
                 .clone()
                 .unwrap_or_else(|| session.id.clone()),
             detail,
-            at: session.ended_at.unwrap_or(session.started_at),
-            action: "open_room".into(),
+            at: failed_at,
+            // 已移除（或已不存在）的房间无法被监控页打开，转向所在 Run 的任务详情。
+            action: if rooms
+                .get(&session.room_id)
+                .is_none_or(|room| room.removed_at.is_some())
+            {
+                "open_task".into()
+            } else {
+                "open_room".into()
+            },
         });
     }
 
-    for status in statuses.values().filter(|status| status.backoff) {
-        // 已移除 / 暂停监控的房间不应该继续占着「需要处理」；旧退避也不再提示。
-        let Some(room) = rooms.get(&status.room_id) else {
-            continue;
-        };
-        if room.removed_at.is_some() || room.monitor_paused {
-            continue;
+    if monitor.enabled == Some(true) {
+        for status in statuses.values().filter(|status| status.backoff) {
+            // 已移除 / 暂停监控的房间不应该继续占着「需要处理」；旧退避也不再提示。
+            let Some(room) = rooms.get(&status.room_id) else {
+                continue;
+            };
+            if room.removed_at.is_some()
+                || room.monitor_paused
+                || !registered_platforms.contains(&room.platform)
+            {
+                continue;
+            }
+            let at = status.last_checked_at.unwrap_or(now);
+            if now - at > DAY_SECS {
+                continue;
+            }
+            let mut detail = status.last_outcome.clone();
+            crate::i18n::localize_task_message(&mut detail);
+            incidents.push(Incident {
+                id: format!("backoff:{}", status.room_id),
+                code: "monitor_backoff".into(),
+                severity: "warn".into(),
+                scope: "monitor".into(),
+                platform: Some(room.platform.clone()),
+                room_id: Some(status.room_id.clone()),
+                task_id: None,
+                title: String::new(),
+                detail,
+                at,
+                action: "open_room".into(),
+            });
         }
-        let at = status.last_checked_at.unwrap_or(now);
-        if now - at > DAY_SECS {
-            continue;
-        }
-        let mut detail = status.last_outcome.clone();
-        crate::i18n::localize_task_message(&mut detail);
-        incidents.push(Incident {
-            id: format!("backoff:{}", status.room_id),
-            code: "monitor_backoff".into(),
-            severity: "warn".into(),
-            scope: "monitor".into(),
-            platform: Some(room.platform.clone()),
-            room_id: Some(status.room_id.clone()),
-            task_id: None,
-            title: String::new(),
-            detail,
-            at,
-            action: "open_room".into(),
-        });
     }
 
-    for credential in credentials
-        .iter()
-        .filter(|credential| credential.status == "expired")
-    {
+    for credential in credentials.iter().filter(|credential| {
+        credential.status == "expired" && registered_platforms.contains(&credential.platform)
+    }) {
         incidents.push(Incident {
             id: format!("auth:{}", credential.platform),
             code: "login_expired".into(),
@@ -2070,7 +3021,7 @@ fn build_incidents(
         });
     }
 
-    if let Some(free) = crate::disk::free_bytes(media_root) {
+    if let Some(free) = disk_free {
         if free < 1024 * 1024 * 1024 {
             incidents.push(Incident {
                 id: "system:disk".into(),
@@ -2138,18 +3089,18 @@ fn task_view(task: &omnirec_ipc::TaskRecord) -> TaskView {
         clip_count: 0,
         queue,
         queued_at: task.queued_at,
+        post_retry_eligible: None,
     }
 }
 
-/// 从 post::run 的 id 里恢复片段序号与进入队列的方式：
-/// auto:{session}:{index}、auto:{session}:recover、manual:{session}、manual:{session}:retry。
+/// 从 post::run 的 id 恢复会话内的局部片号与队列。普通自动任务和清单恢复任务
+/// 分别是 auto:{session}:{index}、auto:{session}:manifest:{uuid}:{index}。
 fn parse_task_id(id: &str, kind: &str) -> (Option<u32>, String) {
     if id.starts_with("auto:") {
-        let index = id
-            .rsplit(':')
-            .next()
-            .and_then(|tail| tail.parse::<u32>().ok());
-        return (index.map(|index| index + 1), "auto".into());
+        return (
+            auto_post_id(id).and_then(|(_, index)| index.checked_add(1)),
+            "auto".into(),
+        );
     }
     if id.starts_with("manual:") {
         return (None, "manual".into());
@@ -2161,6 +3112,20 @@ fn parse_task_id(id: &str, kind: &str) -> (Option<u32>, String) {
         return (None, "record".into());
     }
     (None, "manual".into())
+}
+
+/// app_exit 中断场次在收尾清单已消费且成品/后处理完整落库后的状态：
+/// 保留中断语义，但不再把历史收尾失败当作当前失败。
+fn recovered_app_exit_settled(session: &RecordSession) -> bool {
+    session.status == "aborted"
+        && session.reason.as_deref() == Some("app_exit")
+        && session.post_state == "done"
+        && session.post_error.is_none()
+        && session.file_size > 0
+        && session
+            .file_path
+            .as_deref()
+            .is_some_and(|path| !path.trim().is_empty())
 }
 
 /// 分割录制的片段共享 group_id（首片段 id）；普通录制回退到自己的 id。
@@ -2218,6 +3183,9 @@ fn now_ts() -> i64 {
 }
 
 #[cfg(test)]
+mod segment_post_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2239,6 +3207,7 @@ mod tests {
             clip_count: 0,
             queue: "auto".into(),
             queued_at: if state == "queued" { Some(100) } else { None },
+            post_retry_eligible: None,
         }
     }
 
@@ -2269,14 +3238,17 @@ mod tests {
              SELECT printf('t%05d',n),'post','task','done',printf('s%04d',n % 2000),'room',100000+n,100100+n FROM seq;",
         )
         .unwrap();
+        let since = crate::db::now_ts() - DAY_SECS;
         for round in 0..3 {
             let started = std::time::Instant::now();
-            let (sessions, tasks) = db.task_center_page(100, &[]).unwrap();
+            let page = db.task_center_page_with_attention(100, &[], since).unwrap();
             eprintln!(
-                "round {round}: task_center_page {:?}, sessions={}, tasks={}",
+                "round {round}: task_center_page_with_attention {:?}, sessions={}, tasks={}, attention_sessions={}, attention_tasks={}",
                 started.elapsed(),
-                sessions.len(),
-                tasks.len()
+                page.sessions.len(),
+                page.tasks.len(),
+                page.attention_sessions.len(),
+                page.attention_tasks.len()
             );
         }
         let started = std::time::Instant::now();
@@ -2445,6 +3417,111 @@ mod tests {
             .filter_map(|task| task.clip_index)
             .collect();
         assert_eq!(clips, vec![1, 3]);
+    }
+
+    #[test]
+    fn automatic_clip_numbers_follow_the_current_session_base_after_upgrade_and_split() {
+        let root = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(Db::open(Path::new(":memory:")).unwrap());
+        let jobs = Jobs::new();
+        jobs.attach_db(db.clone());
+        let recorder = Recorder::new(db.clone(), root.path().to_owned(), None);
+        let snapshot = || {
+            build(
+                &db,
+                &recorder,
+                &jobs,
+                &Default::default(),
+                Some("ffmpeg"),
+                10,
+            )
+            .unwrap()
+            .history
+            .remove(0)
+        };
+        let clips = |run: &RunView| {
+            run.tasks
+                .iter()
+                .map(|task| (task.id.clone(), task.clip_index, task.clip_count))
+                .collect::<Vec<_>>()
+        };
+        let source = test_media_path("upgraded.flv").replace('\'', "''");
+        db.exec_batch_for_test(&format!(
+            "INSERT INTO room(id,platform,room_key,canonical_url,host_name,title,created_at,updated_at)
+             VALUES ('r','bilibili','1','https://example.org/1','host','title',0,0);
+             INSERT INTO record_session(id,room_id,group_id,clip_index,started_at,ended_at,status,file_size,source_path,post_state)
+             VALUES ('a','r','a',0,10,20,'finished',100,NULL,'done'),
+                    ('b','r','a',1,30,40,'finished',100,'{source}','failed');
+             INSERT INTO task_history(id,kind,title,state,session_id,room_id,started_at,finished_at)
+             VALUES ('auto:a:0','post','A','done','a','r',31,32),
+                    ('auto:b:0','post','B','failed','b','r',41,42);"
+        )).unwrap();
+        let run = snapshot();
+        assert_eq!(
+            clips(&run),
+            [
+                ("auto:a:0".into(), Some(1), 2),
+                ("auto:b:0".into(), Some(2), 2)
+            ]
+        );
+        let failure = &run.tasks[1];
+        assert_eq!(failure.session_id.as_deref(), Some("b"));
+        assert_eq!(failure.post_retry_eligible, Some(true));
+        assert_eq!(failure.clip_index, Some(run.clips[1].clip_index));
+
+        // A 的后续分段延迟登记，B 的首段和其后分段都要随之顺延。
+        db.shift_group_clip_indices_if_needed("a", 0, 1, &[])
+            .unwrap();
+        assert_eq!(clips(&snapshot())[1], ("auto:b:0".into(), Some(3), 3));
+        db.exec_batch_for_test(
+            "INSERT INTO record_session(id,room_id,group_id,clip_index,started_at,ended_at,status,file_size,post_state)
+             VALUES ('a1','r','a',1,20,30,'finished',100,'done'),
+                    ('b1','r','a',3,40,50,'finished',100,'done'),
+                    ('b2','r','a',4,50,60,'finished',100,'failed');
+             UPDATE record_session SET post_state='done' WHERE id='b';
+             INSERT INTO task_history(id,kind,title,state,session_id,room_id,started_at,finished_at)
+             VALUES ('auto:a:1','post','A1','done','a','r',51,52),
+                    ('auto:b:manifest:uuid:1','post','B1','done','b','r',61,62),
+                    ('manual:b:retry:uuid','post','B','done','b','r',71,72);"
+        ).unwrap();
+        let run = snapshot();
+        assert_eq!(
+            clips(&run),
+            [
+                ("auto:a:0".into(), Some(1), 5),
+                ("auto:a:1".into(), Some(2), 5),
+                ("manual:b:retry:uuid".into(), Some(3), 5),
+                ("auto:b:manifest:uuid:1".into(), Some(4), 5),
+                ("post:b2".into(), Some(5), 5),
+            ]
+        );
+        assert_eq!(run.tasks[2].session_id.as_deref(), Some("b"));
+        assert_eq!(run.tasks[4].session_id.as_deref(), Some("b2"));
+
+        // 逐片段删除可能只移除前段，剩余行不重排，分母仍需容纳原来最大的片号。
+        db.delete_session("a").unwrap();
+        let remaining = snapshot();
+        assert_eq!(remaining.clips.len(), 4);
+        assert_eq!(remaining.clips[0].clip_index, 2);
+        assert!(remaining.tasks.iter().all(|task| task.clip_count == 5));
+        assert_eq!(remaining.tasks.last().unwrap().clip_index, Some(5));
+    }
+
+    #[test]
+    fn queued_split_preserves_cancel_session_and_offset_with_missing_earlier_members() {
+        let mut head = recorded_session("pending");
+        head.group_id = Some("group".into());
+        head.clip_index = 2;
+        let mut queued = record("auto:session-1:1", "post");
+        queued.state = "queued".into();
+        let mut draft = draft(vec![task_view(&queued)]);
+        draft.sessions = vec![head];
+        let run = finish_run(draft, 300);
+        assert_eq!(run.clips[0].clip_index, 3);
+        let task = &run.tasks[0];
+        assert_eq!((task.clip_index, task.clip_count), (Some(4), 4));
+        assert_eq!(task.session_id, queued.session_id);
+        assert_eq!(task.id, queued.id);
     }
 
     #[test]
@@ -2684,6 +3761,269 @@ mod tests {
     }
 
     #[test]
+    fn recovered_app_exit_and_converted_finalize_hide_stale_finalize_failure_only_with_evidence() {
+        let mut settled = recorded_session("done");
+        settled.status = "aborted".into();
+        settled.reason = Some("app_exit".into());
+        settled.file_size = 1234;
+        let mut finalize = task("finalize:session-1", "finalize", "failed", None);
+        finalize.session_id = Some("session-1".into());
+        finalize.finished_at = Some(150);
+        let mut draft = RunDraft::new("session:session-1".into());
+        draft.started_at = 100;
+        draft.ended_at = Some(200);
+        draft.session = Some(settled.clone());
+        draft.sessions = vec![settled.clone()];
+        draft.finalize_tasks = vec![finalize.clone()];
+        let run = finish_run(draft, 300);
+        assert_eq!(run.state, "interrupted");
+        assert_eq!(run.stages[1].state, "done");
+        assert!(run.tasks.is_empty());
+        assert!(!run.failed_recently);
+        assert!(!run.finalize_retry_ready);
+
+        // 未完成的 app_exit 场次（例如仅留下空/失败后处理或待处理清单）不能被清掉。
+        let mut incomplete = settled.clone();
+        incomplete.post_state = "failed".into();
+        incomplete.post_error = Some("后处理失败".into());
+        let mut draft = RunDraft::new("session:session-1".into());
+        draft.started_at = 100;
+        draft.ended_at = Some(200);
+        draft.session = Some(incomplete.clone());
+        draft.sessions = vec![incomplete];
+        draft.finalize_tasks = vec![finalize.clone()];
+        let run = finish_run(draft, 300);
+        assert_eq!(run.state, "failed");
+        assert!(run
+            .tasks
+            .iter()
+            .any(|task| task.kind == "finalize" && task.state == "failed"));
+        assert!(run.failed_recently);
+
+        // 待处理清单仍存在时也不能隐藏真实失败与重试入口。
+        let mut pending = RunDraft::new("session:session-1".into());
+        pending.started_at = 100;
+        pending.ended_at = Some(200);
+        pending.session = Some(settled.clone());
+        pending.sessions = vec![settled.clone()];
+        pending.finalize_tasks = vec![finalize.clone()];
+        pending.finalize_manifest_ready = true;
+        let run = finish_run(pending, 300);
+        assert_eq!(run.state, "failed");
+        assert!(run
+            .tasks
+            .iter()
+            .any(|task| task.kind == "finalize" && task.state == "failed"));
+        assert!(run.finalize_retry_ready);
+
+        // 分组内所有片段都满足恢复证据才清退旧收尾失败；同组其他失败仍保留。
+        let mut first = settled.clone();
+        first.id = "session-1".into();
+        first.group_id = Some("session-1".into());
+        let mut second = settled.clone();
+        second.id = "session-2".into();
+        second.group_id = Some("session-1".into());
+        second.clip_index = 1;
+        let mut group_finalize = task("finalize:session-1", "finalize", "failed", None);
+        group_finalize.session_id = Some("session-1".into());
+        group_finalize.finished_at = Some(150);
+        let mut draft = RunDraft::new("session:session-1".into());
+        draft.started_at = 100;
+        draft.ended_at = Some(200);
+        draft.session = Some(second.clone());
+        draft.sessions = vec![first.clone(), second.clone()];
+        draft.finalize_tasks = vec![group_finalize.clone()];
+        let run = finish_run(draft, 300);
+        assert_eq!(run.state, "interrupted");
+        assert!(run.tasks.is_empty());
+        second.post_state = "failed".into();
+        second.post_error = Some("第二段后处理失败".into());
+        let mut draft = RunDraft::new("session:session-1".into());
+        draft.started_at = 100;
+        draft.ended_at = Some(200);
+        draft.session = Some(second.clone());
+        draft.sessions = vec![first, second];
+        draft.finalize_tasks = vec![group_finalize];
+        let run = finish_run(draft, 300);
+        assert_eq!(run.state, "failed");
+        assert!(run
+            .tasks
+            .iter()
+            .any(|task| task.kind == "finalize" && task.state == "failed"));
+
+        // 旧版恢复后的 finished/stream_interrupted 场次保留中断原因，旧收尾失败不再展示。
+        let mut legacy = recorded_session("done");
+        legacy.reason = Some("stream_interrupted".into());
+        legacy.file_size = 4321;
+        let mut draft = RunDraft::new("session:session-1".into());
+        draft.started_at = 100;
+        draft.ended_at = Some(200);
+        draft.session = Some(legacy.clone());
+        draft.sessions = vec![legacy];
+        draft.finalize_tasks = vec![finalize];
+        let run = finish_run(draft, 300);
+        assert_eq!(run.state, "done");
+        assert!(run.tasks.is_empty());
+        assert!(!run.failed_recently);
+        assert!(!run.finalize_retry_ready);
+
+        // 掉盘/磁盘满或采集失败保持失败与旧收尾任务可见。
+        for (status, reason) in [
+            ("aborted", "disk_full"),
+            ("aborted", "disk_lost"),
+            ("failed", "error"),
+        ] {
+            let mut negative = recorded_session("done");
+            negative.status = status.into();
+            negative.reason = Some(reason.into());
+            negative.file_size = 4321;
+            let mut finalize = task("finalize:session-1", "finalize", "failed", None);
+            finalize.session_id = Some("session-1".into());
+            finalize.finished_at = Some(150);
+            let mut draft = RunDraft::new("session:session-1".into());
+            draft.started_at = 100;
+            draft.ended_at = Some(200);
+            draft.session = Some(negative.clone());
+            draft.sessions = vec![negative];
+            draft.finalize_tasks = vec![finalize];
+            let run = finish_run(draft, 300);
+            assert_eq!(run.state, "failed", "{status}/{reason}");
+            assert!(
+                run.tasks
+                    .iter()
+                    .any(|task| task.kind == "finalize" && task.state == "failed"),
+                "{status}/{reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn task_center_pending_and_24h_failure_clear_after_finalize_recovery_and_preserve_negatives() {
+        let root = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(Db::open(Path::new(":memory:")).unwrap());
+        let jobs = Jobs::new();
+        jobs.attach_db(db.clone());
+        let recorder = Recorder::new(db.clone(), root.path().to_owned(), None);
+        let now = crate::db::now_ts();
+        db.exec_batch_for_test(&format!(
+            "INSERT INTO room(id,platform,room_key,canonical_url,host_name,title,created_at,updated_at)
+             VALUES ('r','bilibili','1','https://example.org/1','h','t',1,1);
+             INSERT INTO record_session
+               (id,room_id,started_at,ended_at,status,reason,file_path,file_size,post_mode,post_state,error)
+             VALUES
+               ('app','r',{0},{1},'aborted','app_exit','/tmp/app.flv',100,'source','done',NULL),
+               ('legacy','r',{0},{1},'finished','stream_interrupted','/tmp/legacy.flv',200,'source','done',NULL),
+               ('disk','r',{0},{1},'aborted','disk_full','/tmp/disk.flv',300,'source','done','磁盘不足'),
+               ('postfail','r',{0},{1},'finished','stopped','/tmp/post.flv',400,'convert','failed',NULL);
+             INSERT INTO task_history
+               (id,kind,title,state,percent,stage,message,session_id,room_id,started_at,finished_at)
+             VALUES
+               ('finalize:app','finalize','app','failed',0,'finalize','检查中止','app','r',{2},{3}),
+               ('finalize:legacy','finalize','legacy','failed',0,'finalize','收尾中止','legacy','r',{2},{3}),
+               ('finalize:disk','finalize','disk','failed',0,'finalize','磁盘已满','disk','r',{2},{3}),
+               ('auto:postfail:0','post','转封装','failed',40,'post','后处理失败','postfail','r',{2},{3});",
+            now - 500,
+            now - 100,
+            now - 300,
+            now - 200,
+        ))
+        .unwrap();
+        let center = build(
+            &db,
+            &recorder,
+            &jobs,
+            &Default::default(),
+            Some("ffmpeg"),
+            100,
+        )
+        .unwrap();
+        assert_eq!(
+            center.summary.failed, 2,
+            "仅磁盘满与独立后处理失败进入近24h失败"
+        );
+        assert!(center.attention_runs.is_empty());
+        let find = |id: &str| center.history.iter().find(|run| run.id == id).unwrap();
+        let app = find("session:app");
+        assert_eq!(app.state, "interrupted");
+        assert!(
+            app.tasks.is_empty(),
+            "恢复后的 app_exit 不应保留旧收尾失败任务"
+        );
+        assert!(!app.failed_recently && !app.finalize_retry_ready);
+        let legacy = find("session:legacy");
+        assert_eq!(legacy.state, "done");
+        assert!(legacy.tasks.is_empty());
+        assert!(!legacy.failed_recently && !legacy.finalize_retry_ready);
+        let disk = find("session:disk");
+        assert_eq!(disk.state, "failed");
+        assert!(disk
+            .tasks
+            .iter()
+            .any(|task| task.kind == "finalize" && task.state == "failed"));
+        assert!(disk.failed_recently);
+        let postfail = find("session:postfail");
+        assert_eq!(postfail.state, "failed");
+        assert!(postfail
+            .tasks
+            .iter()
+            .any(|task| task.kind == "post" && task.state == "failed"));
+        assert!(postfail.failed_recently);
+
+        let incident_ids: Vec<&str> = center
+            .incidents
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect();
+        assert!(incident_ids
+            .iter()
+            .all(|id| !id.contains("app") && !id.contains("legacy")));
+        assert!(incident_ids.contains(&"task:finalize:disk"));
+        assert!(incident_ids.contains(&"task:auto:postfail:0"));
+        // 同场 finalize 任务已承载磁盘失败说明，record_failed 按组去重不重复计数。
+        assert!(center
+            .incidents
+            .iter()
+            .all(|item| item.code != "record_failed"));
+        assert!(center
+            .incidents
+            .iter()
+            .any(|item| item.code == "task_failed" && item.id == "task:finalize:disk"));
+
+        // 分页外时，已恢复场次即便仍留有旧的失败任务历史，也不能重新进入待处理。
+        db.exec_batch_for_test(&format!(
+            "INSERT INTO record_session
+               (id,room_id,started_at,ended_at,status,reason,file_path,file_size,post_mode,post_state)
+             VALUES ('newer','r',{0},{1},'finished','stopped','/tmp/newer.flv',10,'source','done');",
+            now - 20,
+            now - 10,
+        ))
+        .unwrap();
+        let paged = build(
+            &db,
+            &recorder,
+            &jobs,
+            &Default::default(),
+            Some("ffmpeg"),
+            1,
+        )
+        .unwrap();
+        assert_eq!(paged.history[0].id, "session:newer");
+        assert!(paged
+            .attention_runs
+            .iter()
+            .all(|run| run.id != "session:app" && run.id != "session:legacy"));
+        assert!(paged
+            .attention_runs
+            .iter()
+            .any(|run| run.id == "session:disk" && run.failed_recently));
+        assert!(paged
+            .attention_runs
+            .iter()
+            .any(|run| run.id == "session:postfail" && run.failed_recently));
+        assert_eq!(paged.summary.failed, 2);
+    }
+
+    #[test]
     fn finalize_retry_requires_a_live_manifest() {
         let mut failed = task("finalize:session-1", "finalize", "failed", None);
         failed.session_id = Some("session-1".into());
@@ -2769,14 +4109,16 @@ mod tests {
         let mut draft = RunDraft::new("session:session-1".into());
         draft.started_at = 100;
         draft.ended_at = Some(200);
-        draft.session = Some(recorded_session("pending"));
+        // 只有 session 仍处于可重试的后处理状态（failed/cancelled）时，
+        // post_retry 才能真正接手被中断的任务；cancelled 不会把 Run 标成 failed。
+        draft.session = Some(recorded_session("cancelled"));
         draft.tasks = vec![post];
         let run = finish_run(draft, 300);
         assert_eq!(run.state, "interrupted");
 
         let incidents = build_incidents(
             &[run],
-            &[recorded_session("pending")],
+            &[recorded_session("cancelled")],
             &HashMap::new(),
             &Default::default(),
             &[],
@@ -2858,6 +4200,13 @@ mod tests {
         assert!(run.failed_recently);
     }
 
+    fn test_media_path(file: &str) -> String {
+        std::env::temp_dir()
+            .join(file)
+            .to_string_lossy()
+            .into_owned()
+    }
+
     fn recorded_session(post_state: &str) -> RecordSession {
         RecordSession {
             id: "session-1".into(),
@@ -2867,7 +4216,7 @@ mod tests {
             status: "finished".into(),
             reason: Some("stopped".into()),
             media_kind: MediaKind::Recording,
-            file_path: Some("/tmp/a.mp4".into()),
+            file_path: Some(test_media_path("a.mp4")),
             file_size: 1,
             duration_ms: 100,
             quality: None,
@@ -2879,7 +4228,7 @@ mod tests {
             error: None,
             danmaku_path: None,
             danmaku_count: 0,
-            source_path: Some("/tmp/a.flv".into()),
+            source_path: Some(test_media_path("a.flv")),
             post_mode: "convert".into(),
             post_state: post_state.into(),
             source_deleted: false,
@@ -3020,6 +4369,1480 @@ mod tests {
         let run = finish_run(draft, 20_000);
 
         assert_eq!(run.ended_at, Some(10_000));
+        assert_eq!(run.capture_ended_at, Some(100));
+    }
+
+    #[test]
+    fn capture_end_is_independent_of_next_day_remux_export_and_post_retry() {
+        let mut first = recorded_session("done");
+        first.group_id = Some("g".into());
+        let mut last = first.clone();
+        last.id = "last".into();
+        last.clip_index = 1;
+        last.started_at = 200;
+        last.ended_at = Some(280);
+        let mut tasks = Vec::new();
+        for (i, (id, kind)) in [
+            ("manual:session-1", "remux"),
+            ("manual:session-1:retry:uuid", "post"),
+            ("job:ass", "danmaku"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut next = task(id, kind, "done", None);
+            next.started_at = DAY_SECS + 100 + i as i64 * 10;
+            let activity = next.started_at + 5;
+            next.finished_at = Some(activity);
+            tasks.push(next);
+            let mut draft = draft(tasks.clone());
+            draft.sessions = vec![last.clone(), first.clone()];
+            let run = finish_run(draft, activity);
+            assert_eq!(run.ended_at, Some(activity));
+            assert_eq!(run.capture_ended_at, Some(280));
+            assert_eq!(serde_json::to_value(&run).unwrap()["captureEndedAt"], 280);
+            assert_eq!(run.duration_ms, first.duration_ms + last.duration_ms);
+        }
+
+        let mut standalone = RunDraft::new("task:job:ass".into());
+        let mut export = tasks.pop().unwrap();
+        export.session_id = None;
+        let finished = export.finished_at;
+        standalone.tasks.push(export);
+        let run = finish_run(standalone, DAY_SECS + 500);
+        assert_eq!(run.ended_at, finished);
+        assert_eq!(run.capture_ended_at, None);
+
+        // 旧库没有停录时间时，后处理活动仍参与排序，不能冒充停录时间。
+        first.ended_at = None;
+        let mut missing = draft(tasks);
+        missing.session = Some(first);
+        let run = finish_run(missing, DAY_SECS + 500);
+        assert_eq!(run.ended_at, Some(DAY_SECS + 115));
+        assert_eq!(run.capture_ended_at, None);
+    }
+
+    #[test]
+    fn task_center_fills_monitor_metrics_and_keeps_missing_values() {
+        use crate::monitor::{MonitorStats, Outcome};
+        use std::time::{Duration, Instant};
+
+        let root = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(Db::open(Path::new(":memory:")).unwrap());
+        let jobs = Jobs::new();
+        jobs.attach_db(db.clone());
+        let recorder = Recorder::new(db.clone(), root.path().to_owned(), None);
+        let now = crate::db::now_ts();
+        let stats = MonitorStats::new_at(now - 60);
+        let dispatched = Instant::now();
+        stats.dispatch("bilibili", "r1", dispatched);
+        stats.record_result(
+            "r1",
+            Outcome::Ok,
+            dispatched + Duration::from_millis(420),
+            now,
+        );
+        let mut center = build(&db, &recorder, &jobs, &Default::default(), None, 100).unwrap();
+        apply_monitor_stats(&mut center, &stats);
+        let bili = center
+            .platforms
+            .iter()
+            .find(|platform| platform.platform == "bilibili")
+            .unwrap();
+        assert_eq!(bili.monitor_enabled, Some(true));
+        assert_eq!(bili.check_count_24h, 1);
+        assert_eq!(bili.check_ok_24h, 1);
+        assert_eq!(bili.check_latency_ms, Some(420));
+        assert_eq!(bili.check_alerts_24h, 0);
+        assert_eq!(bili.check_throttled_24h, 0);
+        assert_eq!(bili.check_failed_24h, 0);
+        assert_eq!(bili.check_retry_24h, 0);
+        assert_eq!(bili.check_unknown_24h, 0);
+        assert_eq!(bili.metrics_since, Some(now - 60));
+        // 没有房间/样本的平台仍有全局监控开关，成功率与耗时保持缺值。
+        let huya = center
+            .platforms
+            .iter()
+            .find(|platform| platform.platform == "huya")
+            .unwrap();
+        assert_eq!(huya.monitor_enabled, Some(true));
+        assert_eq!(huya.check_count_24h, 0);
+        assert_eq!(huya.check_ok_24h, 0);
+        assert_eq!(huya.check_latency_ms, None);
+        assert_eq!(huya.check_alerts_24h, 0);
+        assert_eq!(huya.check_throttled_24h, 0);
+        assert_eq!(huya.check_failed_24h, 0);
+        assert_eq!(huya.check_retry_24h, 0);
+        assert_eq!(huya.check_unknown_24h, 0);
+        assert_eq!(huya.metrics_since, Some(now - 60));
+    }
+
+    fn monitor_status(
+        room_id: &str,
+        outcome: Option<&str>,
+        checked_at: Option<i64>,
+        inflight: bool,
+        backoff: bool,
+        next_check_in_secs: i64,
+    ) -> MonitorStatus {
+        MonitorStatus {
+            room_id: room_id.into(),
+            next_check_in_secs,
+            inflight,
+            backoff,
+            throttle_streak: 0,
+            error_count: 0,
+            last_checked_at: checked_at,
+            last_outcome: outcome.map(str::to_string),
+        }
+    }
+
+    fn monitor_status_map(items: Vec<MonitorStatus>) -> MonitorStatusMap {
+        std::sync::Arc::new(std::sync::Mutex::new(
+            items
+                .into_iter()
+                .map(|status| (status.room_id.clone(), status))
+                .collect(),
+        ))
+    }
+
+    #[test]
+    fn platform_health_uses_fresh_actual_outcomes_for_live_and_unconfirmed() {
+        let root = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(Db::open(Path::new(":memory:")).unwrap());
+        let jobs = Jobs::new();
+        jobs.attach_db(db.clone());
+        let recorder = Recorder::new(db.clone(), root.path().to_owned(), None);
+        let now = crate::db::now_ts();
+        db.set_setting(crate::settings::KEY_MONITOR_INTERVAL, "30")
+            .unwrap();
+        let fresh_at = now - 5;
+        let stale_at = now - 3600;
+        db.exec_batch_for_test(&format!(
+            "INSERT INTO room(id,platform,room_key,canonical_url,host_name,title,is_live,monitor_paused,last_checked_at,created_at,updated_at) VALUES
+             ('r-live','bilibili','1','https://example.org/1','h','t',1,0,{fresh_at},1,1),
+             ('r-offline','bilibili','2','https://example.org/2','h','t',0,0,{fresh_at},1,1),
+             ('r-failed','bilibili','3','https://example.org/3','h','t',1,0,{fresh_at},1,1),
+             ('r-stale','bilibili','4','https://example.org/4','h','t',1,0,{stale_at},1,1),
+             ('r-paused','bilibili','5','https://example.org/5','h','t',1,1,{fresh_at},1,1),
+             ('r-unchecked','bilibili','6','https://example.org/6','h','t',1,0,NULL,1,1),
+             ('r-no-outcome','bilibili','7','https://example.org/7','h','t',1,0,{now},1,1),
+             ('d-paused','douyu','1','https://example.org/d1','h','t',1,1,{fresh_at},1,1),
+             ('h-stale','huya','1','https://example.org/h1','h','t',1,0,{fresh_at},1,1),
+             ('y-unknown','douyin','1','https://example.org/y1','h','t',1,0,{fresh_at},1,1);"
+        ))
+        .unwrap();
+        let statuses = monitor_status_map(vec![
+            monitor_status("r-live", Some("ok"), Some(now - 5), false, false, 25),
+            monitor_status("r-offline", Some("ok"), Some(now - 5), false, false, 25),
+            monitor_status("r-failed", Some("failed"), Some(now - 5), true, true, 20),
+            monitor_status("r-stale", Some("ok"), Some(now - 3600), false, false, 60),
+            monitor_status("r-paused", Some("throttled"), Some(now - 5), true, true, 1),
+            monitor_status("r-no-outcome", None, Some(now), false, false, 15),
+            monitor_status("d-paused", Some("throttled"), Some(now - 5), true, true, 3),
+            monitor_status("h-stale", Some("ok"), Some(now - 3600), false, false, 30),
+            monitor_status(
+                "y-unknown",
+                Some("unknown"),
+                Some(now - 5),
+                false,
+                false,
+                30,
+            ),
+        ]);
+        let center = build(&db, &recorder, &jobs, &statuses, Some("ffmpeg"), 100).unwrap();
+        let bili = center
+            .platforms
+            .iter()
+            .find(|platform| platform.platform == "bilibili")
+            .unwrap();
+        assert_eq!(bili.monitor_enabled, Some(true));
+        assert_eq!(bili.rooms, 7);
+        assert_eq!(bili.paused, 1);
+        assert_eq!(bili.live, 1, "只有新鲜真实 Ok 的在播房计入确认在播");
+        assert_eq!(
+            bili.unconfirmed_room_ids,
+            vec![
+                "r-failed",
+                "r-no-outcome",
+                "r-paused",
+                "r-stale",
+                "r-unchecked"
+            ]
+        );
+        assert_eq!(bili.monitor_outcome.as_deref(), Some("failed"));
+        assert!(bili.checking, "进行中检查是真实状态");
+        assert!(bili.backoff);
+        assert_eq!(bili.next_check_in_secs, Some(15));
+        assert_eq!(center.summary.rooms, 10);
+        assert_eq!(center.summary.live, 1);
+
+        let douyu = center
+            .platforms
+            .iter()
+            .find(|platform| platform.platform == "douyu")
+            .unwrap();
+        assert_eq!(douyu.monitor_outcome, None, "暂停房间不贡献监控结果");
+        assert!(!douyu.backoff, "暂停房间的旧退避必须去掉");
+        assert!(!douyu.checking);
+        assert_eq!(douyu.next_check_in_secs, None);
+        assert_eq!(douyu.live, 0);
+        assert_eq!(douyu.unconfirmed_room_ids, vec!["d-paused"]);
+
+        let huya = center
+            .platforms
+            .iter()
+            .find(|platform| platform.platform == "huya")
+            .unwrap();
+        assert_eq!(huya.monitor_outcome.as_deref(), Some("stale"));
+        assert_eq!(huya.live, 0);
+        assert_eq!(huya.unconfirmed_room_ids, vec!["h-stale"]);
+
+        let douyin = center
+            .platforms
+            .iter()
+            .find(|platform| platform.platform == "douyin")
+            .unwrap();
+        assert_eq!(douyin.monitor_outcome.as_deref(), Some("unknown"));
+        assert_eq!(douyin.live, 0);
+        assert_eq!(douyin.unconfirmed_room_ids, vec!["y-unknown"]);
+
+        // 检测关闭：所有房间未确认，旧退避/检查中/下次检查全部撤下。
+        db.set_setting(crate::settings::KEY_MONITOR_INTERVAL, "0")
+            .unwrap();
+        let disabled = build(&db, &recorder, &jobs, &statuses, Some("ffmpeg"), 100).unwrap();
+        let bili = disabled
+            .platforms
+            .iter()
+            .find(|platform| platform.platform == "bilibili")
+            .unwrap();
+        assert_eq!(bili.monitor_enabled, Some(false));
+        assert_eq!(bili.live, 0);
+        assert_eq!(bili.unconfirmed_room_ids.len(), 7);
+        assert!(!bili.backoff);
+        assert!(!bili.checking);
+        assert_eq!(bili.next_check_in_secs, None);
+        assert!(disabled
+            .incidents
+            .iter()
+            .all(|incident| incident.code != "monitor_backoff"));
+    }
+
+    #[test]
+    fn platform_health_abnormal_outcomes_map_to_monitor_outcome() {
+        let root = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(Db::open(Path::new(":memory:")).unwrap());
+        let jobs = Jobs::new();
+        jobs.attach_db(db.clone());
+        let recorder = Recorder::new(db.clone(), root.path().to_owned(), None);
+        let now = crate::db::now_ts();
+        let checked_at = now - 2;
+        db.exec_batch_for_test(&format!(
+            "INSERT INTO room(id,platform,room_key,canonical_url,host_name,title,is_live,last_checked_at,created_at,updated_at) VALUES
+             ('b-retry','bilibili','1','https://example.org/1','h','t',1,{checked_at},1,1),
+             ('d-throttle','douyu','1','https://example.org/d1','h','t',1,{checked_at},1,1),
+             ('h-failed','huya','1','https://example.org/h1','h','t',1,{checked_at},1,1),
+             ('y-ok-offline','douyin','1','https://example.org/y1','h','t',0,{checked_at},1,1);"
+        ))
+        .unwrap();
+        let statuses = monitor_status_map(vec![
+            monitor_status("b-retry", Some("retry"), Some(now - 2), false, true, 10),
+            monitor_status(
+                "d-throttle",
+                Some("throttled"),
+                Some(now - 2),
+                false,
+                true,
+                10,
+            ),
+            monitor_status("h-failed", Some("failed"), Some(now - 2), true, false, 10),
+            monitor_status("y-ok-offline", Some("ok"), Some(now - 2), false, false, 10),
+        ]);
+        let center = build(&db, &recorder, &jobs, &statuses, Some("ffmpeg"), 100).unwrap();
+        let outcome = |id: &str| {
+            center
+                .platforms
+                .iter()
+                .find(|platform| platform.platform == id)
+                .and_then(|platform| platform.monitor_outcome.clone())
+        };
+        assert_eq!(outcome("bilibili").as_deref(), Some("retry"));
+        assert_eq!(outcome("douyu").as_deref(), Some("throttled"));
+        assert_eq!(outcome("huya").as_deref(), Some("failed"));
+        assert_eq!(outcome("douyin").as_deref(), Some("ok"));
+        let douyin = center
+            .platforms
+            .iter()
+            .find(|platform| platform.platform == "douyin")
+            .unwrap();
+        assert_eq!(douyin.live, 0, "确认离线不算确认在播，也不算未确认");
+        assert!(douyin.unconfirmed_room_ids.is_empty());
+        let huya = center
+            .platforms
+            .iter()
+            .find(|platform| platform.platform == "huya")
+            .unwrap();
+        assert!(huya.checking, "检查中不能覆盖失败结果字段");
+        assert_eq!(huya.monitor_outcome.as_deref(), Some("failed"));
+    }
+
+    #[test]
+    fn monitor_freshness_keeps_1_1x_interval_plus_5_boundary() {
+        let monitor = MonitorContext {
+            enabled: Some(true),
+            interval_secs: Some(60),
+        };
+        let now = 100_000;
+        // 60 × 1.1 + 5 = 71 秒：边界内新鲜，越过 1 秒即过期。
+        assert!(check_is_fresh(Some(now - 71), monitor, now));
+        assert!(!check_is_fresh(Some(now - 72), monitor, now));
+        let fast = MonitorContext {
+            enabled: Some(true),
+            interval_secs: Some(30),
+        };
+        // 30 × 1.1 + 5 = 38 秒。
+        assert!(check_is_fresh(Some(now - 38), fast, now));
+        assert!(!check_is_fresh(Some(now - 39), fast, now));
+        assert!(!check_is_fresh(Some(now + 1), fast, now));
+        assert!(!check_is_fresh(
+            Some(now - 1),
+            MonitorContext {
+                enabled: Some(false),
+                interval_secs: Some(30),
+            },
+            now
+        ));
+    }
+
+    #[test]
+    fn monitor_freshness_inflight_grace_is_bounded_for_30_and_60_seconds() {
+        let now = 200_000;
+        for (interval, normal_max_age) in [(30i64, 38i64), (60i64, 71i64)] {
+            let monitor = MonitorContext {
+                enabled: Some(true),
+                interval_secs: Some(interval),
+            };
+            // 结算后仍严格使用 1.1x + 5s：在途窗口不能放宽真实陈旧边界。
+            let settled_ok = monitor_status(
+                "r-settled",
+                Some("ok"),
+                Some(now - normal_max_age),
+                false,
+                false,
+                10,
+            );
+            assert_eq!(
+                effective_monitor_outcome(
+                    Some(&settled_ok),
+                    Some(now - normal_max_age),
+                    true,
+                    monitor,
+                    now
+                ),
+                Some("ok")
+            );
+            let settled_stale = monitor_status(
+                "r-settled-stale",
+                Some("ok"),
+                Some(now - normal_max_age - 1),
+                false,
+                false,
+                10,
+            );
+            assert_eq!(
+                effective_monitor_outcome(
+                    Some(&settled_stale),
+                    Some(now - normal_max_age - 1),
+                    true,
+                    monitor,
+                    now
+                ),
+                Some("stale"),
+                "interval={interval}: settled result just past normal max age must be stale"
+            );
+
+            // 确有在途请求时只顺延一个受限请求余量（10s）；超过仍判过期。
+            let grace = normal_max_age + INFLIGHT_REQUEST_GRACE_SECS;
+            let inflight_ok = monitor_status(
+                "r-inflight-ok",
+                Some("ok"),
+                Some(now - grace),
+                true,
+                false,
+                10,
+            );
+            assert_eq!(
+                effective_monitor_outcome(
+                    Some(&inflight_ok),
+                    Some(now - grace),
+                    true,
+                    monitor,
+                    now
+                ),
+                Some("ok"),
+                "interval={interval}: inflight request within bounded grace keeps previous ok"
+            );
+            let inflight_stale = monitor_status(
+                "r-inflight-stale",
+                Some("ok"),
+                Some(now - grace - 1),
+                true,
+                false,
+                10,
+            );
+            assert_eq!(
+                effective_monitor_outcome(
+                    Some(&inflight_stale),
+                    Some(now - grace - 1),
+                    true,
+                    monitor,
+                    now
+                ),
+                Some("stale"),
+                "interval={interval}: stuck inflight request cannot mask stale forever"
+            );
+            // 房间表的有效房态时间同样受边界约束。
+            assert_eq!(
+                effective_monitor_outcome(
+                    Some(&inflight_ok),
+                    Some(now - grace - 1),
+                    true,
+                    monitor,
+                    now
+                ),
+                Some("stale"),
+                "interval={interval}: old room snapshot must not rely on scheduler grace"
+            );
+            // 失败/限流结果不受在途余量影响。
+            let failed = monitor_status(
+                "r-inflight-failed",
+                Some("failed"),
+                Some(now - 1),
+                true,
+                true,
+                10,
+            );
+            assert_eq!(
+                effective_monitor_outcome(Some(&failed), Some(now - 1), true, monitor, now),
+                Some("failed")
+            );
+            let throttled = monitor_status(
+                "r-inflight-throttled",
+                Some("throttled"),
+                Some(now - 1),
+                true,
+                true,
+                10,
+            );
+            assert_eq!(
+                effective_monitor_outcome(Some(&throttled), Some(now - 1), true, monitor, now),
+                Some("throttled")
+            );
+        }
+    }
+
+    #[test]
+    fn public_info_and_non_monitor_preferences_keep_healthy_room_state() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        let id = "rm-p13-public-refresh";
+        let now = crate::db::now_ts();
+        db.exec_batch_for_test(&format!(
+            "INSERT INTO room(id,platform,room_key,canonical_url,host_name,title,is_live,auto_record,monitor_paused,last_checked_at,created_at,updated_at)
+             VALUES ('{id}','bilibili','1','https://example.org/1','host','title',1,1,0,{},1,1);",
+            now - 5
+        ))
+        .unwrap();
+        let monitor = MonitorContext {
+            enabled: Some(true),
+            interval_secs: Some(30),
+        };
+        let fresh = monitor_status(id, Some("ok"), Some(now - 5), false, false, 25);
+        let room = db.get_room(id).unwrap().unwrap();
+        assert_eq!(
+            room_monitor_view(&room, Some(&fresh), monitor, now).live_state(),
+            "live"
+        );
+
+        // 备注/标签、观看画质与录制线路都不让健康房态过期或丢路径。
+        db.set_room_rules(id, "备注", "标签", None, None, None, None, None, None)
+            .unwrap();
+        db.set_quality(id, Some(150), Some(400)).unwrap();
+        db.set_record_line(id, Some("B")).unwrap();
+        let room = db.get_room(id).unwrap().unwrap();
+        assert_eq!(
+            room_monitor_view(&room, Some(&fresh), monitor, now).outcome,
+            Some("ok")
+        );
+
+        // 手动刷新公开资料成功：room.updated_at/last_checked_at 更新到更晚，但不应反向标 stale。
+        let info = crate::platform::RoomInfo {
+            host_name: "host".into(),
+            room_name: "title".into(),
+            avatar_url: None,
+            cover_url: None,
+            area_name: None,
+            is_live: true,
+            started_at: None,
+            online: Some(10),
+            stable_id: Some("1".into()),
+            extra: serde_json::json!({}),
+        };
+        db.update_room_info(id, &info).unwrap();
+        let refreshed = db.get_room(id).unwrap().unwrap();
+        assert!(refreshed.updated_at > fresh.last_checked_at.unwrap());
+        assert_eq!(
+            room_monitor_view(&refreshed, Some(&fresh), monitor, now).outcome,
+            Some("ok")
+        );
+        // 手动刷新失败只记录尝试时间，也不让健康房态过期。
+        db.touch_room(id).unwrap();
+        let touched = db.get_room(id).unwrap().unwrap();
+        assert_eq!(
+            room_monitor_view(&touched, Some(&fresh), monitor, now).outcome,
+            Some("ok")
+        );
+
+        // 已过期或失败的调度结果不能被上述普通编辑/刷新复活。
+        let stale = monitor_status(id, Some("ok"), Some(now - 3600), false, false, 25);
+        let failed = monitor_status(id, Some("failed"), Some(now - 5), false, true, 25);
+        assert_eq!(
+            room_monitor_view(&touched, Some(&stale), monitor, now).outcome,
+            Some("stale")
+        );
+        assert_eq!(
+            room_monitor_view(&touched, Some(&failed), monitor, now).outcome,
+            Some("failed")
+        );
+        db.set_room_rules(id, "新备注", "新标签", None, None, None, None, None, None)
+            .unwrap();
+        db.set_quality(id, None, Some(500)).unwrap();
+        let edited = db.get_room(id).unwrap().unwrap();
+        assert_eq!(
+            room_monitor_view(&edited, Some(&stale), monitor, now).outcome,
+            Some("stale")
+        );
+        assert_eq!(
+            room_monitor_view(&edited, Some(&failed), monitor, now).outcome,
+            Some("failed")
+        );
+    }
+
+    #[test]
+    fn removed_room_record_failure_prefers_open_task_while_active_room_opens_room() {
+        let root = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(Db::open(Path::new(":memory:")).unwrap());
+        let jobs = Jobs::new();
+        jobs.attach_db(db.clone());
+        let recorder = Recorder::new(db.clone(), root.path().to_owned(), None);
+        let now = crate::db::now_ts();
+        db.exec_batch_for_test(&format!(
+            "INSERT INTO room(id,platform,room_key,canonical_url,host_name,title,created_at,updated_at,removed_at) VALUES
+             ('r-active','bilibili','1','https://example.org/1','h','t',1,1,NULL),
+             ('r-removed','bilibili','2','https://example.org/2','h','t',1,1,{removed});
+             INSERT INTO record_session(id,room_id,started_at,ended_at,status,reason,file_size,error,post_mode,post_state)
+             VALUES
+             ('s-active','r-active',{started},{ended},'failed','error',100,'boom','source','done'),
+             ('s-removed','r-removed',{started},{ended},'failed','error',100,'boom','source','done');",
+            removed = now - 100,
+            started = now - 200,
+            ended = now - 100,
+        ))
+        .unwrap();
+        let center = build(
+            &db,
+            &recorder,
+            &jobs,
+            &Default::default(),
+            Some("ffmpeg"),
+            100,
+        )
+        .unwrap();
+        let action = |session_id: &str| {
+            center
+                .incidents
+                .iter()
+                .find(|incident| incident.id == format!("record:{session_id}"))
+                .map(|incident| incident.action.as_str())
+        };
+        assert_eq!(action("s-active"), Some("open_room"));
+        assert_eq!(action("s-removed"), Some("open_task"));
+    }
+
+    #[test]
+    fn platform_live_requires_fresh_room_and_scheduler_timestamps() {
+        let root = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(Db::open(Path::new(":memory:")).unwrap());
+        let jobs = Jobs::new();
+        jobs.attach_db(db.clone());
+        let recorder = Recorder::new(db.clone(), root.path().to_owned(), None);
+        let now = crate::db::now_ts();
+        db.set_setting(crate::settings::KEY_MONITOR_INTERVAL, "30")
+            .unwrap();
+        let fresh = now - 5;
+        let old = now - 3600;
+        db.exec_batch_for_test(&format!(
+            "INSERT INTO room(id,platform,room_key,canonical_url,host_name,title,is_live,last_checked_at,created_at,updated_at) VALUES
+             ('ok','bilibili','1','https://example.org/1','h','t',1,{fresh},1,1),
+             ('old-room','bilibili','2','https://example.org/2','h','t',1,{old},1,1),
+             ('null-room','bilibili','3','https://example.org/3','h','t',1,NULL,1,1),
+             ('future-room','bilibili','4','https://example.org/4','h','t',1,{},1,1),
+             ('old-status','bilibili','5','https://example.org/5','h','t',1,{fresh},1,1);",
+            now + 1000
+        ))
+        .unwrap();
+        let statuses = monitor_status_map(vec![
+            monitor_status("ok", Some("ok"), Some(fresh), false, false, 25),
+            monitor_status("old-room", Some("ok"), Some(fresh), false, false, 25),
+            monitor_status("null-room", Some("ok"), Some(fresh), false, false, 25),
+            monitor_status("future-room", Some("ok"), Some(fresh), false, false, 25),
+            monitor_status("old-status", Some("ok"), Some(old), false, false, 25),
+        ]);
+        let center = build(&db, &recorder, &jobs, &statuses, Some("ffmpeg"), 100).unwrap();
+        let bili = center
+            .platforms
+            .iter()
+            .find(|platform| platform.platform == "bilibili")
+            .unwrap();
+        assert_eq!(
+            bili.live, 1,
+            "只有房间表与调度器时间都新鲜且 Ok 才能确认在播"
+        );
+        assert_eq!(bili.monitor_outcome.as_deref(), Some("stale"));
+        assert_eq!(
+            bili.unconfirmed_room_ids,
+            vec!["future-room", "null-room", "old-room", "old-status"]
+        );
+        assert_eq!(center.summary.live, 1);
+    }
+
+    #[test]
+    fn platform_healthy_sustained_offline_keeps_ok_with_old_db_timestamp() {
+        let root = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(Db::open(Path::new(":memory:")).unwrap());
+        let jobs = Jobs::new();
+        jobs.attach_db(db.clone());
+        let recorder = Recorder::new(db.clone(), root.path().to_owned(), None);
+        let now = crate::db::now_ts();
+        db.set_setting(crate::settings::KEY_MONITOR_INTERVAL, "30")
+            .unwrap();
+        db.exec_batch_for_test(&format!(
+            "INSERT INTO room(id,platform,room_key,canonical_url,host_name,title,is_live,last_checked_at,created_at,updated_at)
+             VALUES ('offline-old','bilibili','1','https://example.org/1','h','t',0,{},1,1);",
+            now - 600
+        ))
+        .unwrap();
+        let statuses = monitor_status_map(vec![monitor_status(
+            "offline-old",
+            Some("ok"),
+            Some(now - 2),
+            false,
+            false,
+            25,
+        )]);
+        let center = build(&db, &recorder, &jobs, &statuses, Some("ffmpeg"), 100).unwrap();
+        let bili = center
+            .platforms
+            .iter()
+            .find(|platform| platform.platform == "bilibili")
+            .unwrap();
+        assert_eq!(bili.monitor_outcome.as_deref(), Some("ok"));
+        assert_eq!(bili.live, 0);
+        assert!(bili.unconfirmed_room_ids.is_empty());
+        assert_eq!(bili.level, "ok");
+    }
+
+    #[test]
+    fn monitor_freshness_rejects_missing_or_future_timestamps() {
+        let now = 10_000;
+        let monitor = MonitorContext {
+            enabled: Some(true),
+            interval_secs: Some(30),
+        };
+        let missing = monitor_status("r", Some("ok"), None, false, false, 20);
+        assert_eq!(
+            effective_monitor_outcome(Some(&missing), Some(now - 5), true, monitor, now),
+            Some("stale")
+        );
+        let future = monitor_status("r", Some("ok"), Some(now + 1), false, false, 20);
+        assert_eq!(
+            effective_monitor_outcome(Some(&future), Some(now - 5), true, monitor, now),
+            Some("stale")
+        );
+        let fresh = monitor_status("r", Some("ok"), Some(now - 5), false, false, 20);
+        assert_eq!(
+            effective_monitor_outcome(Some(&fresh), Some(now - 5), true, monitor, now),
+            Some("ok")
+        );
+        // 房间表真实成功时间缺失、过旧或位于未来时，不能把缓存 is_live 当确认值。
+        for room_checked in [None, Some(now - 3600), Some(now + 1)] {
+            assert_eq!(
+                effective_monitor_outcome(Some(&fresh), room_checked, true, monitor, now),
+                Some("stale"),
+                "room.last_checked_at={room_checked:?}"
+            );
+            // 已确认离线不写库，旧/空 DB 时间不应误判过期。
+            assert_eq!(
+                effective_monitor_outcome(Some(&fresh), room_checked, false, monitor, now),
+                Some("ok"),
+                "offline room.last_checked_at={room_checked:?}"
+            );
+        }
+        let paused_outcome = monitor_status("r", Some("paused"), Some(now), false, true, 10);
+        assert_eq!(
+            effective_monitor_outcome(Some(&paused_outcome), Some(now), true, monitor, now),
+            Some("paused")
+        );
+        let no_outcome = monitor_status("r", None, Some(now), false, false, 10);
+        assert_eq!(
+            effective_monitor_outcome(Some(&no_outcome), Some(now), true, monitor, now),
+            None,
+            "没有 last_outcome 时不能仅凭检查时间伪造成功"
+        );
+    }
+
+    #[test]
+    fn platform_auth_distinguishes_none_expired_unknown_and_filters_unregistered() {
+        let root = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(Db::open(Path::new(":memory:")).unwrap());
+        let jobs = Jobs::new();
+        jobs.attach_db(db.clone());
+        let recorder = Recorder::new(db.clone(), root.path().to_owned(), None);
+        let now = crate::db::now_ts();
+        let empty = build(
+            &db,
+            &recorder,
+            &jobs,
+            &Default::default(),
+            Some("ffmpeg"),
+            100,
+        )
+        .unwrap();
+        assert_eq!(
+            empty
+                .platforms
+                .iter()
+                .map(|platform| platform.platform.as_str())
+                .collect::<Vec<_>>(),
+            vec!["bilibili", "douyu", "douyin", "huya"]
+        );
+        assert!(empty
+            .platforms
+            .iter()
+            .all(|platform| platform.auth == "none"));
+
+        db.exec_batch_for_test(&format!(
+            "INSERT INTO room(id,platform,room_key,canonical_url,host_name,title,is_live,created_at,updated_at) VALUES
+             ('r-real','bilibili','1','https://example.org/1','h','t',0,1,1),
+             ('r-old','legacy','1','https://example.org/old','h','t',1,1,1);
+             INSERT INTO record_session(id,room_id,started_at,ended_at,status,file_size)
+             VALUES ('s-old','r-old',{}, {}, 'finished', 10);",
+            now - 20,
+            now - 10
+        ))
+        .unwrap();
+        let save = |platform: &str, status: &str| {
+            db.save_credential(&crate::db::CredentialRow {
+                platform: platform.into(),
+                account_id: String::new(),
+                cookie: format!("cookie-{platform}"),
+                uid: String::new(),
+                account_name: platform.into(),
+                avatar: None,
+                status: status.into(),
+                updated_at: now,
+            })
+            .unwrap();
+        };
+        save("bilibili", "ok");
+        save("legacy", "expired");
+        let ok = build(
+            &db,
+            &recorder,
+            &jobs,
+            &Default::default(),
+            Some("ffmpeg"),
+            100,
+        )
+        .unwrap();
+        assert_eq!(
+            ok.platforms
+                .iter()
+                .find(|platform| platform.platform == "bilibili")
+                .unwrap()
+                .auth,
+            "ok"
+        );
+        assert_eq!(ok.summary.rooms, 1, "未注册平台不进入正式总量");
+        assert!(ok.history.iter().any(|run| run.id == "session:s-old"));
+        assert!(!ok
+            .platforms
+            .iter()
+            .any(|platform| platform.platform == "legacy"));
+
+        db.exec_batch_for_test("UPDATE credential SET status='expired' WHERE platform='bilibili';")
+            .unwrap();
+        let expired = build(
+            &db,
+            &recorder,
+            &jobs,
+            &Default::default(),
+            Some("ffmpeg"),
+            100,
+        )
+        .unwrap();
+        assert_eq!(
+            expired
+                .platforms
+                .iter()
+                .find(|platform| platform.platform == "bilibili")
+                .unwrap()
+                .auth,
+            "expired"
+        );
+        let expired_incidents: Vec<_> = expired
+            .incidents
+            .iter()
+            .filter(|incident| incident.code == "login_expired")
+            .map(|incident| incident.platform.as_deref())
+            .collect();
+        assert_eq!(expired_incidents, vec![Some("bilibili")]);
+
+        // 凭据读取失败与未登录必须区分。
+        db.exec_batch_for_test("DROP TABLE credential;").unwrap();
+        let unknown = build(
+            &db,
+            &recorder,
+            &jobs,
+            &Default::default(),
+            Some("ffmpeg"),
+            100,
+        )
+        .unwrap();
+        assert!(unknown
+            .platforms
+            .iter()
+            .all(|platform| platform.auth == "unknown"));
+        assert!(unknown
+            .incidents
+            .iter()
+            .all(|incident| incident.code != "login_expired"));
+    }
+
+    #[tokio::test]
+    async fn platform_auth_transition_preserves_other_state_and_ignores_late_expiry() {
+        let root = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(Db::open(Path::new(":memory:")).unwrap());
+        let jobs = Jobs::new();
+        jobs.attach_db(db.clone());
+        let recorder = Recorder::new(db.clone(), root.path().to_owned(), None);
+        let now = crate::db::now_ts();
+        db.exec_batch_for_test(&format!(
+            "INSERT INTO room(id,platform,room_key,canonical_url,host_name,title,is_live,last_checked_at,created_at,updated_at)
+             VALUES ('r-bili','bilibili','1','https://example.org/1','h','t',0,{},1,1);
+             INSERT INTO record_session(id,room_id,started_at,ended_at,status,file_size,post_state)
+             VALUES ('s-keep','r-bili',{},{},'finished',100,'done');
+             INSERT INTO task_history(id,kind,title,state,percent,stage,session_id,room_id,started_at,finished_at)
+             VALUES ('auto:s-keep:0','post','转封装','done',100,'done','s-keep','r-bili',{},{});",
+            now - 2,
+            now - 30,
+            now - 20,
+            now - 25,
+            now - 15
+        ))
+        .unwrap();
+        db.save_credential(&crate::db::CredentialRow {
+            platform: "douyu".into(),
+            account_id: String::new(),
+            cookie: "douyu-stored-cookie".into(),
+            uid: String::new(),
+            account_name: "douyu-account".into(),
+            avatar: None,
+            status: "expired".into(),
+            updated_at: now,
+        })
+        .unwrap();
+        let statuses = monitor_status_map(vec![monitor_status(
+            "r-bili",
+            Some("failed"),
+            Some(now - 2),
+            false,
+            true,
+            20,
+        )]);
+        let snapshot = || build(&db, &recorder, &jobs, &statuses, Some("ffmpeg"), 100).unwrap();
+        let auth = |center: &TaskCenter, platform: &str| {
+            center
+                .platforms
+                .iter()
+                .find(|item| item.platform == platform)
+                .unwrap()
+                .auth
+                .clone()
+        };
+        let incident_ids = |center: &TaskCenter, code: &str, platform: Option<&str>| {
+            let mut ids: Vec<String> = center
+                .incidents
+                .iter()
+                .filter(|incident| {
+                    incident.code == code
+                        && platform
+                            .is_none_or(|expected| incident.platform.as_deref() == Some(expected))
+                })
+                .map(|incident| incident.id.clone())
+                .collect();
+            ids.sort();
+            ids
+        };
+        let assert_preserved = |center: &TaskCenter| {
+            assert_eq!(center.summary.rooms, 1, "房间总量不能被账号状态变化清掉");
+            assert_eq!(
+                center
+                    .platforms
+                    .iter()
+                    .find(|item| item.platform == "bilibili")
+                    .unwrap()
+                    .rooms,
+                1
+            );
+            let kept = center
+                .history
+                .iter()
+                .find(|run| run.id == "session:s-keep")
+                .expect("既有任务场次必须保留");
+            assert_eq!(kept.state, "done");
+            assert!(kept.tasks.iter().any(|task| task.id == "auto:s-keep:0"));
+            assert_eq!(
+                incident_ids(center, "monitor_backoff", Some("bilibili")),
+                vec!["backoff:r-bili".to_string()],
+                "监控退避告警不能被账号刷新清掉或重复"
+            );
+            assert_eq!(
+                incident_ids(center, "login_expired", Some("douyu")),
+                vec!["auth:douyu".to_string()],
+                "其他平台登录过期告警必须保留"
+            );
+        };
+
+        // 1. 未登录：没有登录过期告警，其他平台异常与任务/退避保留。
+        let unsigned = snapshot();
+        assert_eq!(auth(&unsigned, "bilibili"), "none");
+        assert!(incident_ids(&unsigned, "login_expired", Some("bilibili")).is_empty());
+        assert_preserved(&unsigned);
+
+        // 2. 正常登录：通过实际账号保存接口写入，刷新显示正常且无告警。
+        let old_row = {
+            let _guard = crate::account::credential_write_guard();
+            crate::account::store_account_locked(
+                &db,
+                "bilibili",
+                "SESSDATA=old-cookie",
+                &crate::account::Account {
+                    uid: "42".into(),
+                    name: "old-account".into(),
+                    avatar: None,
+                },
+                None,
+            )
+            .unwrap()
+        };
+        let signed_in = snapshot();
+        assert_eq!(auth(&signed_in, "bilibili"), "ok");
+        assert!(incident_ids(&signed_in, "login_expired", Some("bilibili")).is_empty());
+        assert_preserved(&signed_in);
+
+        // 3. 过期：通过实际过期标记接口翻转状态，只产生一条登录过期告警。
+        {
+            let _guard = crate::account::credential_write_guard();
+            assert!(crate::account::mark_expired_once_locked(
+                &db, "bilibili", &old_row
+            ));
+        }
+        let expired = snapshot();
+        assert_eq!(auth(&expired, "bilibili"), "expired");
+        assert_eq!(
+            incident_ids(&expired, "login_expired", Some("bilibili")),
+            vec!["auth:bilibili".to_string()]
+        );
+        assert_preserved(&expired);
+        let expired_ids: Vec<String> = {
+            let mut ids: Vec<String> = expired
+                .incidents
+                .iter()
+                .map(|incident| incident.id.clone())
+                .collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(
+            expired_ids.len(),
+            expired.incidents.len(),
+            "刷新不得重复告警"
+        );
+        let expired_again = snapshot();
+        let expanded_ids: Vec<String> = {
+            let mut ids: Vec<String> = expired_again
+                .incidents
+                .iter()
+                .map(|incident| incident.id.clone())
+                .collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(expired_ids, expanded_ids, "重复刷新计数与告警稳定");
+
+        // 4. 重复过期结果、取消重登、失败重登都不能改变过期状态或重复告警。
+        {
+            let _guard = crate::account::credential_write_guard();
+            assert!(
+                !crate::account::mark_expired_once_locked(&db, "bilibili", &old_row),
+                "重复过期结果必须被忽略"
+            );
+            let expired_row = db
+                .credentials()
+                .unwrap()
+                .into_iter()
+                .find(|row| row.platform == "bilibili")
+                .unwrap();
+            assert_eq!(expired_row.status, "expired");
+            assert!(!crate::account::mark_expired_once_locked(
+                &db,
+                "bilibili",
+                &expired_row
+            ));
+            assert!(crate::account::begin_login_operation_locked("bilibili") > 0);
+        }
+        assert!(matches!(
+            crate::account::save_cookie(&db, "bilibili", "").await,
+            Err(AppError::User(_))
+        ));
+        let after_failed_relogin = snapshot();
+        assert_eq!(auth(&after_failed_relogin, "bilibili"), "expired");
+        assert_eq!(
+            incident_ids(&after_failed_relogin, "login_expired", Some("bilibili")),
+            vec!["auth:bilibili".to_string()]
+        );
+        assert_preserved(&after_failed_relogin);
+
+        // 5. 同平台成功重新授权：新凭据生效，刷新无该平台告警、无重复告警。
+        let new_row = {
+            let _guard = crate::account::credential_write_guard();
+            crate::account::store_account_locked(
+                &db,
+                "bilibili",
+                "SESSDATA=new-cookie",
+                &crate::account::Account {
+                    uid: "42".into(),
+                    name: "new-account".into(),
+                    avatar: None,
+                },
+                None,
+            )
+            .unwrap()
+        };
+        assert_eq!(new_row.status, "ok");
+        let reauthorized = snapshot();
+        assert_eq!(auth(&reauthorized, "bilibili"), "ok");
+        assert!(incident_ids(&reauthorized, "login_expired", Some("bilibili")).is_empty());
+        assert_preserved(&reauthorized);
+        let reauthorized_again = snapshot();
+        assert_eq!(
+            incident_ids(&reauthorized_again, "login_expired", Some("bilibili")),
+            Vec::<String>::new()
+        );
+        assert_preserved(&reauthorized_again);
+        let unique_incident_ids: HashSet<&str> = reauthorized_again
+            .incidents
+            .iter()
+            .map(|incident| incident.id.as_str())
+            .collect();
+        assert_eq!(
+            unique_incident_ids.len(),
+            reauthorized_again.incidents.len()
+        );
+
+        // 6. 晚到的旧 Cookie 过期结果不得覆盖新授权状态。
+        {
+            let _guard = crate::account::credential_write_guard();
+            assert!(
+                !crate::account::mark_expired_once_locked(&db, "bilibili", &old_row),
+                "旧 Cookie 的晚到过期结果必须被拒绝"
+            );
+        }
+        let after_late_expiry = snapshot();
+        assert_eq!(auth(&after_late_expiry, "bilibili"), "ok");
+        assert!(incident_ids(&after_late_expiry, "login_expired", Some("bilibili")).is_empty());
+        assert_preserved(&after_late_expiry);
+        let saved = db
+            .credentials()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.platform == "bilibili")
+            .unwrap();
+        assert_eq!(saved.status, "ok");
+        assert_eq!(saved.cookie, "SESSDATA=new-cookie");
+        assert_eq!(saved.account_name, "new-account");
+        assert_eq!(
+            crate::credential::get("bilibili").as_deref(),
+            Some("SESSDATA=new-cookie")
+        );
+        assert!(crate::credential::is_ok("bilibili"));
+        crate::credential::remove("bilibili");
+    }
+
+    #[test]
+    fn attention_runs_cover_failures_outside_history_and_disappear_after_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(Db::open(Path::new(":memory:")).unwrap());
+        let jobs = Jobs::new();
+        jobs.attach_db(db.clone());
+        let recorder = Recorder::new(db.clone(), root.path().to_owned(), None);
+        let now = crate::db::now_ts();
+        db.exec_batch_for_test(&format!(
+            "INSERT INTO room(id,platform,room_key,canonical_url,host_name,title,created_at,updated_at)
+             VALUES ('r','bilibili','1','https://example.org/1','h','t',1,1);
+             INSERT INTO record_session(id,room_id,started_at,ended_at,status,file_size,post_mode,post_state,post_error)
+             VALUES
+             ('s_fail','r',{0},{1},'finished',100,'convert','failed','boom'),
+             ('s_new1','r',{2},{3},'finished',10,'convert','done',NULL),
+             ('s_new2','r',{4},{5},'finished',10,'convert','done',NULL),
+             ('s_new3','r',{6},{7},'finished',10,'convert','done',NULL);
+             INSERT INTO task_history(id,kind,title,state,percent,stage,message,session_id,room_id,started_at,finished_at)
+             VALUES ('auto:s_fail:0','post','转封装','failed',40,'post','boom','s_fail','r',{8},{1});",
+            now - 1000,
+            now - 500,
+            now - 700,
+            now - 100,
+            now - 800,
+            now - 200,
+            now - 900,
+            now - 300,
+            now - 600,
+        ))
+        .unwrap();
+        let snapshot = |limit| {
+            build(
+                &db,
+                &recorder,
+                &jobs,
+                &Default::default(),
+                Some("ffmpeg"),
+                limit,
+            )
+            .unwrap()
+        };
+        for limit in [1, 2] {
+            let center = snapshot(limit);
+            assert_eq!(center.history.len(), limit);
+            assert!(center.history.iter().all(|run| run.id != "session:s_fail"));
+            assert!(center
+                .attention_runs
+                .iter()
+                .any(|run| run.id == "session:s_fail" && run.failed_recently));
+            assert_eq!(center.summary.failed, 1);
+            assert_eq!(
+                center
+                    .incidents
+                    .iter()
+                    .filter(|incident| incident.code == "task_failed")
+                    .count(),
+                1
+            );
+            let mut union: HashMap<&str, &RunView> = center
+                .history
+                .iter()
+                .chain(&center.attention_runs)
+                .map(|run| (run.id.as_str(), run))
+                .collect();
+            assert!(union.remove("session:s_fail").is_some());
+            assert!(!center.history.iter().any(|run| run.id == "session:s_fail"));
+        }
+        let full = snapshot(4);
+        assert_eq!(full.history.len(), 4);
+        assert!(full.attention_runs.is_empty());
+        assert_eq!(full.summary.failed, 1);
+        assert_eq!(
+            full.incidents
+                .iter()
+                .filter(|incident| incident.code == "task_failed")
+                .count(),
+            1
+        );
+        assert!(full.history.iter().any(|run| run.id == "session:s_fail"));
+
+        // 重试成功后旧失败被覆盖，不再出现在待处理、异常或 attentionRuns。
+        db.exec_batch_for_test(&format!(
+            "UPDATE record_session SET post_state='done', post_error=NULL WHERE id='s_fail';
+             INSERT INTO task_history(id,kind,title,state,percent,stage,session_id,room_id,started_at,finished_at)
+             VALUES ('manual:s_fail:retry','post','转封装','done',100,'done','s_fail','r',{0},{1});",
+            now - 30,
+            now - 10
+        ))
+        .unwrap();
+        let recovered = snapshot(2);
+        assert!(recovered.history.iter().any(|run| {
+            run.id == "session:s_fail"
+                && run.state == "done"
+                && run.tasks.iter().all(|task| task.state != "failed")
+        }));
+        assert!(recovered
+            .attention_runs
+            .iter()
+            .all(|run| run.id != "session:s_fail"));
+        assert_eq!(recovered.summary.failed, 0);
+        assert!(recovered
+            .incidents
+            .iter()
+            .all(|incident| incident.task_id.as_deref() != Some("auto:s_fail:0")));
+    }
+
+    #[test]
+    fn attention_runs_include_split_groups_and_standalone_tasks_outside_page() {
+        let root = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(Db::open(Path::new(":memory:")).unwrap());
+        let jobs = Jobs::new();
+        jobs.attach_db(db.clone());
+        let recorder = Recorder::new(db.clone(), root.path().to_owned(), None);
+        let now = crate::db::now_ts();
+        db.exec_batch_for_test(&format!(
+            "INSERT INTO room(id,platform,room_key,canonical_url,host_name,title,created_at,updated_at)
+             VALUES ('r','bilibili','1','https://example.org/1','h','t',1,1);
+             INSERT INTO record_session(id,room_id,started_at,ended_at,status,file_size,group_id,clip_index,post_mode,post_state,post_error)
+             VALUES
+             ('g0','r',{0},{1},'finished',10,'g',0,'convert','failed','split fail'),
+             ('g1','r',{0},{1},'finished',10,'g',1,'convert','done',NULL),
+             ('new1','r',{2},{3},'finished',10,NULL,0,'convert','done',NULL),
+             ('new2','r',{4},{5},'finished',10,NULL,0,'convert','done',NULL);
+             INSERT INTO task_history(id,kind,title,state,percent,stage,message,session_id,room_id,started_at,finished_at)
+             VALUES ('auto:g0:0','post','转封装','failed',40,'post','split fail','g0','r',{6},{1});",
+            now - 900,
+            now - 500,
+            now - 700,
+            now - 100,
+            now - 800,
+            now - 200,
+            now - 600,
+        ))
+        .unwrap();
+        let split = build(
+            &db,
+            &recorder,
+            &jobs,
+            &Default::default(),
+            Some("ffmpeg"),
+            1,
+        )
+        .unwrap();
+        assert_eq!(split.history[0].id, "session:new1");
+        let failed_group = split
+            .attention_runs
+            .iter()
+            .find(|run| run.id == "session:g")
+            .expect("分片失败场次必须进入 attentionRuns");
+        assert_eq!(failed_group.clips.len(), 2);
+        assert_eq!(failed_group.state, "failed");
+        assert_eq!(split.summary.failed, 1);
+
+        let root2 = tempfile::tempdir().unwrap();
+        let db2 = std::sync::Arc::new(Db::open(Path::new(":memory:")).unwrap());
+        let jobs2 = Jobs::new();
+        jobs2.attach_db(db2.clone());
+        let recorder2 = Recorder::new(db2.clone(), root2.path().to_owned(), None);
+        db2.exec_batch_for_test(&format!(
+            "INSERT INTO task_history(id,kind,title,state,percent,stage,message,session_id,room_id,started_at,finished_at)
+             VALUES
+             ('job:done1','merge','合并','done',100,'done',NULL,'merge:done1',NULL,{0},{1}),
+             ('job:done2','merge','合并','done',100,'done',NULL,'merge:done2',NULL,{2},{3}),
+             ('job:done3','merge','合并','done',100,'done',NULL,'merge:done3',NULL,{4},{5}),
+             ('job:old-fail','merge','合并','failed',30,'merge','merge fail','merge:old',NULL,{6},{7});",
+            now - 25,
+            now - 10,
+            now - 35,
+            now - 20,
+            now - 45,
+            now - 30,
+            now - 55,
+            now - 40,
+        ))
+        .unwrap();
+        let standalone = build(
+            &db2,
+            &recorder2,
+            &jobs2,
+            &Default::default(),
+            Some("ffmpeg"),
+            1,
+        )
+        .unwrap();
+        assert_eq!(standalone.history.len(), 1);
+        assert!(standalone
+            .attention_runs
+            .iter()
+            .any(|run| run.id == "task:job:old-fail" && run.failed_recently));
+        assert_eq!(standalone.summary.failed, 1);
+        assert!(standalone
+            .incidents
+            .iter()
+            .any(|incident| incident.task_id.as_deref() == Some("job:old-fail")));
+        let full = build(
+            &db2,
+            &recorder2,
+            &jobs2,
+            &Default::default(),
+            Some("ffmpeg"),
+            4,
+        )
+        .unwrap();
+        assert_eq!(full.history.len(), 4);
+        assert!(full.attention_runs.is_empty());
+        assert_eq!(full.summary.failed, 1);
+    }
+
+    #[test]
+    fn recent_failed_clip_is_not_hidden_by_older_failure_in_same_session() {
+        let root = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(Db::open(Path::new(":memory:")).unwrap());
+        let jobs = Jobs::new();
+        jobs.attach_db(db.clone());
+        let recorder = Recorder::new(db.clone(), root.path().to_owned(), None);
+        let now = crate::db::now_ts();
+        let old_end = now - 25 * 3600;
+        let old_start = old_end - 600;
+        let recent_end = now - 3600;
+        let recent_start = recent_end - 600;
+        db.exec_batch_for_test(&format!(
+            "INSERT INTO room(id,platform,room_key,canonical_url,host_name,title,created_at,updated_at)
+             VALUES ('r','bilibili','1','https://example.org/1','h','t',1,1);
+             INSERT INTO record_session(id,room_id,started_at,ended_at,status,file_size,group_id,clip_index,post_mode,post_state,post_error)
+             VALUES
+               ('g0','r',{old_start},{old_end},'finished',100,'g',0,'convert','failed','old clip'),
+               ('g1','r',{recent_start},{recent_end},'finished',100,'g',1,'convert','failed','new clip');
+             INSERT INTO task_history(id,kind,title,state,percent,stage,message,session_id,room_id,started_at,finished_at)
+             VALUES
+               ('auto:g0:0','post','转封装','failed',40,'post','old clip','g0','r',{old_start},{old_end}),
+               ('auto:g1:1','post','转封装','failed',40,'post','new clip','g1','r',{recent_start},{recent_end});"
+        ))
+        .unwrap();
+        let snapshot = |limit| {
+            build(
+                &db,
+                &recorder,
+                &jobs,
+                &Default::default(),
+                Some("ffmpeg"),
+                limit,
+            )
+            .unwrap()
+        };
+        let in_page = snapshot(100);
+        let task_incident = in_page
+            .incidents
+            .iter()
+            .find(|incident| incident.code == "task_failed")
+            .expect("同场近期失败必须生成待处理事项");
+        assert_eq!(
+            task_incident.task_id.as_deref(),
+            Some("auto:g1:1"),
+            "应先按 24 小时窗口筛选再挑场次代表，旧片段不得遮住新失败"
+        );
+        assert_eq!(in_page.summary.failed, 1);
+
+        // 分页外场次与页内使用同一规则。
+        db.exec_batch_for_test(&format!(
+            "INSERT INTO record_session(id,room_id,started_at,ended_at,status,file_size,post_mode,post_state)
+             VALUES ('new1','r',{0},{1},'finished',10,'convert','done');",
+            now - 30,
+            now - 10
+        ))
+        .unwrap();
+        let out_of_page = snapshot(1);
+        assert_eq!(out_of_page.history.len(), 1);
+        assert!(out_of_page
+            .attention_runs
+            .iter()
+            .any(|run| run.id == "session:g"));
+        let attention_incident = out_of_page
+            .incidents
+            .iter()
+            .find(|incident| incident.code == "task_failed")
+            .expect("分页外近期失败也必须生成待处理事项");
+        assert_eq!(attention_incident.task_id.as_deref(), Some("auto:g1:1"));
+
+        // 重试成功后旧失败被取代，不再保留近期失败待办。
+        db.exec_batch_for_test(&format!(
+            "UPDATE record_session SET post_state='done', post_error=NULL WHERE id='g1';
+             INSERT INTO task_history(id,kind,title,state,percent,stage,session_id,room_id,started_at,finished_at)
+             VALUES ('manual:g1:retry','post','转封装','done',100,'done','g1','r',{0},{1});",
+            now - 200,
+            now - 100
+        ))
+        .unwrap();
+        let retried = snapshot(100);
+        assert!(retried
+            .incidents
+            .iter()
+            .all(|incident| incident.task_id.as_deref() != Some("auto:g1:1")));
+        assert_eq!(retried.summary.failed, 0);
+
+        // 两段都过期时不再进入待处理；仅中断（app_exit）也不产生失败事项。
+        let root2 = tempfile::tempdir().unwrap();
+        let db2 = std::sync::Arc::new(Db::open(Path::new(":memory:")).unwrap());
+        let jobs2 = Jobs::new();
+        jobs2.attach_db(db2.clone());
+        let recorder2 = Recorder::new(db2.clone(), root2.path().to_owned(), None);
+        let old_a = now - 27 * 3600;
+        let old_b = now - 26 * 3600;
+        db2.exec_batch_for_test(&format!(
+            "INSERT INTO room(id,platform,room_key,canonical_url,host_name,title,created_at,updated_at)
+             VALUES ('r2','bilibili','2','https://example.org/2','h','t',1,1);
+             INSERT INTO record_session(id,room_id,started_at,ended_at,status,file_size,group_id,clip_index,post_mode,post_state,post_error)
+             VALUES
+               ('og0','r2',{a0},{a1},'finished',100,'og',0,'convert','failed','old a'),
+               ('og1','r2',{b0},{b1},'finished',100,'og',1,'convert','failed','old b');
+             INSERT INTO task_history(id,kind,title,state,percent,stage,message,session_id,room_id,started_at,finished_at)
+             VALUES
+               ('auto:og0:0','post','转封装','failed',40,'post','old a','og0','r2',{a0},{a1}),
+               ('auto:og1:1','post','转封装','failed',40,'post','old b','og1','r2',{b0},{b1});",
+            a0 = old_a - 60,
+            a1 = old_a,
+            b0 = old_b - 60,
+            b1 = old_b,
+        ))
+        .unwrap();
+        let expired = build(
+            &db2,
+            &recorder2,
+            &jobs2,
+            &Default::default(),
+            Some("ffmpeg"),
+            100,
+        )
+        .unwrap();
+        assert!(expired
+            .incidents
+            .iter()
+            .all(|incident| incident.code != "task_failed"));
+        assert_eq!(expired.summary.failed, 0);
+
+        db2.exec_batch_for_test(&format!(
+            "INSERT INTO record_session(id,room_id,started_at,ended_at,status,reason,file_size,post_mode,post_state)
+             VALUES ('s-int','r2',{0},{1},'aborted','app_exit',10,'source','done');",
+            now - 200,
+            now - 100
+        ))
+        .unwrap();
+        let interrupted = build(
+            &db2,
+            &recorder2,
+            &jobs2,
+            &Default::default(),
+            Some("ffmpeg"),
+            100,
+        )
+        .unwrap();
+        assert!(interrupted
+            .incidents
+            .iter()
+            .all(|incident| incident.id != "record:s-int" && incident.code != "task_failed"));
     }
 
     #[test]
@@ -3070,6 +5893,32 @@ mod tests {
         assert_eq!(run.state, "done");
         assert_eq!(run.tasks.len(), 1);
         assert_eq!(run.tasks[0].id, "manual:sess:retry");
+    }
+
+    #[test]
+    fn custom_manual_retry_keeps_post_kind_and_deduplicates_legacy_remux_attempts() {
+        let mut legacy = task("manual:session-1:retry", "remux", "failed", None);
+        legacy.started_at = 100;
+        legacy.finished_at = Some(150);
+        let mut custom = task("manual:session-1:retry:uuid", "post", "failed", None);
+        custom.detail = Some("custom".into());
+        custom.started_at = 200;
+        custom.finished_at = Some(210);
+        let mut draft = draft(vec![legacy, custom]);
+        draft.session = Some(recorded_session("failed"));
+        let run = finish_run(draft, 300);
+        assert_eq!(run.state, "failed");
+        assert_eq!(
+            run.tasks.len(),
+            1,
+            "旧 remux 与新 post 同一重试类别只保留最新"
+        );
+        assert_eq!(run.tasks[0].kind, "post");
+        assert_eq!(run.tasks[0].detail.as_deref(), Some("custom"));
+        assert_eq!(
+            incident_task(&run).and_then(|task| task.detail.as_deref()),
+            Some("custom")
+        );
     }
 
     #[test]
@@ -3189,6 +6038,677 @@ mod tests {
     }
 
     #[test]
+    fn post_retry_eligibility_uses_exact_session_and_does_not_mask_another_clip() {
+        let mut empty = recorded_session("failed");
+        empty.id = "s1".into();
+        empty.group_id = Some("g".into());
+        empty.clip_index = 0;
+        empty.reason = Some("empty".into());
+        empty.file_size = 0;
+        let mut valid = recorded_session("failed");
+        valid.id = "s2".into();
+        valid.group_id = Some("g".into());
+        valid.clip_index = 1;
+        valid.post_state = "failed".into();
+        valid.file_size = 1024;
+        valid.source_path = Some(test_media_path("s2.flv"));
+
+        let mut empty_task = task("auto:s1:0", "post", "failed", Some(1));
+        empty_task.session_id = Some("s1".into());
+        empty_task.finished_at = Some(210);
+        let mut valid_task = task("auto:s2:0", "post", "failed", Some(2));
+        valid_task.session_id = Some("s2".into());
+        valid_task.finished_at = Some(220);
+        let mut lost_task = task("auto:ghost:0", "post", "failed", Some(3));
+        lost_task.session_id = Some("ghost".into());
+        lost_task.finished_at = Some(230);
+        let mut merge_task = task("merge:g", "merge", "failed", None);
+        merge_task.session_id = Some("s2".into());
+        let mut burn_task = task("manual:burn:s2", "burn", "failed", Some(4));
+        burn_task.session_id = Some("s2".into());
+
+        let mut draft = RunDraft::new("session:g".into());
+        draft.started_at = 100;
+        draft.ended_at = Some(220);
+        draft.session = Some(valid.clone());
+        draft.sessions = vec![empty.clone(), valid.clone()];
+        draft.tasks = vec![
+            empty_task.clone(),
+            valid_task.clone(),
+            lost_task,
+            merge_task,
+            burn_task,
+        ];
+        let run = finish_run(draft, 500);
+        let by_id = |id: &str| run.tasks.iter().find(|item| item.id == id).unwrap();
+        assert_eq!(by_id("auto:s1:0").post_retry_eligible, Some(false));
+        assert_eq!(by_id("auto:s2:0").post_retry_eligible, Some(true));
+        assert_eq!(by_id("auto:ghost:0").post_retry_eligible, Some(false));
+        assert_eq!(by_id("merge:g").post_retry_eligible, None);
+        assert_eq!(by_id("manual:burn:s2").post_retry_eligible, None);
+
+        // 源封装已被移入回收站时不能把必败重试当成可恢复。
+        let mut deleted_source = valid.clone();
+        deleted_source.source_deleted = true;
+        let mut deleted_task = valid_task.clone();
+        deleted_task.id = "auto:s2:deleted".into();
+        let mut deleted_draft = RunDraft::new("session:g-deleted".into());
+        deleted_draft.session = Some(deleted_source.clone());
+        deleted_draft.sessions = vec![deleted_source];
+        deleted_draft.tasks = vec![deleted_task];
+        let deleted_run = finish_run(deleted_draft, 500);
+        assert_eq!(deleted_run.tasks[0].post_retry_eligible, Some(false));
+
+        let incidents = build_incidents(
+            &[run],
+            &[empty.clone(), valid.clone()],
+            &HashMap::new(),
+            &Default::default(),
+            &[],
+            Some("/opt/ffmpeg"),
+            Path::new("/tmp"),
+            500,
+        );
+        let task_incidents: Vec<_> = incidents
+            .iter()
+            .filter(|incident| incident.code == "task_failed")
+            .collect();
+        assert_eq!(task_incidents.len(), 1);
+        assert_eq!(
+            task_incidents[0].task_id.as_deref(),
+            Some("auto:s2:0"),
+            "空片段/失联任务不能遮挡同组可恢复的失败任务"
+        );
+        assert_eq!(task_incidents[0].action, "retry_post");
+
+        // 只有空片段失败时仍报告事项，但不给必败的 retry_post 动作。
+        let mut empty_only = empty.clone();
+        empty_only.group_id = None;
+        let mut empty_only_task = empty_task;
+        empty_only_task.session_id = Some(empty_only.id.clone());
+        let mut draft = RunDraft::new(format!("session:{}", empty_only.id));
+        draft.started_at = 100;
+        draft.ended_at = Some(210);
+        draft.session = Some(empty_only.clone());
+        draft.sessions = vec![empty_only.clone()];
+        draft.tasks = vec![empty_only_task];
+        let run = finish_run(draft, 500);
+        assert_eq!(run.tasks[0].post_retry_eligible, Some(false));
+        let incidents = build_incidents(
+            &[run],
+            &[empty_only],
+            &HashMap::new(),
+            &Default::default(),
+            &[],
+            Some("/opt/ffmpeg"),
+            Path::new("/tmp"),
+            500,
+        );
+        let incident = incidents
+            .iter()
+            .find(|incident| incident.code == "task_failed")
+            .expect("空片段失败仍应保留任务事项");
+        assert_eq!(incident.action, "open_task");
+    }
+
+    #[test]
+    fn merge_failure_is_not_routed_to_post_retry_and_optional_field_is_omitted() {
+        let mut merge = task("merge:g", "merge", "failed", None);
+        merge.session_id = Some("s2".into());
+        merge.finished_at = Some(220);
+        let mut draft = RunDraft::new("task:merge:g".into());
+        draft.started_at = 100;
+        draft.ended_at = Some(200);
+        draft.tasks = vec![merge];
+        let run = finish_run(draft, 500);
+        let merge_task = &run.tasks[0];
+        assert_eq!(merge_task.post_retry_eligible, None);
+        let value = serde_json::to_value(merge_task).unwrap();
+        assert!(
+            value.get("postRetryEligible").is_none(),
+            "非 post/remux 任务不序列化可选可重试字段"
+        );
+        let incidents = build_incidents(
+            &[run],
+            &[],
+            &HashMap::new(),
+            &Default::default(),
+            &[],
+            Some("/opt/ffmpeg"),
+            Path::new("/tmp"),
+            500,
+        );
+        let incident = incidents
+            .iter()
+            .find(|incident| incident.code == "task_failed")
+            .expect("合并失败异常可见");
+        assert_eq!(incident.action, "open_task");
+
+        let mut post = task("auto:s2:0", "post", "failed", Some(1));
+        post.post_retry_eligible = Some(false);
+        let value = serde_json::to_value(&post).unwrap();
+        assert_eq!(
+            value.get("postRetryEligible"),
+            Some(&serde_json::json!(false))
+        );
+    }
+
+    #[test]
+    fn pending_post_output_receipt_keeps_recovery_eligible_without_disk_probe() {
+        let root = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(Db::open(Path::new(":memory:")).unwrap());
+        let jobs = Jobs::new();
+        jobs.attach_db(db.clone());
+        let recorder = Recorder::new(db.clone(), root.path().to_owned(), None);
+        let now = crate::db::now_ts();
+        db.exec_batch_for_test(&format!(
+            "INSERT INTO room(id,platform,room_key,canonical_url,host_name,title,created_at,updated_at)
+             VALUES ('r','bilibili','1','https://example.org/1','h','t',1,1);
+             INSERT INTO record_session(id,room_id,started_at,ended_at,status,reason,file_path,file_size,duration_ms,source_path,post_mode,post_state)
+             VALUES
+               ('s-pending','r',{0},{1},'finished','stopped','{6}',0,1000,'{6}','convert','failed'),
+               ('s-no','r',{2},{3},'finished','stopped','{7}',0,1000,'{7}','convert','failed');
+             INSERT INTO task_history(id,kind,title,state,percent,stage,message,session_id,room_id,started_at,finished_at)
+             VALUES
+               ('auto:s-pending:0','post','转封装','failed',40,'post','boom','s-pending','r',{4},{1}),
+               ('auto:s-no:0','post','转封装','failed',40,'post','boom','s-no','r',{5},{3});
+             INSERT INTO post_output_receipt(session_id,receipt) VALUES ('s-pending','{}');",
+            now - 300,
+            now - 200,
+            now - 100,
+            now - 50,
+            now - 250,
+            now - 80,
+            root.path().join("pending.flv").to_string_lossy().replace('\'', "''"),
+            root.path().join("no.flv").to_string_lossy().replace('\'', "''"),
+        ))
+        .unwrap();
+        let center = build(
+            &db,
+            &recorder,
+            &jobs,
+            &Default::default(),
+            Some("ffmpeg"),
+            100,
+        )
+        .unwrap();
+        let pending_run = center
+            .history
+            .iter()
+            .chain(&center.attention_runs)
+            .find(|run| run.id == "session:s-pending")
+            .expect("待登记场次可见");
+        let pending_task = pending_run
+            .tasks
+            .iter()
+            .find(|task| task.id == "auto:s-pending:0")
+            .unwrap();
+        assert_eq!(
+            pending_task.post_retry_eligible,
+            Some(true),
+            "已登记待发布回执应保留恢复入口，源文件不在盘上也不在轮询时 stat"
+        );
+        let no_run = center
+            .history
+            .iter()
+            .chain(&center.attention_runs)
+            .find(|run| run.id == "session:s-no")
+            .expect("无回执场次可见");
+        let no_task = no_run
+            .tasks
+            .iter()
+            .find(|task| task.id == "auto:s-no:0")
+            .unwrap();
+        assert_eq!(no_task.post_retry_eligible, Some(false));
+        let pending_incident = center
+            .incidents
+            .iter()
+            .find(|incident| incident.task_id.as_deref() == Some("auto:s-pending:0"))
+            .unwrap();
+        assert_eq!(pending_incident.action, "retry_post");
+        let no_incident = center
+            .incidents
+            .iter()
+            .find(|incident| incident.task_id.as_deref() == Some("auto:s-no:0"))
+            .unwrap();
+        assert_eq!(no_incident.action, "open_task");
+    }
+
+    #[test]
+    fn empty_and_normal_clip_mixed_failures_keep_retry_on_normal_clip() {
+        let root = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(Db::open(Path::new(":memory:")).unwrap());
+        let jobs = Jobs::new();
+        jobs.attach_db(db.clone());
+        let recorder = Recorder::new(db.clone(), root.path().to_owned(), None);
+        let now = crate::db::now_ts();
+        db.exec_batch_for_test(&format!(
+            "INSERT INTO room(id,platform,room_key,canonical_url,host_name,title,created_at,updated_at)
+             VALUES ('r','bilibili','1','https://example.org/1','h','t',1,1);
+             INSERT INTO record_session(id,room_id,started_at,ended_at,status,reason,file_path,file_size,duration_ms,source_path,post_mode,post_state,group_id,clip_index,error)
+             VALUES
+               ('s-empty','r',{0},{1},'failed','empty','{6}',0,1000,'{6}','convert','failed','h',0,'空录制'),
+               ('s-normal','r',{2},{3},'finished','stopped','{7}',1024,1000,'{7}','convert','failed','h',1,NULL);
+             INSERT INTO task_history(id,kind,title,state,percent,stage,message,session_id,room_id,started_at,finished_at)
+             VALUES
+               ('auto:s-empty:0','post','转封装','failed',40,'post','空段失败','s-empty','r',{4},{1}),
+               ('auto:s-normal:0','post','转封装','failed',40,'post','磁盘满','s-normal','r',{5},{3});",
+            now - 300,
+            now - 200,
+            now - 150,
+            now - 50,
+            now - 250,
+            now - 100,
+            root.path().join("s-empty.flv").to_string_lossy().replace('\'', "''"),
+            root.path().join("s-normal.flv").to_string_lossy().replace('\'', "''"),
+        ))
+        .unwrap();
+        let center = build(
+            &db,
+            &recorder,
+            &jobs,
+            &Default::default(),
+            Some("ffmpeg"),
+            100,
+        )
+        .unwrap();
+        let run = center
+            .history
+            .iter()
+            .chain(&center.attention_runs)
+            .find(|run| run.id == "session:h")
+            .expect("多片段混合失败场次可见");
+        assert!(
+            run.bytes > 0,
+            "组代表字节数来自正常段，不能据此给空片段重试"
+        );
+        let empty = run
+            .tasks
+            .iter()
+            .find(|task| task.id == "auto:s-empty:0")
+            .unwrap();
+        let normal = run
+            .tasks
+            .iter()
+            .find(|task| task.id == "auto:s-normal:0")
+            .unwrap();
+        assert_eq!(empty.post_retry_eligible, Some(false));
+        assert_eq!(normal.post_retry_eligible, Some(true));
+        let retry_incident = center
+            .incidents
+            .iter()
+            .find(|incident| incident.action == "retry_post")
+            .expect("正常片段应保留可重试入口");
+        assert_eq!(retry_incident.task_id.as_deref(), Some("auto:s-normal:0"));
+        assert!(center
+            .incidents
+            .iter()
+            .any(|incident| incident.id == "record:s-empty"));
+        assert_eq!(
+            center.summary.failed, 1,
+            "同场多个事项仍按场次计一次近 24h 失败"
+        );
+    }
+
+    #[test]
+    fn record_failed_selects_latest_recent_member_and_filters_real_failures() {
+        let now = 1_000_000;
+        let cutoff = now - DAY_SECS;
+        let mut old = recorded_session("done");
+        old.id = "g-old".into();
+        old.group_id = Some("g".into());
+        old.clip_index = 1;
+        old.status = "failed".into();
+        old.reason = Some("error".into());
+        old.file_size = 100;
+        old.started_at = now - 31 * 3600;
+        old.ended_at = Some(now - 26 * 3600);
+        old.error = Some("旧片段失败".into());
+        let mut recent = recorded_session("done");
+        recent.id = "g-recent".into();
+        recent.group_id = Some("g".into());
+        recent.clip_index = 0;
+        recent.status = "failed".into();
+        recent.reason = Some("error".into());
+        recent.file_size = 100;
+        recent.started_at = now - 46 * 3600;
+        recent.ended_at = Some(now - 3 * 3600);
+        recent.error = Some("近期片段失败".into());
+
+        // 旧失败成员排在前面（开始时间更晚），仍必须按结束时间选中近期成员。
+        let incidents = build_incidents(
+            &[],
+            &[old.clone(), recent.clone()],
+            &HashMap::new(),
+            &Default::default(),
+            &[],
+            Some("/opt/ffmpeg"),
+            Path::new("/tmp"),
+            now,
+        );
+        let records: Vec<_> = incidents
+            .iter()
+            .filter(|incident| incident.code == "record_failed")
+            .collect();
+        assert_eq!(records.len(), 1, "同组录制失败只保留一条");
+        assert_eq!(records[0].id, "record:g-recent");
+        assert_eq!(records[0].at, now - 3 * 3600);
+
+        // 同组再加一条更晚失败的成员，仍按组去重并选中最新结束时间。
+        let mut latest = recent.clone();
+        latest.id = "g-latest".into();
+        latest.started_at = now - 35 * 3600;
+        latest.ended_at = Some(now - 3600);
+        latest.error = Some("最新片段失败".into());
+        let incidents = build_incidents(
+            &[],
+            &[old, recent, latest],
+            &HashMap::new(),
+            &Default::default(),
+            &[],
+            Some("/opt/ffmpeg"),
+            Path::new("/tmp"),
+            now,
+        );
+        let records: Vec<_> = incidents
+            .iter()
+            .filter(|incident| incident.code == "record_failed")
+            .collect();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].id, "record:g-latest");
+        assert_eq!(records[0].at, now - 3600);
+
+        // 边界：结束时间恰好等于 cutoff 纳入，早 1 秒排除；app_exit 中断、
+        // 已吸收行与正常 0 字节段都不是失败录制。
+        let mut edge_in = recorded_session("done");
+        edge_in.id = "edge-in".into();
+        edge_in.status = "failed".into();
+        edge_in.reason = Some("error".into());
+        edge_in.started_at = cutoff - 60;
+        edge_in.ended_at = Some(cutoff);
+        let mut edge_out = edge_in.clone();
+        edge_out.id = "edge-out".into();
+        edge_out.started_at = cutoff - 61;
+        edge_out.ended_at = Some(cutoff - 1);
+        let mut aborted = edge_in.clone();
+        aborted.id = "aborted-disk".into();
+        aborted.status = "aborted".into();
+        aborted.reason = Some("disk_lost".into());
+        aborted.started_at = now - 1000;
+        aborted.ended_at = Some(now - 500);
+        let mut app_exit = edge_in.clone();
+        app_exit.id = "aborted-exit".into();
+        app_exit.status = "aborted".into();
+        app_exit.reason = Some("app_exit".into());
+        app_exit.started_at = now - 1000;
+        app_exit.ended_at = Some(now - 400);
+        let mut absorbed = edge_in.clone();
+        absorbed.id = "absorbed".into();
+        absorbed.status = "absorbed".into();
+        absorbed.reason = Some("error".into());
+        absorbed.started_at = now - 900;
+        absorbed.ended_at = Some(now - 300);
+        let mut normal_empty = edge_in.clone();
+        normal_empty.id = "normal-empty".into();
+        normal_empty.status = "finished".into();
+        normal_empty.reason = Some("empty".into());
+        normal_empty.file_size = 0;
+        normal_empty.started_at = now - 800;
+        normal_empty.ended_at = Some(now - 200);
+        let incidents = build_incidents(
+            &[],
+            &[edge_in, edge_out, aborted, app_exit, absorbed, normal_empty],
+            &HashMap::new(),
+            &Default::default(),
+            &[],
+            Some("/opt/ffmpeg"),
+            Path::new("/tmp"),
+            now,
+        );
+        let ids: HashSet<&str> = incidents
+            .iter()
+            .filter(|incident| incident.code == "record_failed")
+            .map(|incident| incident.id.as_str())
+            .collect();
+        assert!(ids.contains("record:edge-in"), "边界时刻应纳入");
+        assert!(ids.contains("record:aborted-disk"));
+        assert!(!ids.contains("record:edge-out"));
+        assert!(!ids.contains("record:aborted-exit"));
+        assert!(!ids.contains("record:absorbed"));
+        assert!(!ids.contains("record:normal-empty"));
+    }
+
+    #[test]
+    fn record_failed_dedupes_same_session_task_fault_but_keeps_other_clip_failure() {
+        let now = 1_000_000;
+        let mut s1 = recorded_session("done");
+        s1.id = "s1".into();
+        s1.group_id = Some("g".into());
+        s1.clip_index = 0;
+        s1.status = "failed".into();
+        s1.reason = Some("error".into());
+        s1.file_size = 100;
+        s1.started_at = now - 300;
+        s1.ended_at = Some(now - 100);
+        s1.error = Some("录制失败".into());
+        let mut s2 = s1.clone();
+        s2.id = "s2".into();
+        s2.clip_index = 1;
+        s2.started_at = now - 280;
+        s2.ended_at = Some(now - 50);
+        s2.error = Some("另一片段录制失败".into());
+
+        for (kind, task_id) in [
+            ("post", "auto:s1:0"),
+            ("finalize", "finalize:s1"),
+            ("burn", "burn:s1"),
+        ] {
+            let mut s1 = s1.clone();
+            if kind == "post" {
+                // 保留失败的 post 任务记录；其余类型不让 session 的 post_state 参与合成失败任务。
+                s1.post_state = "failed".into();
+            }
+            let mut broken = task(task_id, kind, "failed", Some(1));
+            broken.session_id = Some("s1".into());
+            broken.finished_at = Some(now - 90);
+            let mut draft = RunDraft::new("session:g".into());
+            draft.started_at = now - 300;
+            draft.ended_at = Some(now - 50);
+            draft.session = Some(s2.clone());
+            draft.sessions = vec![s1.clone(), s2.clone()];
+            if kind == "finalize" {
+                draft.finalize_tasks.push(broken);
+            } else {
+                draft.tasks.push(broken);
+            }
+            let run = finish_run(draft, now);
+            let incidents = build_incidents(
+                &[run],
+                &[s1, s2.clone()],
+                &HashMap::new(),
+                &Default::default(),
+                &[],
+                Some("/opt/ffmpeg"),
+                Path::new("/tmp"),
+                now,
+            );
+            let task_incidents: Vec<_> = incidents
+                .iter()
+                .filter(|incident| incident.code == "task_failed")
+                .collect();
+            assert_eq!(task_incidents.len(), 1, "{kind}");
+            assert_eq!(task_incidents[0].task_id.as_deref(), Some(task_id));
+            let record_ids: Vec<_> = incidents
+                .iter()
+                .filter(|incident| incident.code == "record_failed")
+                .map(|incident| incident.id.as_str())
+                .collect();
+            assert_eq!(
+                record_ids,
+                vec!["record:s2"],
+                "{kind}: 同场同 session 的任务失败去重，另一片段录制失败独立保留"
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_finalize_record_post_and_burn_failures_stay_independent() {
+        let now = 1_000_000;
+        let mut s1 = recorded_session("failed");
+        s1.id = "s1".into();
+        s1.group_id = Some("g".into());
+        s1.clip_index = 0;
+        s1.status = "failed".into();
+        s1.reason = Some("error".into());
+        s1.file_size = 1024;
+        s1.started_at = now - 500;
+        s1.ended_at = Some(now - 400);
+        s1.error = Some("录制失败".into());
+        let mut s2 = recorded_session("done");
+        s2.id = "s2".into();
+        s2.group_id = Some("g".into());
+        s2.clip_index = 1;
+        s2.file_size = 2048;
+        s2.started_at = now - 480;
+        s2.ended_at = Some(now - 300);
+        s2.burn_state = "failed".into();
+        s2.burn_error = Some("烧录失败".into());
+        let mut s3 = s2.clone();
+        s3.id = "s3".into();
+        s3.clip_index = 2;
+        s3.status = "failed".into();
+        s3.reason = Some("error".into());
+        s3.burn_state = "none".into();
+        s3.burn_error = None;
+        s3.error = Some("另一片段录制失败".into());
+        s3.ended_at = Some(now - 200);
+
+        let mut finalize = task("finalize:s1", "finalize", "failed", None);
+        finalize.session_id = Some("s1".into());
+        finalize.finished_at = Some(now - 390);
+        let mut post = task("auto:s1:0", "post", "failed", Some(1));
+        post.session_id = Some("s1".into());
+        post.finished_at = Some(now - 380);
+        let mut burn = task("burn:s2", "burn", "failed", Some(2));
+        burn.session_id = Some("s2".into());
+        burn.finished_at = Some(now - 370);
+
+        let mut draft = RunDraft::new("session:g".into());
+        draft.started_at = now - 500;
+        draft.ended_at = Some(now - 200);
+        draft.session = Some(s2.clone());
+        draft.sessions = vec![s1.clone(), s2.clone(), s3.clone()];
+        draft.finalize_tasks.push(finalize);
+        draft.tasks = vec![post, burn];
+        let run = finish_run(draft, now);
+        let post_task = run.tasks.iter().find(|item| item.kind == "post").unwrap();
+        let burn_task = run.tasks.iter().find(|item| item.kind == "burn").unwrap();
+        let finalize_task = run
+            .tasks
+            .iter()
+            .find(|item| item.kind == "finalize")
+            .unwrap();
+        assert_eq!(post_task.post_retry_eligible, Some(true));
+        assert_eq!(burn_task.post_retry_eligible, None);
+        assert_eq!(finalize_task.post_retry_eligible, None);
+
+        let incidents = build_incidents(
+            &[run],
+            &[s1, s2, s3],
+            &HashMap::new(),
+            &Default::default(),
+            &[],
+            Some("/opt/ffmpeg"),
+            Path::new("/tmp"),
+            now,
+        );
+        let task_ids: Vec<_> = incidents
+            .iter()
+            .filter(|incident| incident.code == "task_failed")
+            .map(|incident| incident.task_id.as_deref())
+            .collect();
+        assert_eq!(task_ids, vec![Some("auto:s1:0")]);
+        let record_ids: Vec<_> = incidents
+            .iter()
+            .filter(|incident| incident.code == "record_failed")
+            .map(|incident| incident.id.as_str())
+            .collect();
+        assert_eq!(
+            record_ids,
+            vec!["record:s3"],
+            "s1 的同场任务/录制失败去重，s3 的独立录制失败仍保留"
+        );
+    }
+
+    #[test]
+    fn record_failed_out_of_page_matches_summary_and_recovers() {
+        let root = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(Db::open(Path::new(":memory:")).unwrap());
+        let jobs = Jobs::new();
+        jobs.attach_db(db.clone());
+        let recorder = Recorder::new(db.clone(), root.path().to_owned(), None);
+        let now = crate::db::now_ts();
+        db.exec_batch_for_test(&format!(
+            "INSERT INTO room(id,platform,room_key,canonical_url,host_name,title,created_at,updated_at)
+             VALUES ('r','bilibili','1','https://example.org/1','h','t',1,1);
+             INSERT INTO record_session(id,room_id,started_at,ended_at,status,reason,file_size,group_id,clip_index,post_mode,post_state,error)
+             VALUES
+               ('g-old','r',{0},{1},'failed','error',100,'g',1,'source','done','旧片段'),
+               ('g-recent','r',{2},{3},'failed','error',100,'g',0,'source','done','近期片段'),
+               ('new1','r',{4},{5},'finished','stopped',100,NULL,0,'source','done',NULL);",
+            now - 31 * 3600,
+            now - 26 * 3600,
+            now - 46 * 3600,
+            now - 3 * 3600,
+            now - 20,
+            now - 10,
+        ))
+        .unwrap();
+        let snapshot = |limit| {
+            build(
+                &db,
+                &recorder,
+                &jobs,
+                &Default::default(),
+                Some("ffmpeg"),
+                limit,
+            )
+            .unwrap()
+        };
+        let center = snapshot(1);
+        assert_eq!(center.history[0].id, "session:new1");
+        assert!(center
+            .attention_runs
+            .iter()
+            .any(|run| run.id == "session:g"));
+        assert_eq!(center.summary.failed, 1);
+        let records: Vec<_> = center
+            .incidents
+            .iter()
+            .filter(|incident| incident.code == "record_failed")
+            .collect();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].id, "record:g-recent");
+        assert_eq!(records[0].at, now - 3 * 3600);
+
+        // 失败状态恢复后，分页外场次与汇总一致消失。
+        db.exec_batch_for_test(
+            "UPDATE record_session SET status='finished', reason='stopped', error=NULL WHERE group_id='g';",
+        )
+        .unwrap();
+        let recovered = snapshot(1);
+        assert_eq!(recovered.summary.failed, 0);
+        assert!(recovered
+            .incidents
+            .iter()
+            .all(|incident| incident.code != "record_failed"));
+        assert!(recovered
+            .attention_runs
+            .iter()
+            .all(|run| run.id != "session:g"));
+    }
+
+    #[test]
     fn group_history_uses_latest_activity_and_all_interleaved_clips() {
         let root = tempfile::tempdir().unwrap();
         let db = std::sync::Arc::new(Db::open(Path::new(":memory:")).unwrap());
@@ -3222,6 +6742,8 @@ mod tests {
             let run = &center.history[0];
             assert_eq!(run.id, "session:g");
             assert_eq!(run.bytes, 30);
+            assert_eq!(run.capture_ended_at, Some(221));
+            assert!(run.ended_at > run.capture_ended_at);
             assert_eq!(run.state, "failed");
             let burned = run.tasks.iter().find(|t| t.id == "burn-b").unwrap();
             assert_eq!(burned.session_id.as_deref(), Some("b"));
@@ -3488,6 +7010,7 @@ mod tests {
         assert_eq!(run.stages[1].state, "failed");
         assert!(run.finalize_retry_ready);
         assert_eq!(run.ended_at, Some(250));
+        assert_eq!(run.capture_ended_at, Some(250));
         assert_eq!(run.duration_ms, 150_000);
         let pending = run
             .tasks
@@ -3572,6 +7095,7 @@ mod tests {
         assert_eq!(run.stages[0].state, "active");
         assert_eq!(run.duration_ms, 30_000, "旧段不能复用新段的实时进度或叠加");
         assert_eq!(run.ended_at, None);
+        assert_eq!(run.capture_ended_at, None);
         assert_eq!(run.quality.as_deref(), Some("超清"));
         assert!(run
             .tasks
@@ -3708,6 +7232,8 @@ mod tests {
             .find(|run| run.id == "session:merged")
             .expect("合并成片应有自己的 Run");
         assert_eq!(merged.started_at, 30);
+        assert_eq!(merged.ended_at, Some(40));
+        assert_eq!(merged.capture_ended_at, None);
         assert_eq!(merged.stages[0].key, "merging");
         assert_eq!(merged.duration_ms, 5000);
         assert_eq!(merged.bytes, 1234);
@@ -3787,6 +7313,7 @@ mod tests {
             stage: "done".into(),
             started_at: ended_at - 10,
             ended_at: Some(ended_at),
+            capture_ended_at: Some(ended_at),
             failed_recently: false,
             duration_ms: 1_000,
             bytes: 1,
@@ -4119,5 +7646,592 @@ mod tests {
         );
         let sentinel_specs = resolve_run_media_specs(&draft, &[sentinel, real_qn], false, None);
         assert!(!sentinel_specs.specs_mixed);
+    }
+
+    #[test]
+    fn paused_or_disabled_rooms_do_not_contribute_last_checked() {
+        let root = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(Db::open(Path::new(":memory:")).unwrap());
+        let jobs = Jobs::new();
+        jobs.attach_db(db.clone());
+        let recorder = Recorder::new(db.clone(), root.path().to_owned(), None);
+        let now = crate::db::now_ts();
+        db.set_setting(crate::settings::KEY_MONITOR_INTERVAL, "30")
+            .unwrap();
+        let fresh = now - 5;
+        db.exec_batch_for_test(&format!(
+            "INSERT INTO room(id,platform,room_key,canonical_url,host_name,title,is_live,monitor_paused,last_checked_at,created_at,updated_at) VALUES
+             ('p-douyu','douyu','1','https://example.org/d1','h','t',1,1,{fresh},1,1),
+             ('p-huya','huya','1','https://example.org/h1','h','t',1,1,{fresh},1,1);"
+        ))
+        .unwrap();
+        let statuses = monitor_status_map(vec![
+            monitor_status("p-douyu", Some("ok"), Some(fresh), false, false, 10),
+            monitor_status("p-huya", Some("failed"), Some(fresh), true, true, 10),
+        ]);
+        let center = build(&db, &recorder, &jobs, &statuses, Some("ffmpeg"), 100).unwrap();
+        for platform in ["douyu", "huya"] {
+            let health = center
+                .platforms
+                .iter()
+                .find(|item| item.platform == platform)
+                .unwrap();
+            assert_eq!(
+                health.last_checked_at, None,
+                "{platform} 暂停房不得贡献最近检查"
+            );
+            assert_eq!(
+                health.next_check_in_secs, None,
+                "{platform} 暂停房不得贡献倒计时"
+            );
+            assert!(!health.checking && !health.backoff);
+            assert_eq!(health.room_states[0].reason.as_deref(), Some("paused"));
+        }
+        // 关闭检测后同样不显示旧最近检查与旧状态。
+        db.set_setting(crate::settings::KEY_MONITOR_INTERVAL, "0")
+            .unwrap();
+        db.exec_batch_for_test("UPDATE room SET monitor_paused = 0;")
+            .unwrap();
+        let disabled = build(&db, &recorder, &jobs, &statuses, Some("ffmpeg"), 100).unwrap();
+        let douyu = disabled
+            .platforms
+            .iter()
+            .find(|platform| platform.platform == "douyu")
+            .unwrap();
+        assert_eq!(douyu.monitor_enabled, Some(false));
+        assert_eq!(douyu.last_checked_at, None);
+        assert_eq!(douyu.monitor_outcome, None);
+    }
+
+    #[test]
+    fn unknown_live_reason_table_covers_all_reasons_and_precedence() {
+        let cases: &[(bool, Option<bool>, Option<&str>, &str)] = &[
+            (true, Some(true), Some("ok"), "paused"),
+            (true, Some(false), Some("failed"), "paused"),
+            (false, Some(false), Some("failed"), "disabled"),
+            (false, None, Some("failed"), "unavailable"),
+            (false, Some(true), Some("stale"), "stale"),
+            (false, Some(true), Some("throttled"), "throttled"),
+            (false, Some(true), Some("failed"), "failed"),
+            (false, Some(true), Some("retry"), "retry"),
+            (false, Some(true), Some("paused"), "network"),
+            (false, Some(true), Some("unknown"), "unknown"),
+            (false, Some(true), None, "pending"),
+            (false, Some(true), Some("weird"), "unknown"),
+        ];
+        for (paused, enabled, outcome, expected) in cases {
+            assert_eq!(
+                unknown_live_reason(*paused, *enabled, *outcome),
+                *expected,
+                "paused={paused} enabled={enabled:?} outcome={outcome:?}"
+            );
+        }
+        // 检测关闭/设置未知不能沿用旧失败/限流结果。
+        let status = monitor_status("r", Some("failed"), Some(100), true, true, 10);
+        let disabled = MonitorContext {
+            enabled: Some(false),
+            interval_secs: Some(30),
+        };
+        let unavailable = MonitorContext {
+            enabled: None,
+            interval_secs: None,
+        };
+        assert_eq!(
+            effective_monitor_outcome(Some(&status), Some(100), true, disabled, 100),
+            None
+        );
+        assert_eq!(
+            effective_monitor_outcome(Some(&status), Some(100), true, unavailable, 100),
+            None
+        );
+    }
+
+    #[test]
+    fn platform_room_states_map_reasons_routes_recording_and_disabled_states() {
+        use crate::monitor::{CheckRoute, MonitorStats};
+        use std::time::Instant;
+
+        let root = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(Db::open(Path::new(":memory:")).unwrap());
+        let jobs = Jobs::new();
+        jobs.attach_db(db.clone());
+        let recorder = Recorder::new(db.clone(), root.path().to_owned(), None);
+        let now = crate::db::now_ts();
+        db.set_setting(crate::settings::KEY_MONITOR_INTERVAL, "30")
+            .unwrap();
+        let fresh = now - 5;
+        let stale = now - 3600;
+        db.exec_batch_for_test(&format!(
+            "INSERT INTO room(id,platform,room_key,canonical_url,host_name,title,is_live,monitor_paused,last_checked_at,created_at,updated_at) VALUES
+             ('rs-live','bilibili','1','https://example.org/1','h','t',1,0,{fresh},1,1),
+             ('rs-offline','bilibili','2','https://example.org/2','h','t',0,0,{fresh},1,1),
+             ('rs-failed','bilibili','3','https://example.org/3','h','t',1,0,{fresh},1,1),
+             ('rs-stale','bilibili','4','https://example.org/4','h','t',1,0,{stale},1,1),
+             ('rs-paused','bilibili','5','https://example.org/5','h','t',1,1,{fresh},1,1),
+             ('rs-pending','bilibili','6','https://example.org/6','h','t',1,0,NULL,1,1),
+             ('rs-throttled','bilibili','7','https://example.org/7','h','t',1,0,{fresh},1,1),
+             ('rs-retry','bilibili','8','https://example.org/8','h','t',1,0,{fresh},1,1),
+             ('rs-network','bilibili','9','https://example.org/9','h','t',1,0,{fresh},1,1),
+             ('rs-unknown','bilibili','10','https://example.org/10','h','t',1,0,{fresh},1,1),
+             ('rs-no-outcome','bilibili','11','https://example.org/11','h','t',1,0,{fresh},1,1);"
+        ))
+        .unwrap();
+        let statuses = monitor_status_map(vec![
+            monitor_status("rs-live", Some("ok"), Some(fresh), false, false, 25),
+            monitor_status("rs-offline", Some("ok"), Some(fresh), false, false, 25),
+            monitor_status("rs-failed", Some("failed"), Some(fresh), true, true, 20),
+            monitor_status("rs-stale", Some("ok"), Some(stale), false, false, 30),
+            monitor_status("rs-paused", Some("throttled"), Some(fresh), true, true, 3),
+            monitor_status(
+                "rs-throttled",
+                Some("throttled"),
+                Some(fresh),
+                false,
+                true,
+                10,
+            ),
+            monitor_status("rs-retry", Some("retry"), Some(fresh), false, true, 10),
+            monitor_status("rs-network", Some("paused"), Some(fresh), false, true, 10),
+            monitor_status("rs-unknown", Some("unknown"), Some(fresh), false, false, 30),
+            monitor_status("rs-no-outcome", None, Some(fresh), false, false, 15),
+        ]);
+        let stats = MonitorStats::new_at(now - 60);
+        let dispatched = Instant::now();
+        let routes = [
+            ("rs-live", CheckRoute::Batch),
+            ("rs-offline", CheckRoute::Single),
+            ("rs-failed", CheckRoute::Fallback),
+            ("rs-stale", CheckRoute::Snapshot),
+            ("rs-paused", CheckRoute::Batch),
+            ("rs-pending", CheckRoute::Single),
+            ("rs-throttled", CheckRoute::Batch),
+            ("rs-retry", CheckRoute::Single),
+            ("rs-network", CheckRoute::Fallback),
+            ("rs-unknown", CheckRoute::Snapshot),
+            ("rs-no-outcome", CheckRoute::Single),
+        ];
+        for (room_id, route) in routes {
+            stats.dispatch_tracked(
+                "bilibili",
+                room_id,
+                crate::monitor::room_epoch(room_id),
+                dispatched,
+                route,
+            );
+        }
+        let mut center = build(&db, &recorder, &jobs, &statuses, Some("ffmpeg"), 100).unwrap();
+        apply_monitor_stats(&mut center, &stats);
+        let bili = center
+            .platforms
+            .iter()
+            .find(|platform| platform.platform == "bilibili")
+            .unwrap();
+        assert_eq!(bili.rooms, 11);
+        assert_eq!(bili.live, 1);
+        assert_eq!(bili.recording, 0);
+        assert_eq!(bili.room_states.len(), 11);
+        assert_eq!(
+            bili.recording,
+            bili.room_states
+                .iter()
+                .filter(|state| state.recording)
+                .count() as i64
+        );
+        let state = |id: &str| {
+            bili.room_states
+                .iter()
+                .find(|state| state.room_id == id)
+                .unwrap_or_else(|| panic!("missing room state {id}"))
+        };
+        let expected = [
+            ("rs-live", "live", None, "batch", false, false),
+            ("rs-offline", "offline", None, "single", false, false),
+            (
+                "rs-failed",
+                "unknown",
+                Some("failed"),
+                "fallback",
+                true,
+                true,
+            ),
+            (
+                "rs-stale",
+                "unknown",
+                Some("stale"),
+                "snapshot",
+                false,
+                false,
+            ),
+            (
+                "rs-paused",
+                "unknown",
+                Some("paused"),
+                "unknown",
+                false,
+                false,
+            ),
+            (
+                "rs-pending",
+                "unknown",
+                Some("pending"),
+                "single",
+                false,
+                false,
+            ),
+            (
+                "rs-throttled",
+                "unknown",
+                Some("throttled"),
+                "batch",
+                false,
+                true,
+            ),
+            ("rs-retry", "unknown", Some("retry"), "single", false, true),
+            (
+                "rs-network",
+                "unknown",
+                Some("network"),
+                "fallback",
+                false,
+                true,
+            ),
+            (
+                "rs-unknown",
+                "unknown",
+                Some("unknown"),
+                "snapshot",
+                false,
+                false,
+            ),
+            (
+                "rs-no-outcome",
+                "unknown",
+                Some("pending"),
+                "single",
+                false,
+                false,
+            ),
+        ];
+        for (id, live_state, reason, route, checking, backoff) in expected {
+            let item = state(id);
+            assert_eq!(item.live_state, live_state, "{id} live_state");
+            assert_eq!(item.reason.as_deref(), reason, "{id} reason");
+            assert_eq!(item.route, route, "{id} route");
+            assert_eq!(item.checking, checking, "{id} checking");
+            assert_eq!(item.backoff, backoff, "{id} backoff");
+            assert!(!item.recording, "{id} recording independent");
+        }
+        let unconfirmed: Vec<String> = bili
+            .room_states
+            .iter()
+            .filter(|state| state.live_state == "unknown")
+            .map(|state| state.room_id.clone())
+            .collect();
+        assert_eq!(bili.unconfirmed_room_ids, unconfirmed);
+        assert_eq!(bili.monitor_outcome.as_deref(), Some("failed"));
+
+        // 全局关闭检测：除暂停房间外均为 disabled，旧路径/退避/检查中全部作废。
+        db.set_setting(crate::settings::KEY_MONITOR_INTERVAL, "0")
+            .unwrap();
+        let mut disabled = build(&db, &recorder, &jobs, &statuses, Some("ffmpeg"), 100).unwrap();
+        apply_monitor_stats(&mut disabled, &stats);
+        let bili = disabled
+            .platforms
+            .iter()
+            .find(|platform| platform.platform == "bilibili")
+            .unwrap();
+        assert_eq!(bili.monitor_enabled, Some(false));
+        assert_eq!(bili.monitor_outcome, None);
+        assert_eq!(bili.live, 0);
+        assert!(bili
+            .room_states
+            .iter()
+            .all(|state| !state.checking && !state.backoff));
+        for item in &bili.room_states {
+            assert_eq!(item.live_state, "unknown");
+            if item.room_id == "rs-paused" {
+                assert_eq!(item.reason.as_deref(), Some("paused"));
+            } else {
+                assert_eq!(item.reason.as_deref(), Some("disabled"), "{}", item.room_id);
+            }
+            assert_eq!(item.route, "unknown", "{}", item.room_id);
+        }
+
+        // 设置读取失败：不伪装关闭，原因用 unavailable；真实已发生的派发路径仍保留。
+        db.exec_batch_for_test("DROP TABLE app_setting;").unwrap();
+        let mut unavailable = build(&db, &recorder, &jobs, &statuses, Some("ffmpeg"), 100).unwrap();
+        apply_monitor_stats(&mut unavailable, &stats);
+        let bili = unavailable
+            .platforms
+            .iter()
+            .find(|platform| platform.platform == "bilibili")
+            .unwrap();
+        assert_eq!(bili.monitor_enabled, None);
+        assert_eq!(bili.monitor_outcome, None);
+        assert_eq!(bili.live, 0);
+        assert_eq!(
+            bili.last_checked_at, None,
+            "设置不可读时不得继续展示旧检查时间"
+        );
+        assert_eq!(
+            bili.room_states
+                .iter()
+                .find(|state| state.room_id == "rs-live")
+                .unwrap()
+                .reason
+                .as_deref(),
+            Some("unavailable")
+        );
+        assert_eq!(
+            bili.room_states
+                .iter()
+                .find(|state| state.room_id == "rs-live")
+                .unwrap()
+                .route,
+            "unknown",
+            "设置不可读时不得继续展示旧检查路径"
+        );
+        assert_eq!(
+            bili.room_states
+                .iter()
+                .find(|state| state.room_id == "rs-paused")
+                .unwrap()
+                .reason
+                .as_deref(),
+            Some("paused")
+        );
+    }
+
+    fn recording_info_for(room_id: &str, phase: &str) -> omnirec_ipc::RecordingInfo {
+        omnirec_ipc::RecordingInfo {
+            room_id: room_id.into(),
+            session_id: format!("session-{room_id}"),
+            file_path: format!("/tmp/{room_id}.ts"),
+            started_at: 100,
+            quality: "原画".into(),
+            line: "自动".into(),
+            codec: None,
+            source_format: None,
+            video_width: None,
+            video_height: None,
+            target_qn: 10_000,
+            target_quality: "原画".into(),
+            saved_line: None,
+            saved_codec: None,
+            saved_source_format: None,
+            quality_state: None,
+            phase: phase.into(),
+            waiting_reason: None,
+            waiting_since_ms: None,
+            deadline_ms: None,
+            media_duration_ms: None,
+            restore_stage: None,
+            restore_reason: None,
+            restore_attempts: 0,
+            task_elapsed_base_ms: 0,
+            task_id: None,
+        }
+    }
+
+    #[test]
+    fn platform_recording_snapshot_dedupes_and_excludes_non_capture_phases() {
+        let db = std::sync::Arc::new(Db::open(Path::new(":memory:")).unwrap());
+        db.exec_batch_for_test(
+            "INSERT INTO room(id,platform,room_key,canonical_url,host_name,title,created_at,updated_at) VALUES
+             ('rec-a','bilibili','1','https://example.org/1','h','t',1,1),
+             ('rec-b','bilibili','2','https://example.org/2','h','t',1,1),
+             ('rec-c','bilibili','3','https://example.org/3','h','t',1,1),
+             ('rec-d','bilibili','4','https://example.org/4','h','t',1,1),
+             ('rec-e','bilibili','5','https://example.org/5','h','t',1,1),
+             ('rec-f','bilibili','6','https://example.org/6','h','t',1,1);",
+        )
+        .unwrap();
+        let rooms: HashMap<String, RoomRecord> = db
+            .list_rooms()
+            .unwrap()
+            .into_iter()
+            .map(|room| (room.id.clone(), room))
+            .collect();
+        let recordings = vec![
+            recording_info_for("rec-a", "recording"),
+            recording_info_for("rec-a", "recording"), // 同房间重复快照只计一次
+            recording_info_for("rec-b", "waiting_network"),
+            recording_info_for("rec-c", "reconnecting"),
+            recording_info_for("rec-d", "starting"),
+            recording_info_for("rec-e", "finalizing"),
+            recording_info_for("rec-f", "postprocessing"),
+        ];
+        let platforms = build_platforms(
+            &rooms,
+            &[],
+            &recordings,
+            &Default::default(),
+            &[],
+            false,
+            &["bilibili".to_string()],
+            MonitorContext {
+                enabled: Some(true),
+                interval_secs: Some(30),
+            },
+            1_000,
+        );
+        let bili = &platforms[0];
+        assert_eq!(bili.rooms, 6);
+        assert_eq!(
+            bili.recording, 3,
+            "去重且排除启动/收尾/后处理，保留等待/重连"
+        );
+        assert_eq!(bili.live, 0, "录制不能反推已确认直播");
+        assert_eq!(
+            bili.recording,
+            bili.room_states
+                .iter()
+                .filter(|state| state.recording)
+                .count() as i64
+        );
+        for state in &bili.room_states {
+            let expected = matches!(state.room_id.as_str(), "rec-a" | "rec-b" | "rec-c");
+            assert_eq!(state.recording, expected, "{}", state.room_id);
+            assert_eq!(state.live_state, "unknown", "{}", state.room_id);
+            assert_eq!(
+                state.reason.as_deref(),
+                Some("pending"),
+                "{}",
+                state.room_id
+            );
+            assert_eq!(state.route, "unknown", "{}", state.room_id);
+        }
+    }
+
+    #[test]
+    fn large_sample_room_states_stay_consistent_per_platform() {
+        use crate::monitor::{CheckRoute, MonitorStats};
+        use std::time::Instant;
+
+        let root = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(Db::open(Path::new(":memory:")).unwrap());
+        let jobs = Jobs::new();
+        jobs.attach_db(db.clone());
+        let recorder = Recorder::new(db.clone(), root.path().to_owned(), None);
+        let now = crate::db::now_ts();
+        db.set_setting(crate::settings::KEY_MONITOR_INTERVAL, "30")
+            .unwrap();
+        let per_platform = 100usize;
+        let fresh = now - 5;
+        for platform in ["bilibili", "douyu", "douyin", "huya"] {
+            let mut values = Vec::with_capacity(per_platform);
+            for index in 0..per_platform {
+                let id = format!("{platform}-{index:03}");
+                let is_live = if index % 2 == 0 { 1 } else { 0 };
+                let paused = if index % 10 == 9 { 1 } else { 0 };
+                values.push(format!(
+                    "('{id}','{platform}','{index}','https://example.org/{platform}/{index}','h','t',{is_live},{paused},{fresh},1,1)"
+                ));
+            }
+            db.exec_batch_for_test(&format!(
+                "INSERT INTO room(id,platform,room_key,canonical_url,host_name,title,is_live,monitor_paused,last_checked_at,created_at,updated_at) VALUES {};",
+                values.join(",")
+            ))
+            .unwrap();
+        }
+        let mut statuses = HashMap::new();
+        let stats = MonitorStats::new_at(now - 60);
+        let dispatched = Instant::now();
+        let routes = [
+            CheckRoute::Batch,
+            CheckRoute::Single,
+            CheckRoute::Fallback,
+            CheckRoute::Snapshot,
+        ];
+        for platform in ["bilibili", "douyu", "douyin", "huya"] {
+            for index in 0..per_platform {
+                let id = format!("{platform}-{index:03}");
+                let outcome = match index % 5 {
+                    0 => Some("ok"),
+                    1 => Some("failed"),
+                    2 => Some("throttled"),
+                    3 => Some("retry"),
+                    _ => Some("unknown"),
+                };
+                statuses.insert(
+                    id.clone(),
+                    monitor_status(&id, outcome, Some(fresh), index % 7 == 0, index % 5 > 0, 20),
+                );
+                if index % 10 != 9 {
+                    stats.dispatch_tracked(
+                        platform,
+                        &id,
+                        crate::monitor::room_epoch(&id),
+                        dispatched,
+                        routes[(index + platform.len()) % routes.len()],
+                    );
+                }
+            }
+        }
+        let statuses: MonitorStatusMap = std::sync::Arc::new(std::sync::Mutex::new(statuses));
+        let mut center = build(&db, &recorder, &jobs, &statuses, Some("ffmpeg"), 100).unwrap();
+        apply_monitor_stats(&mut center, &stats);
+        assert_eq!(center.platforms.len(), 4);
+        let mut total_rooms = 0i64;
+        let mut total_live = 0i64;
+        for platform in &center.platforms {
+            assert_eq!(platform.rooms, per_platform as i64);
+            assert_eq!(platform.room_states.len(), per_platform);
+            assert_eq!(platform.recording, 0);
+            let live = platform
+                .room_states
+                .iter()
+                .filter(|state| state.live_state == "live")
+                .count() as i64;
+            let offline = platform
+                .room_states
+                .iter()
+                .filter(|state| state.live_state == "offline")
+                .count() as i64;
+            let paused = platform
+                .room_states
+                .iter()
+                .filter(|state| state.reason.as_deref() == Some("paused"))
+                .count() as i64;
+            let unknown_pending = platform
+                .room_states
+                .iter()
+                .filter(|state| {
+                    state.live_state == "unknown" && state.reason.as_deref() != Some("paused")
+                })
+                .count() as i64;
+            assert_eq!(live, platform.live);
+            assert_eq!(
+                live + offline + paused + unknown_pending,
+                per_platform as i64
+            );
+            assert_eq!(paused, 10, "每平台每 10 个房间暂停 1 个");
+            assert!(platform.room_states.iter().all(|state| {
+                state.live_state == "live"
+                    || state.live_state == "offline"
+                    || state.live_state == "unknown"
+            }));
+            let unknown_ids: Vec<String> = platform
+                .room_states
+                .iter()
+                .filter(|state| state.live_state == "unknown")
+                .map(|state| state.room_id.clone())
+                .collect();
+            assert_eq!(platform.unconfirmed_room_ids, unknown_ids);
+            let route_counts: i64 = platform
+                .room_states
+                .iter()
+                .map(|state| match state.route.as_str() {
+                    "batch" | "single" | "fallback" | "snapshot" | "unknown" => 1,
+                    other => panic!("unexpected route {other}"),
+                })
+                .sum();
+            assert_eq!(route_counts, per_platform as i64);
+            total_rooms += platform.rooms;
+            total_live += platform.live;
+        }
+        assert_eq!(center.summary.rooms, total_rooms);
+        assert_eq!(center.summary.live, total_live);
+        assert_eq!(center.summary.recording, 0);
     }
 }

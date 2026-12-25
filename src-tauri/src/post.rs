@@ -105,6 +105,18 @@ fn global_slots() -> &'static Semaphore {
     SLOTS.get_or_init(|| Semaphore::new(2))
 }
 
+/// 任务中心只取消确认过的在途作业。相邻自动片段共用会话，旧作业已经结束
+/// 时不能回退到会话级取消，也不能给尚未入队的片段留下取消标志。
+pub(crate) fn cancel_task(session_id: &str, id: &str) -> usize {
+    let guard = tasks().lock().expect("后处理任务表被污染");
+    if let Some(slot) = guard.get(id).filter(|slot| slot.session_id == session_id) {
+        slot.cancelled.store(true, Ordering::SeqCst);
+        1
+    } else {
+        0
+    }
+}
+
 /// 取消某个会话名下所有后处理（自动收尾与手动转封装都可能各有任务）。
 pub fn cancel_session(session_id: &str) -> usize {
     // 先单独处理会话级标志再锁任务表，避免与 run 的加锁顺序相反造成死锁。
@@ -369,16 +381,7 @@ async fn run_inner(
         && existing_session
             .as_ref()
             .is_some_and(|session| session.post_state == STATE_DONE);
-    let kind = if cfg.mode == settings::POST_MODE_BURN {
-        "burn"
-    } else {
-        task_kind(id)
-    };
-    let detail = if cfg.mode == settings::POST_MODE_BURN {
-        cfg.burn.sanitized().summary()
-    } else {
-        session_id.to_string()
-    };
+    let (kind, detail) = task_identity(id, session_id, cfg, manual);
     // 手动任务可以只补登记已发布的成品。源文件缺失时仍应检查已有回执。
     if !src.is_file()
         && !(manual.is_some()
@@ -471,35 +474,14 @@ async fn run_inner(
     #[cfg(test)]
     test_hooks::wait(id, 0).await;
 
-    let outcome = if ctx.cancelled() || pending_cancel_requested(pending_cancel.as_deref()) {
-        PostOutcome::source_only(src, STATE_CANCELLED, Some("后处理已取消".into()))
-    } else {
-        ctx.emit(2, "preparing", "running", None);
-        #[cfg(test)]
-        test_hooks::wait(id, 1).await;
-        execute_with_recovery(src, cfg, &ctx).await
-    };
-
-    let mut outcome = settle_outcome(outcome, ctx.cancelled());
-    if manual.is_some() && !outcome.published && outcome.path == src {
-        // 派生文件在发布阶段登记。未产出新文件的分支也要在任务完成前写回；
-        // 已完成录像的手动 remux 取消/失败不写回原 post_mode/post_state。
-        if let Some(db) = &ctx.db {
-            let update = sync_manual_session_state(
-                db,
-                session_id,
-                src,
-                &cfg.mode,
-                &outcome,
-                preserve_done_manual_remux,
-            );
-            if let Err(err) = update {
-                tracing::warn!(%err, "同步手动后处理状态失败");
-                outcome =
-                    PostOutcome::source_only(src, STATE_FAILED, Some(err.localized_message()));
-            }
-        }
-    }
+    let outcome = execute_and_sync(
+        src,
+        cfg,
+        &ctx,
+        pending_cancel.as_deref(),
+        preserve_done_manual_remux,
+    )
+    .await;
     if outcome.state == STATE_DONE {
         ctx.emit(100, "done", "done", None);
     } else if outcome.state == STATE_CANCELLED {
@@ -512,6 +494,76 @@ async fn run_inner(
         jobs.finish_external(id, &outcome.state, outcome.error.as_deref());
     }
     outcome
+}
+
+async fn execute_and_sync(
+    src: &Path,
+    cfg: &PostConfig,
+    ctx: &Ctx,
+    pending_cancel: Option<&AtomicBool>,
+    preserve_done_manual_remux: bool,
+) -> PostOutcome {
+    let outcome = if ctx.cancelled() || pending_cancel_requested(pending_cancel) {
+        PostOutcome::source_only(src, STATE_CANCELLED, Some("后处理已取消".into()))
+    } else {
+        ctx.emit(2, "preparing", "running", None);
+        #[cfg(test)]
+        test_hooks::wait(&ctx.id, 1).await;
+        execute_with_recovery(src, cfg, ctx).await
+    };
+
+    let mut outcome = settle_outcome(outcome, ctx.cancelled());
+    if ctx.manual.is_some() && !outcome.published && outcome.path == src {
+        // 派生文件在发布阶段登记。未产出新文件的分支也要在任务完成前写回；
+        // 已完成录像的手动 remux 取消/失败不写回原 post_mode/post_state。
+        if let Some(db) = &ctx.db {
+            let update = sync_manual_session_state(
+                db,
+                &ctx.session_id,
+                src,
+                &cfg.mode,
+                &outcome,
+                preserve_done_manual_remux,
+            );
+            if let Err(err) = update {
+                tracing::warn!(%err, "同步手动后处理状态失败");
+                outcome =
+                    PostOutcome::source_only(src, STATE_FAILED, Some(err.localized_message()));
+            }
+        }
+    }
+    // 重试和常规转封装都可能补齐最后一个片段，无论是新文件、回执补登记或源文件校验。
+    if ctx.manual.is_some() && outcome.state == STATE_DONE {
+        if let Some(db) = &ctx.db {
+            match crate::recorder::reconcile_recovered_finalize(db, &ctx.session_id).await {
+                Ok(count) => outcome.recovered_finalize = count > 0,
+                Err(err) => {
+                    tracing::warn!(%err, session = %ctx.session_id, "后处理已完成，修正收尾记录失败，留待启动恢复")
+                }
+            }
+        }
+    }
+    outcome
+}
+
+#[cfg(test)]
+pub(crate) async fn run_manual_for_test(
+    db: Arc<crate::db::Db>,
+    session_id: &str,
+    src: &Path,
+    cfg: &PostConfig,
+    action: ManualPost,
+) -> PostOutcome {
+    let ctx = Ctx {
+        id: format!("manual:{session_id}:retry:{}", uuid::Uuid::new_v4()),
+        session_id: session_id.to_owned(),
+        cancelled: Arc::new(AtomicBool::new(false)),
+        app: None,
+        jobs: None,
+        db: Some(db),
+        manual: Some(action),
+    };
+    execute_and_sync(src, cfg, &ctx, None, false).await
 }
 
 fn sync_manual_session_state(
@@ -617,6 +669,7 @@ fn published_post_failure(src: &Path, path: String, message: String, burn: bool)
         error: Some(error),
         delete_source: None,
         published: true,
+        recovered_finalize: false,
         video_width: None,
         video_height: None,
     }
@@ -649,6 +702,39 @@ fn task_kind(id: &str) -> &'static str {
         "merge"
     } else {
         "post"
+    }
+}
+
+/// 单条任务自身的 kind/detail 归属：结合 ManualPost 与本次 cfg.mode，
+/// 不从整组、其他 session 或历史记录反推。
+fn task_identity(
+    id: &str,
+    session_id: &str,
+    cfg: &PostConfig,
+    manual: Option<ManualPost>,
+) -> (&'static str, String) {
+    if cfg.mode == settings::POST_MODE_BURN {
+        return ("burn", cfg.burn.sanitized().summary());
+    }
+    match manual {
+        Some(ManualPost::Remux) => ("remux", cfg.mode.clone()),
+        Some(ManualPost::Retry) => {
+            let kind = if cfg.mode == settings::POST_MODE_CONVERT {
+                "remux"
+            } else {
+                "post"
+            };
+            (kind, cfg.mode.clone())
+        }
+        None => {
+            let kind = task_kind(id);
+            let detail = if kind == "post" {
+                cfg.mode.clone()
+            } else {
+                session_id.to_string()
+            };
+            (kind, detail)
+        }
     }
 }
 
@@ -785,6 +871,8 @@ pub struct PostOutcome {
     pub delete_source: Option<PathBuf>,
     /// 成品已发布，或还有回执要处理。普通收尾和退出取消不能覆盖登记结果。
     pub published: bool,
+    /// 本次手动操作修正了收尾失败。由命令层在释放媒体写锁后唤醒交界检查与自动合并。
+    pub(crate) recovered_finalize: bool,
     /// 已确认的输出视频显示宽度（像素）；未探测或无视频时为 None。
     pub video_width: Option<u32>,
     /// 已确认的输出视频显示高度（像素）；未探测或无视频时为 None。
@@ -802,6 +890,7 @@ impl PostOutcome {
             error,
             delete_source: None,
             published: false,
+            recovered_finalize: false,
             video_width: None,
             video_height: None,
         }
@@ -1779,6 +1868,7 @@ async fn finish_command(
         error: None,
         delete_source,
         published: false,
+        recovered_finalize: false,
         video_width: video_size.map(|(w, _)| w),
         video_height: video_size.map(|(_, h)| h),
     }
@@ -4179,6 +4269,88 @@ mod tests {
     }
 
     #[test]
+    fn task_identity_uses_manual_action_and_mode_without_group_inference() {
+        let source = PostConfig::default();
+        let convert = PostConfig {
+            mode: settings::POST_MODE_CONVERT.into(),
+            ..PostConfig::default()
+        };
+        let custom = PostConfig {
+            mode: settings::POST_MODE_CUSTOM.into(),
+            ..PostConfig::default()
+        };
+        let burn = PostConfig {
+            mode: settings::POST_MODE_BURN.into(),
+            ..PostConfig::default()
+        };
+        // 自动后处理（含录制收尾）按真实模式传 detail；即使 session_id 恰为模式名也不能误判。
+        assert_eq!(
+            task_identity("auto:sess:0", "sess", &custom, None),
+            ("post", "custom".to_string())
+        );
+        assert_eq!(
+            task_identity("auto:sess:0", "custom", &convert, None),
+            ("post", "convert".to_string())
+        );
+        assert_eq!(
+            task_identity("auto:sess:recover", "source", &source, None),
+            ("post", "source".to_string())
+        );
+        assert_eq!(
+            task_identity("merge:room", "custom", &source, None),
+            ("merge", "custom".to_string())
+        );
+        assert_eq!(
+            task_identity("manual:sess", "custom", &convert, None),
+            ("remux", "custom".to_string())
+        );
+        assert_eq!(
+            task_identity(
+                "manual:sess:uuid",
+                "sess",
+                &convert,
+                Some(ManualPost::Remux)
+            ),
+            ("remux", "convert".to_string())
+        );
+        assert_eq!(
+            task_identity(
+                "manual:sess:retry:uuid",
+                "sess",
+                &convert,
+                Some(ManualPost::Retry)
+            ),
+            ("remux", "convert".to_string())
+        );
+        assert_eq!(
+            task_identity(
+                "manual:sess:retry:uuid",
+                "sess",
+                &custom,
+                Some(ManualPost::Retry)
+            ),
+            ("post", "custom".to_string())
+        );
+        assert_eq!(
+            task_identity(
+                "manual:sess:retry:uuid",
+                "sess",
+                &source,
+                Some(ManualPost::Retry)
+            ),
+            ("post", "source".to_string())
+        );
+        let burn_identity = task_identity(
+            "manual:burn:sess:uuid",
+            "sess",
+            &burn,
+            Some(ManualPost::Retry),
+        );
+        assert_eq!(burn_identity.0, "burn");
+        assert_eq!(burn_identity.1, burn.burn.sanitized().summary());
+    }
+
+    #[test]
     fn progress_and_error_messages_hide_raw_ffmpeg_prefix_for_all_task_kinds() {
         // 非 burn 任务也必须本地化进度文案，不再原样透传。
         assert_eq!(
@@ -4364,6 +4536,35 @@ mod tests {
         assert_eq!(task.await.unwrap().state, STATE_CANCELLED);
         assert_eq!(crate::retention::enforce_from_settings(&db).deleted, 1);
     }
+    #[test]
+    fn cancel_split_task_matches_both_job_and_capture_without_cancelling_next_clip() {
+        let session = "split-cancel-task";
+        let _scope = begin_session(session);
+        let current = "auto:split-cancel-task:1";
+        let flag = Arc::new(AtomicBool::new(false));
+        tasks().lock().unwrap().insert(
+            current.into(),
+            TaskSlot {
+                session_id: session.into(),
+                cancelled: flag.clone(),
+            },
+        );
+        assert_eq!(
+            crate::commands::post_cancel(session.into(), Some("auto:split-cancel-task:0".into())),
+            0
+        );
+        assert_eq!(cancel_task("other-session", current), 0);
+        assert!(!flag.load(Ordering::SeqCst));
+        assert_eq!(
+            crate::commands::post_cancel(session.into(), Some(current.into())),
+            1
+        );
+        assert!(flag.load(Ordering::SeqCst));
+        assert!(!sessions().lock().unwrap()[session].load(Ordering::SeqCst));
+        tasks().lock().unwrap().remove(current);
+        assert_eq!(cancel_task(session, current), 0);
+    }
+
     #[test]
     fn cancel_session_flags_only_its_own_tasks() {
         let mine = Arc::new(AtomicBool::new(false));

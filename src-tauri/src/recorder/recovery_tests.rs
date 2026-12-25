@@ -1,4 +1,4 @@
-use super::tests::seed_recovery_session;
+use super::tests::{seed_recovery_session, seed_recovery_session_with_id};
 use super::*;
 
 fn clip(id: &str, output: &Path, start: u32, end: Option<u32>) -> ManifestClip {
@@ -2003,4 +2003,1694 @@ async fn internal_unverified_and_chat_retained_keep_distinct_counts_and_notices(
     assert_eq!(obj.get("retainedChat"), Some(&serde_json::json!(1)));
     assert_eq!(obj.get("retainedOverlap"), Some(&serde_json::json!(0)));
     assert_eq!(obj.get("retainedCut"), Some(&serde_json::json!(0)));
+}
+
+fn mark_finalize_failed(db: &Db, id: &str, output: &Path, bytes: &[u8], error: &str) {
+    std::fs::write(output, bytes).unwrap();
+    db.finish_session_with_post_and_video(
+        id,
+        "failed",
+        "finalize_failed",
+        500,
+        &output.display().to_string(),
+        bytes.len() as i64,
+        Some(&output.display().to_string()),
+        "source",
+        "done",
+        false,
+        None,
+        None,
+        0,
+        Some(error),
+        Some(1000),
+        None,
+        true,
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn pure_finalize_failure_recovery_converges_only_after_manifest_consumed() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("live.flv");
+    let db = Db::open(Path::new(":memory:")).unwrap();
+    seed_recovery_session(&db, &source);
+    mark_finalize_failed(
+        &db,
+        "s1",
+        &source,
+        b"recovered-media",
+        "检查中止或分片发生变化，已保留原件等待重试",
+    );
+    db.exec_batch_for_test(
+        "INSERT INTO task_history
+            (id, kind, title, state, percent, stage, message, session_id, room_id, started_at, finished_at)
+         VALUES ('job:finalize:s1','finalize','live.flv','failed',0,'finalize',
+                 '检查中止或分片发生变化，已保留原件等待重试','s1','r1',100,400);",
+    )
+    .unwrap();
+    let mut failed_clip = clip("s1", &source, 0, None);
+    failed_clip.final_path = Some(source.display().to_string());
+    failed_clip.post_state = Some("done".into());
+    let mut manifest = receipt(&source, vec![failed_clip]);
+    manifest.status = "failed".into();
+    manifest.reason = "finalize_failed".into();
+    manifest.error = Some("检查中止或分片发生变化，已保留原件等待重试".into());
+    let file = manifest_path(&source);
+    write_manifest(&file, &manifest).unwrap();
+    db.set_split_manifest("s1", file.to_str()).unwrap();
+
+    assert_eq!(
+        recover_split_manifest(&db, &file, "s1", false).await,
+        Some((1, 15))
+    );
+    assert!(!file.exists());
+    assert!(db.split_manifest_for("s1").unwrap().is_none());
+    let row = db.get_session("s1").unwrap().unwrap();
+    assert_eq!(row.status, "finished");
+    assert_eq!(row.reason.as_deref(), Some("stream_interrupted"));
+    assert_eq!(row.error, None);
+    assert_eq!(row.post_error, None);
+    assert_eq!(row.post_state, "done");
+    assert_eq!(row.file_size, 15);
+    assert_eq!(
+        row.file_path.as_deref(),
+        Some(source.display().to_string().as_str())
+    );
+    let files = db.media_files("s1").unwrap();
+    let main = files.iter().find(|file| file.role == "main").unwrap();
+    assert_eq!(main.path, source.display().to_string());
+    assert_eq!(main.state, "present");
+    assert_eq!(main.size, 15);
+    assert!(main.exists);
+    let room = db.get_room("r1").unwrap().unwrap();
+    assert_eq!(room.last_session_status.as_deref(), Some("finished"));
+    assert_eq!(
+        room.last_session_reason.as_deref(),
+        Some("stream_interrupted")
+    );
+    assert_eq!(room.last_session_file_size, 15);
+    // 历史失败任务保留作证据，但当前场次已不再失败。
+    let history = db.task_history(10).unwrap();
+    assert!(history.iter().any(|task| {
+        task.id == "job:finalize:s1" && task.state == "failed" && task.percent == 0
+    }));
+    // 再次启动或重复恢复幂等，不重复改写、不删除媒体。
+    assert_eq!(recover_split_manifest(&db, &file, "s1", false).await, None);
+    assert_eq!(recover_parts(&db, &Default::default()).await, (0, 0));
+    let again = db.get_session("s1").unwrap().unwrap();
+    assert_eq!(again.status, "finished");
+    assert_eq!(again.reason.as_deref(), Some("stream_interrupted"));
+    assert_eq!(again.file_size, 15);
+}
+
+#[tokio::test]
+async fn reconcile_uses_db_evidence_when_rebuilt_manifest_clip_post_state_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("rebuilt.flv");
+    let db = Db::open(Path::new(":memory:")).unwrap();
+    seed_recovery_session(&db, &source);
+    mark_finalize_failed(&db, "s1", &source, b"done-output", "旧收尾错误");
+    // 模拟 recover_terminal_session 重建但片段后处理字段/路径尚未写入的清单。
+    let rebuilt_clip = clip("s1", &source, 0, None);
+    assert!(rebuilt_clip.post_state.is_none() && rebuilt_clip.final_path.is_none());
+    let mut manifest = receipt(&source, vec![rebuilt_clip]);
+    manifest.status = "failed".into();
+    manifest.reason = "finalize_failed".into();
+    manifest.error = Some("旧收尾错误".into());
+    assert_eq!(
+        reconcile_recovered_finalize_manifest(&db, &manifest)
+            .await
+            .unwrap(),
+        1
+    );
+    let row = db.get_session("s1").unwrap().unwrap();
+    assert_eq!(row.status, "finished");
+    assert_eq!(row.reason.as_deref(), Some("stream_interrupted"));
+    assert_eq!(row.error, None);
+    assert_eq!(row.post_error, None);
+    assert_eq!(row.file_size, 11);
+
+    // 数据库行仍为后处理失败或主文件缺失时保持负例。
+    for (case, remove_file) in [("post_failed", false), ("missing_file", true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("negative.flv");
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        seed_recovery_session(&db, &source);
+        std::fs::write(&source, b"complete-output").unwrap();
+        db.finish_session_with_post_and_video(
+            "s1",
+            "failed",
+            "finalize_failed",
+            500,
+            &source.display().to_string(),
+            15,
+            Some(&source.display().to_string()),
+            "source",
+            if case == "post_failed" {
+                "failed"
+            } else {
+                "done"
+            },
+            false,
+            (case == "post_failed").then_some("后处理失败"),
+            None,
+            0,
+            Some("旧收尾错误"),
+            Some(1000),
+            None,
+            true,
+        )
+        .unwrap();
+        if remove_file {
+            std::fs::remove_file(&source).unwrap();
+        }
+        let rebuilt_clip = clip("s1", &source, 0, None);
+        let mut manifest = receipt(&source, vec![rebuilt_clip]);
+        manifest.status = "failed".into();
+        manifest.reason = "finalize_failed".into();
+        manifest.error = Some("旧收尾错误".into());
+        assert_eq!(
+            reconcile_recovered_finalize_manifest(&db, &manifest)
+                .await
+                .unwrap(),
+            0,
+            "{case}"
+        );
+        let row = db.get_session("s1").unwrap().unwrap();
+        assert_eq!(row.status, "failed", "{case}");
+        assert_eq!(row.reason.as_deref(), Some("finalize_failed"), "{case}");
+        assert_eq!(row.error.as_deref(), Some("旧收尾错误"), "{case}");
+    }
+
+    // 清单片段明确记录后处理失败时也不得借 DB 行完成态误清。
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("manifest-post-failed.flv");
+    let db = Db::open(Path::new(":memory:")).unwrap();
+    seed_recovery_session(&db, &source);
+    mark_finalize_failed(&db, "s1", &source, b"done-output", "旧收尾错误");
+    let mut failed_clip = clip("s1", &source, 0, None);
+    failed_clip.post_state = Some("failed".into());
+    let mut manifest = receipt(&source, vec![failed_clip]);
+    manifest.status = "failed".into();
+    manifest.reason = "finalize_failed".into();
+    manifest.error = Some("旧收尾错误".into());
+    assert_eq!(
+        reconcile_recovered_finalize_manifest(&db, &manifest)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(db.get_session("s1").unwrap().unwrap().status, "failed");
+}
+
+#[tokio::test]
+async fn finalize_convergence_preserves_independent_burn_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("burn.flv");
+    let db = Db::open(Path::new(":memory:")).unwrap();
+    seed_recovery_session(&db, &source);
+    mark_finalize_failed(&db, "s1", &source, b"complete-output", "收尾中止");
+    db.exec_batch_for_test(
+        "UPDATE record_session SET burn_state='failed', burn_error='烧录失败' WHERE id='s1';",
+    )
+    .unwrap();
+    let mut done = clip("s1", &source, 0, None);
+    done.final_path = Some(source.display().to_string());
+    done.post_state = Some("done".into());
+    let mut manifest = receipt(&source, vec![done]);
+    manifest.status = "failed".into();
+    manifest.reason = "finalize_failed".into();
+    manifest.error = Some("收尾中止".into());
+    let file = manifest_path(&source);
+    write_manifest(&file, &manifest).unwrap();
+    db.set_split_manifest("s1", file.to_str()).unwrap();
+
+    assert_eq!(
+        recover_split_manifest(&db, &file, "s1", false).await,
+        Some((1, 15))
+    );
+    let row = db.get_session("s1").unwrap().unwrap();
+    assert_eq!(row.status, "finished");
+    assert_eq!(row.reason.as_deref(), Some("stream_interrupted"));
+    assert_eq!(row.error, None);
+    assert_eq!(row.post_error, None);
+    assert_eq!(row.burn_state, "failed");
+    assert_eq!(row.burn_error.as_deref(), Some("烧录失败"));
+}
+
+#[tokio::test]
+async fn completed_manifest_branch_converges_stale_finalize_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("done.flv");
+    let db = Db::open(Path::new(":memory:")).unwrap();
+    seed_recovery_session(&db, &source);
+    mark_finalize_failed(&db, "s1", &source, b"complete-output", "收尾中止");
+    let mut done = clip("s1", &source, 0, None);
+    done.final_path = Some(source.display().to_string());
+    done.post_state = Some("done".into());
+    let mut manifest = receipt(&source, vec![done]);
+    manifest.status = "failed".into();
+    manifest.reason = "finalize_failed".into();
+    manifest.error = Some("收尾中止".into());
+    manifest.completed = true;
+    let file = manifest_path(&source);
+    write_manifest(&file, &manifest).unwrap();
+    db.set_split_manifest("s1", file.to_str()).unwrap();
+
+    assert_eq!(
+        recover_split_manifest(&db, &file, "s1", false).await,
+        Some((0, 0))
+    );
+    assert!(!file.exists());
+    let row = db.get_session("s1").unwrap().unwrap();
+    assert_eq!(row.status, "finished");
+    assert_eq!(row.reason.as_deref(), Some("stream_interrupted"));
+    assert_eq!(row.error, None);
+    assert_eq!(row.post_error, None);
+}
+
+#[tokio::test]
+async fn partial_finalize_recovery_keeps_failed_until_retry_completes_every_clip() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("live.flv");
+    let second = dir.path().join("live.clip01.flv");
+    let db = Db::open(Path::new(":memory:")).unwrap();
+    seed_recovery_session(&db, &first);
+    mark_finalize_failed(&db, "s1", &first, b"first-clip", "收尾中止");
+    seed_recovery_session_with_id(&db, &second, "s2");
+    db.set_session_group("s1", "s1", 0, None).unwrap();
+    db.set_session_group("s2", "s1", 1, None).unwrap();
+    db.finish_session_with_post_and_video(
+        "s2",
+        "failed",
+        "finalize_failed",
+        500,
+        &second.display().to_string(),
+        0,
+        Some(&second.display().to_string()),
+        "source",
+        "done",
+        false,
+        None,
+        None,
+        0,
+        Some("收尾中止"),
+        Some(1000),
+        None,
+        true,
+    )
+    .unwrap();
+    let mut second_clip = clip("s2", &second, 1, None);
+    second_clip.final_path = Some(second.display().to_string());
+    second_clip.post_state = Some("done".into());
+    let mut first_clip = clip("s1", &first, 0, Some(1));
+    first_clip.final_path = Some(first.display().to_string());
+    first_clip.post_state = Some("done".into());
+    let mut manifest = receipt(&first, vec![first_clip, second_clip]);
+    manifest.status = "failed".into();
+    manifest.reason = "finalize_failed".into();
+    manifest.error = Some("收尾中止".into());
+    let file = manifest_path(&first);
+    write_manifest(&file, &manifest).unwrap();
+    db.set_split_manifest("s1", file.to_str()).unwrap();
+
+    // 第二段尚缺文件：只恢复第一段，不提前纠正整组。
+    assert_eq!(
+        recover_split_manifest(&db, &file, "s1", false).await,
+        Some((1, 10))
+    );
+    assert!(file.is_file());
+    assert!(db.split_manifest_for("s1").unwrap().is_some());
+    let first_row = db.get_session("s1").unwrap().unwrap();
+    assert_eq!(first_row.status, "failed");
+    assert_eq!(first_row.reason.as_deref(), Some("finalize_failed"));
+    assert_eq!(first_row.error.as_deref(), Some("收尾中止"));
+    let second_row = db.get_session("s2").unwrap().unwrap();
+    assert_eq!(second_row.status, "failed");
+    assert_eq!(second_row.reason.as_deref(), Some("finalize_failed"));
+
+    std::fs::write(&second, b"second-clip").unwrap();
+    assert_eq!(
+        recover_split_manifest(&db, &file, "s1", false).await,
+        Some((2, 21))
+    );
+    assert!(!file.exists());
+    for (id, expected_size) in [("s1", 10), ("s2", 11)] {
+        let row = db.get_session(id).unwrap().unwrap();
+        assert_eq!(row.status, "finished", "{id}");
+        assert_eq!(row.reason.as_deref(), Some("stream_interrupted"), "{id}");
+        assert_eq!(row.error, None, "{id}");
+        assert_eq!(row.post_error, None, "{id}");
+        assert_eq!(row.file_size, expected_size, "{id}");
+        assert_eq!(row.group_id.as_deref(), Some("s1"), "{id}");
+    }
+    let room = db.get_room("r1").unwrap().unwrap();
+    assert_eq!(room.last_session_status.as_deref(), Some("finished"));
+    assert_eq!(
+        room.last_session_reason.as_deref(),
+        Some("stream_interrupted")
+    );
+    assert_eq!(room.last_session_file_size, 21);
+}
+
+#[tokio::test]
+async fn recovery_preserves_aborted_and_capture_failure_negatives() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("live.flv");
+    let db = Db::open(Path::new(":memory:")).unwrap();
+    seed_recovery_session(&db, &source);
+    std::fs::write(&source, b"valid-output").unwrap();
+    for (status, reason, error) in [
+        ("aborted", "disk_full", Some("磁盘空间不足，录制已中断")),
+        ("aborted", "disk_lost", None),
+        ("failed", "stalled", Some("直播流长时间没有数据")),
+        ("failed", "error", Some("ffmpeg 异常退出：exit 1")),
+    ] {
+        db.finish_session_with_post_and_video(
+            "s1",
+            status,
+            reason,
+            500,
+            &source.display().to_string(),
+            12,
+            Some(&source.display().to_string()),
+            "source",
+            "done",
+            false,
+            None,
+            None,
+            0,
+            error,
+            Some(1000),
+            None,
+            true,
+        )
+        .unwrap();
+        let mut done = clip("s1", &source, 0, None);
+        done.final_path = Some(source.display().to_string());
+        done.post_state = Some("done".into());
+        let mut manifest = receipt(&source, vec![done]);
+        manifest.status = status.into();
+        manifest.reason = reason.into();
+        manifest.error = error.map(str::to_string);
+        let file = manifest_path(&source);
+        write_manifest(&file, &manifest).unwrap();
+        db.set_split_manifest("s1", file.to_str()).unwrap();
+        assert_eq!(
+            recover_split_manifest(&db, &file, "s1", false).await,
+            Some((1, 12))
+        );
+        let row = db.get_session("s1").unwrap().unwrap();
+        assert_eq!(row.status, status, "{reason}");
+        assert_eq!(row.reason.as_deref(), Some(reason), "{reason}");
+        assert_eq!(row.post_state, "done", "{reason}");
+        assert_eq!(
+            row.error.as_deref(),
+            error,
+            "真实采集/磁盘失败原因不得被恢复流程清除: {reason}"
+        );
+        let room = db.get_room("r1").unwrap().unwrap();
+        assert_eq!(room.last_session_status.as_deref(), Some(status));
+        assert_eq!(room.last_session_reason.as_deref(), Some(reason));
+    }
+}
+
+#[tokio::test]
+async fn recovery_does_not_converge_missing_output_or_independent_post_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("live.flv");
+    let db = Db::open(Path::new(":memory:")).unwrap();
+    seed_recovery_session(&db, &source);
+    mark_finalize_failed(&db, "s1", &source, b"complete-output", "收尾中止");
+    // 成品文件被删除：清单不能消费，场次保持失败与清单待重试。
+    std::fs::remove_file(&source).unwrap();
+    let mut missing = clip("s1", &source, 0, None);
+    missing.final_path = Some(source.display().to_string());
+    missing.post_state = Some("done".into());
+    let mut manifest = receipt(&source, vec![missing]);
+    manifest.status = "failed".into();
+    manifest.reason = "finalize_failed".into();
+    manifest.error = Some("收尾中止".into());
+    let file = manifest_path(&source);
+    write_manifest(&file, &manifest).unwrap();
+    db.set_split_manifest("s1", file.to_str()).unwrap();
+    assert_eq!(
+        recover_split_manifest(&db, &file, "s1", false).await,
+        Some((0, 0))
+    );
+    assert!(file.is_file());
+    let row = db.get_session("s1").unwrap().unwrap();
+    assert_eq!(row.status, "failed");
+    assert_eq!(row.reason.as_deref(), Some("finalize_failed"));
+    assert_eq!(row.error.as_deref(), Some("收尾中止"));
+
+    // 后处理独立失败：即使成片存在也不得把场次改为恢复成功。
+    std::fs::write(&source, b"complete-output").unwrap();
+    let mut post_failed = clip("s1", &source, 0, None);
+    post_failed.final_path = Some(source.display().to_string());
+    post_failed.post_state = Some("failed".into());
+    post_failed.post_error = Some("后处理失败".into());
+    manifest.clips = vec![post_failed];
+    write_manifest(&file, &manifest).unwrap();
+    assert_eq!(
+        recover_split_manifest(&db, &file, "s1", false).await,
+        Some((1, 15))
+    );
+    let row = db.get_session("s1").unwrap().unwrap();
+    assert_eq!(row.status, "failed");
+    assert_eq!(row.reason.as_deref(), Some("finalize_failed"));
+    assert_eq!(row.post_state, "failed");
+    assert_eq!(row.post_error.as_deref(), Some("后处理失败"));
+    assert_eq!(row.error.as_deref(), Some("收尾中止"));
+    // 旧清单只复用原成品，没有重跑后处理，不能把历史失败时间刷新为恢复时间。
+    assert!(db.task_history(10).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn legacy_recovered_finalize_rows_converge_group_wide_on_restart_and_stay_idempotent() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("old.flv");
+    let second = dir.path().join("old.clip01.flv");
+    let dbfile = dir.path().join("app.db");
+    {
+        let db = Db::open(&dbfile).unwrap();
+        seed_recovery_session(&db, &first);
+        db.set_session_group("s1", "s1", 0, None).unwrap();
+        seed_recovery_session_with_id(&db, &second, "s2");
+        db.set_session_group("s2", "s1", 1, None).unwrap();
+        mark_finalize_failed(
+            &db,
+            "s1",
+            &first,
+            b"old-first",
+            "检查中止或分片发生变化，已保留原件等待重试",
+        );
+        mark_finalize_failed(
+            &db,
+            "s2",
+            &second,
+            b"old-second",
+            "检查中止或分片发生变化，已保留原件等待重试",
+        );
+        assert_eq!(recover_parts(&db, &Default::default()).await, (0, 0));
+        for (id, size) in [("s1", 9), ("s2", 10)] {
+            let row = db.get_session(id).unwrap().unwrap();
+            assert_eq!(row.status, "finished", "{id}");
+            assert_eq!(row.reason.as_deref(), Some("stream_interrupted"), "{id}");
+            assert_eq!(row.error, None, "{id}");
+            assert_eq!(row.post_error, None, "{id}");
+            assert_eq!(row.file_size, size, "{id}");
+            assert_eq!(row.group_id.as_deref(), Some("s1"), "{id}");
+            let files = db.media_files(id).unwrap();
+            assert!(files
+                .iter()
+                .any(|file| file.role == "main" && file.state == "present" && file.size == size));
+        }
+        let room = db.get_room("r1").unwrap().unwrap();
+        assert_eq!(room.last_session_status.as_deref(), Some("finished"));
+        assert_eq!(
+            room.last_session_reason.as_deref(),
+            Some("stream_interrupted")
+        );
+        assert_eq!(room.last_session_file_size, 19);
+    }
+    // 模拟再次启动：旧库已无待修正失败行，重复扫描不改变结果或媒体。
+    let db = Db::open(&dbfile).unwrap();
+    assert_eq!(recover_parts(&db, &Default::default()).await, (0, 0));
+    let row = db.get_session("s1").unwrap().unwrap();
+    assert_eq!(row.status, "finished");
+    assert_eq!(row.reason.as_deref(), Some("stream_interrupted"));
+    assert_eq!(std::fs::read(&first).unwrap(), b"old-first");
+}
+
+#[tokio::test]
+async fn legacy_convergence_preserves_missing_mismatched_and_group_failure_negatives() {
+    // 缺失成片、尺寸不符、媒体未登记、同组另一片段失败都不得修正。
+    for case in [
+        "missing_file",
+        "size_mismatch",
+        "media_missing",
+        "group_other_failed",
+        "group_media_missing",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("old.flv");
+        let second = dir.path().join("old.clip01.flv");
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        seed_recovery_session(&db, &first);
+        db.set_session_group("s1", "s1", 0, None).unwrap();
+        mark_finalize_failed(&db, "s1", &first, b"old-first", "旧收尾失败");
+        match case {
+            "missing_file" => std::fs::remove_file(&first).unwrap(),
+            "size_mismatch" => std::fs::write(&first, b"short").unwrap(),
+            "media_missing" => {
+                db.exec_batch_for_test("DELETE FROM media_file WHERE session_id='s1';")
+                    .unwrap();
+            }
+            "group_other_failed" => {
+                seed_recovery_session_with_id(&db, &second, "s2");
+                db.set_session_group("s2", "s1", 1, None).unwrap();
+                std::fs::write(&second, b"second-ok").unwrap();
+                db.finish_session_with_post_and_video(
+                    "s2",
+                    "failed",
+                    "finalize_failed",
+                    500,
+                    &second.display().to_string(),
+                    9,
+                    Some(&second.display().to_string()),
+                    "source",
+                    "failed",
+                    false,
+                    Some("后处理失败"),
+                    None,
+                    0,
+                    Some("旧收尾失败"),
+                    Some(1000),
+                    None,
+                    true,
+                )
+                .unwrap();
+            }
+            "group_media_missing" => {
+                seed_recovery_session_with_id(&db, &second, "s2");
+                db.set_session_group("s2", "s1", 1, None).unwrap();
+                mark_finalize_failed(&db, "s2", &second, b"second-ok", "旧收尾失败");
+                db.exec_batch_for_test("DELETE FROM media_file WHERE session_id='s2';")
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            recover_parts(&db, &Default::default()).await,
+            (0, 0),
+            "{case}"
+        );
+        let row = db.get_session("s1").unwrap().unwrap();
+        assert_eq!(row.status, "failed", "{case}");
+        assert_eq!(row.reason.as_deref(), Some("finalize_failed"), "{case}");
+        assert_eq!(row.error.as_deref(), Some("旧收尾失败"), "{case}");
+        assert_eq!(row.post_state, "done", "{case}");
+        if matches!(case, "group_other_failed" | "group_media_missing") {
+            let other = db.get_session("s2").unwrap().unwrap();
+            assert_eq!(other.status, "failed", "{case}");
+            assert_eq!(other.reason.as_deref(), Some("finalize_failed"), "{case}");
+            if case == "group_other_failed" {
+                assert_eq!(other.post_state, "failed");
+            }
+        }
+        let room = db.get_room("r1").unwrap().unwrap();
+        assert_eq!(
+            room.last_session_status.as_deref(),
+            Some("failed"),
+            "{case}"
+        );
+        assert_eq!(
+            room.last_session_reason.as_deref(),
+            Some("finalize_failed"),
+            "{case}"
+        );
+    }
+}
+
+async fn generate_test_part(source: &Path) -> PathBuf {
+    let part = PathBuf::from(segment::part_name(source, 0));
+    let status = tokio::process::Command::new(crate::ffmpeg::binary())
+        .args([
+            "-hide_banner",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x90:rate=10:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=1",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-f",
+            "mpegts",
+        ])
+        .arg(&part)
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success(), "需要 ffmpeg 生成测试分片");
+    part
+}
+
+#[tokio::test]
+async fn real_empty_flv_with_part_recovers_to_valid_media_and_converges() {
+    // 本机无 FFmpeg/ffprobe 时跳过真实媒体夹具；CI 与双端验收环境有 mock/真实工具。
+    if crate::ffmpeg::resolve().is_none() || crate::ffmpeg::probe_binary().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("mac-windows.flv");
+    let part = generate_test_part(&source).await;
+    std::fs::write(&source, b"").unwrap();
+    let db = Db::open(Path::new(":memory:")).unwrap();
+    seed_recovery_session(&db, &source);
+    db.finish_session_with_post_and_video(
+        "s1",
+        "failed",
+        "finalize_failed",
+        500,
+        &source.display().to_string(),
+        0,
+        Some(&source.display().to_string()),
+        "source",
+        "failed",
+        false,
+        Some("检查中止或分片发生变化，已保留原件等待重试"),
+        None,
+        0,
+        Some("检查中止或分片发生变化，已保留原件等待重试"),
+        None,
+        None,
+        true,
+    )
+    .unwrap();
+    db.exec_batch_for_test(
+        "INSERT INTO task_history
+            (id, kind, title, state, percent, stage, message, session_id, room_id, started_at, finished_at)
+         VALUES ('job:finalize-real','finalize','mac-windows.flv','failed',0,'finalize',
+                 '检查中止或分片发生变化，已保留原件等待重试','s1','r1',100,400);",
+    )
+    .unwrap();
+    let (count, bytes) = recover_parts(&db, &Default::default()).await;
+    assert_eq!(count, 1);
+    assert!(bytes > 1000, "有效成片字节数: {bytes}");
+    let row = db.get_session("s1").unwrap().unwrap();
+    assert_eq!(row.status, "finished");
+    assert_eq!(row.reason.as_deref(), Some("stream_interrupted"));
+    assert_eq!(row.error, None);
+    assert_eq!(row.post_error, None);
+    assert_eq!(row.post_state, "done");
+    assert_eq!(row.file_size, bytes as i64);
+    assert!(Path::new(row.file_path.as_deref().unwrap()).is_file());
+    assert!(!part.exists());
+    assert!(db.split_manifest_for("s1").unwrap().is_none());
+    let (duration_ms, size) =
+        crate::post::probe_media_duration_and_size(Path::new(row.file_path.as_deref().unwrap()))
+            .await;
+    assert!(duration_ms.unwrap_or(0) > 0, "恢复成片必须可测时长且有效");
+    assert_eq!(size, Some((160, 90)));
+    let room = db.get_room("r1").unwrap().unwrap();
+    assert_eq!(room.last_session_status.as_deref(), Some("finished"));
+    assert_eq!(
+        room.last_session_reason.as_deref(),
+        Some("stream_interrupted")
+    );
+    assert_eq!(room.last_session_file_size, bytes as i64);
+    let history = db.task_history(10).unwrap();
+    assert!(history
+        .iter()
+        .any(|task| task.id == "job:finalize-real" && task.state == "failed"));
+    // 再次启动不重复恢复或改写。
+    assert_eq!(recover_parts(&db, &Default::default()).await, (0, 0));
+    let again = db.get_session("s1").unwrap().unwrap();
+    assert_eq!(again.status, "finished");
+    assert_eq!(again.file_size, bytes as i64);
+}
+
+fn failed_receipt(source: &Path) -> SplitManifest {
+    let mut item = clip("s1", source, 0, None);
+    item.final_path = Some(item.path.clone());
+    item.post_state = Some("done".into());
+    let mut manifest = receipt(source, vec![item]);
+    manifest.status = "failed".into();
+    manifest.reason = "finalize_failed".into();
+    manifest.error = Some("收尾中止".into());
+    manifest
+}
+
+fn store_receipt(db: &Db, manifest: &SplitManifest) {
+    let file = manifest_path(Path::new(&manifest.source));
+    write_manifest(&file, manifest).unwrap();
+    db.set_split_manifest(&manifest.session_id, file.to_str())
+        .unwrap();
+}
+
+fn set_auto_track(db: &Db, source: &Path) {
+    let track = source.with_extension("jsonl");
+    std::fs::write(&track, b"{\"t\":300,\"c\":\"first\"}\n").unwrap();
+    db.set_clip_track("s1", track.to_str(), 1).unwrap();
+    db.exec_batch_for_test("UPDATE record_session SET auto_ass=1 WHERE id='s1'")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn finalize_regression_retry_after_real_merge_and_custom_failure() {
+    if crate::ffmpeg::resolve().is_none() || crate::ffmpeg::probe_binary().is_none() {
+        eprintln!("本例需要 ffmpeg 和 ffprobe");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("retry.flv");
+    let part = generate_test_part(&source).await;
+    let db = Arc::new(Db::open(Path::new(":memory:")).unwrap());
+    seed_recovery_session(&db, &source);
+    mark_finalize_failed(&db, "s1", &source, b"", "收尾中止");
+    set_auto_track(&db, &source);
+    let now = crate::db::now_ts();
+    db.exec_batch_for_test(&format!(
+        "INSERT INTO task_history
+         (id,kind,title,state,percent,stage,message,session_id,room_id,started_at,finished_at)
+         VALUES ('job:finalize','finalize','retry','failed',0,'finalize','收尾中止','s1','r1',{now},{now});"
+    )).unwrap();
+    let mut manifest = failed_receipt(&source);
+    manifest.clips[0] = clip("s1", &source, 0, None);
+    manifest.post.mode = "custom".into();
+    manifest.post.custom_command = "-i {input} -c:v unknown_encoder_for_test {output}".into();
+    store_receipt(&db, &manifest);
+    assert_eq!(recover_parts(&db, &Default::default()).await.0, 1);
+    assert!(!part.exists() && !manifest_path(&source).exists());
+    assert!(db.split_manifest_for("s1").unwrap().is_none());
+    let failed = db.get_session("s1").unwrap().unwrap();
+    assert_eq!(failed.post_state, "failed");
+    assert!(failed.post_error.is_some());
+    assert_eq!(failed.reason.as_deref(), Some("finalize_failed"));
+    assert!(!source.with_extension("ass").exists());
+    let src = Path::new(failed.source_path.as_deref().unwrap());
+    crate::post::validate_media(src).await.unwrap();
+    let cfg = crate::post::PostConfig {
+        mode: "custom".into(),
+        ..Default::default()
+    };
+    let outcome = crate::post::run_manual_for_test(
+        db.clone(),
+        "s1",
+        src,
+        &cfg,
+        crate::post::ManualPost::Retry,
+    )
+    .await;
+    assert_eq!(outcome.state, "done", "{outcome:?}");
+    assert_ne!(outcome.path, src);
+    crate::post::validate_media(&outcome.path).await.unwrap();
+    let row = db.get_session("s1").unwrap().unwrap();
+    assert_eq!(row.file_path.as_deref(), outcome.path.to_str());
+    assert_eq!(row.post_state, "done");
+    assert_eq!(row.post_error, None);
+    eprintln!(
+        "合并、后处理失败、重试成功后状态 {} / {:?}，成品 {} 字节",
+        row.status, row.reason, row.file_size
+    );
+    assert_eq!(row.status, "finished");
+    assert_eq!(row.reason.as_deref(), Some("stream_interrupted"));
+    assert_eq!(row.error, None);
+    let room = db.get_room("r1").unwrap().unwrap();
+    assert_eq!(room.last_session_status.as_deref(), Some("finished"));
+    assert_eq!(room.last_session_file_size, outcome.size);
+    let recorder = Recorder::new(db.clone(), dir.path().to_owned(), None);
+    let center = crate::task_center::build(
+        &db,
+        &recorder,
+        &crate::jobs::Jobs::new(),
+        &Default::default(),
+        Some("ffmpeg"),
+        10,
+    )
+    .unwrap();
+    assert_eq!(center.history[0].state, "done");
+    assert_eq!(center.summary.failed, 0);
+    assert!(center
+        .incidents
+        .iter()
+        .all(|item| item.room_id.as_deref() != Some("r1")));
+    assert_eq!(db.task_history(10).unwrap()[0].state, "failed");
+    assert!(source.with_extension("ass").is_file());
+}
+
+fn seed_upgrade_group(db: &Db, source: &Path) {
+    let first = source.with_file_name("first.flv");
+    seed_recovery_session_with_id(db, &first, "s0");
+    mark_finalize_failed(db, "s0", &first, b"first", "old");
+    db.set_session_group("s0", "s0", 0, None).unwrap();
+    db.exec_batch_for_test(
+        "UPDATE record_session SET status='finished',reason='quality_upgrade',error=NULL,started_at=10,ended_at=100 WHERE id='s0';"
+    ).unwrap();
+    seed_recovery_session(db, source);
+    db.set_session_group("s1", "s0", 1, Some("quality_upgrade"))
+        .unwrap();
+    mark_finalize_failed(db, "s1", source, b"tail", "收尾中止");
+}
+
+#[tokio::test]
+async fn finalize_regression_legacy_upgrade_preserves_finished_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("tail.flv");
+    let db = Db::open(Path::new(":memory:")).unwrap();
+    seed_upgrade_group(&db, &source);
+    db.exec_batch_for_test(
+        "CREATE TRIGGER keep_first BEFORE UPDATE ON record_session WHEN OLD.id='s0'
+         BEGIN SELECT RAISE(FAIL,'finished member rewritten'); END;",
+    )
+    .unwrap();
+    assert_eq!(recover_parts(&db, &Default::default()).await, (0, 0));
+    let first = db.get_session("s0").unwrap().unwrap();
+    assert_eq!(first.reason.as_deref(), Some("quality_upgrade"));
+    let tail = db.get_session("s1").unwrap().unwrap();
+    assert_eq!(tail.status, "finished");
+    assert_eq!(tail.reason.as_deref(), Some("stream_interrupted"));
+    assert_eq!(tail.clip_index, 1);
+    let room = db.get_room("r1").unwrap().unwrap();
+    assert_eq!(room.last_session_status.as_deref(), Some("finished"));
+    assert_eq!(room.last_session_file_size, 9);
+}
+
+#[tokio::test]
+async fn finalize_regression_check_finished_sibling_before_manifest_convergence() {
+    for fault in [
+        "missing",
+        "mismatch",
+        "unregistered",
+        "post",
+        "manifest",
+        "disk",
+        "pending",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("tail.flv");
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        seed_upgrade_group(&db, &source);
+        set_auto_track(&db, &source);
+        let first = dir.path().join("first.flv");
+        match fault {
+            "missing" => std::fs::remove_file(&first).unwrap(),
+            "mismatch" => std::fs::write(&first, b"shorter").unwrap(),
+            "unregistered" => db
+                .exec_batch_for_test("DELETE FROM media_file WHERE session_id='s0'")
+                .unwrap(),
+            "post" => db
+                .exec_batch_for_test(
+                    "UPDATE record_session SET post_state='cancelled' WHERE id='s0'",
+                )
+                .unwrap(),
+            "manifest" => db
+                .set_split_manifest("s0", Some("pending.split.json"))
+                .unwrap(),
+            "disk" => db
+                .exec_batch_for_test(
+                    "UPDATE record_session SET status='aborted',reason='disk_full' WHERE id='s0'",
+                )
+                .unwrap(),
+            "pending" => db
+                .exec_batch_for_test(
+                    "INSERT INTO post_output_receipt(session_id,receipt) VALUES('s0','{}')",
+                )
+                .unwrap(),
+            _ => unreachable!(),
+        }
+        store_receipt(&db, &failed_receipt(&source));
+        let lease = acquire_finalize_retry(&manifest_path(&source).to_string_lossy()).unwrap();
+        retry_finalize_with_lease(&db, "s1", lease).await.unwrap();
+        assert_eq!(
+            db.get_session("s1").unwrap().unwrap().status,
+            "failed",
+            "{fault}"
+        );
+        assert!(!source.with_extension("ass").exists(), "{fault}");
+        assert_eq!(recover_parts(&db, &Default::default()).await, (0, 0));
+        assert_eq!(
+            db.get_session("s1").unwrap().unwrap().status,
+            "failed",
+            "{fault}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn finalize_regression_source_retry_waits_for_last_group_member() {
+    if crate::ffmpeg::resolve().is_none() || crate::ffmpeg::probe_binary().is_none() {
+        eprintln!("本例需要 ffmpeg 和 ffprobe");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("tail.ts");
+    let first = dir.path().join("first.flv");
+    let db = Arc::new(Db::open(Path::new(":memory:")).unwrap());
+    seed_upgrade_group(&db, &source);
+    set_auto_track(&db, &source);
+    db.exec_batch_for_test(
+        "UPDATE record_session SET post_state='cancelled',post_error='cancelled';",
+    )
+    .unwrap();
+    let part = generate_test_part(&source).await;
+    let media = std::fs::read(part).unwrap();
+    for (id, path) in [("s1", &source), ("s0", &first)] {
+        std::fs::write(path, &media).unwrap();
+        let outcome = crate::post::run_manual_for_test(
+            db.clone(),
+            id,
+            path,
+            &Default::default(),
+            crate::post::ManualPost::Retry,
+        )
+        .await;
+        assert_eq!(outcome.state, "done", "{outcome:?}");
+        assert_eq!(outcome.path, *path);
+        assert!(!outcome.published);
+        let row = db.get_session("s1").unwrap().unwrap();
+        if id == "s1" {
+            assert_eq!(row.status, "failed");
+            assert!(!source.with_extension("ass").exists());
+        } else {
+            assert_eq!(row.status, "finished");
+            assert_eq!(
+                db.get_session("s0").unwrap().unwrap().reason.as_deref(),
+                Some("quality_upgrade")
+            );
+            assert!(source.with_extension("ass").is_file());
+        }
+    }
+}
+
+#[tokio::test]
+async fn finalize_regression_retry_receipt_registration_and_restart() {
+    use crate::post::ManualPost;
+    for manual in [None, Some(ManualPost::Retry), Some(ManualPost::Remux)] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("tail.flv");
+        let db = Arc::new(Db::open(Path::new(":memory:")).unwrap());
+        seed_upgrade_group(&db, &source);
+        set_auto_track(&db, &source);
+        db.exec_batch_for_test(
+            "UPDATE record_session SET post_state='cancelled',post_mode='convert' WHERE id='s1';
+             CREATE TRIGGER fail_publication BEFORE UPDATE OF file_path ON record_session
+             BEGIN SELECT RAISE(FAIL,'cannot register'); END;",
+        )
+        .unwrap();
+        let staged = dir.path().join("staged.mp4");
+        let target = dir.path().join("tail.mp4");
+        std::fs::write(&staged, b"published").unwrap();
+        assert!(matches!(
+            db.publish_post_output(
+                "s1",
+                crate::post::ManualPost::Retry,
+                "convert",
+                &source,
+                &staged,
+                &target
+            ),
+            Err(AppError::Published { .. })
+        ));
+        assert!(db.has_pending_post_output("s1").unwrap());
+        assert_eq!(db.get_session("s1").unwrap().unwrap().status, "failed");
+        assert!(!source.with_extension("ass").exists());
+        db.exec_batch_for_test("DROP TRIGGER fail_publication")
+            .unwrap();
+        if let Some(action) = manual {
+            let cfg = crate::post::PostConfig {
+                mode: "convert".into(),
+                ..Default::default()
+            };
+            let outcome =
+                crate::post::run_manual_for_test(db.clone(), "s1", &source, &cfg, action).await;
+            assert_eq!(outcome.state, "done");
+            assert!(outcome.published);
+        } else {
+            assert_eq!(db.recover_pending_post_outputs().unwrap(), 1);
+            let mut events = Vec::new();
+            crate::state::recover_recordings(
+                &db,
+                &crate::jobs::Jobs::new(),
+                &Default::default(),
+                true,
+                |event| events.push(event),
+            )
+            .await;
+            assert_eq!(events, [EVENT_MEDIA_CHANGED, EVENT_ROOMS_CHANGED]);
+        }
+        let row = db.get_session("s1").unwrap().unwrap();
+        assert!(!db.has_pending_post_output("s1").unwrap());
+        assert_eq!(row.file_path.as_deref(), target.to_str());
+        assert_eq!(row.status, "finished");
+        assert_eq!(row.reason.as_deref(), Some("stream_interrupted"));
+        assert!(source.with_extension("ass").is_file());
+        assert_eq!(
+            db.get_session("s0").unwrap().unwrap().reason.as_deref(),
+            Some("quality_upgrade")
+        );
+    }
+}
+
+#[tokio::test]
+async fn finalize_regression_split_ass_follows_clip_tracks_and_preserves_existing() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("room.flv");
+    let second = dir.path().join("room.clip01.flv");
+    let db = Db::open(Path::new(":memory:")).unwrap();
+    seed_recovery_session(&db, &first);
+    mark_finalize_failed(&db, "s1", &first, b"one", "收尾中止");
+    set_auto_track(&db, &first);
+    let master = first.with_extension("jsonl");
+    std::fs::write(
+        &master,
+        b"{\"t\":300,\"c\":\"first\"}\n{\"t\":1300,\"c\":\"second\"}\n",
+    )
+    .unwrap();
+    std::fs::write(first.with_extension("ass"), b"user edits").unwrap();
+    let mut manifest = failed_receipt(&first);
+    manifest.version = 3;
+    manifest.writer_started_ms = Some(100_000);
+    manifest.danmaku_windows = vec![(0, 1000), (1000, 2000)];
+    manifest.clips[0].end = Some(1);
+    let mut tail = clip("s2", &second, 1, None);
+    tail.final_path = Some(tail.path.clone());
+    manifest.clips.push(tail);
+    store_receipt(&db, &manifest);
+    assert_eq!(recover_parts(&db, &Default::default()).await, (1, 3));
+    assert_eq!(db.get_session("s1").unwrap().unwrap().status, "failed");
+    assert!(!second.with_extension("ass").exists());
+    std::fs::write(&second, b"two").unwrap();
+    assert_eq!(recover_parts(&db, &Default::default()).await, (2, 6));
+    assert!(db.session_auto_ass("s2").unwrap());
+    assert_eq!(db.get_session("s2").unwrap().unwrap().status, "finished");
+    assert_eq!(
+        std::fs::read(first.with_extension("ass")).unwrap(),
+        b"user edits"
+    );
+    let text = std::fs::read_to_string(second.with_extension("ass")).unwrap();
+    assert!(text.contains("second") && !text.contains("first"));
+}
+
+async fn check_startup_events(completed: Option<bool>) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("room.flv");
+    let db = Db::open(Path::new(":memory:")).unwrap();
+    seed_recovery_session(&db, &source);
+    mark_finalize_failed(&db, "s1", &source, b"output", "收尾中止");
+    if let Some(completed) = completed {
+        let mut manifest = failed_receipt(&source);
+        manifest.completed = completed;
+        store_receipt(&db, &manifest);
+    }
+    let mut events = Vec::new();
+    let jobs = crate::jobs::Jobs::new();
+    crate::state::recover_recordings(&db, &jobs, &Default::default(), false, |event| {
+        let room = db.get_room("r1").unwrap().unwrap();
+        assert_eq!(room.last_session_status.as_deref(), Some("finished"));
+        assert!(db.split_manifest_for("s1").unwrap().is_none());
+        assert!(
+            jobs.running_records().is_empty(),
+            "收到刷新事件时启动恢复仍占用重试入口"
+        );
+        events.push(event);
+    })
+    .await;
+    assert_eq!(db.get_session("s1").unwrap().unwrap().status, "finished");
+    assert_eq!(events, [EVENT_MEDIA_CHANGED, EVENT_ROOMS_CHANGED]);
+    crate::state::recover_recordings(&db, &jobs, &Default::default(), false, |event| {
+        panic!("重复事件 {event}")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn finalize_regression_startup_events_after_merge() {
+    check_startup_events(Some(false)).await;
+}
+
+#[tokio::test]
+async fn finalize_regression_startup_events_completed_receipt() {
+    check_startup_events(Some(true)).await;
+}
+
+#[tokio::test]
+async fn finalize_regression_startup_events_legacy() {
+    check_startup_events(None).await;
+}
+
+#[tokio::test]
+async fn finalize_regression_auto_ass_preserves_existing_file_and_app_exit_sibling() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("tail.flv");
+    let db = Db::open(Path::new(":memory:")).unwrap();
+    seed_upgrade_group(&db, &source);
+    db.exec_batch_for_test(
+        "UPDATE record_session SET status='aborted',reason='app_exit' WHERE id='s0';",
+    )
+    .unwrap();
+    set_auto_track(&db, &source);
+    let ass = source.with_extension("ass");
+    std::fs::write(&ass, b"[Script Info]").unwrap();
+    store_receipt(&db, &failed_receipt(&source));
+    assert_eq!(recover_parts(&db, &Default::default()).await, (1, 4));
+    assert_eq!(db.get_session("s1").unwrap().unwrap().status, "finished");
+    let first = db.get_session("s0").unwrap().unwrap();
+    assert_eq!(first.status, "aborted");
+    assert_eq!(first.reason.as_deref(), Some("app_exit"));
+    assert_eq!(std::fs::read(ass).unwrap(), b"[Script Info]");
+}
+
+#[test]
+fn finalize_regression_revalidates_group_and_media_before_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("tail.flv");
+    let db = Db::open(Path::new(":memory:")).unwrap();
+    seed_upgrade_group(&db, &source);
+    let snapshot = db.group_sessions("s0").unwrap();
+    db.exec_batch_for_test(
+        "UPDATE record_session SET file_path='other.flv' WHERE id='s0';
+         UPDATE media_file SET path='other.flv' WHERE session_id='s0' AND role='main';",
+    )
+    .unwrap();
+    assert_eq!(
+        db.converge_recovered_finalize_sessions(&snapshot).unwrap(),
+        0
+    );
+    let snapshot = db.group_sessions("s0").unwrap();
+    seed_recovery_session_with_id(&db, &dir.path().join("new.flv"), "s2");
+    db.set_session_group("s2", "s0", 2, None).unwrap();
+    assert_eq!(
+        db.converge_recovered_finalize_sessions(&snapshot).unwrap(),
+        0
+    );
+    assert_eq!(db.get_session("s1").unwrap().unwrap().status, "failed");
+}
+
+#[tokio::test]
+async fn finalize_regression_auto_ass_only_on_newly_converged_sessions() {
+    for enabled in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("track.flv");
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        seed_recovery_session(&db, &source);
+        mark_finalize_failed(&db, "s1", &source, b"output", "收尾中止");
+        set_auto_track(&db, &source);
+        if !enabled {
+            db.exec_batch_for_test("UPDATE record_session SET auto_ass=0")
+                .unwrap();
+        }
+        db.set_setting(
+            "record.danmaku_auto_ass",
+            if enabled { "false" } else { "true" },
+        )
+        .unwrap();
+        store_receipt(&db, &failed_receipt(&source));
+        assert_eq!(recover_parts(&db, &Default::default()).await, (1, 6));
+        assert_eq!(db.get_session("s1").unwrap().unwrap().status, "finished");
+        let ass = source.with_extension("ass");
+        assert_eq!(ass.is_file(), enabled);
+        if enabled {
+            assert!(std::fs::read_to_string(&ass).unwrap().contains("first"));
+            std::fs::remove_file(&ass).unwrap();
+            assert_eq!(recover_parts(&db, &Default::default()).await, (0, 0));
+            assert!(!ass.exists());
+        }
+    }
+}
+
+fn manual_changes(
+    session: &RecordSession,
+    outcome: &crate::post::PostOutcome,
+) -> Vec<(&'static str, Option<String>)> {
+    let mut changes = vec![];
+    crate::commands::manual_post_changes(session, outcome, |event, group| {
+        changes.push((event, group.map(str::to_owned)));
+    });
+    changes
+}
+
+fn assert_manual_success(changes: &[(&str, Option<String>)], group: &str) {
+    assert_eq!(changes.len(), 3, "{changes:?}");
+    assert!(changes.contains(&(EVENT_MEDIA_CHANGED, None)));
+    assert!(changes.contains(&(EVENT_ROOMS_CHANGED, None)));
+    assert!(changes.contains(&("recording://report-changed", Some(group.to_owned()))));
+}
+
+#[tokio::test]
+async fn finalize_followup_ordinary_remux_recovers_without_receipt() {
+    use crate::post::{ManualPost, PostConfig};
+    if crate::ffmpeg::resolve().is_none() || crate::ffmpeg::probe_binary().is_none() {
+        eprintln!("本例需要 ffmpeg 和 ffprobe");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("ordinary.flv");
+    let part = generate_test_part(&source).await;
+    let db = Arc::new(Db::open(Path::new(":memory:")).unwrap());
+    seed_recovery_session(&db, &source);
+    mark_finalize_failed(&db, "s1", &source, b"", "收尾中止");
+    set_auto_track(&db, &source);
+    let mut manifest = failed_receipt(&source);
+    manifest.clips[0] = clip("s1", &source, 0, None);
+    manifest.post.mode = "custom".into();
+    manifest.post.custom_command = "-i {input} -c:v invalid_encoder_for_test {output}".into();
+    store_receipt(&db, &manifest);
+    assert_eq!(recover_parts(&db, &Default::default()).await.0, 1);
+    assert!(!part.exists() && db.split_manifest_for("s1").unwrap().is_none());
+    assert!(!db.has_pending_post_output("s1").unwrap());
+    let _media = db
+        .session_media_lock("s1")
+        .unwrap()
+        .try_write_owned()
+        .unwrap();
+    let before = db.get_session("s1").unwrap().unwrap();
+    assert_eq!(before.post_state, "failed");
+    let src = Path::new(before.file_path.as_deref().unwrap());
+    assert_ne!(src.extension().unwrap(), "mp4");
+    let cfg = PostConfig {
+        mode: "convert".into(),
+        ..Default::default()
+    };
+    let outcome =
+        crate::post::run_manual_for_test(db.clone(), "s1", src, &cfg, ManualPost::Remux).await;
+    assert_eq!(outcome.state, "done", "{outcome:?}");
+    assert!(!outcome.published && src.exists());
+    assert_eq!(outcome.path.extension().unwrap(), "mp4");
+    crate::post::validate_media(&outcome.path).await.unwrap();
+    let row = db.get_session("s1").unwrap().unwrap();
+    let room = db.get_room("r1").unwrap().unwrap();
+    let events = manual_changes(&before, &outcome);
+    assert_eq!(row.post_state, "done");
+    assert_eq!(row.file_path.as_deref(), outcome.path.to_str());
+    assert!(db.split_manifest_for("s1").unwrap().is_none());
+    assert!(crate::commands::post_retry_source(&db, &row).is_err());
+    let ass = source.with_extension("ass");
+    eprintln!(
+        "F-1 无回执转封装 {} 字节，post={}，状态={}/{:?}，房间={:?}，ASS={}，事件={events:?}",
+        outcome.size,
+        row.post_state,
+        row.status,
+        row.reason,
+        room.last_session_status,
+        ass.exists()
+    );
+    assert_eq!(row.status, "finished");
+    assert_eq!(row.reason.as_deref(), Some("stream_interrupted"));
+    assert_eq!(room.last_session_status.as_deref(), Some("finished"));
+    assert!(ass.is_file());
+    assert!(outcome.recovered_finalize);
+    assert_manual_success(&events, "s1");
+}
+
+fn seed_old_handoff(db: &Db, first: &Path, next: &Path, media: &[u8]) {
+    seed_recovery_session_with_id(db, first, "s0");
+    db.set_session_group("s0", "s0", 0, None).unwrap();
+    db.set_setting(crate::settings::KEY_AUTO_MERGE_QUALITY, "true")
+        .unwrap();
+    db.auto_begin("s0").unwrap();
+    seed_recovery_session(db, next);
+    db.set_session_group("s1", "s0", 1, Some("quality_upgrade"))
+        .unwrap();
+    db.mark_handover("s0", "s1").unwrap();
+    db.auto_handoff("s0", "s1", true, false).unwrap();
+    mark_finalize_failed(db, "s0", first, media, "收尾中止");
+    db.exec_batch_for_test(
+        "UPDATE record_session SET ended_at=101 WHERE id='s0';
+         UPDATE record_session SET started_at=102 WHERE id='s1';",
+    )
+    .unwrap();
+    std::fs::write(next, media).unwrap();
+    db.auto_end("s1", false).unwrap();
+    db.finish_session_with_post_and_video(
+        "s1",
+        "finished",
+        "stream_ended",
+        103,
+        &next.to_string_lossy(),
+        media.len() as i64,
+        Some(&next.to_string_lossy()),
+        "source",
+        "done",
+        false,
+        None,
+        None,
+        0,
+        None,
+        Some(1000),
+        None,
+        true,
+    )
+    .unwrap();
+    assert_eq!(db.auto_rows().unwrap()[0].state, "waiting");
+    assert_eq!(db.pending_clip_groups().unwrap(), ["s0"]);
+    assert!(!db.auto_eligible("s0").unwrap());
+}
+
+#[tokio::test]
+async fn finalize_followup_old_handoff_manifest_restores_pairs_and_eligibility() {
+    if crate::ffmpeg::resolve().is_none() || crate::ffmpeg::probe_binary().is_none() {
+        eprintln!("本例需要 ffmpeg 和 ffprobe");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("old.ts");
+    let next = dir.path().join("next.ts");
+    let media = std::fs::read(generate_test_part(&dir.path().join("sample.ts")).await).unwrap();
+    let db = Db::open(&dir.path().join("handoff.db")).unwrap();
+    seed_old_handoff(&db, &first, &next, &media);
+    let mut manifest = failed_receipt(&first);
+    manifest.session_id = "s0".into();
+    manifest.clips[0].id = "s0".into();
+    store_receipt(&db, &manifest);
+    db.exec_batch_for_test(
+        "CREATE TRIGGER preserve_next BEFORE UPDATE ON record_session WHEN OLD.id='s1'
+         BEGIN SELECT RAISE(FAIL,'rewrote finished next session'); END;",
+    )
+    .unwrap();
+    assert_eq!(
+        recover_parts(&db, &Default::default()).await,
+        (1, media.len() as u64)
+    );
+    assert!(db.split_manifest_for("s0").unwrap().is_none());
+    let old = db.get_session("s0").unwrap().unwrap();
+    assert_eq!(old.status, "finished");
+    let sql = rusqlite::Connection::open(dir.path().join("handoff.db")).unwrap();
+    let tail: Option<String> = sql
+        .query_row(
+            "SELECT old_tail FROM clip_link WHERE old_root='s0'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let pairs = db.clip_pairs("s0").unwrap();
+    let eligible = db.auto_eligible("s0").unwrap();
+    let summary =
+        serde_json::to_value(crate::cross_clip::summary(&db, "s0").await.unwrap()).unwrap();
+    let pending = db.pending_clip_groups().unwrap();
+    eprintln!("F-2 旧段={:?}，尾片段={tail:?}，允许自动合并={eligible}，交界={pairs:?}，分析={summary}，待处理={pending:?}", old.reason);
+    assert_eq!(old.reason.as_deref(), Some("quality_upgrade"));
+    assert_eq!(tail.as_deref(), Some("s0"));
+    assert_eq!(
+        db.get_session("s1").unwrap().unwrap().reason.as_deref(),
+        Some("stream_ended")
+    );
+    assert!(eligible);
+    assert_eq!(pairs, [("s0".to_owned(), "s1".to_owned())]);
+    assert_eq!(summary["checked"], 1);
+    assert!(pending.is_empty());
+    assert_eq!(recover_parts(&db, &Default::default()).await, (0, 0));
+    assert!(db.pending_clip_groups().unwrap().is_empty());
+
+    let rows = db.group_sessions("s0").unwrap();
+    let preview = crate::cross_clip::prepare(&db, &rows, &[first.clone(), next.clone()])
+        .await
+        .unwrap()
+        .preview;
+    assert!(!preview.transcode);
+    let result = crate::commands::run_merge_inner(
+        &db,
+        &crate::jobs::Jobs::new(),
+        dir.path(),
+        rows,
+        None,
+        None,
+        crate::commands::MergeRequest::Automatic {
+            group: "s0".into(),
+            version: preview.token,
+        },
+    )
+    .await
+    .unwrap();
+    crate::post::validate_media(Path::new(&result.path))
+        .await
+        .unwrap();
+    assert!(db.auto_rows().unwrap().is_empty());
+    assert_eq!(std::fs::read(first).unwrap(), media);
+    assert_eq!(std::fs::read(next).unwrap(), media);
+}
+
+#[tokio::test]
+async fn finalize_followup_recover_split_successor_preserves_handoff_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("old.ts");
+    let next = dir.path().join("next.ts");
+    let next_tail = dir.path().join("next-tail.ts");
+    let db = Db::open(Path::new(":memory:")).unwrap();
+    seed_old_handoff(&db, &first, &next, b"first");
+    mark_finalize_failed(&db, "s1", &next, b"second", "收尾中止");
+    std::fs::write(&next_tail, b"third").unwrap();
+    let mut manifest = failed_receipt(&next);
+    manifest.clips[0].started_at = 102;
+    manifest.clips[0].ended_at = 103;
+    manifest.clips[0].end = Some(1);
+    let mut last = clip("s1-tail", &next_tail, 1, None);
+    last.started_at = 103;
+    last.ended_at = 104;
+    last.reason = Some("duration".into());
+    last.final_path = Some(last.path.clone());
+    last.post_state = Some("done".into());
+    manifest.clips.push(last);
+    store_receipt(&db, &manifest);
+    let lease = acquire_finalize_retry(manifest_path(&next).to_str().unwrap()).unwrap();
+    retry_finalize_with_lease(&db, "s1", lease).await.unwrap();
+    assert_eq!(
+        db.get_session("s0").unwrap().unwrap().reason.as_deref(),
+        Some("quality_upgrade")
+    );
+    assert_eq!(
+        db.clip_pairs("s0").unwrap(),
+        [("s0".to_owned(), "s1".to_owned())]
+    );
+    for id in ["s1", "s1-tail"] {
+        let row = db.get_session(id).unwrap().unwrap();
+        assert_eq!(row.reason.as_deref(), Some("stream_interrupted"));
+    }
+}
+
+#[tokio::test]
+async fn finalize_followup_manual_retry_binds_only_the_last_split_before_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("old.ts");
+    let tail = dir.path().join("tail.ts");
+    let next = dir.path().join("next.ts");
+    let db = Db::open(Path::new(":memory:")).unwrap();
+    seed_old_handoff(&db, &first, &next, b"first");
+    let mut manifest = failed_receipt(&first);
+    manifest.session_id = "s0".into();
+    manifest.clips[0].id = "s0".into();
+    manifest.clips[0].end = Some(1);
+    let mut last = clip("s0-tail", &tail, 1, None);
+    last.reason = Some("duration".into());
+    last.final_path = Some(last.path.clone());
+    last.post_state = Some("done".into());
+    manifest.clips.push(last);
+    store_receipt(&db, &manifest);
+    let file = manifest_path(&first);
+    let retry = || acquire_finalize_retry(file.to_str().unwrap()).unwrap();
+    assert!(retry_finalize_with_lease(&db, "s0", retry()).await.is_err());
+    assert_eq!(db.get_session("s0").unwrap().unwrap().status, "failed");
+    assert!(db.clip_pairs("s0").unwrap().is_empty());
+    assert!(file.exists());
+    std::fs::write(&tail, b"tail").unwrap();
+    retry_finalize_with_lease(&db, "s0", retry()).await.unwrap();
+    assert!(!file.exists());
+    for id in ["s0", "s0-tail"] {
+        let row = db.get_session(id).unwrap().unwrap();
+        assert_eq!(row.status, "finished");
+        assert_eq!(row.reason.as_deref(), Some("quality_upgrade"));
+    }
+    let next = db.get_session("s1").unwrap().unwrap();
+    assert_eq!(next.reason.as_deref(), Some("stream_ended"));
+    assert_eq!(next.clip_index, 2);
+    assert_eq!(
+        db.clip_pairs("s0").unwrap(),
+        [("s0-tail".to_owned(), "s1".to_owned())]
+    );
+    // 自动合并只处理未切片的升档组。
+    assert!(!db.auto_eligible("s0").unwrap());
+}
+
+#[tokio::test]
+async fn finalize_followup_handoff_rejects_ambiguous_or_incomplete_evidence() {
+    for sql in [
+        "UPDATE record_session SET split_reason='duration' WHERE id='s1'",
+        "UPDATE record_session SET clip_index=2 WHERE id='s1'",
+        "UPDATE record_session SET group_id='s1' WHERE id='s1'",
+        "UPDATE record_session SET started_at=500,ended_at=501 WHERE id='s1'",
+        "UPDATE record_session SET status='failed',reason='disk_lost' WHERE id='s1'",
+        "UPDATE record_session SET post_state='cancelled' WHERE id='s1'",
+        "UPDATE record_session SET split_manifest='pending' WHERE id='s1'",
+        "UPDATE clip_link SET old_tail='wrong'",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        seed_old_handoff(
+            &db,
+            &dir.path().join("old.ts"),
+            &dir.path().join("next.ts"),
+            b"media",
+        );
+        seed_recovery_session_with_id(&db, &dir.path().join("other.ts"), "wrong");
+        db.exec_batch_for_test(sql).unwrap();
+        db.exec_batch_for_test(
+            "CREATE TRIGGER preserve_link BEFORE UPDATE ON clip_link
+            BEGIN SELECT RAISE(FAIL,'overrode ambiguous link'); END;",
+        )
+        .unwrap();
+        assert_eq!(
+            reconcile_recovered_finalize(&db, "s0").await.unwrap(),
+            0,
+            "{sql}"
+        );
+        let old = db.get_session("s0").unwrap().unwrap();
+        assert_eq!(old.reason.as_deref(), Some("finalize_failed"));
+        assert!(old.error.is_some());
+        assert!(!db.auto_eligible("s0").unwrap());
+        assert!(db.clip_pairs("s0").unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn finalize_followup_remux_recovers_old_handoff_but_preserves_normal_sessions() {
+    use crate::post::{ManualPost, PostConfig};
+    if crate::ffmpeg::resolve().is_none() || crate::ffmpeg::probe_binary().is_none() {
+        eprintln!("本例需要 ffmpeg 和 ffprobe");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("old.ts");
+    let next = dir.path().join("next.ts");
+    let media = std::fs::read(generate_test_part(&dir.path().join("input.ts")).await).unwrap();
+    let db = Arc::new(Db::open(Path::new(":memory:")).unwrap());
+    seed_old_handoff(&db, &first, &next, &media);
+    set_auto_track(&db, &next);
+    db.exec_batch_for_test(
+        "UPDATE record_session SET post_state='failed',post_error='failed' WHERE id='s0';
+         CREATE TRIGGER preserve_next BEFORE UPDATE OF status,reason ON record_session WHEN OLD.id='s1'
+         BEGIN SELECT RAISE(FAIL,'rewrote finished session'); END;",
+    ).unwrap();
+    let cfg = PostConfig {
+        mode: "convert".into(),
+        ..Default::default()
+    };
+    for (id, path) in [("s0", &first), ("s1", &next)] {
+        let guard = db
+            .session_media_lock(id)
+            .unwrap()
+            .try_write_owned()
+            .unwrap();
+        let before = db.get_session(id).unwrap().unwrap();
+        assert!(!db.has_pending_post_output(id).unwrap());
+        let outcome =
+            crate::post::run_manual_for_test(db.clone(), id, path, &cfg, ManualPost::Remux).await;
+        drop(guard);
+        assert_eq!(outcome.state, "done", "{outcome:?}");
+        assert_eq!(outcome.recovered_finalize, id == "s0");
+        assert!(path.is_file());
+        assert_manual_success(&manual_changes(&before, &outcome), "s0");
+        assert!(db.auto_eligible("s0").unwrap());
+        assert_eq!(
+            db.clip_pairs("s0").unwrap(),
+            [("s0".to_owned(), "s1".to_owned())]
+        );
+        assert_eq!(
+            db.get_session("s1").unwrap().unwrap().reason.as_deref(),
+            Some("stream_ended")
+        );
+        assert!(!next.with_extension("ass").exists());
+    }
+}
+
+#[tokio::test]
+async fn finalize_followup_retry_reports_group_after_delivery_is_joined() {
+    use crate::post::ManualPost;
+    if crate::ffmpeg::resolve().is_none() || crate::ffmpeg::probe_binary().is_none() {
+        eprintln!("本例需要 ffmpeg 和 ffprobe");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("retry.ts");
+    let db = Arc::new(Db::open(Path::new(":memory:")).unwrap());
+    seed_upgrade_group(&db, &source);
+    let part = generate_test_part(&dir.path().join("input.ts")).await;
+    mark_finalize_failed(
+        &db,
+        "s1",
+        &source,
+        &std::fs::read(part).unwrap(),
+        "收尾中止",
+    );
+    db.exec_batch_for_test(
+        "UPDATE record_session SET post_state='failed',post_error='error' WHERE id='s1'",
+    )
+    .unwrap();
+    db.begin_recording_report("s0", "r1").unwrap();
+    db.record_recording_change(&crate::db::recording_report::RecordingChange {
+        group_id: "s0".into(),
+        change_key: "line:s1:1->2".into(),
+        old_id: "s1".into(),
+        new_id: "s1".into(),
+        reason: "line".into(),
+        from_quality: None,
+        to_quality: None,
+        from_format: None,
+        to_format: None,
+        from_codec: None,
+        to_codec: None,
+        from_line: Some("阿里云".into()),
+        to_line: Some("华为云".into()),
+        line_changed: Some(true),
+    })
+    .unwrap();
+    let report = db.recording_report("s0").unwrap();
+    assert_eq!(report["changes"].as_array().unwrap().len(), 1);
+    assert!(report["changes"][0].get("delivery").is_none());
+    let _media = db
+        .session_media_lock("s1")
+        .unwrap()
+        .try_write_owned()
+        .unwrap();
+    let before = db.get_session("s1").unwrap().unwrap();
+    let src = crate::commands::post_retry_source(&db, &before).unwrap();
+    let bad = crate::post::PostConfig {
+        mode: "custom".into(),
+        custom_command: "-i {input} -c:v invalid_encoder_for_test {output}".into(),
+        ..Default::default()
+    };
+    let failed =
+        crate::post::run_manual_for_test(db.clone(), "s1", &src, &bad, ManualPost::Retry).await;
+    assert_eq!(failed.state, "failed");
+    assert!(!failed.recovered_finalize);
+    assert_eq!(
+        manual_changes(&before, &failed),
+        [(EVENT_ROOMS_CHANGED, None)]
+    );
+    assert!(db.recording_report("s0").unwrap()["changes"][0]
+        .get("delivery")
+        .is_none());
+    let before = db.get_session("s1").unwrap().unwrap();
+    let src = crate::commands::post_retry_source(&db, &before).unwrap();
+    let result = crate::post::run_manual_for_test(
+        db.clone(),
+        "s1",
+        &src,
+        &Default::default(),
+        ManualPost::Retry,
+    )
+    .await;
+    assert_eq!(result.state, "done", "{result:?}");
+    assert!(result.recovered_finalize);
+    drop(_media);
+    let mut events = vec![];
+    crate::commands::manual_post_changes(&before, &result, |event, group| {
+        if let Some(group) = group {
+            assert_eq!(
+                db.recording_report(group).unwrap()["changes"][0]["delivery"],
+                "joined"
+            );
+        }
+        events.push((event, group.map(str::to_owned)));
+    });
+    let after = db.get_session("s1").unwrap().unwrap();
+    assert!(crate::commands::post_retry_source(&db, &after).is_err());
+    let report = db.recording_report("s0").unwrap();
+    assert_eq!(report["changes"][0]["delivery"], "joined");
+    eprintln!("F-3 重试后报告 delivery=joined，事件={events:?}");
+    assert_manual_success(&events, "s0");
 }

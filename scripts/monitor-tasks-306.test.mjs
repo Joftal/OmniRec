@@ -939,7 +939,12 @@ test("306 old sessions and recordings keep their stored names without current-ca
     "2K 原画（高帧率） · 2560 × 1440",
   );
 
-  const tasksSource = read("../src/features/tasks/TasksPage.tsx");
+  const tasksSource = [
+    read("../src/features/tasks/TasksPage.tsx"),
+    read("../src/features/tasks/TaskList.tsx"),
+    read("../src/features/tasks/TaskListRows.tsx"),
+    read("../src/features/tasks/TaskPresentation.tsx"),
+  ].join("\n");
   assert.match(tasksSource, /stripQualityMediaSuffix\(raw\)/);
   assert.match(tasksSource, /resolveRunMediaSpec\(/);
   assert.match(tasksSource, /qualityPendingText\(\)/);

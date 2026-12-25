@@ -9,15 +9,26 @@ import { registerHooks } from "node:module";
 import {
   PROXY_SETTING_KEYS,
   countDeferredSettingChanges,
+  deferredSettingsChanges,
+  hasDeferredSettingChanges,
   normalizeSettingValue,
   settingValuesEqual,
   settingsChanges,
 } from "../src/features/settings/settingsDiff.ts";
 import {
+  applySettingsSaveResult,
+  followProxyRuntimeSettings,
+  hasPendingSettingsDraft,
+  parseSettingsBaseline,
+  planSettingsSave,
+} from "../src/features/settings/settingsDraft.ts";
+import {
   buildSettingsUndo,
   buildUndoSettingsUpdate,
+  createSettingsUndoGate,
   isProxyConflictError,
   normalizeSettingsUpdateResult,
+  runWhenSettingsUndoIdle,
 } from "../src/features/settings/settingsUndo.ts";
 
 // Node 直接加载 src/lib/proxy.ts 时，把它的 "./ipc" 依赖映射到测试桩；每个用例用 query 取独立模块实例。
@@ -146,6 +157,560 @@ test("settingsChanges 与脏计数共用规范化比较：平台集合忽略顺�
     countDeferredSettingChanges(base, { ...base, closeAction: "quit", preventSleep: true }),
     0,
   );
+});
+
+test("deferredSettingsChanges 与脏计数共用排除即时键和规范化代理集合的真实差异口径", () => {
+  const base = {
+    theme: "light",
+    language: "zh-CN",
+    notifyEnabled: true,
+    proxyEnabled: false,
+    proxyUrl: "",
+    proxyPlatforms: ["douyu", "bilibili"],
+    closeAction: "tray",
+    preventSleep: false,
+    monitorIntervalSec: 30,
+  };
+  // 同值 patch（新对象但值完全相同）不算改动。
+  assert.deepEqual(deferredSettingsChanges(base, { ...base }), {});
+  assert.equal(hasDeferredSettingChanges(base, { ...base }), false);
+  // 代理平台集合仅重排/重复不算改动。
+  assert.deepEqual(
+    deferredSettingsChanges(base, { ...base, proxyPlatforms: ["bilibili", "douyu", "douyu"] }),
+    {},
+  );
+  assert.equal(
+    hasDeferredSettingChanges(base, { ...base, proxyPlatforms: ["bilibili", "douyu"] }),
+    false,
+  );
+  // 即时落库键不计入草稿。
+  assert.deepEqual(
+    deferredSettingsChanges(base, { ...base, closeAction: "quit", preventSleep: true }),
+    {},
+  );
+  assert.equal(
+    countDeferredSettingChanges(base, { ...base, closeAction: "quit", preventSleep: true }),
+    0,
+  );
+  // 真实延迟修改排除即时键，代理集合按集合规范化后比较。
+  assert.deepEqual(
+    deferredSettingsChanges(base, {
+      ...base,
+      theme: "dark",
+      proxyPlatforms: ["huya"],
+      closeAction: "quit",
+      preventSleep: true,
+    }),
+    { theme: "dark", proxyPlatforms: ["huya"] },
+  );
+  assert.equal(
+    countDeferredSettingChanges(base, {
+      ...base,
+      theme: "dark",
+      proxyPlatforms: ["huya"],
+      closeAction: "quit",
+    }),
+    2,
+  );
+  // 编辑后复原回到无差异。
+  const edited = { ...base, theme: "dark", proxyPlatforms: ["huya"] };
+  assert.equal(hasDeferredSettingChanges(base, edited), true);
+  assert.equal(hasDeferredSettingChanges(base, { ...base }), false);
+});
+
+test("planSettingsSave 区分加载失败、无差异清理与真实更新，且不把同值/复原/即时同步当草稿", () => {
+  const base = {
+    theme: "light",
+    language: "zh-CN",
+    notifyEnabled: true,
+    proxyEnabled: false,
+    proxyUrl: "",
+    proxyPlatforms: ["douyu", "bilibili"],
+    closeAction: "tray",
+    preventSleep: false,
+    monitorIntervalSec: 30,
+  };
+  const initialJson = JSON.stringify(base);
+  assert.deepEqual(planSettingsSave({ loadFailed: true, form: base, initialJson }), {
+    kind: "failed",
+  });
+  assert.deepEqual(planSettingsSave({ loadFailed: false, form: null, initialJson }), {
+    kind: "failed",
+  });
+  assert.deepEqual(planSettingsSave({ loadFailed: false, form: base, initialJson: "" }), {
+    kind: "failed",
+  });
+  assert.deepEqual(planSettingsSave({ loadFailed: false, form: base, initialJson: "{bad" }), {
+    kind: "failed",
+  });
+  // 已加载且无实际差异：不改库、不产生撤销。
+  assert.deepEqual(planSettingsSave({ loadFailed: false, form: { ...base }, initialJson }), {
+    kind: "clean",
+  });
+  assert.deepEqual(
+    planSettingsSave({
+      loadFailed: false,
+      form: {
+        ...base,
+        proxyPlatforms: ["bilibili", "douyu", "bilibili"],
+        closeAction: "quit",
+        preventSleep: true,
+      },
+      initialJson,
+    }),
+    { kind: "clean" },
+  );
+  // 编辑后复原同样回落到 clean。
+  assert.deepEqual(
+    planSettingsSave({ loadFailed: false, form: { ...base, theme: "dark" }, initialJson }).kind,
+    "update",
+  );
+  assert.deepEqual(planSettingsSave({ loadFailed: false, form: { ...base }, initialJson }), {
+    kind: "clean",
+  });
+
+  const form = {
+    ...base,
+    theme: "dark",
+    proxyUrl: "http://127.0.0.1:8080",
+    proxyPlatforms: ["huya"],
+    closeAction: "quit",
+    preventSleep: true,
+    monitorIntervalSec: 15,
+  };
+  const plan = planSettingsSave({ loadFailed: false, form, initialJson });
+  assert.equal(plan.kind, "update");
+  assert.equal(plan.kind === "update" && plan.proxyChanged, true);
+  assert.deepEqual(plan.kind === "update" ? Object.keys(plan.changed).sort() : [], [
+    "monitorIntervalSec",
+    "proxyPlatforms",
+    "proxyUrl",
+    "theme",
+  ]);
+  assert.equal(plan.kind === "update" && "closeAction" in plan.changed, false);
+  assert.equal(plan.kind === "update" && "preventSleep" in plan.changed, false);
+  assert.deepEqual(plan.kind === "update" ? plan.previous : null, base);
+
+  const themePlan = planSettingsSave({
+    loadFailed: false,
+    form: { ...base, theme: "dark" },
+    initialJson,
+  });
+  assert.equal(themePlan.kind, "update");
+  assert.equal(themePlan.kind === "update" && themePlan.proxyChanged, false);
+
+  assert.equal(parseSettingsBaseline(initialJson)?.theme, "light");
+  for (const invalid of ["", "{", "[]", "null", "1", "\"text\""]) {
+    assert.equal(parseSettingsBaseline(invalid), null);
+  }
+});
+
+test("applySettingsSaveResult 保留保存期间真实新草稿/外部基线/即时同步，并用实际差异判定 pending", () => {
+  const base = {
+    theme: "light",
+    language: "zh-CN",
+    proxyEnabled: false,
+    proxyUrl: "",
+    proxyPlatforms: ["bilibili", "douyu"],
+    closeAction: "tray",
+    preventSleep: false,
+    monitorIntervalSec: 30,
+  };
+  const formAtStart = {
+    ...base,
+    proxyUrl: "http://127.0.0.1:8080",
+    theme: "dark",
+  };
+  const saved = { ...formAtStart };
+  const transition = (formNow, baselineNow = { ...base }, result = { ...saved }) => {
+    const { nextForm, nextBaseline } = applySettingsSaveResult({
+      previous: base,
+      formAtStart,
+      formNow,
+      baselineNow,
+      saved: result,
+    });
+    return {
+      nextForm,
+      nextBaseline,
+      pending: hasPendingSettingsDraft({
+        loadFailed: false,
+        form: nextForm,
+        baseline: nextBaseline,
+      }),
+    };
+  };
+
+  // 保存期间同值 patch（新对象但值相同）：不得制造假脏。
+  let step = transition({ ...formAtStart });
+  assert.equal(step.pending, false);
+  assert.deepEqual(step.nextForm, saved);
+  assert.deepEqual(step.nextBaseline, saved);
+
+  // 编辑后再复原：也不得制造假脏。
+  step = transition({ ...formAtStart, monitorIntervalSec: 60 });
+  assert.equal(step.pending, true);
+  step = transition({ ...formAtStart });
+  assert.equal(step.pending, false);
+
+  // 保存期间出现真实新草稿：留页并能继续保存。
+  step = transition({
+    ...formAtStart,
+    language: "en-US",
+    proxyPlatforms: ["douyu", "bilibili", "huya"],
+  });
+  assert.equal(step.pending, true);
+  assert.equal(step.nextForm.language, "en-US");
+  assert.deepEqual(step.nextForm.proxyPlatforms, ["douyu", "bilibili", "huya"]);
+  assert.equal(step.nextBaseline.language, "zh-CN");
+  assert.equal(step.nextBaseline.theme, "dark");
+
+  // 保存期间把刚保存的字段改回旧基线值：仍是有待保存的新草稿。
+  step = transition({ ...formAtStart, proxyUrl: base.proxyUrl });
+  assert.equal(step.pending, true);
+  assert.equal(step.nextForm.proxyUrl, "");
+  assert.equal(step.nextBaseline.proxyUrl, "http://127.0.0.1:8080");
+
+  // 保存期间代理平台只重排/重复：规范化后仍是干净。
+  step = transition({ ...formAtStart, proxyPlatforms: ["douyu", "bilibili", "bilibili"] });
+  assert.equal(step.pending, false);
+  assert.deepEqual(step.nextForm.proxyPlatforms, formAtStart.proxyPlatforms);
+
+  // 保存期间外部基线同步（例如顶栏语言）不能被旧回包覆盖。
+  step = transition(
+    { ...formAtStart, language: "en-US" },
+    { ...base, language: "en-US" },
+    { ...formAtStart, language: "zh-CN" },
+  );
+  assert.equal(step.pending, false);
+  assert.equal(step.nextForm.language, "en-US");
+  assert.equal(step.nextBaseline.language, "en-US");
+
+  // 保存期间即时设置同步：不计入草稿，但表单和基线的新值都要保留。
+  const savedImmediate = { ...formAtStart, preventSleep: false, closeAction: "tray" };
+  step = transition(
+    { ...formAtStart, preventSleep: true, closeAction: "quit" },
+    { ...base, preventSleep: false },
+    savedImmediate,
+  );
+  assert.equal(step.pending, false);
+  assert.equal(step.nextForm.preventSleep, true);
+  assert.equal(step.nextForm.closeAction, "quit");
+  step = transition(
+    { ...formAtStart, preventSleep: true },
+    { ...base, preventSleep: true },
+    savedImmediate,
+  );
+  assert.equal(step.pending, false);
+  assert.equal(step.nextForm.preventSleep, true);
+  assert.equal(step.nextBaseline.preventSleep, true);
+
+  // 清脏后等待 proxyRuntime 窗口期间又编辑/复原：按最新状态判断 pending。
+  step = transition({ ...formAtStart });
+  assert.equal(step.pending, false);
+  const editedWhileWaiting = { ...step.nextForm, theme: "system" };
+  assert.equal(
+    hasPendingSettingsDraft({
+      loadFailed: false,
+      form: editedWhileWaiting,
+      baseline: step.nextBaseline,
+    }),
+    true,
+  );
+  assert.equal(
+    hasPendingSettingsDraft({
+      loadFailed: false,
+      form: { ...step.nextForm },
+      baseline: step.nextBaseline,
+    }),
+    false,
+  );
+
+  // 加载失败或基线/表单缺失始终阻断。
+  assert.equal(
+    hasPendingSettingsDraft({ loadFailed: true, form: step.nextForm, baseline: step.nextBaseline }),
+    true,
+  );
+  assert.equal(
+    hasPendingSettingsDraft({ loadFailed: false, form: null, baseline: step.nextBaseline }),
+    true,
+  );
+  assert.equal(
+    hasPendingSettingsDraft({ loadFailed: false, form: step.nextForm, baseline: null }),
+    true,
+  );
+});
+
+test("settings_update 落地后等待 proxyRuntime 期间再次变更主题/语言：空差异不算新草稿，真实编辑保留", () => {
+  const base = {
+    theme: "light",
+    language: "zh-CN",
+    proxyEnabled: false,
+    proxyUrl: "",
+    proxyPlatforms: ["bilibili", "douyu"],
+    closeAction: "tray",
+    preventSleep: false,
+    monitorIntervalSec: 30,
+  };
+  const formAtStart = { ...base, proxyUrl: "http://127.0.0.1:8080" };
+  const saved = { ...formAtStart };
+  const applied = applySettingsSaveResult({
+    previous: base,
+    formAtStart,
+    formNow: formAtStart,
+    baselineNow: base,
+    saved,
+  });
+  // syncExternal 在等待运行快照期间把新的主题/语言同时并入表单与基线。
+  const syncedForm = { ...applied.nextForm, theme: "system", language: "en-US" };
+  const syncedBaseline = { ...applied.nextBaseline, theme: "system", language: "en-US" };
+  assert.equal(
+    hasPendingSettingsDraft({
+      loadFailed: false,
+      form: syncedForm,
+      baseline: syncedBaseline,
+    }),
+    false,
+    "empty actual diff after external sync must not be reported as a new draft",
+  );
+  assert.equal(
+    planSettingsSave({
+      loadFailed: false,
+      form: syncedForm,
+      initialJson: JSON.stringify(syncedBaseline),
+    }).kind,
+    "clean",
+  );
+  // 等待期间真实编辑仍被保留，并按最新基线计算待保存差异。
+  const editedForm = { ...syncedForm, theme: "dark", proxyPlatforms: ["douyu"] };
+  assert.equal(
+    hasPendingSettingsDraft({
+      loadFailed: false,
+      form: editedForm,
+      baseline: syncedBaseline,
+    }),
+    true,
+  );
+  assert.deepEqual(
+    deferredSettingsChanges(syncedBaseline, editedForm),
+    { theme: "dark", proxyPlatforms: ["douyu"] },
+  );
+});
+
+test("followProxyRuntimeSettings 按请求开始时的本地版本跟随 A→B，并过滤编辑、切 C、保存与迟到旧回包", async () => {
+  const freshB = {
+    proxyEnabled: true,
+    proxyUrl: "http://127.0.0.1:7890",
+    proxyPlatforms: ["bilibili"],
+  };
+  const freshC = { proxyEnabled: false, proxyUrl: "", proxyPlatforms: [] };
+  const errors = [];
+
+  // A(3) → B(4)：请求开始时的本地版本是 3，目标运行版本是 4，必须正常跟随。
+  const normalLoad = deferred();
+  let localRevision = 3;
+  let draft = false;
+  let saving = false;
+  let cancelled = false;
+  const normalApplied = [];
+  const normalRun = followProxyRuntimeSettings({
+    targetRevision: 4,
+    getLocalRevision: () => localRevision,
+    hasProxyDraft: () => draft,
+    isCancelled: () => cancelled,
+    isSaving: () => saving,
+    load: () => normalLoad.promise,
+    apply: (fresh, revision) => {
+      normalApplied.push({ fresh, revision });
+      localRevision = revision;
+    },
+    onError: () => errors.push("normal-error"),
+  });
+  normalLoad.resolve(freshB);
+  await normalRun;
+  assert.deepEqual(normalApplied, [{ fresh: freshB, revision: 4 }]);
+  assert.equal(localRevision, 4, "normal follow binds the runtime revision");
+  assert.deepEqual(errors, []);
+
+  // 旧运行快照 revision 不能回滚本地已绑定的新版本，也不触发多余读取/覆盖。
+  let oldSnapshotLocal = 9;
+  let oldSnapshotLoads = 0;
+  const oldSnapshotApplied = [];
+  await followProxyRuntimeSettings({
+    targetRevision: 4,
+    getLocalRevision: () => oldSnapshotLocal,
+    hasProxyDraft: () => false,
+    isCancelled: () => false,
+    isSaving: () => false,
+    load: async () => {
+      oldSnapshotLoads += 1;
+      return freshC;
+    },
+    apply: (fresh, revision) => oldSnapshotApplied.push({ fresh, revision }),
+    onError: () => errors.push("old-snapshot-error"),
+  });
+  assert.equal(oldSnapshotLocal, 9);
+  assert.equal(oldSnapshotLoads, 0);
+  assert.deepEqual(oldSnapshotApplied, []);
+
+  // 用户中途编辑代理草稿：读回期间出现草稿，旧回包不得覆盖草稿。
+  const editLoad = deferred();
+  draft = false;
+  const editApplied = [];
+  const editRun = followProxyRuntimeSettings({
+    targetRevision: 5,
+    getLocalRevision: () => localRevision,
+    hasProxyDraft: () => draft,
+    isCancelled: () => false,
+    isSaving: () => false,
+    load: () => editLoad.promise,
+    apply: (fresh, revision) => editApplied.push({ fresh, revision }),
+    onError: () => errors.push("edit-error"),
+  });
+  draft = true;
+  editLoad.resolve(freshC);
+  await editRun;
+  assert.deepEqual(editApplied, []);
+  assert.equal(localRevision, 4, "draft protection must not rewrite local revision");
+  assert.deepEqual(errors, []);
+
+  // 已切至 C：旧 effect 取消后的延迟 B 回包不能应用，C 回包正常跟随。
+  let cancelB = false;
+  let switchedLocal = 4;
+  const loadB = deferred();
+  const loadC = deferred();
+  const switched = [];
+  const runB = followProxyRuntimeSettings({
+    targetRevision: 6,
+    getLocalRevision: () => switchedLocal,
+    hasProxyDraft: () => false,
+    isCancelled: () => cancelB,
+    isSaving: () => false,
+    load: () => loadB.promise,
+    apply: (fresh, revision) => switched.push({ source: "B", fresh, revision }),
+    onError: () => switched.push("B-error"),
+  });
+  cancelB = true;
+  const runC = followProxyRuntimeSettings({
+    targetRevision: 7,
+    getLocalRevision: () => switchedLocal,
+    hasProxyDraft: () => false,
+    isCancelled: () => false,
+    isSaving: () => false,
+    load: () => loadC.promise,
+    apply: (fresh, revision) => {
+      switched.push({ source: "C", fresh, revision });
+      switchedLocal = revision;
+    },
+    onError: () => switched.push("C-error"),
+  });
+  loadC.resolve(freshC);
+  await runC;
+  loadB.resolve(freshB);
+  await runB;
+  assert.deepEqual(switched, [{ source: "C", fresh: freshC, revision: 7 }]);
+  assert.equal(switchedLocal, 7);
+
+  // 保存开始：读回期间保存已启动，旧快照不能覆盖保存结果。
+  const savingLoad = deferred();
+  const savingApplied = [];
+  let savingNow = false;
+  const savingRun = followProxyRuntimeSettings({
+    targetRevision: 8,
+    getLocalRevision: () => 7,
+    hasProxyDraft: () => false,
+    isCancelled: () => false,
+    isSaving: () => savingNow,
+    load: () => savingLoad.promise,
+    apply: (fresh, revision) => savingApplied.push({ fresh, revision }),
+    onError: () => errors.push("saving-error"),
+  });
+  savingNow = true;
+  savingLoad.resolve(freshB);
+  await savingRun;
+  assert.deepEqual(savingApplied, []);
+
+  // 延迟旧回包：请求开始后本地版本已推进，旧回包不得覆盖当前状态或回退本地版本。
+  const delayedLoad = deferred();
+  const delayedApplied = [];
+  let delayedLocal = 9;
+  const delayedRun = followProxyRuntimeSettings({
+    targetRevision: 10,
+    getLocalRevision: () => delayedLocal,
+    hasProxyDraft: () => false,
+    isCancelled: () => false,
+    isSaving: () => false,
+    load: () => delayedLoad.promise,
+    apply: (fresh, revision) => delayedApplied.push({ fresh, revision }),
+    onError: () => errors.push("delayed-error"),
+  });
+  delayedLocal = 11;
+  delayedLoad.resolve(freshC);
+  await delayedRun;
+  assert.deepEqual(delayedApplied, []);
+  assert.equal(delayedLocal, 11);
+  assert.deepEqual(errors, []);
+
+  // 取消/保存已开始/本地版本已变化的失败不上报；未取消且仍当前的读取失败保留冲突提示。
+  const cancelFailLoad = deferred();
+  let failCancelled = false;
+  const failErrors = [];
+  const cancelFailRun = followProxyRuntimeSettings({
+    targetRevision: 12,
+    getLocalRevision: () => 11,
+    hasProxyDraft: () => false,
+    isCancelled: () => failCancelled,
+    isSaving: () => false,
+    load: () => cancelFailLoad.promise,
+    apply: () => {},
+    onError: () => failErrors.push("failed"),
+  });
+  failCancelled = true;
+  cancelFailLoad.reject(new Error("late failure"));
+  await cancelFailRun;
+  assert.deepEqual(failErrors, []);
+  const savingFailLoad = deferred();
+  let savingFail = false;
+  const savingFailRun = followProxyRuntimeSettings({
+    targetRevision: 12,
+    getLocalRevision: () => 11,
+    hasProxyDraft: () => false,
+    isCancelled: () => false,
+    isSaving: () => savingFail,
+    load: () => savingFailLoad.promise,
+    apply: () => {},
+    onError: () => failErrors.push("saving-failed"),
+  });
+  savingFail = true;
+  savingFailLoad.reject(new Error("saving failure"));
+  await savingFailRun;
+  const staleFailLoad = deferred();
+  let staleFailLocal = 11;
+  const staleFailRun = followProxyRuntimeSettings({
+    targetRevision: 12,
+    getLocalRevision: () => staleFailLocal,
+    hasProxyDraft: () => false,
+    isCancelled: () => false,
+    isSaving: () => false,
+    load: () => staleFailLoad.promise,
+    apply: () => {},
+    onError: () => failErrors.push("stale-failed"),
+  });
+  staleFailLocal = 13;
+  staleFailLoad.reject(new Error("stale failure"));
+  await staleFailRun;
+  assert.deepEqual(failErrors, []);
+  await followProxyRuntimeSettings({
+    targetRevision: 14,
+    getLocalRevision: () => 13,
+    hasProxyDraft: () => false,
+    isCancelled: () => false,
+    isSaving: () => false,
+    load: () => Promise.reject(new Error("load failed")),
+    apply: () => {},
+    onError: () => failErrors.push("failed"),
+  });
+  assert.deepEqual(failErrors, ["failed"]);
 });
 
 // ---- 保存后撤销：精确版本绑定、只撤销已变字段 ----
@@ -290,6 +855,170 @@ test("buildSettingsUndo/buildUndoSettingsUpdate 只保留已变字段并仅在�
   assert.equal(isProxyConflictError(null), false);
 });
 
+test("createSettingsUndoGate 让进入设置在撤销完成后执行，异常/失败也会释放并保证只执行一次", async () => {
+  const gate = createSettingsUndoGate();
+  assert.equal(gate.isBusy(), false);
+  const events = [];
+  gate.whenIdle(() => events.push("idle-now"));
+  assert.deepEqual(events, ["idle-now"]);
+
+  const releaseOuter = gate.begin();
+  assert.equal(gate.isBusy(), true);
+  let navSeq = 1;
+  gate.whenIdle(() => events.push(navSeq === 1 ? "stale-open" : "latest-open"));
+  navSeq = 2;
+  const releaseInner = gate.begin();
+  gate.whenIdle(() => events.push("second-waiter"));
+  releaseOuter();
+  assert.equal(gate.isBusy(), true);
+  assert.deepEqual(events, ["idle-now"], "nested undo gates must hold re-entry until all release");
+  releaseOuter();
+  assert.deepEqual(events, ["idle-now"], "duplicate release must not flush early");
+  releaseInner();
+  assert.deepEqual(events, ["idle-now", "latest-open", "second-waiter"]);
+  assert.equal(gate.isBusy(), false);
+  releaseInner();
+  assert.equal(gate.isBusy(), false);
+
+  // 单个等待回调异常不能阻断其他等待者，且后续可继续进入下一次撤销门闩。
+  const releaseThrowing = gate.begin();
+  let ran = 0;
+  gate.whenIdle(() => {
+    throw new Error("stale waiter failed");
+  });
+  gate.whenIdle(() => {
+    ran += 1;
+  });
+  releaseThrowing();
+  assert.equal(ran, 1);
+  assert.equal(gate.isBusy(), false);
+
+  // 真实异步顺序：撤销写库成功或失败都在释放后才重入设置页。
+  const runUndoAndReenter = async (outcome) => {
+    const order = [];
+    const releaseUndo = gate.begin();
+    const undoPromise = Promise.resolve()
+      .then(() => {
+        order.push("undo-request");
+        if (outcome instanceof Error) throw outcome;
+      })
+      .then(() => order.push("undo-applied"))
+      .catch(() => order.push("undo-failed"))
+      .finally(releaseUndo);
+    gate.whenIdle(() => order.push("reenter-settings"));
+    order.push("undo-started");
+    await undoPromise;
+    return order;
+  };
+  assert.deepEqual(await runUndoAndReenter("ok"), [
+    "undo-started",
+    "undo-request",
+    "undo-applied",
+    "reenter-settings",
+  ]);
+  assert.deepEqual(await runUndoAndReenter(new Error("proxy_conflict")), [
+    "undo-started",
+    "undo-request",
+    "undo-failed",
+    "reenter-settings",
+  ]);
+
+  // 撤销在途时重入设置：只有最新且仍挂载的导航在释放后执行一次。
+  const busyRelease = gate.begin();
+  const entries = [];
+  let currentSeq = 1;
+  runWhenSettingsUndoIdle({
+    gate,
+    isMounted: () => true,
+    isCurrent: () => currentSeq === 1,
+    run: () => entries.push("stale-entry"),
+  });
+  runWhenSettingsUndoIdle({
+    gate,
+    isMounted: () => true,
+    isCurrent: () => currentSeq === 2,
+    run: () => entries.push("latest-entry"),
+  });
+  runWhenSettingsUndoIdle({
+    gate,
+    isMounted: () => false,
+    isCurrent: () => true,
+    run: () => entries.push("unmounted-entry"),
+  });
+  currentSeq = 2;
+  busyRelease();
+  assert.deepEqual(entries, ["latest-entry"], "stale/unmounted re-entry must be dropped after undo");
+  // 空闲时立即执行且仍校验挂载/序号。
+  let idleRuns = 0;
+  runWhenSettingsUndoIdle({
+    gate,
+    isMounted: () => true,
+    isCurrent: () => true,
+    run: () => {
+      idleRuns += 1;
+    },
+  });
+  runWhenSettingsUndoIdle({
+    gate,
+    isMounted: () => false,
+    isCurrent: () => true,
+    run: () => {
+      idleRuns += 10;
+    },
+  });
+  assert.equal(idleRuns, 1);
+});
+
+test("成功撤销在释放重入设置前写回旧值，版本冲突不覆盖新配置且仍释放重入", async () => {
+  const previous = {
+    theme: "light",
+    language: "zh-CN",
+    proxyEnabled: false,
+    proxyUrl: "http://127.0.0.1:7890",
+    proxyPlatforms: ["bilibili"],
+  };
+  const edited = { ...previous, proxyUrl: "http://127.0.0.1:8080" };
+  const undo = buildSettingsUndo(previous, settingsChanges(previous, edited), 7);
+  const request = buildUndoSettingsUpdate(undo);
+  assert.ok(request);
+  const gate = createSettingsUndoGate();
+  const run = async (mode) => {
+    const events = [];
+    let stored = { ...edited };
+    const release = gate.begin();
+    const task = (async () => {
+      await Promise.resolve();
+      try {
+        if (mode === "conflict") throw { code: "proxy_conflict" };
+        stored = { ...stored, ...request.patch };
+        events.push("undo-applied");
+      } catch (err) {
+        if (isProxyConflictError(err)) events.push("undo-conflict");
+      } finally {
+        release();
+      }
+    })();
+    runWhenSettingsUndoIdle({
+      gate,
+      isMounted: () => true,
+      isCurrent: () => true,
+      run: () => events.push("reenter-settings"),
+    });
+    await task;
+    return { events, stored };
+  };
+
+  const success = await run("ok");
+  assert.deepEqual(success.events, ["undo-applied", "reenter-settings"]);
+  assert.equal(success.stored.proxyUrl, "http://127.0.0.1:7890");
+  assert.equal(gate.isBusy(), false);
+
+  const conflict = await run("conflict");
+  assert.deepEqual(conflict.events, ["undo-conflict", "reenter-settings"]);
+  assert.equal(conflict.stored.proxyUrl, "http://127.0.0.1:8080");
+  assert.equal(gate.isBusy(), false);
+});
+
 test("settingsUpdate 仅合并提交变更字段、转发 proxyRevision，并返回原子版本供撤销绑定", async () => {
   const stored = {
     theme: "dark",
@@ -333,6 +1062,15 @@ test("settingsUpdate 仅合并提交变更字段、转发 proxyRevision，并返
   assert.equal(saved.proxyRevision, 5);
   assert.equal(saved.settings.proxyUrl, "http://127.0.0.1:8080");
   assert.equal(saved.settings.language, "en-US");
+  // 前端队列在提交前读取的真实持久值随回包返回，供撤销前值使用（不增加 IPC）。
+  assert.deepEqual(saved.previousSettings, {
+    theme: "dark",
+    language: "en-US",
+    notifyEnabled: true,
+    proxyEnabled: false,
+    proxyUrl: "http://127.0.0.1:7890",
+    proxyPlatforms: ["bilibili"],
+  });
 
   // 旧版回包（裸 Settings）：可继续保存，但 proxyRevision 标记为未知，不能用来绑定代理撤销。
   mode = "legacy";
@@ -880,6 +1618,10 @@ test("SettingsView 接入代理页、导航搜索、通知跳转与现有回归�
   const ipc = readFileSync(new URL("../src/lib/ipc.ts", import.meta.url), "utf8");
   const lib = readFileSync(new URL("../src/lib/proxy.ts", import.meta.url), "utf8");
   const diff = readFileSync(new URL("../src/features/settings/settingsDiff.ts", import.meta.url), "utf8");
+  const flow = readFileSync(
+    new URL("../src/features/settings/settingsSaveFlow.ts", import.meta.url),
+    "utf8",
+  );
 
   // 现有 UI 回归源码断言保持有效。
   assert.doesNotMatch(view, /<main\b/);
@@ -911,19 +1653,36 @@ test("SettingsView 接入代理页、导航搜索、通知跳转与现有回归�
   }
   assert.match(view, /if \(page === "proxy"\)[\s\S]{0,900}<ProxySection/);
   assert.match(view, /useProxyRuntime\(\)/);
-  assert.match(view, /checkProxyUrl\(/);
-  assert.match(view, /settingsUpdate\(changed, \{[\s\S]{0,200}changedKeys: Object\.keys\(changed\)/);
-  const saveStart = view.indexOf("const save = useCallback");
-  const validationPos = view.indexOf("checkProxyUrl(settings.proxyEnabled", saveStart);
-  const updatePos = view.indexOf("await settingsUpdate(changed", saveStart);
+  assert.match(view, /createSettingsSaveFlow\(/);
+  assert.match(flow, /checkProxyUrl\(/);
+  assert.match(view, /followProxyRuntimeSettings\(/);
+  assert.match(view, /planProxyRuntimeSync\(/);
+  assert.doesNotMatch(view, /proxyRevisionRef\.current !== effectRevision/);
+  assert.match(flow, /settingsUpdate\(changed, \{[\s\S]{0,200}changedKeys: Object\.keys\(changed\)/);
+  const saveStart = flow.indexOf("const save = (options?:");
+  const validationPos = flow.indexOf("checkProxyUrl(", saveStart);
+  const updatePos = flow.indexOf("await deps.settingsUpdate(changed", saveStart);
   assert.ok(saveStart > 0 && validationPos > saveStart, "save must validate proxy URL before IPC");
   assert.ok(updatePos > validationPos, "proxy validation must run before settingsUpdate IPC");
-  const conflictPos = view.indexOf("if (proxyConflict || proxyRevision === null)", saveStart);
+  const validationSlice = flow.slice(saveStart, updatePos);
+  assert.match(
+    validationSlice,
+    /const formSnapshot = deps\.getForm\(\);[\s\S]*?planSettingsSave\(\{\s*loadFailed: deps\.getLoadFailed\(\),\s*form: formSnapshot,/,
+    "plan must be built from the same form snapshot used for validation",
+  );
+  assert.match(validationSlice, /const formAtStart = formSnapshot as Settings;/);
+  assert.match(
+    validationSlice,
+    /checkProxyUrl\(\s*formAtStart\.proxyEnabled \?\? false,\s*formAtStart\.proxyUrl \?\? "",?\s*\)/,
+    "proxy URL validation must read the same form snapshot used for the update patch",
+  );
+  const conflictPos = flow.indexOf("if (proxyConflictAtStart || proxyRevisionAtStart === null)", saveStart);
   assert.ok(conflictPos > saveStart && conflictPos < updatePos, "conflict must block save before IPC");
   assert.match(view, /proxyRevision/);
   assert.match(view, /proxyConflict/);
-  assert.match(view, /IMMEDIATE_SETTING_KEYS/);
-  assert.match(view, /code === "proxy_conflict"/);
+  assert.match(diff, /export function deferredSettingsChanges/);
+  assert.match(flow, /planSettingsSave\(/);
+  assert.match(flow, /errorCode\(err\) === "proxy_conflict"/);
 
   // P2N 跳转约定：监听 window CustomEvent 并消费 sessionStorage 一次性标记。
   assert.match(view, /window\.addEventListener\("omnirec:open-proxy", openProxy\)/);
@@ -983,22 +1742,64 @@ test("自动保存撤销接线：绑定保存后的原子版本，只撤销已�
   const ipc = readFileSync(new URL("../src/lib/ipc.ts", import.meta.url), "utf8");
 
   assert.match(app, /const \[settingsUndo, setSettingsUndo\] = useState<SettingsUndo \| null>\(null\)/);
-  assert.match(app, /buildUndoSettingsUpdate\(pending\)/);
+  assert.match(app, /buildUndoSettingsUpdate\(effectiveUndo\)/);
   assert.match(app, /await settingsUpdate\(request\.patch, request\.options\)/);
   assert.doesNotMatch(app, /settingsUpdate\(pending\.before\)/);
-  assert.match(app, /if \(undo\.count > 0\) setSettingsUndo\(undo\)/);
+  assert.match(app, /if \(undo && undo\.count > 0\) setSettingsUndo\(undo\)/);
   assert.match(app, /isProxyConflictError\(err\)/);
+  // 撤销在途门闩：撤销请求未结束前重入设置等待它释放，成功/异常都在 finally 释放。
+  assert.match(app, /createSettingsUndoGate/);
+  assert.match(app, /runWhenSettingsUndoIdle\(/);
+  assert.match(app, /const release = settingsUndoGate\.begin\(\);/);
+  assert.match(app, /finally \{\s*release\(\);\s*\}/);
 
-  // 撤销快照必须使用保存回包里的精确版本，而不是保存后读到的运行快照版本。
-  assert.match(view, /const savedProxyRevision = savedResult\.proxyRevision/);
-  assert.match(view, /buildSettingsUndo\(previous, changed, savedProxyRevision\)/);
-  assert.match(view, /rememberProxyRevision\(savedProxyRevision\)/);
-  const saveStart = view.indexOf("const save = useCallback");
-  const saveEnd = view.indexOf("const undoChanges = useCallback", saveStart);
-  const saveBody = view.slice(saveStart, saveEnd);
+  const flow = readFileSync(
+    new URL("../src/features/settings/settingsSaveFlow.ts", import.meta.url),
+    "utf8",
+  );
+
+  // 撤销快照必须使用保存回包里的精确版本与已确认前值，而不是保存后读到的运行快照版本。
+  assert.match(flow, /const savedProxyRevision = savedResult\.proxyRevision/);
+  assert.match(flow, /const confirmedBefore = deps\.confirmation\.snapshotConfirmed\(Object\.keys\(changed\)\);/);
+  assert.match(flow, /const undoPreviousRecord = \{ \.\.\.previous, \.\.\.confirmedBefore \} as Record<string, unknown>;/);
+  assert.match(flow, /const previousSettings = savedResult\.previousSettings;/);
+  assert.match(flow, /const undoPrevious = undoPreviousRecord as Settings;/);
+  assert.match(flow, /buildSettingsUndo\(undoPrevious, changed, savedProxyRevision, \{/);
+  assert.match(flow, /deps\.rememberProxyRevision\(savedProxyRevision\)/);
+  assert.match(view, /rememberProxyRevision,/);
+  const saveStart = flow.indexOf("const save = (options?:");
+  const saveEnd = flow.indexOf("\n  return {\n    save,", saveStart);
+  const saveBody = flow.slice(saveStart, saveEnd);
   assert.ok(saveEnd > saveStart);
-  assert.match(saveBody, /proxyConflict \|\| proxyRevision === null/);
+  assert.match(saveBody, /proxyConflictAtStart \|\| proxyRevisionAtStart === null/);
   assert.doesNotMatch(saveBody, /rememberProxyRevision\(snapshot\.configRevision\)/);
+  // 运行快照等待期间 syncExternal 不得作废保存结果或报告 pending：
+  // 先绑定的新代理 revision 不能回退，onSaved 只接收后端确认值，pending 按实际差异计算。
+  const rememberMatches = [...saveBody.matchAll(/rememberProxyRevision\(([^)]*)\)/g)].map(
+    (match) => match[1],
+  );
+  assert.deepEqual(rememberMatches, ["savedProxyRevision"]);
+  const rememberPos = saveBody.indexOf("deps.rememberProxyRevision(savedProxyRevision)");
+  const waitPos = saveBody.indexOf("await deps.proxyRuntime();");
+  const confirmedPos = saveBody.indexOf("const confirmedSettings = deps.confirmation.mergeWriteSnapshot(result, writeOrder, snapshotStart)");
+  const formPos = saveBody.indexOf("saved: confirmedSettings,");
+  const onSavedPos = saveBody.indexOf("deps.onSaved(confirmedSettings, writeOrder)");
+  const pendingReturnPos = saveBody.indexOf("hasPendingDraft: hasPendingSettingsDraft({");
+  assert.ok(rememberPos > 0 && rememberPos < waitPos);
+  assert.ok(confirmedPos > 0 && confirmedPos < formPos && formPos < rememberPos);
+  assert.ok(rememberPos < onSavedPos && onSavedPos < waitPos);
+  assert.ok(pendingReturnPos > waitPos);
+  assert.doesNotMatch(
+    saveBody.slice(waitPos, pendingReturnPos),
+    /invalidateRequestSeq|syncExternal/,
+    "external sync during proxyRuntime wait must not report pending draft when actual diff is empty",
+  );
+  // syncExternal 仅合并本地表单/基线并记入写入日志；saveSeq 只由 load/卸载推进。
+  const syncStart = view.indexOf("const syncExternal = useCallback");
+  const syncEnd = view.indexOf("// 运行快照的配置版本变了", syncStart);
+  assert.ok(syncStart > 0 && syncEnd > syncStart);
+  assert.doesNotMatch(view.slice(syncStart, syncEnd), /invalidateRequestSeq|nextRequestSeq/);
+  assert.match(view, /mountedRef\.current = false;\s*invalidateRequestSeq\(saveSeq\);/);
   assert.match(ipc, /normalizeSettingsUpdateResult\(raw\)/);
 });
 

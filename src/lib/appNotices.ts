@@ -206,7 +206,8 @@ export function isAppInBackground(visibilityState: string | null | undefined): b
 }
 
 export type ProxyPreferenceLoaderOptions<TPreferences extends NoticePreferences = NoticePreferences> = {
-  load: () => Promise<TPreferences>;
+  /** 合并共享设置前须先确认读取未被 accept 或 dispose 作废。 */
+  load: (current: () => boolean) => Promise<TPreferences | null>;
   /** 读取成功后写回通知偏好，并同步主题/语言等启动设置。 */
   onLoaded: (preferences: TPreferences) => void;
   /** 偏好首次或恢复后就绪，用于触发等待中的代理摘要领取。 */
@@ -241,22 +242,23 @@ export function createProxyPreferenceLoader<TPreferences extends NoticePreferenc
 
   async function attempt(loadGeneration: number) {
     if (disposed || ready || loading) return;
+    const isCurrent = () => !disposed && !ready && generation === loadGeneration;
     loading = true;
     let loaded: TPreferences | null = null;
     let failed = false;
     let failure: unknown = undefined;
     try {
-      loaded = await options.load();
+      loaded = await options.load(isCurrent);
     } catch (error) {
       failed = true;
       failure = error;
     } finally {
       loading = false;
     }
-    if (disposed || ready || generation !== loadGeneration) return;
+    if (!isCurrent()) return;
     if (failed) {
       options.onError?.(failure);
-      if (!disposed && !ready && !loading && generation === loadGeneration) {
+      if (isCurrent() && !loading) {
         retry.schedule(() => {
           if (disposed || ready) return;
           void attempt(loadGeneration);

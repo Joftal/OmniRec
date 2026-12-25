@@ -534,8 +534,29 @@ async fn independent_chat_in_new_legacy_and_mixed_merges() {
                 .task_event_page(&[format!("session:{id}")], None, 20)
                 .unwrap()
                 .events;
-            assert!(events.len() >= 2);
             assert!(events.iter().all(|e| e.task_id == task.id));
+            for stage in ["preparing", "merging", "validating", "committing"] {
+                assert!(
+                    events.iter().any(|e| e.stage == stage),
+                    "{stage}: {events:?}"
+                );
+            }
+            if transcode {
+                assert!(events
+                    .iter()
+                    .any(|e| e.stage == "converting" && (1..100).contains(&e.percent)));
+                assert!(events
+                    .iter()
+                    .any(|e| e.stage == "converting" && e.message.as_deref() == Some("2 / 2")));
+            }
+            assert!(events
+                .iter()
+                .filter(|e| e.state != "done")
+                .all(|e| e.percent < 100));
+            assert!(events
+                .windows(2)
+                .all(|pair| pair[0].percent <= pair[1].percent));
+            assert_eq!(events.last().unwrap().percent, 100);
             assert_eq!(events.last().unwrap().state, "done");
             let room = db.get_room("test").unwrap().unwrap();
             assert_eq!(room.last_session_id.as_deref(), Some("p1"));

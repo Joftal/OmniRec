@@ -27,4 +27,8 @@ clipCount: number,
 /**
  * auto | manual | merge | record
  */
-queue: string, queuedAt: number | null, };
+queue: string, queuedAt: number | null,
+/**
+ * post/remux 任务按目标 session 判断是否满足 post_retry 的后端条件；其它任务不返回。
+ */
+postRetryEligible?: boolean, };

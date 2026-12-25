@@ -8,11 +8,19 @@ import {
   autoMergeArchiveText,
   autoMergeSpaceText,
   createAutoMergeRefresh,
-  estimateAutoMergeTranscodeBytes,
   formatAutoMergeDuration,
   formatAutoMergeSeconds,
   formatAutoMergeSize,
 } from "../src/features/tasks/autoMergePlan.ts";
+import {
+  acquireAutoMergeAction,
+  getAutoMergeActionsSnapshot,
+  releaseAutoMergeAction,
+  requestAutoMergeRefresh,
+  subscribeAutoMergeActions,
+  subscribeAutoMergeRefresh,
+} from "../src/features/tasks/autoMergeRuntime.ts";
+import * as mergeNoticeModule from "../src/features/media/mergeNotice.ts";
 
 const invokeStub =
   "data:text/javascript;base64," +
@@ -48,6 +56,7 @@ const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
 const zh = JSON.parse(read("../src/i18n/zh-CN.json"));
 const en = JSON.parse(read("../src/i18n/en-US.json"));
 const tasksSource = read("../src/features/tasks/TasksPage.tsx");
+const taskListSource = read("../src/features/tasks/TaskList.tsx");
 const todoSource = read("../src/features/tasks/AutoMergeTodos.tsx");
 const planSource = read("../src/features/tasks/autoMergePlan.ts");
 const ipcSource = read("../src/lib/ipc.ts");
@@ -146,10 +155,6 @@ test("298 auto-merge plan mirrors the recording page spec formatting in both loc
   assert.equal(formatAutoMergeDuration(3_600_000), "1:00:00.00");
   assert.equal(formatAutoMergeSeconds(4000), "4");
   assert.equal(formatAutoMergeSeconds(1234), "1.23");
-  // 与录像页相同：1920×1080 60 秒 H.264/AAC 的粗略估算。
-  assert.equal(estimateAutoMergeTranscodeBytes(1920, 1080, 60_000), 38_764_800);
-  assert.equal(estimateAutoMergeTranscodeBytes(0, 1080, 60_000), 0);
-
   const preview = {
     transcode: true,
     width: 1920,
@@ -158,12 +163,25 @@ test("298 auto-merge plan mirrors the recording page spec formatting in both loc
     retained: 1,
     durationMs: 60_000,
     inputBytes: 6 * 1024 ** 3,
+    space: { minBytes: 70 * 1024 ** 2, maxBytes: 540 * 1024 ** 2, requiredBytes: 2 * 1024 ** 3, availableBytes: 3 * 1024 ** 3 },
     archiveBytes: 2 * 1024 ** 2,
     legacyClips: 1,
   };
   for (const [lang, t] of [["zh-CN", tZh], ["en-US", tEn]]) {
     const space = autoMergeSpaceText(preview, t);
     assert.match(space, /6\.0 GB/, lang);
+    assert.match(space, /70\.0 MB–540\.0 MB/, lang);
+    assert.match(space, /2\.0 GB/, lang);
+    assert.match(space, /3\.0 GB/, lang);
+    const afterSubmit = autoMergeSpaceText(preview, t, false);
+    assert.doesNotMatch(afterSubmit, /3\.0 GB/);
+    assert.match(afterSubmit, /2\.0 GB/);
+    const withFree = (availableBytes) =>
+      autoMergeSpaceText({ ...preview, space: { ...preview.space, availableBytes } }, t);
+    assert.match(withFree(0), /0 B/);
+    assert.match(withFree(preview.space.requiredBytes - 1), /释放空间|Free up space/);
+    assert.doesNotMatch(withFree(preview.space.requiredBytes), /释放空间|Free up space/);
+    assert.match(withFree(null), /无法读取|unknown/);
     assert.match(space, /MP4|Originals|原片/);
     assert.doesNotMatch(space, /\{\{/, lang);
     assert.equal(
@@ -185,10 +203,10 @@ test("298 auto-merge plan mirrors the recording page spec formatting in both loc
         : "There is no raw danmaku record to copy.",
     );
     assert.equal(
-      autoMergeSpaceText({ ...preview, width: 0 }, t),
+      autoMergeSpaceText({ ...preview, space: undefined }, t),
       lang === "zh-CN"
-        ? "原片合计 6.0 GB；转码期间另需临时空间。"
-        : "Originals total 6.0 GB; transcoding also needs temporary working space.",
+        ? "原片合计 6.0 GB，暂时无法估算合并空间。"
+        : "Originals total 6.0 GB. Merge space estimate unavailable.",
     );
   }
 });
@@ -314,15 +332,40 @@ test("298 task page shows pending auto-merge todos only when present and isolate
     assert.equal(typeof en.media[key], "string", `en missing media.${key}`);
   }
 
-  assert.match(tasksSource, /autoMergeItems\(\)\.catch\(\(\) => null\)/);
+  assert.match(
+    tasksSource,
+    /Promise\.allSettled\(\[\s*taskCenter\(limit\),\s*roomsList\(\),\s*autoMergeItems\(\),\s*\]\)/,
+  );
+  assert.match(tasksSource, /mergeResult\.status === "fulfilled"/);
+  assert.match(tasksSource, /setAutoMergeTodos\(\[\]\);\s*setAutoMergeUnavailable\(true\);/);
   assert.match(tasksSource, /onAutoMergeChanged\(/);
   assert.match(tasksSource, /createAutoMergeRefresh\(/);
   assert.match(tasksSource, /document\.hidden \|\| !windowVisibleRef\.current/);
-  assert.match(tasksSource, /showAutoMerge && autoMergeTodos\.length > 0 \? \(\s*<AutoMergeTodos/);
-  assert.match(tasksSource, /items=\{autoMergeTodos\} onRefresh=\{refreshAutoMerge\}/);
-  assert.match(tasksSource, /center\.incidents\.length === 0 &&\s*autoMergeTodos\.length === 0/);
-  assert.match(tasksSource, /incident\.code === "task_failed" && task\?\.kind === "merge"/);
-  assert.match(tasksSource, /t\("tasks\.incidentMergeFailed"\)/);
+  // 自动合并待办只在待处理页签挂载一次；列表为空/不可用/轮询失败不能卸载正在查看的弹窗和预览锁。
+  assert.match(
+    taskListSource,
+    /tab === "pending" \? \(\s*<div\s+className=\{cx\(\s*"tasks-merge-wrap",/,
+  );
+  assert.match(
+    taskListSource,
+    /<AutoMergeTodos\s+items=\{showAutoMerge && !autoMergeUnavailable \? autoMergeTodos : \[\]\}/,
+  );
+  assert.doesNotMatch(taskListSource, /showAutoMerge && autoMergeTodos\.length > 0 \?/);
+  const tasksCssSource = read("../src/features/tasks/tasksPage.css");
+  assert.match(tasksCssSource, /\.tasks-merge-wrap\.is-empty/);
+  assert.match(taskListSource, /tabCounts\(center, allAutoMergeTodos\.length\)/);
+  assert.match(
+    taskListSource,
+    /const totalCount =\s*tab === "history" && filters\.result === "recentFailed"\s*\? recentFailedGlobalTotal\s*: counts\[tab\];/,
+  );
+  assert.match(
+    taskListSource,
+    /shownCount === 0 && !\(tab === "pending" && autoMergeUnavailable\) \? \(/,
+  );
+  assert.doesNotMatch(tasksSource, /center\.summary\.rooms === 0\s*&&/);
+  const taskListLogicSource = read("../src/features/tasks/taskListLogic.ts");
+  assert.match(taskListLogicSource, /incident\.code === "task_failed" && task\?\.kind === "merge"/);
+  assert.match(taskListLogicSource, /translate\("tasks\.incidentMergeFailed"\)/);
 
   assert.match(ipcSource, /invoke<AutoMergeItem\[\]>\("auto_merge_items"\)/);
   assert.match(ipcSource, /invoke<void>\("auto_merge_dismiss", \{ groupId \}\)/);
@@ -373,6 +416,23 @@ test("298 plan dialog refreshes preview on demand and only merges after explicit
   assert.match(todoSource, /mediaSpecLabel\(mergeOutputSpecInput\(preview\)\)/);
   assert.match(todoSource, /useRecordingReports\(/);
   assert.match(todoSource, /<RecordingReportNotice/);
+  assert.equal((todoSource.match(/<RecordingReportNotice/g) ?? []).length, 2);
+  assert.equal((todoSource.match(/showDots=\{false\}/g) ?? []).length, 2);
+  for (const match of todoSource.matchAll(/<RecordingReportNotice[\s\S]*?\/>/g)) {
+    assert.match(match[0], /showDots=\{false\}/, "both task-center merge notices must hide dots");
+  }
+  const noticeSource = read("../src/features/recording/RecordingReportNotice.tsx");
+  assert.match(noticeSource, /showDots\?: boolean;/);
+  assert.match(noticeSource, /showDots = true/);
+  assert.match(noticeSource, /const dotClass = showDots \? lineDotClassName\(line, dark\) : null;/);
+  assert.match(noticeSource, /\{dotClass \? \(/);
+  // 其它页面保持默认行为，只有任务中心两处显式关闭装饰点。
+  for (const other of [
+    read("../src/features/monitor/MonitorPage.tsx"),
+    read("../src/features/media/RoomRecordingsPage.tsx"),
+  ]) {
+    assert.doesNotMatch(other, /showDots=\{false\}/);
+  }
   assert.match(todoSource, /mergePreviewEntries\(preview, translate\)/);
   assert.match(todoSource, /role="status"/);
   assert.doesNotMatch(todoSource, /preview\.width \+ " × " \+ preview\.height/);
@@ -389,4 +449,86 @@ test("298 plan dialog refreshes preview on demand and only merges after explicit
   for (const call of ["mergePreview(", "sessionsMerge(", "autoMergeDismiss(", "fetchPreview("]) {
     assert.ok(!mountEffect.includes(call), `mount effect must not call ${call}`);
   }
+});
+
+test("298 auto-merge locks and terminal notifications survive tab or main page unmount", () => {
+  const groupId = "runtime-auto-merge-lock";
+  assert.equal(acquireAutoMergeAction(groupId, "merge"), true);
+  assert.equal(acquireAutoMergeAction(groupId, "merge"), false);
+  assert.equal(getAutoMergeActionsSnapshot()[groupId], "merge");
+  let actionChanges = 0;
+  const offActions = subscribeAutoMergeActions(() => {
+    actionChanges += 1;
+  });
+  acquireAutoMergeAction(groupId, "dismiss");
+  releaseAutoMergeAction(groupId, "preview");
+  assert.equal(getAutoMergeActionsSnapshot()[groupId], "merge");
+  releaseAutoMergeAction(groupId, "merge");
+  offActions();
+  assert.equal(actionChanges, 1);
+  assert.equal(getAutoMergeActionsSnapshot()[groupId], undefined);
+
+  let refreshes = 0;
+  const offRefresh = subscribeAutoMergeRefresh(() => {
+    refreshes += 1;
+  });
+  assert.equal(requestAutoMergeRefresh(), true);
+  assert.equal(refreshes, 1);
+  offRefresh();
+  assert.equal(requestAutoMergeRefresh(), false);
+  assert.equal(refreshes, 1);
+
+  // 合并/忽略的终态通知与刷新不得因组件卸载而提前 return 丢掉。
+  assert.match(todoSource, /useSyncExternalStore\(\s*subscribeAutoMergeActions/);
+  assert.match(todoSource, /acquireAutoMergeAction\(groupId, action\)/);
+  const mergeStart = todoSource.indexOf("const confirmMerge = async");
+  const dismissStart = todoSource.indexOf("const dismiss = async", mergeStart);
+  const dismissEnd = todoSource.indexOf("const current = dialog", dismissStart);
+  assert.ok(mergeStart > 0 && dismissStart > mergeStart && dismissEnd > dismissStart);
+  const mergeBody = todoSource.slice(mergeStart, dismissStart);
+  const dismissBody = todoSource.slice(dismissStart, dismissEnd);
+  assert.doesNotMatch(mergeBody, /if \(!mountedRef\.current\) return;/);
+  assert.match(mergeBody, /const notice = mergeFailureNotice\(err\);/);
+  assert.match(mergeBody, /notify\.info\(t\(notice\.titleKey\)\)/);
+  assert.match(mergeBody, /notify\.error\(err, t\(notice\.titleKey\)\)/);
+  assert.match(mergeBody, /if \(stillOpen\) commitDialog\(null\);/);
+  assert.match(mergeBody, /refreshAfterAutoMerge\(onRefresh, mountedRef\.current\)/);
+  assert.doesNotMatch(dismissBody, /if \(!mountedRef\.current\) return;/);
+  assert.match(dismissBody, /notify\.error\(err\);/);
+  assert.match(tasksSource, /subscribeAutoMergeRefresh\(/);
+});
+
+test("merge cancellation is info and distinct from real merge failure in every entry", () => {
+  const { mergeFailureNotice } = mergeNoticeModule;
+  const zhCancel = { code: "user", message: "合并已取消" };
+  const enCancel = { code: "user", message: "The merge was cancelled." };
+  const exitCancel = { code: "user", message: "应用正在退出，合并已取消" };
+  for (const error of [zhCancel, enCancel, exitCancel, "合并已取消"]) {
+    assert.deepEqual(mergeFailureNotice(error), {
+      level: "info",
+      titleKey: "media.mergeCancelled",
+    });
+  }
+  for (const error of [
+    { code: "ffmpeg_failed", message: "合并失败" },
+    { code: "user", message: "只有失败或已取消的后处理才能重试" },
+    new Error("merge failed"),
+  ]) {
+    assert.deepEqual(mergeFailureNotice(error), {
+      level: "error",
+      titleKey: "media.mergeFailed",
+    });
+  }
+  assert.equal(zh.media.mergeCancelled, "合并已取消");
+  assert.equal(en.media.mergeCancelled, "The merge was cancelled.");
+  assert.equal(zh.media.mergeFailed, "合并失败");
+  assert.equal(en.media.mergeFailed, "Merge failed");
+  assert.doesNotMatch(en.media.mergeCancelled, CJK);
+  assert.doesNotMatch(todoSource, /notify\.error\(err, t\("media\.mergeFailed"\)\)/);
+  assert.match(todoSource, /notify\.info\(t\(notice\.titleKey\)\)/);
+  const mediaPage = read("../src/features/media/RoomRecordingsPage.tsx");
+  assert.match(mediaPage, /mergeFailureNotice\(err\)/);
+  assert.doesNotMatch(mediaPage, /notify\.error\(err, t\("media\.mergeFailed"\)\)/);
+  const invokeSource = read("../src/lib/invoke.ts");
+  assert.match(invokeSource, /isCancellationInfoLog\(command, err\)/);
 });

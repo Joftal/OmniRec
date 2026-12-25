@@ -276,22 +276,47 @@ pub(crate) fn containers_are_mixed(paths: &[PathBuf]) -> bool {
     false
 }
 
-/// 进度上下文：有总时长才发进度（否则 ffmpeg 的 out_time 没有参照）。
+/// 只借用当前任务。读取进度的 future 与子进程一起结束，不能在取消/重试后继续上报。
+#[derive(Clone, Copy)]
 pub struct Progress<'a> {
-    pub app: &'a AppHandle,
-    pub task: &'a str,
+    pub job: &'a crate::jobs::JobGuard,
+    pub app: Option<&'a AppHandle>,
+    pub session: &'a str,
+    pub clip_ms: &'a [i64],
     pub total_ms: i64,
     pub offset_ms: i64,
+    pub stage: &'static str,
+    pub part: Option<(usize, usize)>,
+}
+
+impl Progress<'_> {
+    pub(crate) fn report(&self, percent: i64) {
+        let message = self.part.map(|(index, count)| format!("{index} / {count}"));
+        self.job.progress(percent, self.stage, message.as_deref());
+        if let Some(app) = self.app {
+            let _ = app.emit(
+                EVENT_POST_PROGRESS,
+                PostProgress {
+                    task: self.job.id().into(),
+                    session_id: self.session.into(),
+                    percent,
+                    stage: self.stage.into(),
+                    state: "running".into(),
+                    message,
+                },
+            );
+        }
+    }
 }
 
 async fn report_progress(
-    stdout: tokio::process::ChildStdout,
-    app: tauri::AppHandle,
-    task: String,
-    total_ms: i64,
-    offset_ms: i64,
+    stdout: Option<tokio::process::ChildStdout>,
+    progress: Option<&Progress<'_>>,
 ) {
     use tokio::io::{AsyncBufReadExt, BufReader};
+    let (Some(stdout), Some(p)) = (stdout, progress) else {
+        return;
+    };
     let mut lines = BufReader::new(stdout).lines();
     let mut last = 0;
     while let Ok(Some(line)) = lines.next_line().await {
@@ -301,21 +326,28 @@ async fn report_progress(
         else {
             continue;
         };
-        let percent = percent_for(micros + offset_ms * 1000, total_ms);
+        let percent = percent_for(
+            micros.saturating_add(p.offset_ms.saturating_mul(1000)),
+            p.total_ms,
+        );
         if percent > last {
             last = percent;
-            let _ = app.emit(
-                EVENT_POST_PROGRESS,
-                PostProgress {
-                    task: task.clone(),
-                    session_id: task.clone(),
-                    percent,
-                    stage: "converting".into(),
-                    state: "running".into(),
-                    message: None,
-                },
-            );
+            p.report(percent);
         }
+    }
+}
+
+/// 持续监测实际写入卷。纯解码校验不产生媒体文件，不需要磁盘监测。
+async fn watch_merge_space(output: Option<&Path>) -> AppError {
+    use crate::cross_clip::space;
+    let Some(dir) = output.and_then(Path::parent) else {
+        return std::future::pending().await;
+    };
+    loop {
+        if let Err(err) = space::check(fs4::available_space(dir).ok(), space::RESERVE) {
+            return err;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
 
@@ -338,6 +370,7 @@ fn flv_packet_mismatch(line: &str) -> bool {
 async fn run_merge_ffmpeg_until(
     binary: &str,
     args: Vec<OsString>,
+    output: Option<&Path>,
     progress: Option<&Progress<'_>>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
@@ -370,22 +403,12 @@ async fn run_merge_ffmpeg_until(
         stream.read_to_end(&mut stderr).await?;
         Ok::<_, std::io::Error>(stderr)
     });
-    let progress_task = match (child.stdout.take(), progress) {
-        (Some(stdout), Some(progress)) => {
-            let app = progress.app.clone();
-            let task = progress.task.to_string();
-            let total_ms = progress.total_ms;
-            let offset_ms = progress.offset_ms;
-            Some(tokio::spawn(async move {
-                report_progress(stdout, app, task, total_ms, offset_ms).await;
-            }))
-        }
-        _ => None,
-    };
+    let stdout = child.stdout.take();
     let status = match tokio::select! {
         _ = shutdown.wait_for(|stopped| *stopped) => Err(AppError::User("应用正在退出，合并已取消".into())),
         _ = wait_merge_cancel(&mut cancel) => Err(AppError::User("合并已取消".into())),
-        status = child.wait() => status.map_err(AppError::from),
+        err = watch_merge_space(output) => Err(err),
+        status = async { tokio::join!(child.wait(),report_progress(stdout,progress)).0 } => status.map_err(AppError::from),
     } {
         Ok(status) => status,
         Err(err) => {
@@ -397,9 +420,6 @@ async fn run_merge_ffmpeg_until(
     let stderr = stderr_task
         .await
         .map_err(|e| AppError::Internal(e.to_string()))??;
-    if let Some(task) = progress_task {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), task).await;
-    }
     let diagnostics = String::from_utf8_lossy(&stderr);
     if !status.success() || !diagnostics.lines().all(flv_packet_mismatch) {
         return Err(AppError::Ffmpeg(describe_failure("合并", &diagnostics)));
@@ -695,13 +715,27 @@ async fn merge_into_until_cancellable(
         }
     }
     let mut temp_files = TempFiles(Vec::new());
-    let effective_sources: Vec<PathBuf> = if containers_are_mixed(sources) {
+    // 混合封装完整读写两次。两次各占一个总时长，预转换按分段时长累进。
+    let mixed = containers_are_mixed(sources);
+    let concat = progress.map(|p| {
+        if mixed {
+            Progress {
+                total_ms: p.total_ms.saturating_mul(2),
+                offset_ms: p.total_ms,
+                ..*p
+            }
+        } else {
+            *p
+        }
+    });
+    let effective_sources: Vec<PathBuf> = if mixed {
         // 混合封装（如 mp4 + flv）不能直接喂给 concat demuxer，否则异构分段
         // 会被静默丢弃。先在本次合并工作目录内无损 remux 成统一 MPEG-TS，
         // 再由 concat 一次性拼接；中间文件由 TempFiles 在成功/失败/取消时清理。
         let dir = out.parent().unwrap_or_else(|| Path::new("."));
         let nonce = uuid::Uuid::new_v4().simple().to_string();
         let mut converted = Vec::with_capacity(sources.len());
+        let mut offset_ms = 0;
         for (index, src) in sources.iter().enumerate() {
             if cancel_requested(&cancel) {
                 return Err(AppError::User("合并已取消".into()));
@@ -726,7 +760,25 @@ async fn merge_into_until_cancellable(
                 "mpegts".into(),
                 target.as_os_str().to_os_string(),
             ];
-            run_merge_ffmpeg_until(binary, args, None, shutdown.clone(), cancel.clone()).await?;
+            let current = concat.map(|p| Progress {
+                offset_ms,
+                stage: "preparing",
+                part: Some((index + 1, sources.len())),
+                ..p
+            });
+            if let Some(p) = current {
+                p.report(percent_for(offset_ms * 1000, p.total_ms));
+                offset_ms += p.clip_ms[index];
+            }
+            run_merge_ffmpeg_until(
+                binary,
+                args,
+                Some(&target),
+                current.as_ref(),
+                shutdown.clone(),
+                cancel.clone(),
+            )
+            .await?;
             if cancel_requested(&cancel) {
                 return Err(AppError::User("合并已取消".into()));
             }
@@ -775,7 +827,19 @@ async fn merge_into_until_cancellable(
     }
     args.push(out.as_os_str().to_os_string());
     let started = std::time::Instant::now();
-    if run_merge_ffmpeg_until(binary, args, progress, shutdown, cancel.clone()).await? {
+    if let Some(p) = concat {
+        p.report(percent_for(p.offset_ms * 1000, p.total_ms));
+    }
+    if run_merge_ffmpeg_until(
+        binary,
+        args,
+        Some(&out),
+        concat.as_ref(),
+        shutdown,
+        cancel.clone(),
+    )
+    .await?
+    {
         verify_merge_packets(sources, &out).await?;
     }
     if cancel_requested(&cancel) {
@@ -3467,16 +3531,42 @@ mod tests {
             assert!(status.success());
         }
         let sources = vec![mp4, flv];
+        let jobs = crate::jobs::Jobs::new();
+        let db = std::sync::Arc::new(crate::db::Db::open(Path::new(":memory:")).unwrap());
+        jobs.attach_db(db.clone());
+        let job = jobs.begin_for("merge", "mixed", None, Some("merge:mixed".into()), None);
+        let progress = Progress {
+            job: &job,
+            app: None,
+            session: "merge:mixed",
+            clip_ms: &[2_000, 2_000],
+            total_ms: 4_000,
+            offset_ms: 0,
+            stage: "merging",
+            part: None,
+        };
         let merged = merge(
             &sources,
             Some(MergeDurationExpectation {
                 total_ms: 4_000,
                 min_clip_ms: Some(2_000),
             }),
-            None,
+            Some(&progress),
         )
         .await
         .unwrap();
+        job.finish_merge_success("mixed-output", None);
+        let events = db
+            .task_event_page(&["session:mixed-output".into()], None, 20)
+            .unwrap()
+            .events;
+        assert!(events
+            .iter()
+            .any(|e| e.stage == "preparing" && (1..50).contains(&e.percent)));
+        assert!(events
+            .iter()
+            .any(|e| e.stage == "merging" && (50..100).contains(&e.percent)));
+        assert!(events.windows(2).all(|p| p[0].percent <= p[1].percent));
         let out = Path::new(&merged.path);
         let duration = crate::post::media_duration_ms(out).await.unwrap();
         assert!(duration >= 3_900, "混合封装合并丢段：duration={duration}");

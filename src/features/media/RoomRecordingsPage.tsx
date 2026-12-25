@@ -1,6 +1,8 @@
+import { autoMergeSpaceText } from "../tasks/autoMergePlan";
 import {
   clipSpecInput,
   groupSpecInput,
+  mergeFailureNotice,
   mergeNotice,
   mergeOutputSpecInput,
   mergePreviewEntries,
@@ -384,13 +386,6 @@ function formatSeconds(ms: number): string {
   return String(Number((Math.max(0, ms) / 1000).toFixed(2)));
 }
 
-/** 转码成片体积粗估：H.264 按 0.08 bit/像素/帧、30fps，AAC 按 192kbps，仅用于空间提示。 */
-function estimateTranscodeBytes(width: number, height: number, durationMs: number): number {
-  if (!(width > 0 && height > 0 && durationMs > 0)) return 0;
-  const bitsPerSecond = width * height * 30 * 0.08 + 192_000;
-  return Math.ceil((bitsPerSecond * (durationMs / 1000)) / 8);
-}
-
 /** 整场时长检测结果：只在展开整组或打开回放后出现；未显示整组片段时不给估计值。 */
 function DedupHint({
   group,
@@ -461,16 +456,12 @@ function MergeTranscodeDialog({
   const previewNotices = preview
     ? mergePreviewEntries(preview, (key, params) => (params ? t(key, params) : t(key)))
     : [];
-  const estimatedBytes = preview
-    ? estimateTranscodeBytes(preview.width, preview.height, preview.durationMs)
-    : 0;
   const spaceText = preview
-    ? estimatedBytes > 0
-      ? t("media.mergeSpecSpaceValue", {
-          input: formatSize(preview.inputBytes),
-          output: formatSize(estimatedBytes),
-        })
-      : t("media.mergeSpecSpaceUnknown", { input: formatSize(preview.inputBytes) })
+    ? autoMergeSpaceText(
+        preview,
+        (key, params) => (params ? t(key, params) : t(key)),
+        !submitting && !pending.failed,
+      )
     : "";
   const archiveText = preview
     ? preview.archiveBytes > 0
@@ -1266,7 +1257,8 @@ export default function RoomRecordingsPage({
     let dispose: (() => void) | undefined;
     const timers = new Set<number>();
     void onPostProgress((one) => {
-      if (disposed) return;
+      // 合并运行时的 sessionId 是取消标识，不属于媒体库条目。
+      if (disposed || one.sessionId.startsWith("merge:")) return;
       setPostJobs((prev) => ({ ...prev, [one.sessionId]: one }));
       if (one.state === "done" || one.state === "cancelled") {
         setPostJobs((prev) => {
@@ -2286,7 +2278,8 @@ export default function RoomRecordingsPage({
 
     invalidateAutoNext();
     const position = Math.round(playPositionRef.current);
-    const startPaused = !videoPlaying;
+    // waiting 也会冻结弹幕，但只有用户暂停才应在写操作后保持暂停。
+    const startPaused = replayControls.current?.paused() ?? !videoPlayingRef.current;
     const seq = ++playSeqRef.current;
     theaterWriteRef.current = true;
     setPlaybackSuspended(true);
@@ -2552,7 +2545,12 @@ export default function RoomRecordingsPage({
       }
       await executeMerge(group.id, plan.sessionIds, plan.preview.token);
     } catch (err) {
-      if (seq === mergeSeqRef.current && mountedRef.current) notify.error(err, t("media.mergeFailed"));
+      const notice = mergeFailureNotice(err);
+      if (notice.level === "info") {
+        notify.info(t(notice.titleKey));
+      } else if (seq === mergeSeqRef.current && mountedRef.current) {
+        notify.error(err, t(notice.titleKey));
+      }
     } finally {
       setBusy((current) => (current === "merge:" + group.id ? null : current));
     }
@@ -2574,9 +2572,15 @@ export default function RoomRecordingsPage({
       await executeMerge(pending.groupId, pending.sessionIds, pending.preview.token);
       if (mountedRef.current) setMergeConfirm(null);
     } catch (err) {
-      if (!mountedRef.current) return;
-      setMergeConfirm((prev) => (prev ? { ...prev, failed: true } : prev));
-      notify.error(err, t("media.mergeFailed"));
+      const notice = mergeFailureNotice(err);
+      if (notice.level === "info") {
+        notify.info(t(notice.titleKey));
+        if (mountedRef.current) setMergeConfirm(null);
+      } else {
+        if (!mountedRef.current) return;
+        setMergeConfirm((prev) => (prev ? { ...prev, failed: true } : prev));
+        notify.error(err, t(notice.titleKey));
+      }
     } finally {
       setMergeSubmitting(false);
       setBusy((current) => (current === "merge:" + pending.groupId ? null : current));
@@ -2613,9 +2617,15 @@ export default function RoomRecordingsPage({
       await executeMerge(pending.groupId, plan.sessionIds, plan.preview.token);
       if (mountedRef.current) setMergeConfirm(null);
     } catch (err) {
+      const notice = mergeFailureNotice(err);
+      if (notice.level === "info") {
+        notify.info(t(notice.titleKey));
+        if (mountedRef.current && seq === mergeSeqRef.current) setMergeConfirm(null);
+        return;
+      }
       if (seq !== mergeSeqRef.current || !mountedRef.current) return;
       setMergeConfirm((prev) => (prev ? { ...prev, failed: true } : prev));
-      notify.error(err, t("media.mergeFailed"));
+      notify.error(err, t(notice.titleKey));
     } finally {
       setMergeSubmitting(false);
       setBusy((current) => (current === "merge:" + pending.groupId ? null : current));

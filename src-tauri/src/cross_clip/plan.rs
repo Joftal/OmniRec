@@ -1,4 +1,5 @@
 //! 预检只读。确认值绑定片序、输入内容、弹幕、归档、保留范围和画布。
+use super::space::{self, ClipCost, Space};
 use super::{disjoint, group, policy, profile, version, Db, Pair};
 use crate::{
     chat_archive::{self, Archive, Summary},
@@ -32,6 +33,7 @@ pub(crate) struct Preview {
     pub duration_ms: i64,
     pub input_bytes: u64,
     pub archive_bytes: u64,
+    pub space: Space,
     pub legacy_clips: usize,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,6 +68,7 @@ pub(crate) struct Edit {
     pub preview: Preview,
     pub ranges: Vec<(i64, i64)>,
     pub durations: Vec<i64>,
+    costs: Vec<ClipCost>,
     pub removed: Vec<i64>,
     versions: Vec<String>,
     archive_paths: Vec<(Option<PathBuf>, PathBuf)>,
@@ -389,12 +392,15 @@ pub(crate) async fn prepare(
     }
     let versions = identities(rows, files, &archive_paths).await?;
     let mut profiles = vec![];
+    let mut sizes = Vec::with_capacity(files.len());
     let mut input_bytes = 0u64;
     for f in files {
         if crate::process::shutting_down() {
             return Err(AppError::User("应用正在退出".into()));
         }
-        input_bytes = input_bytes.saturating_add(f.metadata()?.len());
+        let bytes = f.metadata()?.len();
+        sizes.push(bytes);
+        input_bytes = input_bytes.saturating_add(bytes);
         let p = profile::probe(f).await.ok_or_else(unsuitable)?;
         if p.duration_ms <= 0
             || p.width == 0
@@ -552,7 +558,30 @@ pub(crate) async fn prepare(
         ))
         .map_err(|_| changed())?,
     ));
+    let costs: Vec<_> = profiles
+        .iter()
+        .zip(&durations)
+        .zip(sizes)
+        .map(|((p, &ms), bytes)| {
+            ClipCost::new(
+                bytes,
+                ms,
+                p.average_frame_rate.as_deref(),
+                &p.frame_rate,
+                transcode.then_some((width, height)),
+            )
+        })
+        .collect();
+    let staged = transcode || removed_ms > 0 || crate::postprocess::containers_are_mixed(files);
+    let space = space::estimate(
+        &costs,
+        &ranges,
+        staged,
+        archive_bytes,
+        files[0].parent().ok_or_else(unsuitable)?,
+    );
     let preview = Preview {
+        space,
         token,
         transcode,
         width,
@@ -570,6 +599,7 @@ pub(crate) async fn prepare(
         legacy_clips,
     };
     let edit = Edit {
+        costs,
         preview,
         ranges,
         durations,
@@ -632,30 +662,22 @@ impl Edit {
         use crate::postprocess::{self, render_clips};
         for attempt in 0..2 {
             let p = &self.preview;
-            let space = p
-                .input_bytes
-                .saturating_mul(if p.transcode {
-                    3
-                } else if p.removed_ms > 0 {
-                    2
-                } else {
-                    1
-                })
-                .saturating_add(p.archive_bytes);
-            if out
-                .parent()
-                .and_then(|d| fs4::available_space(d).ok())
-                .is_some_and(|free| free < space)
-            {
-                return Err(AppError::User(
-                    text(
-                        "合并所需的临时空间不足，原片已保留",
-                        "Insufficient temporary space for merging. Originals kept.",
-                    )
-                    .into(),
-                ));
-            }
+            let staged =
+                p.transcode || p.removed_ms > 0 || postprocess::containers_are_mixed(inputs);
+            let space = space::estimate(
+                &self.costs,
+                &self.ranges,
+                staged,
+                p.archive_bytes,
+                out.parent().ok_or_else(unsuitable)?,
+            );
+            space::check(space.available_bytes, space.required_bytes)?;
             let mut result = if !p.transcode && p.removed_ms == 0 {
+                let copy = progress.map(|p| postprocess::Progress {
+                    total_ms: self.preview.duration_ms,
+                    clip_ms: &self.durations,
+                    ..*p
+                });
                 let expected = postprocess::MergeDurationExpectation {
                     total_ms: p.duration_ms as u64,
                     min_clip_ms: self.durations.iter().min().map(|v| *v as u64),
@@ -664,7 +686,7 @@ impl Edit {
                     out.to_owned(),
                     inputs,
                     Some(expected),
-                    progress,
+                    copy.as_ref(),
                     cancel.clone(),
                 )
                 .await?
@@ -702,6 +724,9 @@ impl Edit {
                     message: None,
                 }
             };
+            if let Some(p) = progress {
+                p.job.progress(99, "validating", None);
+            }
             if let Some(i) =
                 render_clips::verify(out, &self.ranges, &self.removed, cancel.clone()).await?
             {
@@ -744,6 +769,7 @@ mod tests {
             duration_ms: 20_000,
             input_bytes: 1,
             archive_bytes: 0,
+            space: Space::default(),
             legacy_clips: 0,
         }
     }
@@ -754,6 +780,7 @@ mod tests {
             preview: preview(0),
             ranges: vec![(0, 10_000), (0, 10_000)],
             durations: vec![10_000, 10_000],
+            costs: vec![],
             removed: vec![0, 0],
             versions: vec![],
             archive_paths: vec![],
@@ -949,6 +976,7 @@ mod tests {
             preview: preview(0),
             ranges: vec![(0, 10_000), (0, 10_000)],
             durations: vec![10_000, 10_000],
+            costs: vec![],
             removed: vec![0, 0],
             versions: vec![],
             archive_paths: vec![],

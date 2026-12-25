@@ -4,6 +4,7 @@ mod plan;
 pub(crate) mod policy;
 pub(crate) mod profile;
 pub(crate) mod sample;
+pub(crate) mod space;
 #[cfg(test)]
 mod tests;
 pub(crate) use plan::{check_merge_safe, prepare, ChatCheck, Preview, Receipt};

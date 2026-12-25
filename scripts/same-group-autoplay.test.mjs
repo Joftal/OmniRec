@@ -424,6 +424,7 @@ test("A07/A08 源码接线：播放器开关复用 App 持久设置，仅主文�
   const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
   const room = read("../src/features/media/RoomRecordingsPage.tsx");
   const app = read("../src/App.tsx");
+  const autoPlay = read("../src/features/settings/autoPlayPreference.ts");
   const player = read("../src/features/watch/Player.tsx");
   assert.match(room, /requestSameGroupAutoNext<MediaItem>/);
   assert.match(room, /autoNext: \{\s*\.\.\.context,\s*isActive: \(\) => context\.isActive\(\) && stillSameNext\(\),/);
@@ -438,7 +439,11 @@ test("A07/A08 源码接线：播放器开关复用 App 持久设置，仅主文�
   assert.doesNotMatch(room, /setDanmakuOn\(playing\.variant !== "burn"\)/);
   assert.match(room, /playbackRate=\{playbackRate\}/);
   assert.match(app, /autoPlaySameGroup=\{autoPlaySameGroup\}/);
-  assert.match(app, /changedKeys: \["autoPlaySameGroup"\]/);
+  assert.match(app, /createAutoPlayPreferenceController\(/);
+  assert.match(autoPlay, /changedKeys: \["autoPlaySameGroup"\]/);
+  assert.match(autoPlay, /confirmation\.rememberConfirmedFields\(/);
+  assert.match(autoPlay, /confirmation\.beginRead\(\)/);
+  assert.match(autoPlay, /confirmation\.applyRead\(\s*fresh, token, \["autoPlaySameGroup"\], failedOrder,/);
   assert.match(player, /if \(localMetaRef\.current\.vod\) \{\s*emitWatchUpdate\(continuityRef\.current!\.interrupt\(\)\);/);
   assert.match(player, /video\.playbackRate = playbackRate/);
 });
