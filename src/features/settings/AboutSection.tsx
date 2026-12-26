@@ -376,7 +376,7 @@ export function AboutSection({ info, ffmpeg, highlighted }: AboutSectionProps) {
           >
             <div className="mb-2 flex items-center justify-between text-meta text-faint">
               <span className="font-semibold text-ink-soft">{t("settings.aboutStudioTitle")}</span>
-              <StatusBadge size="sm" tone="rec" dot>{t("settings.aboutStudioRec")}</StatusBadge>
+              <StatusBadge size="sm" tone="rec">{t("settings.aboutStudioRec")}</StatusBadge>
             </div>
             <div className="mb-2 grid grid-cols-2 gap-1.5">
               <div className="flex h-11 flex-col justify-between rounded-card border border-accent-line bg-accent-soft p-1.5">
@@ -389,14 +389,8 @@ export function AboutSection({ info, ffmpeg, highlighted }: AboutSectionProps) {
               </div>
             </div>
             <div className="space-y-1 rounded-card bg-raised px-2 py-1.5 text-micro text-muted">
-              <div className="flex items-center gap-1.5">
-                <span className="h-1 w-3.5 shrink-0 rounded-full bg-accent" />
-                <span className="truncate">{t("settings.aboutStudioDanmakuSync")}</span>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <span className="h-1 w-3.5 shrink-0 rounded-full bg-ok" />
-                <span className="truncate">{t("settings.aboutStudioMp4RemuxLocal")}</span>
-              </div>
+              <p className="truncate">{t("settings.aboutStudioDanmakuSync")}</p>
+              <p className="truncate">{t("settings.aboutStudioMp4RemuxLocal")}</p>
             </div>
           </div>
         </div>
@@ -733,13 +727,7 @@ export function AboutSection({ info, ffmpeg, highlighted }: AboutSectionProps) {
       {/* 4. Runtime Diagnostics & Quick Folder Shortcuts */}
       <section className="flex flex-wrap items-center justify-between gap-2.5 rounded-panel border border-line bg-canvas px-3.5 py-2.5">
         <div className="flex flex-wrap items-center gap-2">
-          <StatusBadge size="md">
-            <span
-              className={cx(
-                "h-1.5 w-1.5 rounded-full",
-                ffmpegFound ? "bg-ok" : "bg-warn",
-              )}
-            />
+          <StatusBadge size="md" tone={ffmpegFound ? "ok" : "warn"}>
             {ffmpegFound
               ? t("settings.aboutFfmpegReady", { version: ffmpegShortVersion || t("settings.aboutFfmpegVersionFallback") })
               : t("settings.aboutFfmpegMissing")}

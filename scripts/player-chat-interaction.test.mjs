@@ -16,6 +16,16 @@ import {
 const player = readFileSync(new URL("../src/features/watch/Player.tsx", import.meta.url), "utf8");
 const css = readFileSync(new URL("../src/features/watch/player-controls.css", import.meta.url), "utf8");
 
+test("弹幕设置打开时高亮图标，保留按压状态且不叠加圆点", () => {
+  const settings = player.slice(player.indexOf("buttonRef={settingsButtonRef}")).split("</PlayerButton>")[0];
+  assert.match(settings, /active=\{prefsOpen\}/);
+  assert.match(settings, /prefsOpen && "is-selected"/);
+  assert.match(settings, /<DanmakuToggleIcon enabled \/>/);
+  assert.match(player, /aria-pressed=\{active\}/);
+  assert.match(css, /\.player-controls__button\.is-selected\s*\{[^}]*color: var\(--player-yellow\)/);
+  assert.doesNotMatch(css, /player-danmaku-settings-glyph|shadow-player-dot/);
+});
+
 test("直播音量层优先消耗一次 Escape，之后才退出阅读与全屏", () => {
   const live = { key: "Escape", liveWorkspace: true, volumeOpen: true };
   assert.equal(resolvePlayerVolumeEscape(live), "close-volume");

@@ -2016,11 +2016,10 @@ export default function SettingsView({
               <>
                 <StatusStrip>
                   {ffmpeg.path ? (
-                    <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-meta">
-                      <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-ok" aria-hidden />
+                    <p className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-meta">
                       <span className="break-all font-mono text-muted">{ffmpeg.path}</span>
-                      {ffmpegShortVer ? <span className="font-mono text-faint">· {ffmpegShortVer}</span> : null}
-                      {ffmpegSourceLabel ? <span className="text-faint">· {ffmpegSourceLabel}</span> : null}
+                      {ffmpegShortVer ? <span className="font-mono text-faint">{ffmpegShortVer}</span> : null}
+                      {ffmpegSourceLabel ? <span className="text-faint">{ffmpegSourceLabel}</span> : null}
                     </p>
                   ) : null}
                   {ffmpeg.ass ? <p className="text-muted">{t("settings.ffmpegAssReady")}</p> : null}

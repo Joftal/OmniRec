@@ -2751,11 +2751,9 @@ export default function RoomRecordingsPage({
         }
         title={room.hostName || room.roomKey}
         subtitle={
-          <span className="flex flex-wrap items-center gap-2">
+          <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
             <span className="shrink-0">{t("platformName." + room.platform, { defaultValue: room.platform })}</span>
-            <span className="text-line">·</span>
             <span className="truncate">{room.title || room.canonicalUrl}</span>
-            <span className="text-line">·</span>
             <span className="font-mono tabular-nums">{room.roomKey}</span>
           </span>
         }
@@ -3369,7 +3367,6 @@ export default function RoomRecordingsPage({
                               seconds: formatOverlapSeconds(playing.skipNotice.skippedMs),
                             })}
                           </span>
-                          <span aria-hidden className="text-white/35">·</span>
                           <button
                             type="button"
                             onClick={() => void replaySkippedFromStart()}
@@ -3392,9 +3389,6 @@ export default function RoomRecordingsPage({
                             next: playing.retainNotice.next,
                           })}
                         </span>
-                      ) : null}
-                      {(playing.skipNotice || playing.retainNotice) && autoNextNoticeForPlaying ? (
-                        <span aria-hidden className="text-white/35">·</span>
                       ) : null}
                       {autoNextNoticeForPlaying ? (
                         <>

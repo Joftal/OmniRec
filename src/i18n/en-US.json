@@ -1961,6 +1961,8 @@
     "statusRecording": "Recording",
     "statusIdle": "Idle",
     "previousStatus": "Last · {{status}}",
+    "possibleGap": "Possible gap",
+    "confirmedGap": "Confirmed gap",
     "detailSettings": "Details & settings",
     "recordingCodecUnsupported": "Recording does not support {{codec}} yet",
     "rowActions": "Room actions",

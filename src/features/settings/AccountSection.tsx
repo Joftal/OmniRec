@@ -892,13 +892,10 @@ export default function AccountSection({
       {/* 1. 顶部状态总览 + 一键检查 */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-panel border border-line bg-surface px-4 py-3 shadow-[var(--shadow-card)]">
         <div className="flex flex-wrap items-center gap-3 text-body text-ink-soft">
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-[7px] w-[7px] rounded-full bg-ok" />
-            <span>
-              {t("account.connected")}{" "}
-              <strong className="font-semibold tabular-nums text-ink">{stats.connected}</strong>
-              <span className="text-faint"> / {stats.total}</span>
-            </span>
+          <span>
+            {t("account.connected")}{" "}
+            <strong className="font-semibold tabular-nums text-ink">{stats.connected}</strong>
+            <span className="text-faint"> / {stats.total}</span>
           </span>
 
           {stats.expired > 0 ? (
@@ -907,25 +904,19 @@ export default function AccountSection({
               <button
                 type="button"
                 onClick={() => setFilter("expired")}
-                className="focus-ring inline-flex items-center gap-1.5 rounded text-warn hover:underline"
+                className="focus-ring rounded font-medium text-warn hover:underline"
               >
-                <span className="h-[7px] w-[7px] rounded-full bg-warn" />
-                <span className="font-medium">
-                  {t("account.summaryExpired", { count: stats.expired })}
-                </span>
+                {t("account.summaryExpired", { count: stats.expired })}
               </button>
             </>
           ) : null}
 
           <span className="h-3.5 w-px bg-line" aria-hidden />
-          <span className="inline-flex items-center gap-1.5 text-muted">
-            <span className="h-[7px] w-[7px] rounded-full bg-faint/60" />
-            <span>
-              {t("account.notConnected")}{" "}
-              <strong className="font-semibold tabular-nums text-ink-soft">
-                {stats.disconnected}
-              </strong>
-            </span>
+          <span className="text-muted">
+            {t("account.notConnected")}{" "}
+            <strong className="font-semibold tabular-nums text-ink-soft">
+              {stats.disconnected}
+            </strong>
           </span>
         </div>
 
@@ -1028,11 +1019,10 @@ export default function AccountSection({
                     </div>
 
                     <p
-                      className="mt-2.5 flex min-w-0 items-start gap-1.5 text-caption leading-4 text-faint"
+                      className="mt-2.5 line-clamp-2 min-w-0 text-caption leading-4 text-faint"
                       title={hint}
                     >
-                      <span className="mt-[6px] h-[5px] w-[5px] shrink-0 rounded-full bg-faint/60" />
-                      <span className="line-clamp-2">{hint}</span>
+                      {hint}
                     </p>
 
                     <div className="mt-auto">
@@ -1101,16 +1091,13 @@ export default function AccountSection({
                 >
                   <div className="flex items-center gap-2.5">
                     <PlatformBadge platform={spec.id} size="sm" />
-                    <div className="flex min-w-0 flex-1 items-center gap-x-1.5">
+                    <div className="flex min-w-0 flex-1 items-center gap-x-2">
                       <span className="shrink-0 text-strong font-semibold text-ink">{name}</span>
-                      <span className="text-line-strong" aria-hidden>
-                        ·
-                      </span>
                       <span className="truncate text-body font-medium text-ink-soft">
                         {item.accountName || t("account.connected")}
                       </span>
                     </div>
-                    <StatusBadge tone={expired ? "warn" : "ok"} size="sm" dot>
+                    <StatusBadge tone={expired ? "warn" : "ok"} size="sm">
                       {expired ? t("account.expired") : t("account.connected")}
                     </StatusBadge>
                   </div>
@@ -1118,32 +1105,26 @@ export default function AccountSection({
                   <div className="mt-2.5 min-w-0">
                     <p
                       className={cx(
-                        "flex items-center gap-1.5 text-caption leading-4",
+                        "truncate text-caption leading-4",
                         metaWarn ? "text-warn" : "text-faint",
                       )}
-                      title={autoRefreshDesc}
+                      title={checkSummary ? `${checkSummary}\n${autoRefreshDesc}` : autoRefreshDesc}
                     >
-                      <span
-                        className={cx(
-                          "h-[5px] w-[5px] shrink-0 rounded-full",
-                          metaWarn ? "bg-warn" : isChecking ? "bg-accent" : "bg-live",
-                        )}
-                      />
-                      <span className="truncate">{checkSummary ?? autoRefreshDesc}</span>
+                      {checkSummary ?? autoRefreshDesc}
                     </p>
 
                     {hasRefreshWarn ? (() => {
                       const safeRefreshMsg = sanitizeDisplayText(item.refreshStatus.message ?? "");
                       return (
                         <p
-                          className="mt-0.5 truncate pl-[11px] text-meta leading-4 text-warn"
+                          className="mt-0.5 truncate text-meta leading-4 text-warn"
                           title={safeRefreshMsg || undefined}
                         >
                           {safeRefreshMsg}
                         </p>
                       );
                     })() : showLastRotated ? (
-                      <p className="mt-0.5 truncate pl-[11px] text-meta leading-4 text-faint">
+                      <p className="mt-0.5 truncate text-meta leading-4 text-faint">
                         {t("account.refreshLastRotated", {
                           time: refreshTime(item.refreshStatus.lastRefreshedAt),
                         })}

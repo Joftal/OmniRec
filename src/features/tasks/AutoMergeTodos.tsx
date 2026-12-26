@@ -372,7 +372,6 @@ export default function AutoMergeTodos({
                     <RecordingReportNotice
                       report={reportsByGroup[item.groupId]}
                       detail
-                      showDots={false}
                       className="mt-1.5"
                     />
                   </div>
@@ -549,7 +548,6 @@ export default function AutoMergeTodos({
                   <RecordingReportNotice
                     report={reportsByGroup[current.groupId]}
                     detail
-                    showDots={false}
                   />
 
                   {previewNotices.length > 0 ? (

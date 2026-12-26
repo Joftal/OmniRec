@@ -58,7 +58,6 @@ import {
   type LineInfo,
   type MonitorStatus,
   type QualityInfo,
-  type RecordingReport,
   type RecordingUsage,
   type RoomView,
   type SessionSummary,
@@ -103,7 +102,7 @@ import {
   roomTimeLabel,
 } from "./roomMediaSpec";
 import { formatRestore, parseRestoreInfo } from "./restoreState";
-import { liveStatus, recordingStatus } from "./roomStatus";
+import { liveStatus, recordingGapStatus, recordingStatus } from "./roomStatus";
 import { RoomViewSync } from "./roomViewPatch";
 import {
   confirmedRoomTitle,
@@ -349,7 +348,7 @@ function MonitorDiagnostics({
         <span className="shrink-0 text-caption text-faint">{t("monitor.failures")}</span>
         <span className="min-w-0 flex-1 truncate text-right text-body text-ink-soft">
           {status ? status.errorCount : "—"}
-          {status?.backoff ? <span className="text-warn"> · {t("monitor.backoff")}</span> : null}
+          {status?.backoff ? <span className="ml-2 text-warn">{t("monitor.backoff")}</span> : null}
         </span>
       </div>
       <div className="flex items-center gap-3 border-t border-line px-3 py-2">
@@ -586,8 +585,7 @@ function Thumb({
         </div>
       )}
       {recording || room.isLive ? (
-        <span className="media-caption absolute inset-x-0 top-0 flex items-center gap-1 bg-gradient-to-b from-black/75 via-black/45 to-transparent px-1.5 pt-1 pb-3 text-micro font-semibold leading-3">
-          <span aria-hidden="true" className={cx("h-1.5 w-1.5 rounded-full", recording ? "bg-rec" : "bg-live")} />
+        <span className="media-caption absolute inset-x-0 top-0 bg-gradient-to-b from-black/75 via-black/45 to-transparent px-1.5 pt-1 pb-3 text-micro font-semibold leading-3">
           {recording ? "REC" : "LIVE"}
         </span>
       ) : null}
@@ -1674,10 +1672,10 @@ export default function MonitorPage({
     const roomBusy = busyMap[room.id] ?? null;
     const busy = roomBusy !== null;
     const rowReportId = monitorReportIdForView(view);
-    const rowReport = rowReportId ? reportsById[rowReportId] : undefined;
+    const gap = rowReportId ? recordingGapStatus(t, reportsById[rowReportId]) : null;
     const sig = JSON.stringify({
       view,
-      report: rowReport ?? null,
+      gap,
       selected: selectedId === room.id,
       picked: picked.has(room.id),
       busy,
@@ -1689,12 +1687,12 @@ export default function MonitorPage({
     });
     const hit = rowCache.current.get(room.id);
     if (hit?.sig === sig) return hit.node;
-    const node = renderRow(view, rowReport);
+    const node = renderRow(view, gap);
     rowCache.current.set(room.id, { sig, node });
     return node;
   };
 
-  const renderRow = (view: RoomView, rowReport?: RecordingReport) => {
+  const renderRow = (view: RoomView, gap: ReturnType<typeof recordingGapStatus>) => {
     const room = view.room;
     const titleMissing = isLiveTitleMissing(view);
     const pageTitle = displayRoomTitle(view, t("monitor.titleMissing"), room.roomKey);
@@ -1746,15 +1744,12 @@ export default function MonitorPage({
     return (
       <div
         key={room.id}
+        style={{ ...gridStyle, minHeight: ROW_H }}
         className={cx(
-          "monitor-row border-b border-line transition-colors",
+          "monitor-row grid cursor-default items-center border-b border-line px-5 text-left transition-colors",
           isPicked ? "bg-accent-soft" : isSelected ? "bg-raised/60" : "hover:bg-raised/70",
         )}
       >
-        <div
-          style={{ ...gridStyle, minHeight: ROW_H }}
-          className="grid cursor-default items-center px-5 text-left"
-        >
         <div className="relative aspect-video w-[120px]">
           <Thumb
             room={room}
@@ -1780,6 +1775,11 @@ export default function MonitorPage({
             {recordStatus.previous ? (
               <span className="wrap-anywhere text-caption leading-4 text-muted" title={recordStatus.detail}>
                 {recordStatus.previous}
+              </span>
+            ) : null}
+            {gap ? (
+              <span className="wrap-anywhere text-caption leading-4 text-warn" title={gap.detail}>
+                {isRecording || recordStatus.previous ? gap.label : t("monitor.previousStatus", { status: gap.label })}
               </span>
             ) : null}
             {titleState ? (
@@ -2006,10 +2006,6 @@ export default function MonitorPage({
             ]}
           />
         </span>
-        </div>
-        {rowReport ? (
-          <RecordingReportNotice report={rowReport} variant="light" className="mx-5 mb-2.5" />
-        ) : null}
       </div>
     );
   };
@@ -2311,10 +2307,10 @@ export default function MonitorPage({
               ) : null}
             </button>
 
-            <div className="mt-3 flex items-center gap-1.5 text-body">
+            <div className="mt-3 flex items-center gap-2 text-body">
               <StatusLabel status={panelStatus} />
               {room.isLive && room.startedAt ? (
-                <span className="tnum text-muted">· {t("monitor.detailStarted")} {hhmm(room.startedAt)}</span>
+                <span className="tnum text-muted">{t("monitor.detailStarted")} {hhmm(room.startedAt)}</span>
               ) : null}
             </div>
             <h3 className="mt-1.5 text-heading font-semibold leading-[22px] text-ink">
@@ -2328,20 +2324,13 @@ export default function MonitorPage({
               <div
                 role="note"
                 className={cx(
-                  "mt-1.5 flex items-start gap-1.5 rounded-ctl border px-2.5 py-2 text-caption leading-4",
+                  "mt-1.5 break-words rounded-ctl border px-2.5 py-2 text-caption leading-4",
                   titleState.tone === "warn"
                     ? "border-warn/30 bg-warn/10 text-warn"
                     : "border-line bg-raised/50 text-ink-soft",
                 )}
               >
-                <span
-                  className={cx(
-                    "mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full",
-                    titleState.tone === "warn" ? "bg-warn" : titleState.verifying ? "bg-rec" : "bg-faint",
-                  )}
-                  aria-hidden
-                />
-                <span className="min-w-0 flex-1 break-words">{titleState.detail}</span>
+                {titleState.detail}
               </div>
             ) : null}
             <div className="mt-2 flex items-center gap-2">
@@ -2551,8 +2540,13 @@ export default function MonitorPage({
               </>
             ) : null}
 
-            {reportId ? (
-              <RecordingReportNotice report={panelReport} variant="light" detail className="mt-2" />
+            {panelReportLines.length > 0 ? (
+              <>
+                {!recording ? (
+                  <h3 className="mt-5 text-caption font-medium text-muted">{t("monitor.lastRecorded")}</h3>
+                ) : null}
+                <RecordingReportNotice report={panelReport} variant="light" detail className="mt-2" />
+              </>
             ) : null}
 
             <h3 className="mt-5 flex items-center gap-1 text-caption font-medium text-muted">
@@ -3041,7 +3035,6 @@ export default function MonitorPage({
             className="focus-ring flex shrink-0 items-center gap-2 border-t border-line px-5 py-2 text-left text-caption text-faint transition-colors hover:bg-raised hover:text-ink"
           >
             <span>{t("monitor.removedEntry", { n: removed.length })}</span>
-            <span className="text-line">·</span>
             <span>{t("monitor.removedHint")}</span>
           </button>
         ) : null}
@@ -3109,7 +3102,7 @@ export default function MonitorPage({
             leading={
               <>
                 {t("monitor.selectedCount", { n: picked.size })}
-                <span className="ml-1.5 font-normal text-faint">· {t("monitor.splitMode")}</span>
+                <span className="ml-2 font-normal text-faint">{t("monitor.splitMode")}</span>
               </>
             }
             items={[

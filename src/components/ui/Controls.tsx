@@ -144,14 +144,12 @@ export function fieldClass(size: "sm" | "md" | "lg" = "md"): string {
 export function StatusBadge({
   children,
   tone = "neutral",
-  dot,
   size = "md",
   title,
   className,
 }: {
   children: ReactNode;
   tone?: Tone;
-  dot?: boolean;
   size?: "sm" | "md";
   title?: string;
   className?: string;
@@ -160,13 +158,12 @@ export function StatusBadge({
     <span
       title={title}
       className={cx(
-        "inline-flex shrink-0 items-center gap-1.5 font-medium leading-4",
+        "inline-flex shrink-0 items-center font-medium leading-4",
         size === "sm" ? "text-meta" : "text-caption",
         STATUS_TONE[tone],
         className,
       )}
     >
-      {dot ? <span aria-hidden="true" className="h-[5px] w-[5px] shrink-0 rounded-full bg-current" /> : null}
       {children}
     </span>
   );

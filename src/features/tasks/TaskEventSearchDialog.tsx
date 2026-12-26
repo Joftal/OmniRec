@@ -400,7 +400,7 @@ export default function TaskEventSearchDialog({
                               {hit.runId ?? hit.taskId}
                             </span>
                             {hit.roomKey ? (
-                              <span className="min-w-0 wrap-anywhere">· {hit.roomKey}</span>
+                              <span className="min-w-0 wrap-anywhere">{hit.roomKey}</span>
                             ) : null}
                             {!hit.runId ? (
                               <span className="font-sans text-warn">{t("taskDetail.eventNoRun")}</span>

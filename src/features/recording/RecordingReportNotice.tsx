@@ -13,8 +13,6 @@ type NoticeProps = {
   detail?: boolean;
   /** 大于 1 时补充“已保存 N 段”。 */
   segments?: number;
-  /** 默认保留既有 warn/info 圆点；任务中心等无点界面可传 false。 */
-  showDots?: boolean;
   className?: string;
 };
 
@@ -32,19 +30,12 @@ function lineClassName(line: ReportLine, dark: boolean): string {
   return dark ? "text-white/65" : "text-muted";
 }
 
-function lineDotClassName(line: ReportLine, dark: boolean): string | null {
-  if (line.tone === "warn") return dark ? "bg-player-warning" : "bg-warn";
-  if (line.tone === "info") return dark ? "bg-white/75" : "bg-accent-text";
-  return null;
-}
-
 /** 复用的录制结果说明块：只展示后端有记录的事实，没有报告时不占位。 */
 export function RecordingReportNotice({
   report,
   variant = "light",
   detail = false,
   segments,
-  showDots = true,
   className,
 }: NoticeProps) {
   const { t } = useTranslation();
@@ -82,26 +73,11 @@ export function RecordingReportNotice({
       ) : null}
       {lines.length > 0 ? (
         <div className={detail ? "space-y-1" : "space-y-0.5"}>
-          {lines.map((line, index) => {
-            const dotClass = showDots ? lineDotClassName(line, dark) : null;
-            return (
-              <div key={`${line.kind}-${index}`} className="flex min-w-0 items-start gap-1.5">
-                {dotClass ? (
-                  <span
-                    aria-hidden="true"
-                    className={cx(
-                      "h-1.5 w-1.5 shrink-0 rounded-full",
-                      detail ? "mt-[7px]" : "mt-[6px]",
-                      dotClass,
-                    )}
-                  />
-                ) : null}
-                <p className={cx("min-w-0 flex-1 break-words", lineClassName(line, dark))}>
-                  {line.text}
-                </p>
-              </div>
-            );
-          })}
+          {lines.map((line, index) => (
+            <p key={`${line.kind}-${index}`} className={cx("min-w-0 wrap-anywhere", lineClassName(line, dark))}>
+              {line.text}
+            </p>
+          ))}
         </div>
       ) : null}
     </div>

@@ -1234,7 +1234,7 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
                           {user.uname}
                         </span>
                         {status?.isLive && !pendingConfirm ? (
-                          <Chip tone="live" dot>
+                          <Chip tone="live">
                             {t("monitor.importFollow.live")}
                           </Chip>
                         ) : null}

@@ -417,21 +417,10 @@ test("298 plan dialog refreshes preview on demand and only merges after explicit
   assert.match(todoSource, /useRecordingReports\(/);
   assert.match(todoSource, /<RecordingReportNotice/);
   assert.equal((todoSource.match(/<RecordingReportNotice/g) ?? []).length, 2);
-  assert.equal((todoSource.match(/showDots=\{false\}/g) ?? []).length, 2);
+  assert.doesNotMatch(todoSource, /showDots/);
   for (const match of todoSource.matchAll(/<RecordingReportNotice[\s\S]*?\/>/g)) {
-    assert.match(match[0], /showDots=\{false\}/, "both task-center merge notices must hide dots");
-  }
-  const noticeSource = read("../src/features/recording/RecordingReportNotice.tsx");
-  assert.match(noticeSource, /showDots\?: boolean;/);
-  assert.match(noticeSource, /showDots = true/);
-  assert.match(noticeSource, /const dotClass = showDots \? lineDotClassName\(line, dark\) : null;/);
-  assert.match(noticeSource, /\{dotClass \? \(/);
-  // 其它页面保持默认行为，只有任务中心两处显式关闭装饰点。
-  for (const other of [
-    read("../src/features/monitor/MonitorPage.tsx"),
-    read("../src/features/media/RoomRecordingsPage.tsx"),
-  ]) {
-    assert.doesNotMatch(other, /showDots=\{false\}/);
+    assert.match(match[0], /report=\{reportsByGroup\[/);
+    assert.match(match[0], /\bdetail\b/);
   }
   assert.match(todoSource, /mergePreviewEntries\(preview, translate\)/);
   assert.match(todoSource, /role="status"/);

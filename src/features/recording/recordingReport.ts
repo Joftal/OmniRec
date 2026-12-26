@@ -171,7 +171,7 @@ function cleanCount(value: unknown): number {
     : 0;
 }
 
-function cleanGapMs(value: unknown): number | null {
+export function cleanGapMs(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value > 0
     ? Math.round(value)
     : null;

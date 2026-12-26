@@ -1,6 +1,8 @@
 import type { TFunction } from "i18next";
 import type { RoomView } from "../../lib/bindings/RoomView";
 import type { RecordingInfo } from "../../lib/bindings/RecordingInfo";
+import type { RecordingReport } from "../../lib/ipc";
+import { cleanGapMs, formatGapSeconds } from "../recording/recordingReport.ts";
 import { recordingWaitKind } from "../recording/recordingWaitKind.ts";
 
 export type RoomStatus = {
@@ -9,6 +11,25 @@ export type RoomStatus = {
   detail?: string;
   previous?: string;
 };
+
+/** 列表只提示录像内容缺失的风险，具体换线、恢复等过程留在详情。 */
+export function recordingGapStatus(
+  t: TFunction,
+  report: Pick<RecordingReport, "confirmedGapMs" | "possibleGap"> | null | undefined,
+) {
+  const ms = cleanGapMs(report?.confirmedGapMs);
+  if (ms) {
+    return {
+      label: t("monitor.confirmedGap"),
+      detail: t("recordingReport.confirmedGap", { seconds: formatGapSeconds(ms) }),
+    };
+  }
+  if (report?.possibleGap !== true) return null;
+  return {
+    label: t("monitor.possibleGap"),
+    detail: t("recordingReport.possibleGapDetail"),
+  };
+}
 
 export function liveStatus(t: TFunction, { room, recording }: RoomView): RoomStatus {
   if (room.monitorPaused) {

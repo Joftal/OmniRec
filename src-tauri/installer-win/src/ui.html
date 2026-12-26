@@ -267,7 +267,6 @@
   .status-pill {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
     font-size: 11.5px;
     font-weight: 500;
     padding: 4px 10px;
@@ -298,13 +297,6 @@
 
   html.dark .status-pill.upgrade {
     color: var(--accent-2);
-  }
-
-  .dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: currentColor;
   }
 
   .view {
@@ -959,13 +951,13 @@ function renderTexts() {
   if (state.mode === "install") {
     const ff = document.createElement("span");
     ff.className = "status-pill " + (state.ffmpegFound ? "ok" : "warn");
-    ff.innerHTML = `<span class="dot"></span><span>${state.ffmpegFound ? t("ffmpegOk") : t("ffmpegMissing")}</span>`;
+    ff.textContent = t(state.ffmpegFound ? "ffmpegOk" : "ffmpegMissing");
     pillRow.appendChild(ff);
 
     if (state.existing) {
       const up = document.createElement("span");
       up.className = "status-pill upgrade";
-      up.innerHTML = `<span class="dot"></span><span>${t("upgradePill")}</span>`;
+      up.textContent = t("upgradePill");
       pillRow.appendChild(up);
     }
   }

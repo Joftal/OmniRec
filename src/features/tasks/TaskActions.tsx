@@ -44,15 +44,13 @@ export default function TaskActionConfirmDialog({
           <div className="tasks-confirm-summary">
             <div className="tasks-confirm-host" title={request.host}>{request.host}</div>
             <div className="tasks-confirm-title" title={request.title || "—"}>{request.title || "—"}</div>
-            <div className="tasks-confirm-meta">
-              {request.platformLabel}
-              <span aria-hidden="true"> · </span>
-              {t("tasks.confirmRoomMeta", { room: request.roomKey || "—" })}
+            <div className="tasks-confirm-meta flex flex-wrap gap-x-2 gap-y-0.5">
+              <span>{request.platformLabel}</span>
+              <span>{t("tasks.confirmRoomMeta", { room: request.roomKey || "—" })}</span>
             </div>
             {target ? (
-              <div className="flex min-w-0 flex-wrap items-baseline gap-x-1 gap-y-0.5 text-caption text-ink-soft">
+              <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5 text-caption text-ink-soft">
                 <span className="min-w-0 wrap-anywhere font-medium">{target.clipLabel}</span>
-                <span aria-hidden="true" className="text-faint">·</span>
                 <span className="min-w-0 wrap-anywhere text-muted">{target.kindLabel}</span>
               </div>
             ) : null}

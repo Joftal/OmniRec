@@ -525,7 +525,12 @@ test("304 MonitorPage and TasksPage reuse shared report/spec components and keep
   assert.doesNotMatch(monitor, /SingleRecordingReport/);
   assert.match(monitor, /mediaSpecLabel\(/);
   assert.match(monitor, /resolveRoomMediaSpec\(view\)/);
-  assert.match(monitor, /report: rowReport \?\? null/);
+  const rowsInMonitor = monitor.slice(monitor.indexOf("const renderRowCached"), monitor.indexOf("const renderPanel"));
+  assert.match(rowsInMonitor, /recordingGapStatus\(t, reportsById\[rowReportId\]\)/);
+  assert.match(rowsInMonitor, /JSON\.stringify\(\{\s*view,\s*gap,/);
+  assert.doesNotMatch(rowsInMonitor, /RecordingReportNotice|formatRecordingReport/);
+  assert.match(monitor, /<RecordingReportNotice report=\{panelReport\} variant="light" detail/);
+  assert.match(monitor, /reportLines=\{panelReportLines\}/);
   assert.doesNotMatch(monitor, /view\.recording\?\.quality \|\| room\.lastSessionQuality/);
   assert.doesNotMatch(monitor, /recording\?\.quality \|\| room\.lastSessionQuality/);
   assert.doesNotMatch(monitor, /activeTargetQuality !== actualQuality/);

@@ -90,7 +90,6 @@
   --shadow-player-control: 0 0 0 1px color-mix(in oklab, var(--c-ink) 10%, transparent), 0 1px 4px rgba(0, 0, 0, 0.35);
   --shadow-player-control-focus: 0 0 0 2px var(--c-accent), 0 1px 4px rgba(0, 0, 0, 0.35);
   --shadow-player-knob: 0 0 0 1px rgba(255, 255, 255, 0.22), 0 1px 5px rgba(0, 0, 0, 0.55);
-  --shadow-player-dot: 0 0 0 1.5px rgba(0, 0, 0, 0.5);
   --shadow-player-inset: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
   --shadow-embedded-panel: inset 0 1px 0 color-mix(in oklab, var(--app-surface) 75%, transparent);
   --shadow-embedded-tab: 0 0 0 1px var(--app-line-strong), 0 2px 6px rgba(0, 0, 0, 0.16);

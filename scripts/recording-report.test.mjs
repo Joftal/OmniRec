@@ -727,8 +727,7 @@ test("same-session line changes cover delivery states, missing names, simultaneo
   assert.match(noticeSource, /text-player-warning/);
   assert.match(noticeSource, /text-warn/);
   assert.match(noticeSource, /text-accent-text/);
-  assert.match(noticeSource, /showDots\?: boolean;/);
-  assert.match(noticeSource, /showDots = true/);
-  assert.match(noticeSource, /showDots \? lineDotClassName\(line, dark\) : null/);
+  assert.doesNotMatch(noticeSource, /showDots|lineDotClassName|rounded-full|[•●]/);
+  assert.match(noticeSource, /lineClassName\(line, dark\)/);
   assert.doesNotMatch(noticeSource, /text-rec|text-player-danger|role="alert"/);
 });

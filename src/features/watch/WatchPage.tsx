@@ -2306,10 +2306,9 @@ function SlotCell({
           <div
             role="status"
             title={t(danmakuFaultKey)}
-            className="pointer-events-auto absolute bottom-2 left-2 z-10 flex w-fit max-w-[calc(100%-16px)] items-start gap-1.5 text-meta leading-4 text-white [text-shadow:0_0_2px_black,0_1px_2px_rgb(0_0_0_/_90%)]"
+            className="pointer-events-auto absolute bottom-2 left-2 z-10 line-clamp-2 w-fit max-w-[calc(100%-16px)] break-words wrap-anywhere text-meta leading-4 text-white [text-shadow:0_0_2px_black,0_1px_2px_rgb(0_0_0_/_90%)]"
           >
-            <span className="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-warn" aria-hidden="true" />
-            <span className="line-clamp-2 min-w-0 break-words wrap-anywhere">{t(danmakuFaultKey)}</span>
+            {t(danmakuFaultKey)}
           </div>
         ) : null}
       </div>

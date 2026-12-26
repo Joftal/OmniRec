@@ -2398,14 +2398,12 @@ test("doc 286 title states map checking counts and keep normal waiting/skip stat
     assert.equal(state.shortKey, "monitor.titleState.checkingShort");
     assert.equal(state.detailKey, "monitor.titleState.checking");
     assert.equal(state.tone, "neutral");
-    assert.equal(state.verifying, true);
   }
   for (const raw of ["waiting", "excluded", "notIncluded", "moving", "trashed"]) {
     const state = parseRoomTitleState(raw);
     assert.equal(state.kind, raw);
     assert.equal(state.checked, null);
     assert.equal(state.tone, "neutral");
-    assert.equal(state.verifying, false);
   }
   const incomplete = parseRoomTitleState("incomplete");
   assert.equal(incomplete.kind, "incomplete");

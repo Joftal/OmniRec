@@ -1961,6 +1961,8 @@
     "statusRecording": "录制中",
     "statusIdle": "未录制",
     "previousStatus": "上次 · {{status}}",
+    "possibleGap": "可能缺失",
+    "confirmedGap": "已确认缺失",
     "detailSettings": "详情与设置",
     "recordingCodecUnsupported": "录制链路暂不支持 {{codec}}",
     "rowActions": "直播间操作",

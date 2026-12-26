@@ -19,8 +19,6 @@ export type RoomTitleStateInfo = {
   shortKey: string;
   detailKey: string;
   tone: "neutral" | "warn";
-  /** 只有已开录核对首次标题时属于录制中的正常阶段 */
-  verifying: boolean;
 };
 
 const CHECKING_PATTERN = /^checking([0-2])$/;
@@ -32,7 +30,6 @@ const FIXED_STATES: Record<Exclude<RoomTitleStateKind, "checking">, RoomTitleSta
     shortKey: "monitor.titleState.waitingShort",
     detailKey: "monitor.titleState.waiting",
     tone: "neutral",
-    verifying: false,
   },
   excluded: {
     kind: "excluded",
@@ -40,7 +37,6 @@ const FIXED_STATES: Record<Exclude<RoomTitleStateKind, "checking">, RoomTitleSta
     shortKey: "monitor.titleState.excludedShort",
     detailKey: "monitor.titleState.excluded",
     tone: "neutral",
-    verifying: false,
   },
   notIncluded: {
     kind: "notIncluded",
@@ -48,7 +44,6 @@ const FIXED_STATES: Record<Exclude<RoomTitleStateKind, "checking">, RoomTitleSta
     shortKey: "monitor.titleState.notIncludedShort",
     detailKey: "monitor.titleState.notIncluded",
     tone: "neutral",
-    verifying: false,
   },
   moving: {
     kind: "moving",
@@ -56,7 +51,6 @@ const FIXED_STATES: Record<Exclude<RoomTitleStateKind, "checking">, RoomTitleSta
     shortKey: "monitor.titleState.movingShort",
     detailKey: "monitor.titleState.moving",
     tone: "neutral",
-    verifying: false,
   },
   trashed: {
     kind: "trashed",
@@ -64,7 +58,6 @@ const FIXED_STATES: Record<Exclude<RoomTitleStateKind, "checking">, RoomTitleSta
     shortKey: "monitor.titleState.trashedShort",
     detailKey: "monitor.titleState.trashed",
     tone: "neutral",
-    verifying: false,
   },
   incomplete: {
     kind: "incomplete",
@@ -72,7 +65,6 @@ const FIXED_STATES: Record<Exclude<RoomTitleStateKind, "checking">, RoomTitleSta
     shortKey: "monitor.titleState.incompleteShort",
     detailKey: "monitor.titleState.incomplete",
     tone: "warn",
-    verifying: false,
   },
 };
 
@@ -87,7 +79,6 @@ export function parseRoomTitleState(value: string | null | undefined): RoomTitle
       shortKey: "monitor.titleState.checkingShort",
       detailKey: "monitor.titleState.checking",
       tone: "neutral",
-      verifying: true,
     };
   }
   return FIXED_STATES[value as Exclude<RoomTitleStateKind, "checking">] ?? null;

@@ -2494,7 +2494,7 @@ export default function Player({
               label={t("watch.danmakuSettings")}
               active={prefsOpen}
               activeAppearance="icon"
-              className="player-controls__button"
+              className={cx("player-controls__button", prefsOpen && "is-selected")}
               onClick={() => {
                 setQualityOpen(false);
                 const next = !prefsOpen;
@@ -2504,9 +2504,7 @@ export default function Player({
                 if (!next) settingsButtonRef.current?.focus({ preventScroll: true });
               }}
             >
-              <span className={cx("player-danmaku-settings-glyph", prefsOpen && "is-open")}>
-                <DanmakuToggleIcon enabled />
-              </span>
+              <DanmakuToggleIcon enabled />
             </PlayerButton>
 
             {onToggleFit ? (

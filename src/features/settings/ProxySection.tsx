@@ -271,13 +271,13 @@ function TestOutcomeSummary({
                   return (
                     <li
                       key={`${result.platform}:${index}`}
-                      className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5"
+                      className="flex flex-wrap items-center gap-x-3 gap-y-0.5"
                     >
                       <span className="font-medium">{labelPlatform(result.platform)}</span>
-                      {stageText ? <span>· {stageText}</span> : null}
-                      {codeText ? <span>· {codeText}</span> : null}
+                      {stageText ? <span>{stageText}</span> : null}
+                      {codeText ? <span>{codeText}</span> : null}
                       {result.status != null ? (
-                        <span>· {t("proxy.test.status", { status: result.status })}</span>
+                        <span>{t("proxy.test.status", { status: result.status })}</span>
                       ) : null}
                     </li>
                   );
@@ -347,7 +347,7 @@ function TestResultRow({ result }: { result: ProxyTestResult }) {
               ? t("proxy.test.addressOnlyRow")
               : t(`platformName.${result.platform}`, { defaultValue: result.platform })}
           </span>
-          <StatusBadge tone={result.ok ? "ok" : "rec"} size="sm" dot>
+          <StatusBadge tone={result.ok ? "ok" : "rec"} size="sm">
             {result.ok ? t("proxy.test.pass") : t("proxy.test.fail")}
           </StatusBadge>
         </div>
@@ -449,7 +449,7 @@ function EntryRow({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
           <span className="text-caption font-medium text-ink">{purposeText}</span>
-          <StatusBadge tone={tone} dot size="sm">
+          <StatusBadge tone={tone} size="sm">
             {stateText}
           </StatusBadge>
           {target ? <span className="font-mono text-meta text-muted">{t("proxy.target", { target })}</span> : null}
@@ -531,7 +531,7 @@ function RuntimeGroup({
         {displayEntries.length === 0 ? (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-card border border-dashed border-line bg-canvas/40 px-3 py-2.5">
             <span className="text-caption text-muted">{t("proxy.entry.untestedHint")}</span>
-            <StatusBadge tone="neutral" dot size="sm">
+            <StatusBadge tone="neutral" size="sm">
               {t("proxy.states.unknown")}
             </StatusBadge>
           </div>
@@ -747,16 +747,16 @@ export default function ProxySection({
   const activeTest = testResult && testResult.key === draftKey ? testResult : null;
   const staleTest = Boolean(testResult && testResult.key !== draftKey);
   // 测试结果徽标：草稿与已保存配置一致时不再显示「未保存」；编辑后旧结果标为已过期。
-  const testBadge: { label: string; tone: BadgeTone; dot: boolean } | null = testBusy
-    ? { label: t("proxy.test.running"), tone: "accent", dot: true }
+  const testBadge: { label: string; tone: BadgeTone } | null = testBusy
+    ? { label: t("proxy.test.running"), tone: "accent" }
     : testError
-      ? { label: t("proxy.test.failedTitle"), tone: "rec", dot: false }
+      ? { label: t("proxy.test.failedTitle"), tone: "rec" }
       : activeTest
         ? dirty
-          ? { label: t("proxy.test.badge"), tone: "accent", dot: true }
-          : { label: t("proxy.test.badgeMatches"), tone: "neutral", dot: false }
+          ? { label: t("proxy.test.badge"), tone: "accent" }
+          : { label: t("proxy.test.badgeMatches"), tone: "neutral" }
         : staleTest
-          ? { label: t("proxy.test.badgeStale"), tone: "warn", dot: false }
+          ? { label: t("proxy.test.badgeStale"), tone: "warn" }
           : null;
   const recheckDisabledReason = !runtime
     ? undefined
@@ -794,7 +794,7 @@ export default function ProxySection({
         title={t("proxy.title")}
         tip={t("proxy.desc")}
         badge={
-          <StatusBadge tone={dirty ? "accent" : "neutral"} size="sm" dot={dirty}>
+          <StatusBadge tone={dirty ? "accent" : "neutral"} size="sm">
             {dirty ? t("proxy.draft.unsaved") : t("proxy.draft.clean")}
           </StatusBadge>
         }
@@ -954,7 +954,7 @@ export default function ProxySection({
         focus={focusId === "set-proxy-runtime"}
         badge={
           runtime ? (
-            <StatusBadge tone={runtime.enabled ? "ok" : "neutral"} dot size="sm">
+            <StatusBadge tone={runtime.enabled ? "ok" : "neutral"} size="sm">
               {runtime.enabled ? t("proxy.enabled") : t("proxy.disabled")}
             </StatusBadge>
           ) : null
@@ -1085,7 +1085,7 @@ export default function ProxySection({
         focus={focusId === "set-proxy-test" || testHighlight}
         badge={
           testBadge ? (
-            <StatusBadge tone={testBadge.tone} size="sm" dot={testBadge.dot}>
+            <StatusBadge tone={testBadge.tone} size="sm">
               {testBadge.label}
             </StatusBadge>
           ) : null
@@ -1160,13 +1160,13 @@ export default function ProxySection({
       >
         <div className="space-y-3 px-5 py-4">
           <InlineAlert tone="warning">
-            <ul className="list-disc space-y-1 pl-4">
+            <ul role="list" className="list-none space-y-1">
               <li>{t("proxy.risks.directFallback")}</li>
               <li>{t("proxy.risks.localIp")}</li>
               <li>{t("proxy.risks.missedRecording")}</li>
             </ul>
           </InlineAlert>
-          <ul className="list-disc space-y-1.5 pl-4 text-caption leading-[18px] text-muted">
+          <ul role="list" className="list-none space-y-1.5 text-caption leading-[18px] text-muted">
             <li>{t("proxy.risks.plainHttp")}</li>
             <li>{t("proxy.risks.vpn")}</li>
             <li>{t("proxy.risks.existingConnections")}</li>

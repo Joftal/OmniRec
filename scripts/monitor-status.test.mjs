@@ -4,7 +4,7 @@ import { runStatus, recordingForRun, taskStatus } from "../src/features/tasks/ru
 import { clockMs, recordedClock, datetime, dateTimeParts } from "../src/features/recording/recordingTime.ts";
 import test from "node:test";
 import { createInstance } from "i18next";
-import { liveStatus, recordingStatus } from "../src/features/monitor/roomStatus.ts";
+import { liveStatus, recordingGapStatus, recordingStatus } from "../src/features/monitor/roomStatus.ts";
 import { roomTimeLabel, resolveRoomMediaSpec, monitorReportIdForView } from "../src/features/monitor/roomMediaSpec.ts";
 import { recordingSpecLines, formatMediaSpec } from "../src/features/recording/mediaSpecCore.ts";
 import { recordingWaitKind } from "../src/features/recording/recordingWaitKind.ts";
@@ -21,6 +21,29 @@ for (const lang of ["zh-CN", "en-US"]) {
   await i18n.init({ lng: lang, resources: { [lang]: { translation } }, fallbackLng: false });
   const t = i18n.t.bind(i18n);
   const m = translation.monitor;
+
+  test(lang + " · monitor rows only flag gaps, preferring confirmed duration over possible loss", () => {
+    const quiet = [
+      undefined, null, {},
+      { changes: [{ reason: "line" }, { reason: "quality" }] },
+      { interruptions: 1, recovered: 1, possibleGap: false },
+      { pendingDelivery: true, retainedJoins: 1 },
+    ];
+    for (const report of quiet) assert.equal(recordingGapStatus(t, report), null);
+    for (const confirmedGapMs of [null, 0, -1, NaN, Infinity, "4000"]) {
+      assert.equal(recordingGapStatus(t, { confirmedGapMs }), null);
+      assert.deepEqual(recordingGapStatus(t, { possibleGap: true, confirmedGapMs }), {
+        label: m.possibleGap,
+        detail: translation.recordingReport.possibleGapDetail,
+      });
+    }
+    for (const possibleGap of [true, false]) {
+      assert.deepEqual(recordingGapStatus(t, { possibleGap, confirmedGapMs: 4300 }), {
+        label: m.confirmedGap,
+        detail: t("recordingReport.confirmedGap", { seconds: "4.3" }),
+      });
+    }
+  });
 
   test(lang + " · paused monitoring and an ongoing recording remain independent", () => {
     assert.deepEqual(liveStatus(t, snapshot()), { label: m.statusLive, tone: "live" });
@@ -115,6 +138,8 @@ test("status columns share a label with the drawer, wrap secondary text and have
   assert.match(label, /status\.label/);
   assert.match(cells, /liveStatus\(t, view\)/);
   assert.match(cells, /recordStatus\.previous/);
+  assert.match(cells, /title=\{gap\.detail\}/);
+  assert.match(cells, /isRecording \|\| recordStatus\.previous \? gap\.label : t\("monitor\.previousStatus"/);
   assert.match(cells, /titleState\.short/);
   assert.match(cells, /className="col-span-2 grid items-center"/);
   assert.equal((cells.match(/<StatusLabel /g) ?? []).length, 2);

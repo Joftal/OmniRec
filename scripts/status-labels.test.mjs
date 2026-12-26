@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { after, before, test } from "node:test";
 import { createElement as h } from "react";
 import { renderToStaticMarkup as render } from "react-dom/server";
@@ -63,13 +64,68 @@ test("待处理类型列保留中英文文案、警示色和换行，不带底�
   }
 });
 
-test("各色只读标签只给状态点着底色", async () => {
+test("所有只读状态标签只显示文字，保留状态色和完整提示", async () => {
   const { StatusBadge, Chip } = await server.ssrLoadModule("/src/components/ui/Controls.tsx");
-  for (const tone of ["neutral", "accent", "live", "rec", "warn", "ok"]) {
-    assertPlainLabel(render(h(Chip, { tone, size: "sm" }, "Text")));
-    const dotted = render(h(StatusBadge, { tone, dot: true }, "Text"));
-    assertPlainLabel(dotted.split(">")[0]);
-    assert.match(dotted, /aria-hidden="true"[^>]*bg-current/);
+  const tones = { neutral: "muted", accent: "accent-text", live: "live", rec: "rec", warn: "warn", ok: "ok" };
+  for (const [tone, color] of Object.entries(tones)) {
+    for (const Badge of [StatusBadge, Chip]) {
+      const label = render(h(Badge, { tone, title: "Full status" }, "Text"));
+      assertPlainLabel(label);
+      assert.match(label, /^<span [^>]+>Text<\/span>$/);
+      assert.ok(label.includes(`text-${color}`));
+      assert.ok(label.includes('title="Full status"'));
+    }
+  }
+});
+
+test("录制报告在明暗背景下保留警告和提示，正文不带装饰点", async () => {
+  const { RecordingReportNotice } = await server.ssrLoadModule("/src/features/recording/RecordingReportNotice.tsx");
+  const { default: i18n } = await server.ssrLoadModule("/src/i18n/index.ts");
+  const report = { possibleGap: true, pendingDelivery: true, changes: [] };
+  for (const lang of ["zh-CN", "en-US"]) {
+    await i18n.changeLanguage(lang);
+    for (const variant of ["light", "dark"]) {
+      const markup = render(h(I18nextProvider, { i18n }, h(RecordingReportNotice, { variant, report })));
+      assert.match(markup, /role="status"/);
+      assert.ok(markup.includes(i18n.t("recordingReport.possibleGap")));
+      assert.ok(markup.includes(i18n.t("recordingReport.pendingDelivery")));
+      assert.ok(markup.includes(variant === "light" ? "text-warn" : "text-player-warning"));
+      assert.doesNotMatch(markup, /rounded-full|<span|[•●]/);
+    }
+  }
+});
+
+test("状态说明不保留前导点或占位缩进，安装器状态也使用纯文字", () => {
+  const read = path => readFileSync(new URL("../" + path, import.meta.url), "utf8");
+  for (const file of [
+    "settings/AccountSection", "settings/SettingsView", "settings/ProxySection", "settings/AboutSection",
+    "monitor/MonitorPage", "monitor/ImportFollowsDialog", "watch/WatchPage",
+    "media/RoomRecordingsPage", "tasks/TaskActions", "tasks/TaskEventSearchDialog",
+  ]) {
+    const source = read(`src/features/${file}.tsx`);
+    assert.doesNotMatch(source, /\blist-disc\b|[•●]|\bdot(?=[\s=>])/, file);
+    assert.doesNotMatch(source, /\bh-(?:1\.5|\[[567]px\]) w-(?:1\.5|\[[567]px\])[^"\n]*rounded-full/, file);
+    // 可换行的字段独立排版，避免把分隔符带到下一行。剧院标题中的单行分隔符保留。
+    assert.doesNotMatch(source, /<span\b[^>]*>\s*·\s*\{/, file);
+    assert.doesNotMatch(source, /<span\b[^>]*className="(?:text-line(?:-strong)?|text-white\/35|text-faint)"[^>]*>\s*·\s*<\/span>/, file);
+  }
+  assert.doesNotMatch(read("src/features/settings/AccountSection.tsx"), /pl-\[11px\]/);
+  const installer = read("src-tauri/installer-win/src/ui.html");
+  assert.doesNotMatch(installer, /class="dot"|\.dot\s*\{/);
+  assert.match(installer, /ff\.textContent = t\(state\.ffmpegFound \? "ffmpegOk" : "ffmpegMissing"\)/);
+  assert.match(installer, /up\.textContent = t\("upgradePill"\)/);
+});
+
+test("中英文文案不用前导圆点标记状态，保留字段间的标点", () => {
+  function check(value, path) {
+    if (typeof value === "string") {
+      assert.doesNotMatch(value, /^\s*[·•●◉◦○⬤🔴🟠🟡🟢🔵🟣]/mu, path);
+      return;
+    }
+    for (const [key, child] of Object.entries(value ?? {})) check(child, path + "." + key);
+  }
+  for (const lang of ["zh-CN", "en-US"]) {
+    check(JSON.parse(readFileSync(new URL(`../src/i18n/${lang}.json`, import.meta.url), "utf8")), lang);
   }
 });
 
