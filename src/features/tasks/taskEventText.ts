@@ -604,6 +604,8 @@ function detectFailureCause(
     return "read_permission";
   }
   if (ioKind === "permission") {
+    // 旧记录只有系统错误和 ASS 临时文件名。读取原始弹幕失败时不能归咎于输出目录。
+    if (effectiveLabel === "subtitle" && /[\\/]\.omnirec-ass-/.test(text)) return "write_permission";
     if (effectiveLabel === "outputCommit" || effectiveLabel === "burnDir") return "write_permission";
     if (effectiveLabel === "probe" || effectiveLabel === "sourceValidate") return "read_permission";
     return "permission";
@@ -941,6 +943,9 @@ function adaptFixForContext(
 ): string {
   const surface = context?.surface ?? "pending";
   const retryAllowed = context?.retryAllowed === true;
+  if (context?.taskKind === "danmaku" && cause === "write_permission") {
+    return translate("tasks.failure.fixSubtitleWritePermission");
+  }
   if (cause === "no_video") {
     return translate(
       effectiveLabel === "burn"
@@ -1225,6 +1230,9 @@ export function formatTaskActionError(
     const rawMsg = typeof record.message === "string" ? sanitizeDisplayText(record.message).trim() : "";
     if (code === "ffmpeg_missing") {
       return describeError(err, { t: translate, lng: isEnglish(lang) ? "en-US" : "zh-CN" });
+    }
+    if (code === "io" && context?.taskKind === "danmaku" && classifySystemIoError(rawMsg)) {
+      return formatTaskFailureDisplay(rawMsg, context, translate, lang).fullText;
     }
     if (code === "ffmpeg_failed" && rawMsg && !parsePublishedUnregistered(rawMsg)) {
       const cleaned = stripLegacyTechnicalPrefixes(rawMsg);

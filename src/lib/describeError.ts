@@ -309,6 +309,7 @@ export function classifySystemIoError(message: string): SystemIoErrorKind | null
   if (
     lower.includes("permission denied") ||
     lower.includes("access is denied") ||
+    /(?:^|[：:\s])拒绝访问[。.\s]*(?:\(os error 5\)|$)/u.test(lower) ||
     lower.includes("eacces") ||
     lower.includes("eperm")
   ) {

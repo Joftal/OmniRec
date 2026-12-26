@@ -829,8 +829,9 @@ export async function mediaDanmaku(
   sessionId: string,
   fromMs?: number,
   toMs?: number,
+  variant?: PlaybackVariant,
 ): Promise<DanmakuMessage[]> {
-  return invoke<DanmakuMessage[]>("media_danmaku", { sessionId, fromMs, toMs });
+  return invoke<DanmakuMessage[]>("media_danmaku", { sessionId, fromMs, toMs, variant });
 }
 
 export function mediaBeginDanmakuSearch() {
@@ -848,8 +849,9 @@ export function mediaSearchDanmaku(
   query: string,
   offset: number,
   limit: number,
+  variant?: PlaybackVariant,
 ): Promise<ReplayChatPage> {
-  return invoke<ReplayChatPage>("media_search_danmaku", { request, groupId, sessionId, query, offset, limit });
+  return invoke<ReplayChatPage>("media_search_danmaku", { request, groupId, sessionId, query, offset, limit, variant });
 }
 
 /**
@@ -894,8 +896,9 @@ export async function mediaPlay(
   sessionId: string,
   positionMs?: number | null,
   variant: PlaybackVariant = "main",
+  { resumeVariant = false }: { resumeVariant?: boolean } = {},
 ): Promise<Playback> {
-  return invoke<Playback>("media_play", { sessionId, positionMs: positionMs ?? null, variant });
+  return invoke<Playback>("media_play", { sessionId, positionMs: positionMs ?? null, variant, resumeVariant });
 }
 
 export async function mediaStop(sessionId: string): Promise<void> {
@@ -910,8 +913,8 @@ export async function mediaStopVariant(
   return invoke("media_stop_variant", { sessionId, variant });
 }
 
-export async function mediaReveal(sessionId: string): Promise<void> {
-  return invoke("media_reveal", { sessionId });
+export async function mediaReveal(sessionId: string, allowFolder = false): Promise<void> {
+  return invoke("media_reveal", { sessionId, allowFolder });
 }
 
 export async function openUrl(url: string): Promise<void> {
@@ -933,13 +936,13 @@ export async function mediaFiles(sessionId: string): Promise<MediaFile[]> {
 }
 
 /** 只删除源封装母带（后端会先校验主文件）。 */
-export async function mediaDeleteSource(sessionId: string): Promise<void> {
+export async function mediaDeleteSource(sessionId: string): Promise<"moved" | "alreadyMissing"> {
   return invoke("media_delete_source", { sessionId });
 }
 
-/** 删除一整场直播的所有片段，返回删掉的片段数。 */
-export async function mediaDeleteGroup(groupId: string, deleteFile: boolean): Promise<number> {
-  return invoke<number>("media_delete_group", { groupId, deleteFile });
+/** 只处理用户确认过的整组片段。移除失效记录时不删除文件。 */
+export async function mediaDeleteGroup(groupId: string, expectedIds: string[], mode: "permanent" | "forget"): Promise<number> {
+  return invoke<number>("media_delete_group", { groupId, expectedIds, deleteFile: mode === "permanent" });
 }
 
 /** 当前平台的回收站能力与位置。 */

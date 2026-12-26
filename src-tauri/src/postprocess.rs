@@ -1873,6 +1873,18 @@ enum AssName {
     NextAvailable,
 }
 
+// 仅在写出字幕的步骤标明写权限；读取 JSONL 和同名文件检查仍保留原错误。
+fn ass_output_error(error: std::io::Error) -> AppError {
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        let reason = crate::i18n::translate("没有写入权限");
+        return AppError::Io(std::io::Error::new(
+            error.kind(),
+            format!("{reason}: {error}"),
+        ));
+    }
+    error.into()
+}
+
 fn write_danmaku_ass(
     jsonl: &Path,
     naming: AssName,
@@ -1886,11 +1898,14 @@ fn write_danmaku_ass(
     let ass = render_danmaku_ass(jsonl, canvas)?;
     let mut file = tempfile::Builder::new()
         .prefix(".omnirec-ass-")
-        .tempfile_in(jsonl.parent().unwrap_or(Path::new(".")))?;
-    file.write_all(ASS_INFO)?;
-    file.write_all(ATOMIC_EXPORT_COMMENT)?;
-    file.write_all(&ass.as_bytes()[ASS_INFO.len()..])?;
-    file.as_file().sync_all()?;
+        .tempfile_in(jsonl.parent().unwrap_or(Path::new(".")))
+        .map_err(ass_output_error)?;
+    file.write_all(ASS_INFO).map_err(ass_output_error)?;
+    file.write_all(ATOMIC_EXPORT_COMMENT)
+        .map_err(ass_output_error)?;
+    file.write_all(&ass.as_bytes()[ASS_INFO.len()..])
+        .map_err(ass_output_error)?;
+    file.as_file().sync_all().map_err(ass_output_error)?;
     // Publish atomically. Two simultaneous manual exports must never take the same name.
     let mut copy_number = 0u64;
     let reservation = crate::filename::lock_recording_names();
@@ -1917,7 +1932,7 @@ fn write_danmaku_ass(
                 file = e.file;
                 copy_number += 1;
             }
-            Err(e) => return Err(e.error.into()),
+            Err(e) => return Err(ass_output_error(e.error)),
         }
     }
     drop(reservation);
@@ -2163,6 +2178,26 @@ fn escape_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ass_output_marks_only_write_permission_errors() {
+        use std::io::{Error, ErrorKind};
+        let denied = ass_output_error(Error::new(ErrorKind::PermissionDenied, "拒绝访问。"));
+        assert_eq!(denied.code(), "io");
+        let message = denied.localized_message();
+        assert!(message.contains(&crate::i18n::translate("没有写入权限")));
+        assert!(message.contains("拒绝访问。"));
+        for kind in [
+            ErrorKind::AlreadyExists,
+            ErrorKind::StorageFull,
+            ErrorKind::NotFound,
+        ] {
+            let err = ass_output_error(Error::new(kind, "original"));
+            assert!(
+                matches!(err, AppError::Io(e) if e.kind() == kind && e.to_string() == "original")
+            );
+        }
+    }
 
     /// P1-01 / R-05：让“FFmpeg”永久挂起，再向局部退出通道发送停止信号。
     /// 不修改全局 SHUTDOWN 或 ffmpeg 路径配置，可与其他测试并行运行。

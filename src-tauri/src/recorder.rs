@@ -15321,30 +15321,8 @@ fn read_manifest(path: &Path) -> Result<SplitManifest, String> {
 /// 只有数据库提交成功后才允许删除源封装母带；删除失败保留源，不能丢录像。
 async fn delete_source_after_commit(db: &Db, id: &str, source: Option<&Path>) {
     let Some(source) = source else { return };
-    let source_buf = source.to_path_buf();
-    let exists = tokio::task::spawn_blocking({
-        let p = source_buf.clone();
-        move || p.is_file()
-    })
-    .await
-    .unwrap_or(false);
-    if !exists {
-        // 用户/清理工具已经拿走了源：DB 标记为已删即可，别再报错。
-        let _ = db.set_source_deleted(id, true);
-        return;
-    }
-    match crate::post::trash_async(source_buf).await {
-        Ok(()) => {
-            if let Err(err) = db.set_source_deleted(id, true) {
-                tracing::warn!(%err, id, file = %source.display(), "源已移入回收站但更新数据库失败");
-            }
-        }
-        Err(err) => tracing::warn!(
-            id,
-            file = %source.display(),
-            %err,
-            "源封装母带移入回收站失败，保留文件"
-        ),
+    if let Err(err) = crate::post::trash_source(db, id, source).await {
+        tracing::warn!(id, file = %source.display(), %err, "后处理提交后清理源文件未完成");
     }
 }
 
@@ -16612,9 +16590,7 @@ async fn recover_split_manifest(
                 if let Err(err) = db.bind_split_post_task(&manifest.session_id, index, &clip.id) {
                     tracing::warn!(%err, clip = index, "恢复片段后处理任务归属失败");
                 }
-                if source_text.is_none() {
-                    let _ = db.set_source_deleted(&clip.id, true);
-                }
+                // 清单恢复沿用原登记的删除状态，无法定位源文件不等于已经移入回收站。
                 delete_source_after_commit(db, &clip.id, delete_source.as_deref()).await;
             }
             Err(err) => {

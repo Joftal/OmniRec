@@ -1,10 +1,11 @@
 //! 分页检索可回放轨。只缓存最近一次命中的字节位置，不保留消息、文件句柄或整轨副本。
 use super::{decode, offset};
+use crate::local::PlaybackVariant;
 use omnirec_ipc::{MediaItem, ReplayChatHit, ReplayChatPage};
 use std::{
     fs::File,
     io::{self, BufRead, BufReader, Seek, SeekFrom},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
@@ -17,25 +18,92 @@ pub(crate) struct Track {
     clip_index: i64,
     path: PathBuf,
     duration: i64,
+    probe: Option<PathBuf>,
 }
 
 impl Track {
-    pub(crate) fn from_clip(clip: MediaItem) -> Option<Self> {
-        if !clip.has_file || clip.status == "recording" {
+    pub(crate) fn from_clip(
+        clip: MediaItem,
+        preferred: PlaybackVariant,
+        playing: impl FnOnce(&str, PlaybackVariant) -> Option<i64>,
+    ) -> Option<Self> {
+        use PlaybackVariant::*;
+        if clip.status == "recording" {
             return None;
         }
         let path = PathBuf::from(clip.danmaku_path?);
+        // 与前端 manualReplayVariant 一致，整场搜索的每段按手动跳转的目标选择。
+        let (target, video) = if preferred == Burn && clip.has_burn {
+            (Burn, clip.burn_path?)
+        } else if (!clip.has_file || preferred == Source) && clip.has_source && !clip.source_deleted
+        {
+            (Source, clip.source_path?)
+        } else if clip.has_file {
+            (Main, clip.path)
+        } else if clip.has_burn {
+            (Burn, clip.burn_path?)
+        } else {
+            return None;
+        };
+        let duration = playing(&clip.id, target);
+        // 已打开的版本直接用播放器时长。未打开的其他版本及自定义输出仅在有匹配时探测。
+        let probe = (duration.is_none() && (target != Main || clip.post_mode == "custom"))
+            .then(|| PathBuf::from(video));
         path.is_absolute().then_some(Self {
             id: clip.id,
             clip_index: clip.clip_index,
             path,
-            duration: clip.duration_ms,
+            duration: duration.unwrap_or(clip.duration_ms),
+            probe,
         })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct VideoKey {
+    path: PathBuf,
+    size: u64,
+    modified: SystemTime,
+}
+
+impl VideoKey {
+    fn new(path: &Path) -> io::Result<Self> {
+        let meta = path.metadata()?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            size: meta.len(),
+            modified: meta.modified()?,
+        })
+    }
+
+    // 在 media_search_danmaku 的 spawn_blocking 中执行，不持有数据库锁或缓存锁等待子进程。
+    fn duration(&self) -> io::Result<i64> {
+        static DURATIONS: Mutex<Vec<(VideoKey, i64)>> = Mutex::new(Vec::new());
+        if let Some((_, duration)) = DURATIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(key, _)| key == self)
+        {
+            return Ok(*duration);
+        }
+        let duration = tokio::runtime::Handle::current()
+            .block_on(crate::post::media_duration_ms(&self.path))
+            .and_then(|ms| i64::try_from(ms).ok())
+            .filter(|ms| *ms > 0)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let mut cache = DURATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= 256 {
+            cache.remove(0);
+        }
+        cache.push((self.clone(), duration));
+        Ok(duration)
     }
 }
 
 #[derive(PartialEq, Eq)]
 struct FileKey {
+    video: Option<VideoKey>,
     path: PathBuf,
     duration: i64,
     size: u64,
@@ -117,6 +185,8 @@ fn scan(
     let mut hits = Vec::new();
     let mut line = Vec::new();
     let mut pos = 0;
+    let mut pending_video = key.video.as_ref();
+    let mut duration = key.duration;
     while pos < key.size {
         check(request)?;
         line.clear();
@@ -133,10 +203,17 @@ fn scan(
         let Some(t) = offset(&row) else {
             continue;
         };
-        if key.duration > 0 && t >= key.duration {
+        if pending_video.is_none() && duration > 0 && t >= duration {
             continue;
         }
         if decode(&row, t).is_some_and(|msg| matches(&msg, needle)) {
+            if let Some(video) = pending_video.take() {
+                check(request)?;
+                duration = video.duration()?;
+                if t >= duration {
+                    continue;
+                }
+            }
             hits.push((t, start));
         }
     }
@@ -157,6 +234,7 @@ fn search_track(
     let file = File::open(&track.path)?;
     let meta = file.metadata()?;
     let key = FileKey {
+        video: track.probe.as_deref().map(VideoKey::new).transpose()?,
         path: track.path.clone(),
         size: meta.len(),
         duration: track.duration,
@@ -241,6 +319,100 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    // 检索句柄是进程级，避免并行测试相互取消。
+    static SEARCH_TEST: Mutex<()> = Mutex::new(());
+
+    fn variant_clip(dir: &Path) -> MediaItem {
+        serde_json::from_value(serde_json::json!({
+            "id":"b", "roomId":"r","platform":"test","title":"","hostName":"",
+            "path":dir.join("short.mp4"),"size":1,"durationMs":16021,"startedAt":0,
+            "status":"finished","danmakuCount":5,"danmakuPath":dir.join("chat.jsonl"),
+            "hasFile":true,"groupId":"a","clipIndex":1,"clipCount":3,
+            "sourcePath":dir.join("long.flv"),"postMode":"custom","postState":"done",
+            "sourceDeleted":false,"hasSource":true,"burnState":"none","hasBurn":false
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn chat_window_and_search_follow_playing_variant_not_main_duration() {
+        use PlaybackVariant::*;
+        let _guard = SEARCH_TEST.lock().unwrap();
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let clip = variant_clip(&dir);
+        let path = dir.join("chat.jsonl");
+        std::fs::write(
+            &path,
+            [800, 3500, 13900, 17700, 20200, 22021]
+                .map(|t| format!(r#"{{"t":{t},"c":"test"}}"#))
+                .join("\n"),
+        )
+        .unwrap();
+        let request = new_request();
+        for (target, duration, expected) in
+            [(Source, 22021, 5), (Main, 16021, 3), (Source, 22021, 5)]
+        {
+            let track = Track::from_clip(clip.clone(), target, |id, v| {
+                assert_eq!((id, v), ("b", target));
+                Some(duration)
+            })
+            .unwrap();
+            assert!(track.probe.is_none());
+            let window = super::super::read_playable(&path, None, Some(120000), duration).unwrap();
+            let found = page(&[track], "test", 0, 100, request).unwrap();
+            assert_eq!(
+                (window.len(), found.total, found.failed_clips),
+                (expected, expected, 0)
+            );
+            assert_eq!(
+                window.last().unwrap().offset_ms,
+                found.hits.last().unwrap().message.offset_ms
+            );
+        }
+        close(request);
+        assert_eq!(
+            super::super::read_playable(&path, Some(16021), Some(17700), 22021)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            super::super::read_playable(&path, None, None, 0)
+                .unwrap()
+                .len(),
+            6
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cross_clip_search_selects_manual_target_and_skips_unavailable_clips() {
+        use PlaybackVariant::*;
+        let dir = std::env::temp_dir();
+        let mut clip = variant_clip(&dir);
+        let probe = |item: &MediaItem, variant| {
+            Track::from_clip(item.clone(), variant, |_, _| None).and_then(|track| track.probe)
+        };
+        assert_eq!(probe(&clip, Main), Some(dir.join("short.mp4")));
+        assert_eq!(probe(&clip, Source), Some(dir.join("long.flv")));
+        clip.has_burn = true;
+        clip.burn_path = Some(dir.join("burn.mp4").to_string_lossy().into_owned());
+        assert_eq!(probe(&clip, Burn), Some(dir.join("burn.mp4")));
+        clip.has_file = false;
+        assert_eq!(probe(&clip, Main), Some(dir.join("long.flv")));
+        assert_eq!(probe(&clip, Burn), Some(dir.join("burn.mp4")));
+        clip.source_deleted = true;
+        for preferred in [Main, Source, Burn] {
+            assert_eq!(probe(&clip, preferred), Some(dir.join("burn.mp4")));
+        }
+        clip.has_burn = false;
+        assert!(Track::from_clip(clip.clone(), Source, |_, _| None).is_none());
+        clip.source_deleted = false;
+        clip.status = "recording".into();
+        assert!(Track::from_clip(clip, Source, |_, _| None).is_none());
+    }
+
     #[test]
     fn identical_text_is_filtered_by_event_kind_only() {
         for (kind, searchable) in [
@@ -257,6 +429,7 @@ mod tests {
 
     #[test]
     fn searches_only_timed_replay_rows_and_pages_across_tracks() {
+        let _guard = SEARCH_TEST.lock().unwrap();
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir(&dir).unwrap();
         let tracks = [0, 1, 2].map(|n| Track {
@@ -264,6 +437,7 @@ mod tests {
             clip_index: n,
             path: dir.join(format!("{n}.jsonl")),
             duration: 1000,
+            probe: None,
         });
         std::fs::write(
             &tracks[0].path,

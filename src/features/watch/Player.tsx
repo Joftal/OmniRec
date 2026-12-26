@@ -36,6 +36,7 @@ import {
   manifestRetryDelayMs,
   prepareNativeReplayStart,
   prepareReplayStart,
+  replayVariantStart,
   stepPlaybackWatchdog,
   type PlaybackWatchdogState,
 } from "./hlsRecovery";
@@ -83,6 +84,7 @@ export type { PlayerStats } from "./playerStats";
 
 export type ReplayControls = {
   paused: () => boolean;
+  variantStart: (positionMs: number) => ReturnType<typeof replayVariantStart>;
   seekLocal: (positionMs: number) => boolean;
 };
 
@@ -1560,6 +1562,13 @@ export default function Player({
 
   useImperativeHandle(replayControls, () => ({
     paused: replayPaused,
+    variantStart: (positionMs) => replayVariantStart(
+      positionMs,
+      replayPaused(),
+      videoRef.current?.ended === true,
+      windowEndMs,
+      durationMs ?? 0,
+    ),
     seekLocal(targetMs) {
       const video = videoRef.current;
       if (!vod || !video || video.readyState < 1 || !withinWindow(targetMs)) return false;
@@ -1974,12 +1983,24 @@ export default function Player({
     : { position: "fixed", zIndex: 60, left: 0, top: 0, visibility: "hidden", pointerEvents: "none" };
 
   return (
-    <div ref={shellRef} data-player-shell="" onPointerEnter={wakeChrome} onPointerMove={wakeChrome} onPointerLeave={hideChrome} className="player-shell relative h-full w-full overflow-hidden bg-black">
+    <div
+      ref={shellRef}
+      data-player-shell=""
+      role="group"
+      aria-label={t(vod ? "media.replayVideo" : "watch.liveVideo")}
+      onPointerEnter={wakeChrome}
+      onPointerMove={wakeChrome}
+      onPointerLeave={hideChrome}
+      className="player-shell relative h-full w-full overflow-hidden bg-black"
+    >
+      {/* WebView2 会用“无法播放媒体”覆盖无原生控件的 video 名称。
+          由外层分组提供名称，只从无障碍树移除画布，保留下方所有自定义控件。 */}
       {/* 不要把 url 放进 key：每 3 分钟换窗都会销毁 <video>，强制退出画中画
           并闪黑屏；换源交给 hls effect。只有卡死自救才重挂元素。 */}
       <video
         key={reloadKey}
         ref={videoRef}
+        aria-hidden="true"
         muted={muted}
         playsInline
         className={fit === "cover" ? "h-full w-full object-cover" : "h-full w-full object-contain"}

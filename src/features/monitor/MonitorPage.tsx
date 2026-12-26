@@ -1177,7 +1177,7 @@ export default function MonitorPage({
 
   const revealSession = async (sessionId: string) => {
     try {
-      await mediaReveal(sessionId);
+      await mediaReveal(sessionId, true);
     } catch (err) {
       notify.error(err);
     }

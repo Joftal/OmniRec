@@ -204,6 +204,16 @@ impl LocalPlayer {
         self.active_count() > 0
     }
 
+    /// 弹幕跟随实际在播版本。数据库里的 duration_ms 只校准主文件。
+    pub(crate) fn playback_duration(&self, id: &str, variant: PlaybackVariant) -> Option<i64> {
+        self.current
+            .lock()
+            .expect("本地回放状态被污染")
+            .get(&format!("{id}:{}", variant.slot()))
+            .map(|active| active.duration_ms)
+            .filter(|duration| *duration > 0)
+    }
+
     /// 活跃回放数：已就绪的在放槽位 + 正在启动转封装的槽位。
     pub fn active_count(&self) -> usize {
         let current = self.current.lock().expect("本地回放状态被污染").len();
@@ -218,6 +228,7 @@ impl LocalPlayer {
         session_id: &str,
         position_ms: Option<i64>,
         variant: PlaybackVariant,
+        resume_variant: bool,
     ) -> Result<Playback, AppError> {
         let _shutdown = self.shutdown_gate.read().await;
         let session_gate = self.session_gate(session_id);
@@ -319,7 +330,7 @@ impl LocalPlayer {
                 (duration_ms, autorotate)
             }
         };
-        let wanted = position_ms.unwrap_or(0).clamp(0, duration_ms);
+        let wanted = playback_start_ms(position_ms, duration_ms, resume_variant);
         let title = db
             .get_room(&session.room_id)?
             .map(|room| room.title)
@@ -905,6 +916,17 @@ async fn teardown(server: &StreamServer, active: Active) {
     cleanup_dir(active.dir, "本地回放分片目录").await;
 }
 
+// 换版沿用的是另一个文件的位置。按目标实测时长判断，在查找可复用的窗口前
+// 回到片头，避免在短版本的 EOF 起播。普通定位仍可精确停在片尾。
+fn playback_start_ms(position_ms: Option<i64>, duration_ms: i64, resume_variant: bool) -> i64 {
+    let position = position_ms.unwrap_or(0);
+    if resume_variant && position >= duration_ms {
+        0
+    } else {
+        position.clamp(0, duration_ms)
+    }
+}
+
 fn now_ms() -> i64 {
     crate::clock::now_ms()
 }
@@ -912,6 +934,23 @@ fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn variant_resume_requires_a_playable_position_but_seek_can_reach_the_end() {
+        for duration in [16_021, 20_021, 210_000] {
+            for position in [None, Some(-1), Some(0), Some(duration - 1)] {
+                let expected = position.unwrap_or(0).max(0);
+                assert_eq!(playback_start_ms(position, duration, true), expected);
+                assert_eq!(playback_start_ms(position, duration, false), expected);
+            }
+            for position in [duration, duration + 1, duration + 6_000] {
+                assert_eq!(playback_start_ms(Some(position), duration, false), duration);
+                assert_eq!(playback_start_ms(Some(position), duration, true), 0);
+            }
+        }
+        assert_eq!(playback_start_ms(Some(180_000), 210_000, true), 180_000);
+        assert_eq!(playback_start_ms(Some(10), 0, true), 0);
+    }
 
     #[tokio::test]
     async fn close_blocks_a_queued_replay_before_it_opens_the_file() {
@@ -922,7 +961,7 @@ mod tests {
         let closing = player.stop_all();
         tokio::pin!(closing);
         assert!(futures_util::poll!(&mut closing).is_pending());
-        let replay = player.open(&db, "missing", None, PlaybackVariant::Main);
+        let replay = player.open(&db, "missing", None, PlaybackVariant::Main, false);
         tokio::pin!(replay);
         assert!(futures_util::poll!(&mut replay).is_pending());
         drop(gate);
@@ -1131,13 +1170,13 @@ mod tests {
             StreamServer::start().await.unwrap(),
         );
         let first = player
-            .open(&db, "s", Some(0), PlaybackVariant::Main)
+            .open(&db, "s", Some(0), PlaybackVariant::Main, false)
             .await
             .unwrap();
         assert_eq!(first.start_ms + first.window_ms, 180_000);
 
         let tail = player
-            .open(&db, "s", Some(180_000), PlaybackVariant::Main)
+            .open(&db, "s", Some(180_000), PlaybackVariant::Main, false)
             .await
             .unwrap();
         assert_ne!(first.url, tail.url);
@@ -1146,11 +1185,18 @@ mod tests {
         assert_eq!(tail.start_ms + tail.window_ms, 210_000);
 
         let resume = player
-            .open(&db, "s", Some(185_000), PlaybackVariant::Main)
+            .open(&db, "s", Some(185_000), PlaybackVariant::Main, false)
             .await
             .unwrap();
         assert_eq!(resume.url, tail.url);
         assert_eq!(resume.offset_ms, 160_000);
+
+        let restart = player
+            .open(&db, "s", Some(211_000), PlaybackVariant::Main, true)
+            .await
+            .unwrap();
+        assert_ne!(restart.url, tail.url);
+        assert_eq!((restart.start_ms, restart.offset_ms), (0, 0));
         player.stop("s").await;
     }
 
@@ -1186,8 +1232,9 @@ mod tests {
         ))
         .unwrap();
         let player = LocalPlayer::new(root.join("cache"), StreamServer::start().await.unwrap());
+        // 登记时长只有 2 秒，3 秒在实测的 5 秒之内，换版不应跳回片头。
         let playback = player
-            .open(&db, "s", Some(0), PlaybackVariant::Main)
+            .open(&db, "s", Some(3_000), PlaybackVariant::Main, true)
             .await
             .unwrap();
         assert!(
@@ -1195,6 +1242,7 @@ mod tests {
             "偏小的非零 duration_ms 必须按文件实际时长校准，实际={}",
             playback.duration_ms
         );
+        assert_eq!(playback.start_ms + playback.offset_ms, 3_000);
         assert_eq!(playback.window_ms, playback.duration_ms);
         assert_eq!(
             db.get_session("s").unwrap().unwrap().duration_ms,
@@ -1238,7 +1286,7 @@ mod tests {
         .unwrap();
         let player = LocalPlayer::new(root.join("cache"), StreamServer::start().await.unwrap());
         let playback = player
-            .open(&db, "s", Some(500), PlaybackVariant::Main)
+            .open(&db, "s", Some(500), PlaybackVariant::Main, false)
             .await
             .unwrap();
         assert!(playback.url.contains("play-"));
@@ -1353,7 +1401,7 @@ mod tests {
         let db = Db::open(&root.join("local.sqlite")).unwrap();
         let player = LocalPlayer::new(root.join("cache"), StreamServer::start().await.unwrap());
         let opened = player
-            .open(&db, "s", None, PlaybackVariant::Main)
+            .open(&db, "s", None, PlaybackVariant::Main, false)
             .await
             .unwrap();
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -1385,7 +1433,7 @@ mod tests {
             .is_empty());
         assert_eq!(
             player
-                .open(&db, "s", Some(500), PlaybackVariant::Main)
+                .open(&db, "s", Some(500), PlaybackVariant::Main, false)
                 .await
                 .unwrap()
                 .url,

@@ -3034,15 +3034,8 @@ pub async fn post_retry(
         });
     }
     if let Some(src) = outcome.delete_source.as_deref() {
-        match crate::post::trash_async(src.to_path_buf()).await {
-            Ok(()) => {
-                if let Err(err) = state.db.set_source_deleted(&session_id, true) {
-                    tracing::warn!(%err, session_id = %session_id, file = %src.display(), "后处理重试已将源移入回收站但更新数据库失败");
-                }
-            }
-            Err(err) => {
-                tracing::warn!(session_id = %session_id, file = %src.display(), %err, "后处理重试移入回收站失败，保留源文件");
-            }
+        if let Err(err) = crate::post::trash_source(&state.db, &session_id, src).await {
+            tracing::warn!(session_id = %session_id, file = %src.display(), %err, "后处理重试后清理源文件未完成");
         }
     }
     drop(_media);
@@ -3073,13 +3066,32 @@ pub fn post_cancel(session_id: String, task_id: Option<String>) -> usize {
     post + merge
 }
 
+async fn remove_session_source(
+    db: &crate::db::Db,
+    id: &str,
+    source: &Path,
+    main: &Path,
+) -> Result<crate::post::TrashOutcome, AppError> {
+    verify_media_parent(source).await?;
+    verify_media_parent(main).await?;
+    if matches!(tokio::fs::symlink_metadata(source).await, Err(ref e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
+        verify_media_parent(source).await?;
+        return Ok(crate::post::TrashOutcome::AlreadyMissing);
+    }
+    crate::post::validate_media(main)
+        .await
+        .map_err(|err| AppError::User(format!("主文件校验未通过，不能删除源封装：{err}")))?;
+    crate::post::trash_source(db, id, source).await
+}
+
 /// 只删源封装母带：派生文件必须通过 ffprobe 校验，避免把唯一可播放文件删掉。
 #[tauri::command]
 pub async fn media_delete_source(
     app: AppHandle,
     state: State<'_, AppState>,
     session_id: String,
-) -> Result<(), AppError> {
+) -> Result<crate::post::TrashOutcome, AppError> {
     let _command = state.admit_media_command().await?;
     // Source 变体回放持有会话读锁；先停掉它，再拿写锁移入回收站。
     state
@@ -3109,25 +3121,11 @@ pub async fn media_delete_source(
     if source == main {
         return Err(AppError::User("源封装就是当前主文件，不能只删源".into()));
     }
-    verify_media_parent(Path::new(source)).await?;
-    verify_media_parent(Path::new(main)).await?;
-    if matches!(std::fs::symlink_metadata(source), Err(ref e) if e.kind() == std::io::ErrorKind::NotFound)
-    {
-        verify_media_parent(Path::new(source)).await?;
-        state.db.set_source_deleted(&session_id, true)?;
-        let _ = app.emit(EVENT_ROOMS_CHANGED, ());
-        return Ok(());
-    }
-    crate::post::validate_media(std::path::Path::new(main))
-        .await
-        .map_err(|err| AppError::User(format!("主文件校验未通过，不能删除源封装：{err}")))?;
-    crate::post::trash_async(PathBuf::from(source))
-        .await
-        .map_err(AppError::Internal)?;
-    state.db.set_source_deleted(&session_id, true)?;
-    tracing::info!(target: "omnirec_lib::commands", session_id = %session_id, source, "已把源封装移入回收站");
+    let outcome =
+        remove_session_source(&state.db, &session_id, Path::new(source), Path::new(main)).await?;
+    tracing::info!(target: "omnirec_lib::commands", session_id = %session_id, source, ?outcome, "源封装移除完成");
     let _ = app.emit(EVENT_ROOMS_CHANGED, ());
-    Ok(())
+    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -5259,6 +5257,160 @@ mod tests {
             "清理登记单不碰暂存文件或用户文件"
         );
         assert_eq!(std::fs::read(&user_file).unwrap(), b"user");
+    }
+
+    #[tokio::test]
+    async fn missing_source_stays_recoverable_across_manual_and_post_cleanup() {
+        let db = fixture_db();
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.flv");
+        let held = root.path().join("held.flv");
+        let main = root.path().join("converted.mp4");
+        std::fs::write(&source, b"original").unwrap();
+        std::fs::write(&main, b"invalid main").unwrap();
+        let mut clip = session("clip", 1, main.clone());
+        clip.source_path = Some(source.display().to_string());
+        clip.post_mode = "convert".into();
+        db.create_clip(&clip, "clip", 0, None).unwrap();
+        let source_state = || {
+            db.media_files("clip")
+                .unwrap()
+                .into_iter()
+                .find(|file| file.role == "source")
+                .unwrap()
+                .state
+        };
+        std::fs::rename(&source, &held).unwrap();
+        assert_eq!(
+            remove_session_source(&db, "clip", &source, &main)
+                .await
+                .unwrap(),
+            crate::post::TrashOutcome::AlreadyMissing
+        );
+        // 模拟主文件校验期间源文件被移走，及自动清理/后处理重试的同一入口。
+        assert_eq!(
+            crate::post::trash_source(&db, "clip", &source)
+                .await
+                .unwrap(),
+            crate::post::TrashOutcome::AlreadyMissing
+        );
+        assert!(!db.get_session("clip").unwrap().unwrap().source_deleted);
+        assert_eq!(source_state(), "missing");
+        assert!(!db.media_group_items("clip").unwrap()[0].has_source);
+        std::fs::rename(&held, &source).unwrap();
+        assert_eq!(source_state(), "present");
+        assert!(db.media_group_items("clip").unwrap()[0].has_source);
+        assert!(remove_session_source(&db, "clip", &source, &main)
+            .await
+            .is_err());
+        assert_eq!(std::fs::read(source).unwrap(), b"original");
+    }
+
+    #[test]
+    fn recording_reveal_falls_back_only_within_the_requested_scope() {
+        let db = fixture_db();
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name);
+        let mut last = session("b", 2, file("b.mp4"));
+        last.source_path = Some(file("b.flv").display().to_string());
+        last.burn_path = Some(file("b.burn.mp4").display().to_string());
+        db.create_session(&session("a", 1, file("a.mp4"))).unwrap();
+        db.create_clip(&last, "a", 1, None).unwrap();
+        for name in ["a.mp4", "b.mp4", "b.flv", "b.burn.mp4"] {
+            std::fs::write(file(name), b"test").unwrap();
+        }
+        let target = || recording_target(&db, "b", true).unwrap();
+        assert_eq!(target(), RevealTarget::File(file("b.mp4")));
+        std::fs::remove_file(file("b.mp4")).unwrap();
+        assert_eq!(target(), RevealTarget::File(file("b.flv")));
+        db.set_source_deleted("b", true).unwrap();
+        assert_eq!(target(), RevealTarget::File(file("b.burn.mp4")));
+        std::fs::remove_file(file("b.burn.mp4")).unwrap();
+        assert!(recording_target(&db, "b", false).is_err());
+        assert_eq!(target(), RevealTarget::File(file("a.mp4")));
+        std::fs::remove_file(file("a.mp4")).unwrap();
+        assert_eq!(target(), RevealTarget::Directory(dir.path().to_owned()));
+        dir.close().unwrap();
+        assert!(recording_target(&db, "b", true).is_err());
+    }
+
+    #[test]
+    fn missing_recording_requires_an_unchanged_group_and_preserves_sidecars() {
+        let db = fixture_db();
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("a.mp4");
+        let mut first = session("a", 1, main.clone());
+        let chat = main.with_extension("jsonl");
+        std::fs::write(&chat, "chat").unwrap();
+        first.danmaku_path = Some(chat.display().to_string());
+        db.create_session(&first).unwrap();
+        let mut last = session("b", 2, dir.path().join("b.mp4"));
+        let source = dir.path().join("b.flv");
+        let burn = dir.path().join("b.burn.mp4");
+        last.source_path = Some(source.display().to_string());
+        last.burn_path = Some(burn.display().to_string());
+        db.create_clip(&last, "a", 1, None).unwrap();
+        let ids = ["a".to_string(), "b".to_string()];
+        let forget = |expected: &[String]| {
+            forget_missing_recording(&db, "a", &db.group_sessions("a").unwrap(), expected)
+        };
+        assert!(forget(&ids[..1]).is_err());
+        assert!(forget(&["a".into(), "a".into()]).is_err());
+        let mut unresolved = db.group_sessions("a").unwrap();
+        unresolved[1].source_path = Some("relative.flv".into());
+        assert!(forget_missing_recording(&db, "a", &unresolved, &ids).is_err());
+        for path in [main, source, burn] {
+            std::fs::write(&path, "restored").unwrap();
+            assert!(forget(&ids).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), b"restored");
+            std::fs::remove_file(&path).unwrap();
+        }
+        assert_eq!(db.group_sessions("a").unwrap().len(), 2);
+        db.exec_batch_for_test("CREATE TRIGGER fail_remove BEFORE DELETE ON record_session WHEN OLD.id='b' BEGIN SELECT RAISE(ABORT,'rollback'); END;").unwrap();
+        assert!(forget(&ids).is_err());
+        assert_eq!(db.group_sessions("a").unwrap().len(), 2);
+        db.exec_batch_for_test("DROP TRIGGER fail_remove").unwrap();
+        forget(&ids).unwrap();
+        assert!(db.group_sessions("a").unwrap().is_empty());
+        assert!(db
+            .get_room("room")
+            .unwrap()
+            .unwrap()
+            .last_session_id
+            .is_none());
+        assert_eq!(std::fs::read(chat).unwrap(), b"chat");
+    }
+
+    #[test]
+    fn missing_recording_protects_pending_work_and_allows_a_missing_first_row() {
+        let db = fixture_db();
+        let dir = tempfile::tempdir().unwrap();
+        let clip = session("b", 2, dir.path().join("b.mp4"));
+        db.create_clip(&clip, "a", 1, None).unwrap();
+        let forget =
+            || forget_missing_recording(&db, "a", &db.group_sessions("a").unwrap(), &["b".into()]);
+        for change in [
+            "status='recording'",
+            "burn_state='running'",
+            "burn_receipt='{}'",
+            "post_state='committing'",
+            "split_manifest='pending'",
+        ] {
+            db.exec_batch_for_test(&format!("UPDATE record_session SET {change}"))
+                .unwrap();
+            assert!(forget().is_err(), "{change}");
+            db.exec_batch_for_test("UPDATE record_session SET status='finished', burn_state='none', burn_receipt=NULL, post_state='done', split_manifest=NULL").unwrap();
+        }
+        db.exec_batch_for_test("INSERT INTO post_output_receipt VALUES ('b','{}')")
+            .unwrap();
+        assert!(forget().is_err());
+        db.exec_batch_for_test("DELETE FROM post_output_receipt")
+            .unwrap();
+        assert!(db
+            .delete_recording_group_atomic("room", "a", &["b".into()])
+            .is_err());
+        forget().unwrap();
+        assert!(db.get_session("b").unwrap().is_none());
     }
 
     fn fixture_db() -> crate::db::Db {
@@ -8660,8 +8812,18 @@ pub async fn session_export_danmaku(
     tracing::info!(target: "omnirec_lib::commands", session_id = %session_id, file = %path, "导出弹幕为 ASS");
     // ASS 画布按录像实际显示尺寸生成；4:3/竖屏不再套 16:9，避免滚动弹幕
     // 没滚完就消失、SC 卡片正文溢出。探测失败时退回 1280×720。
-    let canvas = match session.file_path.as_deref() {
-        Some(video) if Path::new(video).is_file() => {
+    let video = session
+        .file_path
+        .as_deref()
+        .filter(|path| Path::new(path).is_file())
+        .or_else(|| {
+            session
+                .source_path
+                .as_deref()
+                .filter(|_| !session.source_deleted)
+        });
+    let canvas = match video {
+        Some(video) if Path::new(video).is_absolute() && Path::new(video).is_file() => {
             crate::post::probe_burn_source(Path::new(video))
                 .await
                 .ok()
@@ -8702,20 +8864,24 @@ pub async fn media_danmaku(
     session_id: String,
     from_ms: Option<i64>,
     to_ms: Option<i64>,
+    variant: Option<String>,
 ) -> Result<Vec<DanmakuMessage>, AppError> {
     let session = session_file(&state, &session_id)?;
+    let variant = crate::local::PlaybackVariant::parse(variant.as_deref(), None);
+    let duration = state
+        .local
+        .playback_duration(&session_id, variant)
+        .unwrap_or(session.duration_ms);
     let path = session
         .danmaku_path
         .filter(|path| Path::new(path).is_absolute() && Path::new(path).is_file())
         .ok_or_else(|| AppError::User("这段录像没有弹幕文件".into()))?;
     let track = PathBuf::from(&path);
-    let mut messages =
-        tokio::task::spawn_blocking(move || crate::replay_index::read(&track, from_ms, to_ms))
-            .await
-            .map_err(|err| AppError::Internal(err.to_string()))??;
-    messages.retain(|msg| {
-        msg.offset_ms >= 0 && (session.duration_ms <= 0 || msg.offset_ms < session.duration_ms)
-    });
+    let messages = tokio::task::spawn_blocking(move || {
+        crate::replay_index::read_playable(&track, from_ms, to_ms, duration)
+    })
+    .await
+    .map_err(|err| AppError::Internal(err.to_string()))??;
     tracing::debug!(target: "omnirec_lib::commands", session_id = %session_id, count = messages.len(), from_ms, to_ms, "读取录像弹幕窗口");
     Ok(messages)
 }
@@ -8732,6 +8898,7 @@ pub fn media_end_danmaku_search(request: u64) {
 
 /// 只检索库内可回放的时间轨。分组不受媒体库筛选和分页影响。
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn media_search_danmaku(
     state: State<'_, AppState>,
     request: u64,
@@ -8740,8 +8907,11 @@ pub async fn media_search_danmaku(
     query: String,
     offset: usize,
     limit: usize,
+    variant: Option<String>,
 ) -> Result<omnirec_ipc::ReplayChatPage, AppError> {
     let db = state.db.clone();
+    let local = state.local.clone();
+    let variant = crate::local::PlaybackVariant::parse(variant.as_deref(), None);
     tokio::task::spawn_blocking(move || {
         let cancelled = || omnirec_ipc::ReplayChatPage {
             hits: vec![],
@@ -8755,7 +8925,11 @@ pub async fn media_search_danmaku(
         let tracks = clips
             .into_iter()
             .filter(|clip| session_id.as_ref().is_none_or(|id| *id == clip.id))
-            .filter_map(crate::replay_index::search::Track::from_clip)
+            .filter_map(|clip| {
+                crate::replay_index::search::Track::from_clip(clip, variant, |id, target| {
+                    local.playback_duration(id, target)
+                })
+            })
             .collect::<Vec<_>>();
         match crate::replay_index::search::page(&tracks, &query, offset, limit, request) {
             Ok(result) => Ok(result),
@@ -8803,6 +8977,80 @@ fn require_recording_files_removable(db: &crate::db::Db, id: &str) -> Result<(),
     Ok(())
 }
 
+/// 主文件优先，已明确移入回收站的源路径即使被重新占用也不能用于定位。
+fn recording_paths(session: &RecordSession) -> impl Iterator<Item = &Path> {
+    [
+        session.file_path.as_deref(),
+        session
+            .source_path
+            .as_deref()
+            .filter(|_| !session.source_deleted),
+        session.burn_path.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|path| !path.is_empty())
+    .map(Path::new)
+}
+
+fn check_group_members(
+    sessions: &[RecordSession],
+    expected_ids: &[String],
+) -> Result<(), AppError> {
+    let ids: HashSet<&str> = expected_ids.iter().map(String::as_str).collect();
+    if sessions.is_empty()
+        || ids.len() != expected_ids.len()
+        || ids.len() != sessions.len()
+        || sessions
+            .iter()
+            .any(|s| !ids.contains(s.id.as_str()) || s.room_id != sessions[0].room_id)
+    {
+        return Err(AppError::User(
+            crate::i18n::text(
+                "这场录像的片段已变化。请刷新后重新确认。",
+                "The clips in this recording have changed. Refresh and confirm again.",
+            )
+            .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// 仅移除失效记录。与永久删除分开，确认时文件归位也不能升级为删除文件。
+fn forget_missing_recording(
+    db: &crate::db::Db,
+    group_id: &str,
+    sessions: &[RecordSession],
+    expected_ids: &[String],
+) -> Result<(), AppError> {
+    check_group_members(sessions, expected_ids)?;
+    for session in sessions {
+        ensure_session_idle(session)?;
+        for path in recording_paths(session) {
+            if !path.is_absolute() {
+                return Err(AppError::User(crate::i18n::text(
+                    "无法确认录像路径，已保留整场记录。请检查录制文件夹。",
+                    "The video path could not be verified. The recording was kept. Check the recording folder.",
+                ).into()));
+            }
+            match path.try_exists() {
+                Ok(false) => {}
+                Ok(true) => {
+                    return Err(AppError::User(
+                        crate::i18n::text(
+                            "已找到录像文件，已保留整场记录。请刷新后查看。",
+                            "A video file was found. The recording was kept. Refresh to view it.",
+                        )
+                        .into(),
+                    ))
+                }
+                Err(err) => return Err(AppError::from_io(err, path)),
+            }
+        }
+    }
+    db.forget_missing_group(&sessions[0].room_id, group_id, expected_ids)
+}
+
 /// 删除一整场直播（同一 group 下的所有片段）。
 #[tauri::command]
 pub async fn media_delete_group(
@@ -8810,8 +9058,31 @@ pub async fn media_delete_group(
     state: State<'_, AppState>,
     group_id: String,
     delete_file: bool,
+    expected_ids: Vec<String>,
 ) -> Result<u32, AppError> {
     let _command = state.admit_media_command().await?;
+    // 单纯移除记录不应中断其他入口的回放；读锁被占用时保留记录。
+    if !delete_file {
+        let _media = state
+            .db
+            .media_group_lock(&group_id)
+            .try_write_owned()
+            .map_err(|_| AppError::User("这场录像还有媒体任务，先结束任务再删除".into()))?;
+        let db = state.db.clone();
+        let ids = tokio::task::spawn_blocking(move || {
+            let sessions = db.group_sessions(&group_id)?;
+            forget_missing_recording(&db, &group_id, &sessions, &expected_ids)?;
+            Ok::<_, AppError>(expected_ids)
+        })
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))??;
+        for id in &ids {
+            state.thumbs.remove(id);
+        }
+        let _ = app.emit(EVENT_ROOMS_CHANGED, ());
+        let _ = app.emit(crate::recorder::EVENT_MEDIA_CHANGED, ());
+        return Ok(ids.len() as u32);
+    }
     // 先停整场回放，释放 Active 持有的读锁，再拿整场写锁。
     for session in state.db.group_sessions(&group_id)? {
         state.local.stop(&session.id).await;
@@ -8822,9 +9093,7 @@ pub async fn media_delete_group(
         .try_write_owned()
         .map_err(|_| AppError::User("这场录像还有媒体任务，先结束任务再删除".into()))?;
     let mut sessions = state.db.group_sessions(&group_id)?;
-    if sessions.is_empty() {
-        return Err(AppError::User("录像不存在".into()));
-    }
+    check_group_members(&sessions, &expected_ids)?;
     if sessions.iter().any(|session| session.status == "recording") {
         return Err(AppError::User("这场直播还在录制，先停下再删除".into()));
     }
@@ -8838,15 +9107,14 @@ pub async fn media_delete_group(
         )));
     }
     // 确认整场均非录制中且无活跃后处理后再补登记烧录，避免被拒绝的删除请求改动库状态。
-    if delete_file {
-        for session in &sessions {
-            require_recording_files_removable(&state.db, &session.id)?;
-        }
-        for session in &sessions {
-            state.db.recover_burn_output(&session.id)?;
-        }
-        sessions = state.db.group_sessions(&group_id)?;
+    for session in &sessions {
+        require_recording_files_removable(&state.db, &session.id)?;
     }
+    for session in &sessions {
+        state.db.recover_burn_output(&session.id)?;
+    }
+    sessions = state.db.group_sessions(&group_id)?;
+    check_group_members(&sessions, &expected_ids)?;
 
     let mut removed = 0u32;
     // 一个片段删失败不能把后面的片段卡住：先尽力删完，最后再把第一个错误
@@ -8854,11 +9122,9 @@ pub async fn media_delete_group(
     // 文件已经不在的片段则照常清理数据库，避免留下永远点不掉的幽灵录像。
     let mut first_error: Option<AppError> = None;
     for session in &sessions {
-        if delete_file {
-            if let Err(err) = delete_recording_files(&state.db, session).await {
-                first_error.get_or_insert(err);
-                continue;
-            }
+        if let Err(err) = delete_recording_files(&state.db, session).await {
+            first_error.get_or_insert(err);
+            continue;
         }
         state.thumbs.remove(&session.id);
         if let Err(err) = state.db.delete_session(&session.id) {
@@ -8879,19 +9145,71 @@ pub async fn media_delete_group(
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum RevealTarget {
+    File(PathBuf),
+    Directory(PathBuf),
+}
+
+fn recording_target(
+    db: &crate::db::Db,
+    session_id: &str,
+    allow_folder: bool,
+) -> Result<RevealTarget, AppError> {
+    let session = db
+        .get_session(session_id)?
+        .ok_or_else(|| AppError::User("录像不存在".into()))?;
+    let existing = |s: &RecordSession| {
+        recording_paths(s)
+            .find(|p| p.is_absolute() && p.is_file())
+            .map(Path::to_owned)
+    };
+    if let Some(path) = existing(&session) {
+        return Ok(RevealTarget::File(path));
+    }
+    // 只有监控页“打开录制文件夹”允许跨段定位或仅打开目录。
+    if allow_folder {
+        let group = session.group_id.as_deref().unwrap_or(session_id);
+        let clips = db.group_sessions(group)?;
+        let siblings = clips
+            .iter()
+            .rev()
+            .filter(|s| s.id != session.id && s.room_id == session.room_id);
+        if let Some(path) = siblings.clone().find_map(existing) {
+            return Ok(RevealTarget::File(path));
+        }
+        if let Some(dir) = std::iter::once(&session)
+            .chain(siblings)
+            .flat_map(recording_paths)
+            .filter_map(Path::parent)
+            .find(|p| p.is_absolute() && p.is_dir())
+        {
+            return Ok(RevealTarget::Directory(dir.to_owned()));
+        }
+        return Err(AppError::User(crate::i18n::text(
+            "找不到录制文件夹。请检查存储设备是否已连接，或将文件夹放回原位置。",
+            "Recording folder not found. Reconnect the drive or restore the folder to its original location.",
+        ).into()));
+    }
+    Err(AppError::User("录像文件已不存在".into()))
+}
+
 /// 在系统文件管理器里定位文件。
 #[tauri::command]
-pub async fn media_reveal(state: State<'_, AppState>, session_id: String) -> Result<(), AppError> {
-    let session = state
-        .db
-        .get_session(&session_id)?
-        .ok_or_else(|| AppError::User("录像不存在".into()))?;
-    let path = session
-        .file_path
-        .filter(|p| Path::new(p).is_absolute() && Path::new(p).is_file())
-        .ok_or_else(|| AppError::User("录像文件已不存在".into()))?;
-    tracing::debug!(target: "omnirec_lib::commands", session_id = %session_id, file = %path, "在文件管理器中定位录像");
-    reveal_in_file_manager(std::path::Path::new(&path))
+pub async fn media_reveal(
+    state: State<'_, AppState>,
+    session_id: String,
+    allow_folder: Option<bool>,
+) -> Result<(), AppError> {
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        match recording_target(&db, &session_id, allow_folder.unwrap_or(false))? {
+            RevealTarget::File(path) => reveal_in_file_manager(&path),
+            RevealTarget::Directory(dir) => open_directory(&dir, "录制文件夹", "recording folder"),
+        }
+    })
+    .await
+    .map_err(|err| AppError::Internal(err.to_string()))?
 }
 
 /// 在文件管理器里定位源封装母带（转封装后主文件已经是派生文件）。
@@ -8938,12 +9256,19 @@ pub async fn media_play(
     position_ms: Option<i64>,
     variant: Option<String>,
     source: Option<bool>,
+    resume_variant: Option<bool>,
 ) -> Result<Playback, AppError> {
     let variant = crate::local::PlaybackVariant::parse(variant.as_deref(), source);
     tracing::info!(target: "omnirec_lib::commands", session_id = %session_id, position_ms = ?position_ms, variant = ?variant, "本地回放");
     state
         .local
-        .open(&state.db, &session_id, position_ms, variant)
+        .open(
+            &state.db,
+            &session_id,
+            position_ms,
+            variant,
+            resume_variant.unwrap_or(false),
+        )
         .await
 }
 

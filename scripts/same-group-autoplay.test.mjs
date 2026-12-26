@@ -1,3 +1,4 @@
+import { stripTypeScriptTypes } from "node:module";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
@@ -10,6 +11,7 @@ import { resolveRetainNotice } from "../src/features/media/overlapNotice.ts";
 import {
   SameGroupAutoNextGate,
   autoNextClipVersion,
+  clipWithPlaybackDuration,
   isAutoNextClipReady,
   pickAutoNextVariant,
   requestSameGroupAutoNext,
@@ -61,6 +63,94 @@ function currentFor(item, playbackId = `pb-${item.id}`, overrides = {}) {
     ...overrides,
   };
 }
+
+test("主文件实测时长只同步后端会回写的偏差，其他版本不改变分段记录", () => {
+  const b = clip("b", 1);
+  for (const ms of [0, 9501, 9999, 10000, 10499]) {
+    assert.equal(clipWithPlaybackDuration(b, "main", ms), b);
+  }
+  for (const ms of [9500, 10500]) {
+    assert.equal(clipWithPlaybackDuration(b, "main", ms).durationMs, ms);
+    assert.equal(clipWithPlaybackDuration(b, "source", ms), b);
+    assert.equal(clipWithPlaybackDuration(b, "burn", ms), b);
+  }
+  assert.equal(clipWithPlaybackDuration({ durationMs: 0 }, "main", 350).durationMs, 350);
+});
+
+test("首次从源封装换到较短的主文件后，列表、剧院和连播都使用校准后的时长", async () => {
+  const page = readFileSync(new URL("../src/features/media/RoomRecordingsPage.tsx", import.meta.url), "utf8");
+  // 直接执行剧院的换版入口，以发现只接入普通打开和切段、遗漏换版的回归。
+  const helpers = page.slice(page.indexOf("  const requestPlayback ="), page.indexOf("  const openPlay ="));
+  const change = page.slice(page.indexOf("  const switchVariant ="), page.indexOf("  const revealSource ="));
+  const code = stripTypeScriptTypes(helpers + change);
+  for (const [measured, paused, accepted] of [[16_021, true, true], [20_021, false, true], [16_021, true, false]]) {
+    const b = clip("b", 1, { durationMs: 22_021, sourcePath: "/media/b.flv", hasSource: true });
+    const clips = [clip("a", 0), b, clip("c", 2)];
+    let items = clips;
+    let group = { id: b.groupId, clips };
+    let playing = { item: b, variant: "source" };
+    let pending = { kind: "permanent" };
+    let request;
+    const deps = {
+      playing, theaterWriteRef: {}, playSeqRef: { current: 0 }, desiredPlayRef: {},
+      finishedWatchRef: {}, playRequestsRef: { current: new Set() },
+      replayControls: { current: { variantStart: () => ({ positionMs: 21_000, startPaused: paused }) } },
+      playPositionRef: {}, setPlayBusy() {}, changeRemoval(next) { pending = next; }, invalidateAutoNext() {},
+      setPlaying: (next) => { playing = next; },
+      setItems: (update) => { items = update(items); },
+      setTheaterGroup: (update) => { group = update(group); },
+      clipWithPlaybackDuration, nextPlaybackSessionId: () => "pb-b",
+      mediaPlay: async (...args) => { request = args; return { durationMs: measured }; },
+      acceptPlayback: () => accepted, mediaStopVariant: async () => {},
+    };
+    const switchVariant = new Function(...Object.keys(deps), code + "\nreturn switchVariant;")(...Object.values(deps));
+    await switchVariant("main");
+    assert.equal(pending, null);
+    if (!accepted) {
+      assert.equal(playing.item, b);
+      assert.equal(items, clips);
+      assert.equal(group.clips, clips);
+      continue;
+    }
+    const fresh = { ...b, durationMs: measured };
+    assert.deepEqual(playing.item, fresh);
+    assert.equal(playing.startPaused, paused);
+    assert.deepEqual(request, ["b", 21_000, "main", { resumeVariant: true }]);
+    assert.deepEqual(items, [clips[0], fresh, clips[2]]);
+    assert.deepEqual(group.clips, items);
+    const done = finished(playing.playbackId, { durationMs: measured, tailEndMs: measured, coveredToMs: measured });
+    const actions = [];
+    await requestSameGroupAutoNext({
+      gate: new SameGroupAutoNextGate(),
+      isEnabled: () => true,
+      getCurrent: () => currentFor(playing.item, playing.playbackId),
+      getFinished: () => done,
+      loadGroup: async () => [clips[0], fresh, clips[2]],
+      openNext: (next) => { actions.push(next.id); },
+      onNotice: (notice) => actions.push(notice.kind),
+    });
+    assert.deepEqual(actions, ["c"]);
+  }
+});
+
+test("三段连播时 1 毫秒的容器取整差异不阻止下一段，真正的文件变更仍阻止连播", async () => {
+  const b = clip("b", 1, { durationMs: 22037, size: 606400 });
+  const current = currentFor(clipWithPlaybackDuration(b, "main", 22036));
+  const done = finished(current.playbackId, { durationMs: 22036, tailEndMs: 22036, coveredToMs: 22036 });
+  for (const fresh of [b, { ...b, size: b.size + 1 }, { ...b, durationMs: 22036 }]) {
+    const actions = [];
+    await requestSameGroupAutoNext({
+      gate: new SameGroupAutoNextGate(),
+      isEnabled: () => true,
+      getCurrent: () => current,
+      getFinished: () => done,
+      loadGroup: async () => [clip("a", 0), fresh, clip("c", 2)],
+      openNext: (next) => { actions.push(next.id); },
+      onNotice: (notice) => actions.push(notice.kind),
+    });
+    assert.deepEqual(actions, fresh === b ? ["c"] : ["missing"]);
+  }
+});
 
 test("A07 三段同场按 clipIndex 依次连播，最后一段停止且不受输入顺序/标题影响", () => {
   const a = clip("a", 0, { title: "同一标题" });
@@ -431,7 +521,7 @@ test("A07/A08 源码接线：播放器开关复用 App 持久设置，仅主文�
   assert.match(room, /switchClip\(next, \{\s*allowOverlap: true,/);
   assert.match(room, /if \(auto && !autoStillActive\(\)\)/);
   assert.match(room, /previous\.variant === "main" && variant === "main"/);
-  assert.match(room, /media\.autoNextMissing/);
+  assert.match(room, /replayStopReason\(/);
   assert.match(room, /media\.autoNextFailed/);
   assert.match(room, /settings\.autoPlaySameGroup/);
   assert.match(room, /settings\.autoPlaySameGroupHint/);

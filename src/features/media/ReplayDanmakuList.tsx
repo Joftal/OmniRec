@@ -6,7 +6,7 @@ import { useTranslation } from "react-i18next";
 import { ScrollArea } from "../../components/arc/scroll-area/scroll-area";
 import { cx } from "../../components/ui/Controls";
 import type { ReplayChatPage } from "../../lib/bindings/ReplayChatPage";
-import { mediaBeginDanmakuSearch, mediaDanmaku, mediaEndDanmakuSearch, mediaSearchDanmaku, type DanmakuMessage } from "../../lib/ipc";
+import { mediaBeginDanmakuSearch, mediaDanmaku, mediaEndDanmakuSearch, mediaSearchDanmaku, type DanmakuMessage, type PlaybackVariant } from "../../lib/ipc";
 import { DanmakuListMessage } from "../watch/DanmakuList";
 import { atLatest, createReadingAnchor } from "../watch/liveDanmaku";
 import { createReplaySearch, FOLLOW_LIMIT, matchPieces, REPLAY_PAGE, replayCursor, replayPageOffset, replayTime, searchStep } from "./replayChat";
@@ -16,6 +16,7 @@ export type ReplayChatHandle = { focus: () => void; clear: () => boolean };
 type Props = {
   groupId: string;
   sessionId: string;
+  variant: PlaybackVariant;
   clipIndex: number;
   visible: boolean;
   position: number;
@@ -94,7 +95,7 @@ const ReplayRow = memo(function ReplayRow({ message, clipIndex, selected, word, 
 type History = { messages: DanmakuMessage[]; end: number; from: number; older?: boolean };
 
 // 上翻时冻结当前窗，换窗不挪走正在读的行。更早的消息按需向前翻，每次只保留一个窗。
-function Timeline({ track, from, position, hasTrack, sessionId, clipIndex, failed, retry, jump, visible }: Props) {
+function Timeline({ track, from, position, hasTrack, sessionId, variant, clipIndex, failed, retry, jump, visible }: Props) {
   const { t } = useTranslation();
   const messages = track ?? blank;
   const end = replayCursor(messages, position);
@@ -136,7 +137,7 @@ function Timeline({ track, from, position, hasTrack, sessionId, clipIndex, faile
     try {
       const to = page.from - 1;
       const before = Math.max(0, to - 120_000);
-      const older = await mediaDanmaku(sessionId, before, to);
+      const older = await mediaDanmaku(sessionId, before, to, variant);
       if (seq !== request.current) return;
       anchor.reset();
       setHistory({ messages: older, end: older.length, from: before, older: true });
@@ -219,9 +220,10 @@ function Timeline({ track, from, position, hasTrack, sessionId, clipIndex, faile
 }
 
 type SearchHandle = { step: (direction: -1 | 1) => void };
-function Results({ groupId, sessionId, word, jump, ref, scope, visible, timelineKey, switching }: {
+function Results({ groupId, sessionId, variant, word, jump, ref, scope, visible, timelineKey, switching }: {
   groupId: string;
   sessionId: string | null;
+  variant: PlaybackVariant;
   word: string;
   jump: Jump;
   ref: Ref<SearchHandle>;
@@ -257,7 +259,7 @@ function Results({ groupId, sessionId, word, jump, ref, scope, visible, timeline
       void search.acquire()
         .then(async (request) => {
           if (cancelled) return;
-          const result = await mediaSearchDanmaku(request, groupId, sessionId, word, offset, REPLAY_PAGE);
+          const result = await mediaSearchDanmaku(request, groupId, sessionId, word, offset, REPLAY_PAGE, variant);
           if (cancelled) return;
           if (offset > 0 && result.total <= offset) {
             changePage(replayPageOffset(result.total - 1));
@@ -274,7 +276,7 @@ function Results({ groupId, sessionId, word, jump, ref, scope, visible, timeline
     }, !offset && !attempt ? 200 : 0);
     return () => { cancelled = true; window.clearTimeout(timer); };
     // 查询词和范围由父级的 key 隔离，翻页时只请求目标页。
-  }, [word, groupId, sessionId, offset, attempt, changePage, search]);
+  }, [word, groupId, sessionId, variant, offset, attempt, changePage, search]);
 
   const select = useCallback((target: number) => {
     const hit = page?.hits[target - offset];
@@ -434,7 +436,7 @@ export default function ReplayDanmakuList({ ref, ...props }: Props & { ref: Ref<
         )}
       </div>
       {word ? (
-        <Results key={JSON.stringify([props.groupId, scopeId, word])} ref={results} word={word}
+        <Results key={JSON.stringify([props.groupId, scopeId, word, props.variant])} variant={props.variant} ref={results} word={word}
           timelineKey={timelineKey} switching={props.switching}
           groupId={props.groupId} sessionId={scopeId} jump={jump} visible={props.visible}
           scope={([true, false] as const).map((all) => (

@@ -1942,7 +1942,8 @@ test("F-66 RoomRecordingsPage rounds shortfall, keeps blockedDetail and gates de
     /preflight\.blockedDetail\s*\?\s*t\("burn\.withDetail", \{ message: base, detail: sanitizeDisplayText\(preflight\.blockedDetail\) \}\)/,
   );
   assert.doesNotMatch(media, /disabled=\{busy === playing\.item\.id\}/);
-  assert.match(media, /disabled=\{busy !== null\}\s*onClick=\{\(\) => \{\s*if \(!confirmGroupDelete\) \{/);
+  assert.match(media, /disabled=\{busy !== null \|\| playBusy !== null \|\| !playGroup \|\| playGroup.clips.length !== theaterClipCount\}/);
+  assert.match(media, /removalRef.current !== request \|\| busy \|\| playBusy \|\| theaterWriteRef.current/);
 });
 
 test("F-66 Player syncs dimensions on first frame, re-seeks on seekRevision, and SplitStage ignores non-primary drags", () => {

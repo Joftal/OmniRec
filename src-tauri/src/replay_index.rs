@@ -102,6 +102,21 @@ fn sanitize_super_chat(mut card: SuperChatInfo) -> SuperChatInfo {
 
 pub(crate) mod search;
 
+/// read 的右端包含在内，视频的有效时间范围则为 [0, duration)。
+pub(crate) fn read_playable(
+    path: &Path,
+    from: Option<i64>,
+    to: Option<i64>,
+    duration: i64,
+) -> io::Result<Vec<DanmakuMessage>> {
+    let end = if duration > 0 {
+        Some(to.unwrap_or(i64::MAX).min(duration - 1))
+    } else {
+        to
+    };
+    read(path, from, end)
+}
+
 fn decode(row: &serde_json::Value, t: i64) -> Option<DanmakuMessage> {
     let content = row["c"].as_str().unwrap_or("");
     // 新录像把 e 写成数组；旧录像写的是单个对象，这里都兼容。

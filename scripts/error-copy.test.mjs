@@ -1509,3 +1509,75 @@ test("录制中断通知与诊断区分，切换语言时不混用原消息或�
     }
   }
 });
+
+test("字幕导出权限错误在媒体页、任务详情和时间线提供同一条可执行建议", () => {
+  const errors = [
+    '文件读写失败：拒绝访问。 (os error 5) at path "D:/.omnirec-ass-test"',
+    'File I/O error: Access is denied. (os error 5) at path "D:/.omnirec-ass-test"',
+    'File I/O error: Permission denied (os error 13) at path "/tmp/.omnirec-ass-test"',
+    "文件读写失败：没有写入权限",
+    "File I/O error: Write permission denied",
+  ];
+  for (const [lang, t, dict] of [["zh-CN", tZh, zh], ["en-US", tEn, en]]) {
+    for (const message of errors) {
+      const context = { taskKind: "danmaku", retryAllowed: false };
+      const toast = formatTaskActionError({ code: "io", message }, { ...context, surface: "media" }, t, lang);
+      for (const surface of ["drawer", "history", "media"]) {
+        const display = formatTaskFailureDisplay(message, { ...context, surface }, t, lang);
+        assert.equal(display.fullText, toast);
+        assert.ok(display.summary.includes(dict.tasks.failure.causeWritePermission));
+        assert.match(display.actionHint, /目标文件夹.*重新导出|destination folder.*export again/i);
+        assert.doesNotMatch(toast, /omnirec-ass|os error|FFmpeg/i);
+      }
+    }
+    const read = formatTaskActionError({ code: "io", message: "文件读写失败：拒绝访问。 (os error 5)" }, { taskKind: "danmaku", surface: "media" }, t, lang);
+    assert.doesNotMatch(read, /os error|没有写入权限|write permission denied/i);
+    assert.equal(describeError({ code: "io", message: "文件读写失败：拒绝访问。 (os error 5)" }, { lng: lang }), dict.error.permissionDenied);
+    assert.notEqual(describeError({ code: "io", message: "Input/output error (os error 5)" }, { lng: lang }), dict.error.permissionDenied);
+    assert.notEqual(describeError({ code: "io", message: "直播平台暂时拒绝访问，录制已中断。" }, { lng: lang }), dict.error.permissionDenied);
+  }
+});
+
+test("直播与回放视频提供本地化的无障碍名称，播放控件仍可访问", async () => {
+  const { default: Player } = await server.ssrLoadModule("/src/features/watch/Player.tsx");
+  const { default: i18n } = await server.ssrLoadModule("/src/i18n/index.ts");
+  for (const [lang, live, replay] of [["zh-CN", "直播画面", "录像回放画面"], ["en-US", "Live video", "Recorded video"]]) {
+    await i18n.changeLanguage(lang);
+    for (const [durationMs, label] of [[undefined, live], [6000, replay]]) {
+      const html = render(h(I18nextProvider, { i18n }, h(Player, {
+        url: "test.m3u8", volume: 0, durationMs, onVolumeChange() {},
+      })));
+      const shell = html.match(/<div[^>]*data-player-shell[^>]*>/)?.[0] ?? "";
+      assert.ok(shell.includes('aria-label="' + label + '"'), shell);
+      assert.match(shell, /role="group"/);
+      assert.doesNotMatch(shell, /aria-hidden/);
+      assert.match(html, /<video\b[^>]*aria-hidden="true"/);
+      assert.match(html, /<button[^>]+aria-label="(播放|Play)"/);
+    }
+  }
+});
+
+test("剧院关闭回放与关闭主窗口具有不同的提示、无障碍名称和控件", () => {
+  const read = name => fs.readFileSync(new URL("../src/" + name, import.meta.url), "utf8");
+  const room = read("features/media/RoomRecordingsPage.tsx");
+  const controls = read("components/WindowControls.tsx");
+  for (const [locale, replay, win] of [[zh, "关闭回放", "关闭主窗口"], [en, "Close playback", "Close main window"]]) {
+    assert.equal(locale.media.close, replay);
+    assert.equal(locale.app.windowClose, win);
+  }
+  for (const attr of ["aria-label", "title"]) {
+    assert.ok(room.includes(attr + '={t("media.close")}'));
+    assert.ok(controls.includes(attr + '={t("app.windowClose")}'));
+  }
+  assert.match(room, /onClick=\{\(\) => void closePlay\(\)\}\s+title=\{t\("media.close"\)\}[^]*?<MonitorX/);
+  assert.match(controls, /win\.close\(\)/);
+});
+
+test("源文件已被移走时，删除提示不能声称已移入回收站", () => {
+  const page = fs.readFileSync(new URL("../src/features/media/RoomRecordingsPage.tsx", import.meta.url), "utf8");
+  assert.match(page, /if \(outcome === "moved"\) notify\.success\(t\("media\.sourceDeleteDone"\)\);\s*else notify\.warning\(t\("media\.sourceAlreadyMissing"\)\)/);
+  assert.match(zh.media.sourceAlreadyMissing, /原位置已不存在.*未移入回收站/);
+  assert.match(en.media.sourceAlreadyMissing, /already missing.*Nothing was moved/);
+  assert.match(zh.media.sourceDeleteDone, /已移入回收站/);
+  assert.match(en.media.sourceDeleteDone, /moved to Trash/);
+});

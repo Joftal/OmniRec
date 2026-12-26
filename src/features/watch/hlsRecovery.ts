@@ -51,6 +51,21 @@ export function computeInitialStartPosition(
   return 0;
 }
 
+// 只有最后一个窗口真正播完才回到片头待播。暂停、拖到末尾前的最后一帧、
+// 内部续窗和时间戳取整都不能单独判定整段已结束。
+export function replayVariantStart(
+  positionMs: number,
+  paused: boolean,
+  ended: boolean,
+  windowEndMs: number,
+  durationMs: number,
+) {
+  if (ended && durationMs > 0 && windowEndMs >= durationMs) {
+    return { positionMs: 0, startPaused: true };
+  }
+  return { positionMs: Math.round(positionMs), startPaused: paused };
+}
+
 export function containsSeekTarget(ranges: TimeRanges, target: number): boolean {
   for (let index = 0; index < ranges.length; index += 1) {
     if (ranges.start(index) <= target && target <= ranges.end(index)) return true;

@@ -1,3 +1,5 @@
+import type { PlaybackVariant } from "../../lib/ipc";
+import type { MediaItem } from "../../lib/bindings/MediaItem";
 import type { DanmakuMessage } from "../../lib/bindings/DanmakuMessage";
 
 export const REPLAY_PAGE = 100;
@@ -103,4 +105,68 @@ export function replayTarget(offsetMs: number, durationMs: number) {
   return Number.isSafeInteger(offsetMs) && offsetMs >= 0 && (durationMs <= 0 || offsetMs < durationMs)
     ? offsetMs
     : null;
+}
+
+// 手动选片与自动连播分开。与后端 Track::from_clip 对齐，烧录版只用于回放。
+type ReplayFiles = Pick<MediaItem,
+  "hasFile" | "hasSource" | "sourceDeleted" | "hasBurn" | "status">;
+
+export function sourceStatusKey(item: Pick<ReplayFiles, "hasSource" | "sourceDeleted">) {
+  if (item.sourceDeleted) return "media.sourceDeleted";
+  return item.hasSource ? null : "media.fileMissing";
+}
+
+export function hasOriginalVideo(item: ReplayFiles) {
+  return item.hasFile || !sourceStatusKey(item);
+}
+
+export function manualReplayVariant(item: ReplayFiles, preferred: PlaybackVariant = "main"): PlaybackVariant | null {
+  if (item.status === "recording") return null;
+  if (preferred === "burn" && item.hasBurn) return "burn";
+  if ((!item.hasFile || preferred === "source") && !sourceStatusKey(item)) return "source";
+  if (item.hasFile) return "main";
+  return item.hasBurn ? "burn" : null;
+}
+
+// 没有播放入口也可能只是仍在录制，或其他分页、筛选结果中还有可用片段。
+export function missingRecordingState(
+  clips: readonly (ReplayFiles & Pick<MediaItem, "postState" | "burnState">)[],
+  clipCount: number,
+): "partial" | "missing" | null {
+  if (!clips.length || clips.some((clip) =>
+    clip.hasFile || clip.hasSource || clip.hasBurn || clip.status === "recording" ||
+    clip.burnState === "running" ||
+    ["recording", "sealed", "posting", "validating", "committing"].includes(clip.postState)
+  )) return null;
+  return clips.length === clipCount ? "missing" : "partial";
+}
+
+export function replayActionKey(variant?: PlaybackVariant | null) {
+  if (variant === "burn") return "media.playBurn";
+  if (variant === "source") return "media.playSource";
+  return "media.play";
+}
+
+export function replayStopReason(currentHasMain: boolean, nextHasMain?: boolean, nextVariant?: PlaybackVariant | null) {
+  if (!currentHasMain) return "media.autoNextCurrentMissing";
+  if (nextHasMain !== false) return "media.autoNextMissing";
+  return nextVariant === "burn" ? "media.autoNextBurnOnly" : "media.autoNextSourceOnly";
+}
+
+type ClipNumber = Pick<MediaItem, "clipIndex" | "clipCount">;
+
+// 片号来自原始分段，clipCount 是现存条数，不能用展示分母驱动分页、合并或连播。
+export function replayClipTotal(current: ClipNumber, clips: readonly ClipNumber[]) {
+  return clips.reduce(
+    (total, clip) => Math.max(total, clip.clipIndex + 1, clip.clipCount),
+    Math.max(current.clipIndex + 1, current.clipCount, clips.length),
+  );
+}
+
+// 仅对补齐整组并按原始片号排序后的记录执行。
+export function mergeBlockReason(ordered: readonly (ClipNumber & Pick<MediaItem, "hasFile">)[]) {
+  if (ordered.length < 2 || ordered.some((clip, i) => clip.clipIndex !== i || clip.clipCount > ordered.length)) {
+    return "media.mergeRecordGap";
+  }
+  return ordered.some(clip => !clip.hasFile) ? "media.mergeIncomplete" : null;
 }

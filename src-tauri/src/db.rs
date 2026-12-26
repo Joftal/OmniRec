@@ -2909,6 +2909,27 @@ impl Db {
         root_session_id: &str,
         expected_ids: &[String],
     ) -> Result<(), AppError> {
+        self.remove_group_rows(room_id, root_session_id, expected_ids, true)
+    }
+
+    /// 手动移除失效记录时，首片可能已在上一次部分删除中移除。
+    /// 调用方持有组写锁并已在库锁外复查文件。这里不接触磁盘上的媒体。
+    pub(crate) fn forget_missing_group(
+        &self,
+        room_id: &str,
+        group_id: &str,
+        expected_ids: &[String],
+    ) -> Result<(), AppError> {
+        self.remove_group_rows(room_id, group_id, expected_ids, false)
+    }
+
+    fn remove_group_rows(
+        &self,
+        room_id: &str,
+        root_session_id: &str,
+        expected_ids: &[String],
+        require_root: bool,
+    ) -> Result<(), AppError> {
         let expected: std::collections::BTreeSet<&str> =
             expected_ids.iter().map(String::as_str).collect();
         if expected.is_empty() || expected.len() != expected_ids.len() {
@@ -2924,17 +2945,36 @@ impl Db {
             )
             .optional()
             .map_err(db_err)?;
-        let Some((root_room, root_group)) = root else {
+        if let Some((root_room, root_group)) = root {
+            if root_room != room_id
+                || root_group
+                    .as_deref()
+                    .is_some_and(|group| group != root_session_id)
+            {
+                return Err(AppError::User(
+                    "录像不属于该房间或不是本次任务的起始分组".into(),
+                ));
+            }
+        } else if require_root {
             return Err(AppError::User("录像不存在或不属于该房间".into()));
-        };
-        if root_room != room_id
-            || root_group
-                .as_deref()
-                .is_some_and(|group| group != root_session_id)
-        {
-            return Err(AppError::User(
-                "录像不属于该房间或不是本次任务的起始分组".into(),
-            ));
+        }
+        if !require_root {
+            let pending: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM record_session r
+                    WHERE COALESCE(r.group_id, r.id)=?1 AND r.status <> 'absorbed'
+                    AND (r.status='recording' OR r.burn_state='running' OR r.burn_receipt IS NOT NULL
+                         OR r.post_state IN ('recording','sealed','posting','validating','committing')
+                         OR r.split_manifest IS NOT NULL
+                         OR EXISTS(SELECT 1 FROM post_output_receipt WHERE session_id=r.id)))
+                 OR EXISTS(SELECT 1 FROM source_pending WHERE group_id=?1)",
+                [root_session_id], |row| row.get(0)
+            ).map_err(db_err)?;
+            if pending {
+                return Err(AppError::User(crate::i18n::text(
+                    "这场录像仍在处理或等待恢复。请先在任务页检查进度，完成后再移除记录。",
+                    "This recording is still being processed or awaiting recovery. Check Tasks before removing the entry.",
+                ).into()));
+            }
         }
         let rows: Vec<(String, String, String)> = {
             let mut stmt = tx

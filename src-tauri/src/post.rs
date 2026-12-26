@@ -2639,12 +2639,39 @@ const CROSS_VOLUME_TRASH_COPY_LIMIT: u64 = 64 * 1024 * 1024;
 /// 移入系统回收站的异步超时上限，防止异常卷/Shell 无限阻塞调用方。
 const TRASH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TrashOutcome {
+    Moved,
+    AlreadyMissing,
+}
+
+/// 缺失只代表当前找不到文件。只有确认移入回收站才能放弃源文件的登记。
+pub(crate) async fn trash_source(
+    db: &crate::db::Db,
+    id: &str,
+    path: &Path,
+) -> Result<TrashOutcome, AppError> {
+    let outcome = trash_with_outcome(path.to_owned())
+        .await
+        .map_err(AppError::Internal)?;
+    if outcome == TrashOutcome::Moved {
+        db.set_source_deleted(id, true)?;
+    }
+    Ok(outcome)
+}
+
+/// 旧调用方只关心文件是否已不在原处。
+pub async fn trash_async(path: PathBuf) -> Result<(), String> {
+    trash_with_outcome(path).await.map(|_| ())
+}
+
 /// 异步把文件移入系统回收站（在阻塞线程池执行并带超时保护）。
 ///
 /// `spawn_blocking` 无法被真正取消：超时后只是调用方不再等待，阻塞线程仍可能
 /// 完成或继续操作系统调用。因此超时分支标记取消，让后台任务在完成时补日志，
 /// 并返回「结果未确认」而不是谎称原文件一定还在。
-pub async fn trash_async(path: PathBuf) -> Result<(), String> {
+pub async fn trash_with_outcome(path: PathBuf) -> Result<TrashOutcome, String> {
     let cancelled = Arc::new(AtomicBool::new(false));
     let worker_cancelled = cancelled.clone();
     let worker_path = path.clone();
@@ -2673,10 +2700,21 @@ pub async fn trash_async(path: PathBuf) -> Result<(), String> {
 }
 
 /// 把文件移入系统回收站。失败时返回错误，调用方保留源文件。
-pub fn trash(path: &Path) -> Result<(), String> {
-    if !path.exists() {
-        return Ok(());
+fn trash(path: &Path) -> Result<TrashOutcome, String> {
+    // 校验主文件期间源文件也可能被移走，不要把缺失误报为已进回收站。
+    match std::fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(TrashOutcome::AlreadyMissing)
+        }
+        Err(err) => return Err(format!("无法检查源文件：{err}")),
+        Ok(meta) if !meta.is_file() => return Err("源路径不是普通文件，未移入回收站".into()),
+        Ok(_) => {}
     }
+    move_existing_to_trash(path)?;
+    Ok(TrashOutcome::Moved)
+}
+
+fn move_existing_to_trash(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         let dir = trash_dir().ok_or_else(|| "找不到 HOME".to_string())?;
@@ -3621,6 +3659,13 @@ mod tests {
     async fn trash_async_accepts_already_missing_file() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing.flv");
+        let outcome = super::trash_with_outcome(missing.clone()).await.unwrap();
+        assert_eq!(outcome, super::TrashOutcome::AlreadyMissing);
+        assert_eq!(serde_json::to_value(outcome).unwrap(), "alreadyMissing");
+        assert_eq!(
+            serde_json::to_value(super::TrashOutcome::Moved).unwrap(),
+            "moved"
+        );
         super::trash_async(missing).await.unwrap();
     }
 
@@ -3727,7 +3772,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("roundtrip.mp4");
         std::fs::write(&file, b"fixture").unwrap();
-        super::trash(&file).unwrap();
+        assert_eq!(super::trash(&file).unwrap(), super::TrashOutcome::Moved);
         assert!(!file.exists());
     }
 
@@ -3739,7 +3784,7 @@ mod tests {
         let sibling = root.path().join("keep.txt");
         std::fs::write(&sibling, b"keep").unwrap();
         std::fs::write(&file, b"fixture").unwrap();
-        super::trash(&file).unwrap();
+        assert_eq!(super::trash(&file).unwrap(), super::TrashOutcome::Moved);
         assert!(!file.exists());
         assert_eq!(std::fs::read(sibling).unwrap(), b"keep");
     }

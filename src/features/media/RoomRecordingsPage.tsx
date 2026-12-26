@@ -25,10 +25,13 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { MessageSquareText } from "lucide-react";
+import { FileQuestion, MessageSquareText, MonitorX } from "lucide-react";
 import { createWorkspaceFullscreen } from "../watch/workspaceFullscreen";
 import ReplayDanmakuList, { type ReplayChatHandle } from "./ReplayDanmakuList";
-import { currentReplayWindow, replayTarget, type ReplayWindow } from "./replayChat";
+import {
+  currentReplayWindow, hasOriginalVideo, manualReplayVariant, mergeBlockReason, missingRecordingState, replayActionKey,
+  replayClipTotal, replayStopReason, replayTarget, sourceStatusKey, type ReplayWindow,
+} from "./replayChat";
 import Player, { type PlayerStats, type ReplayControls } from "../watch/Player";
 import DanmakuCanvas from "../watch/DanmakuCanvas";
 import WindowControls from "../../components/WindowControls";
@@ -94,6 +97,7 @@ import {
 import {
   SameGroupAutoNextGate,
   autoNextClipVersion,
+  clipWithPlaybackDuration,
   isAutoNextClipReady,
   pickAutoNextVariant,
   requestSameGroupAutoNext,
@@ -154,10 +158,20 @@ type MediaGroup = {
   size: number;
   durationMs: number;
   danmakuCount: number;
-  hasFile: boolean;
   clipCount: number;
   specsMixed?: boolean;
 };
+
+type RemovalRequest =
+  | { kind: "source"; item: MediaItem; playbackId: string }
+  | { kind: "permanent"; item: MediaItem; playbackId: string; ids: string[] }
+  | { kind: "forget"; item: MediaItem; ids: string[] };
+
+const removalCopy = {
+  source: ["media.deleteSourceTitle", "media.deleteSourceBody", "media.confirmDeleteSource"],
+  permanent: ["media.deleteAllTitle", "media.deleteAllBody", "media.confirmDeleteAll"],
+  forget: ["media.forgetTitle", "media.forgetBody", "media.forget"],
+} as const;
 
 function baseName(path: string): string {
   const index = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
@@ -640,7 +654,13 @@ export default function RoomRecordingsPage({
   const burnPreflightRef = useRef(false);
   // 后处理进度按 sessionId 存：自动收尾、手动转封装、重试互不覆盖。
   const [postJobs, setPostJobs] = useState<Record<string, PostProgress>>({});
-  const [confirmSourceDelete, setConfirmSourceDelete] = useState(false);
+  const [removal, setRemoval] = useState<RemovalRequest | null>(null);
+  // 退出动画期间旧按钮可能仍在 DOM 中。同一份确认只能被消费一次。
+  const removalRef = useRef<RemovalRequest | null>(null);
+  const changeRemoval = useCallback((request: RemovalRequest | null) => {
+    removalRef.current = request;
+    setRemoval(request);
+  }, []);
   // 当前抽屉这条录像登记在册的全部文件；转封装/删源后重新拉。
   const [detailFiles, setDetailFiles] = useState<MediaFile[]>([]);
 
@@ -695,7 +715,6 @@ export default function RoomRecordingsPage({
     sourceKey: string;
     stats: PlayerStats;
   } | null>(null);
-  const [confirmGroupDelete, setConfirmGroupDelete] = useState(false);
   const [volume, setVolume] = useState(loadVolume);
   const [playbackRate, setPlaybackRate] = useState(1);
   // 录像弹幕轨：从 JSONL 读进内存，由播放位置驱动，不订阅直播流。
@@ -742,6 +761,7 @@ export default function RoomRecordingsPage({
   const playTriggerRef = useRef<HTMLElement | null>(null);
   const hadPlayingRef = useRef(false);
   const playingItemId = playing?.item.id;
+  const playingVariant = playing?.variant;
   const playingGroupId = playing ? playing.item.groupId || playing.item.id : undefined;
   // 离开页面或请求被后一次点击取代时，迟到的 mediaPlay 结果必须自己停掉，
   // 否则后端回放槽位会一直被占着（文档 196-12）。
@@ -980,6 +1000,9 @@ export default function RoomRecordingsPage({
     playing?.item.burnState,
     playing?.item.burnPath,
     playing?.item.sourceDeleted,
+    playing?.item.hasSource,
+    playing?.item.hasFile,
+    playing?.item.hasBurn,
   ]);
 
   const loadDanmakuWindow = useCallback((positionMs: number) => {
@@ -991,7 +1014,7 @@ export default function RoomRecordingsPage({
     const to = position + DANMAKU_WINDOW_MS;
     danmakuLoadingRef.current = true;
     setDanmakuLoading(true);
-    void mediaDanmaku(playingItemId, from, to)
+    void mediaDanmaku(playingItemId, from, to, playingVariant)
       .then((messages) => {
         if (seq !== danmakuSeqRef.current) return;
         setLoadedWindow({ source: trackSource, from, to, messages, failed: false });
@@ -1006,7 +1029,7 @@ export default function RoomRecordingsPage({
         danmakuLoadingRef.current = false;
         setDanmakuLoading(false);
       });
-  }, [playingItemId, trackSource]);
+  }, [playingItemId, playingVariant, trackSource]);
 
   // 先对齐播放时钟。仅轨道路径变化时仍从当前播放位置读取。
   useLayoutEffect(() => {
@@ -1330,7 +1353,6 @@ export default function RoomRecordingsPage({
         size: ordered.reduce((sum, clip) => sum + Math.max(0, clip.size), 0),
         durationMs: ordered.reduce((sum, clip) => sum + Math.max(0, clip.durationMs), 0),
         danmakuCount: ordered.reduce((sum, clip) => sum + Math.max(0, clip.danmakuCount), 0),
-        hasFile: ordered.some((clip) => clip.hasFile),
         clipCount,
         specsMixed,
       } satisfies MediaGroup;
@@ -1376,6 +1398,9 @@ export default function RoomRecordingsPage({
   const playGroup = theaterGroup && theaterGroup.id === playingGroupId
     ? theaterGroup
     : groups.find((group) => group.id === playingGroupId);
+  const clipTotal = playing ? replayClipTotal(playing.item, playGroup?.clips ?? []) : 0;
+  const clipNumber = playing ? playing.item.clipIndex + 1 : 0;
+  const clipPosition = t("media.clipOf", { n: clipNumber, total: clipTotal });
   const playClipIndex = playGroup && playing
     ? playGroup.clips.findIndex((clip) => clip.id === playing.item.id)
     : -1;
@@ -1383,7 +1408,7 @@ export default function RoomRecordingsPage({
   const stepClip = (step: -1 | 1) => {
     if (!playGroup || playClipIndex < 0) return null;
     for (let index = playClipIndex + step; index >= 0 && index < playGroup.clips.length; index += step) {
-      if (playGroup.clips[index]?.hasFile) return playGroup.clips[index];
+      if (manualReplayVariant(playGroup.clips[index])) return playGroup.clips[index];
     }
     return null;
   };
@@ -1405,7 +1430,8 @@ export default function RoomRecordingsPage({
     if (autoNextNoticeForPlaying.kind === "failed") return nextClip;
     for (let index = playClipIndex + 1; index < playGroup.clips.length; index += 1) {
       const clip = playGroup.clips[index];
-      if (clip.clipIndex > playing.item.clipIndex && isAutoNextClipReady(clip)) return clip;
+      if (clip.clipIndex <= playing.item.clipIndex) continue;
+      if (isAutoNextClipReady(clip) || (!clip.hasFile && manualReplayVariant(clip))) return clip;
     }
     return null;
   })();
@@ -1424,10 +1450,14 @@ export default function RoomRecordingsPage({
         (playGroup?.clips.length ?? 0) > 1),
   );
 
-  // 删除整场是两步确认：换片段/关播放器后必须重新确认，避免误删。
-  useEffect(() => {
-    setConfirmGroupDelete(false);
-  }, [playing?.item.id]);
+  // 只允许针对当前房间、当前回放的确认。自然连播和切版本同样会更换 playbackId。
+  useLayoutEffect(() => {
+    if (!removal) return;
+    const stale = removal.kind === "forget"
+      ? theaterOpen
+      : !infoOpen || playing?.playbackId !== removal.playbackId;
+    if (stale || removal.item.roomId !== hostId) changeRemoval(null);
+  }, [removal, theaterOpen, infoOpen, playing?.playbackId, hostId, changeRemoval]);
 
   const playingPostJob = playing ? postJobs[playing.item.id] : undefined;
   const burnedVariant = playing?.variant === "burn";
@@ -1458,14 +1488,22 @@ export default function RoomRecordingsPage({
     );
     return matched ? matched.size : playing.item.size;
   }, [playing, detailFiles]);
+  const hasInput = Boolean(playing && hasOriginalVideo(playing.item));
+  const fallbackFile = playing && !detailFiles.length
+    ? playing.item.hasFile
+      ? { label: "media.mainFile", path: playing.item.path }
+      : playing.item.hasSource
+        ? { label: "media.sourceFile", path: playing.item.sourcePath }
+        : { label: "media.burnVariant", path: playing.item.burnPath }
+    : null;
   const canRetryPost = Boolean(
     playing && (playing.item.postState === "failed" || playing.item.postState === "cancelled"),
   );
-  const canRetryBurn = Boolean(
+  const canRetryBurn = hasInput && Boolean(
     playing && (playing.item.burnState === "failed" || playing.item.burnState === "cancelled"),
   );
   const canDeleteSource = Boolean(
-    playing && playing.item.hasSource && playing.item.sourcePath !== playing.item.path,
+    playing && playing.item.hasFile && playing.item.hasSource && playing.item.sourcePath !== playing.item.path,
   );
   const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
   const isWin = isTauri() && /Windows/.test(navigator.userAgent);
@@ -1492,9 +1530,9 @@ export default function RoomRecordingsPage({
     invalidateAutoNext();
     setPlayBusy(null);
     setPlaying(null);
-    setConfirmSourceDelete(false);
+    changeRemoval(null);
     if (current) await stopPlayback(current.item.id);
-  }, [invalidateAutoNext, stopPlayback]);
+  }, [changeRemoval, invalidateAutoNext, stopPlayback]);
 
   // 等 React 把剧院卸掉后再还焦点；在 closePlay 里同步还焦点会被 portal 卸载覆盖。
   useEffect(() => {
@@ -1532,6 +1570,18 @@ export default function RoomRecordingsPage({
     return request.finally(() => playRequestsRef.current.delete(request));
   };
 
+  // 仅在接受本次回放请求后同步主文件校准值，避免旧请求覆盖新版本。
+  // 当前项、列表和剧院分段须保持一致，否则连播复查会将本次校准误判为换文件。
+  const syncPlaybackDuration = (item: MediaItem, variant: PlaybackVariant, playback: Playback) => {
+    const synced = clipWithPlaybackDuration(item, variant, playback.durationMs);
+    if (synced === item) return item;
+    const update = (clips: MediaItem[]) =>
+      clips.map((clip) => clip.id === item.id ? { ...clip, durationMs: synced.durationMs } : clip);
+    setItems(update);
+    setTheaterGroup((prev) => prev ? { ...prev, clips: update(prev.clips) } : prev);
+    return synced;
+  };
+
   const openPlay = async (
     item: MediaItem,
     variant: PlaybackVariant = "main",
@@ -1558,23 +1608,13 @@ export default function RoomRecordingsPage({
       await stopPlayback(previous);
     }
     setPlayBusy(item.id);
-    setConfirmSourceDelete(false);
+    changeRemoval(null);
     const seq = ++playSeqRef.current;
     desiredPlayRef.current = { id: item.id, variant, seq };
     try {
       const playback = await requestPlayback(item.id, null, variant);
       if (!acceptPlayback(item, variant, seq)) return;
-      const syncedItem =
-        variant === "main" && playback.durationMs > 0 && playback.durationMs !== item.durationMs
-          ? { ...item, durationMs: playback.durationMs }
-          : item;
-      if (syncedItem !== item) {
-        setItems((prev) =>
-          prev.map((entry) =>
-            entry.id === item.id ? { ...entry, durationMs: playback.durationMs } : entry,
-          ),
-        );
-      }
+      const syncedItem = syncPlaybackDuration(item, variant, playback);
       finishedWatchRef.current = null;
       setPlaying({
         item: syncedItem,
@@ -1623,9 +1663,12 @@ export default function RoomRecordingsPage({
       invalidateAutoNext();
     }
     const previous = playingRef.current;
+    const preferred = previous?.variant ?? "main";
+    const variant = auto ? pickAutoNextVariant(preferred, item) : manualReplayVariant(item, preferred);
+    if (!variant) return;
     if (!previous || previous.item.id === item.id) {
       if (auto) return;
-      await openPlay(item, variantForClip(item));
+      await openPlay(item, variant);
       return;
     }
     if (
@@ -1637,7 +1680,6 @@ export default function RoomRecordingsPage({
       return;
     }
     const previousId = previous.item.id;
-    const variant = variantForClip(item);
     const adjacent =
       !options?.jump && Boolean(options?.allowOverlap) &&
       item.clipIndex === previous.item.clipIndex + 1 &&
@@ -1667,7 +1709,7 @@ export default function RoomRecordingsPage({
           }
         : null;
     setPlayBusy(item.id);
-    setConfirmSourceDelete(false);
+    changeRemoval(null);
     const seq = ++playSeqRef.current;
     desiredPlayRef.current = { id: item.id, variant, seq };
     const restoreOwnDesired = () => retainCurrentPlayback(seq);
@@ -1812,27 +1854,7 @@ export default function RoomRecordingsPage({
         notify.error(t("media.chat.unavailable"));
         return;
       }
-      const syncedItem =
-        variant === "main" && resolved.durationMs > 0 && resolved.durationMs !== item.durationMs
-          ? { ...item, durationMs: resolved.durationMs }
-          : item;
-      if (syncedItem !== item) {
-        setItems((prev) =>
-          prev.map((entry) =>
-            entry.id === item.id ? { ...entry, durationMs: resolved.durationMs } : entry,
-          ),
-        );
-        setTheaterGroup((prev) =>
-          prev
-            ? {
-                ...prev,
-                clips: prev.clips.map((clip) =>
-                  clip.id === item.id ? { ...clip, durationMs: resolved.durationMs } : clip,
-                ),
-              }
-            : prev,
-        );
-      }
+      const syncedItem = syncPlaybackDuration(item, variant, resolved);
       const newPlaybackId = nextPlaybackSessionId();
       finishedWatchRef.current = null;
       setAutoNextNotice(null);
@@ -1927,18 +1949,20 @@ export default function RoomRecordingsPage({
     invalidateAutoNext();
     const item = playing.item;
     const previousVariant = playing.variant;
-    const positionMs = playPositionRef.current;
-    const startPaused = !videoPlayingRef.current;
+    const { positionMs, startPaused } = replayControls.current?.variantStart(playPositionRef.current) ?? {
+      positionMs: Math.round(playPositionRef.current),
+      startPaused: !videoPlayingRef.current,
+    };
     setPlayBusy(item.id);
-    setConfirmSourceDelete(false);
+    changeRemoval(null);
     const seq = ++playSeqRef.current;
     desiredPlayRef.current = { id: item.id, variant, seq };
     try {
-      const playback = await requestPlayback(item.id, Math.round(positionMs), variant);
+      const playback = await requestPlayback(item.id, positionMs, variant, { resumeVariant: true });
       if (!acceptPlayback(item, variant, seq)) return;
       finishedWatchRef.current = null;
       setPlaying({
-        item,
+        item: syncPlaybackDuration(item, variant, playback),
         playback,
         variant,
         startPaused,
@@ -1965,10 +1989,19 @@ export default function RoomRecordingsPage({
     }
   };
 
-  /** 切片段时尽量保持当前版本；片段没有该版本则回落到主文件。 */
-  const variantForClip = (item: MediaItem): PlaybackVariant => {
-    const current = playingRef.current?.variant ?? "main";
-    return pickAutoNextVariant(current, item);
+  const revealRecording = (item: MediaItem) => {
+    if (item.hasFile) return mediaReveal(item.id).catch((err) => notify.error(err));
+    if (item.hasSource) return revealSource(item);
+    if (item.hasBurn && item.burnPath) {
+      return mediaRevealFile(item.id, item.burnPath).catch((err) => notify.error(err));
+    }
+    notify.error(t("media.missing"));
+  };
+
+  const clipLabel = (item: MediaItem, preferred?: PlaybackVariant) => {
+    const label = t("media.clipIndex", { n: item.clipIndex + 1 });
+    const variant = manualReplayVariant(item, preferred);
+    return !item.hasFile && variant ? label + " · " + t(replayActionKey(variant)) : label;
   };
 
   // 自然播完后由 handleClipFinished 调用一次明确的同场自动切段请求；
@@ -2071,6 +2104,7 @@ export default function RoomRecordingsPage({
       // IPC 的 positionMs 是 i64；播放器上报的是毫秒浮点数，直接传会被拒绝。
       const playback = await requestPlayback(item.id, Math.round(positionMs), variant);
       if (!acceptPlayback(item, variant, seq)) return;
+      const syncedItem = syncPlaybackDuration(item, variant, playback);
       setPlayPosition(playback.startMs + playback.offsetMs);
       // 跨窗 seek 到新窗口起点（如 0ms）时新窗口可能不触发 onSeeked，
       // 必须在提交时立刻推进 seekRevision，让弹幕清屏并重建游标。
@@ -2078,7 +2112,7 @@ export default function RoomRecordingsPage({
       setPlaying((prev) => {
         const keepSession = Boolean(prev && prev.item.id === item.id && prev.variant === variant);
         return {
-          item,
+          item: syncedItem,
           playback,
           variant,
           startPaused,
@@ -2124,7 +2158,8 @@ export default function RoomRecordingsPage({
       retainCurrentPlayback(seq);
       if (clip) setTheaterGroup({ id: groupId, clips });
     }
-    if (!clip?.hasFile || clip.status === "recording" || replayTarget(ms, clip.durationMs) === null) {
+    // 跨段的目标版本可能比主文件长。先校验时间格式，打开后按实测时长复查。
+    if (!clip || !manualReplayVariant(clip, current.variant) || replayTarget(ms, 0) === null) {
       notify.error(t("media.chat.unavailable"));
       return;
     }
@@ -2145,16 +2180,18 @@ export default function RoomRecordingsPage({
     const seq = ++playSeqRef.current;
     desiredPlayRef.current = { id: item.id, variant: "burn", seq };
     try {
+      const startPaused = replayControls.current?.paused() ?? !videoPlayingRef.current;
       // local.open 对同一 session + 同一窗口会复用旧转封装，必须先停。
       await stopPlayback(item.id);
       if (!mountedRef.current) return false;
-      const playback = await requestPlayback(item.id, Math.round(positionMs), "burn");
+      const playback = await requestPlayback(item.id, Math.round(positionMs), "burn", { resumeVariant: true });
       if (!acceptPlayback(item, "burn", seq)) return true;
       finishedWatchRef.current = null;
       setPlaying((prev) => ({
         item: prev && prev.item.id === item.id ? { ...prev.item, ...item } : item,
         playback,
         variant: "burn",
+        startPaused,
         playbackId: nextPlaybackSessionId(),
         skipNotice: null,
         retainNotice: null,
@@ -2178,7 +2215,7 @@ export default function RoomRecordingsPage({
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (layerHandlesKey(event, theaterRef.current)) return;
-      if (burnDialogOpen || event.isComposing || event.keyCode === 229) return;
+      if (removalRef.current || burnDialogOpen || event.isComposing || event.keyCode === 229) return;
       if (playingRef.current && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f") {
         event.preventDefault();
         setChat(true);
@@ -2296,11 +2333,11 @@ export default function RoomRecordingsPage({
               ? "main"
               : current.variant;
             desiredPlayRef.current = { id: fresh.id, variant, seq };
-            const playback = await requestPlayback(fresh.id, position, variant);
+            const playback = await requestPlayback(fresh.id, position, variant, { resumeVariant: true });
             if (acceptPlayback(fresh, variant, seq)) {
               finishedWatchRef.current = null;
               setPlaying({
-                item: fresh,
+                item: syncPlaybackDuration(fresh, variant, playback),
                 playback,
                 variant,
                 startPaused,
@@ -2386,14 +2423,14 @@ export default function RoomRecordingsPage({
           {
             action: "open_task",
             retryAllowed: false,
-            taskKind: kind === "burn" ? "burn" : "post",
+            taskKind: kind === "ass" ? "danmaku" : kind === "burn" ? "burn" : "post",
             postMode: kind === "remux" ? "convert" : item.postMode,
             surface: "media",
           },
           (key, params) => (params ? t(key, params) : t(key)),
           i18n.resolvedLanguage ?? i18n.language,
         ),
-        t("media.postFailed"),
+        t(kind === "ass" ? "media.exportAssFailed" : "media.postFailed"),
       );
       await loadFiles(0, { silent: true, keepDepth: true });
     } finally {
@@ -2473,15 +2510,11 @@ export default function RoomRecordingsPage({
   // 只删源封装：后端会先 ffprobe 校验主文件，失败时不会动源文件。
   const deleteSource = async (item: MediaItem) => {
     if (busy || theaterWriteRef.current || playBusy) return;
-    if (!confirmSourceDelete) {
-      setConfirmSourceDelete(true);
-      return;
-    }
     setBusy("delete-source:" + item.id);
     try {
-      await withPlaybackReleased(item, () => mediaDeleteSource(item.id), true);
-      setConfirmSourceDelete(false);
-      notify.success(t("media.sourceDeleteDone"));
+      const outcome = await withPlaybackReleased(item, () => mediaDeleteSource(item.id), true);
+      if (outcome === "moved") notify.success(t("media.sourceDeleteDone"));
+      else notify.warning(t("media.sourceAlreadyMissing"));
       await loadFiles(0, { silent: true, keepDepth: true });
     } catch (err) {
       notify.error(err);
@@ -2490,25 +2523,30 @@ export default function RoomRecordingsPage({
     }
   };
 
-  const removeOne = async (item: MediaItem) => {
-    if (busy) return;
+  const confirmRemoval = async (request: RemovalRequest) => {
+    if (removalRef.current !== request || busy || playBusy || theaterWriteRef.current) return;
+    changeRemoval(null);
+    const { item, kind } = request;
+    const current = playingRef.current;
+    if (item.roomId !== hostId) return;
+    if (kind === "forget") {
+      if (current) return;
+    } else {
+      if (!infoOpen || current?.playbackId !== request.playbackId) return;
+      if (kind === "source") {
+        if (canDeleteSource) await deleteSource(item);
+        return;
+      }
+    }
     setBusy(item.id);
     try {
-      // 片段不是独立录像：只删其中一段会让整场缺号。抽屉里的删除也按整场处理。
       const groupId = item.groupId || item.id;
-      const clips = theaterGroup?.id === groupId ? theaterGroup.clips : await mediaGroupClips(groupId);
-      const deleteFile = item.hasFile || clips.some((clip) => clip.hasFile);
-      if (
-        playing &&
-        (playing.item.id === item.id || (playing.item.groupId || playing.item.id) === groupId)
-      ) {
-        await closePlay();
-      }
-      await mediaDeleteGroup(groupId, deleteFile);
+      if (kind === "permanent") await closePlay();
+      const count = await mediaDeleteGroup(groupId, request.ids, kind);
       expandedGroupIdsRef.current.delete(groupId);
       forgetSummary(groupId);
       setMergeConfirm((prev) => (prev?.groupId === groupId ? null : prev));
-      notify.success(t("media.deletedBatch", { n: clips.length || item.clipCount || 1 }));
+      notify.success(t(kind === "forget" ? "media.forgotten" : "media.deletedBatch", { n: count }));
       await loadFiles(0, { silent: true, keepDepth: true });
     } catch (err) {
       notify.error(err);
@@ -2525,10 +2563,11 @@ export default function RoomRecordingsPage({
     const ordered = [...fetched].sort(
       (a, b) => a.clipIndex - b.clipIndex || a.startedAt - b.startedAt,
     );
-    if (ordered.length < 2 || ordered.some((clip, i) => clip.clipIndex !== i || !clip.hasFile || (clip.clipCount ?? 0) > ordered.length)) return null;
+    const blocked = mergeBlockReason(ordered);
+    if (blocked) return { blocked };
     const sessionIds = ordered.map((clip) => clip.id);
     const preview = await mergePreview(sessionIds);
-    return { sessionIds, preview, clips: ordered };
+    return { blocked: null, sessionIds, preview, clips: ordered };
   };
 
   // 真正调用合并：去重说明属于主结果，弹幕/字幕警告仍单独归类，避免去重提示被误报成弹幕失败。
@@ -2563,8 +2602,8 @@ export default function RoomRecordingsPage({
     try {
       const plan = await prepareMerge(group.id);
       if (seq !== mergeSeqRef.current || !mountedRef.current) return;
-      if (!plan) {
-        notify.error(t("media.mergeFailed"));
+      if (plan.blocked !== null) {
+        notify.error(t(plan.blocked), t("media.mergeFailed"));
         return;
       }
       if (plan.preview.transcode) {
@@ -2632,9 +2671,9 @@ export default function RoomRecordingsPage({
     try {
       const plan = await prepareMerge(pending.groupId);
       if (seq !== mergeSeqRef.current || !mountedRef.current) return;
-      if (!plan) {
+      if (plan.blocked !== null) {
         setMergeConfirm((prev) => (prev ? { ...prev, failed: true } : prev));
-        notify.error(t("media.mergeFailed"));
+        notify.error(t(plan.blocked), t("media.mergeFailed"));
         return;
       }
       const samePlan = plan.preview.token === pending.preview.token;
@@ -2675,6 +2714,7 @@ export default function RoomRecordingsPage({
     { key: 30, label: t("media.range30") },
   ];
 
+  const removalKeys = removal && removalCopy[removal.kind];
   const statusLine = busy || burnPreflighting ? t("common.loading") : null;
 
   return (
@@ -2796,7 +2836,10 @@ export default function RoomRecordingsPage({
               const item = group.primary;
               // 封面优先播放第一个真的有文件的片段：首片段被单独删掉/文件丢失时，
               // 后面仍在的片段不能因为 primary 不可播而整组都点不开。
-              const playable = group.clips.find((clip) => clip.hasFile) ?? group.primary;
+              const playable = group.clips.find((clip) => manualReplayVariant(clip));
+              const coverVariant = playable && manualReplayVariant(playable);
+              const coverLabel = t(replayActionKey(coverVariant));
+              const sourceStatus = sourceStatusKey(item);
               // 分段场次里首片段的缩略图可能还没生成；封面取第一个有图的片段，避免整组一直显示占位。
               const cover = group.clips.find((clip) => clip.thumbnailUrl)?.thumbnailUrl ?? item.thumbnailUrl;
               const isPlaying = group.clips.some((clip) => clip.id === playing?.item.id);
@@ -2810,12 +2853,13 @@ export default function RoomRecordingsPage({
                 (clip) => clip.postState === "failed" || clip.postState === "cancelled",
               );
               const burnRetryClip = group.clips.find(
-                (clip) => clip.burnState === "failed" || clip.burnState === "cancelled",
+                (clip) => hasOriginalVideo(clip) && (clip.burnState === "failed" || clip.burnState === "cancelled"),
               );
               const retryable = Boolean(retryClip);
               const burnRetryable = Boolean(burnRetryClip);
               const groupHasBurn = group.clips.some((clip) => clip.hasBurn);
               const missingClips = Math.max(0, group.clipCount - group.clips.length);
+              const missingState = !job && missingRecordingState(group.clips, group.clipCount);
               const summaryState = clipSummaries[group.id];
               const groupSpecLabel = mediaSpecLabel(groupSpecInput(group));
               return (
@@ -2827,7 +2871,12 @@ export default function RoomRecordingsPage({
                   )}
                 >
                   <div className="relative aspect-video w-full overflow-hidden bg-raised">
-                    {cover ? (
+                    {missingState ? (
+                      <div className="flex h-full flex-col items-center justify-center gap-2 text-caption text-muted">
+                        <FileQuestion size={24} strokeWidth={1.5} aria-hidden />
+                        {t(missingState === "missing" ? "media.missing" : "media.visibleClipsMissing")}
+                      </div>
+                    ) : cover ? (
                       <img
                         src={cover}
                         alt=""
@@ -2836,18 +2885,24 @@ export default function RoomRecordingsPage({
                       />
                     ) : (
                       <div className="flex h-full w-full items-center justify-center text-caption text-faint">
-                        {group.hasFile ? t("media.thumbsPending") : t("media.missing")}
+                        {coverVariant === "main" || !playable ? t("media.thumbsPending") : coverLabel}
                       </div>
                     )}
 
                     <button
                       type="button"
-                      onClick={(event) => void openPlay(playable, "main", event.currentTarget)}
-                      disabled={!group.hasFile}
-                      aria-label={t("media.play")}
+                      onClick={(event) => {
+                        if (playable && coverVariant) void openPlay(playable, coverVariant, event.currentTarget);
+                      }}
+                      disabled={!coverVariant}
+                      title={coverVariant && coverVariant !== "main" ? coverLabel : undefined}
+                      aria-label={coverLabel}
                       className="focus-ring absolute inset-0 flex items-center justify-center disabled:cursor-not-allowed"
                     >
-                      <span className="flex h-10 w-10 items-center justify-center rounded-full bg-black/55 text-white opacity-0 backdrop-blur-[2px] transition-opacity duration-150 group-hover:opacity-100">
+                      <span className={cx(
+                        "h-10 w-10 items-center justify-center rounded-full bg-black/55 text-white opacity-0 backdrop-blur-[2px] transition-opacity duration-150 group-hover:opacity-100",
+                        coverVariant ? "flex" : "hidden",
+                      )}>
                         {isBusy ? (
                           <span className="h-3.5 w-3.5 animate-spin rounded-full border-[1.5px] border-white/40 border-t-white" />
                         ) : (
@@ -2856,22 +2911,24 @@ export default function RoomRecordingsPage({
                       </span>
                     </button>
 
-                    <div className="media-caption absolute inset-x-0 top-0 bg-gradient-to-b from-black/80 via-black/55 to-transparent px-2 pt-2 pb-5 text-meta leading-4">
-                      <span className="font-medium">
-                        {t("platformName." + item.platform, { defaultValue: item.platform })}
-                      </span>
-                      {!job && !burnRetryable && !retryable ? (
-                        <span className="block">
-                          {item.postMode === "convert"
-                            ? t("media.postConverted")
-                            : item.postMode === "custom"
-                              ? t("media.postCustom")
-                              : t("media.postSource")}
-                          {groupHasBurn ? " · " + t("media.hasBurn") : ""}
-                          {item.sourceDeleted ? " · " + t("media.sourceDeleted") : ""}
+                    {!missingState ? (
+                      <div className="media-caption absolute inset-x-0 top-0 bg-gradient-to-b from-black/80 via-black/55 to-transparent px-2 pt-2 pb-5 text-meta leading-4">
+                        <span className="font-medium">
+                          {t("platformName." + item.platform, { defaultValue: item.platform })}
                         </span>
-                      ) : null}
-                    </div>
+                        {!job && !burnRetryable && !retryable ? (
+                          <span className="block">
+                            {item.postMode === "convert"
+                              ? t("media.postConverted")
+                              : item.postMode === "custom"
+                                ? t("media.postCustom")
+                                : t("media.postSource")}
+                            {groupHasBurn ? " · " + t("media.hasBurn") : ""}
+                            {item.sourceDeleted ? " · " + t("media.sourceDeleted") : ""}
+                          </span>
+                        ) : null}
+                      </div>
+                    ) : null}
 
                     {job && jobClip ? (
                       <button
@@ -2915,7 +2972,7 @@ export default function RoomRecordingsPage({
                             </button>
                           );
                         })() : null}
-                        {retryable ? (() => {
+                        {retryable && !missingState ? (() => {
                           const lang = i18n.resolvedLanguage ?? i18n.language;
                           const tr = (key: string, params?: Record<string, string>) =>
                             params ? t(key, params) : t(key);
@@ -2958,12 +3015,14 @@ export default function RoomRecordingsPage({
                       </>
                     )}
 
-                    <div className="media-caption absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 bg-gradient-to-t from-black/80 via-black/45 to-transparent px-2 pt-4 pb-1.5 text-meta leading-4">
-                      <span className="font-mono tabular-nums">{formatDuration(group.durationMs)}</span>
-                      {group.danmakuCount > 0 ? (
-                        <span>{t("media.danmakuCount", { n: group.danmakuCount })}</span>
-                      ) : null}
-                    </div>
+                    {!missingState ? (
+                      <div className="media-caption absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 bg-gradient-to-t from-black/80 via-black/45 to-transparent px-2 pt-4 pb-1.5 text-meta leading-4">
+                        <span className="font-mono tabular-nums">{formatDuration(group.durationMs)}</span>
+                        {group.danmakuCount > 0 ? (
+                          <span>{t("media.danmakuCount", { n: group.danmakuCount })}</span>
+                        ) : null}
+                      </div>
+                    ) : null}
                     {isPlaying ? (
                       <span className="pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-accent" />
                     ) : null}
@@ -2982,17 +3041,35 @@ export default function RoomRecordingsPage({
                     >
                       {groupSpecLabel}
                     </p>
+                    {missingState ? (
+                      <p className="text-meta leading-4 text-muted">
+                        {t(missingState === "missing" ? "media.restoreMissing" : "media.checkOtherClips")}
+                      </p>
+                    ) : null}
+                    {missingState === "missing" ? (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={busy !== null || playBusy !== null || refreshing || loading}
+                        onClick={() => changeRemoval({ kind: "forget", item, ids: group.clips.map((clip) => clip.id) })}
+                      >
+                        {t("media.forget")}
+                      </Button>
+                    ) : null}
+                    {coverVariant === "burn" ? (
+                      <p className="text-meta leading-4 text-muted">{t("media.mainMissingBurn")}</p>
+                    ) : null}
                     {item.sourcePath && item.sourcePath !== item.path ? (
                       <div className="mt-0.5 space-y-0.5 text-meta leading-4">
                         <div className="flex min-w-0 items-center gap-1">
                           <span className="shrink-0 text-faint">{t("media.mainFile")}</span>
                           <span className="truncate font-mono text-muted" title={item.path}>
-                            {baseName(item.path)}
+                            {item.hasFile ? baseName(item.path) : t("media.fileMissing")}
                           </span>
                         </div>
                         <div className="flex min-w-0 items-center gap-1">
                           <span className="shrink-0 text-faint">{t("media.sourceFile")}</span>
-                          {item.hasSource ? (
+                          {!sourceStatus ? (
                             <button
                               type="button"
                               onClick={() => void revealSource(item)}
@@ -3002,7 +3079,7 @@ export default function RoomRecordingsPage({
                               {baseName(item.sourcePath)}
                             </button>
                           ) : (
-                            <span className="truncate text-faint">{t("media.sourceDeleted")}</span>
+                            <span className="truncate text-faint">{t(sourceStatus)}</span>
                           )}
                         </div>
                       </div>
@@ -3013,9 +3090,13 @@ export default function RoomRecordingsPage({
                           <button
                             key={clip.id}
                             type="button"
-                            disabled={!clip.hasFile}
-                            onClick={(event) => void openPlay(clip, "main", event.currentTarget)}
-                            title={`${t("media.clipIndex", { n: clip.clipIndex + 1 })} · ${mediaSpecLabel(clipSpecInput(clip))}`}
+                            disabled={!manualReplayVariant(clip)}
+                            onClick={(event) => {
+                              const variant = manualReplayVariant(clip);
+                              if (variant) void openPlay(clip, variant, event.currentTarget);
+                            }}
+                            aria-label={clipLabel(clip)}
+                            title={`${clipLabel(clip)} · ${mediaSpecLabel(clipSpecInput(clip))}`}
                             className={cx(
                               "focus-ring rounded-badge border px-1.5 py-[1px] font-mono text-meta tabular-nums transition-colors disabled:cursor-not-allowed disabled:opacity-40",
                               playing?.item.id === clip.id
@@ -3024,6 +3105,7 @@ export default function RoomRecordingsPage({
                             )}
                           >
                             {clip.clipIndex + 1}
+                            {!clip.hasFile && manualReplayVariant(clip) ? " · " + t(clip.hasSource ? "media.sourceFile" : "media.burnVariant") : ""}
                           </button>
                         ))}
                         {missingClips > 0 && !filtered ? (
@@ -3047,7 +3129,7 @@ export default function RoomRecordingsPage({
                       variant="light"
                       className="mt-0.5"
                     />
-                    {group.clipCount > 1 ? (
+                    {group.clipCount > 1 && missingState !== "missing" ? (
                       <Button
                         size="sm"
                         variant="secondary"
@@ -3062,7 +3144,7 @@ export default function RoomRecordingsPage({
                     ) : null}
                     <div className="mt-auto flex items-center justify-between gap-2 pt-0.5 text-meta text-faint">
                       <span className="font-mono tabular-nums">{formatDate(item.startedAt)}</span>
-                      <span className="shrink-0 font-mono tabular-nums">{formatSize(group.size)}</span>
+                      {!missingState ? <span className="shrink-0 font-mono tabular-nums">{formatSize(group.size)}</span> : null}
                     </div>
                     {missingClips > 0 && !filtered && (
                       <div className="text-meta text-faint">
@@ -3152,11 +3234,11 @@ export default function RoomRecordingsPage({
                     <span className="shrink-0 font-mono tabular-nums">{formatDuration(playingDurationMs)}</span>
                     <span aria-hidden>·</span>
                     <span className="shrink-0 font-mono tabular-nums">{formatSize(playingSize)}</span>
-                    {playing.item.clipCount > 1 ? (
+                    {clipTotal > 1 ? (
                       <>
                         <span aria-hidden>·</span>
                         <span className="shrink-0">
-                          {t("media.clipOf", { n: playing.item.clipIndex + 1, total: playing.item.clipCount })}
+                          {clipPosition}
                         </span>
                       </>
                     ) : null}
@@ -3193,14 +3275,14 @@ export default function RoomRecordingsPage({
                         type="button"
                         disabled={!prevClip}
                         onClick={() => prevClip && void switchClip(prevClip)}
-                        title={t("media.clipIndex", { n: prevClip ? prevClip.clipIndex + 1 : 1 })}
-                        aria-label={t("media.clipIndex", { n: prevClip ? prevClip.clipIndex + 1 : 1 })}
+                        title={prevClip ? clipLabel(prevClip, playing.variant) : t("media.noPreviousClip")}
+                        aria-label={prevClip ? clipLabel(prevClip, playing.variant) : t("media.noPreviousClip")}
                         className="focus-ring flex h-full w-7 items-center justify-center rounded-l-card text-white/70 transition-colors hover:bg-white/10 hover:text-white disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent"
                       >
                         <IconChevron direction="left" />
                       </button>
                       <span className="min-w-[34px] px-0.5 text-center font-mono text-meta tabular-nums text-white/45">
-                        {playClipIndex + 1}/{playGroup.clips.length}
+                        {clipNumber}/{clipTotal}
                       </span>
                       <button
                         type="button"
@@ -3209,8 +3291,8 @@ export default function RoomRecordingsPage({
                           nextClip &&
                           void switchClip(nextClip, { allowOverlap: nextClipIsDirect, manualNext: true })
                         }
-                        title={t("media.clipIndex", { n: nextClip ? nextClip.clipIndex + 1 : playGroup.clips.length })}
-                        aria-label={t("media.clipIndex", { n: nextClip ? nextClip.clipIndex + 1 : playGroup.clips.length })}
+                        title={nextClip ? clipLabel(nextClip, playing.variant) : t("media.noNextClip")}
+                        aria-label={nextClip ? clipLabel(nextClip, playing.variant) : t("media.noNextClip")}
                         className="focus-ring flex h-full w-7 items-center justify-center rounded-r-card text-white/70 transition-colors hover:bg-white/10 hover:text-white disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent"
                       >
                         <IconChevron direction="right" />
@@ -3252,7 +3334,7 @@ export default function RoomRecordingsPage({
 
                   <button
                     type="button"
-                    onClick={() => void mediaReveal(playing.item.id).catch((err) => notify.error(err))}
+                    onClick={() => void revealRecording(playing.item)}
                     title={revealLabel}
                     aria-label={revealLabel}
                     className="focus-ring flex h-8 w-8 items-center justify-center rounded-ctl text-white/60 transition-colors hover:bg-white/10 hover:text-white"
@@ -3267,7 +3349,7 @@ export default function RoomRecordingsPage({
                     aria-label={t("media.close")}
                     className="focus-ring flex h-8 w-8 items-center justify-center rounded-ctl text-white/60 transition-colors hover:bg-white/10 hover:text-white"
                   >
-                    <IconClose />
+                    <MonitorX aria-hidden size={17} />
                   </button>
                 </div>
                 {isWin ? <WindowControls tone="dark" /> : null}
@@ -3318,7 +3400,11 @@ export default function RoomRecordingsPage({
                         <>
                           <span className="min-w-0 break-words">
                             {autoNextNoticeForPlaying.kind === "missing"
-                              ? t("media.autoNextMissing")
+                              ? t(replayStopReason(
+                                  playing.item.hasFile,
+                                  autoNextManualDirect ? autoNextManualTarget?.hasFile : undefined,
+                                  autoNextManualTarget && manualReplayVariant(autoNextManualTarget, playing.variant),
+                                ))
                               : t("media.autoNextFailed")}
                           </span>
                           {autoNextManualTarget ? (
@@ -3332,7 +3418,7 @@ export default function RoomRecordingsPage({
                               }
                               className="focus-ring rounded-badge font-medium text-accent-text transition-colors hover:text-white hover:underline"
                             >
-                              {t("media.clipIndex", { n: autoNextManualTarget.clipIndex + 1 })}
+                              {clipLabel(autoNextManualTarget, playing.variant)}
                             </button>
                           ) : null}
                         </>
@@ -3428,6 +3514,7 @@ export default function RoomRecordingsPage({
                     ref={chatHandle}
                     groupId={playing.item.groupId || playing.item.id}
                     sessionId={playing.item.id}
+                    variant={playing.variant}
                     clipIndex={playing.item.clipIndex}
                     visible={chatOpen}
                     playing={videoPlaying}
@@ -3477,13 +3564,10 @@ export default function RoomRecordingsPage({
                         <DetailRow label={t("media.colDuration")} value={formatDuration(playingDurationMs)} mono />
                         <DetailRow label={t("media.colSize")} value={formatSize(playingSize)} mono />
                         <DetailRow label={t("media.colDate")} value={formatDate(playing.item.startedAt)} mono />
-                        {playing.item.clipCount > 1 ? (
+                        {clipTotal > 1 ? (
                           <DetailRow
-                            label={t("media.clipCount", { n: playing.item.clipCount })}
-                            value={t("media.clipOf", {
-                              n: playing.item.clipIndex + 1,
-                              total: playing.item.clipCount,
-                            })}
+                            label={t("media.clipCount", { n: theaterClipCount })}
+                            value={clipPosition}
                             mono
                           />
                         ) : null}
@@ -3552,7 +3636,7 @@ export default function RoomRecordingsPage({
                             {t("media.clipSpecs")}
                           </h3>
                           <span className="font-mono text-meta tabular-nums text-white/30">
-                            {playGroup.clips.length}/{theaterClipCount}
+                            {t("media.clipCount", { n: playGroup.clips.length })}
                           </span>
                         </div>
                         <ul className="mt-2 space-y-1">
@@ -3563,7 +3647,7 @@ export default function RoomRecordingsPage({
                               <li key={clip.id}>
                                 <button
                                   type="button"
-                                  disabled={!clip.hasFile}
+                                  disabled={!manualReplayVariant(clip)}
                                   aria-current={active ? "true" : undefined}
                                   onClick={() => {
                                     if (!active) void switchClip(clip);
@@ -3577,10 +3661,10 @@ export default function RoomRecordingsPage({
                                 >
                                   <div className="flex items-baseline justify-between gap-2">
                                     <span className="shrink-0 text-meta font-medium leading-4">
-                                      {t("media.clipIndex", { n: clip.clipIndex + 1 })}
+                                      {active ? t("media.clipIndex", { n: clip.clipIndex + 1 }) : clipLabel(clip, playing.variant)}
                                     </span>
                                     <span className="shrink-0 font-mono text-meta tabular-nums text-white/40">
-                                      {formatDuration(clip.durationMs)}
+                                      {active ? formatDuration(playingDurationMs) : clip.hasFile ? formatDuration(clip.durationMs) : "—"}
                                     </span>
                                   </div>
                                   <span className="min-w-0 break-words text-meta leading-4 text-white/55">
@@ -3614,7 +3698,8 @@ export default function RoomRecordingsPage({
                       <div className="mt-2 grid grid-cols-3 gap-1 rounded-panel bg-white/[0.05] p-1">
                         <button
                           type="button"
-                          disabled={playBusy !== null || playing.variant === "main"}
+                          disabled={playBusy !== null || playing.variant === "main" || !playing.item.hasFile}
+                          title={!playing.item.hasFile ? t("media.missing") : undefined}
                           onClick={() => void switchVariant("main")}
                           className={cx(
                             "focus-ring flex h-7 items-center justify-center rounded-card text-caption transition-colors disabled:cursor-not-allowed disabled:opacity-40",
@@ -3772,14 +3857,14 @@ export default function RoomRecordingsPage({
                           })
                         ) : (
                           <div className="flex min-w-0 items-center gap-2 text-meta leading-4">
-                            <span className="w-9 shrink-0 text-white/35">{t("media.mainFile")}</span>
+                            <span className="w-9 shrink-0 text-white/35">{t(fallbackFile?.label ?? "media.mainFile")}</span>
                             <button
                               type="button"
-                              onClick={() => void mediaReveal(playing.item.id).catch((err) => notify.error(err))}
-                              title={playing.item.path}
+                              onClick={() => void revealRecording(playing.item)}
+                              title={fallbackFile?.path ?? undefined}
                               className="focus-ring min-w-0 truncate text-left font-mono text-white/75 transition-colors hover:text-white hover:underline"
                             >
-                              {baseName(playing.item.path)}
+                              {baseName(fallbackFile?.path ?? "")}
                             </button>
                           </div>
                         )}
@@ -3837,13 +3922,13 @@ export default function RoomRecordingsPage({
                         {t("media.processing")}
                       </h3>
                       <p className="mt-1.5 min-w-0 break-words text-meta leading-4 text-white/50">
-                        {t(burnedVariant ? "media.processingOriginalInput" : "media.processingInput", {
+                        {!hasInput ? t("media.missingOriginalInput") : t(burnedVariant ? "media.processingOriginalInput" : "media.processingInput", {
                           spec: playingSpecLabel,
                         })}
                       </p>
                       <div className="mt-2 grid grid-cols-2 gap-1.5">
                         <DetailAction
-                          disabled={busy !== null || playBusy !== null || playing.item.path.endsWith(".mp4")}
+                          disabled={busy !== null || playBusy !== null || !playing.item.hasFile || playing.item.path.endsWith(".mp4")}
                           onClick={() => void postOne("remux", playing.item)}
                         >
                           {t("media.remux")}
@@ -3855,7 +3940,7 @@ export default function RoomRecordingsPage({
                           {t("media.exportAss")}
                         </DetailAction>
                         <DetailAction
-                          disabled={busy !== null || burnPreflighting || playing.item.danmakuCount === 0}
+                          disabled={busy !== null || !hasInput || burnPreflighting || playing.item.danmakuCount === 0}
                           onClick={() => openBurn(playing.item)}
                         >
                           {t(
@@ -3864,7 +3949,7 @@ export default function RoomRecordingsPage({
                               : "media.burnDanmaku",
                           )}
                         </DetailAction>
-                        <DetailAction onClick={() => void mediaReveal(playing.item.id).catch((err) => notify.error(err))}>
+                        <DetailAction onClick={() => void revealRecording(playing.item)}>
                           {revealLabel}
                         </DetailAction>
                         {canRetryPost ? (
@@ -3881,9 +3966,9 @@ export default function RoomRecordingsPage({
                           <DetailAction
                             tone="danger"
                             disabled={busy !== null || playBusy !== null}
-                            onClick={() => void deleteSource(playing.item)}
+                            onClick={() => changeRemoval({ kind: "source", item: playing.item, playbackId: playing.playbackId })}
                           >
-                            {confirmSourceDelete ? t("media.confirmDeleteSource") : t("media.deleteSource")}
+                            {t("media.deleteSource")}
                           </DetailAction>
                         ) : null}
                       </div>
@@ -3922,23 +4007,17 @@ export default function RoomRecordingsPage({
                       <div className="mt-3 border-t border-white/10 pt-3">
                         <button
                           type="button"
-                          disabled={busy !== null}
+                          disabled={busy !== null || playBusy !== null || !playGroup || playGroup.clips.length !== theaterClipCount}
                           onClick={() => {
-                            if (!confirmGroupDelete) {
-                              setConfirmGroupDelete(true);
-                              return;
-                            }
-                            setConfirmGroupDelete(false);
-                            void removeOne(playing.item);
+                            if (!playGroup || playGroup.clips.length !== theaterClipCount) return;
+                            changeRemoval({
+                              kind: "permanent", item: playing.item, playbackId: playing.playbackId,
+                              ids: playGroup.clips.map((clip) => clip.id),
+                            });
                           }}
-                          className={cx(
-                            "focus-ring flex h-8 w-full items-center justify-center rounded-ctl border text-caption transition-colors disabled:cursor-not-allowed disabled:opacity-40",
-                            confirmGroupDelete
-                              ? "border-rec/50 bg-rec/15 text-rec"
-                              : "border-white/10 text-white/55 hover:border-rec/30 hover:text-rec",
-                          )}
+                          className="focus-ring flex h-8 w-full items-center justify-center rounded-ctl border border-rec/25 text-caption text-rec transition-colors hover:bg-rec/10 disabled:cursor-not-allowed disabled:opacity-40"
                         >
-                          {confirmGroupDelete ? t("media.confirmDeleteAll") : t("media.deleteAll")}
+                          {t("media.deleteAll")}
                         </button>
                       </div>
 
@@ -3951,6 +4030,38 @@ export default function RoomRecordingsPage({
             document.body,
           )
         : null}
+
+      <Dialog open={removal !== null} onOpenChange={(open) => { if (!open) changeRemoval(null); }}>
+        <DialogContent
+          title={removalKeys ? t(removalKeys[0]) : ""}
+          description={removalKeys ? t(removalKeys[1]) : undefined}
+        >
+          {removal && removalKeys ? (
+            <div className="space-y-4">
+              <div className="space-y-1 text-caption">
+                <p className="truncate text-ink" title={removal.item.title || removal.item.hostName}>
+                  {removal.item.title || removal.item.hostName}
+                </p>
+                <p className="break-words text-muted">
+                  {formatDate(removal.item.startedAt)} · {removal.kind === "source"
+                    ? baseName(removal.item.sourcePath ?? "")
+                    : t("media.clipCount", { n: removal.ids.length, count: removal.ids.length })}
+                </p>
+              </div>
+              <div className="flex flex-wrap justify-end gap-2">
+                <Button variant="secondary" onClick={() => changeRemoval(null)}>{t("media.cancel")}</Button>
+                <Button
+                  variant="danger"
+                  disabled={busy !== null || playBusy !== null}
+                  onClick={() => void confirmRemoval(removal)}
+                >
+                  {t(removalKeys[2])}
+                </Button>
+              </div>
+            </div>
+          ) : null}
+        </DialogContent>
+      </Dialog>
 
       <MergeTranscodeDialog
         pending={mergeConfirm}

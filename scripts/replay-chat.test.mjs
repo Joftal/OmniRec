@@ -103,7 +103,7 @@ test("输入后立即按回车等待本次结果，清空、切换范围或隐�
   assert.match(list, /pending.current = direction === 1 \? "first" : "last"/);
   assert.match(list, /pending.current = null;\s*\}, \[timelineKey, visible, switching\]\)/);
   assert.match(list, /if \(target === null \|\| !visible \|\| !page\) return/);
-  assert.match(list, /<Results key=\{JSON.stringify\(\[props.groupId, scopeId, word\]\)/);
+  assert.match(list, /<Results key=\{JSON.stringify\(\[props.groupId, scopeId, word, props.variant\]\)/);
   assert.match(list, /if \(e.nativeEvent.isComposing \|\| composing.current \|\| e.keyCode === 229\) return/);
 });
 
@@ -190,4 +190,172 @@ test("旧搜索申请失败不能清空新句柄，当前申请失败后允许�
   await assert.rejects(next, /current/);
   assert.equal(await search.acquire(), 3);
   search.dispose();
+});
+
+test("主文件离线时，手动回放可选独立原片，不改变自动连播的准入条件", async () => {
+  const { manualReplayVariant } = await import("../src/features/media/replayChat.ts");
+  const { isAutoNextClipReady, resolveSameGroupNext } = await import("../src/features/media/sameGroupAutoNext.ts");
+  const main = { id: "a", groupId: "a", clipIndex: 0, clipCount: 2, hasFile: true, hasSource: true, status: "finished", postState: "done" };
+  const source = { ...main, id: "b", clipIndex: 1, hasFile: false };
+  assert.equal(manualReplayVariant(main), "main");
+  assert.equal(manualReplayVariant(main, "source"), "source");
+  assert.equal(manualReplayVariant({ ...main, hasSource: false }, "source"), "main");
+  assert.equal(manualReplayVariant({ ...main, hasBurn: true }, "burn"), "burn");
+  for (const preferred of ["main", "source", "burn"]) {
+    assert.equal(manualReplayVariant(source, preferred), "source");
+    assert.equal(manualReplayVariant({ ...source, hasSource: false }, preferred), null);
+    assert.equal(manualReplayVariant({ ...source, sourceDeleted: true }, preferred), null);
+    assert.equal(manualReplayVariant({ ...source, status: "recording" }, preferred), null);
+  }
+  assert.equal(isAutoNextClipReady(source), false);
+  assert.equal(resolveSameGroupNext("a", [main, source], "a").kind, "missing");
+});
+
+test("只有烧录版时允许手动回放，禁止自动跳转、合并和以烧录版为处理输入", async () => {
+  const { manualReplayVariant, replayStopReason, mergeBlockReason, hasOriginalVideo } = await import("../src/features/media/replayChat.ts");
+  const { isAutoNextClipReady } = await import("../src/features/media/sameGroupAutoNext.ts");
+  const burn = { hasFile: false, hasSource: false, hasBurn: true, status: "finished", postState: "done", clipIndex: 1, clipCount: 2 };
+  for (const preferred of ["main", "source", "burn"]) {
+    assert.equal(manualReplayVariant(burn, preferred), "burn");
+    assert.equal(manualReplayVariant({ ...burn, status: "recording" }, preferred), null);
+    assert.equal(manualReplayVariant({ ...burn, hasSource: true, sourceDeleted: true }, preferred), "burn");
+  }
+  assert.equal(manualReplayVariant({ ...burn, hasSource: true }), "source");
+  assert.equal(manualReplayVariant({ ...burn, hasSource: true }, "burn"), "burn");
+  assert.equal(manualReplayVariant({ ...burn, hasFile: true }), "main");
+  assert.equal(hasOriginalVideo(burn), false);
+  assert.equal(hasOriginalVideo({ ...burn, hasSource: true }), true);
+  assert.equal(isAutoNextClipReady(burn), false);
+  assert.equal(replayStopReason(true, false, "burn"), "media.autoNextBurnOnly");
+  assert.equal(mergeBlockReason([{ ...burn, clipIndex: 0, hasFile: true }, burn]), "media.mergeIncomplete");
+});
+
+test("缺段时标号按原片号计算，现存数量独立，合并区分缺记录与缺主文件", async () => {
+  const { replayClipTotal, mergeBlockReason } = await import("../src/features/media/replayChat.ts");
+  const clip = (clipIndex, clipCount = 2) => ({ clipIndex, clipCount, hasFile: true });
+  const retained = [clip(1), clip(2)];
+  assert.equal(replayClipTotal(retained[0], retained), 3);
+  assert.equal(replayClipTotal(retained[1], retained), 3);
+  assert.equal(replayClipTotal(clip(2, 1), []), 3);
+  assert.equal(replayClipTotal(clip(0, 80), [clip(0, 80)]), 80);
+  assert.equal(replayClipTotal(clip(0, 1), []), 1);
+  assert.equal(mergeBlockReason(retained), "media.mergeRecordGap");
+  assert.equal(mergeBlockReason([clip(0), clip(2)]), "media.mergeRecordGap");
+  assert.equal(mergeBlockReason([clip(0), clip(1, 3)]), "media.mergeRecordGap");
+  assert.equal(mergeBlockReason([clip(0)]), "media.mergeRecordGap");
+  assert.equal(mergeBlockReason([clip(0), { ...clip(1), hasFile: false }]), "media.mergeIncomplete");
+  assert.equal(mergeBlockReason([clip(0), clip(1)]), null);
+});
+
+test("源文件离线与确认删除用不同状态，恢复后可重新定位", async () => {
+  const { sourceStatusKey } = await import("../src/features/media/replayChat.ts");
+  assert.equal(sourceStatusKey({ hasSource: false, sourceDeleted: false }), "media.fileMissing");
+  assert.equal(sourceStatusKey({ hasSource: false, sourceDeleted: true }), "media.sourceDeleted");
+  assert.equal(sourceStatusKey({ hasSource: true, sourceDeleted: false }), null);
+});
+
+test("弹幕窗口、向前翻阅和检索使用相同版本，跨段按实际打开后的时长复查", () => {
+  const read = name => readFileSync(new URL("../src/features/media/" + name, import.meta.url), "utf8");
+  const page = read("RoomRecordingsPage.tsx");
+  const list = read("ReplayDanmakuList.tsx");
+  assert.match(page, /mediaDanmaku\(playingItemId, from, to, playingVariant\)/);
+  assert.match(list, /mediaDanmaku\(sessionId, before, to, variant\)/);
+  assert.match(list, /mediaSearchDanmaku\(request, groupId, sessionId, word, offset, REPLAY_PAGE, variant\)/);
+  assert.doesNotMatch(page, /replayTarget\(ms, clip.durationMs\)/);
+  assert.match(page, /replayTarget\(options.jump.positionMs, resolved.durationMs\)/);
+});
+
+test("连播停止时区分当前段缺主文件、下一段仅有原片与普通缺段", async () => {
+  const { replayStopReason } = await import("../src/features/media/replayChat.ts");
+  assert.equal(replayStopReason(false, true), "media.autoNextCurrentMissing");
+  assert.equal(replayStopReason(true, false), "media.autoNextSourceOnly");
+  assert.equal(replayStopReason(true, true), "media.autoNextMissing");
+  assert.equal(replayStopReason(true), "media.autoNextMissing");
+});
+
+test("原片可手动回放不代表可合并，合并和重试都提示补齐主文件", () => {
+  const page = readFileSync(new URL("../src/features/media/RoomRecordingsPage.tsx", import.meta.url), "utf8");
+  const merge = page.slice(page.indexOf("const prepareMerge ="), page.indexOf("const fileFiltersActive ="));
+  assert.match(merge, /const blocked = mergeBlockReason\(ordered\);\s*if \(blocked\) return \{ blocked \};/);
+  assert.equal(merge.match(/notify\.error\(t\(plan\.blocked\), t\("media\.mergeFailed"\)\)/g)?.length, 2);
+});
+
+test("失效记录只对完整、空闲且所有版本均缺失的分组开放", async () => {
+  const { missingRecordingState } = await import("../src/features/media/replayChat.ts");
+  const gone = {
+    status: "finished", postState: "done", burnState: "none", hasFile: false, hasSource: false,
+    hasBurn: false, sourceDeleted: false, thumbnailUrl: "cached.jpg",
+  };
+  assert.equal(missingRecordingState([], 1), null);
+  assert.equal(missingRecordingState([gone], 2), "partial");
+  assert.equal(missingRecordingState([gone, gone], 2), "missing");
+  assert.equal(missingRecordingState([{ ...gone, sourceDeleted: true }], 1), "missing");
+  for (const patch of [
+    { hasFile: true }, { hasSource: true }, { hasBurn: true },
+    { status: "recording" }, { burnState: "running" },
+    ...["recording", "sealed", "posting", "validating", "committing"].map((postState) => ({ postState })),
+  ]) {
+    assert.equal(missingRecordingState([gone, { ...gone, ...patch }], 2), null);
+  }
+});
+
+test("删除、移入回收站和仅移除记录需要单独确认，重开详情不沿用旧确认", () => {
+  const page = readFileSync(new URL("../src/features/media/RoomRecordingsPage.tsx", import.meta.url), "utf8");
+  assert.doesNotMatch(page, /confirmGroupDelete|confirmSourceDelete/);
+  assert.match(page, /!infoOpen \|\| playing\?\.playbackId !== removal.playbackId/);
+  assert.match(page, /removalRef.current !== request[\s\S]+?changeRemoval\(null\)/);
+  assert.match(page, /if \(kind === "permanent"\) await closePlay\(\)/);
+  assert.match(page, /mediaDeleteGroup\(groupId, request.ids, kind\)/);
+  assert.match(page, /missingState \? \([\s\S]+?FileQuestion[\s\S]+?\) : cover \? \(/);
+  assert.match(page, /!missingState \? <span[^>]*>\{formatSize\(group.size\)/);
+  assert.match(page, /missingState === "missing" \? \(\s*<Button[\s\S]+?kind: "forget"/);
+  const ipc = readFileSync(new URL("../src/lib/ipc.ts", import.meta.url), "utf8");
+  assert.match(ipc, /expectedIds, deleteFile: mode === "permanent"/);
+  for (const lang of ["zh-CN", "en-US"]) {
+    const { media } = JSON.parse(readFileSync(new URL(`../src/i18n/${lang}.json`, import.meta.url)));
+    assert.match(media.deleteAllBody, /无法恢复|cannot be undone/);
+    assert.match(media.forgetBody, /不删除任何文件|files on disk untouched/);
+    assert.match(media.deleteSourceTitle, /回收站|trash/);
+    assert.equal(new Set([media.forget, media.confirmDeleteSource, media.confirmDeleteAll]).size, 3);
+  }
+});
+
+test("确认操作只执行一次，不跨房间、回放、弹窗或操作类型", async () => {
+  const { stripTypeScriptTypes } = await import("node:module");
+  const page = readFileSync(new URL("../src/features/media/RoomRecordingsPage.tsx", import.meta.url), "utf8");
+  const start = page.indexOf("const confirmRemoval =");
+  const code = stripTypeScriptTypes(page.slice(start, page.indexOf("const prepareMerge =", start)));
+  async function confirm(kind, override = {}) {
+    const calls = [];
+    const item = { roomId: "room", groupId: "group", id: "second" };
+    const request = { kind, item, playbackId: "current", ids: ["first", "second"] };
+    const removalRef = { current: request };
+    const noop = () => {};
+    const deps = {
+      removalRef, busy: null, playBusy: null, theaterWriteRef: { current: false },
+      changeRemoval: value => { removalRef.current = value; },
+      hostId: "room", infoOpen: true, canDeleteSource: true,
+      playingRef: { current: kind === "forget" ? null : { playbackId: "current" } },
+      deleteSource: clip => calls.push(["source", clip.id]),
+      closePlay: () => calls.push(["close"]),
+      mediaDeleteGroup: (...args) => calls.push(args),
+      setBusy: noop, expandedGroupIdsRef: { current: new Set() }, forgetSummary: noop,
+      setMergeConfirm: noop, notify: { success: noop, error: err => { throw err; } },
+      t: noop, loadFiles: noop, ...override,
+    };
+    const run = new Function(...Object.keys(deps), code + "\nreturn confirmRemoval;")(...Object.values(deps));
+    await Promise.all([run(request), run(request)]);
+    return calls;
+  }
+  assert.deepEqual(await confirm("source"), [["source", "second"]]);
+  assert.deepEqual(await confirm("permanent"), [["close"], ["group", ["first", "second"], "permanent"]]);
+  assert.deepEqual(await confirm("forget"), [["group", ["first", "second"], "forget"]]);
+  for (const kind of ["source", "permanent", "forget"]) {
+    for (const state of [
+      { removalRef: { current: null } }, { hostId: "other" }, { busy: "merge" },
+      { playingRef: { current: { playbackId: "next" } } }, { theaterWriteRef: { current: true } },
+    ]) assert.deepEqual(await confirm(kind, state), []);
+  }
+  assert.deepEqual(await confirm("source", { canDeleteSource: false }), []);
+  assert.deepEqual(await confirm("permanent", { infoOpen: false }), []);
 });

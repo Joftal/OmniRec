@@ -47,6 +47,18 @@ export type AutoNextCurrent<T extends AutoNextClip = AutoNextClip> = {
   item: T;
 };
 
+// 与 local.rs 的 should_persist 保持一致。播放器仍用容器实测时长，
+// 分段元数据只同步回写值，否则连播复查会把毫秒取整差异误判成文件变更。
+export function clipWithPlaybackDuration<T extends { durationMs: number }>(
+  clip: T,
+  variant: AutoNextVariant,
+  measuredMs: number,
+): T {
+  if (variant !== "main" || !(measuredMs > 0)) return clip;
+  if (clip.durationMs > 0 && Math.abs(measuredMs - clip.durationMs) < 500) return clip;
+  return { ...clip, durationMs: measuredMs };
+}
+
 /** 只使用稳定、与播放版本相关的字段判断当前文件版本是否变化。 */
 export function autoNextClipVersion(clip: AutoNextClip): string {
   return JSON.stringify([

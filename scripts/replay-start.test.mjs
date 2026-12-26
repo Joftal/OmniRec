@@ -4,6 +4,7 @@ import {
   computeInitialStartPosition,
   prepareNativeReplayStart,
   prepareReplayStart,
+  replayVariantStart,
   stepPlaybackWatchdog,
 } from "../src/features/watch/hlsRecovery.ts";
 
@@ -14,6 +15,26 @@ const ranges = (...pairs) => ({
 });
 
 beforeEach((t) => t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] }));
+
+test("主文件、源封装和烧录版互切，整段播完后从片头待播，不沿用末尾的时间戳", () => {
+  for (const lastFrame of [5900, 6000, 6036.757]) {
+    const next = replayVariantStart(lastFrame, true, true, 6037, 6037);
+    assert.deepEqual(next, { positionMs: 0, startPaused: true });
+    assert.equal(computeInitialStartPosition(true, next.positionMs / 1000, null), 0);
+  }
+  assert.deepEqual(replayVariantStart(599970, false, true, 600000, 600000), { positionMs: 0, startPaused: true });
+});
+
+test("切版本保持播放意图，普通暂停、近片尾位置和内部窗口结束不回零", () => {
+  for (const paused of [true, false]) {
+    for (const position of [0, 1872.6, 5999.8, 6000]) {
+      assert.deepEqual(replayVariantStart(position, paused, false, 6000, 6000),
+        { positionMs: Math.round(position), startPaused: paused });
+    }
+    assert.deepEqual(replayVariantStart(180000, paused, true, 180000, 360000),
+      { positionMs: 180000, startPaused: paused });
+  }
+});
 
 function nativeFixture(t, startPaused = false) {
   const actions = [];
