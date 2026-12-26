@@ -642,14 +642,14 @@ test("app notices localize credential expiry per platform and route quality even
 test("describeError localizes structured ffmpeg and system error codes cleanly", () => {
   assert.equal(
     describeError({ code: "ffmpeg_missing", message: "ffmpeg not found in PATH" }, { lng: "zh-CN" }),
-    "未找到 ffmpeg，请检查安装或稍后在设置中指定路径。",
+    "未找到 FFmpeg，录制、转封装、观看与烧录都会受影响。请先在系统安装 FFmpeg，或在设置 → 存储中指定路径。",
   );
   assert.equal(
     describeError(
       { code: "ffmpeg_failed", message: "ffmpeg failed: 启动 ffmpeg 失败：program not found" },
       { lng: "zh-CN" },
     ),
-    "未找到 ffmpeg，请检查安装或稍后在设置中指定路径。",
+    "未找到 FFmpeg，录制、转封装、观看与烧录都会受影响。请先在系统安装 FFmpeg，或在设置 → 存储中指定路径。",
   );
   assert.equal(
     describeError({ code: "ffmpeg_failed", message: "ffmpeg failed: exit 1" }, { lng: "zh-CN" }),
@@ -657,7 +657,7 @@ test("describeError localizes structured ffmpeg and system error codes cleanly",
   );
   assert.equal(
     describeError({ code: "ffmpeg_missing", message: "ffmpeg not found in PATH" }, { lng: "en-US" }),
-    "ffmpeg was not found. Install it or set its path in Settings later.",
+    "FFmpeg was not found; recording, remuxing, watching, and burn-in are affected. Install FFmpeg on your system, or set its path in Settings → Storage.",
   );
   assert.equal(
     describeError({ code: "io", message: "io error: denied" }, { lng: "zh-CN" }),
@@ -1939,7 +1939,7 @@ test("F-66 RoomRecordingsPage rounds shortfall, keeps blockedDetail and gates de
   assert.match(media, /const base = t\(key\);/);
   assert.match(
     media,
-    /preflight\.blockedDetail\s*\?\s*t\("burn\.withDetail", \{ message: base, detail: preflight\.blockedDetail \}\)/,
+    /preflight\.blockedDetail\s*\?\s*t\("burn\.withDetail", \{ message: base, detail: sanitizeDisplayText\(preflight\.blockedDetail\) \}\)/,
   );
   assert.doesNotMatch(media, /disabled=\{busy === playing\.item\.id\}/);
   assert.match(media, /disabled=\{busy !== null\}\s*onClick=\{\(\) => \{\s*if \(!confirmGroupDelete\) \{/);

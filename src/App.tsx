@@ -1,7 +1,7 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 import { useTranslation } from "react-i18next";
 import { motion, useReducedMotion } from "motion/react";
-import { Button, IconButton, cx } from "./components/ui/Controls";
+import { Button, IconButton, StatusBadge, cx } from "./components/ui/Controls";
 import WindowControls from "./components/WindowControls";
 import { ToastStack } from "./components/arc/toast-stack/toast-stack";
 import { UndoToast } from "./components/arc/undo-toast/undo-toast";
@@ -1011,7 +1011,7 @@ export default function App() {
 
         <div className="ml-auto flex items-center gap-1">
           {!isTauri() && (
-            <span className="rounded-full bg-warn/12 px-2 py-1 text-meta text-warn">preview</span>
+            <StatusBadge size="sm" tone="warn">preview</StatusBadge>
           )}
           <Button
             size="sm"

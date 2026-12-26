@@ -1,4 +1,5 @@
 import { pollWhileVisible } from "../../lib/windowPolling";
+import { sanitizeDisplayText } from "../../lib/describeError";
 import { onWindowVisibility } from "../../lib/ipc";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { AnimatePresence, LayoutGroup, motion, useReducedMotion } from "motion/react";
@@ -1091,7 +1092,7 @@ export default function SettingsView({
                 <div className="flex items-center gap-2 px-0.5">
                   <PageIcon page={one.key} size={11} className="h-5 w-5 rounded-badge" />
                   <h2 className="text-body font-semibold text-ink">{t(one.titleKey)}</h2>
-                  <span className="rounded-full bg-raised px-1.5 py-0.5 font-mono text-micro tabular-nums text-faint">
+                  <span className="font-mono text-meta tabular-nums text-muted">
                     {hits.length}
                   </span>
                 </div>
@@ -1113,7 +1114,7 @@ export default function SettingsView({
                           <span className="mt-0.5 block truncate text-caption text-faint">{t(entry.descKey)}</span>
                         ) : null}
                       </span>
-                      <span className="shrink-0 rounded-full border border-line px-2 py-0.5 text-meta text-faint">
+                      <span className="shrink-0 text-meta text-muted">
                         {t(one.labelKey)}
                       </span>
                       <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden className="shrink-0 text-faint transition-transform group-hover:translate-x-0.5">
@@ -1728,7 +1729,11 @@ export default function SettingsView({
               <p>{t("settings.burnFixedHint")}</p>
               {ffmpeg?.ass ? <p className="text-muted">{t("settings.ffmpegAssReady")}</p> : null}
             </StatusStrip>
-            {ffmpeg && !ffmpeg.ass ? (
+            {ffmpeg && !ffmpeg.path ? (
+              <InlineAlert tone="error" className="mx-5 my-2.5">
+                {t("settings.ffmpegMissing")}
+              </InlineAlert>
+            ) : ffmpeg && !ffmpeg.ass ? (
               <InlineAlert tone="warning" className="mx-5 my-2.5">
                 {t("settings.ffmpegAssMissing")}
               </InlineAlert>
@@ -1863,7 +1868,7 @@ export default function SettingsView({
                 </StatusStrip>
               ) : (
                 <InlineAlert tone="error" className="mx-5 my-2.5">
-                  {preview.error}
+                  {sanitizeDisplayText(preview.error ?? "")}
                 </InlineAlert>
               )
             ) : null}
@@ -1942,10 +1947,10 @@ export default function SettingsView({
                   <InlineAlert tone="error" className="mx-5 my-2.5">
                     {logStatus.dropped > 0 ? <p>{t("settings.logDropped", { n: logStatus.dropped })}</p> : null}
                     {logStatus.fallback ? (
-                      <p className="break-all">{t("settings.logFallback", { detail: logStatus.fallback })}</p>
+                      <p className="break-words wrap-anywhere">{t("settings.logFallback", { detail: sanitizeDisplayText(logStatus.fallback) })}</p>
                     ) : null}
                     {logStatus.lastError ? (
-                      <p className="break-all">{t("settings.logError", { detail: logStatus.lastError })}</p>
+                      <p className="break-words wrap-anywhere">{t("settings.logError", { detail: sanitizeDisplayText(logStatus.lastError) })}</p>
                     ) : null}
                   </InlineAlert>
                 ) : null}

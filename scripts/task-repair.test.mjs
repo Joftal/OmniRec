@@ -340,14 +340,14 @@ test("291 task detail and event search render localized, wrapped messages", () =
   assert.match(tasksSource, /message=\{event\.message\}/);
   assert.match(tasksSource, /message=\{task\.message \|\| task\.detail\}/);
   assert.match(tasksSource, /formatTaskMessage\(\s*hit\.message/);
-  assert.match(tasksSource, /title=\{message\?\.text \?\? undefined\}/);
-  assert.match(tasksSource, /\{message\s*\n\s*\? message\.lines\.map/);
+  assert.match(tasksSource, /title=\{hitTitle\}/);
+  assert.match(tasksSource, /failure \? \([\s\S]*?message \? \(\s*message\.lines\.map/);
   assert.doesNotMatch(tasksSource, /mt-0\.5 truncate text-caption text-ink-soft/);
   assert.doesNotMatch(tasksSource, /mt-0\.5 break-all text-meta leading-4 text-muted">\{event\.message\}/);
   assert.doesNotMatch(tasksSource, /truncate">\{task\.message \|\| task\.detail/);
 
-  // 搜索结果的阶段/状态仍走同一套映射，新阶段不会显示为“未知阶段”。
-  assert.match(tasksSource, /stageLabel\(t, hit\.stage\)\}\s*·\s*\{stateLabel\(t, hit\.state\)\}/);
+  // 搜索结果的阶段/状态仍走同一套映射，重复时去重不显示“失败 · 失败”。
+  assert.match(tasksSource, /stageText === stateText \? stateText : `\$\{stageText\} · \$\{stateText\}`/);
 });
 
 test("304 five new retained and unverified sentences localize with exact parity and singular/plural", () => {

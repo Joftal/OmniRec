@@ -59,7 +59,7 @@ export default function TaskActionConfirmDialog({
             {request.lines.length > 0 ? (
               <div className="tasks-confirm-lines">
                 {request.lines.map((line, index) => (
-                  <p key={index}>{line}</p>
+                  <p key={index} className="whitespace-pre-line break-words wrap-anywhere">{line}</p>
                 ))}
               </div>
             ) : null}

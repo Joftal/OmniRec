@@ -2209,15 +2209,19 @@ mod tests {
                 .await
             }
         });
+        // shell 重定向先创建文件，稍后才写入 PID。等整行写完再发退出信号。
+        let mut started_pid = None;
         for _ in 0..100 {
-            if marker.is_file() {
+            started_pid = std::fs::read_to_string(&marker)
+                .ok()
+                .filter(|line| line.ends_with('\n'));
+            if started_pid.is_some() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        assert!(marker.is_file(), "假 ffmpeg 没有启动");
-        let pid: i32 = std::fs::read_to_string(&marker)
-            .unwrap()
+        let pid: i32 = started_pid
+            .expect("假 ffmpeg 未写入完整 PID")
             .trim()
             .parse()
             .unwrap();

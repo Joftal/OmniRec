@@ -8,6 +8,7 @@ import {
   type MediaSpecInput,
 } from "../recording/mediaSpecCore.ts";
 import { reportIdForRun, safeLineName } from "../recording/recordingReport.ts";
+import { stagesWithExports } from "./stageTimeline.ts";
 
 export type MergeRunKind = "output" | "task";
 
@@ -830,7 +831,7 @@ export function formatRunDiagnostics(
   if (reportText.length > 0) {
     lines.push(`report: ${reportText.join(" | ")}`);
   }
-  lines.push(`stages: ${run.stages.map((stage) => stage.key + "=" + stage.state).join(", ")}`);
+  lines.push(`stages: ${stagesWithExports(run).map((stage) => stage.key + "=" + stage.state).join(", ")}`);
   lines.push(
     `tasks: ${run.tasks.map((task) => task.id + "=" + task.state + (task.stage ? "/" + task.stage : "")).join(", ")}`,
   );

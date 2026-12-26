@@ -5,6 +5,7 @@ import CrfInput from "../../components/ui/CrfInput";
 import InlineAlert from "../../components/ui/InlineAlert";
 import { SelectMenu } from "../../components/ui/SelectMenu";
 import { Dialog, DialogContent } from "../../components/arc/dialog/dialog";
+import { sanitizeDisplayText } from "../../lib/describeError";
 import { describeError, sessionBurnPreflight, type BurnOptions, type BurnPreflight, type MediaItem, type Settings } from "../../lib/ipc";
 import {
   BURN_AUDIO_OPTIONS,
@@ -268,7 +269,7 @@ export default function BurnDialog({
                 {(() => {
                   const base = blockedKey ? t(blockedKey) : t("burn.blockUnknown", { code: blocked });
                   return preflight?.blockedDetail
-                    ? t("burn.withDetail", { message: base, detail: preflight.blockedDetail })
+                    ? t("burn.withDetail", { message: base, detail: sanitizeDisplayText(preflight.blockedDetail) })
                     : base;
                 })()}
               </InlineAlert>

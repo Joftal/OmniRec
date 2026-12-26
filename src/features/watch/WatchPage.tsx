@@ -16,6 +16,8 @@ import { ScrollArea } from "../../components/arc/scroll-area/scroll-area";
 import { SearchField } from "../../components/arc/search-field/search-field";
 import { PageShell } from "../../components/ui/PageShell";
 import { DropdownMenu, type DropdownItem } from "../../components/arc/dropdown-menu/dropdown-menu";
+import { formatPlaybackError, formatViewFailure } from "./playbackErrorText";
+import { sanitizeDisplayText } from "../../lib/describeError";
 import { useNotify } from "../../lib/notify";
 import AddRoomDialog from "../monitor/AddRoomDialog";
 import DanmakuCanvas from "./DanmakuCanvas";
@@ -2026,10 +2028,21 @@ function SlotCell({
     session.errorCode && session.errorCode.startsWith("proxy_")
       ? t("proxy.codes." + session.errorCode, { defaultValue: session.error ?? session.errorCode })
       : null;
-  const errorDetail = fatal ?? proxyErrorLabel ?? session.error;
+  const fatalDisplay = fatal ? formatPlaybackError(fatal, "live", (key) => t(key), i18n.resolvedLanguage ?? i18n.language) : null;
+  const failure = fatalDisplay ?? (proxyErrorLabel
+    ? { summary: sanitizeDisplayText(proxyErrorLabel), hint: t("watch.playbackError.liveHintNetwork") }
+    : formatViewFailure(session.errorCode, session.error, textRuntime.t));
+  const errorDetail = failure?.summary;
+  const errorDetailTitle = fatalDisplay?.diagnostic
+    ? `${fatalDisplay.summary} (${fatalDisplay.diagnostic})`
+    : errorDetail ?? undefined;
   const terminalRepair =
     session.status === "error" &&
     (session.errorCode === "proxy_config" || session.errorCode === "proxy_restricted" || repairWaiting);
+  const errorHintText =
+    terminalRepair && !fatal
+      ? t("watch.status.repairHint")
+      : failure?.hint ?? (errorDetail ? null : t("watch.status.errorHint"));
   const fallbackQualityItems: DropdownItem[] = [
     ...qualityOptions.map((option) => ({
       key: "fallback-qn:" + option.value,
@@ -2219,10 +2232,15 @@ function SlotCell({
                   {terminalRepair && !fatal ? t("watch.status.repairRequired") : t("watch.status.error")}
                 </span>
                 {errorDetail ? (
-                  <span className="max-w-full break-all text-meta text-white/40">{errorDetail}</span>
+                  <span
+                    className="line-clamp-3 max-w-full break-words wrap-anywhere text-meta text-white/40"
+                    title={errorDetailTitle}
+                  >
+                    {errorDetail}
+                  </span>
                 ) : null}
-                {terminalRepair && !fatal ? (
-                  <span className="max-w-full text-caption text-white/55">{t("watch.status.repairHint")}</span>
+                {errorHintText ? (
+                  <span className="max-w-full text-caption text-white/55">{errorHintText}</span>
                 ) : null}
                 <Button
                   size="sm"
@@ -2243,7 +2261,12 @@ function SlotCell({
               <>
                 <span className="text-body text-warn">{t("watch.status.waitingRepair")}</span>
                 {errorDetail ? (
-                  <span className="max-w-full break-all text-meta text-white/40">{errorDetail}</span>
+                  <span
+                    className="line-clamp-3 max-w-full break-words wrap-anywhere text-meta text-white/40"
+                    title={errorDetail}
+                  >
+                    {errorDetail}
+                  </span>
                 ) : null}
                 <span className="max-w-full text-caption text-white/55">{t("watch.status.repairHint")}</span>
                 <Button size="sm" variant="secondary" onClick={triggerRetry}>
@@ -2268,7 +2291,12 @@ function SlotCell({
                   </span>
                 ) : null}
                 {errorDetail ? (
-                  <span className="max-w-full break-all text-meta text-white/35">{errorDetail}</span>
+                  <span
+                    className="line-clamp-3 max-w-full break-words wrap-anywhere text-meta text-white/35"
+                    title={errorDetail}
+                  >
+                    {errorDetail}
+                  </span>
                 ) : null}
               </>
             )}
@@ -2278,10 +2306,10 @@ function SlotCell({
           <div
             role="status"
             title={t(danmakuFaultKey)}
-            className="pointer-events-none absolute bottom-2 left-2 z-10 flex max-w-[calc(100%-16px)] items-center gap-1.5 rounded-badge bg-black/65 px-2 py-1 text-meta text-white/85 backdrop-blur-[2px]"
+            className="pointer-events-auto absolute bottom-2 left-2 z-10 flex w-fit max-w-[calc(100%-16px)] items-start gap-1.5 text-meta leading-4 text-white [text-shadow:0_0_2px_black,0_1px_2px_rgb(0_0_0_/_90%)]"
           >
-            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn" />
-            <span className="truncate">{t(danmakuFaultKey)}</span>
+            <span className="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-warn" aria-hidden="true" />
+            <span className="line-clamp-2 min-w-0 break-words wrap-anywhere">{t(danmakuFaultKey)}</span>
           </div>
         ) : null}
       </div>

@@ -5,10 +5,10 @@
  */
 export type StageView = {
 /**
- * record | finalize | post | commit，或 merging / exporting
+ * record | finalize | post | burn | commit，或 merging / exporting
  */
 key: string,
 /**
- * pending | active | done | failed | cancelled | skipped
+ * pending | active | queued | running | done | partial | failed | interrupted | cancelled | skipped
  */
 state: string, detail: string | null, percent: number | null, };

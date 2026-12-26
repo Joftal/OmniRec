@@ -547,7 +547,8 @@ test("event export skips cancelled or stale saves, reports real outcomes and rel
 });
 
 test("detail header clamps long live title and status detail while keeping full values usable", () => {
-  assert.equal((drawer.match(/\bline-clamp-2\b/g) ?? []).length, 2);
+  assert.equal((drawer.match(/\bline-clamp-2\b/g) ?? []).length, 8);
+  assert.equal((drawer.match(/title=\{[a-zA-Z]+\.diagnostic\}/g) ?? []).length, 6);
   for (const fullValue of ["title={run.room.title}", "title={status.detail}", "title={hostLabel}"]) {
     assert.ok(drawer.includes(fullValue), `header keeps full accessible value ${fullValue}`);
   }
@@ -1283,11 +1284,11 @@ test("retry eligibility honors per-session postRetryEligible, active gates, merg
 test("drawer exposes per-task retry for multiple failures, keeps single footer path and scopes busy/focus props", () => {
   assert.match(drawer, /const retryableTasks = retryableFailedTasks\(run\);/);
   assert.match(drawer, /const showRetrySection = retryableTasks\.length > 1 \|\| failedTaskCount > 1;/);
-  assert.match(drawer, /showRetrySection && retryableTasks\.length > 0/);
+  assert.match(drawer, /showRetrySection && \(retryableTasks\.length > 0 \|\| nonRetryableFailedTasks\.length > 0\)/);
   assert.match(drawer, /retryableTasks\.map\(\(task\) =>/);
   assert.match(drawer, /aria-label=\{actionTitle\}/);
   assert.match(drawer, /const actionTitle = \[actionLabel, kindLabel, clip\]/);
-  assert.match(drawer, /t\("tasks\.detailRetryHeading"\)/);
+  assert.match(drawer, /retryableTasks\.length > 0 && nonRetryableFailedTasks\.length === 0\s*\? t\("tasks\.detailRetryHeading"\)\s*: t\("taskDetail\.failureSummaryHeading"\)/);
   assert.match(drawer, /const taskRetryable = retryableTaskAllowed\(run, task\);/);
   assert.match(drawer, /const retryFooterLabel = \(task: TaskView\) => \{/);
   assert.match(drawer, /!showRetrySection && tab !== "diagnostics" && retryableTasks\.length === 1 && retryFinalizeTask/);

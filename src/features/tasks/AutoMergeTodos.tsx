@@ -422,7 +422,10 @@ export default function AutoMergeTodos({
         >
           {current ? (
             <div className="space-y-3">
-              <div className="min-w-0 truncate text-caption font-medium text-ink" title={current.title}>
+              <div
+                className="min-w-0 truncate text-caption font-medium text-ink"
+                title={current.title?.trim() || t("tasks.autoMergeUntitled")}
+              >
                 {current.title?.trim() || t("tasks.autoMergeUntitled")}
               </div>
 

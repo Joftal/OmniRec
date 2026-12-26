@@ -51,6 +51,7 @@ import {
   sortRuns,
   tabCounts,
   type HistoryResult,
+  type IncidentDetailContext,
   type ListFilters,
   type SortMap,
   type TaskTab,
@@ -180,7 +181,7 @@ export type TaskListProps = {
   refreshAutoMerge: () => void;
   isBusy: (key: string) => boolean;
   incidentTitle: (incident: Incident, run: RunView | undefined, room?: RunRoom | null) => string;
-  incidentDetail: (incident: Incident) => string | null;
+  incidentDetail: (incident: Incident, context?: IncidentDetailContext) => string | null;
   historyLimit: number;
   historyMax: number;
   historyRowHeight: number;
@@ -262,6 +263,7 @@ export default function TaskList({
             incidentDetail,
             translate,
             platformLabel,
+            accountPlatforms,
           })
         : EMPTY_INCIDENT_DISPLAYS,
     [
@@ -273,6 +275,7 @@ export default function TaskList({
       incidentDetail,
       translate,
       platformLabel,
+      accountPlatforms,
     ],
   );
   const counts = useMemo(

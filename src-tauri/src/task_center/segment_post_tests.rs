@@ -132,6 +132,113 @@ fn stage<'a>(run: &'a RunView, key: &str) -> &'a StageView {
 }
 
 #[test]
+fn interrupted_retry_reports_terminal_stages_and_keeps_the_exact_retry_target() {
+    for (original, registered) in [
+        ("cancelled", true),
+        ("cancelled", false),
+        ("failed", false),
+        ("failed", true),
+    ] {
+        let f = Fixture::cancelled_tail();
+        let at = f.finished + 2;
+        f.db.exec_batch_for_test(&format!(
+            "UPDATE record_session SET post_state='{original}' WHERE id='tail';
+             UPDATE task_history SET state='{original}' WHERE session_id='tail';
+             INSERT INTO task_history(id,kind,title,state,stage,session_id,room_id,started_at,detail)
+             VALUES('manual:tail:retry:x','remux','tail.flv','running','converting','tail','r',{at},'convert')"
+        )).unwrap();
+        if !registered {
+            // 无 media_file 行会在 Db::open 自动补登记。保留明确标为缺失的记录。
+            f.db.exec_batch_for_test("UPDATE media_file SET state='missing' WHERE session_id='a'")
+                .unwrap();
+        }
+        let f = f.reopen();
+        assert_eq!(f.db.mark_tasks_interrupted().unwrap(), 1);
+        let center = f.snapshot(10);
+        let run = &center.history[0];
+        assert_eq!(run.state, "interrupted");
+        assert_eq!(stage(run, "post").state, "interrupted");
+        assert_eq!(stage(run, "post").detail.as_deref(), Some("convert"));
+        let commit = stage(run, "commit");
+        assert_eq!(
+            commit.state,
+            if registered { "done" } else { "interrupted" }
+        );
+        assert_eq!(commit.detail.is_some(), registered);
+        assert_eq!(center.incidents[0].action, "retry_post");
+        let interrupted = run.tasks.iter().find(|t| t.state == "interrupted").unwrap();
+        assert_eq!(interrupted.clip_index, Some(2));
+        assert_eq!(interrupted.post_retry_eligible, Some(true));
+        PostRetryTarget {
+            run_id: run.id.clone(),
+            task_id: interrupted.id.clone(),
+            task_kind: "remux".into(),
+            clip_index: Some(2),
+            clip_count: 2,
+        }
+        .verify(&f.db, &f.session("tail"))
+        .unwrap();
+
+        // 重试中断不能遮住别的片段尚未处理的失败，即使该片的任务历史已经缺失。
+        f.db.exec_batch_for_test(
+            "UPDATE record_session SET post_state='failed' WHERE id='a';
+             DELETE FROM task_history WHERE id='auto:a:0'",
+        )
+        .unwrap();
+        let mixed = f.snapshot(10);
+        let run = &mixed.history[0];
+        assert_eq!(stage(run, "post").state, "failed");
+        assert_ne!(stage(run, "commit").state, "done");
+        assert!(run
+            .tasks
+            .iter()
+            .any(|t| t.state == "failed" && t.clip_index == Some(1)));
+        assert!(run
+            .tasks
+            .iter()
+            .any(|t| t.state == "interrupted" && t.clip_index == Some(2)));
+    }
+}
+
+#[test]
+fn empty_clip_does_not_leave_completed_siblings_waiting_for_registration() {
+    let f = Fixture::new();
+    f.clip("a", "a", 0, 0, "failed");
+    f.db.exec_batch_for_test(
+        "UPDATE record_session SET status='failed', reason='empty', file_size=0,
+         file_path=NULL, source_path=NULL, post_state='skipped' WHERE id='a'",
+    )
+    .unwrap();
+    let single = f.snapshot(10);
+    let run = &single.history[0];
+    assert_eq!(stage(run, "commit").state, "skipped");
+    assert_eq!(stage(run, "commit").detail, None);
+    assert_eq!(stage(run, "post").state, "failed");
+    f.db.exec_batch_for_test("DELETE FROM task_history WHERE id='auto:a:0'")
+        .unwrap();
+    let no_post = f.snapshot(10);
+    assert_eq!(stage(&no_post.history[0], "post").state, "skipped");
+    assert_eq!(stage(&no_post.history[0], "commit").state, "skipped");
+
+    f.clip("a", "tail", 0, 1, "failed");
+    f.db.bind_split_post_task("a", 1, "tail").unwrap();
+    // Fixture::clip 写入文件的内容就是 id，登记大小须与真实文件一致。
+    f.db.exec_batch_for_test("UPDATE record_session SET file_size=length(id) WHERE id='tail'")
+        .unwrap();
+    let f = f.reopen();
+    assert_eq!(stage(&f.snapshot(10).history[0], "commit").state, "pending");
+    f.retry("tail", "done");
+    let recovered = f.snapshot(10);
+    assert_eq!(stage(&recovered.history[0], "commit").state, "partial");
+    f.db.exec_batch_for_test("UPDATE media_file SET state='missing' WHERE session_id='tail'")
+        .unwrap();
+    let missing = f.snapshot(10);
+    let commit = stage(&missing.history[0], "commit");
+    assert!(!matches!(commit.state.as_str(), "done" | "partial"));
+    assert_eq!(commit.detail, None);
+}
+
+#[test]
 fn cancelled_post_keeps_registered_main_file_and_media_retry_after_restart() {
     let f = Fixture::cancelled_tail().reopen();
     let center = f.snapshot(10);

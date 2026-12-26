@@ -19,6 +19,7 @@ import { displayRunEnd, resolveRunMediaSpec } from "./mergePresentation";
 import type { MediaSpecInput } from "../recording/mediaSpecCore";
 import {
   fallbackPlatformLabel,
+  incidentDetailParts,
   incidentDisplayHeading,
   incidentRoomMatches,
   incidentRoomMetaText,
@@ -27,7 +28,9 @@ import {
   pendingKindOfIncident,
   runResult,
   validQueuedAt,
+  type IncidentDetailContext,
 } from "./taskListLogic";
+import { formatTaskFailureDisplay } from "./taskEventText";
 import { clipRegistrationPending, currentAutoPost, retryActionLabelKey, retryableTaskAllowed } from "./taskDetail";
 import { recordingQualityState, recordingWaiting, runStatus, stateLabel } from "./runStatus";
 import type { TaskListFocusSource } from "./taskFocus.ts";
@@ -287,11 +290,11 @@ export function ActiveRunRow({
       <div role="cell" className="tasks-cell tasks-cell-spec">
         <TaskSpec spec={runSpec} compact />
         {tags.length > 0 ? (
-          <span className="tasks-tag-row">
+          <span className="flex min-w-0 flex-wrap gap-x-2 gap-y-0.5">
             {tags.map((tag) => (
-              <span key={tag.label} className="tasks-mini-tag" data-tone={tag.tone} title={tag.label}>
+              <Chip key={tag.label} size="sm" tone={tag.tone} title={tag.label} className="max-w-full wrap-anywhere">
                 {tag.label}
-              </span>
+              </Chip>
             ))}
           </span>
         ) : null}
@@ -540,7 +543,8 @@ export function HistoryRunRow({
   onRetryTask: (task: TaskView, trigger: HTMLElement) => void;
   onOpenRoomFiles?: () => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const language = i18n.resolvedLanguage ?? i18n.language;
   const roomName = hostNameOf(t, run);
   const result = historyResultCopy(t, run);
   const runSpec = resolveRunMediaSpec(run, null);
@@ -553,6 +557,34 @@ export function HistoryRunRow({
   const retryLabel = retryTask
     ? [t(retryActionLabelKey(retryTask)), retryClip].filter(Boolean).join(" · ")
     : null;
+  const resultKey = runResult(run);
+  const latestIssueTask =
+    resultKey === "failed" || resultKey === "partial" || resultKey === "interrupted"
+      ? run.tasks
+          .filter((item) => item.state === "failed" || item.state === "interrupted")
+          .sort((a, b) => (b.finishedAt ?? b.startedAt) - (a.finishedAt ?? a.startedAt))
+          .at(0)
+      : undefined;
+  const isRetryForLatest = Boolean(retryTask && latestIssueTask && retryTask.id === latestIssueTask.id);
+  const resultTitle = latestIssueTask
+    ? `${result.label} · ${formatTaskFailureDisplay(
+        latestIssueTask.message
+          ? localizedTaskText(t, language, latestIssueTask.message) ?? latestIssueTask.message
+          : null,
+        {
+          action: isRetryForLatest && retryTask
+            ? `retry_${retryTask.kind === "burn" ? "burn" : retryTask.kind === "finalize" ? "finalize" : "post"}`
+            : "open_task",
+          retryAllowed: isRetryForLatest,
+          hasRun: true,
+          taskKind: latestIssueTask.kind,
+          postMode: latestIssueTask.detail,
+          surface: "history",
+        },
+        (key, params) => (params ? t(key, params) : t(key)),
+        language,
+      ).fullText}`
+    : result.label;
   const sizeSub = clipSummary(t, run);
   const start = formatClock(run.startedAt);
   const endAt = displayRunEnd(run);
@@ -605,7 +637,7 @@ export function HistoryRunRow({
         </span>
       </div>
       <div role="cell" className="tasks-cell">
-        <span className={cx("tasks-line-main", result.tone)} title={result.label}>{result.label}</span>
+        <span className={cx("tasks-line-main", result.tone)} title={resultTitle}>{result.label}</span>
       </div>
       <div role="cell" className="tasks-cell tasks-cell-spec">
         <TaskSpec spec={runSpec} compact />
@@ -695,13 +727,14 @@ export function PendingIncidentRow({
   /** 账号入口只接受 center.platforms 中的真实平台。 */
   accountAllowed: boolean;
   incidentTitle: (incident: Incident, run: RunView | undefined, room?: RunRoom | null) => string;
-  incidentDetail: (incident: Incident) => string | null;
+  incidentDetail: (incident: Incident, context?: IncidentDetailContext) => string | null;
   onRetryTask: (task: TaskView, run?: RunView, source?: TaskListFocusSource) => void;
   onOpenSettings: (page: "account" | "storage" | "system", platform?: string) => void;
   onOpenRun: (runId: string, source?: TaskListFocusSource) => void;
   onOpenRoom: (roomId: string) => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const language = i18n.resolvedLanguage ?? i18n.language;
   const task = incident.taskId ? run?.tasks.find((item) => item.id === incident.taskId) : undefined;
   const room =
     matchedRoom && incidentRoomMatches(incident, matchedRoom)
@@ -710,7 +743,6 @@ export function PendingIncidentRow({
         ? run.room
         : null;
   const incidentHeading = incidentTitle(incident, run, room);
-  const localizedDetail = incidentDetail(incident);
   const type = incidentTypeCopy(t, incident, task);
   const platform = incident.platform ?? room?.platform ?? run?.room?.platform ?? null;
   const kind = pendingKindOfIncident(incident);
@@ -732,6 +764,26 @@ export function PendingIncidentRow({
       : null;
   const retryAllowed =
     !!retryableAction && !!run && retryableTaskAllowed(run, retryableAction.task);
+  const detailContext: IncidentDetailContext = {
+    action: incident.action,
+    retryAllowed,
+    accountAllowed,
+    hasRun: Boolean(run),
+    taskKind: task?.kind ?? null,
+    postMode: task?.detail ?? null,
+    platform,
+    roomId: incident.roomId,
+    surface: "pending",
+  };
+  const detailParts = incidentDetailParts(
+    incident,
+    translate,
+    (detail) => localizedTaskText(t, language, detail),
+    detailContext,
+    language,
+  );
+  const localizedDetail = detailParts?.fullText ?? incidentDetail(incident, detailContext);
+  const showDetailStack = Boolean(detailParts?.summary && detailParts?.actionHint);
   const retryBusy = retryableAction
     ? busy(`retry:${retryableAction.task.id}`) ||
       (!!retryableAction.task.sessionId &&
@@ -823,16 +875,21 @@ export function PendingIncidentRow({
         </span>
       </div>
       <div role="cell" className="tasks-cell">
-        <span className="min-w-0 max-w-full" title={type.label}>
-          <Chip size="sm" tone={type.tone} className="max-w-full w-fit whitespace-normal wrap-anywhere leading-4">
-            {type.label}
-          </Chip>
-        </span>
+        <Chip tone={type.tone} title={type.label} className="w-fit max-w-full whitespace-normal wrap-anywhere">
+          {type.label}
+        </Chip>
       </div>
       <div role="cell" className="tasks-cell">
-        <span className="tasks-line-main tasks-detail-clamp" title={localizedDetail ?? undefined}>
-          {localizedDetail ?? "—"}
-        </span>
+        {showDetailStack && detailParts ? (
+          <div className="tasks-detail-stack" title={detailParts.fullText}>
+            <span className="tasks-line-main tasks-detail-line">{detailParts.summary}</span>
+            <span className="tasks-line-sub tasks-detail-hint">{detailParts.actionHint}</span>
+          </div>
+        ) : (
+          <span className="tasks-line-main tasks-detail-clamp" title={localizedDetail ?? undefined}>
+            {localizedDetail ?? "—"}
+          </span>
+        )}
       </div>
       <div role="cell" className="tasks-cell tasks-cell-time">
         <span

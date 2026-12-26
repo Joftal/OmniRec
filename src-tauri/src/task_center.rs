@@ -578,7 +578,7 @@ pub fn build(
             draft.attention_only = true;
         }
         let representative = group_representative(&members).unwrap_or_else(|| session.clone());
-        draft.registered_cancel_group = page.registered_cancel_groups.contains(&group_key);
+        draft.registered_stopped_group = page.registered_stopped_groups.contains(&group_key);
         draft.load_group(
             db,
             &mut room_cache,
@@ -911,8 +911,8 @@ struct RunDraft {
     attention_only: bool,
     /// 本轮快照中已登记待发布后处理输出的 session；来自一次批量查询，不按片段查库。
     pending_post_outputs: HashSet<String>,
-    /// 本页同一数据库快照已核验全组取消后保留的主文件。
-    registered_cancel_group: bool,
+    /// 本页同一数据库快照已核验全组非空片段保留的主文件。
+    registered_stopped_group: bool,
     started_at: i64,
     ended_at: Option<i64>,
 }
@@ -1030,7 +1030,7 @@ impl RunDraft {
             retry_blocked: false,
             attention_only: false,
             pending_post_outputs: HashSet::new(),
-            registered_cancel_group: false,
+            registered_stopped_group: false,
             started_at: 0,
             ended_at: None,
         }
@@ -1411,11 +1411,6 @@ fn finish_run(mut draft: RunDraft, now: i64) -> RunView {
     });
 
     // 仅在缺少对应片段的真实历史时才补终态，避免用停录时间替换实际失败时间。
-    let post_failed = group_members.iter().any(|session| {
-        session.post_state == "failed"
-            && session.reason.as_deref() != Some("empty")
-            && session.file_size > 0
-    });
     let mut synthetic_tasks = Vec::new();
     let recorded_results: HashSet<_> = draft
         .tasks
@@ -1530,7 +1525,7 @@ fn finish_run(mut draft: RunDraft, now: i64) -> RunView {
             && matches!(task.state.as_str(), "failed" | "interrupted");
         if stale_failure {
             // 忽略旧收尾失败不等于本次取消之后有成功收尾的证据。
-            draft.registered_cancel_group = false;
+            draft.registered_stopped_group = false;
             draft.finalize_tasks.clear();
             draft.finalizing = false;
             draft.finalize_finished = true;
@@ -1759,9 +1754,8 @@ fn finish_run(mut draft: RunDraft, now: i64) -> RunView {
         .any(|task| task.state == "done" && !superseded_done.contains(&task.id));
     let has_cancelled = draft.tasks.iter().any(|task| task.state == "cancelled");
     let has_interrupted = draft.tasks.iter().any(|task| task.state == "interrupted");
-    // 不能只看任务状态：任务历史可能缺失，而 session 已经把后处理失败写回。
-    // 只要有一段后处理失败，整条 Run 就不能落到 done。
-    let failed = has_failed || session_failed || draft.finalize_failed || post_failed;
+    // 缺失的后处理终态已按片补齐。重试中断时，不能再用该片上次的失败覆盖中断。
+    let failed = has_failed || session_failed || draft.finalize_failed;
 
     // 录制、收尾、后处理是三种不同的活动态：任务页要能一眼看出「在录」还是「在转」。
     // 收尾任务会一直挂到本场所有片段的后处理结束，所以「收尾中 + 有 post 排队」时必须先报排队，
@@ -2268,23 +2262,46 @@ fn build_stages(
         .iter()
         .filter(|task| task.kind == "burn")
         .collect();
-    let member_post_failed = members.iter().any(|session| {
-        session.post_state == "failed"
-            && session.reason.as_deref() != Some("empty")
-            && session.file_size > 0
-    });
     let member_post_done =
         !members.is_empty() && members.iter().all(|session| session.post_state == "done");
     let all_source =
         !members.is_empty() && members.iter().all(|session| session.post_mode == "source");
+    // 空片段没有可交付的文件。只有其余片段已经处理完，才能结束整组的入库等待。
+    let empty: HashSet<_> = members
+        .iter()
+        .filter(|s| {
+            s.status == "failed" && s.reason.as_deref() == Some("empty") && s.file_size == 0
+        })
+        .map(|s| s.id.as_str())
+        .collect();
+    let empty_terminal = !empty.is_empty()
+        && all_ended
+        && !draft.finalizing
+        && !draft.finalize_manifest_ready
+        && !starting_active
+        && !session_active
+        && members.iter().all(|s| {
+            (empty.contains(s.id.as_str()) || s.post_state == "done")
+                && !draft.pending_post_outputs.contains(&s.id)
+        })
+        && post_tasks.iter().all(|t| {
+            t.state == "done"
+                || (t.state == "failed"
+                    && t.session_id.as_deref().is_some_and(|id| empty.contains(id)))
+        });
+    let all_empty = empty_terminal && empty.len() == members.len();
     let post_state = if post_tasks.iter().any(|task| is_active(task)) {
         "active"
-    } else if post_tasks.iter().any(|task| task.state == "failed") || member_post_failed {
+    } else if post_tasks.iter().any(|task| task.state == "failed") {
         "failed"
+    } else if post_tasks.iter().any(|task| task.state == "interrupted") {
+        "interrupted"
     } else if post_tasks.iter().any(|task| task.state == "cancelled") {
         "cancelled"
     } else if !post_tasks.is_empty() && post_tasks.iter().all(|task| task.state == "done") {
         "done"
+    } else if all_empty {
+        "skipped"
     } else if member_post_done {
         if all_source {
             "skipped"
@@ -2319,19 +2336,27 @@ fn build_stages(
     } else {
         "done"
     };
-    let commit_state = if member_post_failed || post_tasks.iter().any(|task| task.state == "failed")
-    {
+    let commit_state = if all_empty {
+        "skipped"
+    } else if empty_terminal && draft.registered_stopped_group {
+        "partial"
+    } else if post_tasks.iter().any(|task| task.state == "failed") {
         "pending"
     } else if member_post_done {
         normal_commit
-    } else if run_state == "cancelled" && post_state == "cancelled" {
-        // 后处理取消仍可登记原片。没有整组登记凭证时不展示路径，也不再永久等待。
-        if draft.registered_cancel_group
+    } else if (run_state == "cancelled" && post_state == "cancelled")
+        || (post_state == "interrupted"
+            && !matches!(run_state, "running" | "queued" | "recording" | "finalizing"))
+    {
+        // 上次的原片可能已入库。缺少整组登记凭证时沿用终态，不能暗示后台仍在等待。
+        if draft.registered_stopped_group
+            && empty.is_empty()
             && finalize_state == "done"
             && !draft.finalize_manifest_ready
             && draft.finalize_tasks.iter().all(|task| task.state == "done")
             && members.iter().all(|member| {
                 member.media_kind == MediaKind::Recording
+                    && (post_state == "interrupted" || member.post_state != "failed")
                     && member
                         .file_path
                         .as_deref()
@@ -2341,7 +2366,7 @@ fn build_stages(
         {
             "done"
         } else {
-            "cancelled"
+            post_state
         }
     } else if all_ended && (post_state == "skipped" || abnormal_abort || interrupted_abort) {
         // 跳过后处理或异常中断的场次不会再有正常入库，直接给它最终态。
@@ -2368,9 +2393,30 @@ fn build_stages(
                 .as_ref()
                 .and_then(|task| task.detail.clone())
         });
-    let post_detail = session.map(|session| session.post_mode.clone());
+    let post_detail = if post_state == "interrupted" {
+        // 组内最后一段可能采用其他处理方式，不能用它说明被中断的重试。
+        let mut interrupted = post_tasks.iter().filter(|task| task.state == "interrupted");
+        interrupted
+            .next()
+            .filter(|_| interrupted.next().is_none())
+            .and_then(|task| {
+                task.detail.clone().or_else(|| {
+                    let id = task.session_id.as_deref()?;
+                    members
+                        .iter()
+                        .find(|member| member.id == id)
+                        .map(|member| member.post_mode.clone())
+                })
+            })
+    } else {
+        session.map(|session| session.post_mode.clone())
+    };
     let commit_detail = session
-        .filter(|_| commit_state != "cancelled")
+        .filter(|s| {
+            !matches!(commit_state, "cancelled" | "interrupted")
+                && !empty.contains(s.id.as_str())
+                && (!empty_terminal || commit_state == "partial")
+        })
         .and_then(|session| session.file_path.clone());
     let burn_active = burn_tasks.iter().any(|task| is_active(task))
         || members

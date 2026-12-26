@@ -2228,11 +2228,12 @@ test("task layout keeps search placeholder, status path and English narrow rows 
     "title={stageTitle}",
     "title={detail}",
     "title={queuedDetail}",
-    "title={result.label}",
+    "title={resultTitle}",
     "title={type.label}",
   ]) {
     assert.ok(rows.includes(titleAttr), `row keeps hover text ${titleAttr}`);
   }
+  assert.match(rows, /const resultTitle = latestIssueTask\s*\?\s*`\$\{result\.label\} · /);
 });
 
 test("task page preserves recordings return context across pagination and waits for successful platform snapshot", () => {
@@ -2516,7 +2517,7 @@ test("pending search matches localized visible incident title, type, detail and 
     ).map((incident) => incident.id);
 
   // 中英文界面可见文案（含类型和退避原因）都能命中，且不依赖原始英文枚举。
-  for (const query of ["登录", "登录已失效", "平台/系统告警", "重新扫码"]) {
+  for (const query of ["登录", "登录已过期", "平台/系统告警", "重新扫码"]) {
     assert.ok(ids(query).includes("auth:bilibili"), `zh login query ${query}`);
   }
   for (const query of ["expired", "login expired", "platform/system alert", "cookie"]) {

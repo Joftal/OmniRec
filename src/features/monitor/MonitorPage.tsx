@@ -1,4 +1,5 @@
 import { pollWhileVisible } from "../../lib/windowPolling";
+import { describeError, sanitizeDisplayText } from "../../lib/describeError";
 import { onWindowVisibility } from "../../lib/ipc";
 import { layerHandlesKey } from "../../lib/keyboard";
 import { activateFocusTrap } from "../../lib/focusTrap";
@@ -315,13 +316,20 @@ function MonitorDiagnostics({
   const outcome = status?.lastOutcome
     ? t("monitor.outcome." + status.lastOutcome, { defaultValue: status.lastOutcome })
     : "—";
+  // 先整体去除堆栈，再逐行解释平台错误，保留追加的标题检查结果。
+  const safeError = error
+    ? sanitizeDisplayText(error)
+        .split("\n")
+        .map((line) => describeError(line, { t: (key, params) => params ? t(key, params) : t(key) }))
+        .join("\n")
+    : null;
   const diagnosis = appendMonitorDiagnostics(
     [
       roomLabel,
       `${t("monitor.lastChecked")}: ${lastCheckedAt ? new Date(lastCheckedAt * 1000).toLocaleString() : "—"}`,
       `${t("monitor.nextCheck")}: ${nextCheck}`,
       `${t("monitor.failures")}: ${status?.errorCount ?? 0}`,
-      `${t("monitor.lastError")}: ${error ?? "—"}`,
+      `${t("monitor.lastError")}: ${safeError ?? "—"}`,
     ],
     {
       specEntry,
@@ -348,18 +356,18 @@ function MonitorDiagnostics({
         <span className="shrink-0 text-caption text-faint">{t("monitor.lastOutcome")}</span>
         <span className="min-w-0 flex-1 truncate text-right text-body text-ink-soft">{outcome}</span>
       </div>
-      {error ? (
+      {safeError ? (
         <div className="flex items-start gap-2 border-t border-line px-3 py-2">
           <span className="shrink-0 pt-0.5 text-caption text-faint">{t("monitor.lastError")}</span>
           <span
             className="line-clamp-2 min-w-0 flex-1 break-words text-right text-caption leading-4 text-warn"
-            title={error}
+            title={safeError}
           >
-            {error}
+            {safeError}
           </span>
           <button
             type="button"
-            onClick={() => onCopy(error)}
+            onClick={() => onCopy(safeError)}
             aria-label={t("common.copy")}
             title={t("common.copy")}
             className="focus-ring flex h-6 w-6 shrink-0 items-center justify-center rounded-ctl text-faint transition-colors hover:bg-raised hover:text-ink"
@@ -577,19 +585,14 @@ function Thumb({
           {room.hostName.slice(0, 1) || "?"}
         </div>
       )}
-      {recording ? (
-        <span className="absolute left-1.5 top-1.5 flex items-center gap-1 rounded-badge bg-rec px-[4px] py-[2px] text-micro font-semibold leading-none text-white">
-          <span className="h-[4px] w-[4px] rounded-full bg-white" />
-          REC
-        </span>
-      ) : room.isLive ? (
-        <span className="absolute left-1.5 top-1.5 flex items-center gap-1 rounded-badge bg-black/55 px-[4px] py-[2px] text-micro font-semibold leading-none text-white">
-          <span className="h-[4px] w-[4px] rounded-full bg-live" />
-          LIVE
+      {recording || room.isLive ? (
+        <span className="media-caption absolute inset-x-0 top-0 flex items-center gap-1 bg-gradient-to-b from-black/75 via-black/45 to-transparent px-1.5 pt-1 pb-3 text-micro font-semibold leading-3">
+          <span aria-hidden="true" className={cx("h-1.5 w-1.5 rounded-full", recording ? "bg-rec" : "bg-live")} />
+          {recording ? "REC" : "LIVE"}
         </span>
       ) : null}
       {footer ? (
-        <div className="tnum absolute inset-x-0 bottom-0 truncate bg-gradient-to-t from-black/75 via-black/30 to-transparent px-1.5 pb-[3px] pt-2 text-meta font-medium leading-[13px] text-white/90">
+        <div className="media-caption tnum absolute inset-x-0 bottom-0 truncate bg-gradient-to-t from-black/75 via-black/30 to-transparent px-1.5 pb-[3px] pt-2 text-meta font-medium leading-[13px]">
           {footer}
         </div>
       ) : null}

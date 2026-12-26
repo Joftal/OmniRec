@@ -119,13 +119,13 @@ export function IconButton({
 
 type Tone = "neutral" | "accent" | "live" | "rec" | "warn" | "ok";
 
-const CHIP_TONE: Record<Tone, string> = {
-  neutral: "bg-raised text-muted",
-  accent: "bg-accent-soft text-accent-text",
-  live: "bg-live/12 text-live",
-  rec: "bg-rec/12 text-rec",
-  warn: "bg-warn/12 text-warn",
-  ok: "bg-ok/12 text-ok",
+const STATUS_TONE: Record<Tone, string> = {
+  neutral: "text-muted",
+  accent: "text-accent-text",
+  live: "text-live",
+  rec: "text-rec",
+  warn: "text-warn",
+  ok: "text-ok",
 };
 
 /** 输入框共用规格：控件高度、圆角、字号只在这里定义。 */
@@ -140,54 +140,39 @@ export function fieldClass(size: "sm" | "md" | "lg" = "md"): string {
   );
 }
 
+/** 展示型标签与相邻正文对齐，只用文字色表达状态。筛选按钮独立使用 PageChip / FilterChip。 */
 export function StatusBadge({
   children,
   tone = "neutral",
   dot,
   size = "md",
+  title,
   className,
 }: {
   children: ReactNode;
   tone?: Tone;
   dot?: boolean;
   size?: "sm" | "md";
+  title?: string;
   className?: string;
 }) {
   return (
     <span
+      title={title}
       className={cx(
-        "inline-flex shrink-0 items-center gap-1.5 rounded-full font-medium leading-none",
-        size === "sm" ? "px-2 py-[2px] text-micro" : "px-2 py-[3px] text-meta",
-        CHIP_TONE[tone],
+        "inline-flex shrink-0 items-center gap-1.5 font-medium leading-4",
+        size === "sm" ? "text-meta" : "text-caption",
+        STATUS_TONE[tone],
         className,
       )}
     >
-      {dot ? <span className="h-[5px] w-[5px] rounded-full bg-current" /> : null}
+      {dot ? <span aria-hidden="true" className="h-[5px] w-[5px] shrink-0 rounded-full bg-current" /> : null}
       {children}
     </span>
   );
 }
 
-/** 通用徽章保留原 API；内部与 StatusBadge 共用同一套规格。 */
-export function Chip({
-  children,
-  tone = "neutral",
-  dot,
-  size,
-  className,
-}: {
-  children: ReactNode;
-  tone?: Tone;
-  dot?: boolean;
-  size?: "sm" | "md";
-  className?: string;
-}) {
-  return (
-    <StatusBadge tone={tone} dot={dot} size={size} className={className}>
-      {children}
-    </StatusBadge>
-  );
-}
+export const Chip = StatusBadge;
 
 /** 统一使用 Arc (uiarc.dev) 的 Switch：按下时 thumb 拉伸、松开后弹簧归位。
  *  保留项目原有的 onChange / label 调用方式，label 只作为 aria-label，不再在轨道旁重复显示文字。 */
@@ -269,9 +254,7 @@ export function Segmented<T extends string>({
             <span
               className={cx(
                 "font-mono text-meta tabular-nums",
-                item.badge.warn
-                  ? "rounded-full bg-warn/15 px-1.5 font-semibold text-warn"
-                  : "opacity-70",
+                item.badge.warn ? "font-semibold text-warn" : "opacity-70",
               )}
             >
               {item.badge.text}

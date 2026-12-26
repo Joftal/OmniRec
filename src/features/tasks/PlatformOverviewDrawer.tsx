@@ -6,10 +6,12 @@ import { createPortal } from "react-dom";
 import { Button, cx } from "../../components/ui/Controls";
 import InfoTip from "../../components/ui/InfoTip";
 import InlineAlert from "../../components/ui/InlineAlert";
+import { sanitizeDisplayText } from "../../lib/describeError";
 import { activateFocusTrap } from "../../lib/focusTrap";
 import { layerHandlesKey } from "../../lib/keyboard";
 import type { RoomView } from "../../lib/bindings/RoomView";
 import { recordingForRun, runStatus } from "./runStatus.ts";
+import { platformSupportsQr } from "./taskListLogic.ts";
 import {
   LOGIN_TEXT,
   MONITOR_TEXT,
@@ -221,10 +223,17 @@ export default function PlatformOverviewDrawer({
     });
   }
   if (row.login === "expired") {
+    const knownPlatform =
+      row.id === "bilibili" || row.id === "douyu" || row.id === "huya" || row.id === "douyin";
+    const expiredBodyKey = knownPlatform
+      ? platformSupportsQr(row.id)
+        ? "noticeExpiredBodyQr"
+        : "noticeExpiredBodyCookie"
+      : "noticeExpiredBody";
     notices.push({
       tone: "error",
       title: tr("noticeExpiredTitle"),
-      body: tr("noticeExpiredBody", {
+      body: tr(expiredBodyKey, {
         monitor: monitorText,
       }),
     });
@@ -378,20 +387,21 @@ export default function PlatformOverviewDrawer({
       : tr("trendEmpty");
 
   const issueInfo = platformIssueInfo(row.login, row.monitor, row.recording);
+  const safeHealthMessage = row.health.message ? sanitizeDisplayText(row.health.message) : null;
   const baseIssueText =
-    row.health.message ??
+    safeHealthMessage ??
     (issueInfo.count != null
       ? tr(issueInfo.key, { count: issueInfo.count })
       : tr(issueInfo.key));
   const issueText =
-    !row.health.message &&
+    !safeHealthMessage &&
     row.outcomePartial &&
     row.login !== "expired" &&
     row.login !== "unknown" &&
     isOutcomeProblemMonitor(row.monitor)
       ? tr("outcomePartial", { outcome: baseIssueText })
       : baseIssueText;
-  const issueTone = row.health.message
+  const issueTone = safeHealthMessage
     ? row.login === "expired"
       ? "text-rec"
       : "text-warn"
@@ -715,7 +725,7 @@ export default function PlatformOverviewDrawer({
                           ) : null}
                         </span>
                         {item.title ? (
-                          <span className="mt-0.5 block truncate text-meta text-muted">
+                          <span className="mt-0.5 block truncate text-meta text-muted" title={item.title}>
                             {item.title}
                           </span>
                         ) : null}
@@ -858,7 +868,17 @@ export default function PlatformOverviewDrawer({
                 >
                   {formatPercent(row.quality.rate)}
                 </div>
-                <div className="mt-0.5 truncate text-meta leading-4 text-faint">
+                <div
+                  className="mt-0.5 truncate text-meta leading-4 text-faint"
+                  title={
+                    row.quality.count > 0
+                      ? tr("metricRateSub", {
+                          ok: row.quality.ok,
+                          count: row.quality.count,
+                        })
+                      : tr("metricNoSamples")
+                  }
+                >
                   {row.quality.count > 0
                     ? tr("metricRateSub", {
                         ok: row.quality.ok,
@@ -880,7 +900,7 @@ export default function PlatformOverviewDrawer({
                 >
                   {formatLatency(row.quality.latencyMs)}
                 </div>
-                <div className="mt-0.5 truncate text-meta leading-4 text-faint">
+                <div className="mt-0.5 truncate text-meta leading-4 text-faint" title={tr("metricLatencySub")}>
                   {tr("metricLatencySub")}
                 </div>
               </div>
@@ -1083,10 +1103,16 @@ export default function PlatformOverviewDrawer({
                         <PlatformMark platform={run.room?.platform ?? row.id} size="sm" />
                         <span className="min-w-0 flex-1">
                           <span className="flex min-w-0 items-center gap-1.5">
-                            <span className="max-w-[45%] shrink-0 truncate text-caption font-medium text-ink">
+                            <span
+                              className="max-w-[45%] shrink-0 truncate text-caption font-medium text-ink"
+                              title={host}
+                            >
                               {host}
                             </span>
-                            <span className="min-w-0 flex-1 truncate text-meta text-muted">
+                            <span
+                              className="min-w-0 flex-1 truncate text-meta text-muted"
+                              title={title}
+                            >
                               {title}
                             </span>
                           </span>

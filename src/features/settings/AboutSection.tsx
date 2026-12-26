@@ -318,29 +318,13 @@ export function AboutSection({ info, ffmpeg, highlighted }: AboutSectionProps) {
   const renderNoteBadge = (kind: string) => {
     switch (kind) {
       case "feat":
-        return (
-          <span className="shrink-0 rounded bg-accent-soft px-1.5 py-0.5 text-meta font-semibold text-accent-text">
-            {t("settings.aboutTagFeat")}
-          </span>
-        );
+        return <StatusBadge size="sm" tone="accent">{t("settings.aboutTagFeat")}</StatusBadge>;
       case "fix":
-        return (
-          <span className="shrink-0 rounded bg-ok/12 px-1.5 py-0.5 text-meta font-semibold text-ok">
-            {t("settings.aboutTagFix")}
-          </span>
-        );
+        return <StatusBadge size="sm" tone="ok">{t("settings.aboutTagFix")}</StatusBadge>;
       case "perf":
-        return (
-          <span className="shrink-0 rounded bg-warn/12 px-1.5 py-0.5 text-meta font-semibold text-warn">
-            {t("settings.aboutTagPerf")}
-          </span>
-        );
+        return <StatusBadge size="sm" tone="warn">{t("settings.aboutTagPerf")}</StatusBadge>;
       default:
-        return (
-          <span className="shrink-0 rounded bg-raised px-1.5 py-0.5 text-meta font-semibold text-muted">
-            {t("settings.aboutTagOther")}
-          </span>
-        );
+        return <StatusBadge size="sm">{t("settings.aboutTagOther")}</StatusBadge>;
     }
   };
 
@@ -392,10 +376,7 @@ export function AboutSection({ info, ffmpeg, highlighted }: AboutSectionProps) {
           >
             <div className="mb-2 flex items-center justify-between text-meta text-faint">
               <span className="font-semibold text-ink-soft">{t("settings.aboutStudioTitle")}</span>
-              <span className="inline-flex items-center gap-1 rounded-full bg-rec/12 px-1.5 py-0.5 text-micro font-bold text-rec">
-                <span className="h-1.5 w-1.5 rounded-full bg-rec" />
-                {t("settings.aboutStudioRec")}
-              </span>
+              <StatusBadge size="sm" tone="rec" dot>{t("settings.aboutStudioRec")}</StatusBadge>
             </div>
             <div className="mb-2 grid grid-cols-2 gap-1.5">
               <div className="flex h-11 flex-col justify-between rounded-card border border-accent-line bg-accent-soft p-1.5">
@@ -646,13 +627,13 @@ export function AboutSection({ info, ffmpeg, highlighted }: AboutSectionProps) {
                             <ExternalLink className="h-3 w-3 opacity-60" />
                           </button>
                           {rel.prerelease ? (
-                            <span className="rounded-full bg-warn/12 px-1.5 py-0.5 font-sans text-meta font-semibold text-warn">
+                            <StatusBadge size="sm" tone="warn" className="font-sans">
                               {t("settings.aboutTagPrerelease")}
-                            </span>
+                            </StatusBadge>
                           ) : updateResult?.latestVersion === rel.version ? (
-                            <span className="rounded-full bg-accent-soft px-1.5 py-0.5 font-sans text-meta font-semibold text-accent-text">
+                            <StatusBadge size="sm" tone="accent" className="font-sans">
                               {t("settings.aboutTagLatest")}
-                            </span>
+                            </StatusBadge>
                           ) : null}
                         </div>
                         {rel.publishedAt ? (

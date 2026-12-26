@@ -64,9 +64,28 @@ async function currentAccountKey(platform: Source): Promise<string> {
   }
 }
 
-/** 抖音游标被平台判定失效时的错误特征；命中后从头重读并按稳定 UID 去重。 */
-function isCursorRejected(message: string): boolean {
-  return /cursor|游标|max_time|min_time|参数(错误|无效|失效)|invalid|expired|过期/i.test(message);
+const ERROR_WRAPPER_PREFIX_RE =
+  /^(?:网络请求失败[：:]|network request failed:|响应解析失败[：:]|failed to parse the response:|平台返回错误\s*\d+[：:]|platform returned error\s*\d+:)\s*/i;
+const ERROR_URL_ARROW_RE = /^(?:https?|rtmps?|wss?):\/\/\S+[ \t]*→[ \t]*([\s\S]*)$/i;
+const ERROR_INLINE_URL_RE = /\b(?:https?|rtmps?|wss?):\/\/\S+/gi;
+const NON_CURSOR_ERROR_RE =
+  /登录态?已?(?:失效|过期)|login(?:\s+has)?\s+expired|\bcookie\b|重新登录|请重新粘贴|未登录|not\s+signed\s+in|鉴权|认证|平台请求过快|秒后重试|请求被限流|限流|rate\s*limit|too many requests|^(?:连接失败|请求超时|读取响应体失败|重定向失败|重定向次数超过上限|跳转地址无效|不支持的请求地址|请求重试状态丢失|跳转需要重放请求体|拒绝跳转|HTTP\s+\d{3}\b)|operation timed out|\btimed out\b|\btimeout\b|error sending request|connection reset|connection refused|dns error|failed to lookup|unexpected eof|broken pipe|error decoding response body|certificate\s+(?:expired|invalid)|invalid\s+url|at line \d+ column \d+|eof while parsing|expected (?:value|ident|`,`|`:`|\{|\[|a string)|invalid (?:type|value|number|escape|unicode)|missing field|duplicate field|unknown variant|unknown field|trailing characters|key must be a string|recursion limit exceeded|响应体超过上限/i;
+const CURSOR_REJECTED_RE =
+  /\b(?:cursor|max_time|min_time)\b|游标|参数\s*(?:错误|无效|失效)|(?:invalid|expired)\s+param(?:eter)?/i;
+
+function extractErrorDetailBody(message: string): string {
+  const withoutPrefix = message.trim().replace(ERROR_WRAPPER_PREFIX_RE, "").trim();
+  const arrowMatch = ERROR_URL_ARROW_RE.exec(withoutPrefix);
+  if (arrowMatch) return arrowMatch[1].trim();
+  return withoutPrefix.replace(ERROR_INLINE_URL_RE, "").trim();
+}
+
+/** 抖音游标被平台判定失效时的错误特征；只在剥离 URL 后的正文上判断，避免误触发从头重读。 */
+export function isCursorRejected(message: string): boolean {
+  const detail = extractErrorDetailBody(message);
+  if (!detail) return false;
+  if (NON_CURSOR_ERROR_RE.test(detail)) return false;
+  return CURSOR_REJECTED_RE.test(detail);
 }
 
 /** 把关注池条目转成列表用的直播状态；离线项没有 web_rid，roomId 留空。 */
@@ -85,6 +104,136 @@ function douyinStatus(item: DouyinFollow): LiveStatus {
     startedAt: item.startedAt,
     online: item.online,
   };
+}
+
+type FollowLoadKind =
+  | "loading_follows"
+  | "loading_status"
+  | "follow_error_empty"
+  | "follow_error_partial"
+  | "status_error"
+  | "status_pending"
+  | "ready";
+
+export type FollowLoadViewState = {
+  kind: FollowLoadKind;
+  isEmptyFailure: boolean;
+  isIncomplete: boolean;
+  progressPercent: number;
+  progressTone: "accent" | "warn";
+};
+
+/** 关注导入进度与失败状态的纯展示归类，区分无数据失败、部分中断、B 站状态查询失败与真正成功。 */
+export function followLoadViewState(params: {
+  phase: Phase;
+  source: Source;
+  userCount: number;
+  pageDone: number;
+  pageTotal: number;
+  followErrorMessage: string;
+  pendingStatusCount: number;
+}): FollowLoadViewState {
+  const hasErrorText = params.followErrorMessage.trim().length > 0;
+  const clampedPartial =
+    params.pageTotal > 0
+      ? Math.min(96, Math.max(4, (params.pageDone / params.pageTotal) * 100))
+      : 4;
+
+  if (params.phase === "follows") {
+    return {
+      kind: "loading_follows",
+      isEmptyFailure: false,
+      isIncomplete: true,
+      progressPercent: params.pageTotal > 0 ? Math.max(4, (params.pageDone / params.pageTotal) * 100) : 4,
+      progressTone: "accent",
+    };
+  }
+  if (params.phase === "status") {
+    return {
+      kind: "loading_status",
+      isEmptyFailure: false,
+      isIncomplete: true,
+      progressPercent: 100,
+      progressTone: "accent",
+    };
+  }
+  if (params.phase === "followError") {
+    if (params.userCount === 0) {
+      return {
+        kind: "follow_error_empty",
+        isEmptyFailure: true,
+        isIncomplete: true,
+        progressPercent: 0,
+        progressTone: "accent",
+      };
+    }
+    return {
+      kind: "follow_error_partial",
+      isEmptyFailure: false,
+      isIncomplete: true,
+      progressPercent: clampedPartial,
+      progressTone: "warn",
+    };
+  }
+  if (params.phase === "statusError") {
+    return {
+      kind: "status_error",
+      isEmptyFailure: false,
+      isIncomplete: true,
+      progressPercent: params.userCount === 0 ? 0 : 50,
+      progressTone: "warn",
+    };
+  }
+  if (params.source === "douyin" && hasErrorText) {
+    if (params.userCount === 0) {
+      return {
+        kind: "follow_error_empty",
+        isEmptyFailure: true,
+        isIncomplete: true,
+        progressPercent: 0,
+        progressTone: "accent",
+      };
+    }
+    return {
+      kind: "follow_error_partial",
+      isEmptyFailure: false,
+      isIncomplete: true,
+      progressPercent: clampedPartial,
+      progressTone: "warn",
+    };
+  }
+  if (params.source === "bilibili" && params.pendingStatusCount > 0) {
+    return {
+      kind: "status_pending",
+      isEmptyFailure: false,
+      isIncomplete: true,
+      progressPercent: params.userCount === 0 ? 0 : 50,
+      progressTone: "warn",
+    };
+  }
+  return {
+    kind: "ready",
+    isEmptyFailure: false,
+    isIncomplete: false,
+    progressPercent: 100,
+    progressTone: "accent",
+  };
+}
+
+/** 筛选计数展示：失败无数据或状态未取得时用短横，避免误导为 0；真正空列表和已读列表仍显示真实计数。 */
+export function followFilterCountText(
+  filter: Filter,
+  count: number,
+  loadState: Pick<FollowLoadViewState, "kind">,
+): string {
+  if (loadState.kind === "follow_error_empty") return "—";
+  if (
+    (loadState.kind === "status_error" || loadState.kind === "status_pending") &&
+    filter !== "all"
+  ) {
+    return "—";
+  }
+  return String(count);
 }
 
 function FollowAvatar({ platform, user }: { platform: string; user: FollowingUser }) {
@@ -362,8 +511,14 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
         }
       } catch (err) {
         if (!alive()) return "stale";
-        d.errorText = describeError(err);
-        setFollowErrorMessage(d.errorText);
+        // 游标判定只看原始错误消息，不受面向用户的文案翻译影响。
+        d.errorText =
+          err instanceof Error
+            ? err.message
+            : err && typeof err === "object" && "message" in err
+              ? String((err as { message?: unknown }).message ?? "")
+              : String(err);
+        setFollowErrorMessage(describeError(err));
         // 首屏已成功时保留已加载列表与勾选，可先导入在播项，稍后从失败游标续取。
         setPhase(d.firstDone ? "ready" : "followError");
         resumeRef.current = () => resumeDouyin();
@@ -738,7 +893,10 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
       if (opRef.current === op) setSelected(new Set());
       await onImported?.();
       if (imported && imported.failed.length > 0) {
-        notify.warning(t("monitor.importFollow.failedTitle"), imported.failed[0].message);
+        notify.warning(
+          t("monitor.importFollow.failedTitle"),
+          describeError(imported.failed[0].message),
+        );
       } else {
         const parts: string[] = [];
         if (imported) {
@@ -776,8 +934,30 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
     new: t("monitor.importFollow.filterNew"),
     existing: t("monitor.importFollow.filterExisting"),
   };
+  const safeFollowError = followErrorMessage.trim();
+  const loadState = followLoadViewState({
+    phase,
+    source,
+    userCount: users.length,
+    pageDone: pageProgress.done,
+    pageTotal: pageProgress.total,
+    followErrorMessage: safeFollowError,
+    pendingStatusCount: pendingUids.size,
+  });
+  const resumeButtonLabel =
+    phase === "ready"
+      ? t("monitor.importFollow.continueRead")
+      : t("monitor.importFollow.retry");
+  const followFailedFallback =
+    source === "douyin"
+      ? t("monitor.importFollow.followFailedDouyin")
+      : source === "douyu"
+        ? t("monitor.importFollow.followFailedDouyu")
+        : source === "huya"
+          ? t("monitor.importFollow.followFailedHuya")
+          : t("monitor.importFollow.followFailed");
   const statusHint =
-    phase === "follows"
+    loadState.kind === "loading_follows"
       ? source === "douyin"
         ? t("monitor.importFollow.loadingDouyin", { done: pageProgress.done, n: users.length })
         : source === "douyu"
@@ -785,19 +965,30 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
           : source === "huya"
             ? t("monitor.importFollow.loadingHuya", { done: pageProgress.done, total: pageProgress.total })
             : t("monitor.importFollow.loading", { done: pageProgress.done, total: pageProgress.total })
-      : phase === "status"
+      : loadState.kind === "loading_status"
         ? t("monitor.importFollow.statusLoading", { n: users.length })
-        : source === "douyin"
-          ? t("monitor.importFollow.summaryDouyin", {
-              total: users.length,
-              live: counts.live,
-              pool: counts.pool,
-            })
-          : source === "douyu"
-            ? t("monitor.importFollow.summaryDouyu", { total: users.length, live: counts.live })
-            : source === "huya"
-              ? t("monitor.importFollow.summaryHuya", { total: users.length, live: counts.live })
-              : t("monitor.importFollow.summary", { total, room: counts.room, live: counts.live });
+        : loadState.kind === "follow_error_empty"
+          ? t("monitor.importFollow.followFailedSummary")
+          : loadState.kind === "follow_error_partial"
+            ? t("monitor.importFollow.followPartialSummary", { n: users.length })
+            : loadState.kind === "status_error"
+              ? t("monitor.importFollow.statusFailedSummary", { n: users.length })
+              : loadState.kind === "status_pending"
+                ? t("monitor.importFollow.statusPendingSummary", {
+                    total: users.length,
+                    pending: pendingUids.size,
+                  })
+                : source === "douyin"
+                  ? t("monitor.importFollow.summaryDouyin", {
+                      total: users.length,
+                      live: counts.live,
+                      pool: counts.pool,
+                    })
+                  : source === "douyu"
+                    ? t("monitor.importFollow.summaryDouyu", { total: users.length, live: counts.live })
+                    : source === "huya"
+                      ? t("monitor.importFollow.summaryHuya", { total: users.length, live: counts.live })
+                      : t("monitor.importFollow.summary", { total, room: counts.room, live: counts.live });
   const sourceLabel = {
     bilibili: t("monitor.importFollow.platformBilibili"),
     douyu: t("monitor.importFollow.platformDouyu"),
@@ -860,14 +1051,11 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
               <div className="text-body text-ink">{statusHint}</div>
               <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-line">
                 <div
-                  className="h-full rounded-full bg-accent transition-[width] duration-300"
-                  style={{
-                    width: phase === "follows"
-                      ? pageProgress.total > 0
-                        ? Math.max(4, (pageProgress.done / pageProgress.total) * 100) + "%"
-                        : "4%"
-                      : "100%",
-                  }}
+                  className={cx(
+                    "h-full rounded-full transition-[width] duration-300",
+                    loadState.progressTone === "warn" ? "bg-warn" : "bg-accent",
+                  )}
+                  style={{ width: `${loadState.progressPercent}%` }}
                 />
               </div>
             </div>
@@ -875,7 +1063,7 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
             phase === "statusError" ||
             (phase === "ready" &&
               ((source === "bilibili" && pendingUids.size > 0) ||
-                (source === "douyin" && followErrorMessage.trim() !== ""))) ? (
+                (source === "douyin" && safeFollowError !== ""))) ? (
               <Button
                 size="sm"
                 variant="secondary"
@@ -885,33 +1073,31 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
                 }
                 onClick={() => void runResume()}
               >
-                {phase === "ready"
-                  ? t("monitor.importFollow.continueRead")
-                  : t("monitor.importFollow.retry")}
+                {resumeButtonLabel}
               </Button>
             ) : null}
           </div>
 
-          {phase === "followError" ? (
+          {loadState.kind === "follow_error_empty" ? (
             <InlineAlert tone="warning" className="mt-3">
-              {followErrorMessage.trim() ||
-                (source === "douyin"
-                  ? t("monitor.importFollow.followFailedDouyin")
-                  : source === "douyu"
-                    ? t("monitor.importFollow.followFailedDouyu")
-                    : source === "huya"
-                      ? t("monitor.importFollow.followFailedHuya")
-                      : t("monitor.importFollow.followFailed"))}
+              {safeFollowError || followFailedFallback}
             </InlineAlert>
           ) : null}
-          {phase === "ready" && followErrorMessage.trim() ? (
+          {loadState.kind === "follow_error_partial" ? (
             <InlineAlert tone="warning" className="mt-3">
-              {t("monitor.importFollow.pagePartial", { message: followErrorMessage.trim() })}
+              {safeFollowError
+                ? t("monitor.importFollow.pagePartial", { message: safeFollowError })
+                : followFailedFallback}
             </InlineAlert>
           ) : null}
-          {phase === "statusError" ? (
+          {loadState.kind === "status_error" ? (
             <InlineAlert tone="warning" className="mt-3">
-              {followErrorMessage.trim() || t("monitor.importFollow.statusFailed")}
+              {safeFollowError || t("monitor.importFollow.statusFailed")}
+            </InlineAlert>
+          ) : null}
+          {source === "bilibili" && phase === "ready" && safeFollowError ? (
+            <InlineAlert tone="warning" className="mt-3">
+              {t("monitor.importFollow.statusPartial", { message: safeFollowError })}
             </InlineAlert>
           ) : null}
           {source === "bilibili" && phase === "ready" && pendingUids.size > 0 ? (
@@ -956,7 +1142,9 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
             {FILTERS.map((key) => (
               <PageChip key={key} active={filter === key} onClick={() => setFilter(key)}>
                 {filterLabel[key]}
-                <span className="tnum ml-1.5 text-caption opacity-60">{counts[key]}</span>
+                <span className="tnum ml-1.5 text-caption opacity-60">
+                  {followFilterCountText(key, counts[key], loadState)}
+                </span>
               </PageChip>
             ))}
             <input
@@ -1008,9 +1196,11 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
               </div>
             ) : filtered.length === 0 ? (
               <div className="grid h-[190px] place-items-center text-body text-faint">
-                {users.length === 0
-                  ? t("monitor.importFollow.emptyFollows")
-                  : t("monitor.importFollow.emptyFilter")}
+                {loadState.isEmptyFailure
+                  ? t("monitor.importFollow.emptyFollowFailed", { action: resumeButtonLabel })
+                  : users.length === 0
+                    ? t("monitor.importFollow.emptyFollows")
+                    : t("monitor.importFollow.emptyFilter")}
               </div>
             ) : (
               filtered.map((user) => {

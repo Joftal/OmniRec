@@ -166,7 +166,7 @@ test("task rows, cancel/retry dialogs and details reuse the unified kind label w
   assert.match(rows, /onOpenSettings\("account", platform \?\? undefined\)/);
 
   assert.match(drawer, /const kindLabel = taskKindLabel\(t, task\);/);
-  assert.match(drawer, /const duplicateCustomDetail = task\.kind === "post" && task\.detail === "custom" && !task\.message;/);
+  assert.match(drawer, /const duplicateCustomDetail =\s*\(task\.kind === "post" \|\| task\.kind === "remux"\) &&\s*\(task\.detail === "custom" \|\| task\.detail === "convert" \|\| task\.detail === "source"\) &&\s*!task\.message;/);
   assert.doesNotMatch(drawer, /KIND_KEYS\[task\.kind\]/);
 
   // 普通筛选仍按 task.kind 列出通用类型；确认框使用 request.kindLabel。

@@ -380,8 +380,8 @@ function ToastItem({ toast, target, expanded, front, hidden, paused, reduce, top
         </span>
         <div className={styles.copy}>
           <span className={styles.srOnly}>{t(`toast.type.${toast.type}`)}: </span>
-          <span className={styles.title}><AnimatePresence mode="popLayout" initial={false}><Swap key={toast.title} className={styles.line} {...swap}>{toast.title}</Swap></AnimatePresence></span>
-          <AnimatePresence mode="popLayout" initial={false}>{toast.description ? <Swap key={toast.description} className={styles.description} {...swap}>{toast.description}</Swap> : null}</AnimatePresence>
+          <span className={styles.title}><AnimatePresence mode="popLayout" initial={false}><Swap key={toast.title} className={styles.line} title={toast.title} {...swap}>{toast.title}</Swap></AnimatePresence></span>
+          <AnimatePresence mode="popLayout" initial={false}>{toast.description ? <Swap key={toast.description} className={styles.description} title={toast.description} {...swap}>{toast.description}</Swap> : null}</AnimatePresence>
         </div>
         {/* The action folds its width away when an update removes it, so the copy widens instead of snapping. */}
         <AnimatePresence initial={false}>

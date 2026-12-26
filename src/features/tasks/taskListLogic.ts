@@ -15,6 +15,8 @@ import {
   nonNegativeCount,
   roomSnapshot,
 } from "./platformOverviewModel.ts";
+import { sanitizeDisplayText } from "../../lib/describeError.ts";
+import { formatTaskFailureDisplay } from "./taskEventText.ts";
 
 export type TaskTab = "running" | "queued" | "pending" | "history";
 export type SortDir = "asc" | "desc";
@@ -416,7 +418,13 @@ function runSearchText(run: RunView, platformLabel: PlatformLabel): string {
     run.state,
   ];
   for (const task of run.tasks) {
-    parts.push(task.title, task.detail, task.message, task.kind, task.stage);
+    parts.push(
+      task.title ? sanitizeDisplayText(task.title) : null,
+      task.detail ? sanitizeDisplayText(task.detail) : null,
+      task.message ? sanitizeDisplayText(task.message) : null,
+      task.kind,
+      task.stage,
+    );
     if (task.clipIndex != null) parts.push(String(task.clipIndex));
   }
   return normalizeQuery(parts.filter(Boolean).join(" "));
@@ -751,27 +759,160 @@ export function monitorBackoffDetailKey(detail: string | null | undefined): stri
   }
 }
 
-/** 待处理事项详情列的可见本地化文本；搜索与渲染共用同一份规则。 */
-export function incidentDetailText(
-  incident: Pick<Incident, "code" | "detail">,
+export type IncidentDetailContext = {
+  action?: string | null;
+  retryAllowed?: boolean;
+  accountAllowed?: boolean;
+  hasRun?: boolean;
+  taskKind?: string | null;
+  postMode?: string | null;
+  platform?: string | null;
+  roomId?: string | null;
+  surface?: "pending" | "history" | "drawer" | "media";
+};
+
+const QR_SUPPORTED_PLATFORMS = new Set(["bilibili", "douyu", "huya"]);
+
+/** 只有支持扫码的平台才引导“重新扫码”，其余平台（如抖音）仅引导更新 Cookie。 */
+export function platformSupportsQr(platform: string | null | undefined): boolean {
+  const id = (platform ?? "").trim().toLowerCase();
+  return id ? QR_SUPPORTED_PLATFORMS.has(id) : true;
+}
+
+export type IncidentDetailParts = {
+  summary: string;
+  actionHint: string | null;
+  fullText: string;
+};
+
+function formatIncidentBytes(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const bytes = Number(trimmed);
+  if (!Number.isFinite(bytes) || bytes < 0) return null;
+  const units = ["B", "KB", "MB", "GB"];
+  let value = bytes;
+  let index = 0;
+  while (value >= 1024 && index < units.length - 1) {
+    value /= 1024;
+    index += 1;
+  }
+  return `${value >= 100 || index === 0 ? Math.round(value) : value.toFixed(1)} ${units[index]}`;
+}
+
+function joinIncidentSummary(
+  summary: string,
+  hint: string | null,
+  lang?: string | null,
+): string {
+  if (!hint) return summary;
+  const english = (lang ?? "").trim().toLowerCase().startsWith("en");
+  const endsWithPunct = /[。！？.!?]$/.test(summary);
+  const sep = endsWithPunct ? (english ? " " : "") : english ? ". " : "。";
+  return `${summary}${sep}${hint}`;
+}
+
+/** 待处理事项详情列的结构化说明与下一步建议；渲染与搜索共用同一套规则。 */
+export function incidentDetailParts(
+  incident: Pick<Incident, "code" | "detail"> & { action?: string | null; roomId?: string | null; platform?: string | null },
   translate: (key: string, params?: Record<string, string>) => string,
   localizeMessage: (detail: string | null | undefined) => string | null,
+  context?: IncidentDetailContext,
+  lang?: string | null,
+): IncidentDetailParts | null {
+  const action = context?.action ?? incident.action ?? null;
+  if (incident.code === "login_expired") {
+    const supportsQr = platformSupportsQr(context?.platform ?? incident.platform);
+    const summary = translate("tasks.incidentLoginExpiredDetail");
+    const actionHint =
+      context?.accountAllowed === false
+        ? translate(
+            supportsQr
+              ? "tasks.incidentLoginExpiredHintNoAction"
+              : "tasks.incidentLoginExpiredHintCookieOnlyNoAction",
+          )
+        : translate(
+            supportsQr
+              ? "tasks.incidentLoginExpiredHint"
+              : "tasks.incidentLoginExpiredHintCookieOnly",
+          );
+    return { summary, actionHint, fullText: joinIncidentSummary(summary, actionHint, lang) };
+  }
+  if (incident.code === "ffmpeg_missing") {
+    const summary = translate("tasks.incidentFfmpegMissingDetail");
+    const actionHint = translate("tasks.incidentFfmpegMissingHint");
+    return { summary, actionHint, fullText: joinIncidentSummary(summary, actionHint, lang) };
+  }
+  if (incident.code === "disk_low") {
+    const free = formatIncidentBytes(incident.detail);
+    const summary = free
+      ? translate("tasks.incidentDiskLowDetailSpace", { free })
+      : translate("tasks.incidentDiskLowDetail");
+    const actionHint = translate("tasks.incidentDiskLowHint");
+    return { summary, actionHint, fullText: joinIncidentSummary(summary, actionHint, lang) };
+  }
+  if (incident.code === "monitor_backoff") {
+    const backoffKey = monitorBackoffDetailKey(incident.detail);
+    const rawDetail = backoffKey
+      ? translate(backoffKey)
+      : typeof incident.detail === "string" && incident.detail.trim()
+        ? incident.detail
+        : translate("tasks.incidentMonitorBackoffDetail");
+    const summary = localizeMessage(rawDetail) ?? rawDetail;
+    const isPaused = backoffKey === "tasks.incidentMonitorBackoffPaused";
+    const isRetryDeferred = backoffKey === "tasks.incidentMonitorBackoffRetry";
+    const canOpenRoom = action === "open_room" && (context?.roomId ?? incident.roomId) != null;
+    const hintKey = isPaused
+      ? canOpenRoom
+        ? "tasks.incidentMonitorBackoffPausedHintOpenRoom"
+        : "tasks.incidentMonitorBackoffPausedHint"
+      : isRetryDeferred
+        ? canOpenRoom
+          ? "tasks.incidentMonitorBackoffRetryHintOpenRoom"
+          : "tasks.incidentMonitorBackoffRetryHint"
+        : canOpenRoom
+          ? "tasks.incidentMonitorBackoffHintOpenRoom"
+          : "tasks.incidentMonitorBackoffHint";
+    const actionHint = translate(hintKey);
+    return { summary, actionHint, fullText: joinIncidentSummary(summary, actionHint, lang) };
+  }
+  if (incident.code === "task_failed" || incident.code === "record_failed") {
+    const localized = localizeMessage(incident.detail);
+    const failure = formatTaskFailureDisplay(
+      localized ?? incident.detail,
+      {
+        action,
+        retryAllowed: context?.retryAllowed === true,
+        taskKind: context?.taskKind ?? null,
+        postMode: context?.postMode ?? null,
+        incidentCode: incident.code,
+        hasRun: context?.hasRun === true,
+        surface: context?.surface ?? "pending",
+      },
+      translate,
+      lang,
+    );
+    return {
+      summary: failure.summary,
+      actionHint: failure.actionHint,
+      fullText: failure.fullText,
+    };
+  }
+  const text = localizeMessage(incident.detail);
+  if (text == null || !text.trim()) return null;
+  return { summary: text, actionHint: null, fullText: text };
+}
+
+/** 待处理事项详情列的可见本地化文本；搜索与渲染共用同一份规则。 */
+export function incidentDetailText(
+  incident: Pick<Incident, "code" | "detail"> & { action?: string | null; roomId?: string | null },
+  translate: (key: string, params?: Record<string, string>) => string,
+  localizeMessage: (detail: string | null | undefined) => string | null,
+  context?: IncidentDetailContext,
+  lang?: string | null,
 ): string | null {
-  const backoffKey =
-    incident.code === "monitor_backoff" ? monitorBackoffDetailKey(incident.detail) : null;
-  const detail =
-    incident.code === "login_expired"
-      ? translate("tasks.incidentLoginExpiredDetail")
-      : incident.code === "monitor_backoff"
-        ? backoffKey
-          ? translate(backoffKey)
-          : typeof incident.detail === "string" && incident.detail.trim()
-            ? incident.detail
-            : translate("tasks.incidentMonitorBackoffDetail")
-        : incident.code === "disk_low"
-          ? translate("tasks.incidentDiskLowDetail")
-          : incident.detail;
-  return localizeMessage(detail);
+  return incidentDetailParts(incident, translate, localizeMessage, context, lang)?.fullText ?? null;
 }
 
 export type IncidentDisplayInfo = {
@@ -796,9 +937,11 @@ export type IncidentPresentationContext = {
     run: RunView | undefined,
     room: RunRoom | null | undefined,
   ) => string;
-  incidentDetail?: (incident: Incident) => string | null;
+  incidentDetail?: (incident: Incident, context?: IncidentDetailContext) => string | null;
   translate?: (key: string, params?: Record<string, string>) => string;
   platformLabel?: PlatformLabel;
+  /** 可跳转账号设置的真实平台集合。 */
+  accountPlatforms?: ReadonlySet<string>;
 };
 
 type IncidentRunIndex = {
@@ -875,11 +1018,31 @@ export function prepareIncidentDisplays(
         ? incidentTitleText(incident, run, room, context.translate, platformLabel)
         : incident.title || "";
     const heading = incidentDisplayHeading(room, baseTitle);
-    const detail = context.incidentDetail
-      ? context.incidentDetail(incident)
-      : (incident.detail ?? null);
-    const typeLabel = context.translate ? context.translate(incidentTypeKey(incident, task)) : "";
     const platform = incident.platform ?? room?.platform ?? run?.room?.platform ?? null;
+    const isRetryAction =
+      incident.action === "retry_finalize" ||
+      incident.action === "retry_post" ||
+      incident.action === "retry_burn";
+    const retryAllowed = Boolean(isRetryAction && task?.sessionId && run && retryableTaskAllowed(run, task));
+    const detailContext: IncidentDetailContext = {
+      action: incident.action,
+      retryAllowed,
+      accountAllowed: context.accountPlatforms
+        ? Boolean(platform && context.accountPlatforms.has(platform))
+        : undefined,
+      hasRun: Boolean(run),
+      taskKind: task?.kind ?? null,
+      postMode: task?.detail ?? null,
+      platform,
+      roomId: incident.roomId,
+      surface: "pending",
+    };
+    const detail = context.incidentDetail
+      ? context.incidentDetail(incident, detailContext)
+      : context.translate
+        ? incidentDetailText(incident, context.translate, (value) => value ?? null, detailContext)
+        : (incident.detail ?? null);
+    const typeLabel = context.translate ? context.translate(incidentTypeKey(incident, task)) : "";
     // 只检索该行实际可见的副标题与平台/房间元信息，避免把平台级/系统级等范围词
     // 无条件拼进所有事项导致搜任一范围词命中全表。
     const subline = context.translate
@@ -894,8 +1057,8 @@ export function prepareIncidentDisplays(
       : "";
     const parts: Array<string | null | undefined> = [
       incident.id,
-      incident.title,
-      incident.detail,
+      incident.title ? sanitizeDisplayText(incident.title) : null,
+      incident.detail ? sanitizeDisplayText(incident.detail) : null,
       incident.code,
       incident.platform,
       incident.roomId,
@@ -1287,6 +1450,8 @@ export type ActionRequest = {
   roomKey: string;
   kindLabel: string;
   actionLabel?: string;
+  /** 明确存在“成品已保存但未加入媒体库”证据时，确认框说明会优先尝试补登记。 */
+  publishedUnregistered?: boolean;
   lines: string[];
 };
 
@@ -1357,10 +1522,15 @@ export function taskActionCopy(t: TFunction, request: ActionRequest): TaskAction
     };
   }
   const target = retryConfirmTarget(request);
-  const description = t("tasks.confirmRetryDesc", {
-    host: request.host,
-    kind: request.kindLabel,
-  });
+  const description = t(
+    request.publishedUnregistered
+      ? "tasks.confirmRetryPublishedDesc"
+      : "tasks.confirmRetryDesc",
+    {
+      host: request.host,
+      kind: request.kindLabel,
+    },
+  );
   return {
     title: t("tasks.confirmRetryTitle", { action: request.actionLabel ?? t("tasks.retry") }),
     description: target ? `${target.clipLabel} · ${description}` : description,

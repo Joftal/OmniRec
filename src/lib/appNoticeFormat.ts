@@ -1,3 +1,7 @@
+import { formatViewFailure } from "../features/watch/playbackErrorText.ts";
+import { recordingNoticeDetail } from "../features/tasks/taskEventText.ts";
+import { sanitizeDisplayText } from "./describeError.ts";
+
 export interface NoticeInput {
   kind: string;
   hostName: string;
@@ -32,6 +36,7 @@ export const PROXY_SETTINGS_ENTRY_KEY = "omnirec.settings.openPage";
 export const PROXY_SETTINGS_PAGE = "proxy";
 
 const KNOWN_PLATFORMS = new Set(["bilibili", "douyu", "huya", "douyin"]);
+const QR_PLATFORMS = new Set(["bilibili", "douyu", "huya"]);
 const PROXY_DERIVED_KINDS = new Set([
   "view_failed",
   "failed",
@@ -150,28 +155,39 @@ export function formatAppNotice(
     return formatProxyNotice(notice, translate);
   }
 
+  const safeHost = sanitizeDisplayText(notice.hostName);
+  if (notice.kind === "view_failed") {
+    const failure = formatViewFailure(notice.code, notice.detail, translate);
+    const body = failure?.hint
+      ? translate("notice.viewFailed.withHint", { host: safeHost, detail: failure.summary, hint: failure.hint })
+      : failure?.summary
+        ? translate("notice.viewFailed.body", { host: safeHost, detail: failure.summary })
+        : translate("notice.viewFailed.bodyNoDetail", { host: safeHost });
+    return { title: translate("notice.viewFailed.title"), body, toastType: "error" };
+  }
+
   const key =
     notice.kind === "disk_full"
       ? "diskFull"
       : notice.kind === "disk_lost"
         ? "diskLost"
-        : notice.kind === "view_failed"
-          ? "viewFailed"
-          : notice.kind === "credential_expired"
-            ? "credentialExpired"
-            : notice.kind === "quality_fallback"
-              ? "qualityFallback"
-              : notice.kind === "quality_above"
-                ? "qualityAbove"
-                : notice.kind === "quality_upgraded"
-                  ? "qualityUpgraded"
-                  : notice.kind === "quality_upgrade"
-                    ? "qualityUpgradeLegacy"
-                    : notice.kind;
+        : notice.kind === "credential_expired"
+          ? "credentialExpired"
+          : notice.kind === "quality_fallback"
+            ? "qualityFallback"
+            : notice.kind === "quality_above"
+              ? "qualityAbove"
+              : notice.kind === "quality_upgraded"
+                ? "qualityUpgraded"
+                : notice.kind === "quality_upgrade"
+                  ? "qualityUpgradeLegacy"
+                  : notice.kind;
 
-  const rawDetail = (notice.detail ?? "").trim();
+  const rawDetail = sanitizeDisplayText((notice.detail ?? "").trim());
   let detail = rawDetail;
-  if (notice.kind === "credential_expired") {
+  if (notice.kind === "failed") {
+    detail = recordingNoticeDetail(rawDetail, translate);
+  } else if (notice.kind === "credential_expired") {
     const platform = rawDetail.toLowerCase();
     detail = KNOWN_PLATFORMS.has(platform) ? translate(`platformName.${platform}`) : rawDetail;
   } else if (
@@ -183,15 +199,26 @@ export function formatAppNotice(
   }
 
   const title = translate(`notice.${key}.title`);
-  const body = translate(`notice.${key}.body`, {
-    host: notice.hostName,
+  const useNoDetailBody = notice.kind === "failed" && !detail;
+  const expiredPlatform = notice.kind === "credential_expired" ? rawDetail.toLowerCase() : "";
+  const bodyKey =
+    notice.kind === "credential_expired" && KNOWN_PLATFORMS.has(expiredPlatform)
+      ? QR_PLATFORMS.has(expiredPlatform)
+        ? "notice.credentialExpired.bodyQr"
+        : "notice.credentialExpired.bodyCookie"
+      : useNoDetailBody
+        ? `notice.${key}.bodyNoDetail`
+        : `notice.${key}.body`;
+  const body = translate(bodyKey, {
+    host: safeHost,
     platform: detail,
     detail,
   });
   const toastType: NoticeToastType =
-    notice.kind === "started" || notice.kind === "ended"
+    notice.kind === "started"
       ? "success"
-      : notice.kind === "quality_fallback" ||
+      : notice.kind === "ended" ||
+          notice.kind === "quality_fallback" ||
           notice.kind === "quality_above" ||
           notice.kind === "quality_upgraded" ||
           notice.kind === "quality_upgrade"

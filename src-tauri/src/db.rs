@@ -265,8 +265,8 @@ pub(crate) struct TaskCenterPage {
     pub tasks: Vec<TaskRecord>,
     pub attention_sessions: Vec<RecordSession>,
     pub attention_tasks: Vec<TaskRecord>,
-    /// 后处理取消但全组主文件均已登记，且没有待处理清单或发布回执。
-    pub registered_cancel_groups: std::collections::HashSet<String>,
+    /// 取消、中断或含空段的组中，所有非空主文件均已登记，且无待处理清单或发布回执。
+    pub registered_stopped_groups: std::collections::HashSet<String>,
 }
 
 /// 媒体库筛选条件：全部下推到 SQL，前端不再把 200 条拉回来自己过滤。
@@ -4364,33 +4364,47 @@ impl Db {
                     .map_err(db_err)?
                     .collect::<Result<_, _>>()
                     .map_err(db_err)?;
-        // 与分页持有同一把锁。仅逐组索引查找本页有取消结果的候选，不能在刷新时逐片读盘。
-        let cancelled: std::collections::HashSet<_> = sessions
+        // 重试中断时 session 仍保留旧结果。只为本页候选组核对登记，不逐片读盘。
+        let interrupted: std::collections::HashSet<_> = tasks
+            .iter()
+            .chain(&attention_tasks)
+            .filter(|task| {
+                task.state == "interrupted" && matches!(task.kind.as_str(), "post" | "remux")
+            })
+            .filter_map(|task| task.session_id.as_deref())
+            .collect();
+        let stopped: std::collections::HashSet<_> = sessions
             .iter()
             .chain(&attention_sessions)
-            .filter(|s| s.post_state == "cancelled")
+            .filter(|s| {
+                s.post_state == "cancelled"
+                    || interrupted.contains(s.id.as_str())
+                    || (s.reason.as_deref() == Some("empty") && s.group_id.is_some())
+            })
             .map(|s| s.group_id.as_deref().unwrap_or(&s.id))
             .collect();
-        let registered_cancel_groups = if cancelled.is_empty() {
+        let registered_stopped_groups = if stopped.is_empty() {
             Default::default()
         } else {
             let groups =
-                serde_json::to_string(&cancelled).map_err(|e| AppError::Internal(e.to_string()))?;
+                serde_json::to_string(&stopped).map_err(|e| AppError::Internal(e.to_string()))?;
             conn.prepare(
                 "SELECT g.value FROM json_each(?1) g
                  WHERE NOT EXISTS (SELECT 1 FROM source_pending WHERE group_id=g.value)
                    AND NOT EXISTS (
                      SELECT 1 FROM record_session s
                      WHERE COALESCE(s.group_id,s.id)=g.value AND s.status <> 'absorbed'
-                       AND (s.status <> 'finished' OR s.ended_at IS NULL
-                            OR s.post_state NOT IN ('done','cancelled')
-                            OR COALESCE(s.split_manifest,'') <> ''
+                       AND (s.ended_at IS NULL OR COALESCE(s.split_manifest,'') <> ''
                             OR EXISTS (SELECT 1 FROM post_output_receipt WHERE session_id=s.id)
-                            OR NOT EXISTS (
-                              SELECT 1 FROM media_file m
-                              WHERE m.session_id=s.id AND m.role='main' AND m.state='present'
-                                AND m.deleted_at IS NULL AND m.path=s.file_path
-                                AND m.size=s.file_size AND m.size>0
+                            OR NOT (
+                              (s.status='failed' AND COALESCE(s.reason,'')='empty' AND s.file_size=0)
+                              OR (s.status='finished' AND s.post_state IN ('done','cancelled','failed')
+                                  AND EXISTS (
+                                    SELECT 1 FROM media_file m
+                                    WHERE m.session_id=s.id AND m.role='main' AND m.state='present'
+                                      AND m.deleted_at IS NULL AND m.path=s.file_path
+                                      AND m.size=s.file_size AND m.size>0
+                                  ))
                             )))",
             )
             .map_err(db_err)?
@@ -4404,7 +4418,7 @@ impl Db {
             tasks,
             attention_sessions,
             attention_tasks,
-            registered_cancel_groups,
+            registered_stopped_groups,
         })
     }
 

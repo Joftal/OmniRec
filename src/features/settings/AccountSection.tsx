@@ -37,6 +37,7 @@ import {
   getPlatformVisual,
   platformBrandStyle,
 } from "../../components/ui/PlatformBadge";
+import { sanitizeDisplayText } from "../../lib/describeError";
 import { useNotify } from "../../lib/notify";
 import { addBusyKey, removeBusyKey } from "../../lib/busySet";
 import { useProxyRuntime } from "../../lib/proxy";
@@ -628,7 +629,7 @@ export default function AccountSection({
     (proxyWaiting
       ? waitMessage
       : (qr?.error ??
-        (qr ? (qr.poll ? qr.poll.message : t("account.qrWaiting")) : t("account.qrWaiting"))));
+        (qr ? (qr.poll ? sanitizeDisplayText(qr.poll.message) : t("account.qrWaiting")) : t("account.qrWaiting"))));
 
   // 本地先到点就先判失效，并释放后端扫码 session。
   useEffect(() => {
@@ -734,7 +735,7 @@ export default function AccountSection({
           window.clearInterval(timer);
           // 已在后端完成消费，按 platform:key 标记避免关闭弹窗时发多余的 cancel IPC。
           cancelledKeysRef.current.add(`${activePlatform}:${activeKey}`);
-          notify.success(poll.message);
+          notify.success(sanitizeDisplayText(poll.message));
           closeAuthModal();
           await load();
         }
@@ -1019,13 +1020,11 @@ export default function AccountSection({
                       <PlatformBadge platform={spec.id} size="sm" />
                       <div className="flex min-w-0 flex-1 items-center gap-1.5">
                         <span className="shrink-0 text-strong font-semibold text-ink">{name}</span>
-                        <span className="shrink-0 rounded-badge border border-line bg-raised px-1.5 py-px text-micro font-semibold text-muted">
+                        <StatusBadge size="sm">
                           {spec.supportsQr ? t("account.methodQr") : t("account.methodCookie")}
-                        </span>
+                        </StatusBadge>
                       </div>
-                      <span className="shrink-0 rounded-full border border-line px-2 py-0.5 text-meta font-semibold leading-4 text-muted">
-                        {t("account.notConnected")}
-                      </span>
+                      <StatusBadge size="sm">{t("account.notConnected")}</StatusBadge>
                     </div>
 
                     <p
@@ -1064,7 +1063,7 @@ export default function AccountSection({
               const hasRefreshWarn = statusWarn && Boolean(item.refreshStatus.message);
 
               const autoRefreshDesc = expired
-                ? t("account.expiredHint")
+                ? t(spec.supportsQr ? "account.expiredHintQr" : "account.expiredHintCookie")
                 : item.refreshable
                   ? t(spec.autoRefreshOnKey)
                   : t(spec.noRefreshKey);
@@ -1133,14 +1132,17 @@ export default function AccountSection({
                       <span className="truncate">{checkSummary ?? autoRefreshDesc}</span>
                     </p>
 
-                    {hasRefreshWarn ? (
-                      <p
-                        className="mt-0.5 truncate pl-[11px] text-meta leading-4 text-warn"
-                        title={item.refreshStatus.message ?? undefined}
-                      >
-                        {item.refreshStatus.message}
-                      </p>
-                    ) : showLastRotated ? (
+                    {hasRefreshWarn ? (() => {
+                      const safeRefreshMsg = sanitizeDisplayText(item.refreshStatus.message ?? "");
+                      return (
+                        <p
+                          className="mt-0.5 truncate pl-[11px] text-meta leading-4 text-warn"
+                          title={safeRefreshMsg || undefined}
+                        >
+                          {safeRefreshMsg}
+                        </p>
+                      );
+                    })() : showLastRotated ? (
                       <p className="mt-0.5 truncate pl-[11px] text-meta leading-4 text-faint">
                         {t("account.refreshLastRotated", {
                           time: refreshTime(item.refreshStatus.lastRefreshedAt),
@@ -1163,7 +1165,7 @@ export default function AccountSection({
                             disabled={isLoggingOut}
                             onClick={() => openAuthModal(spec.id)}
                           >
-                            {t("account.relogin")}
+                            {t(spec.supportsQr ? "account.relogin" : "account.updateCookie")}
                           </Button>
                         ) : (
                           <>
@@ -1313,14 +1315,9 @@ export default function AccountSection({
                     </p>
 
                     {counting && secondsLeft !== null ? (
-                      <span
-                        className={cx(
-                          "inline-block rounded-full bg-raised px-2.5 py-0.5 font-mono text-meta tabular-nums",
-                          secondsLeft <= 30 ? "text-warn" : "text-muted",
-                        )}
-                      >
+                      <StatusBadge size="sm" tone={secondsLeft <= 30 ? "warn" : "neutral"} className="font-mono tabular-nums">
                         {t("account.qrExpiresIn", { time: formatCountdown(secondsLeft) })}
-                      </span>
+                      </StatusBadge>
                     ) : null}
 
                     <p className="mx-auto max-w-[310px] text-caption leading-relaxed text-faint">

@@ -1,5 +1,6 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
+import { sanitizeErrorSummary } from "../lib/describeError";
 import { logUiError } from "../lib/uiLog";
 
 function Fallback({ detail }: { detail: string }) {
@@ -9,7 +10,7 @@ function Fallback({ detail }: { detail: string }) {
       <div className="max-w-[520px] space-y-3">
         <h1 className="text-heading font-semibold">{t("app.errorTitle")}</h1>
         <p className="text-body leading-5 text-muted">{t("app.errorBody")}</p>
-        <pre className="max-h-40 select-text overflow-auto rounded-ctl border border-line bg-raised p-3 font-mono text-meta leading-4 text-faint">
+        <pre className="max-h-40 select-text overflow-auto whitespace-pre-wrap wrap-anywhere rounded-ctl border border-line bg-raised p-3 font-mono text-meta leading-4 text-faint">
           {detail}
         </pre>
         <button
@@ -39,7 +40,7 @@ export default class ErrorBoundary extends Component<{ children: ReactNode }, St
   }
 
   render() {
-    if (this.state.error) return <Fallback detail={this.state.error.stack ?? this.state.error.message} />;
+    if (this.state.error) return <Fallback detail={sanitizeErrorSummary(this.state.error)} />;
     return this.props.children;
   }
 }

@@ -210,7 +210,7 @@ function TestOutcomeSummary({
       <div className="px-5 py-3">
         <InlineAlert tone="error">
           <p className="font-medium">{t("proxy.test.failedTitle")}</p>
-          <p className="mt-0.5 break-all text-caption leading-[17px]">{testError}</p>
+          <p className="mt-0.5 break-words wrap-anywhere text-caption leading-[17px]">{testError}</p>
         </InlineAlert>
       </div>
     );
@@ -1031,7 +1031,7 @@ export default function ProxySection({
               <p className="font-medium">{t("proxy.runtime.errorTitle")}</p>
               <p className="mt-0.5 text-caption leading-[17px]">
                 {t(`proxy.runtime.errors.${runtime.error}`, {
-                  defaultValue: t("proxy.runtime.errors.unknown", { code: runtime.error }),
+                  defaultValue: t("proxy.runtime.errors.unknown", { code: describeError(runtime.error) }),
                 })}
               </p>
             </InlineAlert>
@@ -1103,7 +1103,7 @@ export default function ProxySection({
           <div className="space-y-3 px-5 py-4">
             <InlineAlert tone="error">
               <p className="font-medium">{t("proxy.test.failedTitle")}</p>
-              <p className="mt-0.5 break-all text-caption leading-[17px]">{testError}</p>
+              <p className="mt-0.5 break-words wrap-anywhere text-caption leading-[17px]">{testError}</p>
             </InlineAlert>
             <Button
               size="sm"

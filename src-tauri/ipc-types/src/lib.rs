@@ -1605,9 +1605,9 @@ pub struct RunRoom {
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../../src/lib/bindings/")]
 pub struct StageView {
-    /// record | finalize | post | commit，或 merging / exporting
+    /// record | finalize | post | burn | commit，或 merging / exporting
     pub key: String,
-    /// pending | active | done | failed | cancelled | skipped
+    /// pending | active | queued | running | done | partial | failed | interrupted | cancelled | skipped
     pub state: String,
     pub detail: Option<String>,
     #[ts(type = "number | null")]

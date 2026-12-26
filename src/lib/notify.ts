@@ -1,6 +1,7 @@
 import { useMemo, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { useToastStack } from "../components/arc/toast-stack/toast-stack";
+import { sanitizeDisplayText } from "./describeError";
 import { describeError } from "./ipc";
 
 /** 统一提示入口：页面里的错误、成功、警告都走顶部中间的 ToastStack。 */
@@ -26,7 +27,7 @@ export function useNotify() {
         toast({
           type: "warning",
           title: describeError(message),
-          description,
+          description: description ? sanitizeDisplayText(description) : undefined,
         }),
       info: (title: string, description?: string) =>
         toast({ type: "info", title, description }),

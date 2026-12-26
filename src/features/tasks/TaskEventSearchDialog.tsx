@@ -16,7 +16,10 @@ import { useNotify } from "../../lib/notify";
 import { datetime as formatTime } from "../recording/recordingTime";
 import { stateLabel } from "./runStatus";
 import { taskEventCsvFilename } from "./taskEventCsvFilename";
-import { formatTaskMessage } from "./taskEventText";
+import {
+  formatTaskFailureDisplay,
+  formatTaskMessage,
+} from "./taskEventText";
 import {
   platformName,
   stageLabel,
@@ -296,14 +299,35 @@ export default function TaskEventSearchDialog({
           ) : result && result.hits.length > 0 ? (
             <ul className="flex flex-col">
               {result.hits.map((hit) => {
-                const message = hit.message
-                  ? formatTaskMessage(
-                      hit.message,
-                      taskMessageTranslator(t),
-                      i18n.resolvedLanguage ?? i18n.language,
+                const language = i18n.resolvedLanguage ?? i18n.language;
+                const tr = taskMessageTranslator(t);
+                const isFailureHit = hit.state === "failed" || hit.state === "interrupted";
+                const failure = isFailureHit
+                  ? formatTaskFailureDisplay(
+                      hit.message || null,
+                      { taskKind: hit.kind, retryAllowed: false, surface: "event" },
+                      tr,
+                      language,
                     )
                   : null;
+                const stageText = stageLabel(t, hit.stage);
+                const stateText = stateLabel(t, hit.state);
+                const stageStateText =
+                  stageText === stateText ? stateText : `${stageText} · ${stateText}`;
+                const formattedTime = formatTime(hit.at);
+                const message = !failure && hit.message
+                  ? formatTaskMessage(hit.message, tr, language)
+                  : null;
+                const showRaw = Boolean(
+                  failure?.diagnostic && failure.diagnostic !== failure.summary,
+                );
+                const hitTitle = failure
+                  ? showRaw
+                    ? `${failure.summary} · ${failure.diagnostic}`
+                    : failure.summary
+                  : message?.text ?? undefined;
                 const label = hitLabel(hit);
+                const ariaSummary = failure ? failure.summary : stageStateText;
                 return (
                   <li
                     key={hit.id}
@@ -312,12 +336,16 @@ export default function TaskEventSearchDialog({
                     <button
                       type="button"
                       onClick={() => locateHit(hit)}
-                      aria-label={t("taskDetail.eventLocateAria", { name: label })}
+                      aria-label={t("taskDetail.eventLocateAria", {
+                        name: label,
+                        time: formattedTime,
+                        summary: ariaSummary,
+                      })}
                       className="focus-ring min-w-0 flex-1 rounded-card px-1.5 py-2 text-left transition-colors hover:bg-raised/50"
                     >
                       <span className="flex items-start gap-3">
                         <span className="w-[128px] shrink-0 pt-0.5 font-mono text-meta tabular-nums text-faint">
-                          {formatTime(hit.at)}
+                          {formattedTime}
                         </span>
                         <span className="min-w-0 flex-1">
                           <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-caption">
@@ -326,7 +354,7 @@ export default function TaskEventSearchDialog({
                               {label}
                             </span>
                             <span className="min-w-0 wrap-anywhere text-meta text-faint">
-                              {stageLabel(t, hit.stage)} · {stateLabel(t, hit.state)}
+                              {stageStateText}
                               {hit.percent > 0 && hit.percent < 100 ? ` ${hit.percent}%` : ""}
                             </span>
                           </span>
@@ -339,19 +367,30 @@ export default function TaskEventSearchDialog({
                             </span>
                           ) : null}
                           <span
-                            className="mt-0.5 block whitespace-pre-line break-words wrap-anywhere text-caption leading-5 text-ink-soft"
-                            title={message?.text ?? undefined}
+                            className="mt-0.5 line-clamp-3 whitespace-pre-line break-words wrap-anywhere text-caption leading-5 text-ink-soft"
+                            title={hitTitle}
                           >
-                            {message
-                              ? message.lines.map((line, index) => (
-                                  <span
-                                    key={index}
-                                    className={cx("block", index > 0 && "mt-0.5 text-muted")}
-                                  >
-                                    {line}
+                            {failure ? (
+                              <>
+                                <span className="block">{failure.summary}</span>
+                                {showRaw ? (
+                                  <span className="mt-0.5 block font-mono text-meta text-faint">
+                                    {t("taskDetail.rawDiagnostic", { text: failure.diagnostic ?? "" })}
                                   </span>
-                                ))
-                              : "—"}
+                                ) : null}
+                              </>
+                            ) : message ? (
+                              message.lines.map((line, index) => (
+                                <span
+                                  key={index}
+                                  className={cx("block", index > 0 && "mt-0.5 text-muted")}
+                                >
+                                  {line}
+                                </span>
+                              ))
+                            ) : (
+                              "—"
+                            )}
                           </span>
                           <span className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-meta text-faint">
                             <span

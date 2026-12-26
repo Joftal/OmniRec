@@ -535,11 +535,14 @@ fn exact(msg: &str) -> Option<&'static str> {
         }
         "仍有未完成任务，请稍候再试" => "Tasks are still running. Try again shortly.",
         "合并临时目录清理失败" => "Failed to clean up the merge temporary folder.",
-        "转封装失败" => "Transcoding failed.",
+        "转封装失败" => "Remux failed.",
         "手动转封装完成并切换主文件" => {
-            "Manual transcoding finished and switched the main file."
+            "Manual remux finished and switched the main file."
         }
-        "已转封装为 MP4，源封装已保留" => "Transcoded to MP4; the source container was kept.",
+        "已转封装为 MP4，源封装已保留" => "Remuxed to MP4; the source container was kept.",
+        "转封装意外结束" => "Remux stopped unexpectedly.",
+        "自定义后处理意外结束" => "Custom post-processing stopped unexpectedly.",
+        "后处理意外结束" => "Post-processing stopped unexpectedly.",
         "后处理未完成" => "Post-processing did not finish.",
         "已把源封装移入回收站" => "Moved the source container to Trash.",
         "连续续录次数已用尽，已保存录到的内容。" => "Recording retry limit reached. The recorded content was saved.",
@@ -548,6 +551,7 @@ fn exact(msg: &str) -> Option<&'static str> {
         "直播平台暂时拒绝访问，录制已中断。" => "The streaming platform temporarily denied access. Recording was interrupted.",
         "直播平台暂时拒绝访问，录制已中断。已保存录到的内容。" => "The streaming platform temporarily denied access. Recording was interrupted. The captured footage has been saved.",
         "录制没有产生任何数据" => "The recording did not produce any data.",
+        "直播流长时间没有数据" => "The live stream stopped sending data.",
         "录像已保存。续录去重未完成，断流附近可能出现重复画面和声音。" => {
             "Recording saved. Stream-recovery deduplication was incomplete; repeated video and audio may appear around reconnects."
         }
@@ -586,6 +590,9 @@ fn exact(msg: &str) -> Option<&'static str> {
 
 /// 动态模板：值已经格式化进字符串，只能按前后缀拆回来。
 fn dynamic(msg: &str) -> Option<String> {
+    if let Some(status) = msg.strip_prefix("ffmpeg 异常退出：") {
+        return Some(format!("FFmpeg exited unexpectedly: {status}"));
+    }
     if let Some(translated) = translate_repair_message(msg) {
         return Some(translated);
     }
@@ -629,6 +636,40 @@ fn dynamic(msg: &str) -> Option<String> {
     if let Some(seconds) = between(msg, "弹幕烧录超时（", " 秒）") {
         return Some(format!(
             "Danmaku burn-in timed out after {seconds} seconds."
+        ));
+    }
+    for (zh_label, en_label) in [
+        ("转封装", "Remux"),
+        ("自定义后处理", "Custom post-processing"),
+        ("后处理", "Post-processing"),
+        ("合并", "Merge"),
+    ] {
+        if let Some(seconds) = msg
+            .strip_prefix(zh_label)
+            .and_then(|s| between(s, "超时（", " 秒）"))
+        {
+            return Some(format!("{en_label} timed out after {seconds} seconds."));
+        }
+        if let Some(rest) = msg
+            .strip_prefix(zh_label)
+            .and_then(|s| s.strip_prefix("失败："))
+        {
+            let (reason, detail) = rest.split_once('；').unwrap_or((rest, ""));
+            let (reason, code) = reason.split_once("（退出码 ").unwrap_or((reason, ""));
+            let mut message = format!("{en_label} failed: {}", exact(reason).unwrap_or(reason));
+            if let Some(code) = code.strip_suffix('）') {
+                message.push_str(&format!(" (exit code {code})"));
+            }
+            if !detail.is_empty() {
+                message.push_str(&format!(": {detail}"));
+            }
+            return Some(message);
+        }
+    }
+    if let Some(detail) = msg.strip_prefix("源封装校验失败：") {
+        return Some(format!(
+            "Source container validation failed: {}",
+            exact(detail).unwrap_or(detail)
         ));
     }
     if let Some(rest) = msg.strip_prefix("弹幕烧录失败：") {
@@ -1205,6 +1246,26 @@ fn translate_repair_message(msg: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recording_interruptions_keep_status_in_english_diagnostics() {
+        for status in [
+            "exit status: 183",
+            "exit code: -1094995529",
+            "signal: 9 (SIGKILL)",
+        ] {
+            let source = format!("ffmpeg 异常退出：{status}");
+            assert_eq!(localize_task_message_for(&source, false), source);
+            assert_eq!(
+                translate_to_english(&source),
+                format!("FFmpeg exited unexpectedly: {status}")
+            );
+        }
+        assert_eq!(
+            translate_to_english("直播流长时间没有数据"),
+            "The live stream stopped sending data."
+        );
+    }
 
     #[test]
     fn translates_static_and_dynamic_messages() {

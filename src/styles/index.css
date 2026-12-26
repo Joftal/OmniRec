@@ -189,6 +189,13 @@ body {
 
 .tnum { font-variant-numeric: tabular-nums; }
 
+/* 视频上的文字用阴影保持对比度，缩略图可另加边缘渐变。 */
+.media-caption {
+  pointer-events: none;
+  color: white;
+  text-shadow: 0 0 2px black, 0 1px 2px rgb(0 0 0 / 90%);
+}
+
 /* 平台品牌图标徽章与已连接账号左侧色条：浅/深色主题通过 --brand / --brand-dark 自动适配。 */
 .platform-icon-frame {
   box-shadow:
@@ -359,28 +366,21 @@ input[type="number"]::-webkit-outer-spin-button {
   contain-intrinsic-size: 76px;
 }
 
-/* 标签徽章：色相由标签文本决定，同一标签在各处颜色一致。 */
+/* 只读房间标签按文本取色，编辑态由 TagInput 单独处理。 */
 .tag-badge {
   --tag-h: 220;
-  display: inline-flex;
+  display: inline-block;
   min-width: 0;
   max-width: 100%;
-  align-items: center;
   overflow: hidden;
-  border: 1px solid hsl(var(--tag-h) 65% 50% / 0.28);
-  border-radius: var(--radius-badge);
-  background: hsl(var(--tag-h) 65% 50% / 0.1);
-  padding: 1px 5px;
-  color: hsl(var(--tag-h) 55% 35%);
-  font-size: var(--text-micro);
+  color: hsl(var(--tag-h) 55% 30%);
+  font-size: var(--text-meta);
   font-weight: 500;
-  line-height: 12px;
+  line-height: 16px;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
 :root[data-theme="dark"] .tag-badge {
-  border-color: hsl(var(--tag-h) 70% 62% / 0.3);
-  background: hsl(var(--tag-h) 70% 62% / 0.16);
   color: hsl(var(--tag-h) 75% 78%);
 }
 

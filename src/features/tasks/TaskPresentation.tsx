@@ -19,6 +19,7 @@ import { lineText, qualityPendingText, qualityText } from "../../lib/platformTex
 import { mediaSpecLabel } from "../recording/mediaSpec";
 import { recordingSpecLines, stripQualityMediaSuffix, type MediaSpecInput } from "../recording/mediaSpecCore";
 import { runStatus, stateLabel } from "./runStatus";
+import { stagesWithExports } from "./stageTimeline";
 import {
   formatTaskMessage,
   localizeTaskMessage,
@@ -350,12 +351,13 @@ function stageToneClass(state: string, activeClass: string): string {
  *  避免“录制 录制中”这类重复标签。长英文或窄抽屉下按项换行，不把相邻阶段挤出容器。 */
 export function StageRail({ run, status }: { run: RunView; status: CurrentStatus }) {
   const { t } = useTranslation();
+  const stages = stagesWithExports(run);
   return (
     <ol
       className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1.5"
       aria-label={t("taskDetail.stageRailLabel")}
     >
-      {run.stages.map((stage, index) => {
+      {stages.map((stage, index) => {
         const activeClass = stage.key === "record" ? STATUS_TEXT[status.tone] : "text-accent-text";
         const pending = stage.state === "pending";
         const activeRecord = stage.state === "active" && stage.key === "record";
@@ -380,7 +382,7 @@ export function StageRail({ run, status }: { run: RunView; status: CurrentStatus
                 aria-hidden
                 className={cx(
                   "h-px w-3 shrink-0",
-                  run.stages[index - 1]?.state === "done" ? "bg-live/35" : "bg-line",
+                  stages[index - 1]?.state === "done" ? "bg-live/35" : "bg-line",
                 )}
               />
             ) : null}

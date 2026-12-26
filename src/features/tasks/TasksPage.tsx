@@ -95,6 +95,8 @@ import {
   fetchIdleTaskPageData,
   shouldFetchRoomViews,
 } from "./taskPolling";
+import { parsePublishedUnregistered } from "../../lib/describeError";
+import { formatTaskActionError, formatTaskFailureDisplay } from "./taskEventText";
 import { recallTasksView, rememberTasksViewIfActive } from "./tasksViewMemory";
 import {
   ACTIVE_RUN_STATES,
@@ -136,6 +138,7 @@ import {
   validateActionRequest,
   validQueuedAt,
   type ActionRequest,
+  type IncidentDetailContext,
   type ListFilters,
   type SortMap,
   type TaskTab,
@@ -1489,8 +1492,36 @@ export default function TasksPage({
     const kindLabel = taskKindLabel(t, task);
     const actionLabel = t(retryActionLabelKey(task));
     const clipLabel = clipText(t, task);
-    const failure =
-      localizedTaskText(t, language, task.message) || localizedTaskText(t, language, task.detail);
+    const retryAction =
+      task.kind === "burn"
+        ? "retry_burn"
+        : task.kind === "finalize"
+          ? "retry_finalize"
+          : "retry_post";
+    const failureDisplay = formatTaskFailureDisplay(
+      task.message ? localizedTaskText(t, language, task.message) ?? task.message : null,
+      {
+        action: retryAction,
+        retryAllowed: true,
+        taskKind: task.kind,
+        postMode: task.detail,
+        hasRun: true,
+        surface: "dialog",
+      },
+      taskMessageTranslator(t),
+      language,
+    );
+    const publishedMeta =
+      task.message && (task.kind === "burn" || task.kind === "post" || task.kind === "remux")
+        ? parsePublishedUnregistered(task.message)
+        : null;
+    const isPublishedUnregistered = Boolean(
+      publishedMeta && (publishedMeta.kind === "burn" || publishedMeta.kind === "post"),
+    );
+    const confirmLines = [failureDisplay.summary];
+    if (!isPublishedUnregistered && failureDisplay.actionHint) {
+      confirmLines.push(failureDisplay.actionHint);
+    }
     armListConfirmFocus(owner.id, source);
     setConfirmRequest({
       kind: "retry",
@@ -1508,7 +1539,8 @@ export default function TasksPage({
       clipLabel,
       clipIndex: task.clipIndex,
       clipCount: task.clipCount,
-      lines: failure ? [failure] : [],
+      publishedUnregistered: isPublishedUnregistered,
+      lines: confirmLines,
     });
   };
 
@@ -1697,7 +1729,22 @@ export default function TasksPage({
       notifyStarted: (kind) => notify.info(t(retryStartedNoticeKey(kind))),
       notifySucceeded: (kind) => notify.success(t(retryDoneNoticeKey(kind))),
       notifyCancelled: () => notify.info(t("tasks.retryCancelled")),
-      notifyFailed: (_kind, err) => notify.error(err, t("tasks.retryFailed")),
+      notifyFailed: (_kind, err) =>
+        notify.error(
+          formatTaskActionError(
+            err,
+            {
+              action: "open_task",
+              retryAllowed: false,
+              taskKind: task.kind,
+              postMode: task.detail,
+              surface: "media",
+            },
+            taskMessageTranslator(t),
+            i18n.resolvedLanguage ?? i18n.language,
+          ),
+          t("tasks.retryFailed"),
+        ),
       reveal: (isPending) => {
         void revealAfterRetry(request.runId, run, isPending);
       },
@@ -1752,12 +1799,14 @@ export default function TasksPage({
   );
 
   const incidentDetail = useCallback(
-    (incident: Incident) => {
+    (incident: Incident, context?: IncidentDetailContext) => {
       const language = i18n.resolvedLanguage ?? i18n.language;
       return incidentDetailText(
         incident,
         (key, params) => (params ? t(key, params) : t(key)),
         (detail) => localizedTaskText(t, language, detail),
+        context,
+        language,
       );
     },
     [i18n.language, i18n.resolvedLanguage, t],

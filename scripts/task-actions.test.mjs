@@ -1159,7 +1159,7 @@ test("retry confirmation targets the clip/type visibly and in accessible descrip
   };
 
   const zhCopy = taskActionCopy(zhT, request);
-  assert.equal(zhCopy.title, "开始重试后处理？");
+  assert.equal(zhCopy.title, "重试后处理？");
   assert.equal(zhCopy.confirmLabel, "开始重试");
   assert.equal(zhCopy.cancelLabel, "暂不重试");
   assert.match(zhCopy.description, /^片段 2 \/ 3 · /, "description exposes clip visibly and to screen readers");
@@ -1193,7 +1193,7 @@ test("retry confirmation targets the clip/type visibly and in accessible descrip
   assert.deepEqual(retryConfirmTarget(single), null);
   assert.equal(
     singleCopy.description,
-    "将重新执行 主播甲 的后处理，沿用已保留的原始文件；重试期间任务会回到进行中，完成后自动入库",
+    "将重新执行主播甲的后处理。重试期间任务会回到进行中，完成后请查看状态和媒体库。",
   );
   assert.doesNotMatch(singleCopy.description, /片段/);
   assert.equal(singleCopy.title, zhCopy.title);
@@ -1215,7 +1215,7 @@ test("retry confirmation targets the clip/type visibly and in accessible descrip
   assert.ok(retryStart > 0 && retryEnd > retryStart);
   const retryBody = tasksPage.slice(retryStart, retryEnd);
   assert.match(retryBody, /const clipLabel = clipText\(t, task\);/);
-  assert.match(retryBody, /setConfirmRequest\(\{[\s\S]*?clipLabel,[\s\S]*?lines: failure \? \[failure\] : \[\],/);
+  assert.match(retryBody, /setConfirmRequest\(\{[\s\S]*?clipLabel,[\s\S]*?lines: confirmLines,/);
   assert.doesNotMatch(retryBody, /`片段 \$\{|`Clip \$\{|task\.clipIndex\}/);
 
   // 接线回归：TaskActions 使用共享文案/目标判定，把片段号与类型渲染在 alertdialog 可见摘要中，错误行仍显示。

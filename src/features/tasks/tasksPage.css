@@ -221,14 +221,6 @@
 }
 
 .tasks-tab-count {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 18px;
-  height: 17px;
-  padding: 0 5px;
-  border-radius: var(--radius-badge);
-  background: var(--c-raised);
   color: var(--c-muted);
   font-size: var(--text-meta);
   font-weight: 500;
@@ -236,7 +228,6 @@
 }
 
 .tasks-tab[aria-selected="true"] .tasks-tab-count {
-  background: var(--c-accent-soft);
   color: var(--c-accent-text);
 }
 
@@ -267,6 +258,14 @@
   overflow-wrap: anywhere;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
+}
+
+.tasks-timeline-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.6fr);
+  align-items: baseline;
+  column-gap: 12px;
+  overflow-wrap: anywhere;
 }
 
 /* ---------- task toolbar ---------- */
@@ -525,8 +524,8 @@
 
 .tasks-table[data-tab="pending"] .tasks-grid-row {
   grid-template-columns:
-    minmax(206px, 1.8fr) minmax(104px, 0.94fr) minmax(112px, 0.8fr) minmax(150px, 1.38fr)
-    72px 272px;
+    minmax(200px, 1.6fr) minmax(100px, 0.85fr) minmax(100px, 0.72fr) minmax(220px, 1.9fr)
+    72px 236px;
 }
 
 .tasks-table[data-tab="history"] .tasks-grid-row {
@@ -867,35 +866,6 @@
   white-space: nowrap;
 }
 
-.tasks-tag-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 3px;
-  min-width: 0;
-}
-
-.tasks-mini-tag {
-  display: inline-flex;
-  align-items: center;
-  height: 15px;
-  padding: 0 4px;
-  border-radius: var(--radius-badge);
-  font-size: var(--text-micro);
-  font-weight: 500;
-  line-height: 1;
-  white-space: nowrap;
-}
-
-.tasks-mini-tag[data-tone="warn"] {
-  background: color-mix(in oklab, var(--c-warn) 12%, transparent);
-  color: var(--c-warn);
-}
-
-.tasks-mini-tag[data-tone="neutral"] {
-  background: var(--c-raised);
-  color: var(--c-muted);
-}
-
 .tasks-cell-time {
   font-variant-numeric: tabular-nums;
 }
@@ -981,6 +951,31 @@
   overflow-wrap: anywhere;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
+}
+
+.tasks-detail-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.tasks-detail-line {
+  display: -webkit-box;
+  overflow: hidden;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 1;
+}
+
+.tasks-detail-hint {
+  display: -webkit-box;
+  overflow: hidden;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 1;
 }
 
 .tasks-body-empty {

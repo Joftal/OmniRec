@@ -1,4 +1,11 @@
+import { formatPlaybackError } from "../watch/playbackErrorText";
+import { sanitizeDisplayText } from "../../lib/describeError";
 import { autoMergeSpaceText } from "../tasks/autoMergePlan";
+import {
+  formatTaskActionError,
+  formatTaskFailureDisplay,
+  localizeTaskMessage,
+} from "../tasks/taskEventText";
 import {
   clipSpecInput,
   groupSpecInput,
@@ -414,7 +421,7 @@ function DedupHint({
     return <p className="text-meta leading-4 text-faint">{t(summary.insufficient > 0 ? "media.dedupNone" : "media.dedupClean")}</p>;
   }
   return (
-    <div className="rounded-badge bg-raised/60 px-1.5 py-1 text-meta leading-4">
+    <div className="text-meta leading-4">
       <div className="font-medium text-accent-text">
         {t("media.dedupEstimate", {
           duration: formatDurationFine(Math.max(0, group.durationMs - summary.overlapMs)),
@@ -571,20 +578,6 @@ function MergeTranscodeDialog({
   );
 }
 
-function PlatformChip({ platform, dark }: { platform: string; dark?: boolean }) {
-  const { t } = useTranslation();
-  return (
-    <span
-      className={
-        "shrink-0 rounded-badge px-1.5 py-0.5 text-meta leading-none " +
-        (dark ? "bg-black/50 text-white/85 backdrop-blur-sm" : "bg-raised text-muted")
-      }
-    >
-      {t("platformName." + platform, { defaultValue: platform })}
-    </span>
-  );
-}
-
 /** 单个直播间的录制文件：从场次列表进入，不再有全局主播墙。 */
 export default function RoomRecordingsPage({
   room,
@@ -599,7 +592,7 @@ export default function RoomRecordingsPage({
 }) {
   const [failedAvatar, setFailedAvatar] = useState<string | null>(null);
   const avatarSrc = usePlatformImage(room.platform, room.avatarUrl);
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   // 回放页的临时覆盖只属于本页；离开就恢复全局默认。
   useEffect(() => () => useDanmakuPrefs.getState().resetOverride(), []);
   useEffect(() => {
@@ -2248,7 +2241,7 @@ export default function RoomRecordingsPage({
             const base = t(key);
             notify.error(
               preflight.blockedDetail
-                ? t("burn.withDetail", { message: base, detail: preflight.blockedDetail })
+                ? t("burn.withDetail", { message: base, detail: sanitizeDisplayText(preflight.blockedDetail) })
                 : base,
             );
             return;
@@ -2387,7 +2380,21 @@ export default function RoomRecordingsPage({
       }
       await loadFiles(0, { silent: true, keepDepth: true });
     } catch (err) {
-      notify.error(err, t("media.postFailed"));
+      notify.error(
+        formatTaskActionError(
+          err,
+          {
+            action: "open_task",
+            retryAllowed: false,
+            taskKind: kind === "burn" ? "burn" : "post",
+            postMode: kind === "remux" ? "convert" : item.postMode,
+            surface: "media",
+          },
+          (key, params) => (params ? t(key, params) : t(key)),
+          i18n.resolvedLanguage ?? i18n.language,
+        ),
+        t("media.postFailed"),
+      );
       await loadFiles(0, { silent: true, keepDepth: true });
     } finally {
       setBusy(null);
@@ -2404,7 +2411,21 @@ export default function RoomRecordingsPage({
       notify.success(t("media.retryDone", { size: formatSize(result.size) }), retrySpec);
       await loadFiles(0, { silent: true, keepDepth: true });
     } catch (err) {
-      notify.error(err, t("media.postFailed"));
+      notify.error(
+        formatTaskActionError(
+          err,
+          {
+            action: "open_task",
+            retryAllowed: false,
+            taskKind: "post",
+            postMode: item.postMode,
+            surface: "media",
+          },
+          (key, params) => (params ? t(key, params) : t(key)),
+          i18n.resolvedLanguage ?? i18n.language,
+        ),
+        t("media.postFailed"),
+      );
       await loadFiles(0, { silent: true, keepDepth: true });
     } finally {
       setBusy(null);
@@ -2420,7 +2441,20 @@ export default function RoomRecordingsPage({
       await applyBurnSuccess(item, result);
       await loadFiles(0, { silent: true, keepDepth: true });
     } catch (err) {
-      notify.error(err, t("media.burnFailed"));
+      notify.error(
+        formatTaskActionError(
+          err,
+          {
+            action: "open_task",
+            retryAllowed: false,
+            taskKind: "burn",
+            surface: "media",
+          },
+          (key, params) => (params ? t(key, params) : t(key)),
+          i18n.resolvedLanguage ?? i18n.language,
+        ),
+        t("media.burnFailed"),
+      );
       await loadFiles(0, { silent: true, keepDepth: true });
     } finally {
       setBusy(null);
@@ -2678,7 +2712,8 @@ export default function RoomRecordingsPage({
         title={room.hostName || room.roomKey}
         subtitle={
           <span className="flex flex-wrap items-center gap-2">
-            <PlatformChip platform={room.platform} />
+            <span className="shrink-0">{t("platformName." + room.platform, { defaultValue: room.platform })}</span>
+            <span className="text-line">·</span>
             <span className="truncate">{room.title || room.canonicalUrl}</span>
             <span className="text-line">·</span>
             <span className="font-mono tabular-nums">{room.roomKey}</span>
@@ -2821,9 +2856,22 @@ export default function RoomRecordingsPage({
                       </span>
                     </button>
 
-                    <span className="pointer-events-none absolute left-2 top-2 rounded-badge bg-black/55 px-1.5 py-[3px] text-meta font-medium leading-none text-white/90 backdrop-blur-[2px]">
-                      {t("platformName." + item.platform, { defaultValue: item.platform })}
-                    </span>
+                    <div className="media-caption absolute inset-x-0 top-0 bg-gradient-to-b from-black/80 via-black/55 to-transparent px-2 pt-2 pb-5 text-meta leading-4">
+                      <span className="font-medium">
+                        {t("platformName." + item.platform, { defaultValue: item.platform })}
+                      </span>
+                      {!job && !burnRetryable && !retryable ? (
+                        <span className="block">
+                          {item.postMode === "convert"
+                            ? t("media.postConverted")
+                            : item.postMode === "custom"
+                              ? t("media.postCustom")
+                              : t("media.postSource")}
+                          {groupHasBurn ? " · " + t("media.hasBurn") : ""}
+                          {item.sourceDeleted ? " · " + t("media.sourceDeleted") : ""}
+                        </span>
+                      ) : null}
+                    </div>
 
                     {job && jobClip ? (
                       <button
@@ -2837,65 +2885,95 @@ export default function RoomRecordingsPage({
                       </button>
                     ) : (
                       <>
-                        {burnRetryable ? (
-                          <button
-                            type="button"
-                            onClick={() => burnRetryClip && void burnRetryOne(burnRetryClip)}
-                            title={burnRetryClip?.burnError ?? undefined}
-                            className="focus-ring absolute left-2 top-[26px] z-10 rounded-badge bg-black/60 px-1.5 py-[3px] text-micro leading-none text-player-warning backdrop-blur-[2px] hover:bg-black/80"
-                          >
-                            {burnRetryClip?.burnState === "cancelled"
-                              ? t("media.burnCancelled")
-                              : t("media.burnFailed")}{" "}
-                            · {t("media.retryBurn")}
-                            {groupHasBurn ? " · " + t("media.hasBurn") : ""}
-                          </button>
-                        ) : null}
-                        {retryable ? (
-                          <button
-                            type="button"
-                            onClick={() => retryClip && void retryOne(retryClip)}
-                            title={retryClip?.postError ?? undefined}
-                            className={cx(
-                              "focus-ring absolute left-2 z-10 rounded-badge bg-black/60 px-1.5 py-[3px] text-micro leading-none text-player-danger backdrop-blur-[2px] hover:bg-black/80",
-                              burnRetryable ? "top-[46px]" : "top-[26px]",
-                            )}
-                          >
-                            {retryClip?.postState === "cancelled"
-                              ? t("media.postCancelled")
-                              : t("media.postFailed")}{" "}
-                            · {t("media.retry")}
-                          </button>
-                        ) : null}
-                        {!burnRetryable && !retryable ? (
-                          <span className="pointer-events-none absolute left-2 top-[26px] rounded-badge bg-black/55 px-1.5 py-[3px] text-meta leading-none text-white/85 backdrop-blur-[2px]">
-                            {item.postMode === "convert"
-                              ? t("media.postConverted")
-                              : item.postMode === "custom"
-                                ? t("media.postCustom")
-                                : t("media.postSource")}
-                            {groupHasBurn ? " · " + t("media.hasBurn") : ""}
-                            {item.sourceDeleted ? " · " + t("media.sourceDeleted") : ""}
-                          </span>
-                        ) : null}
+                        {burnRetryable ? (() => {
+                          const lang = i18n.resolvedLanguage ?? i18n.language;
+                          const tr = (key: string, params?: Record<string, string>) =>
+                            params ? t(key, params) : t(key);
+                          const burnFailureTitle =
+                            burnRetryClip?.burnState === "cancelled"
+                              ? t("media.burnCancelledRetryHint")
+                              : formatTaskFailureDisplay(
+                                  burnRetryClip?.burnError
+                                    ? localizeTaskMessage(burnRetryClip.burnError, tr, lang) ?? burnRetryClip.burnError
+                                    : null,
+                                  { action: "retry_burn", retryAllowed: true, taskKind: "burn", hasRun: false, surface: "media" },
+                                  tr,
+                                  lang,
+                                ).fullText;
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => burnRetryClip && void burnRetryOne(burnRetryClip)}
+                              title={burnFailureTitle}
+                              className="focus-ring absolute left-2 top-[26px] z-10 rounded-badge bg-black/60 px-1.5 py-[3px] text-micro leading-none text-player-warning backdrop-blur-[2px] hover:bg-black/80"
+                            >
+                              {burnRetryClip?.burnState === "cancelled"
+                                ? t("media.burnCancelled")
+                                : t("media.burnFailed")}{" "}
+                              · {t("media.retryBurn")}
+                              {groupHasBurn ? " · " + t("media.hasBurn") : ""}
+                            </button>
+                          );
+                        })() : null}
+                        {retryable ? (() => {
+                          const lang = i18n.resolvedLanguage ?? i18n.language;
+                          const tr = (key: string, params?: Record<string, string>) =>
+                            params ? t(key, params) : t(key);
+                          const postFailureTitle =
+                            retryClip?.postState === "cancelled"
+                              ? t("media.postCancelledRetryHint", { label: t("media.retry") })
+                              : formatTaskFailureDisplay(
+                                  retryClip?.postError
+                                    ? localizeTaskMessage(retryClip.postError, tr, lang) ?? retryClip.postError
+                                    : null,
+                                  {
+                                    action: "retry_post",
+                                    retryAllowed: true,
+                                    retryLabel: t("media.retry"),
+                                    taskKind: "post",
+                                    postMode: retryClip?.postMode ?? null,
+                                    hasRun: false,
+                                    surface: "media",
+                                  },
+                                  tr,
+                                  lang,
+                                ).fullText;
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => retryClip && void retryOne(retryClip)}
+                              title={postFailureTitle}
+                              className={cx(
+                                "focus-ring absolute left-2 z-10 rounded-badge bg-black/60 px-1.5 py-[3px] text-micro leading-none text-player-danger backdrop-blur-[2px] hover:bg-black/80",
+                                burnRetryable ? "top-[46px]" : "top-[26px]",
+                              )}
+                            >
+                              {retryClip?.postState === "cancelled"
+                                ? t("media.postCancelled")
+                                : t("media.postFailed")}{" "}
+                              · {t("media.retry")}
+                            </button>
+                          );
+                        })() : null}
                       </>
                     )}
 
-                    <span className="pointer-events-none absolute bottom-2 left-2 rounded-badge bg-black/60 px-1.5 py-[3px] font-mono text-meta tabular-nums leading-none text-white/90">
-                      {formatDuration(group.durationMs)}
-                    </span>
-                    {group.danmakuCount > 0 ? (
-                      <span className="pointer-events-none absolute bottom-2 right-2 rounded-badge bg-black/60 px-1.5 py-[3px] text-meta leading-none text-white/85">
-                        {t("media.danmakuCount", { n: group.danmakuCount })}
-                      </span>
-                    ) : null}
+                    <div className="media-caption absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 bg-gradient-to-t from-black/80 via-black/45 to-transparent px-2 pt-4 pb-1.5 text-meta leading-4">
+                      <span className="font-mono tabular-nums">{formatDuration(group.durationMs)}</span>
+                      {group.danmakuCount > 0 ? (
+                        <span>{t("media.danmakuCount", { n: group.danmakuCount })}</span>
+                      ) : null}
+                    </div>
                     {isPlaying ? (
                       <span className="pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-accent" />
                     ) : null}
                   </div>
 
                   <div className="flex min-h-0 flex-1 flex-col gap-1 px-3 py-2.5">
-                    <h3 className="line-clamp-2 text-body font-medium leading-[1.45] text-ink">
+                    <h3
+                      className="line-clamp-2 text-body font-medium leading-[1.45] text-ink"
+                      title={item.title || item.hostName || item.id}
+                    >
                       {item.title || item.hostName || item.id}
                     </h3>
                     <p
@@ -2905,7 +2983,7 @@ export default function RoomRecordingsPage({
                       {groupSpecLabel}
                     </p>
                     {item.sourcePath && item.sourcePath !== item.path ? (
-                      <div className="mt-0.5 space-y-0.5 rounded-badge bg-raised/60 px-1.5 py-1 text-meta leading-4">
+                      <div className="mt-0.5 space-y-0.5 text-meta leading-4">
                         <div className="flex min-w-0 items-center gap-1">
                           <span className="shrink-0 text-faint">{t("media.mainFile")}</span>
                           <span className="truncate font-mono text-muted" title={item.path}>
@@ -3282,7 +3360,17 @@ export default function RoomRecordingsPage({
                           ? (next) => handlePlaybackStats(playingSourceKey, next)
                           : undefined
                       }
-                      onFatal={(detail) => notify.error(detail, t("media.playFailed"))}
+                      onFatal={(detail) =>
+                        notify.error(
+                          formatPlaybackError(
+                            detail,
+                            "replay",
+                            (key) => t(key),
+                            i18n.resolvedLanguage ?? i18n.language,
+                          ).fullText,
+                          t("media.playFailed"),
+                        )
+                      }
                       durationMs={playingDurationMs}
                       startMs={playing.playback.startMs}
                       windowMs={playing.playback.windowMs}
@@ -3583,14 +3671,66 @@ export default function RoomRecordingsPage({
                               : playing.item.path,
                         )}
                       </p>
-                      {playing.item.burnState === "failed" || playing.item.burnState === "cancelled" ? (
-                        <p className="mt-1 text-meta leading-4 text-player-warning/80">
-                          {playing.item.burnState === "cancelled"
-                            ? t("media.burnCancelled")
-                            : t("media.burnFailed")}
-                          {playing.item.burnError ? " · " + playing.item.burnError : ""}
-                        </p>
-                      ) : null}
+                      {playing.item.burnState === "failed" || playing.item.burnState === "cancelled" ? (() => {
+                        const lang = i18n.resolvedLanguage ?? i18n.language;
+                        const tr = (key: string, params?: Record<string, string>) =>
+                          params ? t(key, params) : t(key);
+                        const detail =
+                          playing.item.burnState === "cancelled"
+                            ? canRetryBurn
+                              ? t("media.burnCancelledRetryHint")
+                              : null
+                            : formatTaskFailureDisplay(
+                                playing.item.burnError
+                                  ? localizeTaskMessage(playing.item.burnError, tr, lang) ?? playing.item.burnError
+                                  : null,
+                                { action: "retry_burn", retryAllowed: canRetryBurn, taskKind: "burn", hasRun: false, surface: "media" },
+                                tr,
+                                lang,
+                              ).fullText;
+                        return (
+                          <p className="mt-1 wrap-anywhere text-meta leading-4 text-player-warning/80">
+                            {detail ??
+                              (playing.item.burnState === "cancelled"
+                                ? t("media.burnCancelled")
+                                : t("media.burnFailed"))}
+                          </p>
+                        );
+                      })() : null}
+                      {playing.item.postState === "failed" || playing.item.postState === "cancelled" ? (() => {
+                        const lang = i18n.resolvedLanguage ?? i18n.language;
+                        const tr = (key: string, params?: Record<string, string>) =>
+                          params ? t(key, params) : t(key);
+                        const detail =
+                          playing.item.postState === "cancelled"
+                            ? canRetryPost
+                              ? t("media.postCancelledRetryHint", { label: t("media.retry") })
+                              : null
+                            : formatTaskFailureDisplay(
+                                playing.item.postError
+                                  ? localizeTaskMessage(playing.item.postError, tr, lang) ?? playing.item.postError
+                                  : null,
+                                {
+                                  action: "retry_post",
+                                  retryAllowed: canRetryPost,
+                                  retryLabel: t("media.retry"),
+                                  taskKind: "post",
+                                  postMode: playing.item.postMode ?? null,
+                                  hasRun: false,
+                                  surface: "media",
+                                },
+                                tr,
+                                lang,
+                              ).fullText;
+                        return (
+                          <p className="mt-1 wrap-anywhere text-meta leading-4 text-player-warning/80">
+                            {detail ??
+                              (playing.item.postState === "cancelled"
+                                ? t("media.postCancelled")
+                                : t("media.postFailed"))}
+                          </p>
+                        );
+                      })() : null}
                     </section>
 
                     <section className="border-b border-white/10 px-4 py-3.5">
@@ -3764,9 +3904,18 @@ export default function RoomRecordingsPage({
                               {t("media.cancelPost")}
                             </button>
                           ) : null}
-                          {playingPostJob.message ? (
-                            <span className="truncate font-sans text-rec">{playingPostJob.message}</span>
-                          ) : null}
+                          {playingPostJob.message ? (() => {
+                            const safeJobMessage = localizeTaskMessage(
+                              playingPostJob.message,
+                              (key, params) => (params ? t(key, params) : t(key)),
+                              i18n.resolvedLanguage ?? i18n.language,
+                            ) ?? sanitizeDisplayText(playingPostJob.message);
+                            return (
+                              <span className="truncate font-sans text-rec" title={safeJobMessage}>
+                                {safeJobMessage}
+                              </span>
+                            );
+                          })() : null}
                         </div>
                       ) : null}
 
