@@ -168,6 +168,39 @@ fn append_query(url: &mut Url, query: &str) {
     url.set_query(Some(&combined));
 }
 
+fn attach_cors_headers(out: &mut AxumHeaders, origin: &str) {
+    if origin.is_empty() {
+        return;
+    }
+    if let Ok(value) = HeaderValue::from_str(origin) {
+        out.insert(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+    }
+    out.append(axum::http::header::VARY, HeaderValue::from_static("Origin"));
+    out.insert(
+        axum::http::header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, HEAD, OPTIONS"),
+    );
+    out.insert(
+        axum::http::header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("Range"),
+    );
+    out.insert(
+        axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("Content-Length, Content-Range, Accept-Ranges"),
+    );
+    out.insert(
+        axum::http::header::HeaderName::from_static("cross-origin-resource-policy"),
+        HeaderValue::from_static("cross-origin"),
+    );
+}
+
+fn with_cors(mut response: AxumResponse, allow: bool, origin: &str) -> AxumResponse {
+    if allow && !origin.is_empty() {
+        attach_cors_headers(response.headers_mut(), origin);
+    }
+    response
+}
+
 async fn handle_request(State(weak): State<WeakCore>, req: Request) -> AxumResponse {
     let Some(core) = weak.upgrade() else {
         return plain(StatusCode::SERVICE_UNAVAILABLE, "closed");
@@ -177,12 +210,17 @@ async fn handle_request(State(weak): State<WeakCore>, req: Request) -> AxumRespo
     }
     let method = req.method().clone();
     let is_head = method == AxumMethod::HEAD;
-    // 只允许 GET/HEAD；CONNECT 与其他方法一律拒绝。
-    if method != AxumMethod::GET && !is_head {
+    let is_options = method == AxumMethod::OPTIONS;
+    // 只允许 GET/HEAD（以及轻量观看租约的 OPTIONS 预检）；CONNECT 与其他方法一律拒绝。
+    if method != AxumMethod::GET && !is_head && !(is_options && core.allow_browser_cors) {
         let mut response = plain(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
         response.headers_mut().insert(
             axum::http::header::ALLOW,
-            HeaderValue::from_static("GET, HEAD"),
+            HeaderValue::from_static(if core.allow_browser_cors {
+                "GET, HEAD, OPTIONS"
+            } else {
+                "GET, HEAD"
+            }),
         );
         return response;
     }
@@ -198,6 +236,23 @@ async fn handle_request(State(weak): State<WeakCore>, req: Request) -> AxumRespo
                 .is_ok_and(|host| host.eq_ignore_ascii_case(&expected_host))
         });
     if !host_ok {
+        return plain(StatusCode::FORBIDDEN, "forbidden");
+    }
+    // 浏览器来源严格复用 StreamServer 白名单；FFmpeg 租约拒绝任何非空 Origin。
+    let request_origin = match headers.get(axum::http::header::ORIGIN) {
+        None => String::new(),
+        Some(value) => match value.to_str() {
+            Ok(origin) if !origin.is_empty() => origin.to_string(),
+            _ => return plain(StatusCode::FORBIDDEN, "forbidden"),
+        },
+    };
+    if is_options {
+        if !crate::stream::server::allowed_origin(&request_origin) {
+            return plain(StatusCode::FORBIDDEN, "forbidden");
+        }
+    } else if !request_origin.is_empty()
+        && (!core.allow_browser_cors || !crate::stream::server::allowed_origin(&request_origin))
+    {
         return plain(StatusCode::FORBIDDEN, "forbidden");
     }
     // 本机只接受无请求体的读取。
@@ -227,6 +282,11 @@ async fn handle_request(State(weak): State<WeakCore>, req: Request) -> AxumRespo
     if !constant_time_eq(token.as_bytes(), core.token.as_bytes()) {
         return plain(StatusCode::FORBIDDEN, "forbidden");
     }
+    if is_options {
+        let mut response = StatusCode::NO_CONTENT.into_response();
+        attach_cors_headers(response.headers_mut(), &request_origin);
+        return response;
+    }
     let (resource, root_resource) = match core.resources.lock() {
         Ok(guard) => (guard.get(resource_id), guard.is_root(resource_id)),
         Err(_) => return plain(StatusCode::SERVICE_UNAVAILABLE, "closed"),
@@ -243,19 +303,29 @@ async fn handle_request(State(weak): State<WeakCore>, req: Request) -> AxumRespo
                 axum::http::header::CONTENT_RANGE,
                 HeaderValue::from_static("bytes */*"),
             );
-            return response;
+            return with_cors(response, core.allow_browser_cors, &request_origin);
         }
     };
+    if root_raw {
+        if let Some(shared_flv) = core.shared_flv.clone() {
+            let response = serve_shared_flv(&core, shared_flv, is_head, range.as_deref()).await;
+            return with_cors(response, core.allow_browser_cors, &request_origin);
+        }
+    }
     let hls_query = match resource.kind {
         ResourceKind::Playlist => sanitize_hls_query(req.uri().query().unwrap_or("")),
         ResourceKind::Raw => None,
     };
     let Some(permits) = try_acquire_permits(&core.sem) else {
-        return local_failure(
-            &core,
-            "media_busy",
-            super::session::http_status_for("media_busy"),
-            super::session::failure_message("media_busy"),
+        return with_cors(
+            local_failure(
+                &core,
+                "media_busy",
+                super::session::http_status_for("media_busy"),
+                super::session::failure_message("media_busy"),
+            ),
+            core.allow_browser_cors,
+            &request_origin,
         );
     };
     if !is_head && range.is_none() {
@@ -271,9 +341,13 @@ async fn handle_request(State(weak): State<WeakCore>, req: Request) -> AxumRespo
         };
         if let Some(prefetched) = taken {
             if let Some(response) = serve_prefetched(&core, prefetched, permits).await {
-                return response;
+                return with_cors(response, core.allow_browser_cors, &request_origin);
             }
-            return plain(StatusCode::BAD_GATEWAY, "prefetched response unavailable");
+            return with_cors(
+                plain(StatusCode::BAD_GATEWAY, "prefetched response unavailable"),
+                core.allow_browser_cors,
+                &request_origin,
+            );
         }
     } else if resource.kind == ResourceKind::Raw || is_head || range.is_some() {
         // 带 Range/HEAD 或非原始流请求不复用探测连接，直接释放旧探测连接避免占住上游。
@@ -283,10 +357,87 @@ async fn handle_request(State(weak): State<WeakCore>, req: Request) -> AxumRespo
             }
         }
     }
-    serve_upstream(
+    let response = serve_upstream(
         &core, resource, root_raw, is_head, range, hls_query, permits,
     )
-    .await
+    .await;
+    with_cors(response, core.allow_browser_cors, &request_origin)
+}
+
+async fn serve_shared_flv(
+    core: &Arc<Core>,
+    shared: Arc<super::share::SharedFlvConsumer>,
+    is_head: bool,
+    range: Option<&str>,
+) -> AxumResponse {
+    if let Some(spec) = range {
+        if spec != "bytes=0-" {
+            let mut response = plain(StatusCode::RANGE_NOT_SATISFIABLE, "range not satisfiable");
+            response.headers_mut().insert(
+                axum::http::header::CONTENT_RANGE,
+                HeaderValue::from_static("bytes */*"),
+            );
+            return response;
+        }
+    }
+    let ct = shared
+        .content_type
+        .as_deref()
+        .and_then(|v| HeaderValue::from_str(v).ok())
+        .unwrap_or_else(|| HeaderValue::from_static("video/x-flv"));
+    if is_head {
+        let mut out = AxumResponse::new(Body::empty());
+        out.headers_mut()
+            .insert(axum::http::header::CONTENT_TYPE, ct);
+        out.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+        out.headers_mut().insert(
+            axum::http::header::ACCEPT_RANGES,
+            HeaderValue::from_static("none"),
+        );
+        out.headers_mut().insert(
+            axum::http::header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        return out;
+    }
+    let sub = match shared.take_or_subscribe(core.diagnostic.clone()).await {
+        Ok(sub) => sub,
+        Err(code) => {
+            core.set_failure(code);
+            return failure_response(UpstreamFailure::new(
+                code,
+                super::session::failure_message(code),
+                super::session::http_status_for(code),
+            ));
+        }
+    };
+    let mut out = AxumResponse::new(sub.into_axum_body(
+        core.bytes_delivered.clone(),
+        shared.closed_tx.clone(),
+        Arc::downgrade(core),
+        core.subscribe_shutdown(),
+        core.diagnostic.clone(),
+        200,
+        core.egress_kind,
+    ));
+    let h = out.headers_mut();
+    h.insert(axum::http::header::CONTENT_TYPE, ct);
+    h.insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    h.insert(
+        axum::http::header::ACCEPT_RANGES,
+        HeaderValue::from_static("none"),
+    );
+    h.insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    out
 }
 
 struct EmitDiag {
@@ -325,7 +476,7 @@ impl RequestDiag {
         Self(session.map(|session| EmitDiag {
             session,
             range,
-            egress: core.egress.kind(),
+            egress: core.egress_kind,
             started: Instant::now(),
         }))
     }
@@ -418,6 +569,9 @@ fn stream_body(state: StreamState) -> Body {
         loop {
             if let Some(first) = st.first.take() {
                 if !first.is_empty() {
+                    st.core
+                        .bytes_delivered
+                        .fetch_add(first.len() as u64, std::sync::atomic::Ordering::Relaxed);
                     if let Some(diag) = st.diag.as_mut() {
                         diag.add_bytes(first.len());
                     }
@@ -442,6 +596,9 @@ fn stream_body(state: StreamState) -> Body {
                     if bytes.is_empty() {
                         continue;
                     }
+                    st.core
+                        .bytes_delivered
+                        .fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
                     if let Some(diag) = st.diag.as_mut() {
                         diag.add_bytes(bytes.len());
                     }
@@ -590,6 +747,116 @@ async fn serve_prefetched(
     Some(out)
 }
 
+async fn serve_cached_playlist(core: &Core, blob: &super::share::CachedHlsBlob) -> AxumResponse {
+    let rewritten = match rewrite_manifest(&blob.body, &blob.final_url, &mut |url, kind| {
+        core.register_resource(url, kind)
+    }) {
+        Ok(text) => text,
+        Err(err) => return manifest_failure(core, err),
+    };
+    let bytes = rewritten.into_bytes();
+    core.bytes_delivered
+        .fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    let mut out = AxumResponse::new(Body::from(bytes));
+    out.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/vnd.apple.mpegurl"),
+    );
+    out.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    out
+}
+
+fn serve_cached_segment(
+    core: &Core,
+    blob: &super::share::CachedHlsBlob,
+    range: Option<&str>,
+) -> AxumResponse {
+    let total = blob.body.len();
+    let content_type = blob
+        .content_type
+        .as_deref()
+        .and_then(|v| HeaderValue::from_str(v).ok());
+    let (status, slice, content_range) = match range {
+        None => (StatusCode::OK, &blob.body[..], None),
+        Some(spec) => {
+            let Some(body) = spec.strip_prefix("bytes=") else {
+                return plain(StatusCode::RANGE_NOT_SATISFIABLE, "range not satisfiable");
+            };
+            let Some((start_s, end_s)) = body.split_once('-') else {
+                return plain(StatusCode::RANGE_NOT_SATISFIABLE, "range not satisfiable");
+            };
+            if total == 0 {
+                let mut res = plain(StatusCode::RANGE_NOT_SATISFIABLE, "range not satisfiable");
+                res.headers_mut().insert(
+                    axum::http::header::CONTENT_RANGE,
+                    HeaderValue::from_static("bytes */0"),
+                );
+                return res;
+            }
+            let bounds = match (start_s.is_empty(), end_s.is_empty()) {
+                (true, false) => end_s
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .map(|suffix| (total.saturating_sub(suffix), total - 1)),
+                (false, true) => start_s
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|start| *start < total)
+                    .map(|start| (start, total - 1)),
+                (false, false) => match (start_s.parse::<usize>(), end_s.parse::<usize>()) {
+                    (Ok(start), Ok(end)) if start < total && start <= end => {
+                        Some((start, end.min(total - 1)))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some((start, end)) = bounds else {
+                let mut res = plain(StatusCode::RANGE_NOT_SATISFIABLE, "range not satisfiable");
+                if let Ok(val) = HeaderValue::from_str(&format!("bytes */{total}")) {
+                    res.headers_mut()
+                        .insert(axum::http::header::CONTENT_RANGE, val);
+                }
+                return res;
+            };
+            (
+                StatusCode::PARTIAL_CONTENT,
+                &blob.body[start..=end],
+                Some(format!("bytes {start}-{end}/{total}")),
+            )
+        }
+    };
+    core.bytes_delivered
+        .fetch_add(slice.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    let mut out = AxumResponse::new(Body::from(slice.to_vec()));
+    *out.status_mut() = status;
+    let h = out.headers_mut();
+    if let Some(ct) = content_type {
+        h.insert(axum::http::header::CONTENT_TYPE, ct);
+    }
+    if let Ok(len) = HeaderValue::from_str(&slice.len().to_string()) {
+        h.insert(axum::http::header::CONTENT_LENGTH, len);
+    }
+    if let Some(cr) = content_range {
+        if let Ok(val) = HeaderValue::from_str(&cr) {
+            h.insert(axum::http::header::CONTENT_RANGE, val);
+        }
+    }
+    h.insert(
+        axum::http::header::ACCEPT_RANGES,
+        HeaderValue::from_static("bytes"),
+    );
+    h.insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    out
+}
+
 async fn serve_upstream(
     core: &Arc<Core>,
     resource: Resource,
@@ -604,6 +871,239 @@ async fn serve_upstream(
 ) -> AxumResponse {
     let is_range = range.is_some();
     let diag = RequestDiag::new(core, root_raw && !is_head, is_range);
+    let shared_hls = core
+        .shared_hls
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|lease| lease.group().clone()));
+    // 共享 HLS 组：清单短缓存 + 在途合并；完整分片/密钥/初始化段在途合并 + 缓存 + 本地 Range 切片。
+    if !is_head {
+        if let Some(group) = shared_hls.as_ref() {
+            if resource.kind == ResourceKind::Playlist {
+                let mut cache_url = resource.url.clone();
+                cache_url.set_fragment(None);
+                if let Some(q) = hls_query.as_deref() {
+                    append_query(&mut cache_url, q);
+                }
+                let cache_key = cache_url.as_str().to_string();
+                match group.begin_fetch(ResourceKind::Playlist, &cache_key) {
+                    super::share::HlsFetchSlot::Hit(blob) => {
+                        drop(permits);
+                        return serve_cached_playlist(core, &blob).await;
+                    }
+                    super::share::HlsFetchSlot::Wait(inflight) => {
+                        if let Some(blob) = inflight.wait().await {
+                            drop(permits);
+                            return serve_cached_playlist(core, &blob).await;
+                        }
+                    }
+                    super::share::HlsFetchSlot::Fetch(guard) => {
+                        let (mut response, final_url, target, _) = match fetch_follow(
+                            core,
+                            &resource.url,
+                            Method::GET,
+                            None,
+                            hls_query.as_deref(),
+                            false,
+                        )
+                        .await
+                        {
+                            Ok(fetched) => fetched,
+                            Err(failure) => {
+                                guard.complete(None);
+                                return failure_response(failure);
+                            }
+                        };
+                        if !response.status().is_success() {
+                            guard.complete(None);
+                            return plain(
+                                upstream_status(response.status()),
+                                "media playlist unavailable",
+                            );
+                        }
+                        if is_encoded(&response) {
+                            guard.complete(None);
+                            return local_failure(
+                                core,
+                                "media_incompatible",
+                                403,
+                                "媒体清单编码不受支持",
+                            );
+                        }
+                        let body = match read_manifest_body(
+                            core,
+                            &target,
+                            &mut response,
+                            Vec::new(),
+                        )
+                        .await
+                        {
+                            Ok(body) => body,
+                            Err(failure) => {
+                                guard.complete(None);
+                                return failure_response(failure);
+                            }
+                        };
+                        let blob = super::share::CachedHlsBlob {
+                            body: body.into(),
+                            final_url,
+                            content_type: Some("application/vnd.apple.mpegurl".to_string()),
+                            cached_at: Instant::now(),
+                        };
+                        if rewrite_manifest(&blob.body, &blob.final_url, &mut |url, kind| {
+                            core.register_resource(url, kind)
+                        })
+                        .is_err()
+                        {
+                            guard.complete(None);
+                            return manifest_failure(core, ManifestError::MalformedUriAttribute);
+                        }
+                        guard.complete(Some(blob.clone()));
+                        drop(permits);
+                        return serve_cached_playlist(core, &blob).await;
+                    }
+                }
+            } else if is_range {
+                if let Some(blob) = group.get_cached_segment(resource.url.as_str()) {
+                    drop(permits);
+                    return serve_cached_segment(core, &blob, range.as_deref());
+                }
+            } else {
+                let cache_key = resource.url.as_str().to_string();
+                match group.begin_fetch(ResourceKind::Raw, &cache_key) {
+                    super::share::HlsFetchSlot::Hit(blob) => {
+                        drop(permits);
+                        return serve_cached_segment(core, &blob, None);
+                    }
+                    super::share::HlsFetchSlot::Wait(inflight) => {
+                        if let Some(blob) = inflight.wait().await {
+                            drop(permits);
+                            return serve_cached_segment(core, &blob, None);
+                        }
+                    }
+                    super::share::HlsFetchSlot::Fetch(guard) => {
+                        let (mut response, final_url, target, _) =
+                            match fetch_follow(core, &resource.url, Method::GET, None, None, false)
+                                .await
+                            {
+                                Ok(fetched) => fetched,
+                                Err(failure) => {
+                                    guard.complete(None);
+                                    diag.finish(
+                                        failure.http_status,
+                                        "fetch_error",
+                                        Some(failure.code),
+                                    );
+                                    return failure_response(failure);
+                                }
+                            };
+                        if !response.status().is_success() {
+                            guard.complete(None);
+                            if root_raw && (400..=599).contains(&response.status().as_u16()) {
+                                core.note_upstream_http_error();
+                            }
+                            let status = upstream_status(response.status());
+                            diag.finish(status.as_u16(), "http_status", None);
+                            let mut out = plain(status, "upstream media status");
+                            out.headers_mut().remove(axum::http::header::CONTENT_TYPE);
+                            return out;
+                        }
+                        if is_encoded(&response) || content_type_is_playlist(&response) {
+                            guard.complete(None);
+                            diag.finish(403, "rejected", Some("media_incompatible"));
+                            return local_failure(
+                                core,
+                                "media_incompatible",
+                                403,
+                                "媒体响应格式不受支持",
+                            );
+                        }
+                        let body_started = Instant::now();
+                        let mut buf = match read_raw_prefix(core, &target, &mut response).await {
+                            Ok(prefix) => prefix,
+                            Err(failure) => {
+                                guard.complete(None);
+                                diag.finish(failure.http_status, "read_error", Some(failure.code));
+                                return failure_response(failure);
+                            }
+                        };
+                        if looks_like_playlist(&buf) {
+                            guard.complete(None);
+                            diag.finish(403, "rejected", Some("media_incompatible"));
+                            return local_failure(
+                                core,
+                                "media_incompatible",
+                                403,
+                                "媒体资源返回了未改写的 HLS 清单",
+                            );
+                        }
+                        let declared = declared_content_length(&response);
+                        let mut too_large = declared
+                            .is_some_and(|len| len > super::share::HLS_MAX_SEGMENT_BYTES as u64);
+                        if !too_large {
+                            loop {
+                                match read_chunk(core, &target, &mut response).await {
+                                    Ok(Some(chunk)) => {
+                                        if buf.len().saturating_add(chunk.len())
+                                            > super::share::HLS_MAX_SEGMENT_BYTES
+                                        {
+                                            buf.extend_from_slice(&chunk);
+                                            too_large = true;
+                                            break;
+                                        }
+                                        buf.extend_from_slice(&chunk);
+                                    }
+                                    Ok(None) => break,
+                                    Err(failure) => {
+                                        guard.complete(None);
+                                        diag.finish(
+                                            failure.http_status,
+                                            "read_error",
+                                            Some(failure.code),
+                                        );
+                                        return failure_response(failure);
+                                    }
+                                }
+                            }
+                        }
+                        if too_large {
+                            guard.complete(None);
+                            let status = upstream_status(response.status());
+                            let mut out = AxumResponse::new(Body::empty());
+                            *out.status_mut() = status;
+                            copy_response_headers(response.headers(), out.headers_mut());
+                            let expected = declared_content_length(&response);
+                            let state = StreamState {
+                                core: core.clone(),
+                                target,
+                                response,
+                                first: (!buf.is_empty()).then_some(buf),
+                                done: false,
+                                diag: diag.stream(status.as_u16(), body_started, expected),
+                                _permits: permits,
+                            };
+                            *out.body_mut() = stream_body(state);
+                            return out;
+                        }
+                        let content_type = response
+                            .headers()
+                            .get(CONTENT_TYPE)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let blob = super::share::CachedHlsBlob {
+                            body: buf.into(),
+                            final_url,
+                            content_type,
+                            cached_at: Instant::now(),
+                        };
+                        guard.complete(Some(blob.clone()));
+                        drop(permits);
+                        return serve_cached_segment(core, &blob, None);
+                    }
+                }
+            }
+        }
+    }
     let method = if is_head { Method::HEAD } else { Method::GET };
     let query = if resource.kind == ResourceKind::Playlist {
         hls_query.as_deref()
@@ -926,8 +1426,93 @@ fn upstream_error(status: ReqStatus) -> UpstreamFailure {
     UpstreamFailure::new("media_upstream", "媒体源返回错误状态", status.as_u16())
 }
 
-/// `prepare` 探测：HLS 候选必须返回可改写清单。
+/// `prepare` 探测：HLS 候选必须返回可改写清单（启用共享组时复用缓存与在途合并）。
 pub(crate) async fn probe_playlist(core: &Arc<Core>, url: &Url) -> Result<(), UpstreamFailure> {
+    if let Some(group) = core
+        .shared_hls
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|lease| lease.group().clone()))
+    {
+        let mut cache_url = url.clone();
+        cache_url.set_fragment(None);
+        let cache_key = cache_url.as_str().to_string();
+        match group.begin_fetch(ResourceKind::Playlist, &cache_key) {
+            super::share::HlsFetchSlot::Hit(blob) => {
+                rewrite_manifest(&blob.body, &blob.final_url, &mut |u, kind| {
+                    core.register_resource(u, kind)
+                })
+                .map_err(|err| {
+                    core.set_failure("media_incompatible");
+                    UpstreamFailure::new("media_incompatible", err.message(), 403)
+                })?;
+                return Ok(());
+            }
+            super::share::HlsFetchSlot::Wait(inflight) => {
+                if let Some(blob) = inflight.wait().await {
+                    rewrite_manifest(&blob.body, &blob.final_url, &mut |u, kind| {
+                        core.register_resource(u, kind)
+                    })
+                    .map_err(|err| {
+                        core.set_failure("media_incompatible");
+                        UpstreamFailure::new("media_incompatible", err.message(), 403)
+                    })?;
+                    return Ok(());
+                }
+            }
+            super::share::HlsFetchSlot::Fetch(guard) => {
+                let (mut response, final_url, target, _) =
+                    match fetch_follow(core, url, Method::GET, None, None, false).await {
+                        Ok(fetched) => fetched,
+                        Err(err) => {
+                            guard.complete(None);
+                            return Err(err);
+                        }
+                    };
+                if !response.status().is_success() {
+                    guard.complete(None);
+                    return Err(upstream_error(response.status()));
+                }
+                if is_encoded(&response) {
+                    guard.complete(None);
+                    core.set_failure("media_incompatible");
+                    return Err(UpstreamFailure::new(
+                        "media_incompatible",
+                        "媒体清单编码不受支持",
+                        403,
+                    ));
+                }
+                let body = match read_manifest_body(core, &target, &mut response, Vec::new()).await
+                {
+                    Ok(body) => body,
+                    Err(err) => {
+                        guard.complete(None);
+                        return Err(err);
+                    }
+                };
+                if rewrite_manifest(&body, &final_url, &mut |u, kind| {
+                    core.register_resource(u, kind)
+                })
+                .is_err()
+                {
+                    guard.complete(None);
+                    core.set_failure("media_incompatible");
+                    return Err(UpstreamFailure::new(
+                        "media_incompatible",
+                        "媒体清单格式无效",
+                        403,
+                    ));
+                }
+                guard.complete(Some(super::share::CachedHlsBlob {
+                    body: body.into(),
+                    final_url,
+                    content_type: Some("application/vnd.apple.mpegurl".to_string()),
+                    cached_at: Instant::now(),
+                }));
+                return Ok(());
+            }
+        }
+    }
     let (mut response, final_url, target, _) =
         fetch_follow(core, url, Method::GET, None, None, false).await?;
     if !response.status().is_success() {
@@ -1020,6 +1605,96 @@ pub(crate) async fn probe_raw(
         });
     }
     Ok(RawProbe::Raw)
+}
+
+/// 供共享 FLV 启动前探测：执行受控重定向、状态校验、编码检查与首段嗅探，返回完整响应供泵任务消费。
+pub(crate) struct RawOpenResult {
+    pub(crate) response: Response,
+    pub(crate) final_url: Url,
+    pub(crate) target: Target,
+    pub(crate) prefix: Vec<u8>,
+    pub(crate) is_playlist: bool,
+    pub(crate) content_type: Option<String>,
+}
+
+type RejectionHook<'a> = &'a (dyn Fn(u16, &HeaderMap) + Sync);
+
+pub(crate) async fn open_raw_for_share(
+    core: &Arc<Core>,
+    url: &Url,
+    on_rejection: Option<RejectionHook<'_>>,
+) -> Result<RawOpenResult, UpstreamFailure> {
+    let (mut response, final_url, target, special_redirect) =
+        fetch_follow(core, url, Method::GET, None, None, core.root_flv_candidate).await?;
+    if !response.status().is_success() {
+        if let Some(cb) = on_rejection {
+            cb(response.status().as_u16(), response.headers());
+        }
+        return Err(upstream_error(response.status()));
+    }
+    if is_encoded(&response) {
+        core.set_failure("media_incompatible");
+        return Err(UpstreamFailure::new(
+            "media_incompatible",
+            "媒体响应编码不受支持",
+            403,
+        ));
+    }
+    let prefix = read_raw_prefix(core, &target, &mut response).await?;
+    if prefix.is_empty() {
+        return Err(UpstreamFailure::new(
+            "media_upstream",
+            "媒体源未返回数据",
+            502,
+        ));
+    }
+    if looks_like_playlist(&prefix) {
+        if special_redirect {
+            core.set_failure("media_incompatible");
+            return Err(UpstreamFailure::new(
+                "media_incompatible",
+                "媒体重定向后的响应不能作为媒体清单使用",
+                403,
+            ));
+        }
+        let body = read_manifest_body(core, &target, &mut response, prefix).await?;
+        rewrite_manifest(&body, &final_url, &mut |url, kind| {
+            core.register_resource(url, kind)
+        })
+        .map_err(|err| {
+            core.set_failure("media_incompatible");
+            UpstreamFailure::new("media_incompatible", err.message(), 403)
+        })?;
+        return Ok(RawOpenResult {
+            response,
+            final_url,
+            target,
+            prefix: body,
+            is_playlist: true,
+            content_type: Some("application/vnd.apple.mpegurl".to_string()),
+        });
+    }
+    if content_type_is_playlist(&response) {
+        core.set_failure("media_incompatible");
+        return Err(UpstreamFailure::new(
+            "media_incompatible",
+            "媒体清单格式无效",
+            403,
+        ));
+    }
+    let content_type = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    Ok(RawOpenResult {
+        response,
+        final_url,
+        target,
+        prefix,
+        is_playlist: false,
+        content_type,
+    })
 }
 
 /// 前缀是否已足以判断是否为 HLS 清单。

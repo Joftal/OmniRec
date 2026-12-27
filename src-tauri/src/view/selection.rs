@@ -769,7 +769,12 @@ mod tests {
     }
 
     fn support(h264: Option<bool>, h265: Option<bool>, av1: Option<bool>) -> ViewCodecSupport {
-        ViewCodecSupport { h264, h265, av1 }
+        ViewCodecSupport {
+            h264,
+            h265,
+            av1,
+            ..Default::default()
+        }
     }
 
     fn candidate(qn: u32, codec: Codec, format: StreamFormat) -> StreamCandidate {

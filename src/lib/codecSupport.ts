@@ -31,7 +31,9 @@ type ProbeEnvironment = {
 type ProbeCache = {
   environment: ProbeEnvironment;
   mse: Partial<Record<ViewCodecKey, boolean>>;
+  mseHvc1?: boolean;
   nativeHls: Partial<Record<ViewCodecKey, boolean>>;
+  nativeManifest: boolean | null | undefined;
 };
 
 type CodecPath = {
@@ -47,7 +49,13 @@ type NativeHlsProbe = {
 let probeCache: ProbeCache | null = null;
 
 function currentProbeEnvironment(): ProbeEnvironment {
-  const mse = typeof MediaSource !== "undefined" ? MediaSource : null;
+  const standardMse = typeof MediaSource !== "undefined" ? MediaSource : null;
+  const managedMse =
+    typeof (globalThis as { ManagedMediaSource?: unknown }).ManagedMediaSource !== "undefined"
+      ? (globalThis as { ManagedMediaSource?: unknown }).ManagedMediaSource
+      : null;
+  // 与 mpegts.js 1.8.2 及 hls.js 1.7.4 一致：无 w3c MediaSource 时回退探测 ManagedMediaSource。
+  const mse = standardMse ?? managedMse;
   const mseIsTypeSupported =
     mse && typeof (mse as { isTypeSupported?: unknown }).isTypeSupported === "function"
       ? (mse as { isTypeSupported: unknown }).isTypeSupported
@@ -73,15 +81,19 @@ function hasDomProbe(environment: ProbeEnvironment): boolean {
   return environment.document !== null && environment.createElement !== null;
 }
 
-function probeMse(environment: ProbeEnvironment, codec: ViewCodecKey): boolean | null {
+function probeMseTypes(environment: ProbeEnvironment, types: readonly string[]): boolean | null {
   const mse = environment.mse as { isTypeSupported?: (type: string) => boolean } | null;
   if (!mse) return hasDomProbe(environment) ? false : null;
   if (typeof mse.isTypeSupported !== "function") return null;
   try {
-    return VIEW_CODEC_TYPES[codec].some((type) => mse.isTypeSupported!(type));
+    return types.some((type) => mse.isTypeSupported!(type));
   } catch {
     return null;
   }
+}
+
+function probeMse(environment: ProbeEnvironment, codec: ViewCodecKey): boolean | null {
+  return probeMseTypes(environment, VIEW_CODEC_TYPES[codec]);
 }
 
 function createNativeHlsProbe(environment: ProbeEnvironment): NativeHlsProbe {
@@ -116,15 +128,22 @@ function probeNativeHls(
   }
 }
 
-function detectCodecPaths(): Record<ViewCodecKey, CodecPath> {
+function detectCodecPaths(): {
+  paths: Record<ViewCodecKey, CodecPath>;
+  mseHvc1: boolean | null;
+  nativeManifest: boolean | null;
+} {
   const environment = currentProbeEnvironment();
   if (!probeCache || !sameProbeEnvironment(probeCache.environment, environment)) {
-    probeCache = { environment, mse: {}, nativeHls: {} };
+    probeCache = { environment, mse: {}, nativeHls: {}, nativeManifest: undefined };
   }
   const cache = probeCache;
   let nativeProbe: NativeHlsProbe | null = null;
   const getNativeProbe = () => {
-    if (!nativeProbe) nativeProbe = createNativeHlsProbe(environment);
+    if (!nativeProbe) {
+      nativeProbe = createNativeHlsProbe(environment);
+      if (nativeProbe.manifest !== null) cache.nativeManifest = nativeProbe.manifest;
+    }
     return nativeProbe;
   };
   const result = {} as Record<ViewCodecKey, CodecPath>;
@@ -156,7 +175,33 @@ function detectCodecPaths(): Record<ViewCodecKey, CodecPath> {
     }
     result[codec] = { mse, nativeHls };
   }
-  return result;
+  // mpegts.js 1.8.2 的 FLV 解复用/封装与能力检查仅支持 hvc1，不支持 hev1。
+  let mseHvc1: boolean | null;
+  if (cache.mseHvc1 !== undefined) {
+    mseHvc1 = cache.mseHvc1;
+  } else if (result.h265.mse === false) {
+    mseHvc1 = false;
+    cache.mseHvc1 = false;
+  } else {
+    mseHvc1 = probeMseTypes(environment, [VIEW_CODEC_TYPES.h265[0]]);
+    if (mseHvc1 !== null) cache.mseHvc1 = mseHvc1;
+  }
+  let nativeManifest: boolean | null;
+  if (cache.nativeManifest !== undefined) {
+    nativeManifest = cache.nativeManifest;
+  } else if (!hasDomProbe(environment)) {
+    nativeManifest = false;
+  } else if (
+    result.h264.mse === true ||
+    result.h265.mse === true ||
+    result.h264.nativeHls === true ||
+    result.h265.nativeHls === true
+  ) {
+    nativeManifest = null;
+  } else {
+    nativeManifest = getNativeProbe().manifest;
+  }
+  return { paths: result, mseHvc1, nativeManifest };
 }
 
 function combineCodecPaths(path: CodecPath): boolean | null {
@@ -165,14 +210,51 @@ function combineCodecPaths(path: CodecPath): boolean | null {
   return null;
 }
 
+function probeMseFlv(
+  environment: ProbeEnvironment,
+  paths: Record<ViewCodecKey, CodecPath>,
+  mseHvc1: boolean | null,
+): boolean | undefined {
+  if (!hasDomProbe(environment)) return undefined;
+  const hasStreamIo =
+    typeof ReadableStream !== "undefined" && typeof fetch === "function";
+  if (!environment.mse || !hasStreamIo) return false;
+  return paths.h264.mse === true || mseHvc1 === true;
+}
+
+function probeHlsLight(
+  environment: ProbeEnvironment,
+  paths: Record<ViewCodecKey, CodecPath>,
+  nativeManifest: boolean | null,
+): boolean | undefined {
+  if (!hasDomProbe(environment)) return undefined;
+  // hls.js 1.7.4 isSupported() 显式包含 av01，AV1-only 环境下轻量 HLS 可用。
+  if (paths.h264.mse === true || paths.h265.mse === true || paths.av1.mse === true) return true;
+  if (paths.h264.nativeHls === true || paths.h265.nativeHls === true) return true;
+  return Boolean(nativeManifest);
+}
+
 /** 当前观看 WebView 的编码能力：覆盖 MSE 与原生 HLS，null 表示未知而非明确不支持。 */
 export function viewCodecSupport(): ViewCodecSupport {
-  const paths = detectCodecPaths();
-  return {
+  const environment = currentProbeEnvironment();
+  const { paths, mseHvc1, nativeManifest } = detectCodecPaths();
+  const support: ViewCodecSupport = {
     h264: combineCodecPaths(paths.h264),
     h265: combineCodecPaths(paths.h265),
     av1: combineCodecPaths(paths.av1),
   };
+  const mseFlv = probeMseFlv(environment, paths, mseHvc1);
+  if (mseFlv !== undefined) {
+    support.mseFlv = mseFlv;
+    if (paths.h264.mse !== null) support.mseH264 = paths.h264.mse;
+    if (mseHvc1 !== null) support.mseH265 = mseHvc1;
+    if (paths.av1.mse !== null) support.mseAv1 = paths.av1.mse;
+  }
+  const hlsLight = probeHlsLight(environment, paths, nativeManifest);
+  if (hlsLight !== undefined) {
+    support.hlsLight = hlsLight;
+  }
+  return support;
 }
 
 /**
@@ -182,7 +264,7 @@ export function viewCodecSupport(): ViewCodecSupport {
 export function preferNativeHls(codec: string | null | undefined): boolean {
   const normalized = normalizeViewCodec(codec);
   if (!normalized) return false;
-  const path = detectCodecPaths()[normalized];
+  const path = detectCodecPaths().paths[normalized];
   return path.mse === false && path.nativeHls === true;
 }
 

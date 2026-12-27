@@ -39,10 +39,12 @@ mod handoff;
 mod live_alignment;
 mod restoration;
 mod selection;
+#[cfg(test)]
+use acquisition::acquire_media_once;
 use acquisition::acquire_media_once_with_clock;
 pub(crate) use acquisition::menu_candidate;
 pub(crate) use acquisition::menu_unavailable_reason;
-use acquisition::{acquire_media_once, acquire_scene_media_once};
+use acquisition::{acquire_media_once_for_scene, acquire_scene_media_once};
 mod chat_clock;
 mod chat_gaps;
 mod chat_tracks;
@@ -4692,10 +4694,11 @@ impl Recorder {
                     false,
                     resume_candidate.take(),
                     None,
+                    room.started_at,
                 )
                 .await
             } else {
-                acquire_media_once(
+                acquire_media_once_for_scene(
                     broker,
                     &room.id,
                     &reference,
@@ -4704,6 +4707,7 @@ impl Recorder {
                     fresh,
                     resume_candidate.take(),
                     None,
+                    room.started_at,
                 )
                 .await
             };

@@ -3,4 +3,24 @@
 /**
  * 当前 WebView 可播放的视频编码能力；None 表示缺失或未知。
  */
-export type ViewCodecSupport = { h264: boolean | null, h265: boolean | null, av1: boolean | null, };
+export type ViewCodecSupport = { h264: boolean | null, h265: boolean | null, av1: boolean | null,
+/**
+ * 浏览器是否支持 MSE 实时 HTTP-FLV 播放（mpegts.js mseLivePlayback）。
+ */
+mseFlv?: boolean,
+/**
+ * 浏览器 MSE 是否明确支持 H.264。
+ */
+mseH264?: boolean,
+/**
+ * 浏览器 MSE 是否明确支持 H.265/HEVC（mpegts.js 仅走 MSE hvc1，不能借原生 HLS）。
+ */
+mseH265?: boolean,
+/**
+ * 浏览器 MSE 是否明确支持 AV1。
+ */
+mseAv1?: boolean,
+/**
+ * 浏览器是否支持 hls.js MSE 或原生 HLS 直播。
+ */
+hlsLight?: boolean, };

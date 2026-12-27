@@ -134,6 +134,151 @@ fn scene_stamp(room_id: &str, started_at: Option<i64>) -> SceneStamp {
     }
 }
 
+/// 播放管线模式与轻量回退边界常量（脱敏短码，供 IPC 与日志测量）。
+pub(crate) const PLAYBACK_MODE_LIGHT_FLV: &str = "light_flv";
+pub(crate) const PLAYBACK_MODE_LIGHT_HLS: &str = "light_hls";
+pub(crate) const PLAYBACK_MODE_FFMPEG_HLS: &str = "ffmpeg_hls";
+/// 单轮取流内最多允许的轻量→FFmpeg 自动回退次数，防止异常流反复闪切。
+const MAX_LIGHT_FALLBACKS_PER_ROUND: usize = 2;
+
+/// 单轮取流的轻量回退状态：同候选回退到 FFmpeg 后不再跳回轻量。
+#[derive(Default)]
+struct LightFallbackState {
+    flv_capability_off: bool,
+    hls_capability_off: bool,
+    ffmpeg_only_candidates: std::collections::HashSet<String>,
+    fallbacks_used: usize,
+}
+
+impl LightFallbackState {
+    fn candidate_key(candidate: &StreamCandidate) -> String {
+        format!(
+            "{}|{}",
+            candidate.format.as_str(),
+            candidate.url.as_deref().unwrap_or("")
+        )
+    }
+
+    fn is_forced_ffmpeg(&self, candidate: &StreamCandidate) -> bool {
+        self.ffmpeg_only_candidates
+            .contains(&Self::candidate_key(candidate))
+    }
+
+    fn can_fallback(&self) -> bool {
+        self.fallbacks_used < MAX_LIGHT_FALLBACKS_PER_ROUND
+    }
+
+    fn record_fallback(&mut self, mode: &str, candidate: &StreamCandidate, reason: &str) -> bool {
+        if !self.can_fallback() {
+            return false;
+        }
+        self.fallbacks_used += 1;
+        self.ffmpeg_only_candidates
+            .insert(Self::candidate_key(candidate));
+        if reason == "light_capability_failed" {
+            if mode == PLAYBACK_MODE_LIGHT_FLV {
+                self.flv_capability_off = true;
+            } else if mode == PLAYBACK_MODE_LIGHT_HLS {
+                self.hls_capability_off = true;
+            }
+        }
+        true
+    }
+}
+
+/// 校验前端上报的轻量回退原因短码，仅放行约定白名单。
+fn parse_light_fallback_reason(raw: Option<&str>) -> Option<&'static str> {
+    match raw?.trim() {
+        "light_capability_failed" => Some("light_capability_failed"),
+        "light_first_frame_failed" => Some("light_first_frame_failed"),
+        "light_decode_failed" => Some("light_decode_failed"),
+        "light_stream_error" => Some("light_stream_error"),
+        _ => None,
+    }
+}
+
+/// 判断某候选能否走浏览器轻量直播播放（不启动观看 FFmpeg、不持续切片落盘）。
+fn desired_light_mode(
+    format: StreamFormat,
+    codec: Option<Codec>,
+    support: &ViewCodecSupport,
+    state: &LightFallbackState,
+) -> Result<&'static str, &'static str> {
+    match format {
+        StreamFormat::Flv => {
+            if state.flv_capability_off || support.mse_flv != Some(true) {
+                return Err("capability_unsupported");
+            }
+            let mse_ok = match codec {
+                Some(Codec::H264) => support.mse_h264 == Some(true),
+                // mpegts.js 仅走 MSE hvc1，不能借原生 HLS 的 HEVC 能力。
+                Some(Codec::H265) => support.mse_h265 == Some(true),
+                Some(Codec::Av1) => support.mse_av1 == Some(true),
+                Some(Codec::Aac) => return Err("format_unsupported"),
+                Some(Codec::Unknown) | None => true,
+            };
+            if !mse_ok {
+                return Err("capability_unsupported");
+            }
+            Ok(PLAYBACK_MODE_LIGHT_FLV)
+        }
+        StreamFormat::Hls => {
+            if state.hls_capability_off || support.hls_light != Some(true) {
+                return Err("capability_unsupported");
+            }
+            Ok(PLAYBACK_MODE_LIGHT_HLS)
+        }
+        StreamFormat::HttpTs | StreamFormat::Dash | StreamFormat::AudioOnly => {
+            Err("format_unsupported")
+        }
+    }
+}
+
+/// 探测真实响应正文后再复核轻量模式（例如 `.flv` 候选实为 HLS 清单）。
+fn resolved_light_mode(
+    desired: &'static str,
+    probed_is_playlist: bool,
+    support: &ViewCodecSupport,
+    state: &LightFallbackState,
+) -> Result<&'static str, &'static str> {
+    if desired == PLAYBACK_MODE_LIGHT_FLV && probed_is_playlist {
+        if state.hls_capability_off || support.hls_light != Some(true) {
+            return Err("capability_unsupported");
+        }
+        return Ok(PLAYBACK_MODE_LIGHT_HLS);
+    }
+    Ok(desired)
+}
+
+/// 轻量直播稳定判定：须已确认首帧且实际交付字节持续推进满 60 秒；连接挂住不推进。
+#[derive(Default)]
+struct LightPlaybackStability {
+    last_bytes: u64,
+    last_tick: Option<Instant>,
+    active_ms: u64,
+}
+
+impl LightPlaybackStability {
+    fn is_stable(&self) -> bool {
+        self.active_ms >= STABLE_PLAYBACK_MS
+    }
+
+    fn observe(&mut self, bytes_delivered: u64, first_frame_confirmed: bool, now: Instant) {
+        if self.is_stable() {
+            return;
+        }
+        let advanced = bytes_delivered > self.last_bytes;
+        if let Some(prev) = self.last_tick {
+            if first_frame_confirmed && advanced {
+                let delta = now.saturating_duration_since(prev).as_millis() as u64;
+                self.active_ms = self.active_ms.saturating_add(delta.min(5_000));
+            }
+        }
+        self.last_bytes = bytes_delivered;
+        self.last_tick = Some(now);
+    }
+}
+
 struct SlotState {
     view_generation: u64,
     status: String,
@@ -179,6 +324,8 @@ struct SlotState {
     source_failed: bool,
     /// 当前媒体源确证解码失败，等待监督/候选循环消费。
     decode_failure_pending: bool,
+    /// 前端上报的轻量回退原因短码，等待监督/候选循环消费。
+    light_fallback_pending: Option<&'static str>,
     /// 发布源时填写的完整平台名。是否已解码由 source_first_frame 单独记录。
     actual_label: Option<String>,
     /// 手选档位的完整平台名，最高可用确认降档时为此前稳定档名。
@@ -189,6 +336,9 @@ struct SlotState {
     quality_reason: Option<String>,
     actual_codec: Option<String>,
     actual_format: Option<String>,
+    playback_mode: Option<String>,
+    stream_shared: Option<bool>,
+    fallback_reason: Option<String>,
     /// 最高可用模式在同场、同一观看目标下已稳定播放的最高档位。
     baseline_qn: Option<u32>,
     /// 该稳定基线档位当时的完整平台名；仅在确有首帧确认的稳定记录时保存。
@@ -230,12 +380,16 @@ impl SlotState {
             source_first_frame: false,
             source_failed: false,
             decode_failure_pending: false,
+            light_fallback_pending: None,
             actual_label: None,
             target_label: None,
             quality_relation: None,
             quality_reason: None,
             actual_codec: None,
             actual_format: None,
+            playback_mode: None,
+            stream_shared: None,
+            fallback_reason: None,
             baseline_qn: None,
             baseline_label: None,
             baseline_scene: None,
@@ -331,6 +485,9 @@ impl SlotState {
             quality_reason: self.quality_reason.clone(),
             actual_codec: self.actual_codec.clone(),
             actual_format: self.actual_format.clone(),
+            playback_mode: self.playback_mode.clone(),
+            stream_shared: self.stream_shared,
+            fallback_reason: self.fallback_reason.clone(),
         }
     }
 
@@ -340,6 +497,7 @@ impl SlotState {
         self.source_first_frame = false;
         self.source_failed = false;
         self.decode_failure_pending = false;
+        self.light_fallback_pending = None;
         self.actual_qn = 0;
         self.quality = None;
         self.line = None;
@@ -348,6 +506,9 @@ impl SlotState {
         self.quality_reason = None;
         self.actual_codec = None;
         self.actual_format = None;
+        self.playback_mode = None;
+        self.stream_shared = None;
+        self.fallback_reason = None;
     }
 
     fn reset_baseline(&mut self) {
@@ -516,6 +677,7 @@ impl SlotState {
         self.source_first_frame = false;
         self.source_failed = false;
         self.decode_failure_pending = false;
+        self.light_fallback_pending = None;
         let actual_qn = actual_qn(candidate);
         self.actual_qn = actual_qn;
         self.quality = Some(candidate.name.clone());
@@ -583,6 +745,7 @@ impl SlotState {
         room_id: &str,
         source_generation: &str,
         decoded: bool,
+        fallback_reason: Option<&str>,
     ) -> bool {
         if self.closed || self.source_generation.as_deref() != Some(source_generation) {
             return false;
@@ -596,6 +759,17 @@ impl SlotState {
         }
         if self.source_failed {
             return false;
+        }
+        // 仅轻量模式接受受控回退短码；FFmpeg 模式忽略轻量短码并沿用原解码失败语义。
+        if let Some(parsed) = parse_light_fallback_reason(fallback_reason) {
+            if matches!(
+                self.playback_mode.as_deref(),
+                Some(PLAYBACK_MODE_LIGHT_FLV | PLAYBACK_MODE_LIGHT_HLS)
+            ) {
+                self.source_failed = true;
+                self.light_fallback_pending = Some(parsed);
+                return true;
+            }
         }
         self.source_failed = true;
         self.decode_failure_pending = true;
@@ -714,7 +888,9 @@ enum Cycle {
     Restart,
     /// 播放器确认当前候选无法解码，需要回收后在同一候选预算内换下一个
     DecodeFailed,
-    /// ffmpeg 自己退出了，需要重连；`stable` 表示实际连续输出媒体已满足稳定门槛
+    /// 轻量播放失败/能力不足/首帧失败，需要有界回退到观看 FFmpeg
+    LightFallback(&'static str),
+    /// ffmpeg 或共享上游退出了，需要重连；`stable` 表示实际连续有效播放已满足稳定门槛
     Exited { stable: bool },
 }
 
@@ -1247,13 +1423,14 @@ impl ViewManager {
         Ok(handle.info(slot))
     }
 
-    /// 播放器首帧确认或确证解码失败反馈：绑定槽位、房间和当前媒体源代次，过期与重复返回 false。
+    /// 播放器首帧确认、确证解码失败或轻量回退反馈：绑定槽位、房间和当前媒体源代次。
     pub fn playback_feedback(
         &self,
         slot: u8,
         room_id: &str,
         source_generation: &str,
         decoded: bool,
+        reason: Option<&str>,
     ) -> bool {
         if source_generation.trim().is_empty() {
             return false;
@@ -1271,7 +1448,7 @@ impl ViewManager {
         let accepted = {
             let mut state = handle.lock();
             let platform = handle.room.platform.clone();
-            state.apply_playback_feedback(&platform, room_id, source_generation, decoded)
+            state.apply_playback_feedback(&platform, room_id, source_generation, decoded, reason)
         };
         if accepted && !decoded {
             handle.changed.notify_one();
@@ -1640,7 +1817,8 @@ impl ViewManager {
         }
     }
 
-    // 单次起播尝试：取计划 → 核验 → 准备媒体输入 → 启动 ffmpeg → 等首个分片 → 等播放结束/解码反馈。
+    // 单次起播尝试：取计划 → 核验 → 兼容流走轻量播放（跳过 FFmpeg 与切片落盘），
+    // 不兼容/能力不足/首帧或解码失败时有界回退 FFmpeg HLS。
     #[allow(clippy::too_many_arguments)]
     async fn start_once(
         &self,
@@ -1658,12 +1836,6 @@ impl ViewManager {
             let mut state = handle.lock();
             state.retry_at = None;
             state.waiting_reason = None;
-        }
-        if ffmpeg::resolve().is_none() {
-            tracing::warn!(room_id = %room.id, "观看起播失败：找不到 ffmpeg");
-            return Err(StartFailure::Failed(RoundFailure::from_error(
-                &AppError::FfmpegMissing,
-            )));
         }
 
         if let Some(remaining) = broker.view_backoff(&room.id) {
@@ -1699,8 +1871,10 @@ impl ViewManager {
         let mut candidates = crate::broker::MediaCandidateRun::new();
         let mut decode_failed_qns: Vec<u32> = Vec::new();
         let mut last_candidate_failure: Option<RoundFailure> = None;
-        // 预读成功后的实际起播（例如 FFmpeg Range 重取）若失败，继续在同一路由内
-        // 有界尝试剩余合规候选；每次失败都先回收旧进程、缓存目录与媒体输入。
+        let mut light_fallback = LightFallbackState::default();
+        let mut replay_picked: Option<(StreamCandidate, StreamGroup, &'static str)> = None;
+        // 预读成功后的实际起播（例如轻量首帧/解码失败、FFmpeg Range 重取）若失败，继续在同一路由内
+        // 有界回退/尝试剩余合规候选；每次失败都先回收旧进程、缓存目录与媒体输入。
         loop {
             let can_continue = {
                 let state = handle.lock();
@@ -1709,73 +1883,163 @@ impl ViewManager {
             if !can_continue {
                 return Err(StartFailure::Cancelled);
             }
-            if !decode_failed_qns.is_empty() && !candidates.has_budget() {
-                let failure = exhausted_failure(true, last_candidate_failure.as_ref())
-                    .unwrap_or_else(decode_exhausted_failure);
-                return Err(StartFailure::Failed(failure));
-            }
-            let available = candidates.available(&routed.groups);
             let support = {
                 let state = handle.lock();
                 state.support.clone()
             };
-            let picked = selection::pick(
-                &room.platform,
-                &routed.qualities,
-                &available,
-                qn,
-                preferred,
-                stream_ends,
-                &support,
-            );
-            let Some((picked_candidate, picked_group)) = picked else {
-                if let Some(failure) = exhausted_failure(
-                    !decode_failed_qns.is_empty(),
-                    last_candidate_failure.as_ref(),
-                ) {
-                    tracing::warn!(
-                        room_id = %room.id,
+            let (picked_candidate, picked_group, forced_fallback_reason) =
+                if let Some((cand, grp, reason)) = replay_picked.take() {
+                    (cand, grp, Some(reason))
+                } else {
+                    if !decode_failed_qns.is_empty() && !candidates.has_budget() {
+                        let failure = exhausted_failure(true, last_candidate_failure.as_ref())
+                            .unwrap_or_else(decode_exhausted_failure);
+                        return Err(StartFailure::Failed(failure));
+                    }
+                    let available = candidates.available(&routed.groups);
+                    let picked = selection::pick(
+                        &room.platform,
+                        &routed.qualities,
+                        &available,
                         qn,
-                        code = ?failure.code,
-                        "观看候选耗尽"
+                        preferred,
+                        stream_ends,
+                        &support,
                     );
-                    return Err(StartFailure::Failed(failure));
+                    let Some((picked_candidate, picked_group)) = picked else {
+                        if let Some(failure) = exhausted_failure(
+                            !decode_failed_qns.is_empty(),
+                            last_candidate_failure.as_ref(),
+                        ) {
+                            tracing::warn!(
+                                room_id = %room.id,
+                                qn,
+                                code = ?failure.code,
+                                "观看候选耗尽"
+                            );
+                            return Err(StartFailure::Failed(failure));
+                        }
+                        if no_compatible_codecs(&routed.qualities, &available, &support) {
+                            tracing::warn!(room_id = %room.id, qn, "观看没有设备可解码的兼容编码");
+                            return Err(StartFailure::Failed(no_compatible_codec_failure()));
+                        }
+                        tracing::warn!(room_id = %room.id, qn, "观看没有可用线路");
+                        return Err(StartFailure::Failed(RoundFailure::from_error(
+                            &AppError::User("没有可用的线路".into()),
+                        )));
+                    };
+                    (picked_candidate, picked_group, None)
+                };
+            let (desired_mode, pre_fallback_reason) = if let Some(reason) = forced_fallback_reason {
+                (None, Some(reason))
+            } else if light_fallback.is_forced_ffmpeg(&picked_candidate) {
+                (None, Some("light_fallback_sticky"))
+            } else {
+                match desired_light_mode(
+                    picked_candidate.format,
+                    picked_candidate.codec,
+                    &support,
+                    &light_fallback,
+                ) {
+                    Ok(mode) => (Some(mode), None),
+                    Err(reason) => (None, Some(reason)),
                 }
-                if no_compatible_codecs(&routed.qualities, &available, &support) {
-                    tracing::warn!(room_id = %room.id, qn, "观看没有设备可解码的兼容编码");
-                    return Err(StartFailure::Failed(no_compatible_codec_failure()));
-                }
-                tracing::warn!(room_id = %room.id, qn, "观看没有可用线路");
-                return Err(StartFailure::Failed(RoundFailure::from_error(
-                    &AppError::User("没有可用的线路".into()),
-                )));
             };
+            // 只有在真正需要 FFmpeg 回退时才检查可执行文件；兼容轻量路径不受 FFmpeg 缺失阻塞。
+            if desired_mode.is_none() && ffmpeg::resolve().is_none() {
+                tracing::warn!(
+                    room_id = %room.id,
+                    reason = pre_fallback_reason.unwrap_or("ffmpeg_required"),
+                    "观看需要 FFmpeg 回退但找不到 ffmpeg"
+                );
+                return Err(StartFailure::Failed(RoundFailure::from_error(
+                    &AppError::FfmpegMissing,
+                )));
+            }
             let chosen_qn = actual_qn(&picked_candidate);
-            let mut choice = Some((picked_candidate, picked_group));
+            let is_replay_ffmpeg = forced_fallback_reason.is_some();
+            let picked_candidate_copy = picked_candidate.clone();
+            let picked_group_copy = picked_group.clone();
             let prepare_rejection = Mutex::new(None);
-            let prepared = candidates
-                .prepare_next(
-                    &routed,
-                    |_| choice.take(),
-                    |candidate| {
-                        let route = &routed.route;
-                        let prepare_rejection = &prepare_rejection;
-                        async move {
-                            crate::proxy::media::prepare_with_rejection(
+            let prepare_one = |candidate: StreamCandidate| {
+                let routed_ref = &routed;
+                let route = &routed.route;
+                let prepare_rejection = &prepare_rejection;
+                let share_group = picked_group_copy.clone();
+                let room_reference = room_ref(room);
+                let allow_browser_cors = desired_mode.is_some();
+                async move {
+                    let can_share =
+                        matches!(candidate.format, StreamFormat::Flv | StreamFormat::Hls);
+                    if can_share {
+                        let share_ctx = broker.share_context(
+                            &room.id,
+                            &room_reference,
+                            room.started_at,
+                            &share_group,
+                            &candidate,
+                            routed_ref,
+                            crate::proxy::media::share::ShareRole::Viewer,
+                            allow_browser_cors,
+                        );
+                        let prepared = match tokio::time::timeout(
+                            crate::broker::SHARE_PREPARE_TIMEOUT,
+                            crate::proxy::media::prepare_shared(
                                 route,
                                 &candidate,
+                                share_ctx,
                                 |status, delay| {
                                     broker.note_view_rejection(&room.id, status, delay);
                                     if let Ok(mut slot) = prepare_rejection.lock() {
                                         *slot = Some((status, delay));
                                     }
                                 },
-                            )
-                            .await
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(result) => result,
+                            Err(_) => Err(crate::broker::media_candidate_timeout_error()),
+                        };
+                        match prepared {
+                            Ok(media) => return Ok(media),
+                            Err(AppError::Platform {
+                                code: "media_incompatible",
+                                ..
+                            }) if !allow_browser_cors && route.endpoint.is_none() => {
+                                // FFmpeg 普通直连保留原有直连兼容性；代理路径绝不绕过策略。
+                                return crate::proxy::media::prepare(route, &candidate).await;
+                            }
+                            Err(err) => return Err(err),
                         }
-                    },
-                )
-                .await;
+                    }
+                    crate::proxy::media::prepare_with_rejection(
+                        route,
+                        &candidate,
+                        |status, delay| {
+                            broker.note_view_rejection(&room.id, status, delay);
+                            if let Ok(mut slot) = prepare_rejection.lock() {
+                                *slot = Some((status, delay));
+                            }
+                        },
+                    )
+                    .await
+                }
+            };
+            let prepared = if is_replay_ffmpeg {
+                prepare_one(picked_candidate.clone()).await.map(|input| {
+                    Some(crate::broker::PreparedMediaCandidate {
+                        candidate: picked_candidate,
+                        group: picked_group,
+                        value: input,
+                    })
+                })
+            } else {
+                let mut choice = Some((picked_candidate, picked_group));
+                candidates
+                    .prepare_next(&routed, |_| choice.take(), prepare_one)
+                    .await
+            };
             let crate::broker::PreparedMediaCandidate {
                 candidate,
                 group,
@@ -1791,7 +2055,8 @@ impl ViewManager {
                         last_candidate_failure.as_ref(),
                     )
                     .or_else(|| {
-                        no_compatible_codecs(&routed.qualities, &available, &support)
+                        let remaining = candidates.available(&routed.groups);
+                        no_compatible_codecs(&routed.qualities, &remaining, &support)
                             .then(no_compatible_codec_failure)
                     })
                     .unwrap_or_else(|| {
@@ -1809,6 +2074,37 @@ impl ViewManager {
                         Some((status, delay)) => source_rejection_with_status(Some(status), delay),
                         None => RoundFailure::from_error(&err),
                     };
+                    // 仅普通直连的轻量准备因策略不兼容被拒时，允许回退一次到原始直连 FFmpeg。
+                    if let Some(mode) = desired_mode {
+                        if routed.route.endpoint.is_none()
+                            && failure.code == Some("media_incompatible")
+                            && light_fallback.record_fallback(
+                                mode,
+                                &picked_candidate_copy,
+                                "policy_incompatible",
+                            )
+                        {
+                            if ffmpeg::resolve().is_none() {
+                                return Err(StartFailure::Failed(RoundFailure::from_error(
+                                    &AppError::FfmpegMissing,
+                                )));
+                            }
+                            tracing::info!(
+                                target: "omnirec_lib::view",
+                                room_id = %room.id,
+                                mode,
+                                fallback_to = PLAYBACK_MODE_FFMPEG_HLS,
+                                reason = "policy_incompatible",
+                                "轻量直连策略不兼容，有界回退到观看 FFmpeg"
+                            );
+                            replay_picked = Some((
+                                picked_candidate_copy,
+                                picked_group_copy,
+                                "policy_incompatible",
+                            ));
+                            continue;
+                        }
+                    }
                     tracing::warn!(
                         room_id = %room.id,
                         qn,
@@ -1816,11 +2112,10 @@ impl ViewManager {
                         error = %failure.message,
                         "观看准备媒体输入失败"
                     );
-                    let retry_candidate = matches!(
+                    if crate::broker::should_retry_prepare_candidate(
                         failure.code,
-                        Some("proxy_restricted" | "media_incompatible")
-                    );
-                    if retry_candidate && candidates.has_budget() {
+                        candidates.has_budget(),
+                    ) {
                         if !routed.current() {
                             return Err(StartFailure::Failed(RoundFailure::stale()));
                         }
@@ -1834,7 +2129,10 @@ impl ViewManager {
                                 BaselineFailure::Other,
                             );
                         }
-                        last_candidate_failure = Some(failure);
+                        last_candidate_failure = Some(retain_prepare_failure(
+                            last_candidate_failure.take(),
+                            failure,
+                        ));
                         continue;
                     }
                     if !decode_failed_qns.is_empty() && failure.code == Some("media_timeout") {
@@ -1856,6 +2154,233 @@ impl ViewManager {
             if !routed.current() || !input.current() {
                 tracing::info!(room_id = %room.id, qn, "观看媒体输入或路由已过期，丢弃旧签名");
                 return Err(StartFailure::Failed(RoundFailure::stale()));
+            }
+
+            // 探测正文后再复核轻量模式（例如 .flv 实际返回 HLS 清单）。
+            let active_light_mode = match desired_mode {
+                Some(desired) => {
+                    match resolved_light_mode(
+                        desired,
+                        input.is_playlist(),
+                        &support,
+                        &light_fallback,
+                    ) {
+                        Ok(mode) => Some(mode),
+                        Err(reason) => {
+                            drop(input);
+                            if !light_fallback.record_fallback(desired, &candidate, reason) {
+                                return Err(StartFailure::Failed(RoundFailure::from_error(
+                                    &AppError::User("没有可用的播放方式".into()),
+                                )));
+                            }
+                            if ffmpeg::resolve().is_none() {
+                                return Err(StartFailure::Failed(RoundFailure::from_error(
+                                    &AppError::FfmpegMissing,
+                                )));
+                            }
+                            replay_picked = Some((candidate, group, reason));
+                            continue;
+                        }
+                    }
+                }
+                None => None,
+            };
+
+            // 兼容直播轻量路径：直接把本机受控 URL 交给前端 mpegts.js / hls.js / 原生 HLS，
+            // 不启动观看 FFmpeg 进程，也不创建持续切片目录。
+            if let Some(light_mode) = active_light_mode {
+                let input_url = input.url.clone();
+                // 先订阅再读快照，避免与并发加入/退出的共享状态切换擦肩而过。
+                let share_rx = input.share_changed();
+                let is_shared = share_rx
+                    .as_ref()
+                    .map(|rx| *rx.borrow())
+                    .unwrap_or_else(|| input.is_shared());
+                let share_upstream_id = input.share_upstream_id();
+                let share_join_order = input.share_join_order();
+                let egress_kind = input.diagnostic_route().1;
+                let closed_rx = input.stream_closed();
+                let source_generation = uuid::Uuid::new_v4().simple().to_string();
+                {
+                    let mut state = handle.lock();
+                    if state.closed || state.generation != generation {
+                        drop(state);
+                        drop(input);
+                        return Err(StartFailure::Cancelled);
+                    }
+                    if !routed.current() || !input.current() {
+                        drop(state);
+                        drop(input);
+                        return Err(StartFailure::Failed(RoundFailure::stale()));
+                    }
+                    if let Some(old) = state.log_task.take() {
+                        old.abort();
+                    }
+                    state.child = None;
+                    state.session_id = None;
+                    state.dir = None;
+                    state.media_input = Some(input);
+                    let scene = state.observe_scene(&room.id, room.started_at);
+                    let support_now = state.support.clone();
+                    state.playback_mode = Some(light_mode.to_string());
+                    state.stream_shared = Some(is_shared);
+                    state.fallback_reason = None;
+                    state.publish_source(
+                        &room.platform,
+                        &candidate,
+                        &group,
+                        &routed.qualities,
+                        &support_now,
+                        &decode_failed_qns,
+                        scene,
+                        source_generation,
+                        input_url,
+                    );
+                }
+                self.emit(app);
+                tracing::info!(
+                    target: "omnirec_lib::view",
+                    room_id = %handle.room.id,
+                    platform = %room.platform,
+                    mode = light_mode,
+                    shared = is_shared,
+                    upstream_id = share_upstream_id.unwrap_or(0),
+                    join_order = share_join_order.unwrap_or("direct"),
+                    egress = egress_kind,
+                    format = candidate.format.as_str(),
+                    codec = candidate.codec.map(Codec::as_str).unwrap_or("unknown"),
+                    "观看轻量起播（跳过观看 FFmpeg 与切片落盘）"
+                );
+                match self
+                    .wait_light_cycle(
+                        app,
+                        handle,
+                        generation,
+                        room,
+                        &routed.qualities,
+                        share_rx,
+                        closed_rx,
+                    )
+                    .await
+                {
+                    Cycle::Closed | Cycle::Restart => {
+                        return Err(StartFailure::Cancelled);
+                    }
+                    Cycle::Exited { stable } => {
+                        return Ok(StartOutcome::Exited { stable });
+                    }
+                    Cycle::LightFallback(reason) => {
+                        let report = self.teardown_with(handle, false).await;
+                        if let Some((status, seconds)) = report.rejection {
+                            broker.note_view_rejection(&room.id, status, seconds);
+                            return Err(StartFailure::Failed(source_rejection_with_status(
+                                Some(status),
+                                seconds,
+                            )));
+                        }
+                        if let Some(code) = report.failure {
+                            let failure = media_failure(code);
+                            if is_latest_media_rejection(code) || code == "proxy_retry" {
+                                return Err(StartFailure::Failed(failure));
+                            }
+                        }
+                        if reason == "light_stream_error" {
+                            return Ok(StartOutcome::Exited { stable: false });
+                        }
+                        let (closed, stale) = {
+                            let state = handle.lock();
+                            (state.closed, state.generation != generation)
+                        };
+                        if closed || stale {
+                            return Err(StartFailure::Cancelled);
+                        }
+                        if !routed.current() {
+                            return Err(StartFailure::Failed(RoundFailure::stale()));
+                        }
+                        if light_fallback.record_fallback(light_mode, &candidate, reason) {
+                            if ffmpeg::resolve().is_none() {
+                                return Err(StartFailure::Failed(RoundFailure::from_error(
+                                    &AppError::FfmpegMissing,
+                                )));
+                            }
+                            tracing::info!(
+                                target: "omnirec_lib::view",
+                                room_id = %room.id,
+                                mode = light_mode,
+                                fallback_to = PLAYBACK_MODE_FFMPEG_HLS,
+                                reason,
+                                "轻量播放回退到观看 FFmpeg"
+                            );
+                            {
+                                let mut state = handle.lock();
+                                if !state.can_continue(generation) {
+                                    return Err(StartFailure::Cancelled);
+                                }
+                                state.status = "starting".into();
+                                state.url = None;
+                                state.clear_source_result();
+                            }
+                            self.emit(app);
+                            replay_picked = Some((candidate, group, reason));
+                            continue;
+                        }
+                        let source_qn = actual_qn(&candidate);
+                        decode_failed_qns.push(source_qn);
+                        record_candidate_failure(
+                            handle,
+                            &room.id,
+                            &room.platform,
+                            &routed.qualities,
+                            source_qn,
+                            BaselineFailure::Decode,
+                        );
+                        last_candidate_failure = Some(decode_exhausted_failure());
+                        continue;
+                    }
+                    Cycle::DecodeFailed => {
+                        let source_qn = { handle.lock().actual_qn };
+                        decode_failed_qns.push(source_qn);
+                        let report = self.teardown_with(handle, false).await;
+                        if let Some((status, seconds)) = report.rejection {
+                            broker.note_view_rejection(&room.id, status, seconds);
+                            return Err(StartFailure::Failed(source_rejection_with_status(
+                                Some(status),
+                                seconds,
+                            )));
+                        }
+                        if let Some(code) = report.failure {
+                            let failure = media_failure(code);
+                            return Err(StartFailure::Failed(failure));
+                        }
+                        record_candidate_failure(
+                            handle,
+                            &room.id,
+                            &room.platform,
+                            &routed.qualities,
+                            source_qn,
+                            BaselineFailure::Decode,
+                        );
+                        let (closed, stale) = {
+                            let state = handle.lock();
+                            (state.closed, state.generation != generation)
+                        };
+                        if closed || stale {
+                            return Err(StartFailure::Cancelled);
+                        }
+                        if !routed.current() {
+                            return Err(StartFailure::Failed(RoundFailure::stale()));
+                        }
+                        {
+                            let mut state = handle.lock();
+                            if !state.can_continue(generation) {
+                                return Err(StartFailure::Cancelled);
+                            }
+                            state.status = "starting".into();
+                        }
+                        self.emit(app);
+                        continue;
+                    }
+                }
             }
 
             let session_id = uuid::Uuid::new_v4().simple().to_string();
@@ -1941,6 +2466,10 @@ impl ViewManager {
                     old.abort();
                 }
                 self.server.register(&session_id, dir.clone());
+                let is_shared = input.is_shared();
+                let share_upstream_id = input.share_upstream_id();
+                let share_join_order = input.share_join_order();
+                let egress_kind = input.diagnostic_route().1;
                 state.child = Some(child);
                 state.media_input = Some(input);
                 state.log_task = log_task;
@@ -1959,11 +2488,27 @@ impl ViewManager {
                 state.source_first_frame = false;
                 state.source_failed = false;
                 state.decode_failure_pending = false;
+                state.light_fallback_pending = None;
                 state.actual_label = None;
                 state.quality_relation = None;
                 state.quality_reason = None;
                 state.actual_codec = None;
                 state.actual_format = None;
+                state.playback_mode = Some(PLAYBACK_MODE_FFMPEG_HLS.to_string());
+                state.stream_shared = Some(is_shared);
+                state.fallback_reason = pre_fallback_reason.map(str::to_string);
+                tracing::info!(
+                    target: "omnirec_lib::view",
+                    room_id = %handle.room.id,
+                    platform = %room.platform,
+                    mode = PLAYBACK_MODE_FFMPEG_HLS,
+                    fallback_reason = pre_fallback_reason.unwrap_or("none"),
+                    shared = is_shared,
+                    upstream_id = share_upstream_id.unwrap_or(0),
+                    join_order = share_join_order.unwrap_or("direct"),
+                    egress = egress_kind,
+                    "观看启动 FFmpeg 转封装"
+                );
             }
             self.emit(app);
 
@@ -2001,7 +2546,7 @@ impl ViewManager {
                         "观看起播"
                     );
                     match self
-                        .wait_cycle(handle, generation, room, &routed.qualities)
+                        .wait_cycle(app, handle, generation, room, &routed.qualities)
                         .await
                     {
                         Cycle::Closed | Cycle::Restart => {
@@ -2009,6 +2554,9 @@ impl ViewManager {
                         }
                         Cycle::Exited { stable } => {
                             return Ok(StartOutcome::Exited { stable });
+                        }
+                        Cycle::LightFallback(_) => {
+                            return Ok(StartOutcome::Exited { stable: false });
                         }
                         Cycle::DecodeFailed => {
                             let source_qn = { handle.lock().actual_qn };
@@ -2179,23 +2727,183 @@ impl ViewManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn wait_light_cycle(
+        &self,
+        app: &AppHandle,
+        handle: &Arc<Slot>,
+        generation: u64,
+        room: &RoomRecord,
+        qualities: &[QualityInfo],
+        mut share_rx: Option<tokio::sync::watch::Receiver<bool>>,
+        mut closed_rx: Option<tokio::sync::watch::Receiver<Option<&'static str>>>,
+    ) -> Cycle {
+        let mut stability = LightPlaybackStability::default();
+        let mut recorded_stable = false;
+        loop {
+            let share_wait = async {
+                match share_rx.as_mut() {
+                    Some(rx) => rx.changed().await.is_ok(),
+                    None => std::future::pending::<bool>().await,
+                }
+            };
+            let closed_wait = async {
+                match closed_rx.as_mut() {
+                    Some(rx) => {
+                        if rx.borrow().is_some() {
+                            true
+                        } else {
+                            rx.changed().await.is_ok() && rx.borrow().is_some()
+                        }
+                    }
+                    None => std::future::pending::<bool>().await,
+                }
+            };
+            let mut share_changed = false;
+            tokio::select! {
+                _ = tokio::time::sleep(POLL) => {}
+                _ = handle.changed.notified() => {}
+                ok = share_wait => {
+                    if ok {
+                        share_changed = true;
+                    } else {
+                        share_rx = None;
+                    }
+                }
+                ended = closed_wait => {
+                    if ended {
+                        let first_frame_confirmed = {
+                            let state = handle.lock();
+                            state.source_first_frame && !state.source_failed
+                        };
+                        return Cycle::Exited {
+                            stable: exit_is_stable(stability.is_stable(), first_frame_confirmed),
+                        };
+                    }
+                    closed_rx = None;
+                }
+            }
+            let (
+                closed,
+                restart,
+                decode_failed,
+                light_fallback,
+                bytes,
+                first_frame,
+                input_failed,
+                shared_now,
+            ) = {
+                let mut state = handle.lock();
+                let decode_failed = state.decode_failure_pending;
+                if decode_failed {
+                    state.decode_failure_pending = false;
+                }
+                let light_fallback = state.light_fallback_pending.take();
+                let bytes = state
+                    .media_input
+                    .as_ref()
+                    .map_or(0, MediaInput::bytes_delivered);
+                let input_failed = state
+                    .media_input
+                    .as_ref()
+                    .is_some_and(|input| input.failure().is_some());
+                let shared_now = state.media_input.as_ref().map(MediaInput::is_shared);
+                let share_emit = share_changed && shared_now != state.stream_shared;
+                if share_emit {
+                    state.stream_shared = shared_now;
+                }
+                (
+                    state.closed,
+                    state.generation != generation,
+                    decode_failed,
+                    light_fallback,
+                    bytes,
+                    state.source_first_frame && !state.source_failed,
+                    input_failed,
+                    share_emit.then_some(shared_now),
+                )
+            };
+            if shared_now.is_some() {
+                self.emit(app);
+            }
+            if closed {
+                return Cycle::Closed;
+            }
+            if restart {
+                return Cycle::Restart;
+            }
+            stability.observe(bytes, first_frame, Instant::now());
+            if !recorded_stable && stability.is_stable() {
+                let mut state = handle.lock();
+                let scene = state.scene_stamp(&room.id);
+                state.refresh_baseline_scene(scene);
+                if !state.closed
+                    && state.generation == generation
+                    && state.source_generation.is_some()
+                    && state.source_scene == Some(scene)
+                    && state.source_first_frame
+                    && !state.source_failed
+                {
+                    let actual_qn = state.actual_qn;
+                    state.record_stable_playback(&room.platform, qualities, actual_qn, scene);
+                    recorded_stable = true;
+                }
+            }
+            if let Some(reason) = light_fallback {
+                return Cycle::LightFallback(reason);
+            }
+            if decode_failed {
+                return Cycle::DecodeFailed;
+            }
+            if input_failed {
+                return Cycle::Exited {
+                    stable: exit_is_stable(stability.is_stable(), first_frame),
+                };
+            }
+        }
+    }
+
     async fn wait_cycle(
         &self,
+        app: &AppHandle,
         handle: &Arc<Slot>,
         generation: u64,
         room: &RoomRecord,
         qualities: &[QualityInfo],
     ) -> Cycle {
-        let dir = { handle.lock().dir.clone() };
+        let (dir, mut share_rx) = {
+            let state = handle.lock();
+            (
+                state.dir.clone(),
+                state
+                    .media_input
+                    .as_ref()
+                    .and_then(MediaInput::share_changed),
+            )
+        };
         let mut stability = PlaybackStability::default();
         let mut next_stability_read = Instant::now();
         let mut recorded_stable = false;
         loop {
+            let share_wait = async {
+                match share_rx.as_mut() {
+                    Some(rx) => rx.changed().await.is_ok(),
+                    None => std::future::pending::<bool>().await,
+                }
+            };
+            let mut share_changed = false;
             tokio::select! {
                 _ = tokio::time::sleep(POLL) => {}
                 _ = handle.changed.notified() => {}
+                ok = share_wait => {
+                    if ok {
+                        share_changed = true;
+                    } else {
+                        share_rx = None;
+                    }
+                }
             }
-            let (closed, restart, exited, decode_failed) = {
+            let (closed, restart, exited, decode_failed, emit_share) = {
                 let mut state = handle.lock();
                 let exited = match state.child.as_mut() {
                     Some(child) => matches!(child.try_wait(), Ok(Some(_))),
@@ -2205,13 +2913,22 @@ impl ViewManager {
                 if decode_failed {
                     state.decode_failure_pending = false;
                 }
+                let shared_now = state.media_input.as_ref().map(MediaInput::is_shared);
+                let emit_share = share_changed && shared_now != state.stream_shared;
+                if emit_share {
+                    state.stream_shared = shared_now;
+                }
                 (
                     state.closed,
                     state.generation != generation,
                     exited,
                     decode_failed,
+                    emit_share,
                 )
             };
+            if emit_share {
+                self.emit(app);
+            }
             if closed {
                 return Cycle::Closed;
             }
@@ -3154,6 +3871,14 @@ fn no_compatible_codec_failure() -> RoundFailure {
     }
 }
 
+fn retain_prepare_failure(prev: Option<RoundFailure>, next: RoundFailure) -> RoundFailure {
+    let rank = |code: Option<&str>| code.map_or(0, crate::broker::candidate_failure_priority);
+    match prev {
+        Some(existing) if rank(existing.code) > rank(next.code) => existing,
+        _ => next,
+    }
+}
+
 /// 最新媒体阻断/拒绝的本地化文案；保留原错误码，不归入解码终态。
 fn media_failure(code: &'static str) -> RoundFailure {
     if code.starts_with("proxy_") {
@@ -3395,7 +4120,12 @@ mod tests {
         h265: Option<bool>,
         av1: Option<bool>,
     ) -> ViewCodecSupport {
-        ViewCodecSupport { h264, h265, av1 }
+        ViewCodecSupport {
+            h264,
+            h265,
+            av1,
+            ..Default::default()
+        }
     }
 
     fn reason_context<'a>(
@@ -4819,16 +5549,16 @@ mod tests {
         let published = serde_json::to_value(state.info(0, "room")).unwrap();
         assert_eq!(published["sourceGeneration"], "gen-1");
         assert_eq!(published["actualLabel"], "1080P 高码率（高帧率）");
-        assert!(!state.apply_playback_feedback("bilibili", "room", "gen-0", true));
+        assert!(!state.apply_playback_feedback("bilibili", "room", "gen-0", true, None));
         assert!(!state.source_first_frame);
-        assert!(state.apply_playback_feedback("bilibili", "room", "gen-1", true));
+        assert!(state.apply_playback_feedback("bilibili", "room", "gen-1", true, None));
         assert!(state.source_first_frame);
         assert_eq!(state.info(0, "room").actual_label, state.actual_label);
         state.clear_source_result();
         let cleared = state.info(0, "room");
         assert!(cleared.actual_label.is_none() && cleared.source_generation.is_none());
         assert!(!state.source_first_frame);
-        assert!(!state.apply_playback_feedback("bilibili", "room", "gen-1", true));
+        assert!(!state.apply_playback_feedback("bilibili", "room", "gen-1", true, None));
 
         let mut line_state = SlotState::new(10000);
         line_state.qualities = qualities.clone();
@@ -4871,28 +5601,28 @@ mod tests {
         let scene = state.scene_stamp("room");
         state.record_stable_playback("bilibili", &qualities, 25000, scene);
 
-        assert!(state.apply_playback_feedback("bilibili", "room", "gen-1", true));
-        assert!(!state.apply_playback_feedback("bilibili", "room", "gen-1", true));
+        assert!(state.apply_playback_feedback("bilibili", "room", "gen-1", true, None));
+        assert!(!state.apply_playback_feedback("bilibili", "room", "gen-1", true, None));
         assert!(state.source_first_frame);
         assert!(
-            state.apply_playback_feedback("bilibili", "room", "gen-1", false),
+            state.apply_playback_feedback("bilibili", "room", "gen-1", false, None),
             "首帧后仍可报一次确证解码失败"
         );
         assert_eq!(state.baseline_failure, Some(BaselineFailure::Decode));
-        assert!(!state.apply_playback_feedback("bilibili", "room", "gen-1", false));
-        assert!(!state.apply_playback_feedback("bilibili", "room", "gen-1", true));
-        assert!(!state.apply_playback_feedback("bilibili", "room", "gen-old", true));
+        assert!(!state.apply_playback_feedback("bilibili", "room", "gen-1", false, None));
+        assert!(!state.apply_playback_feedback("bilibili", "room", "gen-1", true, None));
+        assert!(!state.apply_playback_feedback("bilibili", "room", "gen-old", true, None));
         assert!(state.decode_failure_pending);
 
         let mut before_frame = SlotState::new(10000);
         before_frame.source_generation = Some("gen-2".into());
         before_frame.actual_qn = 10000;
-        assert!(before_frame.apply_playback_feedback("bilibili", "room", "gen-2", false));
+        assert!(before_frame.apply_playback_feedback("bilibili", "room", "gen-2", false, None));
         assert!(before_frame.decode_failure_pending);
-        assert!(!before_frame.apply_playback_feedback("bilibili", "room", "gen-2", false));
-        assert!(!before_frame.apply_playback_feedback("bilibili", "room", "gen-2", true));
+        assert!(!before_frame.apply_playback_feedback("bilibili", "room", "gen-2", false, None));
+        assert!(!before_frame.apply_playback_feedback("bilibili", "room", "gen-2", true, None));
         before_frame.closed = true;
-        assert!(!before_frame.apply_playback_feedback("bilibili", "room", "gen-2", true));
+        assert!(!before_frame.apply_playback_feedback("bilibili", "room", "gen-2", true, None));
     }
 
     #[test]
@@ -5148,12 +5878,12 @@ mod tests {
             "gen-1".into(),
             "http://127.0.0.1/baseline.m3u8".into(),
         );
-        assert!(state.apply_playback_feedback("bilibili", "room", "gen-1", true));
+        assert!(state.apply_playback_feedback("bilibili", "room", "gen-1", true, None));
         state.record_stable_playback("bilibili", &qualities, 25000, scene);
         assert_eq!(state.baseline_qn, Some(25000));
         assert_eq!(state.baseline_label.as_deref(), Some("2K 原画（高帧率）"));
 
-        assert!(state.apply_playback_feedback("bilibili", "room", "gen-1", false));
+        assert!(state.apply_playback_feedback("bilibili", "room", "gen-1", false, None));
         let mut fallback = candidate(StreamFormat::Flv, Codec::H264, 10000);
         fallback
             .attrs
@@ -5260,7 +5990,7 @@ mod tests {
             "gen-1".into(),
             "http://127.0.0.1/old.m3u8".into(),
         );
-        assert!(state.apply_playback_feedback("bilibili", "room", "gen-1", true));
+        assert!(state.apply_playback_feedback("bilibili", "room", "gen-1", true, None));
         state.record_stable_playback("bilibili", &qualities, 25000, scene1);
         assert_eq!(state.baseline_qn, Some(25000));
         assert_eq!(state.baseline_label.as_deref(), Some("2K 原画（高帧率）"));
@@ -5293,9 +6023,481 @@ mod tests {
             "gen-2".into(),
             "http://127.0.0.1/new.m3u8".into(),
         );
-        assert!(state.apply_playback_feedback("bilibili", "room", "gen-2", true));
+        assert!(state.apply_playback_feedback("bilibili", "room", "gen-2", true, None));
         state.record_stable_playback("bilibili", &qualities, 25000, scene2);
         assert_eq!(state.baseline_qn, Some(25000));
         assert_eq!(state.baseline_scene, Some(scene2));
+    }
+
+    #[test]
+    fn desired_light_mode_respects_mse_codec_and_fallback_boundaries() {
+        let full = ViewCodecSupport {
+            h264: Some(true),
+            h265: Some(true),
+            av1: Some(true),
+            mse_flv: Some(true),
+            mse_h264: Some(true),
+            mse_h265: Some(true),
+            mse_av1: Some(true),
+            hls_light: Some(true),
+        };
+        let empty_fb = LightFallbackState::default();
+        assert_eq!(
+            desired_light_mode(StreamFormat::Flv, Some(Codec::H264), &full, &empty_fb),
+            Ok(PLAYBACK_MODE_LIGHT_FLV)
+        );
+        assert_eq!(
+            desired_light_mode(StreamFormat::Flv, Some(Codec::H265), &full, &empty_fb),
+            Ok(PLAYBACK_MODE_LIGHT_FLV)
+        );
+        assert_eq!(
+            desired_light_mode(StreamFormat::Hls, Some(Codec::H265), &full, &empty_fb),
+            Ok(PLAYBACK_MODE_LIGHT_HLS)
+        );
+        assert_eq!(
+            desired_light_mode(StreamFormat::HttpTs, Some(Codec::H264), &full, &empty_fb),
+            Err("format_unsupported")
+        );
+        // 仅原生 HLS 支持 HEVC、MSE 不支持 HEVC 时：FLV 必须回退 FFmpeg，HLS 仍走轻量。
+        let native_only_hevc = ViewCodecSupport {
+            mse_h265: Some(false),
+            ..full.clone()
+        };
+        assert_eq!(
+            desired_light_mode(
+                StreamFormat::Flv,
+                Some(Codec::H265),
+                &native_only_hevc,
+                &empty_fb
+            ),
+            Err("capability_unsupported")
+        );
+        assert_eq!(
+            desired_light_mode(
+                StreamFormat::Hls,
+                Some(Codec::H265),
+                &native_only_hevc,
+                &empty_fb
+            ),
+            Ok(PLAYBACK_MODE_LIGHT_HLS)
+        );
+        // 旧版能力负载（新字段全 None）安全回退 FFmpeg，不假设 MSE 可用。
+        let legacy = ViewCodecSupport {
+            h264: Some(true),
+            h265: Some(true),
+            av1: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(
+            desired_light_mode(StreamFormat::Flv, Some(Codec::H264), &legacy, &empty_fb),
+            Err("capability_unsupported")
+        );
+        assert_eq!(
+            desired_light_mode(StreamFormat::Hls, Some(Codec::H264), &legacy, &empty_fb),
+            Err("capability_unsupported")
+        );
+        // .flv 探测为 HLS 清单时按 HLS 能力复核。
+        assert_eq!(
+            resolved_light_mode(PLAYBACK_MODE_LIGHT_FLV, true, &full, &empty_fb),
+            Ok(PLAYBACK_MODE_LIGHT_HLS)
+        );
+        let no_hls = ViewCodecSupport {
+            hls_light: Some(false),
+            ..full
+        };
+        assert_eq!(
+            resolved_light_mode(PLAYBACK_MODE_LIGHT_FLV, true, &no_hls, &empty_fb),
+            Err("capability_unsupported")
+        );
+    }
+
+    #[test]
+    fn light_fallback_state_is_sticky_and_bounded() {
+        let mut fb = LightFallbackState::default();
+        let c1 = candidate(StreamFormat::Flv, Codec::H264, 10000);
+        let mut c2 = candidate(StreamFormat::Flv, Codec::H264, 400);
+        c2.url = Some("http://example.com/live2".into());
+        let mut c3 = candidate(StreamFormat::Flv, Codec::H264, 250);
+        c3.url = Some("http://example.com/live3".into());
+
+        assert!(fb.record_fallback(PLAYBACK_MODE_LIGHT_FLV, &c1, "light_first_frame_failed"));
+        assert!(fb.is_forced_ffmpeg(&c1));
+        assert!(!fb.is_forced_ffmpeg(&c2));
+        assert!(fb.record_fallback(PLAYBACK_MODE_LIGHT_FLV, &c2, "light_capability_failed"));
+        assert!(fb.flv_capability_off);
+        // 超过每轮上限后拒绝继续触发轻量回退，防止反复闪切。
+        assert!(!fb.record_fallback(PLAYBACK_MODE_LIGHT_FLV, &c3, "light_decode_failed"));
+    }
+
+    #[test]
+    fn light_playback_feedback_only_triggers_fallback_on_light_modes() {
+        let mut light = SlotState::new(10000);
+        light.source_generation = Some("gen-l".into());
+        light.playback_mode = Some(PLAYBACK_MODE_LIGHT_FLV.into());
+        assert!(light.apply_playback_feedback(
+            "huya",
+            "huya:333003",
+            "gen-l",
+            false,
+            Some("light_first_frame_failed"),
+        ));
+        assert_eq!(
+            light.light_fallback_pending,
+            Some("light_first_frame_failed")
+        );
+        assert!(!light.decode_failure_pending);
+
+        let mut ffmpeg_mode = SlotState::new(10000);
+        ffmpeg_mode.source_generation = Some("gen-f".into());
+        ffmpeg_mode.playback_mode = Some(PLAYBACK_MODE_FFMPEG_HLS.into());
+        assert!(ffmpeg_mode.apply_playback_feedback(
+            "huya",
+            "huya:333003",
+            "gen-f",
+            false,
+            Some("light_first_frame_failed"),
+        ));
+        assert_eq!(ffmpeg_mode.light_fallback_pending, None);
+        assert!(ffmpeg_mode.decode_failure_pending);
+    }
+
+    #[test]
+    fn light_stability_requires_first_frame_and_advancing_bytes() {
+        let mut st = LightPlaybackStability::default();
+        let t0 = Instant::now();
+        st.observe(100, false, t0);
+        st.observe(2000, false, t0 + Duration::from_secs(5));
+        assert!(!st.is_stable(), "未确认首帧不得推进稳定计时");
+        st.observe(2000, true, t0 + Duration::from_secs(10));
+        assert_eq!(st.active_ms, 0, "字节未增长不得推进稳定计时");
+        for i in 1..=15 {
+            st.observe(2000 + i * 1024, true, t0 + Duration::from_secs(10 + i * 4));
+        }
+        assert!(st.is_stable(), "首帧确认且持续推进满 60 秒后应判定稳定");
+    }
+
+    #[test]
+    fn prepare_candidate_retry_policy_preserves_proxy_cooldown_and_decode_priority() {
+        for code in [
+            "proxy_restricted",
+            "media_incompatible",
+            "media_upstream",
+            "media_start_failed",
+            "proxy_retry",
+            "media_timeout",
+        ] {
+            assert!(
+                crate::broker::should_retry_prepare_candidate(Some(code), true),
+                "{code} 在有剩余预算时应允许同轮换候选"
+            );
+            assert!(
+                !crate::broker::should_retry_prepare_candidate(Some(code), false),
+                "{code} 在预算耗尽后不得再换候选"
+            );
+        }
+        for code in [
+            "platform_throttled",
+            "proxy_config",
+            "proxy_unavailable",
+            "proxy_stale",
+            "proxy_unknown",
+            "media_tls",
+            "media_busy",
+        ] {
+            assert!(
+                !crate::broker::should_retry_prepare_candidate(Some(code), true),
+                "{code} 不允许换候选"
+            );
+        }
+        assert!(!crate::broker::should_retry_prepare_candidate(None, true));
+
+        // 保留更高优先级的代理受限原因，不被后续普通上游或超时覆盖。
+        let restricted = media_failure("proxy_restricted");
+        let upstream = media_failure("media_upstream");
+        let timeout = media_failure("media_timeout");
+        assert_eq!(
+            retain_prepare_failure(Some(restricted.clone()), upstream.clone()).code,
+            Some("proxy_restricted")
+        );
+        assert_eq!(
+            retain_prepare_failure(Some(upstream.clone()), restricted.clone()).code,
+            Some("proxy_restricted")
+        );
+        assert_eq!(
+            retain_prepare_failure(Some(upstream.clone()), timeout.clone()).code,
+            Some("media_upstream")
+        );
+        // 解码耗尽 + 超时保持 decode_failed；最新媒体拒绝/上游错误优先。
+        assert_eq!(
+            exhausted_failure(true, Some(&timeout)).and_then(|f| f.code),
+            Some("decode_failed")
+        );
+        assert_eq!(
+            exhausted_failure(true, Some(&upstream)).and_then(|f| f.code),
+            Some("media_upstream")
+        );
+        assert_eq!(
+            exhausted_failure(true, Some(&source_rejection_with_status(Some(403), 45)))
+                .and_then(|f| f.code),
+            Some("platform_throttled")
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_shared_switches_from_503_or_timeout_a_to_healthy_b_and_stops_on_403() {
+        use std::collections::BTreeMap;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn spawn_http_server(
+            mode: &'static str,
+        ) -> (
+            u16,
+            Arc<std::sync::atomic::AtomicUsize>,
+            tokio::sync::watch::Sender<bool>,
+        ) {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let hits_bg = hits.clone();
+            let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        accepted = listener.accept() => {
+                            let Ok((mut stream, _)) = accepted else { break; };
+                            hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            let mut buf = [0u8; 1024];
+                            let _ = stream.read(&mut buf).await;
+                            match mode {
+                                "503" => {
+                                    let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                                }
+                                "403" => {
+                                    let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nRetry-After: 45\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                                }
+                                "hang" => {
+                                    let _ = stop_rx.changed().await;
+                                }
+                                _ => {
+                                    // 最小合法 FLV 头 + 空 Script tag 供预读探测通过。
+                                    let mut body = vec![b'F', b'L', b'V', 1, 0x05, 0, 0, 0, 9, 0, 0, 0, 0];
+                                    body.extend_from_slice(&[18, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 13]);
+                                    let head = format!("HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                                    let _ = stream.write_all(head.as_bytes()).await;
+                                    let _ = stream.write_all(&body).await;
+                                    let _ = stream.flush().await;
+                                }
+                            }
+                            let _ = stream.flush().await;
+                            let _ = stream.shutdown().await;
+                        }
+                    }
+                }
+            });
+            (port, hits, stop_tx)
+        }
+
+        let make_cand = |id: &str, port: u16, weight: f64, cdn: &str| StreamCandidate {
+            id: id.into(),
+            name: "蓝光4M".into(),
+            weight,
+            format: StreamFormat::Flv,
+            codec: Some(Codec::H264),
+            width: None,
+            height: None,
+            fps: None,
+            bitrate_kbps: Some(4000),
+            url: Some(format!(
+                "http://127.0.0.1:{port}/src/333003.flv?ratio=4000&codec=264"
+            )),
+            headers: BTreeMap::new(),
+            attrs: BTreeMap::from([("qn".into(), "400".into()), ("cdn".into(), cdn.into())]),
+        };
+
+        let run_round = |mode_a: &'static str, timeout: Duration| async move {
+            let (port_a, hits_a, stop_a) = spawn_http_server(mode_a).await;
+            let (port_b, hits_b, stop_b) = spawn_http_server("flv").await;
+            let cand_a = make_cand("a", port_a, 100.0, "TX");
+            let cand_b = make_cand("b", port_b, 90.0, "AL");
+            let group_a = StreamGroup {
+                name: "TX".into(),
+                priority: 0,
+                candidates: vec![cand_a],
+            };
+            let group_b = StreamGroup {
+                name: "AL".into(),
+                priority: 1,
+                candidates: vec![cand_b],
+            };
+            let qualities = vec![QualityInfo {
+                qn: 400,
+                label: "蓝光4M".into(),
+                available: true,
+                codec: Some("h264".into()),
+                ..Default::default()
+            }];
+            struct AllowAllBackend;
+            impl crate::proxy::media::Backend for AllowAllBackend {
+                fn current(&self, _route: &crate::proxy::Route) -> bool {
+                    true
+                }
+                fn check_target(
+                    &self,
+                    _route: &crate::proxy::Route,
+                    _target: &crate::proxy::Target,
+                ) -> Result<(), crate::proxy::media::Verdict> {
+                    Ok(())
+                }
+                fn success(&self, _route: &crate::proxy::Route, _target: &crate::proxy::Target) {}
+                fn failed(
+                    &self,
+                    _route: &crate::proxy::Route,
+                    _target: &crate::proxy::Target,
+                    _fault: crate::proxy::Fault,
+                ) -> Result<(), crate::proxy::media::Verdict> {
+                    Ok(())
+                }
+                fn revision(&self, _platform: &str, _purpose: crate::proxy::Purpose) -> u64 {
+                    0
+                }
+                fn hold_active(&self, _route: &crate::proxy::Route) -> Box<dyn Send> {
+                    Box::new(())
+                }
+            }
+            // 不依赖进程全局 proxy::manager() 或 credential::generation()，避免并行单测修改导致 proxy_stale。
+            let route =
+                crate::proxy::Route::new("huya", crate::proxy::Purpose::Media, None, true, 0, None);
+            let groups = vec![group_a, group_b];
+            let mut candidates = crate::broker::MediaCandidateRun::new();
+            let hub = crate::proxy::media::share::SharedStreamHub::new();
+            let opts = crate::proxy::media::PrepareOptions {
+                backend: Some(Arc::new(AllowAllBackend)),
+                allow_loopback: true,
+                allow_browser_cors: true,
+                ..Default::default()
+            };
+            let mut last_failure: Option<RoundFailure> = None;
+            let mut picked_id: Option<String> = None;
+            let mut terminal: Option<RoundFailure> = None;
+            loop {
+                let avail = candidates.available(&groups);
+                let Some((cand, grp)) = selection::pick(
+                    "huya",
+                    &qualities,
+                    &avail,
+                    400,
+                    None,
+                    0,
+                    &ViewCodecSupport::default(),
+                ) else {
+                    break;
+                };
+                let ctx = crate::proxy::media::share::ShareContext::new(
+                    crate::proxy::media::share::ShareRole::Viewer,
+                    "huya",
+                    "333003",
+                    1,
+                    1,
+                    Some(10),
+                    &grp,
+                    &cand,
+                    0,
+                    true,
+                );
+                let denial = Mutex::new(None);
+                let mut choice = Some((cand.clone(), grp.clone()));
+                let prepared = candidates
+                    .prepare_next_for_test(
+                        &groups,
+                        |_| choice.take(),
+                        |c| {
+                            let ctx = ctx.clone();
+                            let opts = opts.clone();
+                            let hub = hub.clone();
+                            let denial = &denial;
+                            let route_ref = &route;
+                            async move {
+                                match tokio::time::timeout(
+                                    timeout,
+                                    crate::proxy::media::prepare_shared_with(
+                                        route_ref,
+                                        &c,
+                                        ctx,
+                                        opts,
+                                        hub,
+                                        |status, delay| {
+                                            *denial.lock().unwrap() = Some((status, delay));
+                                        },
+                                    ),
+                                )
+                                .await
+                                {
+                                    Ok(res) => res,
+                                    Err(_) => Err(crate::broker::media_candidate_timeout_error()),
+                                }
+                            }
+                        },
+                    )
+                    .await;
+                match prepared {
+                    Ok(Some(ok)) => {
+                        picked_id = Some(ok.candidate.id);
+                        break;
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        let denied = denial.lock().ok().and_then(|mut g| g.take());
+                        let failure = match denied {
+                            Some((status, delay)) => {
+                                source_rejection_with_status(Some(status), delay)
+                            }
+                            None => RoundFailure::from_error(&err),
+                        };
+                        if crate::broker::should_retry_prepare_candidate(
+                            failure.code,
+                            candidates.has_budget(),
+                        ) {
+                            last_failure =
+                                Some(retain_prepare_failure(last_failure.take(), failure));
+                            continue;
+                        }
+                        terminal = Some(failure);
+                        break;
+                    }
+                }
+            }
+            let _ = stop_a.send(true);
+            let _ = stop_b.send(true);
+            (
+                picked_id,
+                terminal.and_then(|f| f.code),
+                hits_a.load(std::sync::atomic::Ordering::SeqCst),
+                hits_b.load(std::sync::atomic::Ordering::SeqCst),
+            )
+        };
+
+        // A 持续 503，同档 B 正常 -> 同轮自动切换到 B。
+        let (picked, term, ha, hb) = run_round("503", Duration::from_secs(2)).await;
+        assert_eq!(picked.as_deref(), Some("b"), "A 503 后必须同轮切换到可用 B");
+        assert_eq!(term, None);
+        assert_eq!(ha, 1);
+        assert_eq!(hb, 1);
+
+        // A 单候选超时但轮预算未耗尽 -> 同轮自动切换到 B。
+        let (picked_t, term_t, hta, htb) = run_round("hang", Duration::from_millis(250)).await;
+        assert_eq!(picked_t.as_deref(), Some("b"), "A 超时后应同轮切换到可用 B");
+        assert_eq!(term_t, None);
+        assert_eq!(hta, 1);
+        assert_eq!(htb, 1);
+
+        // A 返回 403 + Retry-After -> 保留冷却语义，绝不尝试 B。
+        let (picked_d, term_d, hda, hdb) = run_round("403", Duration::from_secs(2)).await;
+        assert_eq!(picked_d, None);
+        assert_eq!(term_d, Some("platform_throttled"));
+        assert_eq!(hda, 1);
+        assert_eq!(hdb, 0, "403 限流拒绝后不得跳过冷却去试 B");
     }
 }

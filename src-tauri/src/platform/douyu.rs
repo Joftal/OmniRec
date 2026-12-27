@@ -342,6 +342,9 @@ struct PlayData {
     rtmp_cdn: String,
     #[serde(default, rename = "videoLoop")]
     video_loop: i64,
+    /// 斗鱼推流状态：0 表示房间元数据虽显示在播但实际无推流，CDN 会返回 404。
+    #[serde(default, rename = "streamStatus")]
+    stream_status: Option<i64>,
     #[serde(default)]
     multirates: Vec<MultiRate>,
     #[serde(default, rename = "cdnsWithName")]
@@ -477,6 +480,7 @@ impl PlatformAdapter for DouyuAdapter {
         // 按房间场次、权限代次与出口合并，并在计划返回（含缓存命中）时统一应用；
         // 这里保留平台原始的 multirates 清单，不把单次响应固化成菜单状态。
         let line_total = lines.len();
+        let mut saw_stream_offline = data.stream_status == Some(0);
         let mut groups: Vec<StreamGroup> = Vec::new();
         for (cdn, line_name) in lines {
             let payload = if cdn == data.rtmp_cdn {
@@ -513,6 +517,10 @@ impl PlatformAdapter for DouyuAdapter {
                     None => continue,
                 }
             };
+            if !play_line_active(&payload) {
+                saw_stream_offline = true;
+                continue;
+            }
 
             let Some(url) = join_url(&payload.rtmp_url, &payload.rtmp_live) else {
                 continue;
@@ -577,11 +585,23 @@ impl PlatformAdapter for DouyuAdapter {
         }
 
         if groups.is_empty() {
-            return Err(PlatformError::Parse("斗鱼没有可用线路".into()));
+            return Err(empty_line_error(saw_stream_offline));
         }
 
         let qualities = quality_infos_from_multirates(&data.multirates);
         Ok(StreamPlan { groups, qualities })
+    }
+}
+
+fn play_line_active(payload: &PlayData) -> bool {
+    payload.stream_status != Some(0)
+}
+
+fn empty_line_error(saw_stream_offline: bool) -> PlatformError {
+    if saw_stream_offline {
+        PlatformError::StreamNotReady("斗鱼显示在播但暂无推流".into())
+    } else {
+        PlatformError::Parse("斗鱼没有可用线路".into())
     }
 }
 
@@ -1350,6 +1370,27 @@ mod tests {
                 serde_json::from_str(&format!(r#"{{"error":0,"data":{data}}}"#)).unwrap();
             assert_eq!(parsed.data.unwrap().explicitly_empty, expected);
         }
+    }
+
+    #[test]
+    fn stream_status_skips_only_explicit_zero() {
+        for (raw, expected, active) in [
+            (r#"{"error":0,"data":{"streamStatus":0}}"#, Some(0), false),
+            (r#"{"error":0,"data":{"streamStatus":1}}"#, Some(1), true),
+            (r#"{"error":0,"data":{}}"#, None, true),
+        ] {
+            let data = serde_json::from_str::<PlayResponse>(raw)
+                .unwrap()
+                .data
+                .unwrap();
+            assert_eq!(data.stream_status, expected);
+            assert_eq!(play_line_active(&data), active);
+        }
+        assert!(matches!(
+            empty_line_error(true),
+            PlatformError::StreamNotReady(_)
+        ));
+        assert!(matches!(empty_line_error(false), PlatformError::Parse(_)));
     }
 
     #[test]

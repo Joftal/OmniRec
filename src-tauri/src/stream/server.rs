@@ -426,7 +426,7 @@ fn stream_file_slice(file: tokio::fs::File, remaining: u64) -> Body {
     Body::from_stream(stream)
 }
 
-fn allowed_origin(origin: &str) -> bool {
+pub(crate) fn allowed_origin(origin: &str) -> bool {
     matches!(
         origin,
         "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost"

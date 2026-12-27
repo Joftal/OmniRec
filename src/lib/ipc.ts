@@ -617,12 +617,14 @@ export async function viewPlaybackFeedback(
   roomId: string,
   sourceGeneration: string,
   decoded: boolean,
+  reason?: string,
 ): Promise<boolean> {
   return invoke<boolean>("view_playback_feedback", {
     slot,
     roomId,
     sourceGeneration,
     decoded,
+    ...(reason ? { reason } : {}),
   });
 }
 

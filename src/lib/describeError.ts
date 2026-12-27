@@ -9,7 +9,7 @@ export function registerErrorTranslator(translator: ErrorTranslator): void {
 
 const FALLBACK_COPY: Record<"zh-CN" | "en-US", Record<string, string>> = {
   "zh-CN": {
-    "error.ffmpegMissing": "未找到 FFmpeg，录制、转封装、观看与烧录都会受影响。请先在系统安装 FFmpeg，或在设置 → 存储中指定路径。",
+    "error.ffmpegMissing": "未找到 FFmpeg，录制、转封装、烧录及不兼容流的观看回退都会受影响。请先在系统安装 FFmpeg，或在设置 → 存储中指定路径。",
     "error.ffmpegFailed": "FFmpeg 执行失败：{{detail}}",
     "error.ffmpegFailedNoDetail": "FFmpeg 执行失败，未返回具体原因。请查看详情或日志。",
     "error.permissionDenied": "没有访问权限，请检查文件或目录权限后重试。",
@@ -34,6 +34,7 @@ const FALLBACK_COPY: Record<"zh-CN" | "en-US", Record<string, string>> = {
     "error.networkHttp": "请求失败（HTTP {{status}}），请稍后重试。",
     "error.parseFailed": "平台返回的数据格式异常，请稍后重试。",
     "error.responseTooLarge": "平台返回的数据过大，请稍后重试。",
+    "error.streamNotReady": "平台暂未提供可用直播流，请稍后重试。",
     "error.dbLocked": "数据库暂时被占用，请稍后重试；若持续出现请重启应用。",
     "error.io": "文件读写失败：{{detail}}",
     "error.pathInvalid": "路径不可访问：{{detail}}",
@@ -43,7 +44,7 @@ const FALLBACK_COPY: Record<"zh-CN" | "en-US", Record<string, string>> = {
     "error.internalWithAction": "应用内部出错，请重试；若持续出现请重启应用或查看日志（{{detail}}）。",
   },
   "en-US": {
-    "error.ffmpegMissing": "FFmpeg was not found; recording, remuxing, watching, and burn-in are affected. Install FFmpeg on your system, or set its path in Settings → Storage.",
+    "error.ffmpegMissing": "FFmpeg was not found; recording, remuxing, burn-in, and watch fallback for incompatible streams are affected. Install FFmpeg on your system, or set its path in Settings → Storage.",
     "error.ffmpegFailed": "FFmpeg failed: {{detail}}",
     "error.ffmpegFailedNoDetail": "FFmpeg failed without a specific reason. Check Details or logs.",
     "error.permissionDenied": "Permission denied. Check file or folder permissions and try again.",
@@ -68,6 +69,7 @@ const FALLBACK_COPY: Record<"zh-CN" | "en-US", Record<string, string>> = {
     "error.networkHttp": "Request failed (HTTP {{status}}). Try again later.",
     "error.parseFailed": "The platform returned unexpected data. Try again later.",
     "error.responseTooLarge": "The platform response was too large. Try again later.",
+    "error.streamNotReady": "No live stream is available from the platform yet. Please try again later.",
     "error.dbLocked": "The database is temporarily busy. Try again shortly, or restart the app if this persists.",
     "error.io": "File I/O error: {{detail}}",
     "error.pathInvalid": "Path is not accessible: {{detail}}",
@@ -627,6 +629,9 @@ export function describeError(
     const parseMsg = rawMessage ? formatPlatformParseError(rawMessage, code, tr) : null;
     if (parseMsg) return parseMsg;
 
+    if (code === "stream_not_ready") {
+      return sanitizeDisplayText(tr("error.streamNotReady"));
+    }
     if (code === "ffmpeg_missing" || (code === "ffmpeg_failed" && looksLikeMissingFfmpeg(rawMessage))) {
       return sanitizeDisplayText(tr("error.ffmpegMissing"));
     }

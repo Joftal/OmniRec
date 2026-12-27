@@ -199,11 +199,13 @@ pub(super) async fn acquire_restore(
         false,
         Some(recorder),
         None,
+        None,
     )
     .await
     .into_outcome()
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn acquire_media_once(
     broker: &StreamBroker,
@@ -215,10 +217,42 @@ pub(super) async fn acquire_media_once(
     resume: Option<(crate::broker::RoutedPlan, crate::broker::MediaCandidateRun)>,
     selection: Option<&LineSelection>,
 ) -> AcquireOutcome {
-    acquire_media_once_with_clock(
+    acquire_media_once_for_scene(
         broker, room_id, reference, line, prefs, fresh, resume, selection, None,
     )
     .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn acquire_media_once_for_scene(
+    broker: &StreamBroker,
+    room_id: &str,
+    reference: &crate::platform::RoomRef,
+    line: Option<&str>,
+    prefs: StreamPrefs,
+    fresh: bool,
+    resume: Option<(crate::broker::RoutedPlan, crate::broker::MediaCandidateRun)>,
+    selection: Option<&LineSelection>,
+    room_started_at: Option<i64>,
+) -> AcquireOutcome {
+    acquire_flow(
+        broker,
+        room_id,
+        reference,
+        line,
+        prefs,
+        fresh,
+        fresh,
+        resume,
+        selection,
+        false,
+        false,
+        None,
+        None,
+        room_started_at,
+    )
+    .await
+    .into_outcome()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -233,9 +267,10 @@ pub(super) async fn acquire_media_once_with_clock(
     selection: Option<&LineSelection>,
     clock: Option<&super::Recorder>,
 ) -> AcquireOutcome {
+    let started_at = active_started_at(clock, room_id);
     acquire_flow(
         broker, room_id, reference, line, prefs, fresh, fresh, resume, selection, false, false,
-        clock, None,
+        clock, None, started_at,
     )
     .await
     .into_outcome()
@@ -253,6 +288,7 @@ pub(super) async fn acquire_scene_media_once(
     bypass_network_cooldown: bool,
     resume: Option<(crate::broker::RoutedPlan, crate::broker::MediaCandidateRun)>,
     selection: Option<&LineSelection>,
+    room_started_at: Option<i64>,
 ) -> AcquireOutcome {
     acquire_flow(
         broker,
@@ -268,6 +304,7 @@ pub(super) async fn acquire_scene_media_once(
         true,
         None,
         None,
+        room_started_at,
     )
     .await
     .into_outcome()
@@ -289,6 +326,7 @@ pub(super) async fn acquire_media_early_once_with_clock(
     clock: Option<&super::Recorder>,
 ) -> RespawnAcquireOutcome {
     let expected = EarlyExpected::from(expected);
+    let started_at = active_started_at(clock, room_id);
     acquire_flow(
         broker,
         room_id,
@@ -303,9 +341,19 @@ pub(super) async fn acquire_media_early_once_with_clock(
         false,
         clock,
         Some(&expected),
+        started_at,
     )
     .await
     .into_respawn_outcome()
+}
+
+fn active_started_at(clock: Option<&super::Recorder>, room_id: &str) -> Option<i64> {
+    clock.and_then(|rec| {
+        rec.inner
+            .lock()
+            .ok()
+            .and_then(|map| map.get(room_id).and_then(|active| active.live_started_at))
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -323,6 +371,7 @@ async fn acquire_flow(
     scene_plan: bool,
     clock: Option<&super::Recorder>,
     early: Option<&EarlyExpected>,
+    room_started_at: Option<i64>,
 ) -> AcquireFlow {
     if let Some(err) = broker.recording_backoff(room_id) {
         return AcquireFlow::Outcome(AcquireOutcome::Failed(err.into()));
@@ -377,6 +426,7 @@ async fn acquire_flow(
     candidates.target = Some(prefs.qn);
     let platform = reference.platform.as_str();
     let mut supplement_failed = false;
+    let mut last_prepare_timeout: Option<AppError> = None;
 
     loop {
         // 到期判断按真正选线时刻核对，不能把退避前快照里的时间一直用到取流完成。
@@ -538,22 +588,86 @@ async fn acquire_flow(
             )));
         }
         let rooms = vec![room_id.to_string()];
+        let picked_group_for_share = picked.map(|(_, g)| g.clone());
         let mut choice = picked.map(|(c, g)| {
             candidates
                 .recording_lines
                 .push((candidate_qn(c), platform::line_id(platform, g, c)));
             (c.clone(), g.clone())
         });
+        let share_routed = &routed;
         let prepared = candidates
             .prepare_next(
                 &routed,
                 |_| choice.take(),
                 |candidate| {
                     let rooms = rooms.clone();
-                    let route = &routed.route;
+                    let route = &share_routed.route;
+                    let picked_group_for_share = picked_group_for_share.clone();
                     async move {
                         // 每次候选准备都保留房间归属，使拒绝/不兼容记账进入正确的通知上下文。
                         crate::proxy::notice::with_rooms(rooms, async {
+                            let can_share = !restore
+                                && matches!(
+                                    candidate.format,
+                                    StreamFormat::Flv | StreamFormat::Hls
+                                );
+                            if can_share {
+                                if let Some(group) = picked_group_for_share.as_ref() {
+                                    let share_ctx = broker.share_context(
+                                        room_id,
+                                        reference,
+                                        room_started_at,
+                                        group,
+                                        &candidate,
+                                        share_routed,
+                                        crate::proxy::media::share::ShareRole::Recorder,
+                                        false,
+                                    );
+                                    let prepared = match tokio::time::timeout(
+                                        crate::broker::SHARE_PREPARE_TIMEOUT,
+                                        crate::proxy::media::prepare_shared(
+                                            route,
+                                            &candidate,
+                                            share_ctx,
+                                            |status, delay| {
+                                                broker.note_recording_rejection(
+                                                    room_id, status, delay,
+                                                )
+                                            },
+                                        ),
+                                    )
+                                    .await
+                                    {
+                                        Ok(result) => result,
+                                        Err(_) => {
+                                            Err(crate::broker::media_candidate_timeout_error())
+                                        }
+                                    };
+                                    if let Some(err) = broker.recording_backoff(room_id) {
+                                        return Err(err.into());
+                                    }
+                                    match prepared {
+                                        Ok(media) => return Ok(media),
+                                        Err(AppError::Platform {
+                                            code: "media_incompatible",
+                                            ..
+                                        }) if route.endpoint.is_none() => {
+                                            // 仅普通直连允许策略不兼容时回退原始直连 FFmpeg；代理路径绝不绕过策略。
+                                            tracing::info!(
+                                                target: "omnirec_lib::stream_share",
+                                                room_id,
+                                                platform = %reference.platform,
+                                                reason = "policy_incompatible",
+                                                "录制共享未通过直连策略，回退独立直连路径"
+                                            );
+                                            return crate::proxy::media::prepare(route, &candidate)
+                                                .await;
+                                        }
+                                        Err(err) => return Err(err),
+                                    }
+                                }
+                            }
                             if route.endpoint.is_some() {
                                 let prepared = crate::proxy::media::prepare_with_rejection(
                                     route,
@@ -577,14 +691,35 @@ async fn acquire_flow(
             )
             .await;
         if picked.is_some()
-            && candidates.has_budget()
-            && matches!(&prepared, Err(err) if matches!(err.code(), "proxy_restricted" | "media_incompatible"))
+            && matches!(
+                &prepared,
+                Err(err) if crate::broker::should_retry_prepare_candidate(
+                    Some(err.code()),
+                    candidates.has_budget(),
+                )
+            )
         {
+            if !routed.current() {
+                return AcquireFlow::Outcome(AcquireOutcome::Transient {
+                    code: "proxy_stale",
+                    message: "取流线路已失效，需要重新取流".into(),
+                });
+            }
+            if let Err(err) = prepared {
+                if err.code() == "media_timeout" {
+                    last_prepare_timeout = Some(err);
+                } else {
+                    candidates.record_start_failure(err.code());
+                }
+            }
             continue;
         }
         let prepared = match prepared {
             Ok(Some(prepared)) => prepared,
             Ok(None) => {
+                if let Some(timeout_err) = last_prepare_timeout.take() {
+                    return AcquireFlow::Outcome(AcquireOutcome::Failed(timeout_err));
+                }
                 let message = if only_av1_available(&routed.groups) {
                     "当前直播只提供 AV1 编码，录制链路暂不支持 AV1".to_string()
                 } else {
@@ -738,5 +873,101 @@ mod tests {
             resume.candidates.has_budget(),
             "退回时继续沿用同一轮候选记录和预算"
         );
+    }
+
+    #[tokio::test]
+    async fn recording_candidate_retry_handles_503_timeout_and_preserves_higher_priority_error() {
+        // 不依赖进程全局 proxy::manager() 或 credential::generation()，避免并行单测修改导致 proxy_stale。
+        let groups = vec![
+            group("TX", 0, candidate("a", 400, Codec::H264, StreamFormat::Flv)),
+            group("AL", 1, candidate("b", 400, Codec::H264, StreamFormat::Flv)),
+        ];
+        let mut run = crate::broker::MediaCandidateRun::new();
+        run.target = Some(400);
+
+        // 候选 A 返回 503 media_upstream 后同轮有预算允许切到 B；若无 B 则保留 media_upstream。
+        let first = run
+            .prepare_next_for_test(
+                &groups,
+                |groups| {
+                    let g = groups.first()?;
+                    let c = g.candidates.first()?;
+                    Some((c.clone(), g.clone()))
+                },
+                |c| async move {
+                    if c.id == "a" {
+                        Err::<String, AppError>(AppError::Platform {
+                            code: "media_upstream",
+                            message: "503".into(),
+                        })
+                    } else {
+                        Ok(c.id)
+                    }
+                },
+            )
+            .await;
+        let Err(err_a) = first else {
+            panic!("预期 A 返回 media_upstream");
+        };
+        assert!(crate::broker::should_retry_prepare_candidate(
+            Some(err_a.code()),
+            run.has_budget(),
+        ));
+        run.record_start_failure(err_a.code());
+
+        let second = run
+            .prepare_next_for_test(
+                &groups,
+                |groups| {
+                    let g = groups.first()?;
+                    let c = g.candidates.first()?;
+                    Some((c.clone(), g.clone()))
+                },
+                |c| async move { Ok::<String, AppError>(c.id) },
+            )
+            .await
+            .expect("B 应成功准备")
+            .expect("应选出 B");
+        assert_eq!(second.candidate.id, "b");
+
+        // 仅单候选且报 proxy_restricted 后再遇 media_upstream -> 保持更高优先级 proxy_restricted。
+        let mut run_single = crate::broker::MediaCandidateRun::new();
+        run_single.target = Some(400);
+        let single_groups = vec![group(
+            "TX",
+            0,
+            candidate("a", 400, Codec::H264, StreamFormat::Flv),
+        )];
+        let _ = run_single
+            .prepare_next_for_test(
+                &single_groups,
+                |groups| {
+                    let g = groups.first()?;
+                    let c = g.candidates.first()?;
+                    Some((c.clone(), g.clone()))
+                },
+                |_| async move {
+                    Err::<String, AppError>(AppError::Platform {
+                        code: "proxy_restricted",
+                        message: "blocked".into(),
+                    })
+                },
+            )
+            .await;
+        run_single.record_start_failure("media_upstream");
+        let retained = run_single
+            .prepare_next_for_test(
+                &single_groups,
+                |groups| {
+                    let g = groups.first()?;
+                    let c = g.candidates.first()?;
+                    Some((c.clone(), g.clone()))
+                },
+                |_| async move { Ok::<String, AppError>("unused".into()) },
+            )
+            .await
+            .err()
+            .expect("耗尽后应保留代理受限错误");
+        assert_eq!(retained.code(), "proxy_restricted");
     }
 }

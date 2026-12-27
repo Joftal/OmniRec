@@ -50,6 +50,28 @@ import {
 } from "../../lib/fullscreenCompat";
 import { formatDroppedFrames, type PlayerStats } from "./playerStats";
 import {
+  capturePausedVideoFrameInto,
+  chooseLivePlaybackEngine,
+  clearPausedVideoFrame,
+  createLightFallbackGuard,
+  createLiveFlvLatencyState,
+  hlsLightFallbackReason,
+  isHevcCodecName,
+  mpegtsErrorAction,
+  noteLiveFlvResumeLag,
+  shouldSuspendLiveFlvPause,
+  stepLiveFlvLatencyCatchUp,
+} from "./flvPlayback";
+import {
+  createMpegtsLivePlayer,
+  destroyMpegtsPlayer,
+  hasBasicMseFlvSupport,
+  loadMpegts,
+  probeMpegtsCapabilities,
+  type MpegtsModule,
+  type MpegtsPlayerInstance,
+} from "./mpegtsPlayer";
+import {
   buildLineRows,
   buildQualityMenuRows,
   clearMediaRecoveryCycle,
@@ -91,6 +113,8 @@ export type ReplayControls = {
 type Props = {
   replayControls?: Ref<ReplayControls>;
   url: string;
+  /** Rust 侧下发的当前直播播放管线模式（light_flv / light_hls / ffmpeg_hls）；本地回放忽略。 */
+  livePlaybackMode?: string | null;
   /** 0..1；0 表示静音。音量由外层持有，每个格子独立。 */
   volume: number;
   onVolumeChange: (volume: number) => void;
@@ -98,8 +122,8 @@ type Props = {
   playbackRate?: number;
   onPlaybackRateChange?: (rate: number) => void;
   onFatal?: (detail: string) => void;
-  /** 当前媒体源首帧解码成功或局部恢复耗尽确证解码失败时回调；仅当前源事件。 */
-  onPlaybackFeedback?: (decoded: boolean) => void;
+  /** 当前媒体源首帧解码成功、确证解码失败或轻量回退时回调；仅当前源事件。 */
+  onPlaybackFeedback?: (decoded: boolean, reason?: string) => void;
   /** 叠在画面上的弹幕层（由外部注入，播放器本身不关心实现）。 */
   overlay?: ReactNode | ((readPositionMs: () => number | undefined) => ReactNode);
   columnChat?: {
@@ -335,6 +359,7 @@ function VolumeSlider({ volume, onChange, label }: VolumeSliderProps) {
 export default function Player({
   replayControls,
   url,
+  livePlaybackMode,
   volume,
   onVolumeChange,
   playbackRate = 1,
@@ -378,6 +403,21 @@ export default function Player({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const shellRef = useRef<HTMLDivElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
+  const mpegtsRef = useRef<MpegtsPlayerInstance | null>(null);
+  const mpegtsSuspendedRef = useRef(false);
+  const pausedFrameCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const pausedFrameActiveRef = useRef(false);
+  const [hasPausedFrame, setHasPausedFrame] = useState(false);
+  const clearPausedFrame = useCallback(() => {
+    clearPausedVideoFrame(pausedFrameCanvasRef.current);
+    if (pausedFrameActiveRef.current) {
+      pausedFrameActiveRef.current = false;
+      setHasPausedFrame(false);
+    }
+  }, []);
+  const liveKbpsRef = useRef(0);
+  const mpegtsDecodeRecoveriesRef = useRef({ url: "", used: 0 });
+  const lightFallbackGuardRef = useRef(createLightFallbackGuard());
   // 卡死时的自救次数：先整体重载播放器，仍不行才交给用户点重试。
   const reloadsRef = useRef(0);
   // 点播卡死触发重载时记住当前播放秒数，避免重载后倒退回窗口起点。
@@ -386,6 +426,8 @@ export default function Player({
   // 回调放在 ref 里：外层每次渲染都会传新函数，不能让它触发 hls 重建。
   const fatalRef = useRef(onFatal);
   fatalRef.current = onFatal;
+  const onReloadRef = useRef(onReload);
+  onReloadRef.current = onReload;
   const playbackFeedbackRef = useRef(onPlaybackFeedback);
   playbackFeedbackRef.current = onPlaybackFeedback;
 
@@ -398,26 +440,36 @@ export default function Player({
   const sourceToken = sourceRef.current.token;
   const [confirmedSourceToken, setConfirmedSourceToken] = useState<number | null>(null);
   const frameConfirmed = confirmedSourceToken === sourceToken;
+  const frameConfirmedRef = useRef(false);
+  frameConfirmedRef.current = frameConfirmed;
   const feedbackStateRef = useRef({ token: 0, decodedSent: false, failureSent: false });
   const qualityMenuRef = useRef<HTMLDivElement | null>(null);
   const previousLineModeRef = useRef(false);
   const nativeDecodeAttemptsRef = useRef(createNativeDecodeAttemptState());
 
-  const notifyPlaybackFeedback = useCallback((decoded: boolean, token: number) => {
-    if (sourceRef.current.token !== token) return;
-    if (feedbackStateRef.current.token !== token) {
-      feedbackStateRef.current = { token, decodedSent: false, failureSent: false };
-    }
-    const feedback = feedbackStateRef.current;
-    if (decoded) {
-      if (feedback.decodedSent || feedback.failureSent) return;
-      feedback.decodedSent = true;
-    } else {
-      if (feedback.failureSent) return;
-      feedback.failureSent = true;
-    }
-    playbackFeedbackRef.current?.(decoded);
-  }, []);
+  const notifyPlaybackFeedback = useCallback(
+    (decoded: boolean, token: number, reason?: string) => {
+      if (sourceRef.current.token !== token) return;
+      if (feedbackStateRef.current.token !== token) {
+        feedbackStateRef.current = { token, decodedSent: false, failureSent: false };
+      }
+      const feedback = feedbackStateRef.current;
+      if (decoded) {
+        if (feedback.decodedSent || feedback.failureSent) return;
+        feedback.decodedSent = true;
+      } else {
+        if (reason?.startsWith("light_")) {
+          if (!lightFallbackGuardRef.current.claim(token)) return;
+          feedback.failureSent = true;
+        } else {
+          if (feedback.failureSent) return;
+          feedback.failureSent = true;
+        }
+      }
+      playbackFeedbackRef.current?.(decoded, reason);
+    },
+    [],
+  );
 
   const [playing, setPlaying] = useState(false);
   const [stats, setStats] = useState<PlayerStats>(EMPTY_STATS);
@@ -467,6 +519,10 @@ export default function Player({
   // 避免语言或菜单刷新触发媒体 effect 重建。回放保持原有 HLS.js / 原生分支。
   const preferNativeLiveRef = useRef(false);
   preferNativeLiveRef.current = !vod && preferNativeHls(quality?.codec);
+  const livePlaybackModeRef = useRef<string | null | undefined>(livePlaybackMode);
+  livePlaybackModeRef.current = livePlaybackMode;
+  const liveCodecRef = useRef<string | undefined>(quality?.codec);
+  liveCodecRef.current = quality?.codec;
   // 可验证编码不支持是解码失败的明确证据之一（能力探测仍由 B3 统一负责）。
   const codecUnsupportedRef = useRef(false);
   codecUnsupportedRef.current =
@@ -972,10 +1028,13 @@ export default function Player({
     setPositionMs(startMs + startAtRef.current * 1000);
   }, [url, startMs, startAtSec]);
 
+  useEffect(() => () => clearPausedFrame(), [clearPausedFrame]);
+
   // 每个播放器实例独立持有自己的 hls 实例：这是「互不打架」的最小单元。
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
+    clearPausedFrame();
     // 新 <video> 不继承旧元素的 volume；先解除上一个起播 promise 的占位，
     // 并递增起播代数使旧 play() 回调失效，让音量同步 effect 能把用户设置重新应用上去。
     playGenRef.current += 1;
@@ -1010,7 +1069,314 @@ export default function Player({
     );
 
     const preferNativeLive = preferNativeLiveRef.current;
-    if (Hls.isSupported() && !preferNativeLive) {
+    const hlsJsSupported = Hls.isSupported();
+    const nativeHlsSupported = Boolean(video.canPlayType("application/vnd.apple.mpegurl"));
+    const basicMseFlv = !vod && livePlaybackModeRef.current === "light_flv"
+      ? hasBasicMseFlvSupport()
+      : false;
+    const engine = chooseLivePlaybackEngine({
+      vod,
+      livePlaybackMode: livePlaybackModeRef.current,
+      hlsJsSupported,
+      preferNativeLive,
+      nativeHlsSupported,
+      mpegtsSupported: basicMseFlv,
+      mpegtsLiveSupported: basicMseFlv,
+      mpegtsH265Supported: true,
+      codec: liveCodecRef.current,
+    });
+    if (engine === "light_capability_failed") {
+      notifyPlaybackFeedback(false, sourceToken, "light_capability_failed");
+      return;
+    }
+
+    if (engine === "mpegts") {
+      if (mpegtsDecodeRecoveriesRef.current.url !== url) {
+        mpegtsDecodeRecoveriesRef.current = { url, used: 0 };
+      }
+      mpegtsSuspendedRef.current = false;
+      liveKbpsRef.current = 0;
+      let destroyed = false;
+      let stopped = false;
+      let suspendedOnPause = false;
+      let pausedSinceMs: number | null = video.paused ? Date.now() : null;
+      let latencyState = createLiveFlvLatencyState();
+      let bootTimeout: number | undefined;
+      let wd = 0;
+      let activeMpegts: MpegtsModule | null = null;
+      let activePlayer: MpegtsPlayerInstance | null = null;
+      let errorTeardownTimer: number | undefined;
+
+      const cleanupTimers = () => {
+        window.clearTimeout(bootTimeout);
+        window.clearInterval(wd);
+        window.clearTimeout(errorTeardownTimer);
+        errorTeardownTimer = undefined;
+      };
+      const triggerFallbackOrRetry = (
+        errorType: string,
+        errorDetail: string,
+        videoDecodeError: boolean,
+      ) => {
+        if (destroyed || stopped || sourceRef.current.token !== sourceToken) return;
+        const action = mpegtsErrorAction({
+          errorType,
+          errorDetail,
+          frameConfirmed: hasPresentableFirstFrame(video) || frameConfirmedRef.current,
+          decodeRecoveriesUsed: mpegtsDecodeRecoveriesRef.current.used,
+          videoDecodeError,
+        });
+        stopped = true;
+        cleanupTimers();
+        if (action === "retry") {
+          mpegtsDecodeRecoveriesRef.current.used += 1;
+          reportClockRecovery("watchdog-reload", video);
+          pendingReloadCauseRef.current = "watchdog-reload";
+          setReloadKey((value) => value + 1);
+          return;
+        }
+        // mpegts.js 1.8.2 的 Transmuxer 以 Promise.resolve().then(() => _emitter.emit(...)) 转发事件；
+        // 在 error 回调内同步销毁会使同轮微任务与下一 chunk 微任务读取 null.emit（实测 queueMicrotask 仍会在双 chunk 抛错）。
+        // 延后到下一宏任务销毁，并保持 ERROR 监听直至清理，避免 events.emit('error') 抛错。
+        errorTeardownTimer = window.setTimeout(() => {
+          errorTeardownTimer = undefined;
+          if (destroyed) return;
+          destroyMpegtsPlayer(activePlayer);
+          if (mpegtsRef.current === activePlayer) mpegtsRef.current = null;
+          activePlayer = null;
+        }, 0);
+        notifyPlaybackFeedback(false, sourceToken, action);
+      };
+      const onStats = (info: { speed?: number }) => {
+        if (Number.isFinite(info?.speed) && Number(info.speed) > 0) {
+          liveKbpsRef.current = Math.round(Number(info.speed) * 8);
+        }
+      };
+      const onMpegtsError = (errorType: string, errorDetail: string) => {
+        triggerFallbackOrRetry(errorType, errorDetail, false);
+      };
+      const onFlvVideoError = () => {
+        const isDecode = video.error?.code === NATIVE_MEDIA_ERR_DECODE;
+        triggerFallbackOrRetry("MediaError", isDecode ? "MediaMSEError" : "videoError", isDecode);
+      };
+      const onPause = () => {
+        if (pausedSinceMs === null) pausedSinceMs = Date.now();
+      };
+      const onPlay = () => {
+        pausedSinceMs = null;
+        clearPausedFrame();
+        if (!destroyed && mpegtsSuspendedRef.current) {
+          mpegtsSuspendedRef.current = false;
+          if (onReloadRef.current) {
+            reportClockRecovery("manual-retry");
+            onReloadRef.current();
+          } else {
+            setReloadKey((value) => value + 1);
+          }
+          return;
+        }
+        // 记录短暂停恢复时的原始滞后基线，避免恢复瞬间直接跳帧破坏短暂停语义。
+        if (video.buffered.length > 0) {
+          const lastIdx = video.buffered.length - 1;
+          latencyState = noteLiveFlvResumeLag(
+            latencyState,
+            video.buffered.end(lastIdx) - video.currentTime,
+          );
+        }
+      };
+      video.addEventListener("error", onFlvVideoError);
+      video.addEventListener("pause", onPause);
+      video.addEventListener("play", onPlay);
+
+      void loadMpegts()
+        .then((mpegts) => {
+          if (destroyed || stopped || sourceRef.current.token !== sourceToken) return;
+          const caps = probeMpegtsCapabilities(mpegts);
+          if (
+            !caps.supported ||
+            !caps.liveSupported ||
+            (isHevcCodecName(liveCodecRef.current) && !caps.h265Supported)
+          ) {
+            stopped = true;
+            notifyPlaybackFeedback(false, sourceToken, "light_capability_failed");
+            return;
+          }
+          activeMpegts = mpegts;
+          let player: MpegtsPlayerInstance;
+          try {
+            player = createMpegtsLivePlayer(mpegts, url, video, {
+              onStats,
+              onError: onMpegtsError,
+            });
+          } catch {
+            // create/attach/load 同步抛错时实例已在 helper 内清理；这里直接走有界回退，不抛到 ErrorBoundary。
+            stopped = true;
+            cleanupTimers();
+            video.removeEventListener("error", onFlvVideoError);
+            notifyPlaybackFeedback(false, sourceToken, "light_first_frame_failed");
+            return;
+          }
+          // 若 load() 内同步触发了 ERROR 回调，保留已排队的宏任务销毁/重试并退出，不启动定时器。
+          activePlayer = player;
+          if (destroyed || stopped || sourceRef.current.token !== sourceToken) {
+            if (!stopped) {
+              try {
+                player.off(mpegts.Events.STATISTICS_INFO, onStats);
+                player.off(mpegts.Events.ERROR, onMpegtsError);
+              } catch {
+                // 忽略已销毁实例的解绑异常。
+              }
+              destroyMpegtsPlayer(player);
+              if (mpegtsRef.current === player) mpegtsRef.current = null;
+              activePlayer = null;
+            }
+            return;
+          }
+          mpegtsRef.current = player;
+          bootTimeout = window.setTimeout(() => {
+            if (destroyed || stopped || sourceRef.current.token !== sourceToken) return;
+            if (!hasPresentableFirstFrame(video) && !frameConfirmedRef.current) {
+              stopped = true;
+              cleanupTimers();
+              destroyMpegtsPlayer(player);
+              if (mpegtsRef.current === player) mpegtsRef.current = null;
+              activePlayer = null;
+              notifyPlaybackFeedback(false, sourceToken, "light_first_frame_failed");
+            }
+          }, MANIFEST_BOOT_TIMEOUT_MS);
+          startPlayback(video);
+
+          let flvWatchdog: PlaybackWatchdogState = { lastTime: -1, stalls: 0, stableTicks: 0 };
+          wd = window.setInterval(() => {
+            if (destroyed || stopped) return;
+            const confirmed = hasPresentableFirstFrame(video) || frameConfirmedRef.current;
+            if (confirmed) window.clearTimeout(bootTimeout);
+            // mpegts.js 在直播下忽略 lazyLoad 且不清理前向缓冲：长暂停或前向缓冲达上限时完整销毁播放器，
+            // 避免 unload() 后异步 SourceBuffer updateend 触发空引用异常，并释放前向缓冲与本机连接。
+            if (video.paused && !mpegtsSuspendedRef.current) {
+              const now = Date.now();
+              if (pausedSinceMs === null) pausedSinceMs = now;
+              const forwardBufferedSec =
+                video.buffered.length > 0
+                  ? Math.max(0, video.buffered.end(video.buffered.length - 1) - video.currentTime)
+                  : 0;
+              if (
+                shouldSuspendLiveFlvPause({
+                  paused: true,
+                  pausedMs: now - pausedSinceMs,
+                  forwardBufferedSec,
+                })
+              ) {
+                suspendedOnPause = true;
+                mpegtsSuspendedRef.current = true;
+                stopped = true;
+                liveKbpsRef.current = 0;
+                cleanupTimers();
+                // 释放 mpegts.js 前同步保存有界末帧（仅 <video> 本身，不含控件/弹幕，失败则优雅降级）。
+                if (capturePausedVideoFrameInto(video, pausedFrameCanvasRef.current)) {
+                  pausedFrameActiveRef.current = true;
+                  setHasPausedFrame(true);
+                }
+                try {
+                  player.off(mpegts.Events.STATISTICS_INFO, onStats);
+                  player.off(mpegts.Events.ERROR, onMpegtsError);
+                } catch {
+                  // 忽略解绑异常。
+                }
+                video.removeEventListener("error", onFlvVideoError);
+                destroyMpegtsPlayer(player);
+                if (mpegtsRef.current === player) mpegtsRef.current = null;
+                activePlayer = null;
+                return;
+              }
+            }
+            if (!video.paused && video.buffered.length > 0) {
+              const lastIdx = video.buffered.length - 1;
+              const catchUp = stepLiveFlvLatencyCatchUp(latencyState, {
+                nowMs: Date.now(),
+                frameConfirmed: confirmed,
+                paused: video.paused,
+                seeking: video.seeking,
+                starting: startingRef.current,
+                readyState: video.readyState,
+                currentTime: video.currentTime,
+                bufferedStart: video.buffered.start(lastIdx),
+                bufferedEnd: video.buffered.end(lastIdx),
+              });
+              latencyState = catchUp.state;
+              if (catchUp.seekTo !== null) {
+                try {
+                  video.currentTime = catchUp.seekTo;
+                } catch {
+                  // 缓冲区刚切换时忽略定位异常，留待后续轮询再判定。
+                }
+                return;
+              }
+            }
+            const step = stepPlaybackWatchdog(flvWatchdog, {
+              manifestReady: confirmed,
+              readyState: video.readyState,
+              paused: video.paused,
+              seeking: video.seeking,
+              currentTime: video.currentTime,
+              starting: startingRef.current,
+              startPaused: startPausedRef.current,
+            });
+            flvWatchdog = step.state;
+            if (step.healthy) reloadsRef.current = 0;
+            if (step.action === "reload") {
+              if (reloadsRef.current < 1) {
+                reloadsRef.current += 1;
+                stopped = true;
+                cleanupTimers();
+                pendingReloadCauseRef.current = "watchdog-reload";
+                reportClockRecovery("watchdog-reload", video);
+                setReloadKey((value) => value + 1);
+              } else {
+                stopped = true;
+                cleanupTimers();
+                destroyMpegtsPlayer(player);
+                if (mpegtsRef.current === player) mpegtsRef.current = null;
+                activePlayer = null;
+                notifyPlaybackFeedback(false, sourceToken, "light_stream_error");
+              }
+            }
+          }, 2000);
+        })
+        .catch(() => {
+          if (destroyed || stopped || sourceRef.current.token !== sourceToken) return;
+          stopped = true;
+          video.removeEventListener("error", onFlvVideoError);
+          notifyPlaybackFeedback(false, sourceToken, "light_capability_failed");
+        });
+
+      return () => {
+        destroyed = true;
+        clearPausedFrame();
+        if (suspendedOnPause) mpegtsSuspendedRef.current = false;
+        playGenRef.current += 1;
+        liveKbpsRef.current = 0;
+        cleanupTimers();
+        if (activePlayer && activeMpegts) {
+          try {
+            activePlayer.off(activeMpegts.Events.STATISTICS_INFO, onStats);
+            activePlayer.off(activeMpegts.Events.ERROR, onMpegtsError);
+          } catch {
+            // 忽略已销毁实例的解绑异常。
+          }
+        }
+        video.removeEventListener("error", onFlvVideoError);
+        video.removeEventListener("pause", onPause);
+        video.removeEventListener("play", onPlay);
+        destroyMpegtsPlayer(activePlayer);
+        if (mpegtsRef.current === activePlayer) mpegtsRef.current = null;
+        activePlayer = null;
+        video.removeAttribute("src");
+        video.load();
+      };
+    }
+
+    if (engine === "hls") {
       const hls = new Hls({
         // 我们产出的不是 LL-HLS（没有 EXT-X-PART），开低延迟模式只会让 hls.js
         // 一直去蹭直播边缘，切画质后容易卡在分片边界上。
@@ -1066,10 +1432,42 @@ export default function Player({
         if (localMetaRef.current.vod) {
           emitWatchUpdate(continuityRef.current!.interrupt());
         }
+        const lightReason = hlsLightFallbackReason({
+          vod: localMetaRef.current.vod,
+          livePlaybackMode: livePlaybackModeRef.current,
+          frameConfirmed: frameConfirmedRef.current,
+          isDecodeFailure: false,
+          details: detail,
+        });
+        if (lightReason) {
+          notifyPlaybackFeedback(false, sourceToken, lightReason);
+          return;
+        }
         fatalRef.current?.(detail);
       };
       const reportDecodeFailure = (detail: string) => {
         if (destroyed || fatalFired) return;
+        const lightReason = hlsLightFallbackReason({
+          vod: localMetaRef.current.vod,
+          livePlaybackMode: livePlaybackModeRef.current,
+          frameConfirmed: frameConfirmedRef.current,
+          isDecodeFailure: true,
+          details: detail,
+        });
+        if (lightReason) {
+          fatalFired = true;
+          clearRecoveryCycleTimer();
+          window.clearInterval(wd);
+          window.clearTimeout(retryTimer);
+          window.clearTimeout(bootTimeout);
+          try {
+            hls.stopLoad();
+          } catch {
+            // 已销毁实例无需停流。
+          }
+          notifyPlaybackFeedback(false, sourceToken, lightReason);
+          return;
+        }
         notifyPlaybackFeedback(false, sourceToken);
         reportFatal(detail);
       };
@@ -1273,10 +1671,35 @@ export default function Player({
       if (localMetaRef.current.vod) {
         emitWatchUpdate(continuityRef.current!.interrupt());
       }
+      const lightReason = hlsLightFallbackReason({
+        vod: localMetaRef.current.vod,
+        livePlaybackMode: livePlaybackModeRef.current,
+        frameConfirmed: frameConfirmedRef.current,
+        isDecodeFailure: false,
+        details: detail,
+      });
+      if (lightReason) {
+        notifyPlaybackFeedback(false, sourceToken, lightReason);
+        return;
+      }
       fatalRef.current?.(detail);
     };
     const reportDecodeFailure = (detail: string) => {
       if (destroyed || fatalFired) return;
+      const lightReason = hlsLightFallbackReason({
+        vod: localMetaRef.current.vod,
+        livePlaybackMode: livePlaybackModeRef.current,
+        frameConfirmed: frameConfirmedRef.current,
+        isDecodeFailure: true,
+        details: detail,
+      });
+      if (lightReason) {
+        fatalFired = true;
+        window.clearInterval(wd);
+        window.clearTimeout(bootTimeout);
+        notifyPlaybackFeedback(false, sourceToken, lightReason);
+        return;
+      }
       notifyPlaybackFeedback(false, sourceToken);
       reportFatal(detail);
     };
@@ -1361,7 +1784,7 @@ export default function Player({
       video.removeAttribute("src");
       video.load();
     };
-  }, [url, reloadKey, vod, sourceToken, notifyPlaybackFeedback]);
+  }, [url, reloadKey, vod, sourceToken, livePlaybackMode, notifyPlaybackFeedback, clearPausedFrame]);
 
   // 同窗复用：后端可能返回同一个 url、只更新 offsetMs。此时 hls 不会重建，
   // 必须由 startAtSec 变化把 local currentTime 拉到新位置。
@@ -1466,10 +1889,11 @@ export default function Player({
         dropRatio = totalDelta > 0 ? (droppedDelta / totalDelta) * 100 : 0;
       }
       lastQualityRef.current = { dropped, total, at };
-      const next = {
+      const next: PlayerStats = {
         width: video.videoWidth,
         height: video.videoHeight,
-        kbps: Math.round((level?.bitrate ?? 0) / 1000),
+        kbps: mpegtsRef.current ? liveKbpsRef.current : Math.round((level?.bitrate ?? 0) / 1000),
+        kbpsKind: mpegtsRef.current ? "throughput" : "bitrate",
         dropped,
         dropRate,
         dropRatio,
@@ -1602,8 +2026,33 @@ export default function Player({
       return;
     }
     startup?.cancel();
-    if (video.paused) void video.play().catch(() => setPlaying(false));
-    else video.pause();
+    if (video.paused) {
+      // 长暂停后已销毁 mpegts.js 实例释放缓冲与连接：先清除末帧再重连直播边缘，避免恢复旧帧滞留。
+      if (!vod && mpegtsSuspendedRef.current) {
+        clearPausedFrame();
+        mpegtsSuspendedRef.current = false;
+        if (onReloadRef.current) {
+          reportClockRecovery("manual-retry");
+          onReloadRef.current();
+        } else {
+          setReloadKey((value) => value + 1);
+        }
+        return;
+      }
+      // 直播 MSE 自动清理了旧缓冲时，恢复播放先贴近可播边缘避免卡在已回收位置。
+      if (!vod && mpegtsRef.current && video.buffered.length > 0) {
+        const start = video.buffered.start(0);
+        const end = video.buffered.end(video.buffered.length - 1);
+        if (video.currentTime < start && end > start) {
+          try {
+            video.currentTime = Math.max(start, end - 0.5);
+          } catch {
+            // 缓冲区刚切换时忽略定位异常，交给播放时钟自然前进。
+          }
+        }
+      }
+      void video.play().catch(() => setPlaying(false));
+    } else video.pause();
   };
 
   const dismissOverlays = () => {
@@ -1806,6 +2255,7 @@ export default function Player({
     width: stats.width,
     height: stats.height,
     kbps: stats.kbps,
+    kbpsKind: stats.kbpsKind,
     droppedText,
     codec: quality?.codec,
     format: quality?.format,
@@ -2007,6 +2457,7 @@ export default function Player({
         onPlay={() => setPlaying(true)}
         onPlaying={(event) => {
           if (event.currentTarget !== videoRef.current) return;
+          if (pausedFrameActiveRef.current) clearPausedFrame();
           setPlaying(true);
           onPlayingChange?.(true);
           clockPlay(event.currentTarget);
@@ -2202,6 +2653,19 @@ export default function Player({
         }}
       />
 
+      {!vod ? (
+        <canvas
+          ref={pausedFrameCanvasRef}
+          data-paused-frame
+          aria-hidden="true"
+          className={cx(
+            "pointer-events-none absolute inset-0 z-[1] h-full w-full",
+            fit === "cover" ? "object-cover" : "object-contain",
+            !hasPausedFrame && "hidden",
+          )}
+        />
+      ) : null}
+
       {/* 弹幕层在视频之上、控件之下：不拦截点击，全屏时也保留；只覆盖画面本身。 */}
       {overlay ? (
         <div
@@ -2217,7 +2681,7 @@ export default function Player({
       )}
 
       {/* 剧院模式：WebView 拦下自动播放时画面是静止的，给一个明确的起播入口。 */}
-      {hotkeys && !playing && stats.width > 0 ? (
+      {hotkeys && !playing && (stats.width > 0 || hasPausedFrame) ? (
         <button
           type="button"
           onClick={() => {
@@ -2239,7 +2703,7 @@ export default function Player({
         </button>
       ) : null}
 
-      {stats.width === 0 ? (
+      {stats.width === 0 && !hasPausedFrame ? (
         <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/30">
           <span className="h-5 w-5 animate-spin rounded-full border-2 border-white/20 border-t-accent" />
           <span className="text-caption text-white/55">{t("watch.buffering")}</span>

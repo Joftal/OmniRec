@@ -47,7 +47,7 @@ import {
   BURN_RESOLUTION_OPTIONS,
 } from "../../lib/burnOptions";
 
-import { unsignedSetting } from "./numberInput";
+import { unsignedSetting, zeroOrBoundedSetting } from "./numberInput";
 import {
   countDeferredSettingChanges,
   PROXY_SETTING_KEYS,
@@ -312,11 +312,13 @@ function StringSelectField({
   onChange,
   options,
   className,
+  disabled,
 }: {
   value: string;
   onChange: (next: string) => void;
   options: Array<{ value: string; label: string }>;
   className?: string;
+  disabled?: boolean;
 }) {
   return (
     <SelectMenu
@@ -324,6 +326,7 @@ function StringSelectField({
       value={value}
       onChange={onChange}
       options={options}
+      disabled={disabled}
       className={cx("w-[208px] justify-between", className)}
     />
   );
@@ -1353,6 +1356,9 @@ export default function SettingsView({
                     min={0}
                     max={86400}
                     value={settings.splitMaxDurationSec}
+                    onBlur={({ currentTarget }) =>
+                      patch({ splitMaxDurationSec: zeroOrBoundedSetting(currentTarget.value, 60, Number(currentTarget.max)) })
+                    }
                     onChange={(event) =>
                       patch({ splitMaxDurationSec: unsignedSetting(event.currentTarget.value, Number(event.currentTarget.max)) })
                     }
@@ -1402,7 +1408,11 @@ export default function SettingsView({
                         ),
                       });
                     }}
-                    onBlur={() => setSizeDraft(null)}
+                    onBlur={() => {
+                      setSizeDraft(null);
+                      const rawMb = String(settingsRef.current?.splitMaxSizeMb ?? settings.splitMaxSizeMb);
+                      patch({ splitMaxSizeMb: zeroOrBoundedSetting(rawMb, 64, 1048576) });
+                    }}
                     className={FIELD + " font-mono tabular-nums"}
                   />
                 </div>
@@ -1439,6 +1449,9 @@ export default function SettingsView({
                     min={0}
                     max={86400}
                     value={settings.monitorIntervalSec}
+                    onBlur={({ currentTarget }) =>
+                      patch({ monitorIntervalSec: zeroOrBoundedSetting(currentTarget.value, 5, Number(currentTarget.max)) })
+                    }
                     onChange={(event) => patch({ monitorIntervalSec: unsignedSetting(event.currentTarget.value, Number(event.currentTarget.max)) })}
                     className={FIELD + " font-mono tabular-nums"}
                   />
@@ -1553,6 +1566,7 @@ export default function SettingsView({
               <StringSelectField
                 value={settings.postConvertFormat}
                 onChange={(next) => patch({ postConvertFormat: next })}
+                disabled={settings.postMode !== "convert"}
                 options={[
                   { value: "mp4", label: "MP4" },
                   { value: "mkv", label: "MKV" },

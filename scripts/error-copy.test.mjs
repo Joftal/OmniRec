@@ -1581,3 +1581,21 @@ test("源文件已被移走时，删除提示不能声称已移入回收站", ()
   assert.match(zh.media.sourceDeleteDone, /已移入回收站/);
   assert.match(en.media.sourceDeleteDone, /moved to Trash/);
 });
+
+test("stream_not_ready 按精确错误码在双语下本地化且不覆盖其他错误", () => {
+  const raw = "直播地址尚未生成：斗鱼显示在播但暂无推流";
+  for (const [t, dict, lang] of [[tZh, zh, "zh-CN"], [tEn, en, "en-US"]]) {
+    assert.ok(dict.error.streamNotReady);
+    assert.deepEqual(formatViewFailure("stream_not_ready", raw, t), {
+      summary: dict.error.streamNotReady,
+      hint: null,
+    });
+    assert.equal(describeError({ code: "stream_not_ready", message: "" }, { t, lng: lang }), dict.error.streamNotReady);
+    assert.equal(describeError({ code: "stream_not_ready", message: raw }, { lng: lang }), dict.error.streamNotReady);
+    assert.equal(describeError({ code: "platform_upstream", message: raw }, { t, lng: lang }), raw);
+    assert.equal(describeError(raw, { t, lng: lang }), raw);
+  }
+  const enText = formatViewFailure("stream_not_ready", raw, tEn).summary;
+  assert.doesNotMatch(enText, CJK_RE);
+  assert.doesNotMatch(enText, /288016|斗鱼|Douyu|http/i);
+});

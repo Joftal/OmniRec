@@ -214,6 +214,7 @@ fn options(backend: &Arc<MockBackend>) -> PrepareOptions {
         backend: Some(backend.clone() as Arc<dyn Backend>),
         allow_loopback: true,
         tls_extra: TlsExtra::default(),
+        allow_browser_cors: false,
     }
 }
 
@@ -224,6 +225,7 @@ fn options_with_roots(backend: &Arc<MockBackend>, ca_pem: &str) -> PrepareOption
         tls_extra: TlsExtra {
             reqwest_roots_pem: vec![ca_pem.to_string()],
         },
+        allow_browser_cors: false,
     }
 }
 
@@ -3276,6 +3278,7 @@ async fn proxy_flv_disconnect_retries_direct_and_new_requests_return_to_recovere
         backend: Some(backend),
         allow_loopback: true,
         tls_extra: TlsExtra::default(),
+        allow_browser_cors: false,
     };
     let old_cand = candidate(
         &origin.url("/live/old.flv?sign=before-outage"),

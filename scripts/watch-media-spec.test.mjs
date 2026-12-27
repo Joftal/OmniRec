@@ -35,7 +35,7 @@ test("306 WatchPage and Player remove in-video spec/stat corners and share confi
   assert.doesNotMatch(watchSource, /liveSpec(?:Text|Label)|watch\.stats\.dropped/);
 
   // 底栏只显示首帧确认后的实播档名；确认降档时箭头独立占位，菜单勾选只看用户选择。
-  assert.match(playerSource, /onPlaybackFeedback\?: \(decoded: boolean\) => void;/);
+  assert.match(playerSource, /onPlaybackFeedback\?: \(decoded: boolean, reason\?: string\) => void;/);
   assert.match(playerSource, /actualShort\?: string;/);
   assert.match(playerSource, /target\?: string;/);
   assert.match(playerSource, /relation\?: string \| null;/);

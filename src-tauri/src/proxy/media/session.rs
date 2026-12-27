@@ -271,7 +271,17 @@ pub(crate) struct Core {
     pub(crate) media_route: Route,
     /// 原始候选是否为明确 FLV 且路径以 `.flv` 结尾（仅用于受限首跳与斗鱼、虎牙输入参数判定）。
     pub(crate) root_flv_candidate: bool,
+    /// 仅轻量观看租约启用：允许 Tauri/开发来源的 OPTIONS 预检与 CORS 响应头；FFmpeg 租约严格关闭。
+    pub(crate) allow_browser_cors: bool,
+    /// 共享 FLV 源消费端租约（启用时本机根资源从 SharedFlvEntry 扇出，不再重复回源）。
+    pub(crate) shared_flv: Option<Arc<super::share::SharedFlvConsumer>>,
+    /// 共享 HLS 组租约（启用时同源组内合并在途请求并短时缓存清单与分片）。
+    pub(crate) shared_hls: Mutex<Option<super::share::HlsGroupLease>>,
+    /// 本消费端已交付给播放器/FFmpeg 的累计字节数（供轻量播放稳定判定）。
+    pub(crate) bytes_delivered: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) backend: Arc<dyn Backend>,
+    /// 实际出口类型（"direct" / "proxy"）；共享 FLV 消费端从共享上游继承，不重复建客户端。
+    pub(crate) egress_kind: &'static str,
     pub(crate) egress: Egress,
     /// 仅虎牙受控输入分配的脱敏诊断会话；生命周期随 `Arc<Core>` 自然管理。
     pub(crate) diagnostic: Option<Arc<DiagnosticSession>>,
@@ -294,7 +304,7 @@ pub(crate) struct Core {
 
 impl Core {
     pub(crate) fn shutdown(&self) {
-        let _ = self.shutdown_tx.send(true);
+        self.shutdown_tx.send_replace(true);
         if let Ok(mut tasks) = self.tasks.lock() {
             for task in tasks.drain(..) {
                 task.abort();
@@ -316,6 +326,9 @@ impl Core {
             guard.clear();
         }
         if let Ok(mut guard) = self.active.lock() {
+            guard.take();
+        }
+        if let Ok(mut guard) = self.shared_hls.lock() {
             guard.take();
         }
     }
@@ -836,7 +849,12 @@ mod resource_tests {
                 target_id: None,
             },
             root_flv_candidate: true,
+            allow_browser_cors: false,
+            shared_flv: None,
+            shared_hls: Mutex::new(None),
+            bytes_delivered: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             backend: Arc::new(AllowBackend),
+            egress_kind: "direct",
             egress: Egress::Direct {
                 client: reqwest::Client::builder().no_proxy().build().unwrap(),
             },

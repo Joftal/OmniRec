@@ -775,6 +775,39 @@ impl StreamBroker {
         .await
     }
 
+    /// 供同源共享键查询本房间当前直播场次代次（下播再开或换场时递增）。
+    pub(crate) fn live_session(&self, room: &RoomRef) -> u64 {
+        let inner = self.inner.lock().expect("broker 状态被污染");
+        current_live_session(&inner, &room_gate(room))
+    }
+
+    /// 构造同源共享上下文（观看端与录制端共用同一入口，防止键口径漂移）。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn share_context(
+        &self,
+        room_id: &str,
+        room: &RoomRef,
+        started_at: Option<i64>,
+        group: &StreamGroup,
+        candidate: &StreamCandidate,
+        routed: &RoutedPlan,
+        role: crate::proxy::media::share::ShareRole,
+        allow_browser_cors: bool,
+    ) -> crate::proxy::media::share::ShareContext {
+        crate::proxy::media::share::ShareContext::new(
+            role,
+            &room.platform,
+            &room.room_key,
+            self.live_session(room),
+            crate::monitor::evidence::scene_generation(room_id),
+            started_at,
+            group,
+            candidate,
+            routed.credential_generation(),
+            allow_browser_cors,
+        )
+    }
+
     /// 正式确认换场：推进该房录制场次并作废旧场录制地址/单查合并结果；
     /// 观看计划、网络/平台退避与其它房间完全保留。
     pub(crate) fn begin_recording_scene(&self, room: &RoomRef) -> u64 {
@@ -1985,6 +2018,8 @@ fn backoff(attempts: u32) -> Duration {
 pub const MEDIA_CANDIDATE_MAX_ATTEMPTS: usize = 5;
 /// 同一批候选尝试的总时间预算，避免逐条 prepare 无限拖延。
 pub const MEDIA_CANDIDATE_BUDGET: Duration = Duration::from_secs(20);
+/// 单候选共享预读超时（小于 [`MEDIA_CANDIDATE_BUDGET`]），保证 A 挂死时 B 仍有同轮预算。
+pub const SHARE_PREPARE_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// 成功准备好的候选与命中线路；`group` 只是选中的线路分组，业务使用其名称与（首次命中时的）原始元数据。
 pub struct PreparedMediaCandidate<T> {
@@ -2004,7 +2039,7 @@ fn media_candidate_stale_error() -> crate::error::AppError {
     }
 }
 
-fn media_candidate_timeout_error() -> crate::error::AppError {
+pub(crate) fn media_candidate_timeout_error() -> crate::error::AppError {
     crate::error::AppError::Platform {
         code: "media_timeout",
         message: crate::i18n::text(
@@ -2026,6 +2061,22 @@ pub fn is_candidate_start_failure(code: &str) -> bool {
             | "media_start_failed"
             | "proxy_retry"
     )
+}
+
+/// 准备阶段（含轻量/共享预读）出现候选级失败（[`is_candidate_start_failure`]）或单候选超时时，
+/// 允许在同一路由与剩余预算内切换下一个合规候选；代理配置/双路不可用/路由失效/
+/// TLS 校验失败、本地繁忙与 401/403/412/429 限流冷却（platform_throttled）绝不换候选。
+pub fn should_retry_prepare_candidate(code: Option<&str>, has_budget: bool) -> bool {
+    has_budget && code.is_some_and(|raw| raw == "media_timeout" || is_candidate_start_failure(raw))
+}
+
+/// 比较候选准备阶段失败码的保留优先级（复用 [`failure_priority`]），避免后续低优先级
+/// 错误（如超时或临时传输失败）覆盖先前的代理受限或明确上游错误。
+pub fn candidate_failure_priority(code: &str) -> u8 {
+    match code {
+        "media_timeout" => 1,
+        other => failure_priority(other),
+    }
 }
 
 fn candidate_failure_message(code: &str) -> String {
@@ -2208,6 +2259,23 @@ impl MediaCandidateRun {
         Fut: std::future::Future<Output = Result<T, crate::error::AppError>>,
     {
         self.prepare_next_inner(&routed.groups, || routed.current(), select, prepare)
+            .await
+    }
+
+    /// 供单测隔离全局代理管理器与平台凭据代次并发修改，保留真实候选选择、预算、错误保留与超时逻辑。
+    #[cfg(test)]
+    pub(crate) async fn prepare_next_for_test<T, S, P, Fut>(
+        &mut self,
+        groups: &[StreamGroup],
+        select: S,
+        prepare: P,
+    ) -> Result<Option<PreparedMediaCandidate<T>>, crate::error::AppError>
+    where
+        S: FnMut(&[StreamGroup]) -> Option<(StreamCandidate, StreamGroup)>,
+        P: FnMut(StreamCandidate) -> Fut,
+        Fut: std::future::Future<Output = Result<T, crate::error::AppError>>,
+    {
+        self.prepare_next_inner(groups, || true, select, prepare)
             .await
     }
 

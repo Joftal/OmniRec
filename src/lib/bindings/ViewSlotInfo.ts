@@ -65,4 +65,16 @@ actualCodec: string | null,
 /**
  * 实际封装格式；未知时为 None。
  */
-actualFormat: string | null, };
+actualFormat: string | null,
+/**
+ * 实际播放管线模式：light_flv | light_hls | ffmpeg_hls；未发布或未知时为 None。
+ */
+playbackMode?: string,
+/**
+ * 当前是否与其他消费端（如录制）共享同一路上游媒体流；未发布或未知时为 None。
+ */
+streamShared?: boolean,
+/**
+ * 从轻量播放回退到 FFmpeg 或未能走轻量时的非敏感原因短码。
+ */
+fallbackReason?: string, };

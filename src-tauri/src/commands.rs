@@ -2272,7 +2272,7 @@ pub async fn view_retry(
         .await
 }
 
-/// 播放器回报当前媒体源已解码首帧或确证解码失败；返回反馈是否被当前槽位接受。
+/// 播放器回报当前媒体源已解码首帧、确证解码失败或轻量回退原因；返回反馈是否被当前槽位接受。
 #[tauri::command]
 pub fn view_playback_feedback(
     state: State<'_, AppState>,
@@ -2280,16 +2280,22 @@ pub fn view_playback_feedback(
     room_id: String,
     source_generation: String,
     decoded: bool,
+    reason: Option<String>,
 ) -> bool {
-    let accepted = state
-        .view
-        .playback_feedback(slot, &room_id, &source_generation, decoded);
+    let accepted = state.view.playback_feedback(
+        slot,
+        &room_id,
+        &source_generation,
+        decoded,
+        reason.as_deref(),
+    );
     tracing::debug!(
         target: "omnirec_lib::commands",
         slot,
         room_id = %room_id,
         source_generation = %source_generation,
         decoded,
+        reason = reason.as_deref().unwrap_or("-"),
         accepted,
         "观看播放反馈"
     );
@@ -7808,6 +7814,7 @@ mod tests {
                 h264: Some(true),
                 h265: Some(false),
                 av1: Some(false),
+                ..Default::default()
             },
         );
         assert_eq!(recording[0].quality, "h265-hls");
@@ -7929,6 +7936,7 @@ mod tests {
             h264: Some(true),
             h265: None,
             av1: Some(false),
+            ..Default::default()
         };
         let lines = line_infos("bilibili", &plan, None, 250, &support);
 

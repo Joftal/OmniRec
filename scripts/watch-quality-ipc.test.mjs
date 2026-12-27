@@ -69,7 +69,16 @@ test("viewCodecSupport combines MSE and native HLS while keeping unknown capabil
         : {},
   };
   withGlobals({ MediaSource: undefined, document: nativeHlsDocument }, () => {
-    assert.deepEqual(viewCodecSupport(), { h264: false, h265: true, av1: false });
+    assert.deepEqual(viewCodecSupport(), {
+      h264: false,
+      h265: true,
+      av1: false,
+      mseFlv: false,
+      mseH264: false,
+      mseH265: false,
+      mseAv1: false,
+      hlsLight: true,
+    });
   });
 
   withGlobals(
@@ -80,7 +89,16 @@ test("viewCodecSupport combines MSE and native HLS while keeping unknown capabil
       document: nativeHlsDocument,
     },
     () => {
-      assert.deepEqual(viewCodecSupport(), { h264: true, h265: true, av1: true });
+      assert.deepEqual(viewCodecSupport(), {
+        h264: true,
+        h265: true,
+        av1: true,
+        mseFlv: true,
+        mseH264: true,
+        mseH265: false,
+        mseAv1: true,
+        hlsLight: true,
+      });
     },
   );
 });
@@ -191,7 +209,16 @@ test("capability probes are cached per environment, refresh on mock changes, and
       },
     },
     () => {
-      assert.deepEqual(viewCodecSupport(), { h264: true, h265: true, av1: false });
+      assert.deepEqual(viewCodecSupport(), {
+        h264: true,
+        h265: true,
+        av1: false,
+        mseFlv: true,
+        mseH264: true,
+        mseH265: false,
+        mseAv1: false,
+        hlsLight: true,
+      });
       assert.equal(videoCreates, 1);
       assert.equal(qualityCodecSupported({ codec: "h265", codecs: ["h265"] }), true);
       assert.equal(preferNativeHls("h265"), true);
@@ -203,7 +230,16 @@ test("capability probes are cached per environment, refresh on mock changes, and
       assert.equal(videoCreates, 1);
 
       globalThis.MediaSource = { isTypeSupported: (mime) => mime.includes("av01") };
-      assert.deepEqual(viewCodecSupport(), { h264: false, h265: true, av1: true });
+      assert.deepEqual(viewCodecSupport(), {
+        h264: false,
+        h265: true,
+        av1: true,
+        mseFlv: false,
+        mseH264: false,
+        mseH265: false,
+        mseAv1: true,
+        hlsLight: true,
+      });
       assert.equal(preferNativeHls("h265"), true);
       assert.equal(preferNativeHls("av1"), false);
       assert.equal(videoCreates, 2);
@@ -222,9 +258,27 @@ test("capability probes are cached per environment, refresh on mock changes, and
       },
     },
     () => {
-      assert.deepEqual(viewCodecSupport(), { h264: null, h265: null, av1: null });
+      assert.deepEqual(viewCodecSupport(), {
+        h264: null,
+        h265: null,
+        av1: null,
+        mseFlv: false,
+        mseH264: false,
+        mseH265: false,
+        mseAv1: false,
+        hlsLight: false,
+      });
       assert.equal(unknownCreates, 1);
-      assert.deepEqual(viewCodecSupport(), { h264: null, h265: null, av1: null });
+      assert.deepEqual(viewCodecSupport(), {
+        h264: null,
+        h265: null,
+        av1: null,
+        mseFlv: false,
+        mseH264: false,
+        mseH265: false,
+        mseAv1: false,
+        hlsLight: false,
+      });
       assert.equal(unknownCreates, 2);
 
       globalThis.document = {
@@ -237,7 +291,16 @@ test("capability probes are cached per environment, refresh on mock changes, and
                 : "",
         }),
       };
-      assert.deepEqual(viewCodecSupport(), { h264: false, h265: true, av1: false });
+      assert.deepEqual(viewCodecSupport(), {
+        h264: false,
+        h265: true,
+        av1: false,
+        mseFlv: false,
+        mseH264: false,
+        mseH265: false,
+        mseAv1: false,
+        hlsLight: true,
+      });
       assert.equal(unknownCreates, 2);
     },
   );

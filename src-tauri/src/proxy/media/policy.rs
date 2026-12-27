@@ -174,8 +174,9 @@ impl Policy {
         }
         match (self.platform.as_str(), self.candidate_host.as_str()) {
             ("douyu", "huos1a.douyucdn2.cn" | "huosa.douyucdn2.cn")
-            | ("huya", "tx.flv.huya.com") => Some(SpecialRedirect::Bytefcdn),
-            ("douyu", "hwa.douyucdn2.cn") => Some(SpecialRedirect::LiveHwc),
+            | ("huya", "tx.flv.huya.com")
+            | ("douyin", "pull-x4-t5.douyincdn.com") => Some(SpecialRedirect::Bytefcdn),
+            ("douyu", "hwa.douyucdn2.cn" | "hw1a.douyucdn2.cn") => Some(SpecialRedirect::LiveHwc),
             ("huya", "al.flv.huya.com") => Some(SpecialRedirect::Tbcache),
             _ => None,
         }
@@ -299,7 +300,7 @@ enum SpecialRedirect {
     Tbcache,
 }
 
-// 斗鱼 hwa 根 FLV 的首跳。只允许实测的单级 32 位十六进制标签。
+// 斗鱼 hwa/hw1a 根 FLV 的首跳。只允许实测的单级 32 位十六进制标签。
 fn livehwc_redirect_host(domain: &str) -> Option<()> {
     let label = domain.strip_suffix(".livehwc4.com")?;
     (label.len() == 32
@@ -910,35 +911,110 @@ mod tests {
     }
 
     #[test]
-    fn douyu_hwa_allows_only_matching_first_flv_redirect() {
-        let from = url("https://hwa.douyucdn2.cn/live/a.flv");
-        let policy = Policy::new("douyu", &from, false).unwrap();
+    fn douyu_hwa_and_hw1a_allow_only_matching_first_flv_redirect() {
         let host = format!("{}.livehwc4.com", "0abc".repeat(8));
-        let path = "/hwa.douyucdn2.cn/live/a.flv";
-        let to = url(&format!("https://{host}{path}"));
-        assert_eq!(policy.validate_redirect(&from, &to, 302, true), Ok(true));
-        assert!(policy.allows_redirect_tunnel(&url(&format!("https://{host}/"))));
-        assert!(policy.validate_url(&to).is_err());
-        assert!(policy.validate_redirect(&from, &to, 302, false).is_err());
-        assert!(policy.validate_redirect(&from, &to, 301, true).is_err());
-        assert!(policy.validate_redirect(&to, &to, 302, true).is_err());
-        assert!(Policy::new("huya", &from, false)
+        for cdn_host in ["hwa.douyucdn2.cn", "hw1a.douyucdn2.cn"] {
+            let from = url(&format!("https://{cdn_host}/live/a.flv"));
+            let policy = Policy::new("douyu", &from, false).unwrap();
+            let path = format!("/{cdn_host}/live/a.flv");
+            let to = url(&format!("https://{host}{path}"));
+            assert_eq!(policy.validate_redirect(&from, &to, 302, true), Ok(true));
+            assert!(policy.allows_redirect_tunnel(&url(&format!("https://{host}/"))));
+            assert!(policy.validate_url(&to).is_err());
+            assert!(policy.validate_redirect(&from, &to, 302, false).is_err());
+            assert!(policy.validate_redirect(&from, &to, 301, true).is_err());
+            assert!(policy.validate_redirect(&to, &to, 302, true).is_err());
+            assert!(Policy::new("huya", &from, false)
+                .unwrap()
+                .validate_redirect(&from, &to, 302, true)
+                .is_err());
+            for wrong in [
+                format!("https://{host}/live/a.flv"),
+                format!("https://{host}/{cdn_host}/live/b.flv"),
+                format!("https://{host}:8443{path}"),
+                format!("http://{host}{path}"),
+                format!("https://x.{host}{path}"),
+                format!("https://{host}.example.org{path}"),
+                format!("https://x{}{}", &host[1..], path),
+                format!("https://{}{}", &host[1..], path),
+            ] {
+                assert!(policy
+                    .validate_redirect(&from, &url(&wrong), 302, true)
+                    .is_err());
+            }
+        }
+        let other = url("https://huos3.douyucdn2.cn/live/a.flv");
+        let other_to = url(&format!("https://{host}/huos3.douyucdn2.cn/live/a.flv"));
+        assert!(Policy::new("douyu", &other, false)
             .unwrap()
-            .validate_redirect(&from, &to, 302, true)
+            .validate_redirect(&other, &other_to, 302, true)
             .is_err());
-        for wrong in [
-            format!("https://{host}/live/a.flv"),
-            format!("https://{host}/hwa.douyucdn2.cn/live/b.flv"),
-            format!("https://{host}:8443{path}"),
-            format!("http://{host}{path}"),
-            format!("https://x.{host}{path}"),
-            format!("https://{host}.example.org{path}"),
-            format!("https://x{}{}", &host[1..], path),
-            format!("https://{}{}", &host[1..], path),
+    }
+
+    #[test]
+    fn douyin_exact_https_redirect_passes_and_http_ipv4_stays_rejected() {
+        let from = url("https://pull-x4-t5.douyincdn.com/thirdgame/a.flv");
+        let policy = Policy::new("douyin", &from, false).unwrap();
+        let target = url("https://119-167-228-118.bytefcdnrd.com/thirdgame/a.flv");
+        assert_eq!(
+            policy.validate_redirect(&from, &target, 302, true),
+            Ok(true)
+        );
+        assert!(policy.allows_redirect_tunnel(&url("https://119-167-228-118.bytefcdnrd.com/")));
+        assert!(policy.validate_url(&target).is_err());
+        assert!(policy
+            .validate_redirect(&from, &target, 302, false)
+            .is_err());
+        assert!(policy.validate_redirect(&from, &target, 301, true).is_err());
+        assert!(policy
+            .validate_redirect(&target, &target, 302, true)
+            .is_err());
+        for bad in [
+            "https://119-167-228-118.bytefcdnrd.com/thirdgame/b.flv",
+            "http://119-167-228-118.bytefcdnrd.com/thirdgame/a.flv",
+            "https://119-167-228-118.bytefcdnrd.com:8443/thirdgame/a.flv",
+            "https://10-0-0-1.bytefcdnrd.com/thirdgame/a.flv",
+            "http://116.148.232.78/thirdgame/a.flv",
         ] {
             assert!(policy
-                .validate_redirect(&from, &url(&wrong), 302, true)
+                .validate_redirect(&from, &url(bad), 302, true)
                 .is_err());
+        }
+        // 未逐一实证的 douyincdn.com 子域与 HTTP 80 -> IPv4 一律拒绝且不授权隧道。
+        let other_https = url("https://pull-flv-q1.douyincdn.com/stage/a.flv");
+        let other_policy = Policy::new("douyin", &other_https, false).unwrap();
+        assert!(other_policy
+            .validate_redirect(
+                &other_https,
+                &url("https://119-167-228-118.bytefcdnrd.com/stage/a.flv"),
+                302,
+                true
+            )
+            .is_err());
+        assert!(
+            !other_policy.allows_redirect_tunnel(&url("https://119-167-228-118.bytefcdnrd.com/"))
+        );
+        for (src, dst) in [
+            (
+                "http://pull-flv-q1.douyincdn.com/stage/a.flv",
+                "http://101.64.178.237/pull-flv-q1.douyincdn.com/stage/a.flv",
+            ),
+            (
+                "http://pull-x4-t5.douyincdn.com/thirdgame/a.flv",
+                "http://116.148.232.78/thirdgame/a.flv",
+            ),
+            (
+                "http://pull-x4-t5.douyincdn.com/thirdgame/a.flv",
+                "https://119-167-228-118.bytefcdnrd.com/thirdgame/a.flv",
+            ),
+        ] {
+            let p = Policy::new("douyin", &url(src), false).unwrap();
+            assert!(
+                p.validate_redirect(&url(src), &url(dst), 302, true)
+                    .is_err(),
+                "不应放行 {src} -> {dst}"
+            );
+            assert!(!p.allows_redirect_tunnel(&url("https://119-167-228-118.bytefcdnrd.com/")));
         }
     }
 

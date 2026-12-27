@@ -732,6 +732,18 @@ pub struct ViewSlotInfo {
     /// 实际封装格式；未知时为 None。
     #[serde(default)]
     pub actual_format: Option<String>,
+    /// 实际播放管线模式：light_flv | light_hls | ffmpeg_hls；未发布或未知时为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub playback_mode: Option<String>,
+    /// 当前是否与其他消费端（如录制）共享同一路上游媒体流；未发布或未知时为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub stream_shared: Option<bool>,
+    /// 从轻量播放回退到 FFmpeg 或未能走轻量时的非敏感原因短码。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub fallback_reason: Option<String>,
 }
 
 /// 当前 WebView 可播放的视频编码能力；None 表示缺失或未知。
@@ -745,6 +757,26 @@ pub struct ViewCodecSupport {
     pub h265: Option<bool>,
     #[serde(default)]
     pub av1: Option<bool>,
+    /// 浏览器是否支持 MSE 实时 HTTP-FLV 播放（mpegts.js mseLivePlayback）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mse_flv: Option<bool>,
+    /// 浏览器 MSE 是否明确支持 H.264。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mse_h264: Option<bool>,
+    /// 浏览器 MSE 是否明确支持 H.265/HEVC（mpegts.js 仅走 MSE hvc1，不能借原生 HLS）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mse_h265: Option<bool>,
+    /// 浏览器 MSE 是否明确支持 AV1。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mse_av1: Option<bool>,
+    /// 浏览器是否支持 hls.js MSE 或原生 HLS 直播。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub hls_light: Option<bool>,
 }
 
 /// 一条可用线路（来自取流结果的分组），用于手动指定录制线路。

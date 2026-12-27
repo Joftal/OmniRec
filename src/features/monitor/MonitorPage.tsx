@@ -76,6 +76,7 @@ import {
 } from "../../lib/platformText";
 import {
   HIGHEST_QUALITY_QN,
+  isRoomNotLiveError,
   lineChoiceValue as lineOptionValue,
   lineEstimateHasDetails,
   lineStateKey,
@@ -1399,7 +1400,11 @@ export default function MonitorPage({
       };
       if (recording) {
         setRecordOptions(null);
-        setRecordOptionsLoad("error");
+        if (isRoomNotLiveError(err)) {
+          setRecordOptionsLoad("not-live");
+        } else {
+          setRecordOptionsLoad("error");
+        }
       } else {
         setViewOptions(empty);
       }
@@ -2066,7 +2071,10 @@ export default function MonitorPage({
       recordOptions.sourceFormat === recordControlsKey.sourceFormat
         ? recordOptions
         : null;
-    const recordControls = recordOptionsLoad === "error" ? null : matchedRecordControls;
+    const recordControls =
+      recordOptionsLoad === "error" || recordOptionsLoad === "not-live"
+        ? null
+        : matchedRecordControls;
     const recordLinesLoadState: LineLoadState =
       recordOptionsLoad === "success" && !matchedRecordControls ? "idle" : recordOptionsLoad;
     const availableLines = recordControls?.lines ?? null;
@@ -2204,11 +2212,13 @@ export default function MonitorPage({
     const autoLineLoadKind =
       recordLinesLoadState === "loading"
         ? "loading"
-        : recordLinesLoadState === "error"
-          ? "load-failed"
-          : recordLinesLoadState === "success"
-            ? "auto"
-            : "not-loaded";
+        : recordLinesLoadState === "not-live"
+          ? "not-live"
+          : recordLinesLoadState === "error"
+            ? "load-failed"
+            : recordLinesLoadState === "success"
+              ? "auto"
+              : "not-loaded";
     // 当前正在使用的替代线路和下次生效的设置分别展示，互不覆盖。
     const displayLineState =
       pendingLineState.selection === "auto" ? autoLineLoadKind : pendingLineState.selection;
@@ -2216,6 +2226,7 @@ export default function MonitorPage({
       "not-loaded": t("monitor.lineStatusNotLoaded"),
       loading: t("monitor.lineStatusLoading"),
       "load-failed": t("monitor.lineStatusLoadFailed"),
+      "not-live": t("monitor.lineStatusNotLive"),
       unconfirmed: t("monitor.lineStatusUnconfirmed"),
       confirmed: "",
       auto: "",

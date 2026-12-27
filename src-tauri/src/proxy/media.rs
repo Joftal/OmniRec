@@ -10,6 +10,7 @@ mod hls;
 mod policy;
 mod server;
 mod session;
+pub(crate) mod share;
 #[cfg(test)]
 mod tests;
 
@@ -229,6 +230,11 @@ pub struct MediaInput {
     /// 仅受控 HLS 会话在停录卡住时允许提前关闭本会话连接；普通直连与受控原始流保持原状。
     #[cfg(not(windows))]
     controlled_hls: bool,
+    /// 本路输入在探测完成后的实际资源类型是否为 HLS 清单。
+    is_playlist: bool,
+    /// 本路输入创建时的共享诊断快照（供非敏感日志与测量）。
+    share_upstream_id: Option<u64>,
+    share_join_order: Option<&'static str>,
     inner: InputInner,
 }
 
@@ -253,16 +259,99 @@ impl MediaInput {
     /// 受控入口也可能直连，传输方式不能代替实际出口。
     pub(crate) fn diagnostic_route(&self) -> (&'static str, &'static str) {
         match &self.inner {
-            InputInner::Controlled(session) => ("controlled", session.core.egress.kind()),
+            InputInner::Controlled(session) => ("controlled", session.core.egress_kind),
             InputInner::OrdinaryDirect { .. } => ("direct", "direct"),
         }
     }
 
     pub(crate) fn huya_rejection(&self) -> Option<(u16, u64)> {
         match &self.inner {
-            InputInner::Controlled(session) => session.core.diagnostic.as_ref()?.rejection(),
+            InputInner::Controlled(session) => session
+                .core
+                .diagnostic
+                .as_ref()
+                .and_then(|d| d.rejection())
+                .or_else(|| {
+                    session
+                        .core
+                        .shared_flv
+                        .as_ref()
+                        .and_then(|s| s.entry().last_rejection())
+                }),
             InputInner::OrdinaryDirect { .. } => None,
         }
+    }
+
+    /// 实际探测结果是否为 HLS 清单（即使原候选标记为 FLV）。
+    pub(crate) fn is_playlist(&self) -> bool {
+        self.is_playlist
+    }
+
+    /// 当前是否与其他活跃消费端共享同一路上游媒体流。
+    pub(crate) fn is_shared(&self) -> bool {
+        match &self.inner {
+            InputInner::Controlled(session) => {
+                if let Some(shared) = &session.core.shared_flv {
+                    return shared.is_shared();
+                }
+                if let Ok(guard) = session.core.shared_hls.lock() {
+                    if let Some(lease) = guard.as_ref() {
+                        return lease.group().is_shared();
+                    }
+                }
+                false
+            }
+            InputInner::OrdinaryDirect { .. } => false,
+        }
+    }
+
+    /// 订阅共享状态变化（另一端加入或离开时唤醒）。
+    pub(crate) fn share_changed(&self) -> Option<watch::Receiver<bool>> {
+        match &self.inner {
+            InputInner::Controlled(session) => {
+                if let Some(shared) = &session.core.shared_flv {
+                    return Some(shared.share_changed());
+                }
+                if let Ok(guard) = session.core.shared_hls.lock() {
+                    if let Some(lease) = guard.as_ref() {
+                        return Some(lease.group().share_changed());
+                    }
+                }
+                None
+            }
+            InputInner::OrdinaryDirect { .. } => None,
+        }
+    }
+
+    /// 订阅共享 FLV 上游结束/错误/慢消费者驱逐通知。
+    pub(crate) fn stream_closed(&self) -> Option<watch::Receiver<Option<&'static str>>> {
+        match &self.inner {
+            InputInner::Controlled(session) => session
+                .core
+                .shared_flv
+                .as_ref()
+                .map(|shared| shared.closed_rx()),
+            InputInner::OrdinaryDirect { .. } => None,
+        }
+    }
+
+    /// 本消费端已交付给播放器或 FFmpeg 的累计字节数。
+    pub(crate) fn bytes_delivered(&self) -> u64 {
+        match &self.inner {
+            InputInner::Controlled(session) => session
+                .core
+                .bytes_delivered
+                .load(std::sync::atomic::Ordering::Relaxed),
+            InputInner::OrdinaryDirect { .. } => 0,
+        }
+    }
+
+    pub(crate) fn share_upstream_id(&self) -> Option<u64> {
+        self.share_upstream_id
+    }
+
+    pub(crate) fn share_join_order(&self) -> Option<&'static str> {
+        self.share_join_order
     }
     /// 虎牙受控拉流的短期不敏感序号，用于关联媒体层与调用方诊断；同一输入克隆共享，
     /// 最后一个输入释放即失效。普通直连与其他平台返回 `None`。
@@ -374,6 +463,7 @@ pub(crate) struct PrepareOptions {
     pub(crate) backend: Option<Arc<dyn Backend>>,
     pub(crate) allow_loopback: bool,
     pub(crate) tls_extra: TlsExtra,
+    pub(crate) allow_browser_cors: bool,
 }
 
 /// 构造一路受控媒体输入。返回的 `MediaInput` 必须存活到对应 FFmpeg 进程退出。
@@ -388,6 +478,475 @@ pub(crate) async fn prepare_with(
 ) -> Result<MediaInput, AppError> {
     let diagnostic = diagnostics::session(&route.platform);
     prepare_with_diagnostic(route, candidate, options, diagnostic).await
+}
+
+/// 同源共享准备入口：在严格匹配键命中时复用单路上游（FLV 字节流或 HLS 分片组）；
+/// 无论直连还是代理模式，均通过本机高熵令牌与策略校验提供给轻量播放器或 FFmpeg。
+pub(crate) async fn prepare_shared(
+    route: &Route,
+    candidate: &StreamCandidate,
+    share_ctx: share::ShareContext,
+    on_denied: impl FnOnce(u16, u64),
+) -> Result<MediaInput, AppError> {
+    prepare_shared_with(
+        route,
+        candidate,
+        share_ctx,
+        PrepareOptions {
+            allow_browser_cors: false,
+            ..Default::default()
+        },
+        share::SharedStreamHub::global(),
+        on_denied,
+    )
+    .await
+}
+
+pub(crate) async fn prepare_shared_with(
+    route: &Route,
+    candidate: &StreamCandidate,
+    share_ctx: share::ShareContext,
+    options: PrepareOptions,
+    hub: Arc<share::SharedStreamHub>,
+    on_denied: impl FnOnce(u16, u64),
+) -> Result<MediaInput, AppError> {
+    let diagnostic = diagnostics::for_rejection(&route.platform);
+    let allow_browser_cors = share_ctx.allow_browser_cors || options.allow_browser_cors;
+    let raw_url = candidate
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| platform_error("media_incompatible", "流候选缺少播放地址"))?;
+    let backend: Arc<dyn Backend> = options
+        .backend
+        .clone()
+        .unwrap_or_else(|| Arc::new(LiveBackend));
+    if !backend.current(route) {
+        return Err(platform_error(
+            "proxy_stale",
+            "取流线路已失效，需要重新取流",
+        ));
+    }
+    let mut url =
+        Url::parse(raw_url).map_err(|_| platform_error("media_incompatible", "流候选地址无效"))?;
+    url.set_fragment(None);
+    let root_flv_candidate = candidate.format == StreamFormat::Flv && url.path().ends_with(".flv");
+    let root_kind = match candidate.format {
+        StreamFormat::Flv | StreamFormat::HttpTs | StreamFormat::AudioOnly => ResourceKind::Raw,
+        StreamFormat::Hls => ResourceKind::Playlist,
+        StreamFormat::Dash => {
+            return Err(platform_error(
+                "media_incompatible",
+                "受控媒体下载暂不支持 DASH 候选",
+            ));
+        }
+    };
+    let policy = Policy::new(&route.platform, &url, options.allow_loopback)
+        .map_err(|reason| platform_error("media_incompatible", reason.message()))?;
+    let media_route = if route.purpose == Purpose::Media {
+        route.clone()
+    } else {
+        let mut derived = route.clone();
+        derived.purpose = Purpose::Media;
+        derived.revision = backend.revision(&route.platform, Purpose::Media);
+        derived
+    };
+    let initial_target = Target::from_url(&url)
+        .ok_or_else(|| platform_error("media_incompatible", "媒体目标无效"))?;
+    if let Err(verdict) = backend.check_target(&media_route, &initial_target) {
+        return Err(platform_error(verdict.code, verdict.message));
+    }
+    let candidate_origin = Origin::from_url(&url)
+        .ok_or_else(|| platform_error("media_incompatible", "媒体来源无效"))?;
+    let candidate_headers = sanitize_candidate_headers(&candidate.headers);
+    let share_key = share::ShareKey::build(&share_ctx, &media_route, candidate);
+
+    // 1. 严格匹配 FLV 共享键：优先尝试复用既有单路上游，未命中时由 leader 启动上游泵。
+    if candidate.format == StreamFormat::Flv {
+        if let Some(key) = share_key.clone() {
+            match hub
+                .acquire_flv_slot(
+                    key,
+                    share_ctx.role,
+                    &backend,
+                    &media_route,
+                    Some(diagnostic.clone()),
+                )
+                .await
+            {
+                share::FlvAcquireOutcome::Joined {
+                    consumer,
+                    diag: sdiag,
+                } => {
+                    return spawn_shared_flv_consumer(
+                        route,
+                        media_route,
+                        url,
+                        candidate_headers,
+                        candidate_origin,
+                        policy,
+                        root_flv_candidate,
+                        allow_browser_cors,
+                        backend,
+                        diagnostic,
+                        consumer,
+                        sdiag,
+                    )
+                    .await;
+                }
+                share::FlvAcquireOutcome::StartLeader {
+                    key,
+                    id,
+                    _lock: leader_lock,
+                } => {
+                    let (egress, adapter, tunnel_token) =
+                        match build_egress(route, &options.tls_extra, options.allow_loopback).await
+                        {
+                            Ok(built) => built,
+                            Err(err) => {
+                                if let Some((status, delay)) = diagnostic.rejection() {
+                                    on_denied(status, delay);
+                                }
+                                return Err(err);
+                            }
+                        };
+                    let egress_kind = egress.kind();
+                    let active = backend.hold_active(&media_route);
+                    let (up_shutdown_tx, _) = watch::channel(false);
+                    let upstream_core = Arc::new(Core {
+                        port: 0,
+                        token: random_token(),
+                        candidate_headers: Mutex::new(candidate_headers.clone()),
+                        candidate_origin: candidate_origin.clone(),
+                        policy: policy.clone(),
+                        media_route: media_route.clone(),
+                        root_flv_candidate,
+                        allow_browser_cors: false,
+                        shared_flv: None,
+                        shared_hls: Mutex::new(None),
+                        bytes_delivered: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                        backend: backend.clone(),
+                        egress_kind,
+                        egress,
+                        diagnostic: Some(diagnostic.clone()),
+                        resources: Mutex::new(Resources::default()),
+                        failure: Mutex::new(None),
+                        tunnel_failures: Mutex::new(std::collections::HashMap::new()),
+                        tunnel_token,
+                        #[cfg(test)]
+                        adapter_port: None,
+                        tunnel_grants: Mutex::new(std::collections::HashMap::new()),
+                        prefetched: Mutex::new(None),
+                        sem: Arc::new(Semaphore::new(SESSION_CONCURRENCY)),
+                        shutdown_tx: up_shutdown_tx,
+                        tasks: Mutex::new(Vec::new()),
+                        active: Mutex::new(Some(active)),
+                    });
+                    // 若外层超时取消 prepare_shared future，确保已启动的代理适配器任务立即中止。
+                    struct CoreShutdownGuard(Option<Arc<Core>>);
+                    impl Drop for CoreShutdownGuard {
+                        fn drop(&mut self) {
+                            if let Some(core) = self.0.take() {
+                                core.shutdown();
+                            }
+                        }
+                    }
+                    let mut upstream_guard = CoreShutdownGuard(Some(upstream_core.clone()));
+                    if let Some(adapter_listener) = adapter {
+                        let task = tokio::spawn(egress::run_adapter(
+                            adapter_listener,
+                            Arc::downgrade(&upstream_core),
+                        ));
+                        if let Ok(mut tasks) = upstream_core.tasks.lock() {
+                            tasks.push(task);
+                        }
+                    }
+                    let diag_ref = diagnostic.clone();
+                    let open_result = server::open_raw_for_share(
+                        &upstream_core,
+                        &url,
+                        Some(&move |status, headers| diag_ref.note_status(status, headers)),
+                    )
+                    .await;
+                    let opened = match open_result {
+                        Ok(opened) => opened,
+                        Err(failure) => {
+                            if let Some((status, delay)) = diagnostic.rejection() {
+                                on_denied(status, delay);
+                            }
+                            return Err(platform_error(failure.code, failure.message));
+                        }
+                    };
+                    if opened.is_playlist {
+                        // 候选标签为 FLV，但正文实际为 HLS 清单：释放占用的 FLV leader 锁，转受控 HLS。
+                        drop(leader_lock);
+                        let is_proxy = matches!(upstream_core.egress, egress::Egress::Proxy { .. });
+                        if is_proxy {
+                            drop(upstream_guard);
+                            let hls_opts = PrepareOptions {
+                                backend: Some(backend),
+                                allow_loopback: options.allow_loopback,
+                                tls_extra: options.tls_extra.clone(),
+                                allow_browser_cors,
+                            };
+                            return prepare_with_diagnostic(
+                                route,
+                                candidate,
+                                hls_opts,
+                                Some(diagnostic),
+                            )
+                            .await;
+                        }
+                        // 直连场景：原地复用已读清单正文与直连客户端，不再二次请求上游。
+                        let listener = TcpListener::bind(("127.0.0.1", 0))
+                            .await
+                            .map_err(AppError::Io)?;
+                        let port = listener.local_addr().map_err(AppError::Io)?.port();
+                        let root_id = uuid::Uuid::new_v4().simple().to_string();
+                        let token = random_token();
+                        let mut resources = Resources::default();
+                        resources.insert(root_id.clone(), &url, ResourceKind::Playlist);
+                        let (shutdown_tx, _) = watch::channel(false);
+                        let active_hls = backend.hold_active(&media_route);
+                        let direct_egress = match &upstream_core.egress {
+                            egress::Egress::Direct { client } => egress::Egress::Direct {
+                                client: client.clone(),
+                            },
+                            egress::Egress::Proxy { .. } | egress::Egress::LocalOnly => {
+                                unreachable!()
+                            }
+                        };
+                        drop(upstream_guard);
+                        let hls_core = Arc::new(Core {
+                            port,
+                            token,
+                            candidate_headers: Mutex::new(candidate_headers),
+                            candidate_origin,
+                            policy,
+                            media_route,
+                            root_flv_candidate,
+                            allow_browser_cors,
+                            shared_flv: None,
+                            shared_hls: Mutex::new(None),
+                            bytes_delivered: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                            backend,
+                            egress_kind,
+                            egress: direct_egress,
+                            diagnostic: Some(diagnostic),
+                            resources: Mutex::new(resources),
+                            failure: Mutex::new(None),
+                            tunnel_failures: Mutex::new(std::collections::HashMap::new()),
+                            tunnel_token: String::new(),
+                            #[cfg(test)]
+                            adapter_port: None,
+                            tunnel_grants: Mutex::new(std::collections::HashMap::new()),
+                            prefetched: Mutex::new(None),
+                            sem: Arc::new(Semaphore::new(SESSION_CONCURRENCY)),
+                            shutdown_tx,
+                            tasks: Mutex::new(Vec::new()),
+                            active: Mutex::new(Some(active_hls)),
+                        });
+                        if hls::rewrite_manifest(
+                            &opened.prefix,
+                            &opened.final_url,
+                            &mut |u, kind| hls_core.register_resource(u, kind),
+                        )
+                        .is_err()
+                        {
+                            hls_core.shutdown();
+                            return Err(platform_error("media_incompatible", "媒体清单格式无效"));
+                        }
+                        let http_task = tokio::spawn(server::run_http_server(
+                            listener,
+                            Arc::downgrade(&hls_core),
+                        ));
+                        if let Ok(mut tasks) = hls_core.tasks.lock() {
+                            tasks.push(http_task);
+                        }
+                        let local_url = hls_core.local_url(&root_id, "index.m3u8");
+                        let session = Arc::new(Session {
+                            core: hls_core,
+                            original_route: route.clone(),
+                            flv_seekable_zero: false,
+                        });
+                        return Ok(MediaInput {
+                            url: local_url,
+                            headers: Vec::new(),
+                            #[cfg(not(windows))]
+                            controlled_hls: true,
+                            is_playlist: true,
+                            share_upstream_id: None,
+                            share_join_order: Some("unshared_playlist"),
+                            inner: InputInner::Controlled(session),
+                        });
+                    }
+                    // 检查是否为标准 FLV 头；非 FLV（如未知裸流）仍交付给首消费端但不登记共享。
+                    let looks_flv = opened.prefix.len() >= 3 && &opened.prefix[..3] == b"FLV";
+                    let active_upstream = upstream_core
+                        .active
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| g.take())
+                        .unwrap_or_else(|| backend.hold_active(&media_route));
+                    let (entry, consumer, sdiag) = hub.register_flv_leader(
+                        id,
+                        key,
+                        media_route.clone(),
+                        opened.target.clone(),
+                        share_ctx.role,
+                        active_upstream,
+                        Some(diagnostic.clone()),
+                        opened.content_type.clone(),
+                        egress_kind,
+                        looks_flv,
+                    );
+                    // 已将 upstream_core 移交上游泵托管，取消超时守卫。
+                    upstream_guard.0 = None;
+                    share::spawn_flv_upstream_pump(share::FlvUpstreamContext {
+                        entry,
+                        upstream_core,
+                        target: opened.target,
+                        prefix: opened.prefix,
+                        response: opened.response,
+                    });
+                    drop(leader_lock);
+                    return spawn_shared_flv_consumer(
+                        route,
+                        media_route,
+                        url,
+                        candidate_headers,
+                        candidate_origin,
+                        policy,
+                        root_flv_candidate,
+                        allow_browser_cors,
+                        backend,
+                        diagnostic,
+                        consumer,
+                        sdiag,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
+    // 2. HLS 共享组（或未达到共享键条件的 FLV/TS/HLS 受控下载）
+    let hls_lease = if candidate.format == StreamFormat::Hls {
+        share_key.map(|key| hub.acquire_hls_group(key))
+    } else {
+        None
+    };
+    let mut opts = options;
+    opts.allow_browser_cors = allow_browser_cors;
+    let result = prepare_with_diagnostic_and_hls(
+        route,
+        candidate,
+        opts,
+        Some(diagnostic.clone()),
+        hls_lease,
+    )
+    .await;
+    if result.is_err() {
+        if let Some((status, delay)) = diagnostic.rejection() {
+            on_denied(status, delay);
+        }
+    }
+    let _ = root_kind;
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_shared_flv_consumer(
+    original_route: &Route,
+    media_route: Route,
+    url: Url,
+    candidate_headers: Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>,
+    candidate_origin: Origin,
+    policy: Policy,
+    root_flv_candidate: bool,
+    allow_browser_cors: bool,
+    backend: Arc<dyn Backend>,
+    diagnostic: Arc<diagnostics::DiagnosticSession>,
+    consumer: Arc<share::SharedFlvConsumer>,
+    sdiag: share::ShareDiag,
+) -> Result<MediaInput, AppError> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .map_err(AppError::Io)?;
+    let port = listener.local_addr().map_err(AppError::Io)?.port();
+    let token = random_token();
+    let root_id = uuid::Uuid::new_v4().simple().to_string();
+    let mut resources = Resources::default();
+    resources.insert(root_id.clone(), &url, ResourceKind::Raw);
+    let (shutdown_tx, _) = watch::channel(false);
+    let egress_kind = consumer.egress_kind;
+    let bytes_delivered = consumer.bytes_delivered.clone();
+    let core = Arc::new(Core {
+        port,
+        token,
+        candidate_headers: Mutex::new(candidate_headers),
+        candidate_origin,
+        policy,
+        media_route,
+        root_flv_candidate,
+        allow_browser_cors,
+        shared_flv: Some(consumer),
+        shared_hls: Mutex::new(None),
+        bytes_delivered,
+        backend,
+        egress_kind,
+        egress: egress::Egress::LocalOnly,
+        diagnostic: Some(diagnostic),
+        resources: Mutex::new(resources),
+        failure: Mutex::new(None),
+        tunnel_failures: Mutex::new(std::collections::HashMap::new()),
+        tunnel_token: String::new(),
+        #[cfg(test)]
+        adapter_port: None,
+        tunnel_grants: Mutex::new(std::collections::HashMap::new()),
+        prefetched: Mutex::new(None),
+        sem: Arc::new(Semaphore::new(SESSION_CONCURRENCY)),
+        shutdown_tx,
+        tasks: Mutex::new(Vec::new()),
+        active: Mutex::new(None),
+    });
+    let http_task = tokio::spawn(server::run_http_server(listener, Arc::downgrade(&core)));
+    if let Ok(mut tasks) = core.tasks.lock() {
+        tasks.push(http_task);
+    }
+    let final_name = resource_name(&url, ResourceKind::Raw);
+    let local_url = core.local_url(&root_id, &final_name);
+    tracing::info!(
+        target: "omnirec_lib::stream_share",
+        upstream_id = sdiag.upstream_id,
+        shared = sdiag.shared,
+        subscribers = sdiag.subscribers,
+        join_order = sdiag.join_order,
+        role = match sdiag.role {
+            share::ShareRole::Viewer => "viewer",
+            share::ShareRole::Recorder => "recorder",
+        },
+        egress = egress_kind,
+        browser_cors = allow_browser_cors,
+        "共享 FLV 消费端已就绪"
+    );
+    let session = Arc::new(Session {
+        core,
+        original_route: original_route.clone(),
+        // 所有共享 FLV 实时流统一禁止 FFmpeg 二次 Range 回拉，避免重开连接。
+        flv_seekable_zero: true,
+    });
+    Ok(MediaInput {
+        url: local_url,
+        headers: Vec::new(),
+        #[cfg(not(windows))]
+        controlled_hls: false,
+        is_playlist: false,
+        share_upstream_id: Some(sdiag.upstream_id),
+        share_join_order: Some(sdiag.join_order),
+        inner: InputInner::Controlled(session),
+    })
 }
 
 /// 预读失败时把源站建议的冷却时间交给对应的录制或观看任务。
@@ -418,6 +977,16 @@ async fn prepare_with_diagnostic(
     options: PrepareOptions,
     diagnostic: Option<Arc<diagnostics::DiagnosticSession>>,
 ) -> Result<MediaInput, AppError> {
+    prepare_with_diagnostic_and_hls(route, candidate, options, diagnostic, None).await
+}
+
+async fn prepare_with_diagnostic_and_hls(
+    route: &Route,
+    candidate: &StreamCandidate,
+    options: PrepareOptions,
+    diagnostic: Option<Arc<diagnostics::DiagnosticSession>>,
+    shared_hls: Option<share::HlsGroupLease>,
+) -> Result<MediaInput, AppError> {
     let raw_url = candidate
         .url
         .as_deref()
@@ -434,9 +1003,9 @@ async fn prepare_with_diagnostic(
             "取流线路已失效，需要重新取流",
         ));
     }
-    // 普通直连（总开关关闭或未勾选）：route 没有选中上游端点，保留 FFmpeg 原始网络输入，
+    // 普通直连（总开关关闭或未勾选）：非浏览器轻量且未启用 HLS 共享时保留 FFmpeg 原始网络输入，
     // 不建本机服务、不套受控域名/端口策略，也不限制 HTTPS 等原有协议。
-    if route.endpoint.is_none() {
+    if route.endpoint.is_none() && !options.allow_browser_cors && shared_hls.is_none() {
         let headers = candidate
             .headers
             .iter()
@@ -452,6 +1021,9 @@ async fn prepare_with_diagnostic(
             headers,
             #[cfg(not(windows))]
             controlled_hls: false,
+            is_playlist: candidate.format == StreamFormat::Hls,
+            share_upstream_id: None,
+            share_join_order: None,
             inner: InputInner::OrdinaryDirect {
                 route: route.clone(),
                 backend,
@@ -510,6 +1082,8 @@ async fn prepare_with_diagnostic(
     resources.insert(root_id.clone(), &url, root_kind);
     let (shutdown_tx, _shutdown_rx) = watch::channel(false);
     let active = backend.hold_active(&media_route);
+    let egress_kind = egress.kind();
+    let share_upstream_id = shared_hls.as_ref().map(|lease| lease.group().id);
     let core = Arc::new(Core {
         port,
         token,
@@ -518,7 +1092,12 @@ async fn prepare_with_diagnostic(
         policy,
         media_route,
         root_flv_candidate,
+        allow_browser_cors: options.allow_browser_cors,
+        shared_flv: None,
+        shared_hls: Mutex::new(shared_hls),
+        bytes_delivered: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         backend: backend.clone(),
+        egress_kind,
         egress,
         diagnostic,
         resources: Mutex::new(resources),
@@ -583,6 +1162,23 @@ async fn prepare_with_diagnostic(
         || route.platform.eq_ignore_ascii_case("huya"))
         && root_flv_candidate
         && final_kind == ResourceKind::Raw;
+    let share_join_order = if share_upstream_id.is_some() {
+        Some(
+            if core
+                .shared_hls
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|l| l.group().is_shared()))
+                .unwrap_or(false)
+            {
+                "hls_shared"
+            } else {
+                "hls_solo"
+            },
+        )
+    } else {
+        None
+    };
     let session = Arc::new(Session {
         core,
         original_route: route.clone(),
@@ -593,6 +1189,9 @@ async fn prepare_with_diagnostic(
         headers: Vec::new(),
         #[cfg(not(windows))]
         controlled_hls: final_kind == ResourceKind::Playlist,
+        is_playlist: final_kind == ResourceKind::Playlist,
+        share_upstream_id,
+        share_join_order,
         inner: InputInner::Controlled(session),
     })
 }

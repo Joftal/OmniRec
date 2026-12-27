@@ -2365,6 +2365,7 @@ mod tests {
             h264: Some(true),
             h265: Some(true),
             av1: Some(true),
+            ..Default::default()
         };
         let auto_groups = groups_for_quality_with(&qualities, 0, false);
         let auto =
@@ -2378,6 +2379,7 @@ mod tests {
             h264: Some(true),
             h265: Some(false),
             av1: Some(false),
+            ..Default::default()
         };
         let picked = crate::view::selection::pick(
             "douyin",

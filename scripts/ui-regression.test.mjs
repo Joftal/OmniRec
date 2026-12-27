@@ -642,14 +642,14 @@ test("app notices localize credential expiry per platform and route quality even
 test("describeError localizes structured ffmpeg and system error codes cleanly", () => {
   assert.equal(
     describeError({ code: "ffmpeg_missing", message: "ffmpeg not found in PATH" }, { lng: "zh-CN" }),
-    "未找到 FFmpeg，录制、转封装、观看与烧录都会受影响。请先在系统安装 FFmpeg，或在设置 → 存储中指定路径。",
+    "未找到 FFmpeg，录制、转封装、烧录及不兼容流的观看回退都会受影响。请先在系统安装 FFmpeg，或在设置 → 存储中指定路径。",
   );
   assert.equal(
     describeError(
       { code: "ffmpeg_failed", message: "ffmpeg failed: 启动 ffmpeg 失败：program not found" },
       { lng: "zh-CN" },
     ),
-    "未找到 FFmpeg，录制、转封装、观看与烧录都会受影响。请先在系统安装 FFmpeg，或在设置 → 存储中指定路径。",
+    "未找到 FFmpeg，录制、转封装、烧录及不兼容流的观看回退都会受影响。请先在系统安装 FFmpeg，或在设置 → 存储中指定路径。",
   );
   assert.equal(
     describeError({ code: "ffmpeg_failed", message: "ffmpeg failed: exit 1" }, { lng: "zh-CN" }),
@@ -657,7 +657,7 @@ test("describeError localizes structured ffmpeg and system error codes cleanly",
   );
   assert.equal(
     describeError({ code: "ffmpeg_missing", message: "ffmpeg not found in PATH" }, { lng: "en-US" }),
-    "FFmpeg was not found; recording, remuxing, watching, and burn-in are affected. Install FFmpeg on your system, or set its path in Settings → Storage.",
+    "FFmpeg was not found; recording, remuxing, burn-in, and watch fallback for incompatible streams are affected. Install FFmpeg on your system, or set its path in Settings → Storage.",
   );
   assert.equal(
     describeError({ code: "io", message: "io error: denied" }, { lng: "zh-CN" }),

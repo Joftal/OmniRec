@@ -1968,7 +1968,7 @@ function SlotCell({
   const currentSourceKeyRef = useRef<string | null>(sourceKey);
   currentSourceKeyRef.current = sourceKey;
   const onPlaybackFeedback = useCallback(
-    (decoded: boolean) => {
+    (decoded: boolean, reason?: string) => {
       if (!sourceKey || currentSourceKeyRef.current !== sourceKey) return;
       const target = playbackFeedbackTarget(
         { slot: session.slot, roomId: session.roomId, sourceGeneration },
@@ -1980,6 +1980,7 @@ function SlotCell({
         target.roomId,
         target.sourceGeneration,
         target.decoded,
+        reason,
       ).catch(() => undefined);
     },
     [session.roomId, session.slot, sourceGeneration, sourceKey],
@@ -2173,6 +2174,7 @@ function SlotCell({
           <Player
             key={sourceKey}
             url={session.url!}
+            livePlaybackMode={session.playbackMode}
             volume={volume}
             onVolumeChange={onVolume}
             watchClock={{

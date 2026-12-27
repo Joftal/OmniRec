@@ -6,8 +6,14 @@
  * 未取得可信名称时返回中性待确认，而不是套用静态词典或旧 qn 文案。
  */
 
-export type StreamOptionsLoadState = "idle" | "loading" | "success" | "error";
+export type StreamOptionsLoadState = "idle" | "loading" | "success" | "error" | "not-live";
 export type LineLoadState = StreamOptionsLoadState;
+
+/** 仅识别后端结构化错误码 room_not_live，不凭缓存 isLive 或本地化文案猜测。 */
+export function isRoomNotLiveError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  return (error as { code?: unknown }).code === "room_not_live";
+}
 
 export const HIGHEST_QUALITY_QN = 40_000;
 
@@ -156,6 +162,7 @@ export type LineSelectionKind =
   | "not-loaded"
   | "loading"
   | "load-failed"
+  | "not-live"
   | "unconfirmed"
   | "confirmed";
 export type LineChoiceState = LineSelectionKind | "alternate";
@@ -183,6 +190,8 @@ export function resolveLineState(input: {
     selection = "auto";
   } else if (loadState === "loading") {
     selection = "loading";
+  } else if (loadState === "not-live") {
+    selection = "not-live";
   } else if (loadState === "error") {
     selection = "load-failed";
   } else if (loadState === "success" && input.lines) {
@@ -205,6 +214,7 @@ const LINE_STATE_KEYS: Record<LineSelectionKind, string> = {
   "not-loaded": "monitor.lineStateNotLoaded",
   loading: "monitor.lineStateLoading",
   "load-failed": "monitor.lineStateLoadFailed",
+  "not-live": "monitor.lineStateNotLive",
   unconfirmed: "monitor.lineStateUnconfirmed",
   confirmed: "monitor.lineStateConfirmed",
 };

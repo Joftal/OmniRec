@@ -135,7 +135,15 @@ export function qualityRelationPresentation(input: {
   return null;
 }
 
-export type PlaybackInfoRowKey = "resolution" | "codec" | "format" | "bitrate" | "dropped";
+export type PlaybackInfoRowKey =
+  | "resolution"
+  | "codec"
+  | "format"
+  | "bitrate"
+  | "throughput"
+  | "dropped";
+
+export type PlaybackInfoRateKind = "bitrate" | "throughput";
 
 export type PlaybackInfoRow = {
   key: PlaybackInfoRowKey;
@@ -148,6 +156,7 @@ export function playbackInfoRows(input: {
   width: number;
   height: number;
   kbps: number;
+  kbpsKind?: PlaybackInfoRateKind;
   droppedText?: string | null;
   codec?: string | null;
   format?: string | null;
@@ -161,7 +170,10 @@ export function playbackInfoRows(input: {
   if (codec) rows.push({ key: "codec", value: codec });
   const format = input.format?.trim();
   if (format) rows.push({ key: "format", value: format });
-  if (input.kbps > 0) rows.push({ key: "bitrate", value: `${input.kbps} kbps` });
+  if (input.kbps > 0) {
+    const rateKey: PlaybackInfoRowKey = input.kbpsKind === "throughput" ? "throughput" : "bitrate";
+    rows.push({ key: rateKey, value: `${input.kbps} kbps` });
+  }
   const dropped = input.droppedText?.trim();
   if (dropped) rows.push({ key: "dropped", value: dropped });
   return rows;

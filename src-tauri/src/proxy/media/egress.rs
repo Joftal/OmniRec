@@ -49,12 +49,14 @@ pub(crate) enum Egress {
         /// HTTPS 目标：经本机已授权 CONNECT 适配器交给路由模块建立的隧道。
         client_https: Client,
     },
+    /// 纯本机扇出消费端（共享 FLV 订阅者），不持有 HTTP 客户端也不向外回源。
+    LocalOnly,
 }
 
 impl Egress {
     pub(crate) fn proxy_endpoint(&self) -> Option<&ProxyEndpoint> {
         match self {
-            Egress::Direct { .. } => None,
+            Egress::Direct { .. } | Egress::LocalOnly => None,
             Egress::Proxy { endpoint, .. } => Some(endpoint),
         }
     }
@@ -64,6 +66,7 @@ impl Egress {
         match self {
             Egress::Direct { .. } => "direct",
             Egress::Proxy { .. } => "proxy",
+            Egress::LocalOnly => "local",
         }
     }
 }
@@ -254,6 +257,13 @@ pub(crate) async fn send_request_with_timeout(
     let authority = authority_of(&spec.url);
     let (client, via_proxy, via_proxy_http) = match &core.egress {
         Egress::Direct { client } => (client.clone(), false, false),
+        Egress::LocalOnly => {
+            return Err(UpstreamFailure::new(
+                "media_incompatible",
+                "共享消费端不能直接回源",
+                403,
+            ));
+        }
         Egress::Proxy {
             client_http,
             client_https,

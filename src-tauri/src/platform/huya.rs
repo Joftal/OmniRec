@@ -72,7 +72,7 @@ impl PlatformAdapter for HuyaAdapter {
         let referer = format!("{ROOM_HOST}/{}", room.room_key);
         let (body, _) = http::get_text("huya", Purpose::Room, &referer, REFERER_HOME, &[]).await?;
 
-        if body.contains("虎牙君找不到这个主播") || body.contains("该主播不存在") {
+        if is_room_not_found(&body) {
             return Err(PlatformError::RoomNotFound(format!(
                 "虎牙房间 {}",
                 room.room_key
@@ -86,7 +86,7 @@ impl PlatformAdapter for HuyaAdapter {
         let referer = format!("{ROOM_HOST}/{}", room.room_key);
         let (body, _) =
             http::get_text("huya", Purpose::Stream, &referer, REFERER_HOME, &[]).await?;
-        if body.contains("虎牙君找不到这个主播") {
+        if is_room_not_found(&body) {
             return Err(PlatformError::RoomNotFound(format!(
                 "虎牙房间 {}",
                 room.room_key
@@ -376,6 +376,85 @@ fn html_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
             return Some(value);
         }
     }
+}
+
+/// 判断虎牙房间页是否明确表示「房间不存在」。
+///
+/// 除旧版明确文案外，虎牙对不存在的数字/字母房间返回 HTTP 200 占位页：
+/// `J_roomTitle` 为 `"的直播间"`，且 `TT_ROOM_DATA` 与 `TT_PROFILE_INFO` 的核心身份和
+/// 状态字段均为明确空值/零值/OFF；缺元数据、解析失败或含主播档案（如 `lol`）时返回 false。
+fn is_room_not_found(body: &str) -> bool {
+    if body.contains("虎牙君找不到这个主播") || body.contains("该主播不存在") {
+        return true;
+    }
+    if body.contains("该主播涉嫌违规")
+        || parse_is_on(body)
+        || parse_is_replay(body)
+        || page_room_title_attr(body) != Some(Some("的直播间"))
+    {
+        return false;
+    }
+    let (Some(room), Some(profile)) = (
+        extract_js_object(body, "TT_ROOM_DATA"),
+        extract_js_object(body, "TT_PROFILE_INFO"),
+    ) else {
+        return false;
+    };
+    let room_empty = room.get("state").and_then(Value::as_str) == Some("OFF")
+        && room.get("isOn").and_then(Value::as_bool) == Some(false)
+        && room.get("isReplay").and_then(Value::as_bool) == Some(false)
+        && is_zero(&room, "isRedirectHuya")
+        && is_zero(&room, "profileRoom")
+        && is_empty_str(&room, "privateHost");
+    let profile_empty = is_zero(&profile, "profileRoom")
+        && is_zero(&profile, "lp")
+        && is_zero(&profile, "yyid")
+        && is_zero(&profile, "freezeLevel")
+        && is_empty_str(&profile, "nick")
+        && is_empty_str(&profile, "host");
+    if !(room_empty && profile_empty) {
+        return false;
+    }
+    if body.contains("stream: {") {
+        let Some(stream) = extract_stream_json(body) else {
+            return false;
+        };
+        if stream
+            .pointer("/data/0/gameStreamInfoList")
+            .is_some_and(|v| !matches!(v, Value::Array(list) if list.is_empty()))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn extract_js_object(body: &str, name: &str) -> Option<Value> {
+    let mut rest = body;
+    while let Some(pos) = rest.find(name) {
+        let before = rest[..pos].chars().next_back();
+        let after = &rest[pos + name.len()..];
+        if before.is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_') {
+            if let Some(text) = after
+                .trim_start()
+                .strip_prefix('=')
+                .and_then(balanced_object)
+            {
+                return serde_json::from_str(text).ok();
+            }
+        }
+        rest = after;
+    }
+    None
+}
+
+fn is_zero(obj: &Value, key: &str) -> bool {
+    matches!(obj.get(key), Some(Value::Number(n)) if n.as_u64() == Some(0))
+        || matches!(obj.get(key), Some(Value::String(s)) if s == "0")
+}
+
+fn is_empty_str(obj: &Value, key: &str) -> bool {
+    matches!(obj.get(key), Some(Value::String(s)) if s.is_empty())
 }
 
 /// 从房间页正文解析 RoomInfo；未开播（含封禁、重播）时不能带上一场的旧开播时间与在线人数。
@@ -3452,6 +3531,112 @@ mod tests {
             assert!(
                 matches!(empty_groups_error(&stream), PlatformError::NotLive),
                 "缺失、畸形或非空线路列表必须保持原逻辑: {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn not_found_detects_legacy_and_placeholder_pages() {
+        assert!(is_room_not_found("<div>虎牙君找不到这个主播</div>"));
+        assert!(is_room_not_found("<div>该主播不存在</div>"));
+
+        let placeholder = r#"
+            <h2 id="J_roomTitle" title="的直播间"></h2>
+            <script>
+            var FOO_TT_ROOM_DATA = {"state":"ON"};
+            var hint = "TT_ROOM_DATA = nope";
+            var TT_ROOM_DATA = {"state":"OFF","isOn":false,"isReplay":false,"isRedirectHuya":0,"profileRoom":0,"privateHost":"","totalCount":123,"startTime":456};
+            var TT_PROFILE_INFO = {"profileRoom":"0","lp":"0","yyid":0,"freezeLevel":0,"nick":"","host":""};
+            stream: {"data":[{"gameStreamInfoList":[]}]}
+            </script>
+        "#;
+        assert!(is_room_not_found(placeholder));
+    }
+
+    #[test]
+    fn not_found_preserves_valid_special_and_incomplete_pages() {
+        let room = r#"{"state":"OFF","isOn":false,"isReplay":false,"isRedirectHuya":0,"profileRoom":0,"privateHost":""}"#;
+        let profile = r#"{"profileRoom":0,"lp":0,"yyid":0,"freezeLevel":0,"nick":"","host":""}"#;
+        let page = |title: &str, r: &str, p: &str, tail: &str| {
+            format!(
+                r#"{title}<script>var TT_ROOM_DATA = {r}; var TT_PROFILE_INFO = {p};{tail}</script>"#
+            )
+        };
+        let t = r#"<h2 id="J_roomTitle" title="的直播间"></h2>"#;
+
+        // 有效离线/重播、仅档案无房号老别名（lol）、在播、重播别名（lpl/660000）、封禁与特殊状态
+        let cases = [
+            page(
+                r#"<h2 id="J_roomTitle" title="离线标题"></h2>"#,
+                &room.replace(r#""profileRoom":0"#, r#""profileRoom":333003"#),
+                profile,
+                "",
+            ),
+            page(
+                t,
+                &room.replace(r#""state":"OFF""#, r#""state":"REPLAY""#),
+                profile,
+                "",
+            ),
+            page(
+                t,
+                &room.replace(r#""isReplay":false"#, r#""isReplay":true"#),
+                profile,
+                "",
+            ),
+            page(
+                t,
+                room,
+                &profile
+                    .replace(r#""lp":0"#, r#""lp":1270325567"#)
+                    .replace(r#""nick":"""#, r#""nick":"YSL2015LOL""#)
+                    .replace(r#""host":"""#, r#""host":"lol""#),
+                "",
+            ),
+            page(
+                t,
+                &room.replace(r#""isOn":false"#, r#""isOn":true"#),
+                profile,
+                "",
+            ),
+            page(t, room, profile, r#" var x = {"is_replay":"1"};"#),
+            format!("该主播涉嫌违规 {}", page(t, room, profile, "")),
+            page(
+                t,
+                &room.replace(r#""isRedirectHuya":0"#, r#""isRedirectHuya":1"#),
+                profile,
+                "",
+            ),
+            page(
+                t,
+                room,
+                &profile.replace(r#""freezeLevel":0"#, r#""freezeLevel":1"#),
+                "",
+            ),
+            // 缺元数据、畸形 JSON、截断 stream 或存在线路数据
+            "<html><body>Access Denied</body></html>".to_string(),
+            format!(r#"{t}<script>var TT_ROOM_DATA = {room};</script>"#),
+            page(t, room, &profile.replace(r#""lp":0,"#, ""), ""),
+            page(t, "{bad}", profile, ""),
+            page(t, room, profile, r#" stream: {"data":[{"#),
+            page(
+                t,
+                room,
+                profile,
+                r#" stream: {"data":[{"gameStreamInfoList":[{"sStreamName":"live"}]}]}"#,
+            ),
+            page(
+                t,
+                room,
+                profile,
+                r#" stream: {"data":[{"gameStreamInfoList":null}]}"#,
+            ),
+            page(r#"<h2 id="J_roomTitle"></h2>"#, room, profile, ""),
+        ];
+        for (idx, body) in cases.iter().enumerate() {
+            assert!(
+                !is_room_not_found(body),
+                "case {idx} 不应判为不存在: {body}"
             );
         }
     }

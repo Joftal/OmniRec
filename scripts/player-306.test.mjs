@@ -396,7 +396,7 @@ test("306 native decode retry budget resets across sources but survives its own 
 });
 
 test("306 Player contract removes overlays and wires quality/lines/feedback props", () => {
-  assert.match(player, /onPlaybackFeedback\?: \(decoded: boolean\) => void;/);
+  assert.match(player, /onPlaybackFeedback\?: \(decoded: boolean, reason\?: string\) => void;/);
   assert.match(player, /actualShort\?: string;/);
   assert.match(player, /target\?: string;/);
   assert.match(player, /relation\?: string \| null;/);
@@ -466,7 +466,7 @@ test("306 Player reports first-frame/decoding facts for the current source only"
   assert.match(player, /notifyPlaybackFeedback\(false, sourceToken\)/);
   assert.match(player, /if \(sourceRef\.current\.token !== token\) return;/);
   assert.match(player, /if \(confirmed \|\| sourceRef\.current\.token !== sourceToken\) return;/);
-  assert.match(player, /playbackFeedbackRef\.current\?\.\(decoded\)/);
+  assert.match(player, /playbackFeedbackRef\.current\?\.\(decoded, reason\)/);
   assert.doesNotMatch(player, /setConfirmedSourceToken\(null\)/);
 
   const feedbackStart = player.indexOf("const notifyPlaybackFeedback");
@@ -488,7 +488,11 @@ test("306 Player reports first-frame/decoding facts for the current source only"
   const hlsFatalStart = player.indexOf("const reportFatal = (detail: string) => {");
   const hlsFatalEnd = player.indexOf("};", hlsFatalStart) + 2;
   const hlsFatalBlock = player.slice(hlsFatalStart, hlsFatalEnd);
-  assert.doesNotMatch(hlsFatalBlock, /notifyPlaybackFeedback/);
+  assert.match(hlsFatalBlock, /hlsLightFallbackReason\(/);
+  assert.match(
+    hlsFatalBlock,
+    /if \(lightReason\) \{\s*notifyPlaybackFeedback\(false, sourceToken, lightReason\);\s*return;\s*\}/,
+  );
   assert.match(player, /observeMediaRecoveryFailure\(recoveryState, \{/);
   assert.match(player, /nativeMediaErrorAction\(code, attemptsUsed\)/);
 
@@ -516,10 +520,11 @@ test("306 Player picks native HLS only for live codec evidence and never restart
   assert.ok(effectStart > 0 && effectEnd > effectStart);
   const mediaEffect = player.slice(effectStart, effectEnd);
   assert.match(mediaEffect, /const preferNativeLive = preferNativeLiveRef\.current;/);
-  assert.match(mediaEffect, /if \(Hls\.isSupported\(\) && !preferNativeLive\) \{/);
+  assert.match(mediaEffect, /const engine = chooseLivePlaybackEngine\(\{/);
+  assert.match(mediaEffect, /if \(engine === "hls"\) \{/);
   assert.match(
     mediaEffect,
-    /\}, \[url, reloadKey, vod, sourceToken, notifyPlaybackFeedback\]\);/,
+    /\}, \[url, reloadKey, vod, sourceToken, livePlaybackMode, notifyPlaybackFeedback, clearPausedFrame\]\);/,
   );
   // 编码/翻译/菜单刷新只会更新 ref，不进入媒体 effect 体或依赖数组，不会重启播放。
   assert.doesNotMatch(mediaEffect, /preferNativeHls\(/);
