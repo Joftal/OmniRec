@@ -6,6 +6,7 @@ import { activateFocusTrap } from "../../lib/focusTrap";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
+import { FilePlay } from "lucide-react";
 import { Button, Switch, cx } from "../../components/ui/Controls";
 import { Checkbox } from "../../components/arc/checkbox/checkbox";
 import { FloatingButtonGroup } from "../../components/arc/floating-button-group/floating-button-group";
@@ -129,6 +130,8 @@ const PLATFORM_DOT: Record<string, string> = {
 const STATUS_COLUMNS = { "zh-CN": "68px 96px", "en-US": "58px 132px" };
 const COLUMN_GAP = "clamp(4px, 1vw - 8px, 6px)";
 const RULE_WIDTH = "clamp(68px, 10vw - 50px, 108px)";
+// 窄窗口仍给常见的高帧率档名单独留一行。更长的名称和恢复状态允许换行。
+const QUALITY_WIDTH = "clamp(132px, 10vw + 14px, 144px)";
 // 搜索时把平台中文名与常见别名一起算进去，输入「B站」也能命中。
 const PLATFORM_ALIASES: Record<string, string> = {
   bilibili: "b站 bilibili 哔哩哔哩",
@@ -657,9 +660,9 @@ export default function MonitorPage({
   const { t, i18n } = useTranslation();
   const locale = i18n.resolvedLanguage === "en-US" ? "en-US" : "zh-CN";
   const timeWidth = locale === "en-US" ? "144px" : "128px";
-  const actionsWidth = locale === "en-US" ? "140px" : "128px";
+  const actionsWidth = locale === "en-US" ? "184px" : "166px";
   const gridStyle = {
-    gridTemplateColumns: `124px ${STATUS_COLUMNS[locale]} 54px minmax(0,1fr) repeat(2, ${RULE_WIDTH}) 144px ${timeWidth} ${actionsWidth}`,
+    gridTemplateColumns: `124px ${STATUS_COLUMNS[locale]} 54px minmax(0,1fr) repeat(2, ${RULE_WIDTH}) ${QUALITY_WIDTH} ${timeWidth} ${actionsWidth}`,
     columnGap: COLUMN_GAP,
   };
 
@@ -1751,7 +1754,7 @@ export default function MonitorPage({
         key={room.id}
         style={{ ...gridStyle, minHeight: ROW_H }}
         className={cx(
-          "monitor-row grid cursor-default items-center border-b border-line px-5 text-left transition-colors",
+          "monitor-row grid cursor-default items-center border-b border-line px-5 py-0.5 text-left transition-colors",
           isPicked ? "bg-accent-soft" : isSelected ? "bg-raised/60" : "hover:bg-raised/70",
         )}
       >
@@ -1805,20 +1808,16 @@ export default function MonitorPage({
           <Avatar room={room} size={26} />
           <span className="min-w-0 flex-1">
             <span
-              className="block truncate text-strong font-medium leading-5 text-ink"
+              className="line-clamp-2 text-balance wrap-anywhere text-strong font-medium leading-5 text-ink"
               title={room.hostName || pageTitle}
             >
               {room.hostName || pageTitle}
             </span>
             <span
-              className="mt-0.5 line-clamp-2 text-balance wrap-anywhere text-caption leading-4 text-muted"
-              title={titleMissing ? t("monitor.titleMissing") : room.title}
+              className="mt-0.5 line-clamp-3 text-balance wrap-anywhere text-caption leading-4 text-muted"
+              title={pageTitle}
             >
-              {titleMissing ? (
-                <span className="text-faint">{t("monitor.titleMissing")}</span>
-              ) : (
-                room.title || room.roomKey
-              )}
+              {titleMissing ? <span className="text-faint">{pageTitle}</span> : pageTitle}
             </span>
           </span>
         </span>
@@ -1838,7 +1837,7 @@ export default function MonitorPage({
             title={`${rowSpecTooltipLabel}: ${rowSpecTooltipValue}\n${t("monitor.targetQuality")}: ${rowTargetQuality}${rowRestoreTitle ? `\n${rowRestoreTitle}` : ""}`}
             className="focus-ring flex min-w-0 flex-col items-start gap-0.5 rounded-ctl text-left leading-4 text-ink-soft transition-colors hover:text-ink"
           >
-            <span className={cx("max-w-full truncate", locale === "en-US" ? "text-caption" : "text-body")}>
+            <span className={cx("max-w-full line-clamp-2 text-balance wrap-anywhere", locale === "en-US" ? "text-caption" : "text-body")}>
               {locale === "en-US" ? rowQuality.replace(t("watch.qualityText.highFrameRate"), "HFR") : rowQuality}
             </span>
             {rowSpec ? (
@@ -1848,7 +1847,7 @@ export default function MonitorPage({
           {rowRestore ? (
             <span
               className={cx(
-                "truncate text-meta leading-4",
+                "wrap-anywhere text-meta leading-4",
                 rowRestore.tone === "warn"
                   ? "text-warn"
                   : rowRestore.tone === "success"
@@ -1924,6 +1923,15 @@ export default function MonitorPage({
                   toggleRecording(view);
                 },
               },
+              { type: "separator" },
+              {
+                id: "files",
+                label: t("monitor.openMedia"),
+                icon: <FilePlay />,
+                iconOnly: true,
+                disabled: !onOpenRoomFiles,
+                onSelect: () => onOpenRoomFiles?.(room),
+              },
             ]}
           />
           <DropdownMenu
@@ -1975,12 +1983,6 @@ export default function MonitorPage({
                 key: "refresh",
                 label: t("monitor.refreshInfo"),
                 onSelect: () => refreshRoom(room.id),
-              },
-              {
-                key: "files",
-                label: t("monitor.openMedia"),
-                disabled: !onOpenRoomFiles,
-                onSelect: () => onOpenRoomFiles?.(room),
               },
               {
                 key: "pause",

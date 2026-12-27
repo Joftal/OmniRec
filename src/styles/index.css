@@ -359,10 +359,10 @@ input[type="number"]::-webkit-outer-spin-button {
   ::view-transition-new(root) { animation: none; clip-path: none; }
 }
 
-/* 监控表格行：固定 76px 行高，离屏行跳过布局/绘制，不改变 DOM 数量。 */
+/* 首次布局由行的 min-height 占位。多行内容离屏后记住实测高度，避免滚动时反复收缩。 */
 .monitor-row {
   content-visibility: auto;
-  contain-intrinsic-size: 76px;
+  contain-intrinsic-block-size: auto 0px;
 }
 
 /* 只读房间标签按文本取色，编辑态由 TagInput 单独处理。 */
