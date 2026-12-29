@@ -59,6 +59,7 @@ import {
   type WatchReloadCause,
 } from "./watchDiagnostics";
 import { Button, cx } from "../../components/ui/Controls";
+import { MEDIA_CORNER_BADGE_SURFACE } from "../../components/ui/mediaBadge";
 import { LayoutGlyph, type LayoutKind } from "../../components/ui/LayoutGlyph";
 import {
   isTauri,
@@ -2331,9 +2332,14 @@ function SlotCell({
           <div
             role="status"
             title={t(danmakuFaultKey)}
-            className="pointer-events-auto absolute bottom-2 left-2 z-10 line-clamp-2 w-fit max-w-[calc(100%-16px)] break-words wrap-anywhere text-meta leading-4 text-white [text-shadow:0_0_2px_black,0_1px_2px_rgb(0_0_0_/_90%)]"
+            className={cx(
+              MEDIA_CORNER_BADGE_SURFACE,
+              "pointer-events-auto absolute bottom-2 left-2 z-10 w-fit max-w-[calc(100%-1rem)] px-1.5 py-[3px] text-meta leading-4 text-white/95",
+            )}
           >
-            {t(danmakuFaultKey)}
+            <span className="line-clamp-2 break-words wrap-anywhere">
+              {t(danmakuFaultKey)}
+            </span>
           </div>
         ) : null}
       </div>

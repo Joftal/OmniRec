@@ -2879,3 +2879,57 @@ test("SOOP access, storage and login notices distinguish blocked operations from
   assert.match(roomRecordings, /media\.deleteAllBodyNoChat/);
   assert.match(roomRecordings, /supportsChat \? "grid-cols-3" : "grid-cols-2"/);
 });
+
+test("监控页、录制文件与观看页边角胶囊统一复用共享样式常量，精简冗余角标且覆层复选框按需显示", () => {
+  const mediaBadge = readFileSync(new URL("../src/components/ui/mediaBadge.ts", import.meta.url), "utf8");
+  assert.match(mediaBadge, /MEDIA_CORNER_BADGE_SURFACE\s*=\s*"rounded-badge bg-black\/60 backdrop-blur-\[2px\]"/);
+  assert.match(mediaBadge, /MEDIA_CORNER_BADGE\s*=\s*`\$\{MEDIA_CORNER_BADGE_SURFACE\} px-1\.5 py-\[3px\] leading-none`/);
+  assert.match(mediaBadge, /MEDIA_CORNER_BADGE_BUTTON\s*=\s*`focus-ring pointer-events-auto \$\{MEDIA_CORNER_BADGE\} hover:bg-black\/80`/);
+
+  const monitor = readFileSync(new URL("../src/features/monitor/MonitorPage.tsx", import.meta.url), "utf8");
+  const thumbStart = monitor.indexOf("function Thumb(");
+  const thumbEnd = monitor.indexOf("/** 可排序表头", thumbStart);
+  assert.ok(thumbStart > 0 && thumbEnd > thumbStart, "应能定位 MonitorPage.tsx 中的 Thumb 组件");
+  const thumbBlock = monitor.slice(thumbStart, thumbEnd);
+
+  assert.doesNotMatch(thumbBlock, /bg-gradient-to-[bt]|media-caption|lastAt|recent\(|compactNumber|"REC"|"LIVE"|MEDIA_CORNER_BADGE/);
+  assert.equal((monitor.match(/<Thumb room=\{room\} \/>/g) ?? []).length, 2);
+  assert.match(monitor, /picked:\s*picked\.has\(room\.id\),\s*picking:\s*picked\.size > 0,/);
+  assert.match(monitor, /monitor-row group\/row/);
+  assert.match(
+    monitor,
+    /absolute -right-px -top-px transition-opacity duration-150[\s\S]{0,180}isPicked \|\| picked\.size > 0[\s\S]{0,180}group-hover\/row:opacity-100[\s\S]{0,400}tone="overlay"/,
+  );
+
+  const checkboxCss = readFileSync(new URL("../src/components/arc/checkbox/checkbox.module.css", import.meta.url), "utf8");
+  assert.match(checkboxCss, /\.overlay \.visual \{[^}]*border-radius: var\(--radius-badge, 4px\)[^}]*background: rgba\(0, 0, 0, \.6\)[^}]*backdrop-filter: blur\(2px\)/);
+  assert.match(checkboxCss, /\.overlay\[data-state="unchecked"\]:hover:not\(:disabled\) \.visual \{[^}]*background: rgba\(0, 0, 0, \.8\)/);
+
+  const roomRecordings = readFileSync(new URL("../src/features/media/RoomRecordingsPage.tsx", import.meta.url), "utf8");
+  const cardStart = roomRecordings.indexOf("missingState ? (");
+  const cardEnd = roomRecordings.indexOf("<div className=\"flex min-h-0 flex-1 flex-col gap-1 px-3 py-2.5\">", cardStart);
+  assert.ok(cardStart > 0 && cardEnd > cardStart, "应能定位 RoomRecordingsPage.tsx 卡片封面区块");
+  const cardBlock = roomRecordings.slice(cardStart, cardEnd);
+
+  assert.doesNotMatch(cardBlock, /bg-gradient-to-[bt]|media-caption|top-\[26px\]|top-\[46px\]|platformName\./);
+  assert.match(cardBlock, /pointer-events-none absolute left-2 top-2 z-10 flex max-w-\[calc\(100%-1rem\)\] flex-col items-start gap-1/);
+  assert.equal((cardBlock.match(/\bMEDIA_CORNER_BADGE\b/g) ?? []).length, 3);
+  assert.equal((cardBlock.match(/\bMEDIA_CORNER_BADGE_BUTTON\b/g) ?? []).length, 3);
+  assert.match(cardBlock, /pointer-events-none absolute inset-x-2 bottom-2 flex items-center justify-between gap-2/);
+  assert.match(cardBlock, /formatDuration\(group\.durationMs\)/);
+  assert.match(cardBlock, /media\.danmakuCount/);
+
+  const noticeIdx = roomRecordings.indexOf("playing.skipNotice || playing.retainNotice || autoNextNoticeForPlaying");
+  assert.ok(noticeIdx > 0, "应能定位回放影院左上角提示条");
+  const noticeBlock = roomRecordings.slice(noticeIdx, noticeIdx + 360);
+  assert.match(noticeBlock, /role="status"[\s\S]{0,60}data-theme="dark"/);
+
+  const watch = readFileSync(new URL("../src/features/watch/WatchPage.tsx", import.meta.url), "utf8");
+  const faultIdx = watch.indexOf("{danmakuFaultKey && !chatNoticeVisible");
+  assert.ok(faultIdx > 0, "应能定位 WatchPage.tsx 弹幕异常边角提示");
+  const faultBlock = watch.slice(faultIdx, faultIdx + 500);
+  assert.match(faultBlock, /MEDIA_CORNER_BADGE_SURFACE/);
+  assert.match(faultBlock, /pointer-events-auto absolute bottom-2 left-2/);
+  assert.match(faultBlock, /<span className="line-clamp-2 break-words wrap-anywhere">/);
+  assert.doesNotMatch(faultBlock, /text-shadow|media-caption/);
+});

@@ -188,13 +188,6 @@ body {
 
 .tnum { font-variant-numeric: tabular-nums; }
 
-/* 视频上的文字用阴影保持对比度，缩略图可另加边缘渐变。 */
-.media-caption {
-  pointer-events: none;
-  color: white;
-  text-shadow: 0 0 2px black, 0 1px 2px rgb(0 0 0 / 90%);
-}
-
 /* 平台品牌图标徽章与已连接账号左侧色条：浅/深色主题通过 --brand / --brand-dark 自动适配。 */
 .platform-icon-frame {
   box-shadow:

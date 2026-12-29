@@ -8,9 +8,9 @@
 @media (hover: hover) and (pointer: fine) { .box[data-state="unchecked"]:hover:not(:disabled) .visual { border-color: var(--text-muted); } }
 .box:active:not(:disabled) .visual { transform: scale(.95); transition: border-color var(--duration-fast) var(--ease-standard), transform var(--duration-instant) var(--ease-standard); }
 .box:disabled { opacity: .5; cursor: not-allowed; }
-/* 视频封面/缩略图上的复选框：未选中用半透明深底 + 白色描边，选中后仍用强调色填充。 */
-.overlay .visual { border-color: rgba(255, 255, 255, .55); background: rgba(0, 0, 0, .42); box-shadow: 0 1px 2px rgba(0, 0, 0, .28); }
-@media (hover: hover) and (pointer: fine) { .overlay[data-state="unchecked"]:hover:not(:disabled) .visual { border-color: rgba(255, 255, 255, .9); background: rgba(0, 0, 0, .62); } }
+/* 视频封面/缩略图上的复选框：与缩略图边角胶囊统一圆角、半透明深底与轻毛玻璃，选中后仍用强调色填充。 */
+.overlay .visual { border-radius: var(--radius-badge, 4px); border-color: rgba(255, 255, 255, .45); background: rgba(0, 0, 0, .6); backdrop-filter: blur(2px); -webkit-backdrop-filter: blur(2px); box-shadow: 0 1px 2px rgba(0, 0, 0, .2); }
+@media (hover: hover) and (pointer: fine) { .overlay[data-state="unchecked"]:hover:not(:disabled) .visual { border-color: rgba(255, 255, 255, .85); background: rgba(0, 0, 0, .8); } }
 /* The label's first line centers on the square: (44px box - 19.6px line) / 2. */
 .copy { display: grid; gap: 2px; min-width: 0; margin-left: 1px; padding-top: calc((var(--control-height-md) - var(--text-sm) * 1.4) / 2); }
 .copy label { color: var(--foreground); font-size: var(--text-sm); font-weight: 500; line-height: var(--leading-body); cursor: pointer; }

@@ -431,18 +431,6 @@ function hhmm(seconds: number, showSeconds = false): string {
 
 type SortKey = "live" | "record";
 
-/** 最近录制列只放得下 5 个字：今天给时分，更早给月日。*/
-function recent(seconds: number): string {
-  if (!seconds) return "—";
-  const date = new Date(seconds * 1000);
-  const now = new Date();
-  const sameDay =
-    date.getFullYear() === now.getFullYear() &&
-    date.getMonth() === now.getMonth() &&
-    date.getDate() === now.getDate();
-  return sameDay ? hhmm(seconds) : pad(date.getMonth() + 1) + "-" + pad(date.getDate());
-}
-
 /** 最近检查时间用相对时间；Intl 自带「刚刚 / 12 秒前」等本地化。*/
 function timeAgo(seconds: number, locale: string): string {
   if (!seconds) return "—";
@@ -563,23 +551,12 @@ function Avatar({ room, size: px }: { room: RoomView["room"]; size: number }) {
   );
 }
 
-function Thumb({
-  room,
-  recording,
-  lastAt,
-  locale,
-}: {
-  room: RoomView["room"];
-  recording: boolean;
-  lastAt: number | null;
-  locale: string;
-}) {
+function Thumb({ room }: { room: RoomView["room"] }) {
   const [failedUrls, setFailedUrls] = useState<string[]>([]);
   const candidates = [room.coverUrl, room.avatarUrl].filter(
     (u): u is string => typeof u === "string" && u.length > 0 && !failedUrls.includes(u),
   );
   const src = candidates[0] ?? null;
-  const footer = room.isLive ? compactNumber(room.online ?? 0, locale) : lastAt ? recent(lastAt) : "";
   return (
     <div className="relative h-full w-full overflow-hidden rounded-badge bg-raised">
       {src ? (
@@ -599,16 +576,6 @@ function Thumb({
           {room.hostName.slice(0, 1) || "?"}
         </div>
       )}
-      {recording || room.isLive ? (
-        <span className="media-caption absolute inset-x-0 top-0 bg-gradient-to-b from-black/75 via-black/45 to-transparent px-1.5 pt-1 pb-3 text-micro font-semibold leading-3">
-          {recording ? "REC" : "LIVE"}
-        </span>
-      ) : null}
-      {footer ? (
-        <div className="media-caption tnum absolute inset-x-0 bottom-0 truncate bg-gradient-to-t from-black/75 via-black/30 to-transparent px-1.5 pb-[3px] pt-2 text-meta font-medium leading-[13px]">
-          {footer}
-        </div>
-      ) : null}
     </div>
   );
 }
@@ -1727,6 +1694,7 @@ export default function MonitorPage({
       gap,
       selected: selectedId === room.id,
       picked: picked.has(room.id),
+      picking: picked.size > 0,
       busy,
       action: roomBusy === "watch" || roomBusy === "record" ? roomBusy : null,
       removeDone,
@@ -1795,19 +1763,21 @@ export default function MonitorPage({
         key={room.id}
         style={{ ...gridStyle, minHeight: ROW_H }}
         className={cx(
-          "monitor-row grid cursor-default items-center border-b border-line px-5 py-0.5 text-left transition-colors",
+          "monitor-row group/row grid cursor-default items-center border-b border-line px-5 py-0.5 text-left transition-colors",
           isPicked ? "bg-accent-soft" : isSelected ? "bg-raised/60" : "hover:bg-raised/70",
         )}
       >
         <div className="relative aspect-video w-[120px]">
-          <Thumb
-            room={room}
-            recording={isRecording}
-            lastAt={last ? last.startedAt : null}
-            locale={locale}
-          />
+          <Thumb room={room} />
           {room.isLive ? (
-            <div className="absolute right-0 top-0">
+            <div
+              className={cx(
+                "absolute -right-px -top-px transition-opacity duration-150",
+                isPicked || picked.size > 0
+                  ? "opacity-100"
+                  : "opacity-0 group-hover/row:opacity-100 group-focus-within/row:opacity-100 focus-within:opacity-100",
+              )}
+            >
               <Checkbox
                 checked={isPicked}
                 onCheckedChange={() => togglePick(view)}
@@ -2353,12 +2323,7 @@ export default function MonitorPage({
               )}
             >
               <div className="aspect-video w-full">
-                <Thumb
-                  room={room}
-                  recording={isRecording}
-                  lastAt={last ? last.startedAt : null}
-                  locale={locale}
-                />
+                <Thumb room={room} />
               </div>
               {room.isLive ? (
                 <span className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/0 opacity-0 transition-opacity duration-150 group-hover:bg-black/25 group-hover:opacity-100 group-focus-visible:bg-black/25 group-focus-visible:opacity-100">

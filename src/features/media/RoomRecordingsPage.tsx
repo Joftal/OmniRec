@@ -36,6 +36,7 @@ import Player, { type PlayerStats, type ReplayControls } from "../watch/Player";
 import DanmakuCanvas from "../watch/DanmakuCanvas";
 import WindowControls from "../../components/WindowControls";
 import { Button, Segmented, Switch, cx } from "../../components/ui/Controls";
+import { MEDIA_CORNER_BADGE, MEDIA_CORNER_BADGE_BUTTON } from "../../components/ui/mediaBadge";
 import { SelectMenu } from "../../components/ui/SelectMenu";
 import PageEmpty from "../../components/ui/PageEmpty";
 import EmptyArt from "../../components/ui/EmptyArt";
@@ -2917,12 +2918,9 @@ export default function RoomRecordingsPage({
                     </button>
 
                     {!missingState ? (
-                      <div className="media-caption absolute inset-x-0 top-0 bg-gradient-to-b from-black/80 via-black/55 to-transparent px-2 pt-2 pb-5 text-meta leading-4">
-                        <span className="font-medium">
-                          {t("platformName." + item.platform, { defaultValue: item.platform })}
-                        </span>
+                      <div className="pointer-events-none absolute left-2 top-2 z-10 flex max-w-[calc(100%-1rem)] flex-col items-start gap-1">
                         {!job && !burnRetryable && !retryable ? (
-                          <span className="block">
+                          <span className={cx(MEDIA_CORNER_BADGE, "max-w-full truncate text-meta text-white/95")}>
                             {item.postMode === "convert"
                               ? t("media.postConverted")
                               : item.postMode === "custom"
@@ -2932,104 +2930,105 @@ export default function RoomRecordingsPage({
                             {item.sourceDeleted ? " · " + t("media.sourceDeleted") : ""}
                           </span>
                         ) : null}
+
+                        {job && jobClip ? (
+                          <button
+                            type="button"
+                            onClick={() => void cancelOne(jobClip)}
+                            className={cx(MEDIA_CORNER_BADGE_BUTTON, "max-w-full truncate text-meta text-white/90")}
+                          >
+                            {job.stage === "queued"
+                              ? t("media.postQueued")
+                              : job.percent + "% · " + t("media.cancelPost")}
+                          </button>
+                        ) : (
+                          <>
+                            {burnRetryable ? (() => {
+                              const lang = i18n.resolvedLanguage ?? i18n.language;
+                              const tr = (key: string, params?: Record<string, string>) =>
+                                params ? t(key, params) : t(key);
+                              const burnFailureTitle =
+                                burnRetryClip?.burnState === "cancelled"
+                                  ? t("media.burnCancelledRetryHint")
+                                  : formatTaskFailureDisplay(
+                                      burnRetryClip?.burnError
+                                        ? localizeTaskMessage(burnRetryClip.burnError, tr, lang) ?? burnRetryClip.burnError
+                                        : null,
+                                      { action: "retry_burn", retryAllowed: true, taskKind: "burn", hasRun: false, surface: "media" },
+                                      tr,
+                                      lang,
+                                    ).fullText;
+                              return (
+                                <button
+                                  type="button"
+                                  onClick={() => burnRetryClip && void burnRetryOne(burnRetryClip)}
+                                  title={burnFailureTitle}
+                                  className={cx(MEDIA_CORNER_BADGE_BUTTON, "max-w-full truncate text-micro text-player-warning")}
+                                >
+                                  {burnRetryClip?.burnState === "cancelled"
+                                    ? t("media.burnCancelled")
+                                    : t("media.burnFailed")}{" "}
+                                  · {t("media.retryBurn")}
+                                  {groupHasBurn ? " · " + t("media.hasBurn") : ""}
+                                </button>
+                              );
+                            })() : null}
+                            {retryable ? (() => {
+                              const lang = i18n.resolvedLanguage ?? i18n.language;
+                              const tr = (key: string, params?: Record<string, string>) =>
+                                params ? t(key, params) : t(key);
+                              const postFailureTitle =
+                                retryClip?.postState === "cancelled"
+                                  ? t("media.postCancelledRetryHint", { label: t("media.retry") })
+                                  : formatTaskFailureDisplay(
+                                      retryClip?.postError
+                                        ? localizeTaskMessage(retryClip.postError, tr, lang) ?? retryClip.postError
+                                        : null,
+                                      {
+                                        action: "retry_post",
+                                        retryAllowed: true,
+                                        retryLabel: t("media.retry"),
+                                        taskKind: "post",
+                                        postMode: retryClip?.postMode ?? null,
+                                        hasRun: false,
+                                        surface: "media",
+                                      },
+                                      tr,
+                                      lang,
+                                    ).fullText;
+                              return (
+                                <button
+                                  type="button"
+                                  onClick={() => retryClip && void retryOne(retryClip)}
+                                  title={postFailureTitle}
+                                  className={cx(MEDIA_CORNER_BADGE_BUTTON, "max-w-full truncate text-micro text-player-danger")}
+                                >
+                                  {retryClip?.postState === "cancelled"
+                                    ? t("media.postCancelled")
+                                    : t("media.postFailed")}{" "}
+                                  · {t("media.retry")}
+                                </button>
+                              );
+                            })() : null}
+                          </>
+                        )}
                       </div>
                     ) : null}
 
-                    {job && jobClip ? (
-                      <button
-                        type="button"
-                        onClick={() => void cancelOne(jobClip)}
-                        className="focus-ring absolute left-2 top-[26px] z-10 rounded-badge bg-black/60 px-1.5 py-[3px] text-meta leading-none text-white/90 backdrop-blur-[2px] hover:bg-black/80"
-                      >
-                        {job.stage === "queued"
-                          ? t("media.postQueued")
-                          : job.percent + "% · " + t("media.cancelPost")}
-                      </button>
-                    ) : (
-                      <>
-                        {burnRetryable ? (() => {
-                          const lang = i18n.resolvedLanguage ?? i18n.language;
-                          const tr = (key: string, params?: Record<string, string>) =>
-                            params ? t(key, params) : t(key);
-                          const burnFailureTitle =
-                            burnRetryClip?.burnState === "cancelled"
-                              ? t("media.burnCancelledRetryHint")
-                              : formatTaskFailureDisplay(
-                                  burnRetryClip?.burnError
-                                    ? localizeTaskMessage(burnRetryClip.burnError, tr, lang) ?? burnRetryClip.burnError
-                                    : null,
-                                  { action: "retry_burn", retryAllowed: true, taskKind: "burn", hasRun: false, surface: "media" },
-                                  tr,
-                                  lang,
-                                ).fullText;
-                          return (
-                            <button
-                              type="button"
-                              onClick={() => burnRetryClip && void burnRetryOne(burnRetryClip)}
-                              title={burnFailureTitle}
-                              className="focus-ring absolute left-2 top-[26px] z-10 rounded-badge bg-black/60 px-1.5 py-[3px] text-micro leading-none text-player-warning backdrop-blur-[2px] hover:bg-black/80"
-                            >
-                              {burnRetryClip?.burnState === "cancelled"
-                                ? t("media.burnCancelled")
-                                : t("media.burnFailed")}{" "}
-                              · {t("media.retryBurn")}
-                              {groupHasBurn ? " · " + t("media.hasBurn") : ""}
-                            </button>
-                          );
-                        })() : null}
-                        {retryable && !missingState ? (() => {
-                          const lang = i18n.resolvedLanguage ?? i18n.language;
-                          const tr = (key: string, params?: Record<string, string>) =>
-                            params ? t(key, params) : t(key);
-                          const postFailureTitle =
-                            retryClip?.postState === "cancelled"
-                              ? t("media.postCancelledRetryHint", { label: t("media.retry") })
-                              : formatTaskFailureDisplay(
-                                  retryClip?.postError
-                                    ? localizeTaskMessage(retryClip.postError, tr, lang) ?? retryClip.postError
-                                    : null,
-                                  {
-                                    action: "retry_post",
-                                    retryAllowed: true,
-                                    retryLabel: t("media.retry"),
-                                    taskKind: "post",
-                                    postMode: retryClip?.postMode ?? null,
-                                    hasRun: false,
-                                    surface: "media",
-                                  },
-                                  tr,
-                                  lang,
-                                ).fullText;
-                          return (
-                            <button
-                              type="button"
-                              onClick={() => retryClip && void retryOne(retryClip)}
-                              title={postFailureTitle}
-                              className={cx(
-                                "focus-ring absolute left-2 z-10 rounded-badge bg-black/60 px-1.5 py-[3px] text-micro leading-none text-player-danger backdrop-blur-[2px] hover:bg-black/80",
-                                burnRetryable ? "top-[46px]" : "top-[26px]",
-                              )}
-                            >
-                              {retryClip?.postState === "cancelled"
-                                ? t("media.postCancelled")
-                                : t("media.postFailed")}{" "}
-                              · {t("media.retry")}
-                            </button>
-                          );
-                        })() : null}
-                      </>
-                    )}
-
                     {!missingState ? (
-                      <div className="media-caption absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 bg-gradient-to-t from-black/80 via-black/45 to-transparent px-2 pt-4 pb-1.5 text-meta leading-4">
-                        <span className="font-mono tabular-nums">{formatDuration(group.durationMs)}</span>
+                      <div className="pointer-events-none absolute inset-x-2 bottom-2 flex items-center justify-between gap-2">
+                        <span className={cx(MEDIA_CORNER_BADGE, "shrink-0 font-mono text-meta tabular-nums text-white/95")}>
+                          {formatDuration(group.durationMs)}
+                        </span>
                         {group.danmakuCount > 0 ? (
-                          <span>{t("media.danmakuCount", { n: group.danmakuCount })}</span>
+                          <span className={cx(MEDIA_CORNER_BADGE, "min-w-0 truncate text-meta text-white/90")}>
+                            {t("media.danmakuCount", { n: group.danmakuCount })}
+                          </span>
                         ) : null}
                       </div>
                     ) : null}
                     {isPlaying ? (
-                      <span className="pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-accent" />
+                      <span className="pointer-events-none absolute inset-x-0 top-0 z-20 h-[2px] bg-accent" />
                     ) : null}
                   </div>
 
@@ -3365,6 +3364,7 @@ export default function RoomRecordingsPage({
                   {playing.skipNotice || playing.retainNotice || autoNextNoticeForPlaying ? (
                     <div
                       role="status"
+                      data-theme="dark"
                       className="absolute left-3 top-3 z-20 flex max-w-[calc(100%_-_1.5rem)] flex-wrap items-center gap-x-2 gap-y-1 rounded-badge border border-white/10 bg-black/70 px-3 py-1.5 text-caption leading-5 text-white/85 shadow-[var(--shadow-media)] backdrop-blur-sm"
                     >
                       {playing.skipNotice ? (
