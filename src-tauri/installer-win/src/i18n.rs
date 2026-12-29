@@ -64,8 +64,8 @@ fn exact_translation(message: &str) -> Option<String> {
         "所选目录含有其他卸载程序" => {
             "The chosen folder contains another program's uninstaller."
         }
-        "绿色版与其他文件混放，请先将程序和数据移入专用目录" => {
-            "The portable app is mixed with other files. Move the app and its data into a dedicated folder first."
+        "检测到 OmniRec 主程序与其他文件混放，请选择专用安装目录" => {
+            "OmniRec executable is mixed with other files. Please choose a dedicated install folder."
         }
         "请使用已登记的安装目录升级，或先卸载原版本" => {
             "Please upgrade using the registered installation folder, or uninstall the previous version first."
@@ -370,7 +370,7 @@ mod tests {
             "所选目录含有无法确认为 OmniRec 的同名程序",
             "安装标记冲突，请选择新的专用目录",
             "所选目录含有其他卸载程序",
-            "绿色版与其他文件混放，请先将程序和数据移入专用目录",
+            "检测到 OmniRec 主程序与其他文件混放，请选择专用安装目录",
             "请使用已登记的安装目录升级，或先卸载原版本",
             "打包安装器失败：io error",
             "无法获取自身路径：io error",

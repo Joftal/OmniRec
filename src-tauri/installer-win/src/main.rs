@@ -4,7 +4,6 @@ mod cleanup;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod i18n;
 mod install;
-#[path = "../../src/install_receipt.rs"]
 mod install_receipt;
 mod payload;
 #[path = "../../src/session_cache.rs"]
@@ -307,12 +306,8 @@ where
         #[cfg(windows)]
         let links = win_os::stage_shortcut(&dest_exe, desktop_shortcut, staging.path())?;
         let marker = staging.path().join(install::MARKER);
-        let previous_class = install_receipt::read(install_dir).and_then(|(_, class)| class);
-        fs::write(
-            &marker,
-            install_receipt::content(&located.meta.sha256, previous_class.as_deref()),
-        )
-        .map_err(|e| e.to_string())?;
+        fs::write(&marker, install_receipt::content(&located.meta.sha256))
+            .map_err(|e| e.to_string())?;
         replace_file(&marker, &install_dir.join(install::MARKER), &mut changes)?;
         replace_file(&staged_app, &dest_exe, &mut changes)?;
         replace_file(&staged_uninstaller, &uninstall_exe, &mut changes)?;

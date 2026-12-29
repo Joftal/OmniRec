@@ -15467,38 +15467,6 @@ fn write_manifest(path: &Path, manifest: &SplitManifest) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(any(windows, test))]
-pub(crate) fn relocate_manifest(file: &Path, previous: &Path, root: &Path) -> Result<(), AppError> {
-    let Ok(mut manifest) = read_manifest(file) else {
-        return Ok(());
-    };
-    if !internal_finalize::manifest_version_supported(&manifest)
-        || !internal_finalize::manifest_internal_consistent(&manifest)
-    {
-        // 未知版本或字段不一致的清单保持原样，不重写也不清理。
-        return Ok(());
-    }
-    let mut changed = false;
-    let mut relocate = |value: &mut String| {
-        if let Some(path) = crate::paths::relocated(Path::new(value), previous, root) {
-            *value = path.to_string_lossy().into_owned();
-            changed = true;
-        }
-    };
-    relocate(&mut manifest.source);
-    for clip in &mut manifest.clips {
-        relocate(&mut clip.output);
-        relocate(&mut clip.path);
-        if let Some(path) = &mut clip.final_path {
-            relocate(path);
-        }
-    }
-    if changed {
-        write_manifest(file, &manifest).map_err(AppError::Internal)?;
-    }
-    Ok(())
-}
-
 pub(crate) fn split_manifest_needs_recovery(path: &Path) -> bool {
     path.is_file()
         && !read_manifest(path).is_ok_and(|manifest| {

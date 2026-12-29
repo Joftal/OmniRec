@@ -1159,7 +1159,6 @@ const I18N = {
     assetMacX64: "macOS Intel (.dmg)",
     assetMac: "macOS (.dmg)",
     assetWinSetup: "Windows x64 安装版 (.exe)",
-    assetWinZip: "Windows x64 绿色版 (.zip)",
     assetSha: "SHA256 校验清单"
   },
   en: {
@@ -1194,7 +1193,6 @@ const I18N = {
     assetMacX64: "macOS Intel (.dmg)",
     assetMac: "macOS (.dmg)",
     assetWinSetup: "Windows x64 Installer (.exe)",
-    assetWinZip: "Windows x64 Portable (.zip)",
     assetSha: "SHA256 Checksums"
   }
 };
@@ -1226,7 +1224,6 @@ function friendlyAssetLabel(name) {
     return t("assetMac");
   }
   if (lower.endsWith("setup.exe")) return t("assetWinSetup");
-  if (lower.endsWith("portable.zip")) return t("assetWinZip");
   if (lower.includes("sha256")) return t("assetSha");
   return name;
 }

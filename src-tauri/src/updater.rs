@@ -674,7 +674,7 @@ mod tests {
 ## 更新内容
 
 ### ✨ 新增功能
-- Windows 采用安装目录优先布局 ([0e54571](https://github.com/Joftal/OmniRec/commit/0e54571))
+- 支持多平台直播监控 ([0e54571](https://github.com/Joftal/OmniRec/commit/0e54571))
 
 ### 🐛 问题修复
 - 安装器浏览目录自动补齐 OmniRec ([da080ba](https://github.com/Joftal/OmniRec/commit/da080ba))
@@ -694,7 +694,7 @@ mod tests {
         let categorized = parse_release_notes(categorized_md);
         assert_eq!(categorized.len(), 4);
         assert_eq!(categorized[0].kind, "feat");
-        assert_eq!(categorized[0].text, "Windows 采用安装目录优先布局");
+        assert_eq!(categorized[0].text, "支持多平台直播监控");
         assert_eq!(categorized[1].kind, "fix");
         assert_eq!(categorized[1].text, "安装器浏览目录自动补齐 OmniRec");
         assert_eq!(categorized[2].kind, "perf");

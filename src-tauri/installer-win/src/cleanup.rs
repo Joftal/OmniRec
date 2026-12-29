@@ -7,8 +7,6 @@ use std::{
     time::Duration,
 };
 
-const WEBVIEW_MARKER: &str = ".omnirec-webview";
-const WEBVIEW_MARKER_CONTENT: &[u8] = b"OmniRec WebView2 v1";
 const WEBVIEW_REMOVE_ATTEMPTS: usize = 75;
 const WEBVIEW_REMOVE_DELAY: Duration = Duration::from_millis(200);
 /// Bounded retry window for the installer's per-process WebView2 temp folder at exit.
@@ -68,11 +66,6 @@ fn regular(path: &Path, directory: bool) -> bool {
             m.is_file()
         }
     })
-}
-
-fn owned_webview(dir: &Path) -> bool {
-    let marker = dir.join(WEBVIEW_MARKER);
-    regular(&marker, false) && fs::read(marker).is_ok_and(|value| value == WEBVIEW_MARKER_CONTENT)
 }
 
 fn remove_webview_profile(path: &Path) -> io::Result<()> {
@@ -239,66 +232,73 @@ fn remove_empty(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn clean_runtime(root: &Path, protected: Option<&[PathBuf]>) -> io::Result<()> {
-    for (parent, children) in [
-        ("cache", &["play", "thumbs", "view"][..]),
-        ("webview", &["EBWebView"][..]),
-        ("logs", &[][..]),
-    ] {
-        let dir = root.join(parent);
-        if !regular(&dir, true) {
+/// 清理 `%LOCALAPPDATA%\com.omnirec.desktop` 下的运行期缓存与日志。
+/// 仅在 `purge_webview` 为真（确认归属本安装且勾选清理数据）时一并清理 `EBWebView`，
+/// 避免默认卸载清掉 WebView2 登录态。任何与受保护录像重叠的路径均跳过。
+fn clean_local_runtime(
+    local_dir: &Path,
+    protected: Option<&[PathBuf]>,
+    purge_webview: bool,
+) -> io::Result<()> {
+    let Some(protected) = protected else {
+        return Ok(());
+    };
+    if !regular(local_dir, true) {
+        return Ok(());
+    }
+    for entry in fs::read_dir(local_dir)? {
+        let path = entry?.path();
+        if !regular(&path, true) {
             continue;
         }
-        for entry in fs::read_dir(&dir)? {
-            let path = entry?.path();
-            let Some(protected) = protected else {
-                continue;
-            };
-            if !regular(&path, true) && !regular(&path, false) {
-                continue;
+        let actual = normalize_compare_path(&path);
+        if is_protected(&actual, protected) {
+            continue;
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        match name.as_ref() {
+            "view" | "play" => {
+                crate::session_cache::clean(&path)?;
+                remove_empty(&path)?;
             }
-            let actual = normalize_compare_path(&path);
-            if is_protected(&actual, protected) {
-                continue;
-            }
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            if children.contains(&name.as_ref()) && regular(&path, true) {
-                match name.as_ref() {
-                    "view" | "play" => crate::session_cache::clean(&path)?,
-                    "thumbs" => {
-                        for file in fs::read_dir(&path)? {
-                            let file = file?.path();
-                            let owned = file.extension().is_some_and(|ext| ext == "jpg")
-                                && file
-                                    .file_stem()
-                                    .and_then(|s| s.to_str())
-                                    .is_some_and(crate::session_cache::session_id);
-                            if owned && regular(&file, false) {
-                                fs::remove_file(file)?;
-                            }
-                        }
+            "thumbs" => {
+                for file in fs::read_dir(&path)? {
+                    let file = file?.path();
+                    let owned = file.extension().is_some_and(|ext| ext == "jpg")
+                        && file
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(crate::session_cache::session_id);
+                    if owned && regular(&file, false) {
+                        fs::remove_file(file)?;
                     }
-                    "EBWebView" => {
-                        // The marker is written before WebView2 creates the profile. Once
-                        // present, EBWebView is this app's disposable runtime cache; WebView2
-                        // adds opaque files across runtime versions, so content sniffing is
-                        // not a stable ownership test. Registered media was skipped above.
-                        if owned_webview(&dir) {
-                            remove_webview_profile(&path)?;
-                        }
-                    }
-                    _ => {}
                 }
                 remove_empty(&path)?;
-            } else if parent == "logs" && regular(&path, false) && is_app_log(&name) {
-                fs::remove_file(&path)?;
             }
+            "logs" => {
+                for file in fs::read_dir(&path)? {
+                    let file = file?.path();
+                    if !regular(&file, false) {
+                        continue;
+                    }
+                    let file_actual = normalize_compare_path(&file);
+                    if is_protected(&file_actual, protected) {
+                        continue;
+                    }
+                    let fname = file.file_name().unwrap_or_default().to_string_lossy();
+                    if is_app_log(&fname) {
+                        fs::remove_file(&file)?;
+                    }
+                }
+                remove_empty(&path)?;
+            }
+            "EBWebView" if purge_webview => {
+                remove_webview_profile(&path)?;
+            }
+            _ => {}
         }
-        if parent == "webview" && !dir.join("EBWebView").exists() && owned_webview(&dir) {
-            fs::remove_file(dir.join(WEBVIEW_MARKER))?;
-        }
-        remove_empty(&dir)?;
     }
+    remove_empty(local_dir)?;
     Ok(())
 }
 
@@ -382,7 +382,12 @@ fn purge_profile(dir: &Path, protected: &[PathBuf]) -> io::Result<()> {
 }
 
 pub fn clean(root: &Path, purge: bool) -> Result<(), String> {
-    let fallback = std::env::var_os("APPDATA")
+    let roaming_dir = std::env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .map(|p| p.join("com.omnirec.desktop"));
+    let local_dir = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .map(|p| p.join("com.omnirec.desktop"));
     let override_dir = std::env::var_os("OMNIREC_DATA_DIR")
@@ -394,7 +399,8 @@ pub fn clean(root: &Path, purge: bool) -> Result<(), String> {
     clean_with_env(
         root,
         purge,
-        fallback.as_deref(),
+        roaming_dir.as_deref(),
+        local_dir.as_deref(),
         override_dir.as_deref(),
         media_override.as_deref(),
     )
@@ -403,39 +409,23 @@ pub fn clean(root: &Path, purge: bool) -> Result<(), String> {
 fn clean_with_env(
     root: &Path,
     purge: bool,
-    fallback: Option<&Path>,
+    roaming_dir: Option<&Path>,
+    local_dir: Option<&Path>,
     override_dir: Option<&Path>,
     media_override: Option<&Path>,
 ) -> Result<(), String> {
-    let data = root.join("data");
-    let class = crate::install_receipt::read(root).and_then(|(_, class)| class);
-    // 1) 解耦「只读核对受保护录像路径」与「是否允许 --purge-data 删除该档案」：
-    //    即使系统档案属于旧版 %APPDATA%、多安装共享或 OMNIREC_DATA_DIR，仍应只读查询录像路径
-    //    并正常清理本安装目录下的 cache/logs/webview。
-    let local_db =
-        if override_dir.is_none() && !matches!(class.as_deref(), Some("system" | "external")) {
-            product_db(&data)
-        } else {
-            None
-        };
+    // 1) 解耦「只读核对受保护录像路径」与「是否允许 --purge-data 删除系统档案」：
+    //    即使系统档案属于旧版、多安装共享或 OMNIREC_DATA_DIR，仍只读查询录像路径并安全清理缓存/日志。
     let inspect_db = if let Some(dir) = override_dir {
         product_db(dir)
-    } else if local_db.is_some() {
-        local_db
-    } else if !matches!(class.as_deref(), Some("external" | "local")) {
-        fallback.and_then(product_db)
     } else {
-        None
+        roaming_dir.and_then(product_db)
     };
-    // 2) 仅在明确归属本安装时允许 --purge-data 清理用户数据档案。
+    // 2) 仅在明确归属本安装时允许 --purge-data 清理用户数据档案与 WebView2 登录态。
     let purge_profile_dir: Option<PathBuf> = if override_dir.is_some() {
         None
-    } else if !matches!(class.as_deref(), Some("system" | "external"))
-        && product_db(&data).is_some()
-    {
-        Some(data.clone())
-    } else if !matches!(class.as_deref(), Some("external" | "local")) {
-        fallback.and_then(|dir| {
+    } else {
+        roaming_dir.and_then(|dir| {
             let db = product_db(dir)?;
             let owned = db
                 .query_row(
@@ -446,8 +436,6 @@ fn clean_with_env(
                 .is_ok_and(|p| crate::install::same_location(root, Path::new(&p)));
             owned.then(|| dir.to_path_buf())
         })
-    } else {
-        None
     };
 
     let mut protected = inspect_db
@@ -460,8 +448,13 @@ fn clean_with_env(
         list.push(normalize_compare_path(media));
     }
     drop(inspect_db);
-    clean_runtime(root, protected.as_deref()).map_err(|e| format!("清理运行文件失败：{e}"))?;
-    if purge {
+
+    let owned_purge = purge && purge_profile_dir.is_some();
+    if let Some(local) = local_dir {
+        clean_local_runtime(local, protected.as_deref(), owned_purge)
+            .map_err(|e| format!("清理运行文件失败：{e}"))?;
+    }
+    if owned_purge {
         if let (Some(dir), Some(paths)) = (purge_profile_dir.as_deref(), protected.as_deref()) {
             purge_profile(dir, paths).map_err(|e| format!("清理账号设置失败：{e}"))?;
         }
@@ -470,14 +463,7 @@ fn clean_with_env(
 }
 
 pub fn finish(root: &Path) -> Result<(), String> {
-    let data = root.join("data");
-    // Keep an ownership receipt when user data or recordings survive uninstall.
-    if !data.exists()
-        && ["Recording", "cache", "webview", "logs"]
-            .iter()
-            .all(|name| !root.join(name).exists())
-        && crate::install::install_hash(root).is_some()
-    {
+    if crate::install::install_hash(root).is_some() {
         fs::remove_file(root.join(crate::install::MARKER)).map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -487,49 +473,64 @@ pub fn finish(root: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn create_test_db(dir: &Path, owner: Option<&Path>, media_root: Option<&Path>) {
+        fs::create_dir_all(dir).unwrap();
+        let db = Connection::open(dir.join("omnirec.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE app_setting(key TEXT,value TEXT);
+             CREATE TABLE room(room_key TEXT);
+             CREATE TABLE record_session(file_path TEXT,source_path TEXT,danmaku_path TEXT,split_manifest TEXT);
+             CREATE TABLE credential(platform TEXT);
+             CREATE TABLE media_file(path TEXT);",
+        )
+        .unwrap();
+        if let Some(owner) = owner {
+            db.execute(
+                "INSERT INTO app_setting VALUES('install.system_profile_owner',?1)",
+                [owner.to_string_lossy()],
+            )
+            .unwrap();
+        }
+        if let Some(media) = media_root {
+            db.execute(
+                "INSERT INTO app_setting VALUES('media.root',?1)",
+                [media.to_string_lossy()],
+            )
+            .unwrap();
+        }
+    }
+
     #[test]
     fn purge_preserves_foreign_files_and_registered_media_under_runtime_paths() {
         let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("data");
-        fs::create_dir(&dir).unwrap();
-        let historic = root.path().join("webview/EBWebView/old/clip.mp4");
-        let library = root.path().join("cache/view/library");
+        let install_dir = root.path().join("install");
+        let roaming = root.path().join("roaming");
+        let local = root.path().join("local");
+        fs::create_dir_all(&install_dir).unwrap();
+        let historic = local.join("EBWebView/old/clip.mp4");
+        let library = local.join("view/library");
         fs::create_dir_all(&library).unwrap();
         fs::create_dir_all(historic.parent().unwrap()).unwrap();
         fs::write(&historic, b"old video").unwrap();
         fs::write(library.join("new.mp4"), b"new video").unwrap();
-        let db = Connection::open(dir.join("omnirec.db")).unwrap();
-        db.execute_batch("CREATE TABLE app_setting(key TEXT,value TEXT);CREATE TABLE room(room_key TEXT);
-            CREATE TABLE record_session(file_path TEXT,source_path TEXT,danmaku_path TEXT,split_manifest TEXT);
-            CREATE TABLE credential(platform TEXT); CREATE TABLE media_file(path TEXT);").unwrap();
-        db.execute(
-            "INSERT INTO app_setting VALUES('media.root',?1)",
-            [library.to_string_lossy()],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO media_file VALUES(?1)",
-            [historic.to_string_lossy()],
-        )
-        .unwrap();
-        drop(db);
-        let paths = protected_paths(&product_db(&dir).unwrap())
-            .unwrap()
+        create_test_db(&roaming, Some(&install_dir), Some(&library));
+        {
+            let db = Connection::open(roaming.join("omnirec.db")).unwrap();
+            db.execute(
+                "INSERT INTO media_file VALUES(?1)",
+                [historic.to_string_lossy()],
+            )
             .unwrap();
-        fs::write(
-            root.path().join("webview").join(WEBVIEW_MARKER),
-            WEBVIEW_MARKER_CONTENT,
-        )
-        .unwrap();
-        fs::write(dir.join("secret.bin"), b"key").unwrap();
-        fs::write(dir.join("project.txt"), b"user").unwrap();
-        clean_runtime(root.path(), Some(&paths)).unwrap();
-        purge_profile(&dir, &paths).unwrap();
+        }
+        fs::write(roaming.join("secret.bin"), b"key").unwrap();
+        fs::write(roaming.join("project.txt"), b"user").unwrap();
+
+        clean_with_env(&install_dir, true, Some(&roaming), Some(&local), None, None).unwrap();
         assert_eq!(fs::read(&historic).unwrap(), b"old video");
         assert_eq!(fs::read(library.join("new.mp4")).unwrap(), b"new video");
-        assert_eq!(fs::read(dir.join("project.txt")).unwrap(), b"user");
-        assert!(!dir.join("secret.bin").exists());
-        assert!(!dir.join("omnirec.db").exists());
+        assert_eq!(fs::read(roaming.join("project.txt")).unwrap(), b"user");
+        assert!(!roaming.join("secret.bin").exists());
+        assert!(!roaming.join("omnirec.db").exists());
     }
 
     #[test]
@@ -541,7 +542,10 @@ mod tests {
         )
         .unwrap();
         assert!(protected_paths(&db).unwrap().unwrap().is_empty());
-        db.execute_batch("ALTER TABLE record_session ADD COLUMN burn_path TEXT; CREATE TABLE recording_recovery_copy(path TEXT)").unwrap();
+        db.execute_batch(
+            "ALTER TABLE record_session ADD COLUMN burn_path TEXT; CREATE TABLE recording_recovery_copy(path TEXT)",
+        )
+        .unwrap();
         let a = root.path().join("burn.mp4");
         let b = root.path().join("recovery.flv");
         db.execute(
@@ -579,138 +583,116 @@ mod tests {
             assert!(result.status.success());
             fs::remove_dir(target).unwrap();
         }
-        clean_runtime(root.path(), Some(&[])).unwrap();
+        clean_local_runtime(root.path(), Some(&[]), false).unwrap();
         assert!(link.symlink_metadata().is_ok());
     }
 
     #[test]
-    fn clean_runtime_removes_owned_profile_with_arbitrary_files() {
+    fn default_uninstall_keeps_profile_and_webview_while_purge_clears_owned_profile() {
         let root = tempfile::tempdir().unwrap();
-        let webview = root.path().join("webview");
-        let profile = webview.join("EBWebView");
-        fs::create_dir_all(profile.join("Default/SomeFutureComponent")).unwrap();
-        fs::write(profile.join("Local State"), b"{}").unwrap();
-        fs::write(profile.join("Default/SomeFutureComponent/blob"), b"browser").unwrap();
+        let install_dir = root.path().join("install");
+        let roaming = root.path().join("roaming");
+        let local = root.path().join("local");
+        let media = root.path().join("Videos/omnirec");
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::create_dir_all(&media).unwrap();
+        fs::create_dir_all(local.join("thumbs")).unwrap();
+        fs::create_dir_all(local.join("logs")).unwrap();
+        fs::create_dir_all(local.join("EBWebView/Default")).unwrap();
+        create_test_db(&roaming, Some(&install_dir), Some(&media));
+        fs::write(roaming.join("secret.bin"), b"key").unwrap();
+        fs::write(local.join("logs/omnirec-2026-12-30.log"), b"log").unwrap();
         fs::write(
-            profile.join("Default/notes.txt"),
-            b"not a whitelisted browser file",
+            local.join("thumbs/12345678-1234-1234-1234-1234567890ab.jpg"),
+            b"jpg",
         )
         .unwrap();
-        fs::write(webview.join(WEBVIEW_MARKER), WEBVIEW_MARKER_CONTENT).unwrap();
-        clean_runtime(root.path(), Some(&[])).unwrap();
-        assert!(!webview.exists());
+        fs::write(local.join("EBWebView/Default/State"), b"login").unwrap();
+        fs::write(media.join("clip.mp4"), b"video").unwrap();
+
+        // 默认卸载：清理缓存与日志，保留账号数据库、密钥、WebView2 登录态与录像。
+        clean_with_env(&install_dir, false, Some(&roaming), Some(&local), None, None).unwrap();
+        assert!(!local.join("thumbs").exists());
+        assert!(!local.join("logs").exists());
+        assert!(local.join("EBWebView/Default/State").is_file());
+        assert!(roaming.join("omnirec.db").is_file());
+        assert!(roaming.join("secret.bin").is_file());
+        assert!(media.join("clip.mp4").is_file());
+
+        // --purge-data：清理归属本安装的账号数据库、密钥与 WebView2，仍保留录像。
+        clean_with_env(&install_dir, true, Some(&roaming), Some(&local), None, None).unwrap();
+        assert!(!roaming.exists());
+        assert!(!local.exists());
+        assert!(media.join("clip.mp4").is_file());
     }
 
     #[test]
     fn relative_legacy_path_preserves_unverified_runtime_and_profile() {
         let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("data");
-        fs::create_dir(&dir).unwrap();
-        let file = dir.join("omnirec.db");
-        let db = Connection::open(&file).unwrap();
-        db.execute_batch("CREATE TABLE app_setting(key TEXT,value TEXT); CREATE TABLE room(room_key TEXT); CREATE TABLE credential(platform TEXT); CREATE TABLE record_session(file_path TEXT); INSERT INTO record_session VALUES('old/clip.mp4')").unwrap();
-        drop(db);
-        let logs = root.path().join("logs");
-        fs::create_dir(&logs).unwrap();
-        let log = logs.join("omnirec-2026-12-06.log");
+        let install_dir = root.path().join("install");
+        let roaming = root.path().join("roaming");
+        let local = root.path().join("local");
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::create_dir_all(local.join("logs")).unwrap();
+        create_test_db(&roaming, Some(&install_dir), None);
+        {
+            let db = Connection::open(roaming.join("omnirec.db")).unwrap();
+            db.execute("INSERT INTO record_session(file_path) VALUES('old/clip.mp4')", [])
+                .unwrap();
+        }
+        let log = local.join("logs/omnirec-2026-12-06.log");
         fs::write(&log, b"keep").unwrap();
-        clean(root.path(), true).unwrap();
-        assert!(file.is_file() && log.is_file());
+        clean_with_env(&install_dir, true, Some(&roaming), Some(&local), None, None).unwrap();
+        assert!(roaming.join("omnirec.db").is_file() && log.is_file());
     }
 
     #[test]
-    fn clean_runtime_keeps_profile_without_creation_marker() {
-        let root = tempfile::tempdir().unwrap();
-        let webview = root.path().join("webview");
-        let profile = webview.join("EBWebView");
-        fs::create_dir_all(profile.join("Default")).unwrap();
-        fs::write(profile.join("Default/notes.txt"), b"unowned").unwrap();
-        clean_runtime(root.path(), Some(&[])).unwrap();
-        assert!(profile.join("Default/notes.txt").exists());
-        assert!(!webview.join(WEBVIEW_MARKER).exists());
-    }
-
-    #[test]
-    fn clean_runtime_keeps_profile_with_foreign_marker() {
-        let root = tempfile::tempdir().unwrap();
-        let webview = root.path().join("webview");
-        let profile = webview.join("EBWebView");
-        fs::create_dir_all(profile.join("Default")).unwrap();
-        fs::write(profile.join("Default/notes.txt"), b"unowned").unwrap();
-        fs::write(webview.join(WEBVIEW_MARKER), b"another app").unwrap();
-        clean_runtime(root.path(), Some(&[])).unwrap();
-        assert!(profile.join("Default/notes.txt").exists());
-    }
-
-    #[test]
-    fn legacy_system_profile_cleans_runtime_without_purging_system_data() {
+    fn unowned_system_profile_cleans_runtime_without_purging_system_data() {
         let root = tempfile::tempdir().unwrap();
         let install_dir = root.path().join("install");
-        let system_dir = root.path().join("appdata-legacy");
+        let roaming = root.path().join("appdata-shared");
+        let local = root.path().join("localapp-shared");
         let media_dir = root.path().join("recordings");
-        fs::create_dir_all(install_dir.join("cache/thumbs")).unwrap();
-        fs::create_dir_all(install_dir.join("logs")).unwrap();
-        fs::create_dir_all(install_dir.join("webview/EBWebView/Default")).unwrap();
-        fs::create_dir_all(&system_dir).unwrap();
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::create_dir_all(local.join("thumbs")).unwrap();
+        fs::create_dir_all(local.join("logs")).unwrap();
+        fs::create_dir_all(local.join("EBWebView/Default")).unwrap();
         fs::create_dir_all(&media_dir).unwrap();
 
+        fs::write(local.join("EBWebView/Default/Cache"), b"wv2").unwrap();
+        fs::write(local.join("logs/omnirec-2026-12-07.log"), b"log").unwrap();
         fs::write(
-            install_dir.join(crate::install::MARKER),
-            crate::install_receipt::content(&"a".repeat(64), Some("system")),
-        )
-        .unwrap();
-        fs::write(
-            install_dir.join("webview").join(WEBVIEW_MARKER),
-            WEBVIEW_MARKER_CONTENT,
-        )
-        .unwrap();
-        fs::write(install_dir.join("webview/EBWebView/Default/Cache"), b"wv2").unwrap();
-        fs::write(install_dir.join("logs/omnirec-2026-12-07.log"), b"log").unwrap();
-        fs::write(
-            install_dir.join("cache/thumbs/12345678-1234-1234-1234-1234567890ab.jpg"),
+            local.join("thumbs/12345678-1234-1234-1234-1234567890ab.jpg"),
             b"jpg",
         )
         .unwrap();
 
-        // 老版 %APPDATA% 数据库无 install.system_profile_owner
-        let db = Connection::open(system_dir.join("omnirec.db")).unwrap();
-        db.execute_batch(
-            "CREATE TABLE app_setting(key TEXT,value TEXT);
-             CREATE TABLE room(room_key TEXT);
-             CREATE TABLE record_session(file_path TEXT);
-             CREATE TABLE credential(platform TEXT);",
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO app_setting VALUES('media.root',?1)",
-            [media_dir.to_string_lossy()],
-        )
-        .unwrap();
-        drop(db);
+        // 无 install.system_profile_owner（或被多安装共享）的系统档案绝不能被 --purge-data 误删。
+        create_test_db(&roaming, None, Some(&media_dir));
 
-        clean_with_env(&install_dir, true, Some(&system_dir), None, None).unwrap();
-        assert!(!install_dir.join("cache").exists(), "cache 必须被清理");
-        assert!(!install_dir.join("logs").exists(), "logs 必须被清理");
-        assert!(!install_dir.join("webview").exists(), "webview 必须被清理");
+        clean_with_env(&install_dir, true, Some(&roaming), Some(&local), None, None).unwrap();
+        assert!(!local.join("thumbs").exists(), "thumbs 必须被清理");
+        assert!(!local.join("logs").exists(), "logs 必须被清理");
         assert!(
-            system_dir.join("omnirec.db").is_file(),
-            "无归属标记的旧系统档案绝不能被 --purge-data 误删"
+            local.join("EBWebView/Default/Cache").is_file(),
+            "无归属标记的系统档案绝不能清掉 WebView2 登录态"
+        );
+        assert!(
+            roaming.join("omnirec.db").is_file(),
+            "无归属标记的系统档案绝不能被 --purge-data 误删"
         );
     }
 
     #[test]
     fn nonexistent_protected_path_still_protects_runtime_parent() {
         let root = tempfile::tempdir().unwrap();
-        let webview = root.path().join("webview");
-        let profile = webview.join("EBWebView");
+        let profile = root.path().join("EBWebView");
         fs::create_dir_all(&profile).unwrap();
-        fs::write(webview.join(WEBVIEW_MARKER), WEBVIEW_MARKER_CONTENT).unwrap();
         fs::write(profile.join("State"), b"keep").unwrap();
 
-        // 尚未创建/已删除的受保护子路径（位于 EBWebView 内）仍须保护 EBWebView 不被整删。
         let missing_clip = profile.join("archived/clip.mp4");
         let protected = vec![normalize_compare_path(&missing_clip)];
-        clean_runtime(root.path(), Some(&protected)).unwrap();
+        clean_local_runtime(root.path(), Some(&protected), true).unwrap();
         assert!(profile.join("State").exists());
     }
 
@@ -831,46 +813,32 @@ mod tests {
     #[test]
     fn purge_cleans_pending_merges_artifacts_and_preserves_foreign_files() {
         let root = tempfile::tempdir().unwrap();
-        let data = root.path().join("data");
-        let pending = data.join("pending-merges");
+        let install_dir = root.path().join("install");
+        let roaming = root.path().join("roaming");
+        let pending = roaming.join("pending-merges");
+        fs::create_dir_all(&install_dir).unwrap();
         fs::create_dir_all(&pending).unwrap();
-        let db = Connection::open(data.join("omnirec.db")).unwrap();
-        db.execute_batch(
-            "CREATE TABLE app_setting(key TEXT,value TEXT);
-             CREATE TABLE room(room_key TEXT);
-             CREATE TABLE record_session(file_path TEXT);
-             CREATE TABLE credential(platform TEXT);",
-        )
-        .unwrap();
-        drop(db);
+        create_test_db(&roaming, Some(&install_dir), None);
         let lock_file = pending.join("abcdef0123456789.lock");
         let json_file = pending.join("abcdef0123456789.json");
         fs::write(&lock_file, b"").unwrap();
         fs::write(&json_file, b"{}").unwrap();
 
         // 普通卸载（purge=false）完整保留 pending-merges 与数据目录。
-        clean_with_env(root.path(), false, None, None, None).unwrap();
+        clean_with_env(&install_dir, false, Some(&roaming), None, None, None).unwrap();
         assert!(lock_file.exists() && json_file.exists());
 
-        // 彻底卸载（purge=true）安全清理白名单内 .lock/.json 并移除空的 data/pending-merges。
-        clean_with_env(root.path(), true, None, None, None).unwrap();
-        assert!(!pending.exists() && !data.exists());
+        // 彻底卸载（purge=true）安全清理白名单内 .lock/.json 并移除空的 roaming/pending-merges。
+        clean_with_env(&install_dir, true, Some(&roaming), None, None, None).unwrap();
+        assert!(!pending.exists() && !roaming.exists());
 
         // 若 pending-merges 内有用户外来文件，则仅清理白名单产物并保留外来文件。
         fs::create_dir_all(&pending).unwrap();
-        let db2 = Connection::open(data.join("omnirec.db")).unwrap();
-        db2.execute_batch(
-            "CREATE TABLE app_setting(key TEXT,value TEXT);
-             CREATE TABLE room(room_key TEXT);
-             CREATE TABLE record_session(file_path TEXT);
-             CREATE TABLE credential(platform TEXT);",
-        )
-        .unwrap();
-        drop(db2);
+        create_test_db(&roaming, Some(&install_dir), None);
         fs::write(pending.join("deadbeef.lock"), b"").unwrap();
         let foreign = pending.join("user-note.txt");
         fs::write(&foreign, b"keep").unwrap();
-        clean_with_env(root.path(), true, None, None, None).unwrap();
+        clean_with_env(&install_dir, true, Some(&roaming), None, None, None).unwrap();
         assert!(!pending.join("deadbeef.lock").exists());
         assert_eq!(fs::read(&foreign).unwrap(), b"keep");
     }

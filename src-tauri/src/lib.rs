@@ -18,8 +18,6 @@ mod filename;
 mod fsutil;
 mod huya_auth;
 mod i18n;
-#[cfg(windows)]
-mod install_receipt;
 mod instance;
 mod jce;
 mod jobs;
@@ -176,7 +174,6 @@ pub fn run() {
                 tracing::info!(
                     target: "omnirec_lib",
                     version = env!("CARGO_PKG_VERSION"),
-                    portable_install_dir = paths.portable_install_dir,
                     data_dir = %paths.data_dir.display(),
                     cache_dir = %paths.cache_dir.display(),
                     media_root = %state.media_root.display(),
@@ -256,7 +253,7 @@ pub fn run() {
                     false
                 }
             };
-            // 主窗口在 setup 内动态创建，便于 Windows 安装目录优先模式把 WebView2 用户数据放进 <install_dir>\webview。
+            // 主窗口在 setup 内动态创建，便于按需通过 OMNIREC_WEBVIEW_DIR 指定 WebView2 数据目录。
             // 先隐藏创建，应用完历史窗口尺寸/位置后再显示，避免启动瞬间闪烁跳变。
             let mut win_builder = tauri::WebviewWindowBuilder::new(
                 app,
@@ -291,18 +288,6 @@ pub fn run() {
                             "创建 WebView2 数据目录失败，回落到系统默认目录"
                         );
                     } else {
-                        if paths::portable_root()
-                            .is_some_and(|root| root.join("webview") == *webview_dir)
-                            && std::fs::read_dir(webview_dir)
-                                .is_ok_and(|mut entries| entries.next().is_none())
-                        {
-                            use std::io::Write;
-                            if let Ok(mut marker) =
-                                std::fs::File::create_new(webview_dir.join(".omnirec-webview"))
-                            {
-                                let _ = marker.write_all(b"OmniRec WebView2 v1");
-                            }
-                        }
                         win_builder = win_builder.data_directory(webview_dir.clone());
                     }
                 }

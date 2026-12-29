@@ -98,17 +98,6 @@ fn key_read_err(path: &Path, err: std::io::Error) -> AppError {
     io_err(path, err)
 }
 
-/// 只有系统配置目录里的 `secret.bin` 才收紧为当前用户单 SID ACL。
-/// 便携安装目录（Windows 安装目录优先模式）会跟随程序/移动硬盘跨机器与跨账号
-/// 迁移，保留继承 ACL 才能在新机器或另一 Windows 用户下正常读取。
-#[allow(dead_code)]
-fn should_harden_secret_acl(path: &Path, portable_root: Option<&Path>) -> bool {
-    match portable_root {
-        Some(root) => !crate::paths::path_key(path).starts_with(crate::paths::path_key(root)),
-        None => true,
-    }
-}
-
 /// 为损坏密钥选一个不冲突的备份名并移走原文件；已有旧 `.bak` 不能挡住本次归档。
 fn archive_corrupt_key(path: &Path) -> Result<std::path::PathBuf, AppError> {
     let name = path
@@ -181,16 +170,10 @@ fn fresh_key(path: &Path) -> Result<Vec<u8>, AppError> {
     Ok(bytes)
 }
 
-/// 在 Windows NTFS 上为系统配置目录的 `secret.bin` 收缩访问控制列表，仅允许当前用户访问；
-/// 便携安装目录不收紧 SID，避免跨机器/跨账号启动时 PermissionDenied。
+/// 在 Windows NTFS 上为 `secret.bin` 收缩访问控制列表，仅允许当前用户访问。
 /// 对不支持 NTFS ACL 的 ExFAT/FAT32 卷静默降级并记录告警，不阻断启动。
 #[cfg(windows)]
 fn harden_windows_secret_acl(path: &Path) {
-    let portable_root = crate::paths::portable_root();
-    if !should_harden_secret_acl(path, portable_root.as_deref()) {
-        tracing::info!(path = %path.display(), "便携目录中的 secret.bin 保留继承 ACL，以保证跨机/跨账号可读");
-        return;
-    }
     let sid = crate::process::background("whoami")
         .args(["/user", "/fo", "csv", "/nh"])
         .output()
@@ -301,22 +284,6 @@ mod tests {
         let sealed = secret.seal("cookie").expect("加密失败");
         let again = Secret::load_or_create(&path).expect("重新加载失败");
         assert_eq!(again.open(&sealed).as_deref(), Some("cookie"));
-    }
-
-    #[test]
-    fn portable_secret_keeps_inherited_acl_while_system_profile_hardens() {
-        let root = Path::new("/portable/OmniRec");
-        let portable_key = root.join("data").join("secret.bin");
-        assert!(!should_harden_secret_acl(&portable_key, Some(root)));
-        let system_key = Path::new("/Users/other/AppData/Roaming/com.omnirec.desktop/secret.bin");
-        assert!(
-            should_harden_secret_acl(system_key, Some(root)),
-            "便携程序回落到系统配置目录时仍应收紧 ACL"
-        );
-        assert!(
-            should_harden_secret_acl(system_key, None),
-            "非便携安装的系统配置目录应收紧 ACL"
-        );
     }
 
     #[test]

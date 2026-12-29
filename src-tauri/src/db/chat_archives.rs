@@ -259,48 +259,9 @@ mod tests {
     }
 
     #[test]
-    fn relocation_and_legacy_location_update_archive_paths() {
+    fn legacy_location_updates_archive_paths() {
         let dir = tempfile::tempdir().unwrap();
-        let old = dir.path().join("old");
-        let new = dir.path().join("new");
-        std::fs::create_dir_all(old.join("Recording")).unwrap();
-        let db = Db::open(&dir.path().join("relocate.db")).unwrap();
-        let old_main = old.join("Recording/clip.mp4");
-        let old_raw = old.join("Recording/clip.chat.raw.jsonl");
-        let old_map = old.join("Recording/clip.chat.map.json");
-        seed(&db, "s", Some(&old_main));
-        db.save_chat_archive("s", &row(Some(&old_raw), Some(&old_map)))
-            .unwrap();
-        db.set_setting("install.portable_root", &old.to_string_lossy())
-            .unwrap();
-        db.set_setting(
-            crate::settings::KEY_MEDIA_ROOT,
-            &old.join("Recording").to_string_lossy(),
-        )
-        .unwrap();
-
-        db.relocate_portable_library(&new).unwrap();
-        let moved = db.chat_archive("s").unwrap().unwrap();
-        let new_raw = new.join("Recording/clip.chat.raw.jsonl");
-        let new_map = new.join("Recording/clip.chat.map.json");
-        assert_eq!(
-            moved.raw_path.as_deref(),
-            Some(new_raw.to_string_lossy().as_ref())
-        );
-        assert_eq!(
-            moved.map_path.as_deref(),
-            Some(new_map.to_string_lossy().as_ref())
-        );
-        let paths: Vec<_> = Db::media_paths(&db.lock())
-            .unwrap()
-            .into_iter()
-            .flatten()
-            .collect();
-        assert!(paths.contains(&new_raw.to_string_lossy().into_owned()));
-        assert!(paths.contains(&new_map.to_string_lossy().into_owned()));
-        assert!(!paths
-            .iter()
-            .any(|p| p.as_str() == old_raw.to_string_lossy().as_ref()));
+        let db = Db::open(&dir.path().join("legacy.db")).unwrap();
 
         // 旧相对路径在选定媒体根后也能定位并回写归档表。
         let root = dir.path().join("library");

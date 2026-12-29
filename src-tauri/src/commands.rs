@@ -4963,11 +4963,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn merge_receipt_reuses_staged_artifacts_after_write_failure_and_portable_move() {
+    async fn merge_receipt_reuses_staged_artifacts_after_write_failure_and_dir_rename() {
         use super::merge_publication;
         let db = fixture_db();
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("portable");
+        let root = tmp.path().join("staging-root");
         std::fs::create_dir(&root).unwrap();
         let work_id = uuid::Uuid::new_v4().to_string();
         let dir = merge_publication::work_dir(&root, &work_id).unwrap();
@@ -5015,7 +5015,7 @@ mod tests {
         assert!(finish_merge_registration(&db, &receipt, &root, recovered)
             .await
             .is_err());
-        let moved = tmp.path().join("new-portable-root");
+        let moved = tmp.path().join("renamed-staging-root");
         std::fs::rename(&root, &moved).unwrap();
         let receipt = moved.join("pending.json");
         let read_pending = || match merge_publication::load(&receipt).unwrap() {

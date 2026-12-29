@@ -122,8 +122,7 @@ impl AppState {
         let new_system_profile = !db_path
             .try_exists()
             .map_err(|err| AppError::from_io(err, &db_path))?
-            && std::env::var_os("OMNIREC_DATA_DIR").is_none()
-            && crate::paths::portable_root().is_none_or(|root| data_dir != root.join("data"));
+            && std::env::var_os("OMNIREC_DATA_DIR").is_none();
         let db = Arc::new(Db::open(&db_path).map_err(|err| {
             tracing::error!(db = %db_path.display(), error = %err, "打开数据库失败");
             err
@@ -150,27 +149,6 @@ impl AppState {
         tracing::info!(db = %db_path.display(), "数据库已打开");
         // 设置要最早读：手动 ffmpeg 路径必须在后处理恢复启动前生效，
         // 否则启动瞬间的合成会退回 PATH，日志里还会报「未找到 ffmpeg」。
-        #[cfg(windows)]
-        if let Some(root) = crate::paths::portable_root() {
-            let explicit = std::env::var("OMNIREC_DATA_DIR").is_ok_and(|s| !s.trim().is_empty());
-            let class = if explicit {
-                "external"
-            } else if data_dir == root.join("data") {
-                "local"
-            } else {
-                "system"
-            };
-            if let Err(err) = crate::install_receipt::record_profile(&root, class) {
-                tracing::warn!(
-                    root = %root.display(),
-                    error = %err,
-                    "更新安装回执失败，已忽略并继续启动"
-                );
-            }
-            if data_dir == root.join("data") {
-                db.relocate_portable_library(&root)?;
-            }
-        }
         db.auto_abandon_unfinished()?;
         db.reseal_credentials()?;
         let mut settings = crate::settings::load(&db);
@@ -515,9 +493,10 @@ impl AppState {
 }
 
 /// 媒体库根目录：
-/// - Windows 优先「程序安装目录/Recording」，装到不可写位置（如 Program Files）或网络盘时回落到用户视频目录；
-/// - macOS 统一使用用户影片目录 `~/Movies/omnirec`（避免管理员账号在 `/Applications` 下建出 `/Applications/Recording`）；
-/// - `OMNIREC_MEDIA_DIR` 可覆盖（测试与迁移用）。
+/// - Windows 统一使用用户视频目录 `%USERPROFILE%\Videos\omnirec`；
+/// - macOS 统一使用用户影片目录 `~/Movies/omnirec`；
+/// - Linux 统一使用用户视频目录 `~/Videos/omnirec`；
+/// - `OMNIREC_MEDIA_DIR` 可覆盖（测试与自定义路径用）。
 pub fn default_media_root() -> PathBuf {
     if let Ok(custom) = std::env::var("OMNIREC_MEDIA_DIR") {
         if !custom.trim().is_empty() {
@@ -564,6 +543,22 @@ fn macos_default_media_root_uses_movies_folder() {
     );
 }
 
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_default_media_root_uses_videos_folder() {
+    if std::env::var("OMNIREC_MEDIA_DIR")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return;
+    }
+    let profile = std::env::var("USERPROFILE").expect("USERPROFILE 应存在");
+    assert_eq!(
+        default_media_root(),
+        PathBuf::from(profile).join("Videos").join("omnirec")
+    );
+}
+
 fn discover_media_root() -> PathBuf {
     #[cfg(test)]
     DEFAULT_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -577,19 +572,6 @@ fn discover_media_root() -> PathBuf {
 
     #[cfg(target_os = "windows")]
     {
-        if let Some(root) = crate::paths::portable_root() {
-            return root.join("Recording");
-        }
-        if cfg!(debug_assertions) {
-            if let Some(dir) = install_dir() {
-                let candidate = dir.join("Recording");
-                if crate::paths::ensure_writable(&candidate) {
-                    return candidate;
-                }
-            }
-        } else {
-            tracing::info!("安装目录不可写或位于网络路径，媒体库回落到用户视频目录");
-        }
         if let Ok(profile) = std::env::var("USERPROFILE") {
             return PathBuf::from(profile).join("Videos").join("omnirec");
         }
@@ -597,25 +579,10 @@ fn discover_media_root() -> PathBuf {
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        if let Some(dir) = install_dir() {
-            let candidate = dir.join("Recording");
-            if crate::paths::ensure_writable(&candidate) {
-                return candidate;
-            }
-            tracing::info!(dir = %candidate.display(), "安装目录不可写，媒体库回落到用户视频目录");
-        }
         if let Ok(home) = std::env::var("HOME") {
             return PathBuf::from(home).join("Videos").join("omnirec");
         }
     }
 
     PathBuf::from("Recording")
-}
-
-/// 可执行文件所在目录（仅用于非 macOS 的 debug / Linux 场景）。
-#[cfg(not(target_os = "macos"))]
-fn install_dir() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?.to_path_buf();
-    Some(dir)
 }

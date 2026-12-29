@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use super::{db_err, Db};
 use crate::error::AppError;
 
-/// Written before the exclusive same-directory rename. Relative names continue to
-/// resolve after a portable installation has moved to another drive.
+/// Written before the exclusive same-directory rename so staged burn outputs
+/// resolve reliably relative to the source directory.
 #[derive(Serialize, Deserialize)]
 struct BurnReceipt {
     name: String,

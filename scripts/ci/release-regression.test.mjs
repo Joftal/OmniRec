@@ -98,7 +98,7 @@ test("generated release notes lead with categorized commits and feed cleanly int
     repo: "Joftal/OmniRec",
     prevTag: "v1.0.0",
     commits: [
-      { hash: "0e54571abcdef1234567890", shortHash: "0e54571", subject: "feat: Windows 采用安装目录优先布局" },
+      { hash: "0e54571abcdef1234567890", shortHash: "0e54571", subject: "feat: 支持多平台直播监控" },
       { hash: "da080baabcdef1234567890", shortHash: "da080ba", subject: "fix(installer): 浏览目录自动补齐 OmniRec" },
       { hash: "c0dadcbabcdef1234567890", shortHash: "c0dadcb", subject: "style: 对齐关于页图标视觉" },
       { hash: "da16d54abcdef1234567890", shortHash: "da16d54", subject: "chore: 新增分诊工作流" },
@@ -114,6 +114,8 @@ test("generated release notes lead with categorized commits and feed cleanly int
   assert.match(body, /compare\/v1\.0\.0\.\.\.v1\.0\.1/);
   assert.match(body, /macOS（Apple Silicon \/ arm64）/);
   assert.match(body, /OmniRec-v1\.0\.1-macOS-arm64\.dmg/);
+  assert.match(body, /OmniRec-v1\.0\.1-Windows-x64-setup\.exe/);
+  assert.doesNotMatch(body, /portable\.zip|绿色版|便携/);
   assert.doesNotMatch(body, /当前版本请从发布页手动更新/);
 
   const { latest, elements } = generate(t, [
@@ -124,7 +126,6 @@ test("generated release notes lead with categorized commits and feed cleanly int
       assets: [
         { name: "OmniRec-v1.0.1-macOS-arm64.dmg", size: 16 * 1024 * 1024, browser_download_url: "https://example.invalid/arm64.dmg" },
         { name: "OmniRec-v1.0.1-Windows-x64-setup.exe", size: 15 * 1024 * 1024, browser_download_url: "https://example.invalid/setup.exe" },
-        { name: "OmniRec-v1.0.1-Windows-x64-portable.zip", size: 14 * 1024 * 1024, browser_download_url: "https://example.invalid/portable.zip" },
       ],
     },
     {
@@ -140,7 +141,7 @@ test("generated release notes lead with categorized commits and feed cleanly int
   assert.match(elements.get("spotlight").innerHTML, /macOS Apple Silicon/);
   assert.match(elements.get("timeline").innerHTML, /macOS 通用版/);
   assert.deepEqual(latest.notes, [
-    { kind: "feat", text: "Windows 采用安装目录优先布局" },
+    { kind: "feat", text: "支持多平台直播监控" },
     { kind: "fix", text: "installer：浏览目录自动补齐 OmniRec" },
     { kind: "perf", text: "对齐关于页图标视觉" },
     { kind: "other", text: "新增分诊工作流" },

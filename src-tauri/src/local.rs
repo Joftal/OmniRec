@@ -1346,13 +1346,6 @@ mod tests {
         .unwrap();
         db.set_setting(crate::settings::KEY_MEDIA_ROOT, &root.to_string_lossy())
             .unwrap();
-        db.relocate_portable_library(&root).unwrap();
-        drop(db);
-        let moved = root.with_file_name(uuid::Uuid::new_v4().to_string());
-        std::fs::rename(&root, &moved).unwrap();
-        let root = moved;
-        let db = Db::open(&root.join("local.sqlite")).unwrap();
-        db.relocate_portable_library(&root).unwrap();
         assert_eq!(
             Path::new(&crate::settings::load(&db).media_root)
                 .canonicalize()

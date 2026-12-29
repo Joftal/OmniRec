@@ -455,14 +455,6 @@ fn absolute_media_root(raw: &str) -> String {
         .to_string()
 }
 
-fn validate_media_location(media: &Path, install: &Path) -> Result<(), AppError> {
-    for name in ["cache", "logs", "webview", "data"] {
-        let reserved = install.join(name);
-        validate_reserved_dir(media, &reserved)?;
-    }
-    Ok(())
-}
-
 /// 媒体目录基本校验：必须是绝对路径，已存在时必须是目录。
 fn validate_media_root(path: &Path) -> Result<(), AppError> {
     if !path.is_absolute() {
@@ -478,16 +470,9 @@ fn validate_media_root(path: &Path) -> Result<(), AppError> {
 }
 
 /// 在创建任何目录前先完成词法/已存在前缀级别的重叠校验，避免拒绝时残留空目录。
-fn validate_media_root_location(
-    path: &Path,
-    cache: &Path,
-    install: Option<&Path>,
-) -> Result<(), AppError> {
+fn validate_media_root_location(path: &Path, cache: &Path) -> Result<(), AppError> {
     validate_media_root(path)?;
     validate_reserved_dir(path, cache)?;
-    if let Some(root) = install {
-        validate_media_location(path, root)?;
-    }
     Ok(())
 }
 
@@ -785,8 +770,7 @@ fn prepare_save(settings: &mut Settings, cache: &Path) -> Result<(), AppError> {
     let path = PathBuf::from(media_root);
     // 相对 media_root 会把目录拼两次，合并直接失败；同时所有保留区检查都必须在
     // create_dir_all 之前完成，拒绝请求时不能残留新建的空目录。
-    let portable_root = crate::paths::portable_root();
-    validate_media_root_location(&path, cache, portable_root.as_deref())?;
+    validate_media_root_location(&path, cache)?;
     if !path.exists() {
         std::fs::create_dir_all(&path).map_err(|err| AppError::from_io(err, &path))?;
     }
@@ -795,9 +779,6 @@ fn prepare_save(settings: &mut Settings, cache: &Path) -> Result<(), AppError> {
         .map_err(|err| AppError::from_io(err, &path))?;
     validate_reserved_dir(&path, cache)?;
     validate_media_root(&path)?;
-    if let Some(root) = portable_root.as_deref() {
-        validate_media_location(&path, root)?;
-    }
     if matches!(
         crate::paths::probe_writable(&path),
         crate::paths::WriteProbe::Unavailable
@@ -1718,18 +1699,16 @@ mod tests {
     }
 
     #[test]
-    fn portable_reserved_location_rejection_creates_no_directory() {
+    fn reserved_cache_location_rejection_creates_no_directory() {
         let dir = tempfile::tempdir().unwrap();
-        for name in ["cache", "logs", "webview", "data"] {
-            let media = dir.path().join(name).join("clips");
-            assert!(
-                validate_media_root_location(&media, &dir.path().join("cache"), Some(dir.path()))
-                    .is_err(),
-                "便携保留区 {name} 必须预先拒绝"
-            );
-            assert!(!media.exists(), "被拒绝的保留区路径不能提前建出空目录");
-            assert!(!dir.path().join(name).exists());
-        }
+        let cache = dir.path().join("cache");
+        let media = cache.join("clips");
+        assert!(
+            validate_media_root_location(&media, &cache).is_err(),
+            "与缓存目录重叠的媒体路径必须预先拒绝"
+        );
+        assert!(!media.exists(), "被拒绝的保留区路径不能提前建出空目录");
+        assert!(!cache.exists());
     }
 
     #[test]
@@ -1845,12 +1824,12 @@ mod tests {
             db.get_setting(KEY_FFMPEG_PATH).unwrap().as_deref(),
             Some("missing-tool.exe")
         );
-        for name in ["cache", "logs", "webview", "data"] {
-            assert!(
-                validate_media_location(&dir.path().join(name).join("clips"), dir.path()).is_err()
-            );
-        }
-        assert!(validate_media_location(&dir.path().join("Recording"), dir.path()).is_ok());
+        assert!(
+            validate_media_root_location(&dir.path().join("cache").join("clips"), &dir.path().join("cache")).is_err()
+        );
+        assert!(
+            validate_media_root_location(&dir.path().join("Recording"), &dir.path().join("cache")).is_ok()
+        );
     }
 
     #[cfg(unix)]

@@ -348,7 +348,7 @@ pub fn has_existing_install(dir: &Path) -> bool {
 pub use crate::install_receipt::MARKER;
 
 pub fn install_hash(dir: &Path) -> Option<String> {
-    crate::install_receipt::read(dir).map(|(hash, _)| hash)
+    crate::install_receipt::read(dir)
 }
 
 pub fn same_location(a: &Path, b: &Path) -> bool {
@@ -378,7 +378,7 @@ impl From<&str> for TargetDirError {
 }
 
 /// 只在空目录、可验证的产品安装或留有归属凭据的目录安装。
-/// 已登记的有效安装须原位升级，绿色版与其他程序混放时拒绝覆盖。
+/// 已登记的有效安装须原位升级，主程序与其他文件混放时拒绝覆盖。
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn check_target_dir_policy(
     install_dir: &Path,
@@ -408,7 +408,7 @@ pub fn check_target_dir_policy(
             return Err("所选目录含有其他卸载程序".into());
         }
     }
-    // A portable executable in Downloads does not make the entire folder an installation.
+    // A bare executable placed in a shared folder (such as Downloads) does not make it an install dir.
     if dir_exists && install_hash(install_dir).is_none() && has_existing_install(install_dir) {
         for entry in std::fs::read_dir(install_dir).map_err(|e| e.to_string())? {
             let name = entry
@@ -416,17 +416,8 @@ pub fn check_target_dir_policy(
                 .file_name()
                 .to_string_lossy()
                 .to_ascii_lowercase();
-            if !matches!(
-                name.as_str(),
-                "omnirec.exe"
-                    | "uninstall.exe"
-                    | "cache"
-                    | "webview"
-                    | "logs"
-                    | "data"
-                    | "recording"
-            ) {
-                return Err("绿色版与其他文件混放，请先将程序和数据移入专用目录".into());
+            if !matches!(name.as_str(), "omnirec.exe" | "uninstall.exe") {
+                return Err("检测到 OmniRec 主程序与其他文件混放，请选择专用安装目录".into());
             }
         }
     }
@@ -447,7 +438,7 @@ pub fn check_target_dir_policy(
 }
 
 /// 通过文件夹选择框选中父目录（如 `D:\` 或 `D:\Apps`）时自动补齐 `\omnirec` 子目录。
-/// 已命名为 `omnirec` 的目录、既有安装目录以及保留数据目录保持原样。
+/// 已命名为 `omnirec` 的目录、既有安装目录以及持有有效安装回执的目录保持原样。
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn normalize_browsed_dir(chosen: &Path) -> PathBuf {
     if has_existing_install(chosen) || is_reusable_preserved_dir(chosen) {
@@ -462,10 +453,10 @@ pub fn normalize_browsed_dir(chosen: &Path) -> PathBuf {
     chosen.join("omnirec")
 }
 
-/// 复用安装回执或旧产品数据库确认的残留目录。
+/// 复用安装回执确认的既有安装目录。
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn is_reusable_preserved_dir(dir: &Path) -> bool {
-    install_hash(dir).is_some() || crate::cleanup::product_db(&dir.join("data")).is_some()
+    install_hash(dir).is_some()
 }
 
 #[cfg(test)]
@@ -668,11 +659,10 @@ mod tests {
     fn target_dir_policy_allows_moved_or_registry_lost_omnirec_but_blocks_foreign_dirs() {
         let root = tempfile::tempdir().unwrap();
 
-        // 1. Registry-lost or portable OmniRec directory is allowed to upgrade/repair in place.
+        // 1. Registry-lost OmniRec installation directory with receipt is allowed to upgrade/repair in place.
         let lost_reg = root.path().join("omnirec-moved");
-        std::fs::create_dir_all(lost_reg.join("data")).unwrap();
+        std::fs::create_dir_all(&lost_reg).unwrap();
         std::fs::write(lost_reg.join("omnirec.exe"), b"old-exe").unwrap();
-        std::fs::write(lost_reg.join("data").join("omnirec.db"), b"db").unwrap();
         assert!(check_target_dir_policy(&lost_reg, None).is_err());
         let (_, hash) = crate::payload::sha256_file(&lost_reg.join("omnirec.exe")).unwrap();
         std::fs::write(lost_reg.join(MARKER), hash).unwrap();

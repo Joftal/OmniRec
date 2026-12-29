@@ -59,32 +59,36 @@ try {
 
     $emptyDir = Join-Path $work "空 目录"
     Invoke-Installer $Setup @("--silent", "--dir", $emptyDir, "--no-shortcut")
-    New-Item -ItemType Directory -Force -Path (Join-Path $emptyDir "cache"), (Join-Path $emptyDir "webview"), (Join-Path $emptyDir "logs") | Out-Null
-
     $emptyUninst = Join-Path $emptyDir "uninstall.exe"
     # Verify running uninstall.exe directly without --uninstall defaults to uninstall mode.
     Invoke-Installer $emptyUninst @("--silent")
     $deadline = [DateTime]::UtcNow.AddSeconds(30)
     while ((Test-Path -LiteralPath $emptyDir) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 200 }
     if ((Test-Path -LiteralPath $emptyDir) -or (Test-Path $registry) -or (Test-Path $shortcut)) {
-        throw "Empty install directory (with ephemeral cache/webview/logs) was not removed after uninstall"
+        throw "Empty install directory was not removed after uninstall"
     }
 
-    # Verify default uninstall preserves data/ + Recording/, reinstall reuses that directory, and --purge-data clears data/ while keeping Recording/.
+    # Verify default uninstall preserves system %APPDATA% profile + WebView2 + Videos\omnirec,
+    # while --purge-data removes owned system profile + WebView2 and still keeps recordings.
+    $env:APPDATA = $originalAppData
+    $roamingDir = Join-Path $originalAppData "com.omnirec.desktop"
+    $localDir = Join-Path $env:LOCALAPPDATA "com.omnirec.desktop"
+    $mediaDir = Join-Path $env:USERPROFILE "Videos\omnirec"
     $reuseDir = Join-Path $work "复用 目录"
     Invoke-Installer $Setup @("--silent", "--dir", $reuseDir, "--no-shortcut")
-    New-Item -ItemType Directory -Force -Path (Join-Path $reuseDir "data"), (Join-Path $reuseDir "Recording"), (Join-Path $reuseDir "cache") | Out-Null
     $appProcess = Start-Process -FilePath (Join-Path $reuseDir "omnirec.exe") -PassThru
     try {
         $deadline = [DateTime]::UtcNow.AddSeconds(45)
-        while (-not (Test-Path (Join-Path $reuseDir "cache\thumbs")) -and [DateTime]::UtcNow -lt $deadline) {
+        while (-not (Test-Path (Join-Path $localDir "thumbs")) -and [DateTime]::UtcNow -lt $deadline) {
             if ($appProcess.HasExited) { throw "Installed app exited before opening its profile" }
             Start-Sleep -Milliseconds 250
         }
-        if (-not (Test-Path (Join-Path $reuseDir "data\secret.bin"))) { throw "Missing real profile" }
+        if (-not (Test-Path (Join-Path $roamingDir "omnirec.db"))) { throw "Missing system profile omnirec.db" }
+        if (-not (Test-Path (Join-Path $roamingDir "secret.bin"))) { throw "Missing system profile secret.bin" }
+        if (Test-Path (Join-Path $reuseDir "data")) { throw "Install dir must not create local data directory" }
     } finally {
         if (-not $appProcess.HasExited) { Stop-Process -Id $appProcess.Id -Force -ErrorAction SilentlyContinue; $appProcess.WaitForExit() }
-        # WebView2 子进程可能比主进程晚退出；等待释放 webview 目录句柄，避免卸载误报残留。
+        # WebView2 子进程可能比主进程晚退出；等待释放目录句柄，避免卸载误报残留。
         $webviewWait = [DateTime]::UtcNow.AddSeconds(15)
         $running = @()
         while ([DateTime]::UtcNow -lt $webviewWait) {
@@ -97,45 +101,46 @@ try {
             Start-Sleep -Seconds 1
         }
     }
-    Set-Content -LiteralPath (Join-Path $reuseDir "Recording\clip.mp4") -Value "vid" -NoNewline
+    New-Item -ItemType Directory -Force -Path $mediaDir | Out-Null
+    $sampleClip = Join-Path $mediaDir "upgrade-smoke-clip.mp4"
+    Set-Content -LiteralPath $sampleClip -Value "vid" -NoNewline
     $reuseUninst = Join-Path $reuseDir "uninstall.exe"
     Invoke-Installer $reuseUninst @("--uninstall", "--silent")
     $deadline = [DateTime]::UtcNow.AddSeconds(30)
-    while ((Test-Path -LiteralPath $reuseUninst) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 200 }
-    if ((Test-Path -LiteralPath (Join-Path $reuseDir "cache")) -or -not (Test-Path -LiteralPath (Join-Path $reuseDir "data\omnirec.db")) -or -not (Test-Path -LiteralPath (Join-Path $reuseDir "Recording\clip.mp4"))) {
-        throw "Default uninstall did not clean cache/ while preserving data/ and Recording/"
+    while ((Test-Path -LiteralPath $reuseDir) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 200 }
+    if ((Test-Path -LiteralPath $reuseDir) -or (Test-Path -LiteralPath (Join-Path $localDir "logs")) -or
+        -not (Test-Path -LiteralPath (Join-Path $roamingDir "omnirec.db")) -or
+        -not (Test-Path -LiteralPath $sampleClip)) {
+        throw "Default uninstall did not clean install dir/logs while preserving system profile and recordings"
     }
     Invoke-Installer $Setup @("--silent", "--dir", $reuseDir, "--no-shortcut")
     Invoke-Installer $reuseUninst @("--uninstall", "--silent", "--purge-data")
     $deadline = [DateTime]::UtcNow.AddSeconds(30)
-    while ((Test-Path -LiteralPath $reuseUninst) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 200 }
-    if ((Test-Path -LiteralPath (Join-Path $reuseDir "data")) -or -not (Test-Path -LiteralPath (Join-Path $reuseDir "Recording\clip.mp4"))) {
-        throw "--purge-data uninstall did not remove data/ while keeping Recording/"
+    while ((Test-Path -LiteralPath $reuseDir) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 200 }
+    if ((Test-Path -LiteralPath $reuseDir) -or (Test-Path -LiteralPath (Join-Path $roamingDir "omnirec.db")) -or
+        (Test-Path -LiteralPath (Join-Path $localDir "EBWebView")) -or
+        -not (Test-Path -LiteralPath $sampleClip)) {
+        throw "--purge-data uninstall did not remove owned system profile/WebView2 while keeping recordings"
     }
+    Remove-Item -LiteralPath $sampleClip -Force -ErrorAction SilentlyContinue
 
-    # Verify registry-lost / moved OmniRec directory can be upgraded/repaired in place without losing data/ or Recording/.
-    $movedDir = Join-Path $work "迁移 目录"
-    New-Item -ItemType Directory -Force -Path (Join-Path $movedDir "data"), (Join-Path $movedDir "Recording") | Out-Null
-    $portable = Join-Path $work "green seed"
-    Invoke-Installer $Setup @("--silent","--dir",$portable,"--no-shortcut")
-    Copy-Item -LiteralPath (Join-Path $portable "omnirec.exe") -Destination (Join-Path $movedDir "omnirec.exe")
-    Invoke-Installer $Setup @("--uninstall","--silent","--dir",$portable)
-    Set-Content -LiteralPath (Join-Path $movedDir "data\omnirec.db") -Value "moved-db" -NoNewline
-    Set-Content -LiteralPath (Join-Path $movedDir "Recording\clip.mp4") -Value "moved-vid" -NoNewline
-    Invoke-Installer $Setup @("--silent", "--dir", $movedDir, "--no-shortcut")
-    if ((Get-ItemProperty $registry).InstallLocation -ne $movedDir -or
-        (Get-Content -LiteralPath (Join-Path $movedDir "data\omnirec.db") -Raw) -ne "moved-db" -or
-        (Get-Content -LiteralPath (Join-Path $movedDir "Recording\clip.mp4") -Raw) -ne "moved-vid") {
-        throw "Registry-lost in-place repair did not preserve data/Recording or re-register InstallLocation"
+    # Verify registry-lost OmniRec directory (with receipt) can be repaired in place and re-registered cleanly.
+    $env:APPDATA = Join-Path $work "Roaming"
+    $repairDir = Join-Path $work "修复 目录"
+    Invoke-Installer $Setup @("--silent", "--dir", $repairDir, "--no-shortcut")
+    Remove-Item -LiteralPath $registry -Recurse -Force
+    Invoke-Installer $Setup @("--silent", "--dir", $repairDir, "--no-shortcut")
+    if ((Get-ItemProperty $registry).InstallLocation -ne $repairDir) {
+        throw "Registry-lost in-place repair did not re-register InstallLocation"
     }
-    $movedUninst = Join-Path $movedDir "uninstall.exe"
-    Invoke-Installer $movedUninst @("--silent", "--purge-data")
+    $repairUninst = Join-Path $repairDir "uninstall.exe"
+    Invoke-Installer $repairUninst @("--silent")
     $deadline = [DateTime]::UtcNow.AddSeconds(30)
-    while ((Test-Path -LiteralPath $movedUninst) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 200 }
-    if ((Test-Path $registry) -or -not (Test-Path -LiteralPath (Join-Path $movedDir "Recording\clip.mp4"))) {
+    while ((Test-Path -LiteralPath $repairDir) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 200 }
+    if ((Test-Path $registry) -or (Test-Path -LiteralPath $repairDir)) {
         throw "Cleanup after registry-lost repair test failed"
     }
-    Write-Host "upgrade smoke ok (ownership, rollback, quoted path, retry, preserve data/recording, reinstall, purge-data, moved-dir repair and empty-dir cleanup)"
+    Write-Host "upgrade smoke ok (ownership, rollback, quoted path, retry, standard system dirs, reinstall, purge-data, registry-lost repair and empty-dir cleanup)"
 } finally {
     $env:APPDATA = $originalAppData
 }
