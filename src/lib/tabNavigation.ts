@@ -41,7 +41,7 @@ export type TabNavigationOptions<
 };
 
 export type TabNavigator<Tab extends string, Undo extends SettingsUndoLike> = {
-  requestTab: (next: Tab) => Promise<void>;
+  requestTab: (next: Tab, onCommit?: () => void) => Promise<void>;
   openTaskRoomFiles: (roomId: string) => Promise<void>;
   leaveGuard: SettingsLeaveGuard<Undo>;
   /** 顶栏等外部入口写偏好后，移除尚未发布的离页撤销中对应字段（可按写入顺序判断是否更晚）。 */
@@ -233,8 +233,12 @@ export function createTabNavigator<
     return true;
   };
 
-  const requestTab = async (next: Tab): Promise<void> => {
+  const requestTab = async (next: Tab, onCommit?: () => void): Promise<void> => {
     if (!alive()) return;
+    const commit = () => {
+      onCommit?.();
+      options.setTab(next);
+    };
     const currentTab = options.getTab();
     if (next === currentTab) {
       // 主动点击当前 tab（含返回监控根列表/收起录制文件子页）同样取消在途异步跳转，
@@ -245,6 +249,7 @@ export function createTabNavigator<
         if (pendingLeave) dropPendingSilently(pendingLeave.outcome);
       }
       if (next === "monitor" && options.getRoomFiles()) options.setRoomFiles(null);
+      onCommit?.();
       return;
     }
     const leavingSettings = currentTab === "settings";
@@ -265,7 +270,7 @@ export function createTabNavigator<
             return;
           }
           if (!publishLeaveUndo(outcome)) return;
-          options.setTab(next);
+          commit();
           return;
         }
         if (
@@ -275,7 +280,7 @@ export function createTabNavigator<
         ) {
           return;
         }
-        options.setTab(next);
+        commit();
         return;
       } finally {
         if (activeLeaveSeq === seq) activeLeaveSeq = null;
@@ -283,7 +288,7 @@ export function createTabNavigator<
     }
     activeLeaveSeq = null;
     if (next === "settings") options.clearSettingsUndo();
-    options.setTab(next);
+    commit();
   };
 
   const openTaskRoomFiles = async (roomId: string): Promise<void> => {

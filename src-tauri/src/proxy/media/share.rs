@@ -194,6 +194,7 @@ impl SourceIdentity {
 /// 任何影响画质、编码、鉴权范围、业务语义或未知的参数全部保留参与严格匹配。
 fn is_ephemeral_query_param(platform: &str, key: &str) -> bool {
     match platform {
+        "soop" => key == "aid",
         // 见 platform/huya.rs build_stream_url
         "huya" => matches!(key, "wsSecret" | "wsTime" | "seqid" | "u" | "sdk_sid"),
         // dy_did 仍在 headers 中严格比对，此处只剔除动态签名与令牌参数
@@ -227,6 +228,8 @@ pub(crate) struct ShareKey {
     pub(crate) bitrate_kbps: Option<u32>,
     pub(crate) source: SourceIdentity,
     pub(crate) credential_generation: u64,
+    // 相同地址的公开流和受限流也不能交换缓存，授权轮换只在同一场内共享。
+    soop_scope: Option<(String, Option<u64>)>,
     pub(crate) egress: EgressKey,
     /// 清洗后的上游请求头（规范排序；Debug 只输出头名，不输出值以防泄露 dy_did）。
     pub(crate) headers: Vec<(String, String)>,
@@ -288,6 +291,21 @@ impl ShareKey {
         if platform.is_empty() || room_key.is_empty() {
             return None;
         }
+        let soop_scope = if platform == "soop" {
+            let no = candidate.attrs.get("broadNo")?.trim();
+            if no.is_empty() {
+                return None;
+            }
+            let identity = candidate
+                .attrs
+                .get("soopIdentity")
+                .map(|id| id.parse::<u64>())
+                .transpose()
+                .ok()?;
+            Some((no.to_owned(), identity))
+        } else {
+            None
+        };
         let format = ShareFormat::from_stream(candidate.format)?;
         let raw_actual_qn = candidate
             .attrs
@@ -332,6 +350,7 @@ impl ShareKey {
             bitrate_kbps: candidate.bitrate_kbps,
             source,
             credential_generation: ctx.credential_generation,
+            soop_scope,
             egress: EgressKey::from_route(route),
             headers,
         })
@@ -4431,6 +4450,7 @@ mod tests {
             bitrate_kbps: Some(4000),
             source: SourceIdentity::from_url("huya", url).unwrap(),
             credential_generation: 0,
+            soop_scope: None,
             egress: EgressKey::from_route(&route),
             headers: Vec::new(),
         };

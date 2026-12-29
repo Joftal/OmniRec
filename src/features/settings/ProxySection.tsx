@@ -60,6 +60,7 @@ const PLATFORM_HINT_KEYS: Record<string, string> = {
   bilibili: "proxy.platforms.platformHints.bilibili",
   douyu: "proxy.platforms.platformHints.douyu",
   huya: "proxy.platforms.platformHints.huya",
+  soop: "proxy.platforms.platformHints.soop",
   douyin: "proxy.platforms.platformHints.douyin",
 };
 

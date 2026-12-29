@@ -15,6 +15,7 @@ use std::process::Stdio;
 use crate::ffmpeg;
 
 mod splice;
+pub(crate) mod ts_clock;
 pub(crate) use splice::{whole_part_playable, Prepared};
 
 /// 单片时长：1080p 约 250 MB，崩溃最多丢 5 分钟。
@@ -149,7 +150,22 @@ pub async fn merge_range(
     start: u32,
     end: Option<u32>,
 ) -> Result<u64, String> {
-    merge_parts(&collect_parts_range(final_path, start, end), output).await
+    merge_range_with_clock(final_path, output, start, end, false).await
+}
+
+pub(crate) async fn merge_range_with_clock(
+    final_path: &Path,
+    output: &Path,
+    start: u32,
+    end: Option<u32>,
+    continuous: bool,
+) -> Result<u64, String> {
+    merge_parts_with_clock(
+        &collect_parts_range(final_path, start, end),
+        output,
+        continuous,
+    )
+    .await
 }
 
 // FLV 的时钟只有毫秒精度：TS 内相差一两个 tick 的音频包写出时可能变成
@@ -161,6 +177,14 @@ pub(super) fn flv_audio_timestamps() -> String {
 }
 
 pub(crate) async fn merge_parts(parts: &[PathBuf], output: &Path) -> Result<u64, String> {
+    merge_parts_with_clock(parts, output, false).await
+}
+
+async fn merge_parts_with_clock(
+    parts: &[PathBuf],
+    output: &Path,
+    continuous: bool,
+) -> Result<u64, String> {
     if parts.is_empty() {
         return Err("没有分片".into());
     }
@@ -193,12 +217,27 @@ pub(crate) async fn merge_parts(parts: &[PathBuf], output: &Path) -> Result<u64,
         .map_err(|err| format!("创建合成临时目录失败：{err}"))?;
     let list = scratch.path().join("inputs.txt");
     let mut body = String::new();
-    for part in parts {
+    let durations = if continuous && parts.len() > 1 {
+        let inputs = parts.to_vec();
+        tokio::task::spawn_blocking(move || ts_clock::durations(&inputs))
+            .await
+            .map_err(|e| e.to_string())?
+    } else {
+        Vec::new()
+    };
+    for (index, part) in parts.iter().enumerate() {
         // concat 清单按清单所在目录解析相对路径；媒体目录若曾是相对路径，
         // 会把目录拼两次。这里统一写绝对路径，再转义单引号。
         let absolute = std::path::absolute(part).unwrap_or_else(|_| part.clone());
         let text = absolute.display().to_string().replace('\u{27}', "'\\''");
         body.push_str(&format!("file '{text}'\n"));
+        if let Some(Some(us)) = durations.get(index) {
+            body.push_str(&format!(
+                "duration {}.{:06}\n",
+                us / 1_000_000,
+                us % 1_000_000
+            ));
+        }
     }
     tokio::fs::write(&list, body)
         .await
@@ -365,6 +404,7 @@ pub(crate) async fn recover_interrupted_range(
     output: &Path,
     start: u32,
     end: Option<u32>,
+    continuous: bool,
 ) -> Result<(PathBuf, u64), String> {
     let mut parts = collect_parts_range(base, start, end);
     if parts.is_empty() {
@@ -428,8 +468,9 @@ pub(crate) async fn recover_interrupted_range(
         }
     }
 
-    let result = match merge_parts(&parts, output).await {
+    let result = match merge_parts_with_clock(&parts, output, continuous).await {
         Ok(bytes) => Ok((output.to_path_buf(), bytes)),
+        Err(err) if continuous => Err(err),
         Err(err) => {
             tracing::warn!(%err, path = %output.display(), "恢复分片合成失败，改用字节拼接");
             fallback_concat_parts(&parts, output).await
@@ -876,6 +917,122 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    // 使用真实 segment、concat 解复用器和复用器，检查每个包而非只比较总时长。
+    #[tokio::test]
+    #[ignore = "需要本机 ffmpeg、ffprobe 和 libx264"]
+    async fn soop_continuous_ts_keeps_every_video_and_audio_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("test.ts");
+        let status = tokio::process::Command::new(ffmpeg::binary())
+            .args([
+                "-v",
+                "error",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x90:rate=30",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=sample_rate=48000",
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-t",
+                "10",
+                "-c:v",
+                "libx264",
+                "-g",
+                "60",
+                "-bf",
+                "0",
+                "-sc_threshold",
+                "0",
+                "-c:a",
+                "aac",
+                "-f",
+                "segment",
+                "-segment_time",
+                "4",
+                "-segment_format",
+                "mpegts",
+                "-segment_format_options",
+                "flush_packets=1:pes_payload_size=0",
+                "-reset_timestamps",
+                "0",
+            ])
+            .arg(parts_pattern(&target))
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(collect_parts(&target).len(), 3);
+        assert!(ts_clock::review(&target).unwrap().is_empty());
+        merge_range_with_clock(&target, &target, 0, None, true)
+            .await
+            .unwrap();
+        let packets = tokio::process::Command::new(ffmpeg::probe_binary().unwrap())
+            .args([
+                "-v",
+                "error",
+                "-show_packets",
+                "-show_entries",
+                "packet=codec_type,pts",
+                "-of",
+                "json",
+            ])
+            .arg(&target)
+            .output()
+            .await
+            .unwrap();
+        assert!(packets.status.success());
+        let body: serde_json::Value = serde_json::from_slice(&packets.stdout).unwrap();
+        for (kind, step) in [("video", 3000), ("audio", 1920)] {
+            let times: Vec<_> = body["packets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|p| p["codec_type"] == kind)
+                .map(|p| p["pts"].as_i64().unwrap())
+                .collect();
+            if kind == "video" {
+                assert_eq!(times.len(), 300);
+            } else {
+                assert!(times.len() >= 468);
+            }
+            for pair in times.windows(2) {
+                assert_eq!(pair[1] - pair[0], step, "{kind} {pair:?}");
+            }
+        }
+        // Simulate a hard stop in the last segment. Keep the damaged input
+        // byte-for-byte, and require the earlier healthy tracks to decode.
+        let damaged = collect_parts(&target).pop().unwrap();
+        std::fs::write(&damaged, [0xde, 0xad, 0xbe, 0xef]).unwrap();
+        assert!(ts_clock::review(&target)
+            .unwrap()
+            .iter()
+            .any(|s| s.contains("part0002")));
+        let output = dir.path().join("recovered.ts");
+        let (file, bytes) = recover_interrupted_range(&target, &output, 0, None, true)
+            .await
+            .unwrap();
+        assert!(bytes > 0 && file == output);
+        assert_eq!(
+            std::fs::read(recovery_copy_path(&damaged)).unwrap(),
+            [0xde, 0xad, 0xbe, 0xef]
+        );
+        assert!(tokio::process::Command::new(ffmpeg::binary())
+            .args(["-nostdin", "-v", "error", "-xerror", "-i"])
+            .arg(&file)
+            .args(["-map", "0:v", "-map", "0:a", "-f", "null", "-"])
+            .status()
+            .await
+            .unwrap()
+            .success());
+    }
+
     /// 真跑 ffmpeg：两片 ts 合成 mp4 且能被再次探测。
     #[tokio::test]
     #[ignore = "需要本机 ffmpeg"]
@@ -1012,7 +1169,7 @@ mod tests {
             }
         }
         let truncated = truncated.expect("fixture must end in a damaged packet");
-        let (recovered, bytes) = recover_interrupted_range(&target, &target, 0, None)
+        let (recovered, bytes) = recover_interrupted_range(&target, &target, 0, None, false)
             .await
             .unwrap();
         assert_eq!(recovered, target);
@@ -1050,7 +1207,7 @@ mod tests {
             .await
             .unwrap()
             .is_some());
-        let (recovered, _) = recover_interrupted_range(&target, &target, 0, None)
+        let (recovered, _) = recover_interrupted_range(&target, &target, 0, None, false)
             .await
             .unwrap();
         assert_eq!(
@@ -1065,9 +1222,11 @@ mod tests {
         let missing = root.path().join("broken.mp4");
         let raw = part_name(&missing, 0);
         std::fs::write(&raw, b"not media").unwrap();
-        assert!(recover_interrupted_range(&missing, &missing, 0, None)
-            .await
-            .is_err());
+        assert!(
+            recover_interrupted_range(&missing, &missing, 0, None, false)
+                .await
+                .is_err()
+        );
         assert_eq!(std::fs::read(raw).unwrap(), b"not media");
         assert!(!missing.exists());
     }
@@ -1183,7 +1342,7 @@ mod tests {
         assert!(status.success(), "生成健康 part0000 失败");
         std::fs::write(&p1, b"").unwrap();
 
-        let (out1, bytes1) = recover_interrupted_range(&base_empty, &base_empty, 0, None)
+        let (out1, bytes1) = recover_interrupted_range(&base_empty, &base_empty, 0, None, false)
             .await
             .expect("0 字节尾片不应阻断健康前序分片恢复");
         assert!(out1.is_file() && bytes1 > 0);
@@ -1197,7 +1356,7 @@ mod tests {
         std::fs::copy(&p0, &b0).unwrap();
         std::fs::write(&b1, vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x11, 0x22, 0x33]).unwrap();
 
-        let (out2, bytes2) = recover_interrupted_range(&base_bad, &base_bad, 0, None)
+        let (out2, bytes2) = recover_interrupted_range(&base_bad, &base_bad, 0, None, false)
             .await
             .expect("缺头损坏尾片不应阻断健康前序分片恢复");
         assert!(out2.is_file() && bytes2 > 0);

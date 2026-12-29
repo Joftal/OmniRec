@@ -433,6 +433,8 @@ pub(crate) async fn media_chat_protected(
 ) -> Result<bool, AppError> {
     let _command = state.admit_media_command().await?;
     let db = &state.db;
+    crate::danmaku::require_session(db, &old_id)?;
+    crate::danmaku::require_session(db, &new_id)?;
     let _old = db.use_media(&old_id)?;
     let _new = db.use_media(&new_id)?;
     let (Some(old), Some(new)) = (db.get_session(&old_id)?, db.get_session(&new_id)?) else {

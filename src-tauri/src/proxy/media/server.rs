@@ -208,6 +208,18 @@ async fn handle_request(State(weak): State<WeakCore>, req: Request) -> AxumRespo
     if core.is_shutdown() {
         return plain(StatusCode::SERVICE_UNAVAILABLE, "closed");
     }
+    if !core.policy.identity_current() {
+        return local_failure(&core, "soop_login", 403, "SOOP 观看权限需要重新确认");
+    }
+    let response = handle_authorized_request(core.clone(), req).await;
+    // 请求可能等过上游、预取或共享缓存。交付前再次核对，含完整缓存响应。
+    if !core.policy.identity_current() {
+        return local_failure(&core, "soop_login", 403, "SOOP 观看权限需要重新确认");
+    }
+    response
+}
+
+async fn handle_authorized_request(core: Arc<Core>, req: Request) -> AxumResponse {
     let method = req.method().clone();
     let is_head = method == AxumMethod::HEAD;
     let is_options = method == AxumMethod::OPTIONS;
@@ -567,6 +579,10 @@ impl StreamState {
 fn stream_body(state: StreamState) -> Body {
     let body_stream = stream::unfold(state, |mut st| async move {
         loop {
+            if !st.core.policy.identity_current() {
+                st.finish_diag("cancel", None);
+                return None;
+            }
             if let Some(first) = st.first.take() {
                 if !first.is_empty() {
                     st.core
@@ -591,6 +607,10 @@ fn stream_body(state: StreamState) -> Body {
                 }
                 chunk = st.response.chunk() => chunk,
             };
+            if !st.core.policy.identity_current() {
+                st.finish_diag("cancel", None);
+                return None;
+            }
             match chunk {
                 Ok(Some(bytes)) => {
                     if bytes.is_empty() {
@@ -748,9 +768,7 @@ async fn serve_prefetched(
 }
 
 async fn serve_cached_playlist(core: &Core, blob: &super::share::CachedHlsBlob) -> AxumResponse {
-    let rewritten = match rewrite_manifest(&blob.body, &blob.final_url, &mut |url, kind| {
-        core.register_resource(url, kind)
-    }) {
+    let rewritten = match controlled_manifest(core, &blob.body, &blob.final_url) {
         Ok(text) => text,
         Err(err) => return manifest_failure(core, err),
     };
@@ -832,7 +850,11 @@ fn serve_cached_segment(
     };
     core.bytes_delivered
         .fetch_add(slice.len() as u64, std::sync::atomic::Ordering::Relaxed);
-    let mut out = AxumResponse::new(Body::from(slice.to_vec()));
+    let mut data = slice.to_vec();
+    if core.media_route.platform == "soop" && !core.allow_browser_cors && slice.len() == total {
+        super::soop_ts::mark_boundary(&mut data);
+    }
+    let mut out = AxumResponse::new(Body::from(data));
     *out.status_mut() = status;
     let h = out.headers_mut();
     if let Some(ct) = content_type {
@@ -950,13 +972,9 @@ async fn serve_upstream(
                             content_type: Some("application/vnd.apple.mpegurl".to_string()),
                             cached_at: Instant::now(),
                         };
-                        if rewrite_manifest(&blob.body, &blob.final_url, &mut |url, kind| {
-                            core.register_resource(url, kind)
-                        })
-                        .is_err()
-                        {
+                        if let Err(err) = controlled_manifest(core, &blob.body, &blob.final_url) {
                             guard.complete(None);
-                            return manifest_failure(core, ManifestError::MalformedUriAttribute);
+                            return manifest_failure(core, err);
                         }
                         guard.complete(Some(blob.clone()));
                         drop(permits);
@@ -1152,9 +1170,7 @@ async fn serve_upstream(
             Ok(body) => body,
             Err(failure) => return failure_response(failure),
         };
-        let rewritten = match rewrite_manifest(&body, &final_url, &mut |url, kind| {
-            core.register_resource(url, kind)
-        }) {
+        let rewritten = match controlled_manifest(core, &body, &final_url) {
             Ok(text) => text,
             Err(err) => return manifest_failure(core, err),
         };
@@ -1221,6 +1237,22 @@ async fn serve_upstream(
             "媒体资源返回了未改写的 HLS 清单",
         );
     }
+    let mut prefix = prefix;
+    if core.media_route.platform == "soop"
+        && !core.allow_browser_cors
+        && !root_raw
+        && range.as_deref().is_none_or(|r| r == "bytes=0-")
+        && prefix.first() == Some(&0x47)
+    {
+        while prefix.len() < super::soop_ts::PREFIX {
+            match read_chunk(core, &target, &mut response).await {
+                Ok(Some(chunk)) => prefix.extend_from_slice(&chunk),
+                Ok(None) => break,
+                Err(failure) => return failure_response(failure),
+            }
+        }
+        super::soop_ts::mark_boundary(&mut prefix);
+    }
     let first = if prefix.is_empty() {
         None
     } else {
@@ -1240,13 +1272,32 @@ async fn serve_upstream(
     out
 }
 
+pub(super) fn controlled_manifest(
+    core: &Core,
+    body: &[u8],
+    url: &Url,
+) -> Result<String, ManifestError> {
+    let cleaned = if core.media_route.platform == "soop" {
+        super::soop_manifest::media(body, url)?
+    } else {
+        std::borrow::Cow::Borrowed(body)
+    };
+    rewrite_manifest(&cleaned, url, &mut |u, kind| {
+        core.register_resource(u, kind)
+    })
+}
+
+pub(super) fn manifest_error(core: &Core, err: ManifestError) -> UpstreamFailure {
+    let (code, status) = if err == ManifestError::NotReady {
+        ("stream_not_ready", 503)
+    } else {
+        ("media_incompatible", 403)
+    };
+    core.set_failure(code);
+    UpstreamFailure::new(code, err.message(), status)
+}
 fn manifest_failure(core: &Core, err: ManifestError) -> AxumResponse {
-    core.set_failure("media_incompatible");
-    failure_response(UpstreamFailure::new(
-        "media_incompatible",
-        err.message(),
-        403,
-    ))
+    failure_response(manifest_error(core, err))
 }
 
 /// 跟随重定向执行一次受控上游请求；每个跳点都重新检查策略、会话限制与敏感头范围。
@@ -1439,24 +1490,14 @@ pub(crate) async fn probe_playlist(core: &Arc<Core>, url: &Url) -> Result<(), Up
         let cache_key = cache_url.as_str().to_string();
         match group.begin_fetch(ResourceKind::Playlist, &cache_key) {
             super::share::HlsFetchSlot::Hit(blob) => {
-                rewrite_manifest(&blob.body, &blob.final_url, &mut |u, kind| {
-                    core.register_resource(u, kind)
-                })
-                .map_err(|err| {
-                    core.set_failure("media_incompatible");
-                    UpstreamFailure::new("media_incompatible", err.message(), 403)
-                })?;
+                controlled_manifest(core, &blob.body, &blob.final_url)
+                    .map_err(|err| manifest_error(core, err))?;
                 return Ok(());
             }
             super::share::HlsFetchSlot::Wait(inflight) => {
                 if let Some(blob) = inflight.wait().await {
-                    rewrite_manifest(&blob.body, &blob.final_url, &mut |u, kind| {
-                        core.register_resource(u, kind)
-                    })
-                    .map_err(|err| {
-                        core.set_failure("media_incompatible");
-                        UpstreamFailure::new("media_incompatible", err.message(), 403)
-                    })?;
+                    controlled_manifest(core, &blob.body, &blob.final_url)
+                        .map_err(|err| manifest_error(core, err))?;
                     return Ok(());
                 }
             }
@@ -1490,18 +1531,9 @@ pub(crate) async fn probe_playlist(core: &Arc<Core>, url: &Url) -> Result<(), Up
                         return Err(err);
                     }
                 };
-                if rewrite_manifest(&body, &final_url, &mut |u, kind| {
-                    core.register_resource(u, kind)
-                })
-                .is_err()
-                {
+                if let Err(err) = controlled_manifest(core, &body, &final_url) {
                     guard.complete(None);
-                    core.set_failure("media_incompatible");
-                    return Err(UpstreamFailure::new(
-                        "media_incompatible",
-                        "媒体清单格式无效",
-                        403,
-                    ));
+                    return Err(manifest_error(core, err));
                 }
                 guard.complete(Some(super::share::CachedHlsBlob {
                     body: body.into(),
@@ -1527,13 +1559,7 @@ pub(crate) async fn probe_playlist(core: &Arc<Core>, url: &Url) -> Result<(), Up
         ));
     }
     let body = read_manifest_body(core, &target, &mut response, Vec::new()).await?;
-    rewrite_manifest(&body, &final_url, &mut |url, kind| {
-        core.register_resource(url, kind)
-    })
-    .map_err(|err| {
-        core.set_failure("media_incompatible");
-        UpstreamFailure::new("media_incompatible", err.message(), 403)
-    })?;
+    controlled_manifest(core, &body, &final_url).map_err(|err| manifest_error(core, err))?;
     Ok(())
 }
 
@@ -1580,13 +1606,7 @@ pub(crate) async fn probe_raw(
             ));
         }
         let body = read_manifest_body(core, &target, &mut response, prefix).await?;
-        rewrite_manifest(&body, &final_url, &mut |url, kind| {
-            core.register_resource(url, kind)
-        })
-        .map_err(|err| {
-            core.set_failure("media_incompatible");
-            UpstreamFailure::new("media_incompatible", err.message(), 403)
-        })?;
+        controlled_manifest(core, &body, &final_url).map_err(|err| manifest_error(core, err))?;
         return Ok(RawProbe::Playlist);
     }
     if content_type_is_playlist(&response) {
@@ -1658,13 +1678,7 @@ pub(crate) async fn open_raw_for_share(
             ));
         }
         let body = read_manifest_body(core, &target, &mut response, prefix).await?;
-        rewrite_manifest(&body, &final_url, &mut |url, kind| {
-            core.register_resource(url, kind)
-        })
-        .map_err(|err| {
-            core.set_failure("media_incompatible");
-            UpstreamFailure::new("media_incompatible", err.message(), 403)
-        })?;
+        controlled_manifest(core, &body, &final_url).map_err(|err| manifest_error(core, err))?;
         return Ok(RawOpenResult {
             response,
             final_url,

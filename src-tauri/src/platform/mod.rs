@@ -13,6 +13,8 @@ pub mod http;
 pub mod huya;
 pub mod huya_follow;
 mod record_quality;
+pub mod soop;
+pub mod soop_follow;
 pub(crate) use record_quality::{allowed_quality, compare_quality, line_id};
 
 // 与观看共用平台实现，录制的精确回选及回退规则只在该异步请求里生效。
@@ -178,6 +180,9 @@ pub enum PlatformError {
     /// 它不是平台返回的错误，调用方不该把它计入失败次数。
     #[error("平台请求过快，请 {retry_after} 秒后重试")]
     Throttled { retry_after: u64 },
+    /// SOOP 源站 429，与 broker 缓存的本地冷却分开记账。
+    #[error("SOOP 请求过快，请 {retry_after} 秒后重试")]
+    SoopRateLimited { retry_after: u64 },
     /// 代理路由拒绝/受限；具体原因码由 proxy 管理器给出。
     #[error("代理路由受限：{0}")]
     Proxy(#[from] crate::proxy::Blocked),
@@ -191,10 +196,25 @@ impl PlatformError {
             PlatformError::RoomNotFound(_) => "room_not_found",
             PlatformError::NotLive => "room_not_live",
             PlatformError::StreamNotReady(_) => "stream_not_ready",
+            PlatformError::Upstream { code: -605, .. } => "soop_room_password",
+            PlatformError::Upstream { code: -607, .. } => "soop_room_password_invalid",
+            PlatformError::Upstream { code: -606, .. } => "soop_login",
+            PlatformError::Upstream { code: -611, .. } => "soop_storage",
+            PlatformError::Upstream { code: -612, .. } => "soop_record_denied",
+            PlatformError::Upstream { code: -613, .. } => "soop_watch_denied",
+            PlatformError::Upstream {
+                code: -608 | -610, ..
+            } => "soop_restricted",
+            PlatformError::Upstream { code: -614, .. } => "soop_subscription",
+            PlatformError::Upstream { code: -615, .. } => "soop_age",
+            PlatformError::Upstream { code: -616, .. } => "soop_region",
+            PlatformError::Upstream { code: -618, .. } => "soop_service",
             PlatformError::Upstream { .. } => "platform_upstream",
             PlatformError::Network(_) => "network",
             PlatformError::Parse(_) => "parse",
-            PlatformError::Throttled { .. } => "platform_throttled",
+            PlatformError::Throttled { .. } | PlatformError::SoopRateLimited { .. } => {
+                "platform_throttled"
+            }
             PlatformError::Proxy(blocked) => match blocked.code.as_str() {
                 "proxy_unavailable" => "proxy_unavailable",
                 "proxy_config" => "proxy_config",
@@ -213,7 +233,7 @@ impl PlatformError {
             || matches!(
                 self,
                 Self::Upstream {
-                    code: 401 | 403,
+                    code: 401 | 403 | -616..=-605,
                     ..
                 }
             )
@@ -224,10 +244,11 @@ impl PlatformError {
         matches!(self, PlatformError::Proxy(_))
     }
 
-    /// broker 冷却剩余秒数；只有本地合成的冷却错误才有值。
+    /// 本地冷却剩余秒数或 SOOP 上游限流要求的等待秒数。
     pub fn retry_after(&self) -> Option<u64> {
         match self {
-            PlatformError::Throttled { retry_after } => Some(*retry_after),
+            PlatformError::Throttled { retry_after }
+            | PlatformError::SoopRateLimited { retry_after } => Some(*retry_after),
             _ => None,
         }
     }
@@ -242,7 +263,7 @@ impl PlatformError {
             PlatformError::Upstream { code, .. } => {
                 matches!(*code, -352 | -412 | -429 | 412 | 429)
             }
-            PlatformError::Throttled { .. } => true,
+            PlatformError::Throttled { .. } | PlatformError::SoopRateLimited { .. } => true,
             _ => false,
         }
     }
@@ -254,7 +275,7 @@ impl PlatformError {
     /// 普通网络故障不该让整个平台停 30 秒。
     pub fn is_rate_limited(&self) -> bool {
         match self {
-            PlatformError::Throttled { .. } => true,
+            PlatformError::Throttled { .. } | PlatformError::SoopRateLimited { .. } => true,
             PlatformError::Upstream { code, .. } => {
                 matches!(*code, -352 | -412 | -429 | 412 | 429)
             }
@@ -334,8 +355,13 @@ fn registry() -> &'static Vec<Arc<dyn PlatformAdapter>> {
             Arc::new(douyu::DouyuAdapter::new()) as Arc<dyn PlatformAdapter>,
             Arc::new(huya::HuyaAdapter::new()),
             Arc::new(douyin::DouyinAdapter::new()),
+            Arc::new(soop::Soop),
         ]
     })
+}
+
+pub(crate) fn is_registered(platform: &str) -> bool {
+    registry().iter().any(|adapter| adapter.id() == platform)
 }
 
 /// 当前注册的平台 ID（顺序与 registry 一致），供配置校验/前端选项使用。

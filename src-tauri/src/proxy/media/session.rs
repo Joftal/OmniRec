@@ -561,7 +561,9 @@ pub(crate) struct Session {
 
 impl Session {
     pub(crate) fn current(&self) -> bool {
-        self.core.failure_code().is_none() && self.core.backend.current(&self.original_route)
+        self.core.policy.identity_current()
+            && self.core.failure_code().is_none()
+            && self.core.backend.current(&self.original_route)
     }
 }
 

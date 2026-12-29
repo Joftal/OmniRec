@@ -79,8 +79,8 @@ export function mergeDouyinFollow(
 /**
  * 是否允许点击导入。
  *
- * 常规情况必须等列表全部读完（ready）；抖音首屏在播流到达后即可开始勾选导入，
- * 不必等后台把 70 多页离线关注全部翻完。导入进行中一律禁止重复触发。
+ * 抖音首屏在播流到达后即可导入。SOOP 返回不完整但有效的预览批次时也允许导入，
+ * 请求失败或正在重试时不能提交上一次的名单。导入进行中一律禁止重复触发。
  */
 export function canTriggerFollowImport(params: {
   phase: string;
@@ -90,5 +90,6 @@ export function canTriggerFollowImport(params: {
 }): boolean {
   if (params.importing) return false;
   if (params.phase === "ready") return true;
+  if (params.source === "soop") return params.phase === "partial" && params.userCount > 0;
   return params.source === "douyin" && params.phase === "follows" && params.userCount > 0;
 }

@@ -972,6 +972,23 @@ mod tests {
     }
 
     #[test]
+    fn soop_missing_record_tier_uses_lower_first_or_nearest_higher() {
+        let list = [quality(720, "720p"), quality(360, "360p")];
+        let groups = [group(
+            "SOOP",
+            0,
+            vec![
+                candidate("720", 720, Codec::H264, StreamFormat::Hls, 7500),
+                candidate("360", 360, Codec::H264, StreamFormat::Hls, 650),
+            ],
+        )];
+        for (target, actual) in [(1080, "720"), (540, "360"), (180, "360"), (360, "360")] {
+            let picked = choose("soop", &groups, &list, None, prefs(target), None).unwrap();
+            assert_eq!(picked.0.name, actual);
+        }
+    }
+
+    #[test]
     fn q01_quality_beats_manual_line_and_follows_platform_order() {
         let platform = "douyin";
         let qs = qualities(platform);

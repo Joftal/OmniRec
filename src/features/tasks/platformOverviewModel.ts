@@ -58,6 +58,7 @@ export type PlatformRoomUnknownReason =
   | "unknown";
 export type PlatformRoomRoute = "batch" | "single" | "fallback" | "snapshot" | "unknown";
 export type RoomStateView = {
+  soopMonitor?: IpcRoomState["soopMonitor"];
   roomId: string;
   liveState: PlatformRoomLiveState;
   reason: PlatformRoomUnknownReason | null;
@@ -258,6 +259,7 @@ export function normalizeRoomStates(health: RoomHealthInput): RoomStateView[] | 
           ? (routeRaw as PlatformRoomRoute)
           : "unknown";
       states.push({
+        ...(!staleMonitorEnabled && item.soopMonitor?.roomId === roomId ? { soopMonitor: item.soopMonitor } : {}),
         roomId,
         liveState,
         reason,
@@ -913,6 +915,8 @@ export function checkDisplay(
 }
 
 export type RoomStateItem = {
+  soopAccess?: RoomView["soopAccess"];
+  soopMonitor?: IpcRoomState["soopMonitor"];
   id: string;
   label: string;
   title: string;
@@ -980,7 +984,7 @@ export function roomStateItems(
     roomId: string,
     state: Pick<
       RoomStateItem,
-      "liveState" | "reason" | "route" | "recording" | "checking" | "backoff" | "fromStates"
+      "liveState" | "reason" | "route" | "recording" | "checking" | "backoff" | "fromStates" | "soopMonitor"
     >,
   ): RoomStateItem => {
     const view = viewByRoom.get(roomId);
@@ -993,6 +997,7 @@ export function roomStateItems(
       title: room?.title?.trim() || "",
       roomKey: room?.roomKey?.trim() || "",
       known: Boolean(room),
+      ...(view?.soopAccess ? { soopAccess: view.soopAccess } : {}),
       ...state,
     };
   };
@@ -1001,6 +1006,7 @@ export function roomStateItems(
     const items: RoomStateItem[] = states.map((state) => {
       seen.add(state.roomId);
       return describe(state.roomId, {
+        ...(state.soopMonitor ? { soopMonitor: state.soopMonitor } : {}),
         liveState: state.liveState,
         reason: state.reason,
         route: state.route,

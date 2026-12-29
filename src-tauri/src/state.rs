@@ -294,6 +294,10 @@ impl AppState {
             crate::douyin_auth::maintenance_loop(db_for_douyin, app_for_douyin).await;
         });
 
+        crate::platform::soop::access::init(app);
+        crate::soop_auth::init(app, &db, &paths.data_dir);
+        tauri::async_runtime::spawn(crate::soop_auth::maintenance(db.clone(), app.clone()));
+
         // 虎牙：单条保活循环统一负责 6 小时 checkLogin 复验与 20 分钟 cookieExchange 续期，
         // 失败按 6h/24h 退避，新登录/保存时立即唤醒。
         let db_for_huya = db.clone();
@@ -402,6 +406,7 @@ impl AppState {
             media_root.clone(),
             Some(danmaku.clone()),
         ));
+        recorder.restore_soop_manual_stops()?;
         // Older versions allowed a recording library inside the cache. Never run
         // cache cleanup against that library, even after its configured root changed.
         let isolated_cache = if db.cache_overlaps_media(&cache_root, &media_root)? {

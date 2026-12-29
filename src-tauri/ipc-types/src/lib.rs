@@ -54,6 +54,10 @@ pub struct IpcError {
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../../src/lib/bindings/")]
 pub struct RoomRecord {
+    /// SOOP 开播时间的来源、原始精度。无依据的旧数据不推断秒数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub soop_start_source: Option<String>,
     pub id: String,
     pub platform: String,
     pub room_key: String,
@@ -264,13 +268,20 @@ pub struct RecordingUsage {
 }
 
 /// 监控排期快照：详情抽屉显示下次检查、退避与失败计数。
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../../src/lib/bindings/")]
 pub struct MonitorStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub soop_base_secs: Option<i64>,
     pub room_id: String,
     #[ts(type = "number")]
     pub next_check_in_secs: i64,
+    /// SOOP 最近一次有效采样确定的正常排期。重试、退避和在途等待不续期。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub planned_interval_secs: Option<i64>,
     pub inflight: bool,
     pub backoff: bool,
     #[ts(type = "number")]
@@ -287,6 +298,10 @@ pub struct MonitorStatus {
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../../src/lib/bindings/")]
 pub struct RoomView {
+    /// SOOP 最近的观看与录制权限证据，按当前身份和直播编号隔离。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub soop_access: Option<[String; 2]>,
     pub room: RoomRecord,
     pub recording: Option<RecordingInfo>,
     /// 无活动快照时的过渡阶段（starting / finalizing）。仅供展示，不代表正在采集。
@@ -361,6 +376,25 @@ pub struct HuyaFollowingPage {
     pub page: u32,
     pub page_size: u32,
     pub page_count: u32,
+    pub items: Vec<LiveStatus>,
+}
+
+/// SOOP 的关注快照。账号令牌、媒体授权地址和房间密码不参与序列化。
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../src/lib/bindings/")]
+pub struct SoopFollowingPage {
+    pub invalid_identities: u32,
+    pub groups: std::collections::BTreeMap<String, String>,
+    pub start_sources: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub resumable: bool,
+    pub batch: String,
+    pub total: u32,
+    pub complete: bool,
+    pub groups_known: bool,
+    pub memberships: std::collections::BTreeMap<String, Vec<String>>,
+    pub unknown: Vec<String>,
     pub items: Vec<LiveStatus>,
 }
 
@@ -714,6 +748,10 @@ pub struct ViewSlotInfo {
     /// 媒体源发布时分配的唯一标识，未发布或已清除时为空。首帧反馈须匹配此标识。
     #[serde(default)]
     pub source_generation: Option<String>,
+    /// 随当前源发布的画质与线路摘要。SOOP 观看不另行发起媒体授权。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source_options: Option<StreamOptions>,
     /// 当前媒体源的完整档名，发布源时即可提供。播放器须在确认该源首帧后才显示为当前播放。
     #[serde(default)]
     pub actual_label: Option<String>,
@@ -1759,6 +1797,9 @@ pub struct TaskView {
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../../src/lib/bindings/")]
 pub struct PlatformRoomState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub soop_monitor: Option<MonitorStatus>,
     pub room_id: String,
     /// live | offline | unknown
     pub live_state: String,
@@ -1779,7 +1820,7 @@ fn default_unknown_route() -> String {
     "unknown".to_string()
 }
 
-/// 四平台运行态势：登录态、房间/直播/录制数、批量关注与监控退避。
+/// 平台运行态势：登录态、房间/直播/录制数、批量关注与监控退避。
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../../src/lib/bindings/")]

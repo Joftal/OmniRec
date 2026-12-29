@@ -1382,7 +1382,8 @@ test("代理展示辅助：平台规范化、IPv6 主机端口、倒计时与按
     groupProxyEntries,
   } = mod;
 
-  assert.deepEqual([...PROXY_PLATFORMS], ["bilibili", "douyu", "huya", "douyin"]);
+  assert.deepEqual([...PROXY_PLATFORMS], ["bilibili", "douyu", "huya", "douyin", "soop"]);
+  assert.deepEqual(normalizeProxyPlatforms(["soop", "huya", "soop"]), ["huya", "soop"]);
   assert.deepEqual(normalizeProxyPlatforms(["huya", "bilibili", "huya"]), ["bilibili", "huya"]);
   assert.deepEqual(toggleProxyPlatform(["douyu"], "bilibili", true), ["bilibili", "douyu"]);
   assert.deepEqual(toggleProxyPlatform(["bilibili", "douyu"], "bilibili", false), ["douyu"]);

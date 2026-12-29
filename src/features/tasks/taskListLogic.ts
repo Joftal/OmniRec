@@ -825,7 +825,7 @@ export function incidentDetailParts(
   if (incident.code === "login_expired") {
     const supportsQr = platformSupportsQr(context?.platform ?? incident.platform);
     const summary = translate("tasks.incidentLoginExpiredDetail");
-    const actionHint =
+    const actionHint = (context?.platform ?? incident.platform) === "soop" ? translate("soop.loginError") :
       context?.accountAllowed === false
         ? translate(
             supportsQr

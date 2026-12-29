@@ -371,6 +371,24 @@ test("repeated notification clicks while saving dedupe the save and apply only t
   assert.equal(harness.state.undo?.count, 1);
 });
 
+test("SOOP room notice commits its selection only after the current navigation is accepted", async () => {
+  const save = deferred();
+  const h = makeHarness({ tab: "settings", dirty: true, saveImpl: () => save.promise });
+  const selected = [];
+  const pending = h.navigator.requestTab("monitor", () => selected.push("stale"));
+  await settle();
+  const current = h.navigator.requestTab("monitor", () => selected.push("current"));
+  assert.deepEqual(selected, []);
+  save.resolve(saved(1));
+  await Promise.all([pending, current]);
+  assert.deepEqual(selected, ["current"]);
+  await h.navigator.requestTab("monitor", () => selected.push("next"));
+  assert.deepEqual(selected, ["current", "next"]);
+  const failed = makeHarness({ tab: "settings", dirty: true, saveImpl: () => null });
+  await failed.navigator.requestTab("monitor", () => selected.push("blocked"));
+  assert.deepEqual(selected, ["current", "next"]);
+});
+
 test("repeated tab clicks during saving keep the latest target and save once", async () => {
   const save = deferred();
   const harness = makeHarness({

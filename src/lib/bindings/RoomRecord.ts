@@ -6,7 +6,11 @@
  * 平台侧的展示信息会被轮询刷新；auto_record / record_qn / view_qn 是本地设置，
  * 轮询不会覆盖它们。
  */
-export type RoomRecord = { id: string, platform: string, roomKey: string, canonicalUrl: string, title: string, hostName: string, avatarUrl: string | null, coverUrl: string | null, areaName: string | null, isLive: boolean, startedAt: number | null, online: number | null,
+export type RoomRecord = {
+/**
+ * SOOP 开播时间的来源、原始精度。无依据的旧数据不推断秒数。
+ */
+soopStartSource?: string, id: string, platform: string, roomKey: string, canonicalUrl: string, title: string, hostName: string, avatarUrl: string | null, coverUrl: string | null, areaName: string | null, isLive: boolean, startedAt: number | null, online: number | null,
 /**
  * 开播后是否自动录制
  */

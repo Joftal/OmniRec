@@ -342,6 +342,7 @@ impl Recorder {
             None
         };
         RoomView {
+            soop_access: crate::platform::soop::access::status(&room),
             recording_transition,
             room,
             recording,

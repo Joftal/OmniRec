@@ -1,6 +1,7 @@
 import type { CSSProperties } from "react";
 import bilibiliIcon from "../../assets/platforms/bilibili.png";
 import douyuIcon from "../../assets/platforms/douyu.png";
+import soopIcon from "../../assets/platforms/soop.png";
 import huyaIcon from "../../assets/platforms/huya.png";
 import douyinIcon from "../../assets/platforms/douyin.png";
 import { cx } from "./Controls";
@@ -36,6 +37,12 @@ export const PLATFORM_VISUALS: Record<string, PlatformVisual> = {
     brandDark: "#F5B841",
     keywords: "huya hy 虎牙",
     iconSrc: huyaIcon,
+  },
+  soop: {
+    brand: "#007AC5",
+    brandDark: "#4CC5FF",
+    keywords: "soop 숲",
+    iconSrc: soopIcon,
   },
   douyin: {
     brand: "#1F2329",

@@ -10,7 +10,7 @@ import {
   localizeUnavailableQualityHint,
   type PlatformTextRuntime,
 } from "../../lib/platformText.ts";
-import type { LineInfo, QualityInfo, ViewSlotInfo } from "../../lib/ipc";
+import type { LineInfo, QualityInfo, StreamOptions, ViewSlotInfo } from "../../lib/ipc";
 
 export const HIGHEST_QUALITY_QN = 40_000;
 
@@ -57,6 +57,17 @@ function platformRuntime(runtime: WatchTextRuntime): PlatformTextRuntime {
 /** 同一房间/请求档位的能力清单键；用于丢弃 A→B→A 切换中的旧请求回包。 */
 export function streamOptionsKey(roomId: string, requestedQn: number): string {
   return `${roomId}\u0000${requestedQn}`;
+}
+
+/** 仅返回 undefined 时允许独立查询。房间尚未加载时也不能抢先触发媒体授权。 */
+export function publishedWatchOptions(
+  platform: string | undefined,
+  slot: Pick<ViewSlotInfo, "status" | "url" | "sourceGeneration" | "sourceOptions">,
+): StreamOptions | null | undefined {
+  if (!platform) return null;
+  if (platform !== "soop") return undefined;
+  if (slot.status !== "playing" || !slot.url || !slot.sourceGeneration?.trim()) return null;
+  return slot.sourceOptions ?? null;
 }
 
 /** 一次性递增请求序号：只有最新请求可以提交结果，切换/卸载时显式取消。 */

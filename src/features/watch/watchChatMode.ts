@@ -1,6 +1,23 @@
 import type { LayoutVariant, SplitNode } from "./split.ts";
 import { buildTree, portraitTree } from "./split.ts";
 
+// 换位和替换期间，后端可能短暂保留已不在画面内的房间。
+export function supportsSlotChat(platform: string | undefined): boolean {
+  return Boolean(platform && platform !== "soop");
+}
+
+export function visibleChatRooms(
+  order: readonly (string | null)[],
+  watched: ReadonlySet<string>,
+  platformFor: (id: string) => string | undefined,
+): Set<string> {
+  const rooms = new Set<string>();
+  for (const id of order) {
+    if (id && watched.has(id) && supportsSlotChat(platformFor(id))) rooms.add(id);
+  }
+  return rooms;
+}
+
 export type SingleDanmakuListMode = "inside" | "right";
 
 export type SingleListState = {

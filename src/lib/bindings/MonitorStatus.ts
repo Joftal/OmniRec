@@ -3,4 +3,8 @@
 /**
  * 监控排期快照：详情抽屉显示下次检查、退避与失败计数。
  */
-export type MonitorStatus = { roomId: string, nextCheckInSecs: number, inflight: boolean, backoff: boolean, throttleStreak: number, errorCount: number, lastCheckedAt: number | null, lastOutcome: string | null, };
+export type MonitorStatus = { soopBaseSecs?: number, roomId: string, nextCheckInSecs: number,
+/**
+ * SOOP 最近一次有效采样确定的正常排期。重试、退避和在途等待不续期。
+ */
+plannedIntervalSecs?: number, inflight: boolean, backoff: boolean, throttleStreak: number, errorCount: number, lastCheckedAt: number | null, lastOutcome: string | null, };

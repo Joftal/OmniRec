@@ -101,6 +101,15 @@ END;
 
 /// 后续里程碑追加的表：与初始 SCHEMA 分开，避免每次都要改那一行超长字符串。
 const EXTRA_SCHEMA: &str = "
+-- Durable intent before touching the profile's OS credential store.
+CREATE TABLE IF NOT EXISTS soop_vault_intent (
+    reference TEXT PRIMARY KEY NOT NULL,
+    profile TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS soop_manual_stop (
+    room_id TEXT PRIMARY KEY REFERENCES room(id) ON DELETE CASCADE,
+    broadcast TEXT NOT NULL CHECK (broadcast <> '')
+);
 CREATE TABLE IF NOT EXISTS post_output_receipt (
     session_id TEXT PRIMARY KEY REFERENCES record_session(id) ON DELETE CASCADE,
     receipt TEXT NOT NULL
@@ -793,14 +802,17 @@ impl Db {
 
     fn write_room(conn: &Connection, room: &RoomRecord, info: &RoomInfo) -> Result<(), AppError> {
         let now = now_ts();
-        let existing_host: Option<String> = conn
+        let existing: Option<(String, String)> = conn
             .query_row(
-                "SELECT host_name FROM room WHERE platform = ?1 AND room_key = ?2",
+                "SELECT id,host_name FROM room WHERE platform = ?1 AND room_key = ?2",
                 params![room.platform, room.room_key],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(db_err)?;
+        let (started_at, source) =
+            soop_start(conn, existing.as_ref().map_or(&room.id, |(id, _)| id), info)?;
+        let existing_host = existing.map(|(_, name)| name);
         // 平台在主播资料失败时会给出「主播 UID」占位名：只给没有历史昵称的新房用。
         let has_history = existing_host
             .as_deref()
@@ -824,8 +836,8 @@ impl Db {
                     id, platform, room_key, platform_uid, canonical_url, title, host_name,
                     avatar_url, cover_url, area_name, is_live, started_at, online, auto_record,
                     monitor_paused, record_qn, view_qn, last_checked_at, created_at, updated_at,
-                    batch_follow, internal_room_id, online_written_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+                    batch_follow, internal_room_id, online_written_at, soop_start_source
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
                 ON CONFLICT (platform, room_key) DO UPDATE SET
                     platform_uid = COALESCE(excluded.platform_uid, platform_uid),
                     -- 关注来源是粘性的：手动重新添加同一直播间也不该丢掉批量资格。
@@ -839,6 +851,7 @@ impl Db {
                     area_name = COALESCE(excluded.area_name, area_name),
                     is_live = excluded.is_live,
                     started_at = excluded.started_at,
+                    soop_start_source = excluded.soop_start_source,
                     online = COALESCE(excluded.online, online),
                     online_written_at = CASE WHEN excluded.online IS NOT NULL
                         THEN excluded.online_written_at ELSE online_written_at END,
@@ -865,18 +878,23 @@ impl Db {
                     info.cover_url,
                     info.area_name,
                     info.is_live as i64,
-                    info.started_at,
+                    started_at,
                     info.online.map(|value| value as i64),
                     room.auto_record as i64,
                     room.monitor_paused as i64,
                     room.record_qn,
                     room.view_qn,
-                    now,
+                    if room.platform == "soop" && info.extra["pending"] == true {
+                        None
+                    } else {
+                        Some(now)
+                    },
                     room.created_at,
                     now,
                     room.batch_follow as i64,
                     internal_room_id_of(info).or_else(|| room.internal_room_id.clone()),
                     info.online.map(|_| now),
+                    source,
                 ],
             )
             .map_err(db_err)?;
@@ -950,8 +968,39 @@ impl Db {
         now: i64,
         mark_douyin_batch: bool,
     ) -> Result<(), AppError> {
-        let conn = self.lock();
-        let previous_snapshot = read_room_snapshot_fields(&conn, id).map_err(db_err)?;
+        let guard = self.lock();
+        let rotation = crate::platform::soop::rotation_from(info);
+        let transaction = rotation
+            .map(|_| guard.unchecked_transaction().map_err(db_err))
+            .transpose()?;
+        let conn: &Connection = match &transaction {
+            Some(tx) => tx,
+            None => &guard,
+        };
+        let previous_snapshot = read_room_snapshot_fields(conn, id).map_err(db_err)?;
+        if let Some(old) = rotation {
+            let new = internal_room_id_of(info);
+            let applicable: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM room WHERE id=?1
+                AND platform='soop' AND is_live=1 AND internal_room_id=?2 AND removed_at IS NULL)",
+                    params![id, old],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if applicable {
+                conn.execute(
+                    "UPDATE soop_manual_stop SET broadcast=?3 WHERE room_id=?1 AND broadcast=?2",
+                    params![id, old, new],
+                )
+                .map_err(db_err)?;
+                conn.execute(
+                    "UPDATE app_setting SET value=?3 WHERE key='soop.notice.'||?1 AND value=?2",
+                    params![id, old, new],
+                )
+                .map_err(db_err)?;
+            }
+        }
         let existing_host: Option<String> = previous_snapshot
             .as_ref()
             .map(|snapshot| snapshot.host_name.clone());
@@ -975,6 +1024,7 @@ impl Db {
             .filter(|uid| !uid.is_empty())
             .map(str::to_owned)
             .or_else(|| platform_uid_of(info));
+        let (started_at, source) = soop_start(conn, id, info)?;
         let changed = conn
             .execute(
                 "UPDATE room SET
@@ -984,9 +1034,12 @@ impl Db {
                 cover_url = COALESCE(?5, cover_url),
                 area_name = COALESCE(?6, area_name),
                 -- 在播缺开播时间时保留本场已有证据；下播清空，不能带给下一场。
-                started_at = CASE WHEN ?7 = 1
+                started_at = CASE
+                    WHEN platform='soop' THEN ?8
+                    WHEN ?7 = 1
                     THEN COALESCE(?8, CASE WHEN is_live = 1 THEN started_at ELSE NULL END)
                     ELSE NULL END,
+                soop_start_source = ?14,
                 is_live = ?7,
                 online = COALESCE(?9, online),
                 online_written_at = CASE WHEN ?9 IS NOT NULL THEN ?10 ELSE online_written_at END,
@@ -1003,17 +1056,21 @@ impl Db {
                     info.cover_url,
                     info.area_name,
                     info.is_live as i64,
-                    info.started_at,
+                    started_at,
                     info.online.map(|value| value as i64),
                     now,
                     platform_uid,
                     internal_room_id_of(info),
                     mark_douyin_batch as i64,
+                    source,
                 ],
             )
             .map_err(db_err)?;
+        if let Some(tx) = transaction {
+            tx.commit().map_err(db_err)?;
+        }
         if changed > 0 {
-            let current_snapshot = read_room_snapshot_fields(&conn, id).map_err(db_err)?;
+            let current_snapshot = read_room_snapshot_fields(&guard, id).map_err(db_err)?;
             if previous_snapshot != current_snapshot {
                 crate::monitor::note_room_snapshot_changed_for(id);
             }
@@ -1560,6 +1617,8 @@ impl Db {
             let mut conn = self.lock();
             let tx = conn.transaction().map_err(db_err)?;
             let removed = Self::delete_douyin_follow_for_room_in(&tx, id)?;
+            tx.execute("DELETE FROM soop_manual_stop WHERE room_id=?1", [id])
+                .map_err(db_err)?;
             let changed = tx
                 .execute(
                     "UPDATE room SET removed_at = ?2, monitor_paused = 1, updated_at = ?2
@@ -1627,6 +1686,16 @@ impl Db {
         session: &RecordSession,
         auto_ass: bool,
     ) -> Result<(), AppError> {
+        self.create_recording_segment(session, auto_ass, None)
+    }
+
+    /// 新段和同场归属一起提交。旧会话消失或片号登记失败时不得留下孤立的在录任务。
+    pub(crate) fn create_recording_segment(
+        &self,
+        session: &RecordSession,
+        auto_ass: bool,
+        previous: Option<&str>,
+    ) -> Result<(), AppError> {
         let (video_width, video_height) =
             valid_dim_pair(session.video_width.zip(session.video_height));
         let output_mixed = session.output_mixed_dimensions.map(|v| v as i64);
@@ -1676,6 +1745,30 @@ impl Db {
             ],
         )
         .map_err(db_err)?;
+        if let Some(old) = previous {
+            let group: String = conn
+                .query_row(
+                    "SELECT COALESCE(group_id,id) FROM record_session
+                 WHERE id=?1 AND room_id=?2 AND id<>?3 AND status='recording'",
+                    params![old, session.room_id, session.id],
+                    |row| row.get(0),
+                )
+                .map_err(db_err)?;
+            conn.execute(
+                "UPDATE record_session SET group_id=?2 WHERE id=?1 AND group_id IS NULL",
+                params![old, group],
+            )
+            .map_err(db_err)?;
+            // 与历史同场不兼容换段共用交接标记，供尾片绑定与中断恢复互证。
+            conn.execute(
+                "UPDATE record_session SET group_id=?2, split_reason='quality_upgrade',
+                 clip_index=(SELECT COALESCE(MAX(clip_index),0)+1 FROM record_session
+                            WHERE (group_id=?2 OR id=?2) AND status<>'absorbed')
+                 WHERE id=?1",
+                params![session.id, group],
+            )
+            .map_err(db_err)?;
+        }
         sync_media_files_on(
             &conn,
             &session.id,
@@ -2530,6 +2623,62 @@ impl Db {
         Ok(())
     }
 
+    /// 手停按直播编号持久化。一次离线观测不清除编号，确认下播后由录制器解除。
+    pub(crate) fn save_soop_manual_stop(&self, id: &str) -> Result<(), AppError> {
+        self.lock()
+            .execute(
+                "INSERT INTO soop_manual_stop(room_id, broadcast)
+                 SELECT id, internal_room_id FROM room
+                 WHERE id=?1 AND platform='soop' AND removed_at IS NULL AND internal_room_id<>''
+                 ON CONFLICT(room_id) DO UPDATE SET broadcast=excluded.broadcast",
+                [id],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub(crate) fn clear_soop_manual_stop(&self, id: &str) -> Result<(), AppError> {
+        self.lock()
+            .execute("DELETE FROM soop_manual_stop WHERE room_id=?1", [id])
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub(crate) fn soop_manual_stops(&self) -> Result<Vec<String>, AppError> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT r.id FROM soop_manual_stop s JOIN room r ON r.id=s.room_id
+                 WHERE r.platform='soop' AND r.removed_at IS NULL AND r.internal_room_id=s.broadcast",
+            )
+            .map_err(db_err)?;
+        let rows = stmt.query_map([], |row| row.get(0)).map_err(db_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+    }
+
+    /// Atomically deduplicate automatic access notifications, including across restarts.
+    /// A delayed failure must never replace a newer broadcast's marker.
+    pub(crate) fn claim_soop_access_notice(
+        &self,
+        room_id: &str,
+        broadcast: &str,
+    ) -> Result<bool, AppError> {
+        let changed = self
+            .lock()
+            .execute(
+                "INSERT INTO app_setting(key, value, updated_at)
+             SELECT 'soop.notice.' || id, internal_room_id, ?3 FROM room
+             WHERE platform='soop' AND id=?1 AND internal_room_id=?2 AND internal_room_id<>''
+               AND removed_at IS NULL AND is_live=1 AND monitor_paused=0 AND auto_record=1
+               AND COALESCE(notify_error, 1)=1
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+             WHERE app_setting.value <> excluded.value",
+                params![room_id, broadcast, now_ts()],
+            )
+            .map_err(db_err)?;
+        Ok(changed == 1)
+    }
+
     // ---- 设置（v1 单一作用域，key 用点分命名，例如 record.default_qn） ----
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>, AppError> {
@@ -3240,6 +3389,7 @@ impl Db {
     }
 
     /// 计算某个录制分组的下一个递增片段号（避免 v2 画质升档叠加分段时撞号）。
+    #[cfg(test)]
     pub fn next_group_clip_index(&self, group_id: &str) -> Result<i64, AppError> {
         self.lock()
             .query_row(
@@ -4242,10 +4392,11 @@ impl Db {
             // phase:* 是 Run 的阶段事件（缩略图、收尾等），按设计只挂在
             // run_id 上、不写 task_history；不能当成孤儿事件删掉，否则每次
             // 收尾都会把刚写入的时间线清空。真正孤儿的 phase 事件由下面的
-            // 时间窗口兜底。收尾提示按录制会话保留，已删会话的过期提示同样回收。
+            // 时间窗口兜底。录制和收尾提示按会话保留，已删会话的过期提示同样回收。
             "DELETE FROM task_event
                   WHERE task_id NOT IN (SELECT id FROM task_history)
                     AND task_id NOT LIKE 'phase:%'
+                    AND task_id NOT LIKE 'record:notice:%'
                     AND task_id NOT LIKE 'finalize:notice:%'",
             [],
         )?;
@@ -4254,7 +4405,8 @@ impl Db {
             // 刻意保留的 500 条历史任务），必须保留其时间线；只清理真正孤立的旧事件。
             "DELETE FROM task_event
                   WHERE at < ?1
-                    AND NOT (task_id LIKE 'finalize:notice:%' AND EXISTS (
+                    AND NOT ((task_id LIKE 'finalize:notice:%' OR task_id LIKE 'record:notice:%')
+                        AND run_id LIKE 'session:%' AND EXISTS (
                         SELECT 1 FROM record_session s
                          WHERE s.id = substr(task_event.run_id, 9)
                     ))
@@ -5034,6 +5186,12 @@ pub struct CredentialRow {
     pub updated_at: i64,
 }
 
+pub(crate) struct SoopVaultSnapshot {
+    pub pending: Vec<String>,
+    pub login: Option<String>,
+    pub rooms: Vec<String>,
+}
+
 impl Db {
     pub fn credentials(&self) -> Result<Vec<CredentialRow>, AppError> {
         let conn = self.lock();
@@ -5162,9 +5320,90 @@ impl Db {
         Ok(changed > 0)
     }
 
+    pub(crate) fn soop_vault_track(&self, reference: &str, profile: &str) -> Result<(), AppError> {
+        self.lock()
+            .execute(
+                "INSERT INTO soop_vault_intent(reference,profile) VALUES (?1,?2)
+            ON CONFLICT(reference) DO NOTHING",
+                params![reference, profile],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+    pub(crate) fn soop_vault_done(&self, reference: &str, profile: &str) -> Result<(), AppError> {
+        self.lock()
+            .execute(
+                "DELETE FROM soop_vault_intent WHERE reference=?1 AND profile=?2",
+                params![reference, profile],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+    // Only SOOP's own sealed cell is needed. Never treat decryption failure as "no account".
+    pub(crate) fn soop_vault_snapshot(&self, profile: &str) -> Result<SoopVaultSnapshot, AppError> {
+        let conn = self.lock();
+        let pending = conn
+            .prepare("SELECT reference FROM soop_vault_intent WHERE profile=?1")
+            .map_err(db_err)?
+            .query_map([profile], |r| r.get(0))
+            .map_err(db_err)?
+            .collect::<Result<Vec<String>, _>>()
+            .map_err(db_err)?;
+        if pending.is_empty() {
+            return Ok(SoopVaultSnapshot {
+                pending,
+                login: None,
+                rooms: Vec::new(),
+            });
+        }
+        let sealed = conn
+            .query_row(
+                "SELECT cookie FROM credential WHERE platform='soop'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        let login = sealed
+            .map(|s| {
+                self.secret
+                    .open(&s)
+                    .ok_or_else(|| AppError::Internal("SOOP 凭据无法核对".into()))
+            })
+            .transpose()?;
+        let rooms = conn
+            .prepare("SELECT value FROM app_setting WHERE key GLOB 'soop.room.*' AND value<>''")
+            .map_err(db_err)?
+            .query_map([], |r| r.get(0))
+            .map_err(db_err)?
+            .collect::<Result<Vec<String>, _>>()
+            .map_err(db_err)?;
+        Ok(SoopVaultSnapshot {
+            pending,
+            login,
+            rooms,
+        })
+    }
+
+    // Make a change of identity and the suspension of remembered room grants atomic.
+    // Already rejected passwords stay locked. Never rewrite another platform's settings.
+    fn suspend_soop_rooms(conn: &Connection, next_uid: &str) -> Result<(), AppError> {
+        conn.execute(
+            "UPDATE app_setting SET value = '?' || value, updated_at = ?1
+             WHERE key GLOB 'soop.room.*' AND length(value) = 36
+             AND COALESCE((SELECT uid FROM credential WHERE platform = 'soop'), '') <> ?2",
+            params![now_ts(), next_uid],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
     pub fn delete_credential(&self, platform: &str) -> Result<(), AppError> {
         let mut conn = self.lock();
         let tx = conn.transaction().map_err(db_err)?;
+        if platform == "soop" {
+            Self::suspend_soop_rooms(&tx, "")?;
+        }
         tx.execute(
             "DELETE FROM credential WHERE platform = ?1",
             params![platform],
@@ -5246,6 +5485,9 @@ impl Db {
     ) -> Result<(), AppError> {
         let mut conn = self.lock();
         let tx = conn.transaction().map_err(db_err)?;
+        if row.platform == "soop" {
+            Self::suspend_soop_rooms(&tx, &row.uid)?;
+        }
         self.write_credential(&tx, row)?;
         if let Some(secret) = secret {
             self.write_secret(&tx, secret)?;
@@ -5540,6 +5782,10 @@ fn migrate_in(conn: &Connection) -> Result<(), AppError> {
         .map_err(db_err)?
         .filter_map(Result::ok)
         .collect();
+    if !room_columns.iter().any(|name| name == "soop_start_source") {
+        conn.execute_batch("ALTER TABLE room ADD COLUMN soop_start_source TEXT;")
+            .map_err(db_err)?;
+    }
     if !room_columns.iter().any(|name| name == "record_line") {
         conn.execute("ALTER TABLE room ADD COLUMN record_line TEXT", [])
             .map_err(db_err)?;
@@ -6073,6 +6319,43 @@ impl Aggregate<Vec<QualitySpecIdentity>, i64> for QualitySpecsMixedAgg {
     }
 }
 
+fn soop_start(
+    conn: &Connection,
+    id: &str,
+    info: &RoomInfo,
+) -> Result<(Option<i64>, Option<String>), AppError> {
+    if !info.is_live || !info.extra["soopId"].is_string() {
+        return Ok((info.started_at, None));
+    }
+    let incoming = info.extra["soopStartSource"]
+        .as_str()
+        .filter(|_| info.started_at.is_some());
+    let old = conn
+        .query_row(
+            "SELECT started_at,soop_start_source FROM room WHERE id=?1 AND platform='soop'
+         AND is_live=1 AND (internal_room_id=?2 OR internal_room_id=?3)",
+            params![
+                id,
+                internal_room_id_of(info),
+                crate::platform::soop::rotation_from(info)
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, Option<i64>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(db_err)?;
+    if let Some((start, source)) = old {
+        if !crate::platform::soop::prefer_start(start, source.as_deref(), info.started_at, incoming)
+        {
+            return Ok((start, source));
+        }
+    }
+    Ok((info.started_at, incoming.map(str::to_owned)))
+}
 fn room_select_sql() -> &'static str {
     "SELECT
     room.id, room.platform, room.room_key, room.canonical_url, room.title, room.host_name,
@@ -6105,7 +6388,7 @@ fn room_select_sql() -> &'static str {
                  FROM record_session ls
                 WHERE ls.id = room.last_session_id
            )
-    ) END
+    ) END, room.soop_start_source
   FROM room"
 }
 
@@ -6207,8 +6490,7 @@ pub(crate) fn media_kind_from_reason(reason: Option<&str>) -> MediaKind {
     }
 }
 
-/// 平台内部房间号：抖音 follow/feed 只认 19 位 room_id，不认页面上的 web_rid。
-/// 其它平台的 extra.roomId 与 room_key 等价，存下来也不会被批量逻辑使用。
+/// SOOP 用直播编号识别场次，抖音 follow/feed 用 19 位 room_id 区分页面上的 web_rid。
 pub(crate) fn internal_room_id_of(info: &RoomInfo) -> Option<String> {
     let value = info.extra.get("roomId")?;
     let text = match value {
@@ -6221,6 +6503,14 @@ pub(crate) fn internal_room_id_of(info: &RoomInfo) -> Option<String> {
 
 /// 从平台 extra 里取账号 UID；只有 B 站会填，其它平台为 None。
 pub(crate) fn platform_uid_of(info: &RoomInfo) -> Option<String> {
+    if let Some(id) = info
+        .extra
+        .get("soopId")
+        .and_then(|v| v.as_str())
+        .filter(|id| crate::platform::soop::valid_id(id))
+    {
+        return Some(id.to_owned());
+    }
     let value = info.extra.get("uid")?;
     if let Some(uid) = value.as_i64() {
         return (uid > 0).then(|| uid.to_string());
@@ -6276,6 +6566,7 @@ fn map_room(row: &Row<'_>) -> rusqlite::Result<RoomRecord> {
     let (last_session_video_width, last_session_video_height, last_session_specs_mixed) =
         parse_room_spec_summary(row.get(39)?);
     Ok(RoomRecord {
+        soop_start_source: row.get(40)?,
         id: row.get(0)?,
         platform: row.get(1)?,
         room_key: row.get(2)?,
@@ -7956,6 +8247,131 @@ mod tests {
     }
 
     #[test]
+    fn soop_source_and_precision_survive_restart_and_midnight() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("qa.db");
+        let db = Db::open(&path).unwrap();
+        seed_media(&db);
+        db.exec_batch_for_test("UPDATE room SET platform='soop',internal_room_id='123',is_live=1,started_at=NULL WHERE id='rm-a'").unwrap();
+        let sample = |raw: &str, station: bool, no: u32| {
+            let value = serde_json::json!(raw);
+            let mut info = crate::platform::soop::info(
+                "test",
+                "Test",
+                &serde_json::json!({"broad_no":no}),
+                crate::platform::soop::kst(&value),
+            )
+            .unwrap();
+            info.extra["soopStartSource"] =
+                serde_json::json!(crate::platform::soop::start_source(&value, station));
+            info
+        };
+        let minute = sample("2026-01-01 23:59", false, 123);
+        let second = sample("2026-01-01T14:59:17Z", true, 123);
+        assert_eq!(minute.started_at.map(|v| v + 17), second.started_at);
+        db.update_room_info("rm-a", &minute).unwrap();
+        assert_eq!(
+            db.get_room("rm-a")
+                .unwrap()
+                .unwrap()
+                .soop_start_source
+                .as_deref(),
+            Some("favorite_minute")
+        );
+        db.update_room_info("rm-a", &second).unwrap();
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        let mut readded = db.get_room("rm-a").unwrap().unwrap();
+        readded.id = "other-attempt".into();
+        db.insert_room(&readded, &minute).unwrap();
+        for next in [minute, sample("2026-01-02 00:00:00", true, 123)] {
+            db.update_room_info("rm-a", &next).unwrap();
+            let room = db.get_room("rm-a").unwrap().unwrap();
+            assert_eq!(room.started_at, second.started_at);
+            assert_eq!(room.soop_start_source.as_deref(), Some("station_second"));
+        }
+        db.update_room_info("rm-a", &sample("2026-01-02 00:00", false, 124))
+            .unwrap();
+        assert_eq!(
+            db.get_room("rm-a")
+                .unwrap()
+                .unwrap()
+                .soop_start_source
+                .as_deref(),
+            Some("favorite_minute")
+        );
+    }
+
+    #[test]
+    fn soop_rotation_preserves_stop_start_and_notice() {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        seed_media(&db);
+        db.exec_batch_for_test("UPDATE room SET platform='soop', internal_room_id='123',is_live=1,started_at=123456,auto_record=1,monitor_paused=0,notify_error=1 WHERE id='rm-a'").unwrap();
+        db.save_soop_manual_stop("rm-a").unwrap();
+        assert!(db.claim_soop_access_notice("rm-a", "123").unwrap());
+        let info=crate::platform::soop::info("test","Test",&serde_json::json!({"broad_no":124,"user_id":"test","is_rotation":true,"previous_broad_no":123}),Some(200000)).unwrap();
+        db.update_room_info("rm-a", &info).unwrap();
+        let room = db.get_room("rm-a").unwrap().unwrap();
+        assert_eq!(room.started_at, Some(123456));
+        assert_eq!(room.internal_room_id.as_deref(), Some("124"));
+        assert_eq!(db.soop_manual_stops().unwrap(), vec!["rm-a"]);
+        assert!(!db.claim_soop_access_notice("rm-a", "124").unwrap());
+    }
+    #[test]
+    fn soop_automatic_access_notice_is_per_broadcast_and_respects_room_preferences() {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        seed_media(&db);
+        db.exec_batch_for_test(
+            "UPDATE room SET platform='soop', internal_room_id='123', is_live=1,
+            auto_record=1, monitor_paused=0, notify_error=NULL WHERE id='rm-a'",
+        )
+        .unwrap();
+        let claim = |n: &str| db.claim_soop_access_notice("rm-a", n).unwrap();
+        assert!(claim("123"));
+        assert!(!claim("123"));
+        db.exec_batch_for_test(
+            "UPDATE room SET internal_room_id='124', notify_error=0 WHERE id='rm-a'",
+        )
+        .unwrap();
+        assert!(!claim("124"));
+        db.exec_batch_for_test("UPDATE room SET notify_error=1, auto_record=0 WHERE id='rm-a'")
+            .unwrap();
+        assert!(!claim("124"));
+        db.exec_batch_for_test("UPDATE room SET auto_record=1 WHERE id='rm-a'")
+            .unwrap();
+        assert!(claim("124"));
+        assert!(!claim("123"));
+        assert!(!claim("124"));
+    }
+
+    #[test]
+    fn soop_room_permissions_survive_renewal_but_require_consent_after_account_changes() {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        let mut login = row("soop", "test");
+        login.uid = "one".into();
+        db.save_login(&login, None).unwrap();
+        let grant = uuid::Uuid::new_v4().to_string();
+        let suspended = format!("?{grant}");
+        let locked = format!("!{grant}");
+        let key = "soop.room.example";
+        db.set_setting(key, &grant).unwrap();
+        db.set_setting("soop.room.rejected", &locked).unwrap();
+        db.set_setting("other.room.example", &grant).unwrap();
+        db.save_login(&login, None).unwrap();
+        assert_eq!(db.get_setting(key).unwrap().as_ref(), Some(&grant));
+        login.uid = "two".into();
+        db.save_login(&login, None).unwrap();
+        login.uid = "one".into();
+        db.save_login(&login, None).unwrap();
+        assert_eq!(db.get_setting(key).unwrap().as_ref(), Some(&suspended));
+        db.set_setting(key, &grant).unwrap();
+        db.delete_credential("soop").unwrap();
+        assert_eq!(db.get_setting(key).unwrap().as_ref(), Some(&suspended));
+        assert_eq!(db.get_setting("soop.room.rejected").unwrap(), Some(locked));
+        assert_eq!(db.get_setting("other.room.example").unwrap(), Some(grant));
+    }
+
+    #[test]
     fn save_login_rolls_back_failed_secret_then_replaces_account_and_clears_old_secret() {
         let (db, _path) = temp_db("login-tx");
         let old = row("douyu", "old");
@@ -8438,6 +8854,40 @@ mod tests {
             .unwrap()
             .events
             .is_empty());
+    }
+
+    #[test]
+    fn soop_record_notice_survives_finalize_and_restart_until_session_expires() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("test.db");
+        let db = Db::open(&path).unwrap();
+        seed_media(&db);
+        let event = omnirec_ipc::TaskEvent {
+            id: 0,
+            task_id: "record:notice:s-a1:soop_identity".into(),
+            run_id: Some("session:s-a1".into()),
+            kind: "record".into(),
+            stage: "recording".into(),
+            state: "running".into(),
+            percent: 0,
+            message: Some("SOOP 授权已变更，已在同场另起分片".into()),
+            at: 100,
+        };
+        assert!(db.task_event_once(&event).unwrap());
+        db.prune_task_data(50, 1, 10, 10).unwrap();
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        assert!(!db.task_event_once(&event).unwrap());
+        let mut orphan = event.clone();
+        orphan.task_id = "record:notice:removed:soop_identity".into();
+        orphan.run_id = Some("session:removed".into());
+        db.task_event_once(&orphan).unwrap();
+        db.prune_task_data(1_000_000, 1, 10, 10).unwrap();
+        let ids = ["session:s-a1".into(), "session:removed".into()];
+        let page = db.task_event_page(&ids, None, 10).unwrap();
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].task_id, event.task_id);
+        assert_eq!(page.events[0].message, event.message);
     }
 
     #[test]

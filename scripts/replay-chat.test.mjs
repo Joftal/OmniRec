@@ -166,8 +166,8 @@ test("详情借用侧栏时卸载列表与检索，返回同场保留关键词�
   const read = name => readFileSync(new URL("../src/features/media/" + name, import.meta.url), "utf8");
   const page = read("RoomRecordingsPage.tsx");
   const list = read("ReplayDanmakuList.tsx");
-  assert.match(page, /chatEnabled && \(\s*<ReplayDanmakuList\s+key=\{playingGroupId\}/);
-  assert.match(page, /const chatOpen = chatEnabled && !infoOpen/);
+  assert.match(page, /supportsChat && chatEnabled && \(\s*<ReplayDanmakuList\s+key=\{playingGroupId\}/);
+  assert.match(page, /const chatOpen = supportsChat && chatEnabled && !infoOpen/);
   assert.match(list, /const \[word, setWord\][^]+?if \(!props.visible\) return null;\s*return \(\s*<aside/);
   assert.match(list, /useLayoutEffect\(\(\) => \(\) => search.dispose\(\), \[search\]\)/);
 });

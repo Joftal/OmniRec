@@ -126,6 +126,7 @@ const CAPTURE_CLOSE_RETRY_DELAYS_MS: &[u64] = &[20, 50, 100, 200];
 /// 视频分割策略：录制时只切分片，收尾时再按这些边界合成多个片段文件。
 #[derive(Debug, Clone)]
 struct SplitPolicy {
+    soop: bool,
     on_title: bool,
     max_duration: Option<Duration>,
     max_size: Option<u64>,
@@ -134,7 +135,7 @@ struct SplitPolicy {
 }
 
 impl SplitPolicy {
-    fn from_settings(settings: &omnirec_ipc::Settings) -> Self {
+    fn from_settings(settings: &omnirec_ipc::Settings, platform: &str) -> Self {
         // 命令层已校验过范围；这里对旧库/直接改库留下的极小非 0 值再做一次
         // 防御性下限夹紧（0 仍表示关闭切分），单房覆盖也统一走这里。
         let max_duration = (settings.split_max_duration_sec > 0).then(|| {
@@ -162,12 +163,27 @@ impl SplitPolicy {
         } else {
             duration_segment.unwrap_or(segment::SEGMENT_SECONDS)
         };
+        let soop = platform == "soop";
+        // 体积切分只能落在完整 GOP 边界。小上限使用短片，较大上限减少文件数。
+        let segment_secs = if let (true, Some(bytes)) = (soop, max_size) {
+            let step = (bytes / (16 * 1024 * 1024)).clamp(4, 60) as u32;
+            max_duration.map_or(step, |limit| segment_for_duration_between(limit, 2, step))
+        } else {
+            segment_secs.max(15)
+        };
         Self {
+            soop,
             on_title: settings.split_on_title,
             max_duration,
             max_size,
-            segment_secs: segment_secs.max(15),
+            segment_secs,
         }
+    }
+
+    fn size_boundary(&self, bytes: u64, next: u64) -> bool {
+        self.max_size.is_some_and(|limit| {
+            bytes >= limit || (self.soop && next > limit.saturating_sub(bytes))
+        })
     }
 }
 
@@ -279,10 +295,7 @@ fn process_line_id(platform: &str, line: &str, cdn: Option<&str>) -> String {
 }
 
 fn line_exit_attempt(active: &Active) -> Option<LineExitAttempt> {
-    if !matches!(
-        active.platform.as_str(),
-        "bilibili" | "douyu" | "huya" | "douyin"
-    ) {
+    if !crate::platform::is_registered(&active.platform) {
         return None;
     }
     let id = process_line_id(
@@ -1401,12 +1414,7 @@ fn record_active_diagnostic(
     status: Option<&std::process::ExitStatus>,
     stop_reason: Option<&str>,
 ) {
-    if active.diagnostic_recorded
-        || !matches!(
-            active.platform.as_str(),
-            "bilibili" | "douyu" | "huya" | "douyin"
-        )
-    {
+    if active.diagnostic_recorded || !crate::platform::is_registered(&active.platform) {
         return;
     }
     let progress = active.progress.snapshot();
@@ -1781,6 +1789,8 @@ struct Active {
     progress: timeline::Progress,
     /// 本场首个 ffmpeg 进程的起始分片号（续录时随进程更新）。
     first_part: u32,
+    /// 旧进程退出释放租约后仍需保留，避免重连把不同账号的媒体追加到同一文件。
+    soop_identity: Option<u64>,
     /// 受控下载租约：必须保留到对应进程退出，退出后立即释放。
     media_input: Option<crate::proxy::media::MediaInput>,
     /// 房间平台，用于等待通知与代理版本查询。
@@ -1953,6 +1963,7 @@ impl ActiveAssemble {
             timeline,
             progress: self.progress,
             first_part: self.first_part,
+            soop_identity: self.media_input.as_ref().and_then(|m| m.soop_identity()),
             media_input: self.media_input,
             platform: self.platform,
             writer_start_ms: self.writer_start_ms,
@@ -2064,6 +2075,15 @@ fn apply_respawn_growth_baseline(active: &mut Active, baseline_bytes: u64, now: 
 }
 
 impl Active {
+    fn requires_soop_segment(&self, next: Option<u64>) -> bool {
+        self.soop_identity != next
+    }
+
+    fn soop_identity_expired(&self) -> bool {
+        self.soop_identity
+            .is_some_and(|id| id != crate::soop_auth::identity())
+    }
+
     /// 当前进程尝试的线路可能还未写出有效媒体。诊断和失败降权必须归给该次尝试，
     /// 界面与历史则继续展示上一段确认过的线路。
     fn process_line(&self) -> &str {
@@ -2110,10 +2130,7 @@ impl Active {
 
     /// 提交一次普通线路失败记录：同一进程只记一次，且排除用户/等待/升级/受限/代理异常。
     fn record_line_exit_attempt(&mut self, attempt: &LineExitAttempt, now_ms: i64) -> bool {
-        if !matches!(
-            self.platform.as_str(),
-            "bilibili" | "douyu" | "huya" | "douyin"
-        ) {
+        if !crate::platform::is_registered(&self.platform) {
             return false;
         }
         if self.recording.session_id != attempt.session_id
@@ -2126,7 +2143,11 @@ impl Active {
         }) {
             return false;
         }
-        if self.stop_reason.is_some() || self.wait.is_some() || self.upgrading {
+        if self.soop_identity_expired()
+            || self.stop_reason.is_some()
+            || self.wait.is_some()
+            || self.upgrading
+        {
             return false;
         }
         // 平台明确拒绝（HTTP 401/403/412/429）属于源站/路由限制，不是线路质量差。
@@ -3367,12 +3388,25 @@ impl Recorder {
         })
     }
 
+    /// 在首轮调度前将同一直播编号的手停绑定到本进程场次。新编号仍走正常换场确认。
+    pub(crate) fn restore_soop_manual_stops(&self) -> Result<(), AppError> {
+        let rooms = self.db.soop_manual_stops()?;
+        let mut stopped = self.suppressed.lock().expect("停录标记被污染");
+        for id in rooms {
+            let generation = crate::monitor::evidence::scene_generation(&id);
+            stopped.insert(id, generation);
+        }
+        Ok(())
+    }
+
     fn record_manual_stop(&self, room_id: &str) {
         let generation = crate::monitor::evidence::scene_generation(room_id);
-        self.suppressed
-            .lock()
-            .expect("停录标记被污染")
-            .insert(room_id.to_string(), generation);
+        let mut stopped = self.suppressed.lock().expect("停录标记被污染");
+        stopped.insert(room_id.to_string(), generation);
+        if let Err(err) = self.db.save_soop_manual_stop(room_id) {
+            tracing::warn!(%err, "手停状态未能持久化，当前进程仍按手停处理");
+        }
+        drop(stopped);
         // 用户亲自停的：之前若刚被标记成「确认下播」，以用户操作为准。
         self.offline_stops
             .lock()
@@ -3443,12 +3477,20 @@ impl Recorder {
         );
     }
 
-    /// 成功看到离线、或重新开录之后，清掉停录抑制与结束标记。
+    fn clear_manual_stop(&self, room_id: &str) -> bool {
+        let mut stopped = self.suppressed.lock().expect("停录标记被污染");
+        if stopped.remove(room_id).is_none() {
+            return false;
+        }
+        if let Err(err) = self.db.clear_soop_manual_stop(room_id) {
+            tracing::warn!(%err, "未能清除已保存的手停状态");
+        }
+        true
+    }
+
+    /// 确认下播、换场或主动恢复录制后，清掉停录抑制与结束标记。
     pub fn resume_auto(&self, room_id: &str) {
-        self.suppressed
-            .lock()
-            .expect("停录标记被污染")
-            .remove(room_id);
+        self.clear_manual_stop(room_id);
         self.ended.lock().expect("结束标记被污染").remove(room_id);
     }
 
@@ -3479,12 +3521,7 @@ impl Recorder {
             .expect("结束标记被污染")
             .remove(room_id)
             .is_some();
-        let had_suppressed = self
-            .suppressed
-            .lock()
-            .expect("停录标记被污染")
-            .remove(room_id)
-            .is_some();
+        let had_suppressed = self.clear_manual_stop(room_id);
         // 只有真的解掉过什么才值得打日志：正常每场开播都会走到这里一次。
         had_ended || had_suppressed
     }
@@ -4156,10 +4193,44 @@ impl Recorder {
             .await;
         match &result {
             Ok(_) => self.clear_start_failure(&room.id),
+            Err(err) if crate::platform::soop::access::is_restriction(err.code()) => {
+                if !self.is_start_cancelled(&room.id, auto_epoch) {
+                    self.notify_soop_access(app, room, err.code());
+                }
+            }
             Err(err) if start_failure_is_counted(err) => self.note_start_failure(&room.id),
             Err(_) => {}
         }
         result
+    }
+
+    // Both the normal scheduler and the new-broadcast worker must use the
+    // same persistent notice claim. A manual attempt never sends this notice.
+    pub(crate) fn notify_soop_access(
+        &self,
+        app: &AppHandle,
+        room: &RoomRecord,
+        code: &'static str,
+    ) {
+        if room.platform != "soop"
+            || !room.internal_room_id.as_deref().is_some_and(|no| {
+                self.db
+                    .claim_soop_access_notice(&room.id, no)
+                    .unwrap_or(false)
+            })
+        {
+            return;
+        }
+        let _ = app.emit(
+            EVENT_APP_NOTICE,
+            AppNotice {
+                kind: "soop_access".into(),
+                room_id: room.id.clone(),
+                host_name: room.host_name.clone(),
+                code: Some(code.into()),
+                ..Default::default()
+            },
+        );
     }
 
     fn room_start_gate(&self, room_id: &str) -> Arc<RoomStartGate> {
@@ -4383,6 +4454,12 @@ impl Recorder {
         // 开录时现取设置：画质/格式/编码偏好与分割策略只影响新会话，
         // 正在录的这一场不会因为用户中途改设置而换档（A3）。
         let mut settings = crate::settings::load(&self.db);
+        // Apply the room capability before computing handoff fingerprints, post
+        // processing options and recovery state. Leave global settings untouched.
+        if room.platform == "soop" {
+            settings.record_danmaku = false;
+            settings.record_danmaku_auto_ass = false;
+        }
         // 单房间分片覆盖：Some 时覆盖全局；0 表示关闭该项。
         if let Some(value) = room.split_max_duration_sec {
             settings.split_max_duration_sec = value.clamp(0, u32::MAX as i64) as u32;
@@ -4393,7 +4470,7 @@ impl Recorder {
         let record_qn =
             crate::settings::effective_record_qn(settings.default_record_qn, room.record_qn);
         let prefs = StreamPrefs::from_settings(&settings, record_qn);
-        let split = SplitPolicy::from_settings(&settings);
+        let split = SplitPolicy::from_settings(&settings, &room.platform);
         let post = crate::post::PostConfig::from_settings(&settings);
         (settings, record_qn, prefs, split, post)
     }
@@ -4561,6 +4638,13 @@ impl Recorder {
             }
             tracing::debug!(room_id = %room.id, session_id = %existing.session_id, "房间已在录制，复用现有会话");
             return Ok(existing);
+        }
+        // A queued scene or command may have been waiting on the same room's
+        // start lock when the previous attempt discovered a restriction.
+        if recheck
+            && (crate::soop_auth::awaiting_view(room) || crate::soop_auth::access_denied(room))
+        {
+            return Err(AppError::StartDeferred("等待 SOOP 录制授权".into()));
         }
         // 应用已经在退出：退出流程会收掉所有会话，此刻再起一条只会立刻被
         // 第二次收尾杀成 0 字节记录（C1）。
@@ -4939,7 +5023,7 @@ impl Recorder {
                     group_id: None,
                     clip_index: 0,
                 },
-                settings.record_danmaku_auto_ass,
+                settings.record_danmaku_auto_ass && crate::danmaku::supports(room),
             );
             if let Err(err) = created {
                 tracing::error!(
@@ -5237,7 +5321,8 @@ impl Recorder {
                             title_changes: Vec::new(),
                             stderr_tail,
                             post,
-                            auto_ass: settings.record_danmaku_auto_ass,
+                            auto_ass: settings.record_danmaku_auto_ass
+                                && crate::danmaku::supports(room),
                             notify_live: room.notify_live.unwrap_or(true),
                             notify_error: room.notify_error.unwrap_or(true),
                             platform: room.platform.clone(),
@@ -5403,7 +5488,8 @@ impl Recorder {
                         title_changes: Vec::new(),
                         stderr_tail,
                         post,
-                        auto_ass: settings.record_danmaku_auto_ass,
+                        auto_ass: settings.record_danmaku_auto_ass
+                            && crate::danmaku::supports(room),
                         notify_live: room.notify_live.unwrap_or(true),
                         notify_error: room.notify_error.unwrap_or(true),
                         platform: room.platform.clone(),
@@ -5570,7 +5656,7 @@ impl Recorder {
                 title_changes: Vec::new(),
                 stderr_tail,
                 post,
-                auto_ass: settings.record_danmaku_auto_ass,
+                auto_ass: settings.record_danmaku_auto_ass && crate::danmaku::supports(room),
                 notify_live: room.notify_live.unwrap_or(true),
                 notify_error: room.notify_error.unwrap_or(true),
                 platform: room.platform.clone(),
@@ -5613,6 +5699,15 @@ impl Recorder {
                 }
             }
             let requested_stop = slot.finish();
+            // 与按会话和按房间停录串行，避免成功接管后把刚收到的手停覆盖掉。
+            if requested_stop.is_none() {
+                let active = self.inner.lock().expect("录制状态被污染");
+                if active.get(&room.id).is_some_and(|a| {
+                    a.recording.session_id == session_id && a.stop_reason.is_none()
+                }) {
+                    self.resume_auto(&room.id);
+                }
+            }
             drop(commit);
             self.start_recording_report(Some(app), &session_id, &room.id);
             // 正式会话已挂入 active：撤销本场待启动请求与延迟补试；旧场/非本场开始
@@ -5650,9 +5745,6 @@ impl Recorder {
                 self.spawn_watcher(app.clone(), room.id.clone(), recording.session_id.clone());
                 return Ok(recording);
             }
-
-            // 这一场已经开始录了：清掉上一场的停录抑制 / 结束静默。
-            self.resume_auto(&room.id);
 
             tracing::info!(
                 room_id = %room.id,
@@ -5774,10 +5866,10 @@ impl Recorder {
                     .insert(room_id.to_string(), reason.to_string());
             }
         }
+        let mut inner = self.inner.lock().expect("录制状态被污染");
         if reason == "stopped" {
             self.record_manual_stop(room_id);
         }
-        let mut inner = self.inner.lock().expect("录制状态被污染");
         let Some(active) = inner.get_mut(room_id) else {
             return false;
         };
@@ -7059,7 +7151,7 @@ impl Recorder {
             line: line.clone(),
         }];
         if !quality_trial {
-            let created = self.db.create_recording_session(
+            let created = self.db.create_recording_segment(
                 &RecordSession {
                     id: session_id.clone(),
                     room_id: room.id.clone(),
@@ -7092,6 +7184,7 @@ impl Recorder {
                     clip_index: 0,
                 },
                 auto_ass,
+                Some(&old_session),
             );
             if let Err(err) = created {
                 self.cleanup_trial(
@@ -7105,25 +7198,6 @@ impl Recorder {
                 .await;
                 return Err(AppError::Internal(err.to_string()));
             }
-            let existing_old = self.db.get_session(&old_session).ok().flatten();
-            let group_id = existing_old
-                .as_ref()
-                .and_then(|row| row.group_id.clone())
-                .unwrap_or_else(|| old_session.clone());
-            if existing_old
-                .as_ref()
-                .and_then(|row| row.group_id.as_ref())
-                .is_none()
-            {
-                let _ = self.db.set_session_group(&old_session, &group_id, 0, None);
-            }
-            let next_index = self.db.next_group_clip_index(&group_id).unwrap_or(1).max(1);
-            let _ = self.db.set_session_group(
-                &session_id,
-                &group_id,
-                next_index,
-                Some("quality_upgrade"),
-            );
             if count_restart {
                 let mut inner = self.inner.lock().expect("录制状态被污染");
                 if let Some(active) = inner.get_mut(room_id) {
@@ -7267,6 +7341,14 @@ impl Recorder {
                 confirmed: true,
             };
         }
+        if trial
+            .media
+            .soop_identity()
+            .is_some_and(|id| id != crate::soop_auth::identity())
+        {
+            self.discard_segment_trial(room_id, trial).await;
+            return WatchStep::Continue;
+        }
         let session_id = trial.session_id.clone();
         let actual_qn = trial.actual_qn;
         let target_qn = trial.target_qn;
@@ -7282,6 +7364,7 @@ impl Recorder {
                 promotion_baseline_ms: 0,
             },
         );
+        let next_identity = entry.soop_identity;
         let new_snapshot = continuity_report::SourceSnapshot::from_active(&entry);
         let plain = self
             .db
@@ -7339,15 +7422,32 @@ impl Recorder {
             previous
         };
         if let Some(previous) = old.as_ref() {
-            emit_quality_switch_notice(
-                app,
-                room_id,
-                previous,
-                notify_live,
-                actual_qn,
-                target_qn,
-                &candidate_name,
-            );
+            if previous.requires_soop_segment(next_identity) {
+                // 数据库沿用通用的不兼容分段标记，保持交接、恢复与片尾关联一致。
+                if let Err(err) = self.db.task_event_once(&omnirec_ipc::TaskEvent {
+                    id: 0,
+                    task_id: format!("record:notice:{session_id}:soop_identity"),
+                    run_id: Some(format!("session:{session_id}")),
+                    kind: "record".into(),
+                    stage: "recording".into(),
+                    state: "running".into(),
+                    percent: 0,
+                    message: Some("SOOP 授权已变更，已在同场另起分片".into()),
+                    at: crate::db::now_ts(),
+                }) {
+                    tracing::warn!(%err, "未能登记 SOOP 授权换段");
+                }
+            } else {
+                emit_quality_switch_notice(
+                    app,
+                    room_id,
+                    previous,
+                    notify_live,
+                    actual_qn,
+                    target_qn,
+                    &candidate_name,
+                );
+            }
         }
         app.state::<crate::state::AppState>().jobs.emit_session(
             &session_id,
@@ -8376,6 +8476,39 @@ impl Recorder {
             };
         }
         if self.has_child(room_id) {
+            // 不等 HLS 缓冲耗尽或把本地撤权误判为源站 403。保留尾包，再按当前身份只取一次。
+            let reauthorize = self
+                .inner
+                .lock()
+                .expect("录制状态被污染")
+                .get(room_id)
+                .is_some_and(|a| a.recording.session_id == session_id && a.soop_identity_expired());
+            if reauthorize {
+                let Some(status) = self.graceful_stop_and_wait(room_id).await else {
+                    return WatchStep::Continue;
+                };
+                self.observe_process_end_with_probe(Some(app), room_id, status, Some("soop_login"))
+                    .await;
+                self.detach_dead_child(room_id);
+                if self.stop_reason(room_id).is_none() {
+                    let outcome = self
+                        .respawn_inner(app, broker, room_id, RespawnSpec::resume(false))
+                        .await;
+                    if !matches!(
+                        self.apply_respawn(app, room_id, trial, outcome).await,
+                        RespawnHandled::Failed
+                    ) {
+                        return WatchStep::Continue;
+                    }
+                }
+                return WatchStep::Finalize {
+                    status,
+                    reason: self
+                        .stop_reason(room_id)
+                        .or_else(|| Some("soop_access_changed".into())),
+                    confirmed: false,
+                };
+            }
             return self
                 .tick_with_child(app, broker, room_id, trial, reroute_left)
                 .await;
@@ -9510,7 +9643,13 @@ impl Recorder {
             .expect("录制状态被污染")
             .get(room_id)
             .is_some_and(|a| {
-                actual_quality_changed(a.qn, &a.recording.quality, actual_qn, &candidate.name)
+                a.requires_soop_segment(acquired.media.soop_identity())
+                    || actual_quality_changed(
+                        a.qn,
+                        &a.recording.quality,
+                        actual_qn,
+                        &candidate.name,
+                    )
                     || video_dimensions_changed(&a.recording, &candidate)
             });
         if changed_profile || !respawn_media_compatible(codec, format, &candidate, &path).await {
@@ -9525,7 +9664,7 @@ impl Recorder {
             }
             tracing::info!(
                 room_id,
-                "恢复拿到的编码/封装与前半段不兼容或无法确认，另开同场下一段文件"
+                "恢复拿到的授权或媒体参数与前半段不兼容或无法确认，另开同场下一段文件"
             );
             return RespawnOutcome::NeedsSegment(
                 Box::new(acquired),
@@ -11717,6 +11856,16 @@ impl Recorder {
                 self.broadcast_room_if_current(app, room_id, &active.recording.session_id);
                 return;
             }
+            if active.split.soop {
+                if let Err(err) = review_soop_clock(&self.db, &manifest, &source_path).await {
+                    let msg =
+                        fail_before_merge(format!("SOOP 分片时间待核实，保留清单与原件：{err}"));
+                    drop(media);
+                    post_job.finish("failed", Some(&msg));
+                    self.broadcast_room_if_current(app, room_id, &active.recording.session_id);
+                    return;
+                }
+            }
             if pending_fallback_receipt.is_some() {
                 let raw_timeline = active.timeline.clone();
                 if let Err(err) = apply_fallback_timeline_and_manifest(
@@ -11987,6 +12136,16 @@ impl Recorder {
                 pending_post_cancel.clone(),
             )
             .await;
+            if active.split.soop {
+                note_soop_size(
+                    &self.db,
+                    &active.recording.session_id,
+                    index,
+                    active.split.max_size,
+                    clip.source_size,
+                    outcome.size,
+                );
+            }
             let clip_state = outcome.state.clone();
             let clip_error = outcome.error.clone();
             if let Some(err) = outcome.error.as_deref() {
@@ -12024,9 +12183,6 @@ impl Recorder {
                 }
             }
         }
-        // 后处理结束后还有切弹幕、写库、封面三件收尾事：finalize 任务保持到
-        // 它们全部完成，详情时间线才不会在「后处理 100%」后突然断掉。
-        post_job.progress(75, "danmaku", Some("切分并导出弹幕"));
         // 无论单段还是分段，收尾都按实际容器时长落库：
         // - 单段录制受直播 CDN 建连 GOP 缓冲与停录尾帧 flush 影响，实际媒体通常比墙钟长 2–5 秒（R-01）；
         // - 分片录制多段累计偏移更大，切弹幕也必须按容器真实时长推进。
@@ -12175,6 +12331,8 @@ impl Recorder {
         let mut clip_danmaku: Vec<Option<(String, i64)>> = vec![None; rendered.len()];
         let mut gap_calibrated = false;
         if has_archive {
+            // 只有实际进入弹幕归档流程才上报该阶段，纯视频录制直接进入写库与封面收尾。
+            post_job.progress(75, "danmaku", Some("切分并导出弹幕"));
             tracks_ok = false;
             if let Some(receipt) = manifest
                 .as_mut()
@@ -12660,6 +12818,15 @@ impl Recorder {
                 }
             }
             let mut completed_cleanup = false;
+            if history_ok && active.split.soop {
+                for clip in &manifest.clips {
+                    if let Err(err) = register_originals(&self.db, &source_path, clip).await {
+                        tracing::warn!(%err,"SOOP 核对副本登记失败，保留原片与清单重试");
+                        history_ok = false;
+                        break;
+                    }
+                }
+            }
             if history_ok {
                 if manifest.splicing.is_some() {
                     // 裁剪会话：全部片段登记后才允许清理本场全部原始分片（含跳过的重复片）。
@@ -12917,7 +13084,7 @@ pub(crate) const AUTO_START_ROLLING_LIMITED: &str = "直播连接频繁中断，
 
 /// 正常的用户停录 / 关闭自动录制 / 滚动名额暂缓导致的拒绝：不是故障（F-63.2）。
 pub(crate) fn auto_start_stopped(err: &AppError) -> bool {
-    matches!(err, AppError::StartDeferred(message) if message == "等待确认本场标题")
+    matches!(err, AppError::StartDeferred(message) if matches!(message.as_str(), "等待确认本场标题" | "等待 SOOP 录制授权"))
         || matches!(err, AppError::User(message)
         if message == "本场已手动停止录制"
             || message == "自动录制已关闭"
@@ -12934,7 +13101,12 @@ pub(crate) fn auto_start_stopped(err: &AppError) -> bool {
 fn start_failure_is_counted(err: &AppError) -> bool {
     match err {
         AppError::Db(_) | AppError::Internal(_) | AppError::StartDeferred(_) => false,
-        AppError::Platform { code, .. } if *code == "platform_throttled" => false,
+        AppError::Platform { code, .. }
+            if *code == "platform_throttled"
+                || crate::platform::soop::access::is_restriction(code) =>
+        {
+            false
+        }
         AppError::User(message) => ![
             "房间已移除",
             "房间不存在",
@@ -13064,6 +13236,13 @@ fn final_outcome_for_stop(
         Some("disk_full") => ("aborted", "disk_full"),
         Some("disk_lost") => ("aborted", "disk_lost"),
         Some("stalled") => ("failed", "stalled"),
+        Some("soop_access_changed") if abnormal_disk_reason.is_none() => {
+            ("finished", "soop_access_changed")
+        }
+        Some("soop_access_changed") if abnormal_disk_reason == Some("disk_lost") => {
+            ("aborted", "disk_lost")
+        }
+        Some("soop_access_changed") => ("aborted", "disk_full"),
         Some("quality_upgrade") => ("finished", "quality_upgrade"),
         Some("network_wait_timeout") => ("finished", "network_wait_timeout"),
         Some("proxy_repair_timeout") => ("finished", "proxy_repair_timeout"),
@@ -13317,6 +13496,7 @@ fn build_command(
         }
         command.arg("-headers").arg(raw);
     }
+    let soop_hls = media_input.is_some_and(|input| input.is_soop_hls());
     // 截断 FLV 的尾部半包会被标记损坏；作为输入选项丢弃它，避免 `-c copy`
     // 把半包原样写进 TS 形成坏音频帧。不改变上游错误处理或解码错误检查。
     command
@@ -13336,9 +13516,14 @@ fn build_command(
         .arg("-segment_format")
         .arg("mpegts")
         .arg("-segment_format_options")
-        .arg("flush_packets=1")
+        .arg(if soop_hls {
+            "flush_packets=1:pes_payload_size=0"
+        } else {
+            "flush_packets=1"
+        })
+        // 保留同一进程内的原始片间时差，合并时无需用最长轨估算边界。
         .arg("-reset_timestamps")
-        .arg("1");
+        .arg(if soop_hls { "0" } else { "1" });
     if start_number > 0 {
         command
             .arg("-segment_start_number")
@@ -13973,6 +14158,8 @@ fn is_false(value: &bool) -> bool {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 struct ManifestSplitPlan {
     #[serde(default)]
+    soop: bool,
+    #[serde(default)]
     on_title: bool,
     #[serde(default)]
     max_duration_ms: Option<u64>,
@@ -13989,6 +14176,7 @@ struct ManifestSplitPlan {
 impl ManifestSplitPlan {
     fn snapshot(split: &SplitPolicy, title_changes: &[i64], started_at: i64) -> Self {
         Self {
+            soop: split.soop,
             on_title: split.on_title,
             max_duration_ms: split
                 .max_duration
@@ -14002,6 +14190,7 @@ impl ManifestSplitPlan {
 
     fn policy(&self) -> SplitPolicy {
         SplitPolicy {
+            soop: self.soop,
             on_title: self.on_title,
             max_duration: self.max_duration_ms.map(Duration::from_millis),
             max_size: self.max_size,
@@ -15003,7 +15192,10 @@ fn plan_clips(
         // 落在「本片早结束 + 下一片标称长度」以内），用真实 mtime 推进分片时钟。
         let short_part = *ended > part_clock
             && *ended < part_nominal
-            && next_ended < part_nominal.saturating_add(seg_secs).saturating_sub(15);
+            && next_ended
+                < part_nominal
+                    .saturating_add(seg_secs)
+                    .saturating_sub(if split.soop { 15.min(seg_secs / 2) } else { 15 });
         let part_end = if short_part { *ended } else { part_nominal };
         let title_end = if short_part {
             *ended
@@ -15020,7 +15212,7 @@ fn plan_clips(
         let duration_hit = split.max_duration.is_some_and(|limit| {
             span.saturating_mul(u64::from(split.segment_secs)) >= limit.as_secs()
         });
-        let size_hit = split.max_size.is_some_and(|limit| bytes >= limit);
+        let size_hit = split.size_boundary(bytes, metas[pos + 1].1);
         let reason = if title_hit {
             Some("title")
         } else if duration_hit {
@@ -15177,7 +15369,7 @@ fn plan_clips_timed(
             }
         }
         let duration_hit = limit_ms.is_some_and(|limit| media_len >= limit);
-        let size_hit = split.max_size.is_some_and(|limit| bytes >= limit);
+        let size_hit = split.size_boundary(bytes, metas[pos + 1].1);
         let reason = if title_hit {
             Some("title")
         } else if duration_hit {
@@ -15331,7 +15523,13 @@ async fn delete_source_after_commit(db: &Db, id: &str, source: Option<&Path>) {
 }
 
 /// 按范围收尾：先 concat 合成源封装母带，失败才退化为字节拼接的 .ts。
-async fn finish_range(base: &Path, output: &Path, start: u32, end: Option<u32>) -> (PathBuf, i64) {
+async fn finish_range(
+    base: &Path,
+    output: &Path,
+    start: u32,
+    end: Option<u32>,
+    soop: bool,
+) -> (PathBuf, i64) {
     // 成品已完整时直接复用。恢复路径通常已经提前判断，这里再兜一层，
     // 避免 merge 因「目标已存在」失败后又走兜底把完整 mp4 删掉换成 .ts。
     if let Ok(meta) = tokio::fs::metadata(output).await {
@@ -15339,8 +15537,12 @@ async fn finish_range(base: &Path, output: &Path, start: u32, end: Option<u32>) 
             return (output.to_path_buf(), meta.len() as i64);
         }
     }
-    match segment::merge_range(base, output, start, end).await {
+    match segment::merge_range_with_clock(base, output, start, end, soop).await {
         Ok(size) => return (output.to_path_buf(), size as i64),
+        Err(err) if soop => {
+            tracing::warn!(%err,"SOOP 逐片解复用失败，保留清单和原片");
+            return (output.to_owned(), 0);
+        }
         Err(err) => {
             tracing::warn!(%err, path = %output.display(), "片段合成源封装失败，改用字节拼接")
         }
@@ -15372,6 +15574,73 @@ async fn finish_range(base: &Path, output: &Path, start: u32, end: Option<u32>) 
     }
 }
 
+// 使用开录快照和实际字节数。告警不能改变录像状态或触发再次转码。
+fn note_soop_size(db: &Db, id: &str, index: usize, limit: Option<u64>, source: i64, output: i64) {
+    let Some(limit) = limit.filter(|n| *n > 0) else {
+        return;
+    };
+    if output <= 0 || source.max(output) as u64 <= limit {
+        return;
+    }
+    let part = index + 1;
+    let source = source.max(0);
+    if let Err(err) = db.task_event_once(&omnirec_ipc::TaskEvent {
+        id: 0,
+        task_id: format!("finalize:notice:{id}:soop_size:{index}"),
+        run_id: Some(format!("session:{id}")),
+        kind: "finalize".into(),
+        stage: "partial".into(),
+        state: "partial".into(),
+        percent: 100,
+        message: Some(format!(
+            "SOOP 分片超出目标 {part} {limit} {source} {output}"
+        )),
+        at: crate::db::now_ts(),
+    }) {
+        tracing::warn!(%err, "未能登记 SOOP 分片大小提示");
+    }
+}
+
+async fn review_soop_clock(db: &Db, manifest: &SplitManifest, source: &Path) -> Result<(), String> {
+    let base = source.to_owned();
+    let locations = tokio::task::spawn_blocking(move || segment::ts_clock::review(&base))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    if locations.is_empty() {
+        return Ok(());
+    }
+    let id = &manifest.session_id;
+    db.task_event_once(&omnirec_ipc::TaskEvent {
+        id: 0,
+        task_id: format!("finalize:notice:{id}:soop_clock"),
+        run_id: Some(format!("session:{id}")),
+        kind: "finalize".into(),
+        stage: "partial".into(),
+        state: "partial".into(),
+        percent: 0,
+        message: Some(format!(
+            "SOOP 分片时间待核实，已保留可用原片。位置：{}",
+            locations.join("、")
+        )),
+        at: crate::db::now_ts(),
+    })
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+async fn register_originals(db: &Db, source: &Path, clip: &ManifestClip) -> Result<(), AppError> {
+    let (path, start, end) = (source.to_owned(), clip.start, clip.end);
+    let copies =
+        tokio::task::spawn_blocking(move || segment::verified_recovery_copies(&path, start, end))
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))??;
+    for (path, size, sha256) in copies {
+        db.register_recovery_copy(&clip.id, &path, size, &sha256)?;
+    }
+    Ok(())
+}
+
 async fn remove_range_parts(source: &Path, start: u32, end: Option<u32>) {
     for part in segment::collect_parts_range(source, start, end) {
         let _ = tokio::fs::remove_file(part).await;
@@ -15396,7 +15665,11 @@ async fn finish_range_with_prepared(
         return (output.to_owned(), 0);
     }
     let Some(prepared) = prepared else {
-        return finish_range(base, output, start, end).await;
+        let soop = manifest
+            .as_ref()
+            .and_then(|m| m.split_plan.as_ref())
+            .is_some_and(|p| p.soop);
+        return finish_range(base, output, start, end, soop).await;
     };
     if let Ok(meta) = tokio::fs::metadata(output).await {
         if meta.is_file() && meta.len() > 0 {
@@ -15672,6 +15945,24 @@ async fn recover_split_manifest(
     // 清单里可能有多个片段要补后处理：作用域覆盖整轮，取消一次就停掉后面的片段。
     let _post_scope = crate::post::begin_session(&manifest.session_id);
     let source = PathBuf::from(&manifest.source);
+    // An interrupted capture can predate its first split plan.
+    let soop = match &manifest.split_plan {
+        Some(plan) => plan.soop,
+        None => match db.get_room(&manifest.room_id) {
+            Ok(room) => room.is_some_and(|r| r.platform == "soop"),
+            Err(err) => {
+                tracing::warn!(%err,"无法核实恢复房间，保留清单");
+                return Some((0, 0));
+            }
+        },
+    };
+    if soop {
+        if let Err(err) = review_soop_clock(db, &manifest, &source).await {
+            tracing::warn!(%err,"SOOP 核对副本写入失败，保留原片与清单");
+            emit_incomplete_manifest_notice(db, &manifest, &source, Some(&err)).await;
+            return Some((0, 0));
+        }
+    }
     let has_splicing = manifest.splicing.is_some();
     let has_fallback = manifest.fallback.is_some();
     let needs_timeline = manifest.timeline.is_some() || has_splicing || has_fallback;
@@ -16273,8 +16564,10 @@ async fn recover_split_manifest(
                 }
                 result
             } else if manifest.status == "aborted" && manifest.reason == "app_exit" {
-                match segment::recover_interrupted_range(&source, &planned, clip.start, clip.end)
-                    .await
+                match segment::recover_interrupted_range(
+                    &source, &planned, clip.start, clip.end, soop,
+                )
+                .await
                 {
                     Ok((target, bytes)) => (target, bytes as i64),
                     Err(err) => {
@@ -16287,7 +16580,7 @@ async fn recover_split_manifest(
                     }
                 }
             } else {
-                finish_range(&source, &planned, clip.start, clip.end).await
+                finish_range(&source, &planned, clip.start, clip.end, soop).await
             };
             if got > 0 {
                 source_path = Some(target);
@@ -16379,6 +16672,16 @@ async fn recover_split_manifest(
             continue;
         }
 
+        if let Some(plan) = manifest.split_plan.as_ref().filter(|plan| plan.soop) {
+            note_soop_size(
+                db,
+                &manifest.session_id,
+                index,
+                plan.max_size,
+                source_size,
+                size,
+            );
+        }
         if let Some(original) = source_path.as_deref() {
             if let Err(err) = internal_finalize::note_product(&mut manifest, original).await {
                 tracing::warn!(%err,"恢复成片身份登记失败，保留原件");
@@ -16604,20 +16907,8 @@ async fn recover_split_manifest(
                 continue;
             }
         }
-        if manifest.status == "aborted" && manifest.reason == "app_exit" {
-            let capture_path = source.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                segment::verified_recovery_copies(&capture_path, clip.start, clip.end)
-            })
-            .await
-            .map_err(|err| AppError::Internal(err.to_string()))
-            .and_then(|copies| copies.map_err(AppError::from))
-            .and_then(|copies| {
-                for (path, size, sha256) in copies {
-                    db.register_recovery_copy(&clip.id, &path, size, &sha256)?;
-                }
-                Ok(())
-            });
+        if soop || (manifest.status == "aborted" && manifest.reason == "app_exit") {
+            let result = register_originals(db, &source, &clip).await;
             if let Err(err) = result {
                 db_ok = false;
                 tracing::warn!(%err, clip = index, "恢复副本登记失败，保留原分片与清单重试");
@@ -17610,6 +17901,7 @@ fn platform_label(platform: &str) -> &'static str {
         "douyu" => "斗鱼",
         "huya" => "虎牙",
         "douyin" => "抖音",
+        "soop" => "SOOP",
         _ => "其他",
     }
 }
@@ -18199,8 +18491,42 @@ mod tests {
     }
 
     #[test]
+    fn soop_size_checks_the_next_whole_part_and_survives_recovery() {
+        let mut settings = crate::settings::defaults();
+        settings.split_max_size_mb = 64;
+        settings.split_max_duration_sec = 0;
+        let split = SplitPolicy::from_settings(&settings, "soop");
+        assert_eq!(split.segment_secs, 4);
+        let plan = ManifestSplitPlan::snapshot(&split, &[], 0);
+        let restored: ManifestSplitPlan =
+            serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
+        let policy = restored.policy();
+        let mb = 1024 * 1024;
+        let metas = [
+            (0, 32 * mb, 4),
+            (1, 32 * mb, 8),
+            (2, 60 * mb, 12),
+            (3, 5 * mb, 16),
+            (4, 70 * mb, 20),
+            (5, mb, 24),
+        ];
+        let plans = plan_clips(&metas, 0, &policy, &[], 24);
+        assert_eq!(
+            plans.iter().map(|p| p.start).collect::<Vec<_>>(),
+            [0, 2, 3, 4, 5]
+        );
+        assert!(plans
+            .iter()
+            .skip(1)
+            .all(|p| p.reason.as_deref() == Some("size")));
+        let legacy: ManifestSplitPlan = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.policy().soop);
+    }
+
+    #[test]
     fn split_plan_honors_title_duration_and_size_boundaries() {
         let split = |on_title, duration: Option<u64>, size: Option<u64>| SplitPolicy {
+            soop: false,
             on_title,
             max_duration: duration.map(Duration::from_secs),
             max_size: size,
@@ -18244,6 +18570,7 @@ mod tests {
     #[test]
     fn split_plan_uses_nominal_segment_length_for_duration() {
         let split = |duration| SplitPolicy {
+            soop: false,
             on_title: false,
             max_duration: Some(Duration::from_secs(duration)),
             max_size: None,
@@ -18293,6 +18620,20 @@ mod tests {
         assert_eq!(segments[1], "主播");
         assert!(segments[2].starts_with("哔哩哔哩-主播-标题-"));
         assert!(segments[2].ends_with(".flv"));
+
+        let soop = crate::filename::NameParts {
+            platform_id: "soop",
+            platform: platform_label("soop"),
+            ..parts
+        };
+        let path = session_path(&root, &soop, 1_760_000_000, "ts", &naming);
+        assert_eq!(path.parent().unwrap(), root.join("SOOP").join("主播"));
+        assert!(path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("SOOP-主播-标题-"));
+
         // 关掉分目录后直接落在根目录。
         let flat = Naming {
             group_dirs: false,
@@ -18434,6 +18775,7 @@ mod tests {
             codec: None,
             format: crate::platform::StreamFormat::Flv,
             split: SplitPolicy {
+                soop: false,
                 on_title: true,
                 max_duration: None,
                 max_size: None,
@@ -18451,6 +18793,7 @@ mod tests {
             timeline: timeline::Timeline::default(),
             progress: timeline::Progress::default(),
             first_part: 0,
+            soop_identity: None,
             media_input: None,
             platform: "bilibili".into(),
             writer_start_ms: 0,
@@ -19394,6 +19737,58 @@ mod tests {
     }
 
     #[test]
+    fn soop_manual_stop_survives_restart_only_for_matching_broadcast() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let restart = || {
+            let db = Arc::new(Db::open(&path).unwrap());
+            let rec = Recorder::new(db, dir.path().to_owned(), None);
+            rec.restore_soop_manual_stops().unwrap();
+            rec
+        };
+        let id = "soop-stop-restart";
+        let rec = restart();
+        stop_test_room(&rec, id);
+        rec.record_manual_stop(id);
+        assert!(rec.db.soop_manual_stops().unwrap().is_empty());
+        rec.db
+            .exec_batch_for_test("UPDATE room SET platform='soop', internal_room_id='61002'")
+            .unwrap();
+        rec.record_manual_stop(id);
+        drop(rec);
+
+        let rec = restart();
+        assert!(rec.auto_suppressed(id));
+        assert!(rec.reject_suppressed_auto_start(id, true).is_err());
+        assert!(rec.reject_suppressed_auto_start(id, false).is_ok());
+        rec.db
+            .exec_batch_for_test("UPDATE room SET monitor_paused=1, is_live=0, started_at=NULL")
+            .unwrap();
+        drop(rec);
+        let rec = restart();
+        assert!(rec.auto_suppressed(id));
+        rec.resume_auto(id);
+        drop(rec);
+        let rec = restart();
+        assert!(!rec.auto_suppressed(id));
+        rec.record_manual_stop(id);
+        rec.db
+            .exec_batch_for_test(
+                "UPDATE room SET internal_room_id='61003', is_live=1, monitor_paused=0",
+            )
+            .unwrap();
+        drop(rec);
+        let rec = restart();
+        assert!(!rec.auto_suppressed(id));
+        rec.record_manual_stop(id);
+        assert_eq!(rec.db.soop_manual_stops().unwrap(), [id]);
+        rec.db.delete_room(id).unwrap();
+        rec.db.restore_room(id).unwrap();
+        drop(rec);
+        assert!(!restart().auto_suppressed(id));
+    }
+
+    #[test]
     fn manual_stop_only_blocks_the_same_live_session() {
         let recorder = test_recorder("suppress-next");
         let room = "legacy-suppress-next-room";
@@ -20312,6 +20707,7 @@ mod tests {
         let db = Db::open(Path::new(":memory:")).expect("内存库");
         db.insert_room(
             &RoomRecord {
+                soop_start_source: None,
                 id: "r1".into(),
                 platform: "bilibili".into(),
                 room_key: "1".into(),
@@ -20494,6 +20890,7 @@ mod tests {
     pub(super) fn seed_recovery_session_with_id(db: &Db, source: &Path, id: &str) {
         db.insert_room(
             &RoomRecord {
+                soop_start_source: None,
                 id: "r1".into(),
                 platform: "bilibili".into(),
                 room_key: "1".into(),
@@ -20583,6 +20980,119 @@ mod tests {
             clip_index: 0,
         })
         .expect("建会话");
+    }
+
+    #[test]
+    #[ignore = "requires a disposable low-space test volume in OMNIREC_LOW_SPACE_DIR"]
+    fn disk_pressure_blocks_start_and_classifies_actual_volume() {
+        let path = PathBuf::from(std::env::var_os("OMNIREC_LOW_SPACE_DIR").unwrap());
+        assert!(path.is_dir());
+        assert!(crate::disk::free_bytes(&path).is_some_and(|bytes| bytes < 128 * 1024 * 1024));
+        crate::disk::clear_cache();
+        assert!(!crate::disk::can_start(&path));
+        let status = crate::disk::status(&path);
+        assert_eq!(status, crate::disk::DiskStatus::Low);
+        assert_eq!(
+            classify_abnormal_exit_disk(Some(1), status),
+            Some("disk_full")
+        );
+    }
+
+    #[test]
+    fn soop_handover_groups_survive_restart_and_failed_registration_rolls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let db = Db::open(&path).unwrap();
+        seed_recovery_session(&db, &dir.path().join("a.ts"));
+        db.exec_batch_for_test("UPDATE room SET platform='soop' WHERE id='r1'")
+            .unwrap();
+        let mut next = db.get_session("s1").unwrap().unwrap();
+        next.id = "s2".into();
+        next.file_path = Some(dir.path().join("b.ts").display().to_string());
+        next.source_path = next.file_path.clone();
+        assert!(db
+            .create_recording_segment(&next, false, Some("missing"))
+            .is_err());
+        assert!(db.get_session("s2").unwrap().is_none());
+        db.create_recording_segment(&next, false, Some("s1"))
+            .unwrap();
+        db.mark_handover("s1", "s2").unwrap();
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        let b = db.get_session("s2").unwrap().unwrap();
+        assert_eq!(b.group_id.as_deref(), Some("s1"));
+        assert_eq!(b.clip_index, 1);
+        assert_eq!(db.group_sessions("s1").unwrap().len(), 2);
+        assert_ne!(
+            b.file_path,
+            db.get_session("s1").unwrap().unwrap().file_path
+        );
+        assert_eq!(
+            final_outcome_for_stop(Some("soop_access_changed"), false, false, None),
+            ("finished", "soop_access_changed")
+        );
+    }
+
+    #[test]
+    fn soop_size_warns_once_for_long_gop_or_larger_product() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("test.db")).unwrap();
+        for _ in 0..2 {
+            note_soop_size(&db, "s1", 0, Some(64), 64, 64);
+            note_soop_size(&db, "s1", 1, Some(64), 72, 61);
+            note_soop_size(&db, "s1", 2, Some(64), 63, 70);
+            note_soop_size(&db, "s1", 3, None, 78, 73);
+            note_soop_size(&db, "s1", 4, Some(64), 90, 0);
+        }
+        let events = db
+            .task_event_page(&["session:s1".into()], None, 100)
+            .unwrap()
+            .events;
+        assert_eq!(events.len(), 2);
+        for suffix in ["2 64 72 61", "3 64 63 70"] {
+            assert!(events
+                .iter()
+                .any(|e| e.message.as_ref().unwrap().ends_with(suffix)));
+        }
+    }
+
+    #[tokio::test]
+    async fn soop_interrupted_review_survives_registration_failure_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let source = dir.path().join("live.mp4");
+        let db = Db::open(&path).unwrap();
+        seed_recovery_session(&db, &source);
+        db.exec_batch_for_test(
+            "UPDATE room SET platform='soop' WHERE id='r1';
+            CREATE TRIGGER reject_clock_copy BEFORE INSERT ON recording_recovery_copy
+            BEGIN SELECT RAISE(FAIL, 'test refuse registration'); END;",
+        )
+        .unwrap();
+        let part = segment::part_name(&source, 0);
+        std::fs::write(&source, [7; 210]).unwrap();
+        std::fs::write(&part, [3; 187]).unwrap();
+        db.close_orphan_sessions(&HashSet::new()).unwrap();
+        assert_eq!(recover_parts(&db, &HashSet::new()).await, (0, 0));
+        assert!(Path::new(&part).exists() && manifest_path(&source).exists());
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        db.exec_batch_for_test("DROP TRIGGER reject_clock_copy")
+            .unwrap();
+        assert_eq!(recover_parts(&db, &HashSet::new()).await, (1, 210));
+        assert_eq!(recover_parts(&db, &HashSet::new()).await, (0, 0));
+        assert_eq!(db.recovery_copies("s1").unwrap().len(), 1);
+        let events = db
+            .task_event_page(&["session:s1".to_owned()], None, 100)
+            .unwrap()
+            .events;
+        let reviews: Vec<_> = events
+            .iter()
+            .filter(|e| e.task_id.ends_with(":soop_clock"))
+            .collect();
+        assert_eq!(reviews.len(), 1);
+        assert!(reviews[0].message.as_deref().unwrap().contains("part0000"));
+        assert!(!Path::new(&part).exists());
     }
 
     #[tokio::test]
@@ -21074,10 +21584,10 @@ mod tests {
 
         let first = dir.join("live.clip00.mp4");
         let second = dir.join("live.clip01.mp4");
-        let (path, size) = finish_range(&source, &first, 0, Some(2)).await;
+        let (path, size) = finish_range(&source, &first, 0, Some(2), false).await;
         assert_eq!(path, first);
         assert!(size > 1000, "第一段太小：{size}");
-        let (path, size) = finish_range(&source, &second, 2, None).await;
+        let (path, size) = finish_range(&source, &second, 2, None, false).await;
         assert_eq!(path, second);
         assert!(size > 1000, "第二段太小：{size}");
         assert!(first.is_file() && second.is_file());
@@ -21578,6 +22088,7 @@ mod tests {
     #[test]
     fn plan_clips_consumes_title_change_on_mtime_drift_and_tracks_short_resumed_part() {
         let split = SplitPolicy {
+            soop: false,
             on_title: true,
             max_duration: None,
             max_size: None,
@@ -21729,13 +22240,13 @@ mod tests {
         let mut settings = crate::settings::defaults();
         settings.split_max_duration_sec = 10;
         settings.split_max_size_mb = 5;
-        let policy = SplitPolicy::from_settings(&settings);
+        let policy = SplitPolicy::from_settings(&settings, "bilibili");
         assert_eq!(policy.max_duration, Some(Duration::from_secs(60)));
         assert_eq!(policy.max_size, Some(64 * 1024 * 1024));
 
         settings.split_max_duration_sec = 0;
         settings.split_max_size_mb = 0;
-        let disabled = SplitPolicy::from_settings(&settings);
+        let disabled = SplitPolicy::from_settings(&settings, "bilibili");
         assert_eq!(disabled.max_duration, None);
         assert_eq!(disabled.max_size, None);
 
@@ -23196,8 +23707,8 @@ mod tests {
         assert_eq!(active.process_diagnostics.len(), 1);
         assert_eq!(active.process_diagnostics[0].outcome, "early_exit");
 
-        // 四平台都记录通用诊断字段。
-        for platform in ["bilibili", "douyu", "huya", "douyin"] {
+        // 所有注册平台都记录通用诊断字段。
+        for platform in ["bilibili", "douyu", "huya", "douyin", "soop"] {
             active.diagnostic_recorded = false;
             active.process_diagnostics.clear();
             active.platform = platform.into();
@@ -24450,6 +24961,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn soop_same_encoding_cannot_append_after_rebinding_or_removal() {
+        let mut active = huya_test_active("soop", None, "SOOP", 7);
+        let id = crate::soop_auth::identity();
+        assert!(!active.soop_identity_expired());
+        assert!(!active.requires_soop_segment(None));
+        assert!(active.requires_soop_segment(Some(id)));
+        active.soop_identity = Some(id);
+        assert!(!active.requires_soop_segment(Some(id)));
+        active.soop_identity = Some(id.wrapping_sub(1));
+        assert!(active.soop_identity_expired());
+        assert!(active.requires_soop_segment(Some(id)));
+        assert!(active.requires_soop_segment(None));
+        let attempt = line_exit_attempt(&active).unwrap();
+        assert!(!active.record_line_exit_attempt(&attempt, 1000));
+        stop_test_active(&mut active).await;
+    }
+
+    #[tokio::test]
+    async fn soop_line_failure_is_counted_once_per_process() {
+        let mut active = huya_test_active("soop", None, "SOOP", 7);
+        let attempt = line_exit_attempt(&active).expect("registered stream");
+        assert!(active.record_line_exit_attempt(&attempt, 1_000));
+        assert!(!active.record_line_exit_attempt(&attempt, 1_001));
+        active.platform = "unknown".into();
+        assert!(line_exit_attempt(&active).is_none());
+        stop_test_active(&mut active).await;
+    }
+
+    #[tokio::test]
     async fn huya_exit_helper_tracks_active_and_non_huya_auto_and_scene_helpers_apply() {
         let rec = test_recorder("huya-exit-helper");
         let active = huya_test_active("huya", None, "华为云A", 7);
@@ -24830,6 +25370,7 @@ mod gap_tests {
         let now = started + 2040;
 
         let duration_split = SplitPolicy {
+            soop: false,
             on_title: false,
             max_duration: Some(Duration::from_secs(1800)),
             max_size: None,
@@ -24851,6 +25392,7 @@ mod gap_tests {
 
         // 缺口期间改了两次标题：只消费最后一个，切在恢复后首个有媒体分片之前，不产生空段。
         let title_split = SplitPolicy {
+            soop: false,
             on_title: true,
             max_duration: None,
             max_size: None,
@@ -24868,6 +25410,7 @@ mod gap_tests {
 
         // 最后一片之后的改标题不生成新段；无切分开关也带出整段有效窗口。
         let none = SplitPolicy {
+            soop: false,
             on_title: false,
             max_duration: None,
             max_size: None,
@@ -24879,6 +25422,7 @@ mod gap_tests {
 
         // 按大小仍按实际字节累计：前三片 300 字节触发边界。
         let size_split = SplitPolicy {
+            soop: false,
             on_title: false,
             max_duration: None,
             max_size: Some(300),
@@ -25530,6 +26074,7 @@ mod capture_handoff_tests {
         let mut active = stopped_active("r1", "s1", &source).await;
         active.recording.started_at = 1000;
         active.split = SplitPolicy {
+            soop: false,
             on_title: false,
             max_duration: None,
             max_size: None,

@@ -158,6 +158,10 @@ pub(crate) fn verdict(
     if !info.is_live {
         return SceneVerdict::Offline;
     }
+    // SOOP broadcast transitions are tracked by number in monitor::evidence.
+    if platform == "soop" {
+        return SceneVerdict::Same;
+    }
     let old = if platform == "douyin"
         && live_started_source != Some(crate::platform::douyin::START_SOURCE_START)
     {

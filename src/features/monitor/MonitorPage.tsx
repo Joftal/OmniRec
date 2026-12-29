@@ -1,3 +1,7 @@
+import { soopSourceHint } from "../../lib/soopSource";
+import { isSoopRoomPasswordErrorCode } from "../../lib/soopRoomPassword";
+import { SoopSignInDialog } from "../settings/SoopSignIn";
+import { SoopRoomPassword } from "./SoopRoomPassword";
 import { pollWhileVisible } from "../../lib/windowPolling";
 import { describeError, sanitizeDisplayText } from "../../lib/describeError";
 import { onWindowVisibility } from "../../lib/ipc";
@@ -105,6 +109,7 @@ import {
 } from "./roomMediaSpec";
 import { formatRestore, parseRestoreInfo } from "./restoreState";
 import { liveStatus, recordingGapStatus, recordingStatus } from "./roomStatus";
+import { SoopAccess, soopPeriodText } from "../../components/SoopAccess";
 import { RoomViewSync } from "./roomViewPatch";
 import {
   confirmedRoomTitle,
@@ -118,11 +123,12 @@ import { clockMs, datetime, dateTimeParts, pad, recordedClock } from "../recordi
 import { STATUS_TEXT, StatusLabel, WaitingRemaining } from "../recording/RecordingStatus";
 import { isProxyError } from "../../lib/appNoticeFormat";
 
-const PLATFORMS = ["bilibili", "douyu", "huya", "douyin"];
+const PLATFORMS = ["bilibili", "douyu", "huya", "douyin", "soop"];
 const PLATFORM_DOT: Record<string, string> = {
   bilibili: "#22a7f0",
   douyu: "#ff7a1a",
   huya: "#f5a623",
+  soop: "#007ac5",
   douyin: "#ff2d6f",
 };
 
@@ -137,6 +143,7 @@ const PLATFORM_ALIASES: Record<string, string> = {
   bilibili: "b站 bilibili 哔哩哔哩",
   douyu: "斗鱼 douyu",
   huya: "虎牙 huya",
+  soop: "soop 숲",
   douyin: "抖音 douyin",
 };
 
@@ -171,7 +178,8 @@ const RECORD_FOLLOW_GLOBAL_QN = HIGHEST_QUALITY_QN;
 
 function roomSceneKey(view: RoomView | null | undefined): string {
   if (!view) return "";
-  return `${view.room.isLive}:${view.room.startedAt ?? "offline"}:${view.recording?.sessionId ?? "none"}`;
+  const broadcast = view.room.platform === "soop" ? view.room.internalRoomId : "";
+  return `${broadcast ?? ""}:${view.room.isLive}:${view.room.startedAt ?? "offline"}:${view.recording?.sessionId ?? "none"}`;
 }
 
 function recordSettingsSignature(settings: RecordMenuSettings | null): string {
@@ -326,11 +334,13 @@ function MonitorDiagnostics({
         .map((line) => describeError(line, { t: (key, params) => params ? t(key, params) : t(key) }))
         .join("\n")
     : null;
+  const period = soopPeriodText(status, t);
   const diagnosis = appendMonitorDiagnostics(
     [
       roomLabel,
       `${t("monitor.lastChecked")}: ${lastCheckedAt ? new Date(lastCheckedAt * 1000).toLocaleString() : "—"}`,
       `${t("monitor.nextCheck")}: ${nextCheck}`,
+      ...(period ? [period] : []),
       `${t("monitor.failures")}: ${status?.errorCount ?? 0}`,
       `${t("monitor.lastError")}: ${safeError ?? "—"}`,
     ],
@@ -344,6 +354,7 @@ function MonitorDiagnostics({
 
   return (
     <>
+      {period && <div className="border-t border-line px-3 py-2 text-caption text-muted">{period}</div>}
       <div className="flex items-center gap-3 border-t border-line px-3 py-2">
         <span className="shrink-0 text-caption text-faint">{t("monitor.nextCheck")}</span>
         <span className="min-w-0 flex-1 truncate text-right text-body text-ink-soft">{nextCheck}</span>
@@ -412,10 +423,10 @@ function size(bytes: number): string {
   return (unit === 0 ? String(Math.round(value)) : value.toFixed(1)) + " " + units[unit];
 }
 
-function hhmm(seconds: number): string {
+function hhmm(seconds: number, showSeconds = false): string {
   if (!seconds) return "—";
   const date = new Date(seconds * 1000);
-  return pad(date.getHours()) + ":" + pad(date.getMinutes());
+  return pad(date.getHours()) + ":" + pad(date.getMinutes()) + (showSeconds ? ":" + pad(date.getSeconds()) : "");
 }
 
 type SortKey = "live" | "record";
@@ -767,6 +778,9 @@ export default function MonitorPage({
 
   const [recordOptions, setRecordOptions] = useState<StreamOptionsSnapshot | null>(null);
   const [viewOptions, setViewOptions] = useState<StreamOptionsSnapshot | null>(null);
+  // SOOP 的同高档无法从编号还原名称。仅复用同场目录中的标签，线路和权限始终重新查询。
+  const [soopCatalog, setSoopCatalog] = useState<Partial<Record<"record" | "view",
+    Pick<StreamOptionsSnapshot, "roomId" | "sceneKey" | "qualities">>>>({});
   const [recordOptionsLoad, setRecordOptionsLoad] = useState<LineLoadState>("idle");
   const [lineBusy, setLineBusy] = useState(false);
   const recordOptionsRequest = useRef(0);
@@ -780,6 +794,9 @@ export default function MonitorPage({
   const previousRoomSignature = useRef("");
   const previousSettingsSignature = useRef("");
   const settingsRequest = useRef(0);
+  const retryRecording = useRef<string | null>(null);
+  const [loginRoom, setLoginRoom] = useState<RoomRecord | null>(null);
+  const [passwordRoom, setPasswordRoom] = useState<RoomRecord | null>(null);
   const [removeDone, setRemoveDone] = useState(false);
 
   const fetchRecordSettings = useCallback(async (): Promise<RecordMenuSettings | null> => {
@@ -1249,13 +1266,16 @@ export default function MonitorPage({
       target?: { qn: number; label?: string | null } | null;
     },
   ): string => {
+    const catalog = platform === "soop" ? soopCatalog[mode] : null;
+    const loaded = sources?.loaded ?? (catalog?.roomId === roomId && catalog.sceneKey === roomSceneKey(selected)
+      && selected?.room.id === roomId ? catalog.qualities.find(entry => entry.qn === qn) : null);
     const resolved = resolveQualityLabel({
       roomId,
       platform,
       qn,
       mode,
-      loaded: sources?.loaded
-        ? { roomId, platform, qn: sources.loaded.qn, label: sources.loaded.label }
+      loaded: loaded
+        ? { roomId, platform, qn: loaded.qn, label: loaded.label }
         : null,
       target: sources?.target
         ? { roomId, platform, qn: sources.target.qn, label: sources.target.label }
@@ -1381,6 +1401,12 @@ export default function MonitorPage({
         qualities: next.qualities,
         lines: next.lines as LineOption[],
       };
+      if (roomSync.current.find(view => view.room.id === roomId)?.room.platform === "soop") {
+        setSoopCatalog(previous => ({
+          ...previous,
+          [recording ? "record" : "view"]: { roomId, sceneKey: key.sceneKey, qualities: next.qualities },
+        }));
+      }
       if (recording) {
         setRecordOptions(snapshot);
         setRecordOptionsLoad("success");
@@ -1533,6 +1559,7 @@ export default function MonitorPage({
     savedLine: string | null,
     items: LineOption[] | null,
     loadState: LineLoadState = "idle",
+    autoHint?: string,
   ): SelectOption[] => {
     const list = items ?? [];
     const savedCodec = recordSettings
@@ -1545,10 +1572,9 @@ export default function MonitorPage({
       {
         value: "",
         label: t("monitor.lineAuto"),
-        hint:
-          savedCodec && savedFormat
-            ? t("monitor.lineAutoHint", { codec: savedCodec, format: savedFormat })
-            : undefined,
+        hint: autoHint ?? (savedCodec && savedFormat
+          ? t("monitor.lineAutoHint", { codec: savedCodec, format: savedFormat })
+          : undefined),
       },
     ];
     const labels = formatLineOptionLabels(list, translate, lineText);
@@ -1614,7 +1640,22 @@ export default function MonitorPage({
     const isRecording = Boolean(view.recording);
     void run(
       view.room.id,
-      () => (isRecording ? recordStop(view.room.id) : recordStart(view.room.id)),
+      async () => {
+        if (isRecording) return recordStop(view.room.id);
+        try {
+          return await recordStart(view.room.id);
+        } catch (error) {
+          if (view.room.platform !== "soop") throw error;
+          const code = (error as {code?: string})?.code;
+          if (code === "soop_login") {
+            setLoginRoom(view.room);
+            return;
+          }
+          if (!isSoopRoomPasswordErrorCode(code)) throw error;
+          retryRecording.current = view.room.id;
+          setPasswordRoom(view.room);
+        }
+      },
       "record",
     );
   };
@@ -1819,6 +1860,7 @@ export default function MonitorPage({
             >
               {titleMissing ? <span className="text-faint">{pageTitle}</span> : pageTitle}
             </span>
+            <SoopAccess access={view.soopAccess} />
           </span>
         </span>
         <span className="min-w-0">
@@ -1971,6 +2013,7 @@ export default function MonitorPage({
               />
             }
             items={[
+              ...(room.platform === "soop" ? [{ key: "room-password", label: t("soop.room"), onSelect: () => setPasswordRoom(room) }] : []),
               {
                 key: "detail",
                 label: t("monitor.detailSettings"),
@@ -2080,6 +2123,8 @@ export default function MonitorPage({
     const recordLinesLoadState: LineLoadState =
       recordOptionsLoad === "success" && !matchedRecordControls ? "idle" : recordOptionsLoad;
     const availableLines = recordControls?.lines ?? null;
+    const linePolicy = soopSourceHint(room.platform, recordLinesLoadState === "success" ? availableLines : null)
+      ?? (room.platform === "soop" ? "soop.sourcePolicy" : "monitor.linePolicy");
     const cleanedActualQuality = stripQualityMediaSuffix(recording?.quality);
     const actualQuality = cleanedActualQuality
       ? (qualityText(cleanedActualQuality) || cleanedActualQuality)
@@ -2236,11 +2281,17 @@ export default function MonitorPage({
     const lineStatusText = loadHint || (qualityState === "alternate"
       ? t("monitor.lineStatusAlternate", { line: actualLineBase })
       : "");
+    const singleCandidate = linePolicy === "soop.singleHls"
+      ? availableLines?.find(line => !line.unavailableReason && line.candidates === 1)
+      : null;
+    const autoHint = room.platform === "soop"
+      ? singleCandidate ? lineEstimateHint(singleCandidate) : t(linePolicy)
+      : undefined;
     const previewLineLabel = loadHint || (previewLine
       ? lineEstimateHint(previewLine)
-      : !room.recordLine && savedCodecLabel && savedFormatLabel
+      : autoHint ?? (!room.recordLine && savedCodecLabel && savedFormatLabel
         ? t("monitor.lineAutoHint", { codec: savedCodecLabel, format: savedFormatLabel })
-        : t("monitor.lineQualityPending"));
+        : t("monitor.lineQualityPending")));
     const panelTargetQuality = qualityLabelForQn(room.platform, room.id, room.recordQn, "record", {
       loaded: recordControls?.qualities.find((quality) => quality.qn === room.recordQn),
       target: recording ? { qn: recording.targetQn, label: recording.targetQuality } : null,
@@ -2323,7 +2374,12 @@ export default function MonitorPage({
             <div className="mt-3 flex items-center gap-2 text-body">
               <StatusLabel status={panelStatus} />
               {room.isLive && room.startedAt ? (
-                <span className="tnum text-muted">{t("monitor.detailStarted")} {hhmm(room.startedAt)}</span>
+                <span className="tnum text-muted">{t("monitor.detailStarted")} {hhmm(room.startedAt, room.platform === "soop" && room.soopStartSource?.endsWith("_second"))}
+                  {room.platform === "soop" && room.soopStartSource && <>
+                    {" · "}{t(room.soopStartSource.startsWith("favorite_") ? "soop.favoriteStart" : "soop.stationStart")}
+                    {" · "}{t(room.soopStartSource.endsWith("_minute") ? "soop.minutePrecision" : "soop.secondPrecision")}
+                  </>}
+                </span>
               ) : null}
             </div>
             <h3 className="mt-1.5 text-heading font-semibold leading-[22px] text-ink">
@@ -2425,6 +2481,7 @@ export default function MonitorPage({
                 size="sm"
                 align="end"
                 items={[
+                  ...(room.platform === "soop" ? [{ key: "room-password", label: t("soop.room"), onSelect: () => setPasswordRoom(room) }] : []),
                   {
                     key: "browser",
                     label: t("monitor.openBrowser"),
@@ -2615,6 +2672,9 @@ export default function MonitorPage({
                   {room.lastCheckedAt ? timeAgo(room.lastCheckedAt, locale) : "—"}
                 </span>
               </div>
+              {view.soopAccess && <div className="border-t border-line px-3 py-2">
+                <SoopAccess access={view.soopAccess} />
+              </div>}
               <MonitorDiagnostics
                 roomId={room.id}
                 roomLabel={`${room.hostName || room.roomKey} · ${
@@ -2801,7 +2861,7 @@ export default function MonitorPage({
               <div className="flex items-center gap-3 border-t border-line px-3 py-2">
                 <span className="flex min-w-[72px] shrink-0 items-center gap-1 text-caption text-faint">
                   {t("monitor.line")}
-                  <InfoTip content={t("monitor.linePolicy")} field={t("monitor.line")} />
+                  <InfoTip content={t(linePolicy)} field={t("monitor.line")} />
                 </span>
                 <SelectMenu
                   value={resolveLineValue(room.recordLine, availableLines)}
@@ -2816,7 +2876,7 @@ export default function MonitorPage({
                   onOpenChange={(open) => {
                     if (open) void loadOptions(room.id, room.recordQn, true, true);
                   }}
-                  options={lineOptionsFor(room.recordLine, availableLines, recordLinesLoadState)}
+                  options={lineOptionsFor(room.recordLine, availableLines, recordLinesLoadState, autoHint)}
                   className="min-w-0 flex-1 justify-between"
                 />
                 <button
@@ -2850,7 +2910,7 @@ export default function MonitorPage({
                   </p>
                 ) : null}
                 <p>{t("monitor.qualityPolicy")}</p>
-                <p>{t("monitor.linePolicy")}</p>
+                <p>{t(linePolicy)}</p>
               </div>
             </div>
             {availableLines && availableLines.length === 0 ? (
@@ -2871,6 +2931,16 @@ export default function MonitorPage({
         onOpenChange={setAddOpen}
         onAdded={() => load()}
       />
+      {loginRoom && <SoopSignInDialog close={() => setLoginRoom(null)} onSuccess={() => {
+        const view = views.find(v => v.room.id === loginRoom.id);
+        if (view && !view.recording && view.room.internalRoomId === loginRoom.internalRoomId) toggleRecording(view);
+      }}/>}
+      {passwordRoom && <SoopRoomPassword room={passwordRoom}
+        manual={retryRecording.current === passwordRoom.id}
+        close={() => { retryRecording.current = null; setPasswordRoom(null); }}
+        granted={retryRecording.current === passwordRoom.id
+          ? () => void run(passwordRoom.id, () => recordStart(passwordRoom.id), "record")
+          : undefined}/>}
       <ImportFollowsDialog
         open={importOpen}
         onOpenChange={setImportOpen}

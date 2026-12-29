@@ -773,7 +773,20 @@ test("Douyin import keeps start time and source together, without carrying an ol
   }
 });
 
-test("canTriggerFollowImport allows Douyin live-first import but keeps other platforms on ready", () => {
+test("SOOP accepts a partial preview but blocks empty, failed, refreshing and duplicate submissions", () => {
+  const partial = { phase: "partial", source: "soop", userCount: 4, importing: false };
+  assert.equal(canTriggerFollowImport(partial), true);
+  assert.equal(canTriggerFollowImport({ ...partial, userCount: 0 }), false);
+  assert.equal(canTriggerFollowImport({ ...partial, importing: true }), false);
+  for (const phase of ["follows", "followError", "statusError"]) {
+    assert.equal(canTriggerFollowImport({ ...partial, phase }), false);
+  }
+  for (const source of ["bilibili", "douyu", "huya", "douyin"]) {
+    assert.equal(canTriggerFollowImport({ ...partial, source }), false);
+  }
+});
+
+test("canTriggerFollowImport allows Douyin live-first import but keeps other platforms on ready while loading", () => {
   assert.equal(
     canTriggerFollowImport({ phase: "follows", source: "douyin", userCount: 3, importing: false }),
     true,
@@ -2814,6 +2827,55 @@ test("docs 288 line labels distinguish unloaded, loading, failed, unconfirmed, a
   assert.match(monitor, /lineStatusUnconfirmed/);
   assert.match(monitor, /lineStatusAlternate/);
   assert.match(monitor, /lineAlternateActual/);
-  assert.match(monitor, /lineOptionsFor\(room\.recordLine, availableLines, recordLinesLoadState\)/);
+  assert.match(monitor, /lineOptionsFor\(room\.recordLine, availableLines, recordLinesLoadState, autoHint\)/);
   assert.doesNotMatch(monitor, /opts\.push\(\{ value: savedLine, label: t\("monitor\.lineUnavailable"\) \}\)/);
+});
+
+test("SOOP access, storage and login notices distinguish blocked operations from login failures", async () => {
+  for (const lang of ["zh-CN", "en-US"]) {
+    const translation = JSON.parse(readFileSync(new URL(`../src/i18n/${lang}.json`, import.meta.url)));
+    const i18n = createInstance();
+    await i18n.init({ lng: lang, resources: { [lang]: { translation } } });
+    const t = (key, params) => i18n.t(key, params);
+    for (const [code, name] of [
+      ["soop_login", "loginError"], ["soop_room_password", "roomError"],
+      ["soop_room_password_invalid", "roomWrongPassword"],
+      ["soop_record_denied", "recordDenied"], ["soop_watch_denied", "watchDenied"],
+      ["soop_age", "age"], ["soop_region", "region"], ["soop_restricted", "restricted"],
+      ["soop_service", "service"], ["soop_subscription", "subscription"],
+    ]) {
+      const notice = formatAppNotice({ kind: "soop_access", code, hostName: "channel" }, t);
+      assert.equal(notice.body, translation.soop[name]);
+      assert.equal(describeError({ code }, { t, lng: lang }), translation.soop[name]);
+    }
+    const pending = formatAppNotice({ kind: "soop_storage_pending", hostName: "SOOP" }, t);
+    assert.equal(pending.body, translation.soop.storagePending);
+    for (const [code, name] of [
+      ["soop_remember_failed", "keepBinding"], ["soop_storage_capacity", "storageCapacity"],
+      ["soop_credentials", "invalidCredentials"], ["soop_challenge", "verificationRequired"],
+      ["soop_identity_conflict", "identityConflict"],
+      ["soop_unavailable", "unavailable"], ["soop_verification", "verifyError"],
+    ]) {
+      assert.equal(describeError({ code }, { t, lng: lang }), translation.soop[name]);
+    }
+    assert.equal(typeof translation.account.summaryAttention, "string");
+    assert.equal(typeof translation.media.hotkeysHintNoChat, "string");
+    assert.equal(typeof translation.media.deleteAllBodyNoChat, "string");
+    assert.doesNotMatch(translation.media.hotkeysHintNoChat, /弹幕|danmaku/i);
+    assert.doesNotMatch(translation.media.deleteAllBodyNoChat, /弹幕|字幕|烧录|chat|subtitle|burned/i);
+  }
+  const accountSection = readFileSync(
+    new URL("../src/features/settings/AccountSection.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(accountSection, /strictlyExpired/);
+  assert.match(accountSection, /account\.summaryAttention/);
+  assert.match(accountSection, /stats\.checkable/);
+  const roomRecordings = readFileSync(
+    new URL("../src/features/media/RoomRecordingsPage.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(roomRecordings, /media\.hotkeysHintNoChat/);
+  assert.match(roomRecordings, /media\.deleteAllBodyNoChat/);
+  assert.match(roomRecordings, /supportsChat \? "grid-cols-3" : "grid-cols-2"/);
 });

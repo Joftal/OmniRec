@@ -5,7 +5,11 @@ import type { RoomRecord } from "./RoomRecord";
 /**
  * 监控页列表项 = 房间 + 实时录制状态 + 最近的错误。
  */
-export type RoomView = { room: RoomRecord, recording: RecordingInfo | null,
+export type RoomView = {
+/**
+ * SOOP 最近的观看与录制权限证据，按当前身份和直播编号隔离。
+ */
+soopAccess?: [string, string], room: RoomRecord, recording: RecordingInfo | null,
 /**
  * 无活动快照时的过渡阶段（starting / finalizing）。仅供展示，不代表正在采集。
  */

@@ -19,6 +19,8 @@ import {
   huyaQrPoll,
   huyaQrStart,
   huyaRefreshNow,
+  soopVerify,
+  soopForget,
   isTauri,
   onAccountRefresh,
   onWindowVisibility,
@@ -27,6 +29,7 @@ import {
   type QrTicket,
   type RefreshStatus,
 } from "../../lib/ipc";
+import { SoopAccountImpact, SoopSignIn } from "./SoopSignIn";
 import { formatCountdown, useSecondsLeft } from "../../lib/countdown";
 import { Button, Segmented, StatusBadge, cx } from "../../components/ui/Controls";
 import { SearchField } from "../../components/arc/search-field/search-field";
@@ -44,9 +47,13 @@ import { useProxyRuntime } from "../../lib/proxy";
 
 export type AccountFocusTarget = { platform: string; nonce: number };
 
+function needsAttention(cred: CredentialInfo | undefined) {
+  return cred?.status === "expired" || (cred?.platform === "soop" && cred.refreshStatus.outcome === "failed");
+}
+
 type FilterKey = "all" | "connected" | "expired" | "disconnected";
 type AuthTab = "qr" | "cookie";
-type Platform = "bilibili" | "douyu" | "huya" | "douyin";
+type Platform = "bilibili" | "douyu" | "huya" | "douyin" | "soop";
 
 type PlatformSpec = {
   id: Platform;
@@ -109,6 +116,14 @@ const PLATFORM_SPECS: readonly PlatformSpec[] = [
     autoRefreshOnKey: "account.autoRefreshOnDouyin",
     noRefreshKey: "account.douyinNoRefresh",
     refreshNow: douyinRefreshNow,
+  },
+  {
+    id: "soop",
+    supportsQr: false,
+    hintKey: "soop.hint",
+    autoRefreshOnKey: "soop.remembered",
+    noRefreshKey: "soop.notRemembered",
+    refreshNow: soopVerify,
   },
 ];
 
@@ -783,20 +798,34 @@ export default function AccountSection({
   const stats = useMemo(() => {
     let connected = 0;
     let expired = 0;
+    let strictlyExpired = 0;
     let disconnected = 0;
     let refreshable = 0;
+    let checkable = 0;
     for (const spec of PLATFORM_SPECS) {
       const cred = credMap.get(spec.id);
       if (!cred) {
         disconnected += 1;
-      } else if (cred.status === "expired") {
-        expired += 1;
       } else {
-        connected += 1;
-        if (cred.refreshable) refreshable += 1;
+        if (cred.status !== "expired") checkable += 1;
+        if (cred.status === "expired") strictlyExpired += 1;
+        if (needsAttention(cred)) {
+          expired += 1;
+        } else {
+          connected += 1;
+          if (cred.refreshable) refreshable += 1;
+        }
       }
     }
-    return { total: PLATFORM_SPECS.length, connected, expired, disconnected, refreshable };
+    return {
+      total: PLATFORM_SPECS.length,
+      connected,
+      expired,
+      strictlyExpired,
+      disconnected,
+      refreshable,
+      checkable,
+    };
   }, [credMap]);
 
   // 如果当前停在「需处理」筛选而所有失效项已被修复，自动回到「全部」。
@@ -811,7 +840,7 @@ export default function AccountSection({
     const q = query.trim().toLowerCase();
     const matched = PLATFORM_SPECS.filter((spec) => {
       const cred = credMap.get(spec.id);
-      const isExpired = cred?.status === "expired";
+      const isExpired = needsAttention(cred);
       const isConnected = Boolean(cred) && !isExpired;
 
       if (filter === "connected" && !isConnected) return false;
@@ -830,7 +859,7 @@ export default function AccountSection({
     const rank = (spec: PlatformSpec) => {
       const cred = credMap.get(spec.id);
       if (!cred) return 2;
-      return cred.status === "expired" ? 0 : 1;
+      return needsAttention(cred) ? 0 : 1;
     };
     return [...matched].sort((a, b) => rank(a) - rank(b));
   }, [credMap, filter, query, t]);
@@ -906,7 +935,9 @@ export default function AccountSection({
                 onClick={() => setFilter("expired")}
                 className="focus-ring rounded font-medium text-warn hover:underline"
               >
-                {t("account.summaryExpired", { count: stats.expired })}
+                {stats.strictlyExpired === stats.expired
+                  ? t("account.summaryExpired", { count: stats.expired })
+                  : t("account.summaryAttention", { count: stats.expired })}
               </button>
             </>
           ) : null}
@@ -925,7 +956,7 @@ export default function AccountSection({
           variant="secondary"
           loading={checkingAll}
           loadingLabel={t("account.checkingAll")}
-          disabled={Object.keys(checkingPlatforms).length > 0 || stats.connected === 0 || items === null}
+          disabled={Object.keys(checkingPlatforms).length > 0 || stats.checkable === 0 || items === null}
           onClick={() => void checkAllRefreshable()}
         >
           <RefreshCw className="h-3.5 w-3.5" />
@@ -1012,7 +1043,7 @@ export default function AccountSection({
                       <div className="flex min-w-0 flex-1 items-center gap-1.5">
                         <span className="shrink-0 text-strong font-semibold text-ink">{name}</span>
                         <StatusBadge size="sm">
-                          {spec.supportsQr ? t("account.methodQr") : t("account.methodCookie")}
+                          {spec.id === "soop" ? t("soop.method") : spec.supportsQr ? t("account.methodQr") : t("account.methodCookie")}
                         </StatusBadge>
                       </div>
                       <StatusBadge size="sm">{t("account.notConnected")}</StatusBadge>
@@ -1030,7 +1061,7 @@ export default function AccountSection({
                         <span className="truncate text-meta text-faint">
                           {spec.supportsQr
                             ? t("account.catalogFooterQr")
-                            : t("account.catalogFooterCookie")}
+                            : spec.id === "soop" ? t("soop.method") : t("account.catalogFooterCookie")}
                         </span>
                         <Button
                           size="sm"
@@ -1053,13 +1084,13 @@ export default function AccountSection({
               const hasRefreshWarn = statusWarn && Boolean(item.refreshStatus.message);
 
               const autoRefreshDesc = expired
-                ? t(spec.supportsQr ? "account.expiredHintQr" : "account.expiredHintCookie")
+                ? t(spec.id === "soop" ? "soop.expired" : spec.supportsQr ? "account.expiredHintQr" : "account.expiredHintCookie")
                 : item.refreshable
                   ? t(spec.autoRefreshOnKey)
                   : t(spec.noRefreshKey);
 
               const checkSummary =
-                item.refreshable && !expired
+                (item.refreshable || spec.id === "soop") && !expired
                   ? item.refreshStatus.checkedAt > 0
                     ? t("account.refreshChecked", {
                         time: refreshTime(item.refreshStatus.checkedAt),
@@ -1133,9 +1164,15 @@ export default function AccountSection({
                   </div>
 
                   <div className="mt-auto">
-                    <div className="mt-3 flex items-center justify-between gap-2 border-t border-line/70 pt-2.5">
+                    {spec.id === "soop" && confirming === "soop" && <SoopAccountImpact/>}
+                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-line/70 pt-2.5">
                       <span className="truncate font-mono text-meta tabular-nums text-faint">
-                        {t("account.cookieCount", { n: item.cookieNames.length })}
+                        {spec.id === "soop" ? item.refreshable && (
+                          <Button variant="ghost" size="sm" disabled={isChecking || isLoggingOut}
+                            onClick={() => void soopForget().then(load).catch(err => notify.error(describeError(err)))}>
+                            {t("soop.forget")}
+                          </Button>
+                        ) : t("account.cookieCount", { n: item.cookieNames.length })}
                       </span>
                       <div className="flex shrink-0 items-center gap-1">
                         {expired ? (
@@ -1146,7 +1183,7 @@ export default function AccountSection({
                             disabled={isLoggingOut}
                             onClick={() => openAuthModal(spec.id)}
                           >
-                            {t(spec.supportsQr ? "account.relogin" : "account.updateCookie")}
+                            {t(spec.id === "soop" || spec.supportsQr ? "account.relogin" : "account.updateCookie")}
                           </Button>
                         ) : (
                           <>
@@ -1166,7 +1203,7 @@ export default function AccountSection({
                               disabled={isLoggingOut}
                               onClick={() => openAuthModal(spec.id)}
                             >
-                              {t("account.updateShort")}
+                              {t(spec.id === "soop" ? "soop.change" : "account.updateShort")}
                             </Button>
                           </>
                         )}
@@ -1226,7 +1263,7 @@ export default function AccountSection({
                   <div className="truncate text-caption text-faint">
                     {modalCred?.accountName
                       ? t("account.modalCurrentUser", { name: modalCred.accountName })
-                      : t("account.cookieHint")}
+                      : t(modalPlatform === "soop" ? "soop.method" : "account.cookieHint")}
                   </div>
                 </div>
               </div>
@@ -1254,7 +1291,13 @@ export default function AccountSection({
               ) : null}
 
               {/* 扫码面板 */}
-              {authTab === "qr" && modalSpec.supportsQr ? (
+              {modalPlatform === "soop" ? (
+                <SoopSignIn current={modalCred?.uid} close={closeAuthModal} onSuccess={(saved) => {
+                  closeAuthModal();
+                  notify.success(t("account.savedAs", { name: saved.accountName }));
+                  void load();
+                }} />
+              ) : authTab === "qr" && modalSpec.supportsQr ? (
                 <div className="flex flex-col items-center gap-3 py-1 text-center">
                   <div className="flex h-[168px] w-[168px] items-center justify-center overflow-hidden rounded-hero border border-line bg-white p-2.5 shadow-[var(--shadow-qr)]">
                     {qr && qr.platform === modalPlatform ? (

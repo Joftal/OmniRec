@@ -360,6 +360,7 @@ mod tests {
 
     fn rules_room(id: &str, include: Option<&str>, exclude: Option<&str>) -> RoomRecord {
         RoomRecord {
+            soop_start_source: None,
             id: id.into(),
             platform: "bilibili".into(),
             room_key: "100".into(),

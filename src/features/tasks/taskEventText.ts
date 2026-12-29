@@ -1203,6 +1203,21 @@ export function formatTaskMessage(
 ): TaskMessageDisplay | null {
   if (message == null) return null;
   const trimmed = message.trim();
+  if (trimmed === "SOOP 授权已变更，已在同场另起分片") {
+    return plainMessage(translate("tasks.repair.soopIdentity"));
+  }
+  const size = /^SOOP 分片超出目标 (\d+) (\d+) (\d+) (\d+)$/.exec(trimmed);
+  if (size) {
+    const bytes = (value: string) => BigInt(value).toLocaleString(lang?.startsWith("zh") ? "zh-CN" : "en-US") + " B";
+    return plainMessage(translate("tasks.repair.soopSize", {
+      index: size[1], limit: bytes(size[2]), source: bytes(size[3]), output: bytes(size[4]),
+    }));
+  }
+  const clockReview = "SOOP 分片时间待核实，已保留可用原片。位置：";
+  if (trimmed.startsWith(clockReview)) {
+    const locations = trimmed.slice(clockReview.length);
+    return plainMessage(translate("tasks.repair.soopClock", { locations }));
+  }
   if (trimmed.startsWith(REPAIR_PREFIX)) {
     const parsed = parseRepairMessage(trimmed);
     if (parsed) return formatRepair(parsed, translate, lang);

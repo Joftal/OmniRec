@@ -24,6 +24,7 @@ pub(crate) fn platform_media_suffixes(platform: &str) -> &'static [&'static str]
         ],
         "douyu" => &["douyucdn.cn", "douyucdn.com", "douyu.com"],
         "huya" => &["huya.com", "huyacdn.com"],
+        "soop" => &["sooplive.com"],
         "douyin" => &[
             "douyincdn.com",
             "douyincdn.net",
@@ -63,6 +64,7 @@ impl DenyReason {
 pub(crate) struct Policy {
     platform: String,
     candidate_host: String,
+    pub(super) soop_identity: Option<u64>,
     candidate_path: String,
     candidate_https_443: bool,
     allow_loopback: bool,
@@ -107,12 +109,21 @@ impl Policy {
                 domain
             }
         };
+        if platform.eq_ignore_ascii_case("soop") && !allow_loopback {
+            if !candidate_host.ends_with(".sooplive.com") {
+                return Err(DenyReason::Domain);
+            }
+            if candidate.scheme() != "https" || port != 443 {
+                return Err(DenyReason::Scheme);
+            }
+        }
         if !allow_loopback && !matches!(port, 80 | 443) {
             return Err(DenyReason::Port);
         }
         Ok(Self {
             platform: platform.to_ascii_lowercase(),
             candidate_host,
+            soop_identity: None,
             candidate_path: candidate.path().to_string(),
             candidate_https_443: candidate.scheme() == "https"
                 && candidate.port_or_known_default() == Some(443),
@@ -120,9 +131,32 @@ impl Policy {
         })
     }
 
+    pub(super) fn bind_identity(mut self, candidate: &crate::platform::StreamCandidate) -> Self {
+        if self.platform == "soop" {
+            self.soop_identity = candidate
+                .attrs
+                .get("soopIdentity")
+                .map(|id| id.parse().unwrap_or(0)); // 无效授权标记绝不能降级为公开流。
+        }
+        self
+    }
+    pub(super) fn identity_current(&self) -> bool {
+        self.soop_identity
+            .is_none_or(|id| id == crate::soop_auth::identity())
+    }
+
     /// 校验完整 URL；只检查字面地址与域名范围，直连的真实解析结果另由 [`resolve_public`] 校验。
     /// 始终执行普通域名策略，不接受仅根 FLV 302 跳转才可用的 CDN 特例。
     pub(crate) fn validate_url(&self, url: &Url) -> Result<(), DenyReason> {
+        if !self.identity_current() {
+            return Err(DenyReason::Credentials);
+        }
+        if self.platform == "soop"
+            && !self.allow_loopback
+            && (url.scheme() != "https" || url.port().is_some())
+        {
+            return Err(DenyReason::Scheme);
+        }
         if !matches!(url.scheme(), "http" | "https") {
             return Err(DenyReason::Scheme);
         }

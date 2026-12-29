@@ -71,6 +71,11 @@ fn build_route_client(route: &Route) -> Result<reqwest::Client, PlatformError> {
         .redirect(reqwest::redirect::Policy::none())
         // 关闭 reqwest/hyper 的协议层自动重试，失败重试只由上层在安全边界决定。
         .retry(reqwest::retry::never());
+    if route.platform == super::soop::ID {
+        // SOOP 短时取流结束后，客户端仍常驻路由池。为定时清扫留出一个周期，
+        // 使空闲连接在 60 秒内释放，同时保留连续接口请求的连接复用。
+        builder = builder.pool_idle_timeout(Duration::from_secs(20));
+    }
     if uses_proxy {
         let endpoint = route
             .endpoint
@@ -1776,6 +1781,48 @@ mod tests {
 
     const MATRIX_CHILD_ENV: &str = "OMNIREC_HTTP_MATRIX_CHILD";
     const MATRIX_TEST_NAME: &str = "platform::http::tests::proxy_http_acceptance_matrix";
+
+    #[tokio::test]
+    #[ignore = "Measures actual idle keep-alive expiry on loopback, up to 55 seconds"]
+    async fn soop_idle_connections_close_for_direct_and_proxy_routes() {
+        use crate::proxy::{Purpose, Route};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn check(direct: bool) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let route = Route::new(
+                "soop",
+                Purpose::Stream,
+                (!direct).then(|| endpoint.clone()),
+                direct,
+                1,
+                None,
+            );
+            let client = super::build_route_client(&route).unwrap();
+            let peer = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                for _ in 0..2 {
+                    let head = read_mock_head(&mut socket).await.unwrap();
+                    assert_eq!(head.starts_with("GET /"), direct);
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok").await.unwrap();
+                }
+                assert_eq!(socket.read(&mut [0; 1]).await.unwrap(), 0);
+            });
+            for _ in 0..2 {
+                let response = client.get(&endpoint).send().await.unwrap();
+                assert_eq!(response.text().await.unwrap(), "ok");
+            }
+            // Keep the client alive, as the application route pool does after the last request.
+            tokio::time::timeout(Duration::from_secs(55), peer)
+                .await
+                .expect("idle connection retained")
+                .unwrap();
+            drop(client);
+        }
+        tokio::join!(check(true), check(false));
+    }
 
     async fn read_mock_head(socket: &mut tokio::net::TcpStream) -> Option<String> {
         use tokio::io::AsyncReadExt;

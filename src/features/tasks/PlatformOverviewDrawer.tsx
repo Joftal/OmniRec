@@ -9,6 +9,7 @@ import InlineAlert from "../../components/ui/InlineAlert";
 import { sanitizeDisplayText } from "../../lib/describeError";
 import { activateFocusTrap } from "../../lib/focusTrap";
 import { layerHandlesKey } from "../../lib/keyboard";
+import { SoopAccess, soopAccessText, soopPeriodText } from "../../components/SoopAccess";
 import type { RoomView } from "../../lib/bindings/RoomView";
 import { recordingForRun, runStatus } from "./runStatus.ts";
 import { platformSupportsQr } from "./taskListLogic.ts";
@@ -225,7 +226,7 @@ export default function PlatformOverviewDrawer({
   if (row.login === "expired") {
     const knownPlatform =
       row.id === "bilibili" || row.id === "douyu" || row.id === "huya" || row.id === "douyin";
-    const expiredBodyKey = knownPlatform
+    const expiredBodyKey = row.id === "soop" ? "noticeExpiredBodySoop" : knownPlatform
       ? platformSupportsQr(row.id)
         ? "noticeExpiredBodyQr"
         : "noticeExpiredBodyCookie"
@@ -688,8 +689,18 @@ export default function PlatformOverviewDrawer({
                           ? tr("roomRecordingPaused")
                           : tr("roomRecordingUnconfirmed")
                     : "";
+                  const monitor = item.soopMonitor;
+                  const schedule = monitor ? [
+                    soopPeriodText(monitor, t),
+                    monitor.lastCheckedAt && monitor.lastOutcome === "ok"
+                      ? [t("monitor.lastChecked"), new Date(monitor.lastCheckedAt * 1000).toLocaleTimeString()].join(" ") : "",
+                    monitor.inflight ? t("monitor.checking")
+                      : [t("monitor.nextCheck"), t("monitor.inSeconds", { n: monitor.nextCheckInSecs })].join(" "),
+                  ].filter(Boolean).join(" · ") : "";
                   const rowTitle = [
                     stateFullText,
+                    schedule,
+                    soopAccessText(item.soopAccess, t),
                     item.recording ? recordingText : "",
                     tr("roomRouteLabel", { route: routeText }),
                     item.checking ? tr("roomChecking") : "",
@@ -724,6 +735,8 @@ export default function PlatformOverviewDrawer({
                             <span className="shrink-0 text-meta text-faint">{item.roomKey}</span>
                           ) : null}
                         </span>
+                        <SoopAccess access={item.soopAccess} />
+                        {schedule && <span className="mt-0.5 block text-meta text-muted">{schedule}</span>}
                         {item.title ? (
                           <span className="mt-0.5 block truncate text-meta text-muted" title={item.title}>
                             {item.title}

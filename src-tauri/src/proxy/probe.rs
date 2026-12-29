@@ -123,6 +123,7 @@ pub(super) fn public_target(platform: &str) -> Option<super::Target> {
         "bilibili" => "api.live.bilibili.com",
         "douyu" => "www.douyu.com",
         "huya" => "www.huya.com",
+        "soop" => "www.sooplive.com",
         "douyin" => "live.douyin.com",
         _ => return None,
     };

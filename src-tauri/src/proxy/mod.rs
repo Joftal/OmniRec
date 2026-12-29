@@ -460,6 +460,7 @@ impl ProxyManager {
                 });
             }
         }
+        entries.retain(|entry| entry.platform != "soop" || entry.purpose != "danmaku");
         entries.sort_by_key(|e| {
             let platform_rank = config
                 .platforms

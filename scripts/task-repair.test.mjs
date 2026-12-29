@@ -39,6 +39,21 @@ function translator(dict) {
 const tZh = translator(zh);
 const tEn = translator(en);
 
+test("SOOP size and authorization notices keep the part and byte counts", () => {
+  for (const [lang, t] of [["zh-CN", tZh], ["en-US", tEn]]) {
+    const size = localizeTaskMessage("SOOP 分片超出目标 2 67108864 64000000 69000000",t,lang);
+    for (const count of ["2", "67,108,864", "64,000,000", "69,000,000"]) assert.ok(size.includes(count));
+    assert.equal(localizeTaskMessage("SOOP 授权已变更，已在同场另起分片", t, lang), t("tasks.repair.soopIdentity"));
+  }
+});
+
+test("SOOP clock reviews preserve part indices and signed PTS evidence in both languages", () => {
+  const mark = "part0004 → part0005 (PTS +2033 ms)";
+  const original = "SOOP 分片时间待核实，已保留可用原片。位置：" + mark;
+  assert.equal(localizeTaskMessage(original, tZh, "zh-CN"), original);
+  assert.equal(localizeTaskMessage(original, tEn, "en-US"), tEn("tasks.repair.soopClock", {locations: mark}));
+});
+
 function flattenKeys(value, prefix = "", out = new Set()) {
   for (const [key, child] of Object.entries(value)) {
     const next = prefix ? `${prefix}.${key}` : key;

@@ -901,7 +901,10 @@ test("task page and app wire the new task action flows without breaking scope", 
   assert.match(app, /createTabNavigator<TabKey, RoomRecord, SettingsUndo>/);
   assert.match(app, /const requestTab = tabNavigatorRef\.current\.requestTab;/);
   assert.match(app, /const openTaskRoomFiles = tabNavigatorRef\.current\.openTaskRoomFiles;/);
-  assert.match(app, /isLatestRequestSeq\(taskNavigationSeq, seq\) && tabRef\.current === "tasks"/);
+  assert.match(app, /openTaskRoom = useCallback\(async \(roomId: string, from: TabKey = "tasks"\)/);
+  assert.match(app, /isLatestRequestSeq\(taskNavigationSeq, seq\) && tabRef\.current === from/);
+  assert.match(app, /await requestTab\("monitor", \(\) => setMonitorSeed/);
+  assert.match(app, /openTaskRoom\(id, tabRef.current\)/);
   assert.match(app, /const \[tab, setTab\] = useState<TabKey>\("monitor"\);/);
   const navEnd = app.indexOf("</nav>");
   const anchor = '<div className="ml-auto flex items-center gap-1">';

@@ -521,6 +521,23 @@ test("line display numbers raw names, keeps preference distinct from actual, and
   assert.equal(loading.value, null);
 });
 
+test("SOOP menus only consume the published source, including remounts and manual retry", () => {
+  const sourceOptions = { qualities: [{ qn: 540 }], lines: [{ name: "SOOP" }] };
+  const slot = { status: "playing", url: "local", sourceGeneration: "1", sourceOptions };
+  assert.equal(wq.publishedWatchOptions(undefined, slot), null);
+  for (const status of ["starting", "reconnecting", "error"]) {
+    assert.equal(wq.publishedWatchOptions("soop", { ...slot, status }), null);
+  }
+  for (const missing of ["sourceOptions", "sourceGeneration", "url"]) {
+    assert.equal(wq.publishedWatchOptions("soop", { ...slot, [missing]: null }), null);
+  }
+  assert.equal(wq.publishedWatchOptions("soop", slot), sourceOptions);
+  for (const platform of ["bilibili", "douyu", "huya", "douyin"]) {
+    assert.equal(wq.publishedWatchOptions(platform, slot), undefined);
+  }
+  assert.match(watchSource, /fetchOptions = useCallback\(\(\) => \{\s*if \(!queryOptions\) return;/);
+});
+
 test("options refresh policy refreshes once per new real source and rejects stale responses", () => {
   let cursor = null;
   const step = (key, generation) => {

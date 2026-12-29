@@ -463,7 +463,7 @@ impl Recorder {
             let Some(active) = inner.get_mut(room_id) else {
                 return false;
             };
-            if !active_matches_snapshot(active, snap) {
+            if active.soop_identity_expired() || !active_matches_snapshot(active, snap) {
                 return false;
             }
         }
@@ -1281,6 +1281,7 @@ mod tests {
     #[test]
     fn split_signature_tracks_effective_split_policy() {
         let a = SplitPolicy {
+            soop: false,
             on_title: true,
             max_duration: Some(Duration::from_secs(60)),
             max_size: Some(1024),

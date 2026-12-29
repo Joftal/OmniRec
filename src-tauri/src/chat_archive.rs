@@ -246,6 +246,7 @@ pub(crate) async fn media_chat_summary(
     session_id: String,
     whole: bool,
 ) -> Result<Summary, AppError> {
+    crate::danmaku::require_session(&state.db, &session_id)?;
     let _command = state.admit_media_command().await?;
     let db = state.db.clone();
     tokio::task::spawn_blocking(move || {
@@ -324,6 +325,7 @@ pub(crate) async fn media_export_raw_chat(
     session_id: String,
     whole: bool,
 ) -> Result<Option<String>, AppError> {
+    crate::danmaku::require_session(&state.db, &session_id)?;
     let _command = state.admit_media_command().await?;
     let db = state.db.clone();
     tokio::task::spawn_blocking(move || {

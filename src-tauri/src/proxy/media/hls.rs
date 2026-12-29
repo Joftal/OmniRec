@@ -18,6 +18,7 @@ pub(crate) enum ResourceKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ManifestError {
     NotPlaylist,
+    NotReady,
     Incomplete,
     InvalidUtf8,
     TooLarge,
@@ -30,6 +31,7 @@ pub(crate) enum ManifestError {
 impl ManifestError {
     pub(crate) fn message(self) -> &'static str {
         match self {
+            ManifestError::NotReady => "SOOP 媒体尚未就绪",
             ManifestError::NotPlaylist => "媒体源返回的不是 HLS 清单",
             ManifestError::Incomplete => "HLS 清单缺少必要的媒体信息",
             ManifestError::InvalidUtf8 => "HLS 清单编码无效",

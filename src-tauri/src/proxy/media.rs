@@ -11,6 +11,8 @@ mod policy;
 mod server;
 mod session;
 pub(crate) mod share;
+mod soop_manifest;
+mod soop_ts;
 #[cfg(test)]
 mod tests;
 
@@ -239,6 +241,19 @@ pub struct MediaInput {
 }
 
 impl MediaInput {
+    /// 与 Cookie 轮换无关，只有受限 SOOP 输入绑定账号代次。
+    pub(crate) fn soop_identity(&self) -> Option<u64> {
+        match &self.inner {
+            InputInner::Controlled(session) => session.core.policy.soop_identity,
+            InputInner::OrdinaryDirect { .. } => None,
+        }
+    }
+
+    pub(crate) fn is_soop_hls(&self) -> bool {
+        self.is_playlist
+            && matches!(&self.inner, InputInner::Controlled(s) if s.core.media_route.platform == "soop")
+    }
+
     /// 停录发出 SIGINT 后仍阻塞时，仅释放这一路受控 HLS 会话的本机连接与在途传输，
     /// 让 FFmpeg 从等待网络返回并写完完整尾包。普通直连/受控原始流不做处理；
     /// 不设置故障码、不上报路由失败，也不影响其他会话。返回本次是否实际触发关闭。
@@ -383,6 +398,9 @@ impl MediaInput {
     /// 最近一次结构化阻断错误码；未发生阻断（含普通直连）时为 `None`。
     pub fn failure(&self) -> Option<&'static str> {
         match &self.inner {
+            InputInner::Controlled(session) if !session.core.policy.identity_current() => {
+                Some("soop_identity_changed")
+            }
             InputInner::Controlled(session) => session.core.failure_code(),
             InputInner::OrdinaryDirect { .. } => None,
         }
@@ -543,7 +561,8 @@ pub(crate) async fn prepare_shared_with(
         }
     };
     let policy = Policy::new(&route.platform, &url, options.allow_loopback)
-        .map_err(|reason| platform_error("media_incompatible", reason.message()))?;
+        .map_err(|reason| platform_error("media_incompatible", reason.message()))?
+        .bind_identity(candidate);
     let media_route = if route.purpose == Purpose::Media {
         route.clone()
     } else {
@@ -747,15 +766,14 @@ pub(crate) async fn prepare_shared_with(
                             tasks: Mutex::new(Vec::new()),
                             active: Mutex::new(Some(active_hls)),
                         });
-                        if hls::rewrite_manifest(
+                        if let Err(e) = server::controlled_manifest(
+                            &hls_core,
                             &opened.prefix,
                             &opened.final_url,
-                            &mut |u, kind| hls_core.register_resource(u, kind),
-                        )
-                        .is_err()
-                        {
+                        ) {
+                            let failure = server::manifest_error(&hls_core, e);
                             hls_core.shutdown();
-                            return Err(platform_error("media_incompatible", "媒体清单格式无效"));
+                            return Err(platform_error(failure.code, failure.message));
                         }
                         let http_task = tokio::spawn(server::run_http_server(
                             listener,
@@ -1005,7 +1023,11 @@ async fn prepare_with_diagnostic_and_hls(
     }
     // 普通直连（总开关关闭或未勾选）：非浏览器轻量且未启用 HLS 共享时保留 FFmpeg 原始网络输入，
     // 不建本机服务、不套受控域名/端口策略，也不限制 HTTPS 等原有协议。
-    if route.endpoint.is_none() && !options.allow_browser_cors && shared_hls.is_none() {
+    if route.platform != "soop"
+        && route.endpoint.is_none()
+        && !options.allow_browser_cors
+        && shared_hls.is_none()
+    {
         let headers = candidate
             .headers
             .iter()
@@ -1047,7 +1069,8 @@ async fn prepare_with_diagnostic_and_hls(
         }
     };
     let policy = Policy::new(&route.platform, &url, options.allow_loopback)
-        .map_err(|reason| platform_error("media_incompatible", reason.message()))?;
+        .map_err(|reason| platform_error("media_incompatible", reason.message()))?
+        .bind_identity(candidate);
     // 媒体故障与限制统一按 Purpose::Media 记账，保留传入路线的实际出口与版本快照。
     let media_route = if route.purpose == Purpose::Media {
         route.clone()

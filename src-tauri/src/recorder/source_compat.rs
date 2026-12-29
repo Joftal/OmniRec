@@ -57,7 +57,7 @@ pub(super) fn eligible(settings: &Settings, room: &RoomRecord) -> bool {
         return false;
     }
     // 自动字幕只有在弹幕录制实际启用时才需要逐段立即导出；不以收到多少消息判断。
-    if settings.record_danmaku && settings.record_danmaku_auto_ass {
+    if room.platform != "soop" && settings.record_danmaku && settings.record_danmaku_auto_ass {
         return false;
     }
     // 设置损坏或未知取值不推测兼容性。
@@ -930,6 +930,7 @@ mod tests {
 
     fn room() -> RoomRecord {
         RoomRecord {
+            soop_start_source: None,
             id: "r1".into(),
             platform: "bilibili".into(),
             room_key: "1".into(),

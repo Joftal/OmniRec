@@ -235,6 +235,7 @@ const PLATFORM_TINT: Record<string, string> = {
   bilibili: "#1f6f9e",
   douyu: "#9a4a12",
   huya: "#8a6414",
+  soop: "#007ac5",
   douyin: "#8d1f42",
 };
 
@@ -646,7 +647,9 @@ export default function RoomRecordingsPage({
   const [query, setQuery] = useState("");
   const [keyword, setKeyword] = useState("");
   const [range, setRange] = useState<Range>(0);
-  const [onlyDanmaku, setOnlyDanmaku] = useState(false);
+  const supportsChat = room.platform !== "soop";
+  const [chatFilter, setOnlyDanmaku] = useState(false);
+  const onlyDanmaku = supportsChat && chatFilter;
   const [sort, setSort] = useState<SortKey>("recent");
 
   const [busy, setBusy] = useState<string | null>(null);
@@ -718,14 +721,14 @@ export default function RoomRecordingsPage({
   const [volume, setVolume] = useState(loadVolume);
   const [playbackRate, setPlaybackRate] = useState(1);
   // 录像弹幕轨：从 JSONL 读进内存，由播放位置驱动，不订阅直播流。
-  const trackSource = playing?.item.danmakuPath
+  const trackSource = supportsChat && playing?.item.danmakuPath
     ? JSON.stringify([playing.playbackId, playing.item.id, playing.item.danmakuPath]) : null;
   const [loadedWindow, setLoadedWindow] = useState<ReplayWindow | null>(null);
   const danmakuSeqRef = useRef(0);
   const danmakuLoadingRef = useRef(false);
   const [danmakuLoading, setDanmakuLoading] = useState(false);
   const [danmakuOn, setDanmakuOn] = useState(true);
-  const chatOpen = chatEnabled && !infoOpen;
+  const chatOpen = supportsChat && chatEnabled && !infoOpen;
   const showOverlay = chatOpen ? overlayWithChat : danmakuOn;
   const setChat = (open: boolean) => {
     setInfoOpen(false);
@@ -1788,7 +1791,7 @@ export default function RoomRecordingsPage({
           summary && summary.complete && summary.confirmed > 0 && summary.overlapMs > 0,
         );
         if (confirmedOverlap) {
-          const protectedBoundary = await mediaChatProtected(previousId, item.id).catch(() => false);
+          const protectedBoundary = supportsChat && await mediaChatProtected(previousId, item.id).catch(() => false);
           if (seq !== playSeqRef.current || !mountedRef.current) return;
           if (finishedWatchRef.current === finished) {
             retainNotice = resolveRetainNotice({
@@ -1892,7 +1895,7 @@ export default function RoomRecordingsPage({
           }
           let protectedBoundary = false;
           try {
-            protectedBoundary = await mediaChatProtected(previousId, item.id);
+            protectedBoundary = supportsChat && await mediaChatProtected(previousId, item.id);
           } catch {
             return;
           }
@@ -2714,7 +2717,11 @@ export default function RoomRecordingsPage({
     { key: 30, label: t("media.range30") },
   ];
 
-  const removalKeys = removal && removalCopy[removal.kind];
+  const removalKeys = removal && (
+    removal.kind === "permanent" && !supportsChat
+      ? (["media.deleteAllTitle", "media.deleteAllBodyNoChat", "media.confirmDeleteAll"] as const)
+      : removalCopy[removal.kind]
+  );
   const statusLine = busy || burnPreflighting ? t("common.loading") : null;
 
   return (
@@ -2783,9 +2790,9 @@ export default function RoomRecordingsPage({
           onChange={(next) => setRange(Number(next) as Range)}
           items={rangeItems.map((one) => ({ key: String(one.key), label: one.label }))}
         />
-        <FilterChip active={onlyDanmaku} onClick={() => setOnlyDanmaku((on) => !on)}>
+        {supportsChat && <FilterChip active={onlyDanmaku} onClick={() => setOnlyDanmaku((on) => !on)}>
           {t("media.onlyDanmaku")}
-        </FilterChip>
+        </FilterChip>}
         <SelectMenu
           size="md"
           value={sort}
@@ -3298,7 +3305,7 @@ export default function RoomRecordingsPage({
                     </div>
                   ) : null}
 
-                  <button
+                  {supportsChat && <button
                     type="button"
                     ref={chatTrigger}
                     data-theme="dark"
@@ -3313,7 +3320,7 @@ export default function RoomRecordingsPage({
                   >
                     <MessageSquareText size={16} aria-hidden />
                     <span className="hidden md:inline">{t("media.chat.title")}</span>
-                  </button>
+                  </button>}
                   <button
                     type="button"
                     onClick={() => setInfoOpen((value) => !value)}
@@ -3468,8 +3475,9 @@ export default function RoomRecordingsPage({
                       onWatchRange={handleWatchRange}
                       onClipFinished={handleClipFinished}
                       hotkeys
+                      supportsDanmaku={supportsChat}
                       danmakuEnabled={
-                        !burnedVariant &&
+                        supportsChat && !burnedVariant &&
                         showOverlay &&
                         ((playing.item.danmakuCount ?? 0) > 0 || (danmakuTrack?.length ?? 0) > 0)
                       }
@@ -3477,7 +3485,7 @@ export default function RoomRecordingsPage({
                         ? t(showOverlay ? "watch.danmakuList.hideOverlay" : "watch.danmakuList.showOverlay")
                         : undefined}
                       onToggleDanmaku={
-                        !burnedVariant &&
+                        supportsChat && !burnedVariant &&
                         ((playing.item.danmakuCount ?? 0) > 0 || (danmakuTrack?.length ?? 0) > 0)
                           ? () => (chatOpen ? setOverlayWithChat : setDanmakuOn)((value) => !value)
                           : undefined
@@ -3502,7 +3510,7 @@ export default function RoomRecordingsPage({
                   )}
                 </div>
 
-                {chatEnabled && (
+                {supportsChat && chatEnabled && (
                   <ReplayDanmakuList
                     key={playingGroupId}
                     ref={chatHandle}
@@ -3689,7 +3697,7 @@ export default function RoomRecordingsPage({
                           {t(VARIANT_LABEL[playing.variant])}
                         </span>
                       </div>
-                      <div className="mt-2 grid grid-cols-3 gap-1 rounded-panel bg-white/[0.05] p-1">
+                      <div className={cx("mt-2 grid gap-1 rounded-panel bg-white/[0.05] p-1", supportsChat ? "grid-cols-3" : "grid-cols-2")}>
                         <button
                           type="button"
                           disabled={playBusy !== null || playing.variant === "main" || !playing.item.hasFile}
@@ -3717,7 +3725,7 @@ export default function RoomRecordingsPage({
                         >
                           {t("media.sourceFile")}
                         </button>
-                        <button
+                        {supportsChat && <button
                           type="button"
                           disabled={playBusy !== null || playing.variant === "burn" || !playing.item.hasBurn}
                           onClick={() => void switchVariant("burn")}
@@ -3730,7 +3738,7 @@ export default function RoomRecordingsPage({
                           )}
                         >
                           {t("media.burnVariant")}
-                        </button>
+                        </button>}
                       </div>
                       <p
                         className="mt-2 truncate font-mono text-meta leading-4 text-white/35"
@@ -3865,7 +3873,7 @@ export default function RoomRecordingsPage({
                       </div>
                     </section>
 
-                    <section className="border-b border-white/10 px-4 py-3.5">
+                    {supportsChat && <section className="border-b border-white/10 px-4 py-3.5">
                       <div className="flex items-baseline justify-between gap-2">
                         <h3 className="text-micro font-semibold uppercase tracking-[0.14em] text-white/35">
                           {t("media.danmakuTrack")}
@@ -3909,7 +3917,7 @@ export default function RoomRecordingsPage({
                         sessionId={playing.item.id}
                         canWhole={playingCanWhole}
                       />
-                    </section>
+                    </section>}
 
                     <section className="px-4 py-3.5">
                       <h3 className="text-micro font-semibold uppercase tracking-[0.14em] text-white/35">
@@ -3927,7 +3935,7 @@ export default function RoomRecordingsPage({
                         >
                           {t("media.remux")}
                         </DetailAction>
-                        <DetailAction
+                        {supportsChat && <><DetailAction
                           disabled={busy !== null || playing.item.danmakuCount === 0}
                           onClick={() => void postOne("ass", playing.item)}
                         >
@@ -3942,7 +3950,7 @@ export default function RoomRecordingsPage({
                               ? "media.burnDanmakuQuick"
                               : "media.burnDanmaku",
                           )}
-                        </DetailAction>
+                        </DetailAction></>}
                         <DetailAction onClick={() => void revealRecording(playing.item)}>
                           {revealLabel}
                         </DetailAction>
@@ -4015,7 +4023,9 @@ export default function RoomRecordingsPage({
                         </button>
                       </div>
 
-                      <p className="mt-3 text-meta leading-4 text-white/25">{t("media.hotkeysHint")}</p>
+                      <p className="mt-3 text-meta leading-4 text-white/25">
+                        {t(supportsChat ? "media.hotkeysHint" : "media.hotkeysHintNoChat")}
+                      </p>
                     </section>
                   </aside>
                 ) : null}

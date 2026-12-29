@@ -826,6 +826,7 @@ export default function App() {
     persist({ theme: next });
   };
 
+  const openNoticeRoom = useRef<(id: string) => void>(() => {});
   // 录制播报：应用内 Toast 立即订阅，系统通知权限探测独立异步执行，互不阻塞。
   // 文案在前端 i18n，切语言即时生效；普通通知保持原有默认放行语义。
   // 代理事件只提示“有待领摘要”：等监听和偏好都就绪后再向后端原子领取，事件本身不展示。
@@ -852,7 +853,7 @@ export default function App() {
         if (notice.suppress) return;
         const current = resolveNoticePreferences(notifyRef.current);
         if (!isAppNoticeAllowed(notice.kind, current)) return;
-        const { title, body, toastType } = formatAppNotice(
+        const { title, body, toastType, actionLabel } = formatAppNotice(
           notice,
           (key, params) => (params ? tRef.current(key, params) : tRef.current(key)),
           (value) => qualityText(value),
@@ -862,6 +863,9 @@ export default function App() {
           type: toastType,
           title,
           description: body,
+          ...(notice.kind === "soop_access" && actionLabel && notice.roomId
+            ? { action: { label: actionLabel, onClick: () => openNoticeRoom.current(notice.roomId) } }
+            : {}),
         });
       },
       requestSystemNotifier: createSystemNotifier,
@@ -919,18 +923,15 @@ export default function App() {
   }, [notify]);
 
   // 打开直播间前先核对仍存在；已移除房间给出明确引导（可直接打开其历史录制文件）。
-  const openTaskRoom = useCallback(async (roomId: string) => {
+  const openTaskRoom = useCallback(async (roomId: string, from: TabKey = "tasks") => {
     const seq = nextRequestSeq(taskNavigationSeq);
     const isCurrent = () =>
-      isLatestRequestSeq(taskNavigationSeq, seq) && tabRef.current === "tasks";
+      isLatestRequestSeq(taskNavigationSeq, seq) && tabRef.current === from;
     try {
       const view = (await roomsList()).find((item) => item.room.id === roomId);
       if (!isCurrent()) return;
       if (view) {
-        roomFilesRef.current = null;
-        setRoomFiles(null);
-        setMonitorSeed({ roomId, nonce: Date.now() });
-        setTab("monitor");
+        await requestTab("monitor", () => setMonitorSeed({ roomId, nonce: Date.now() }));
         return;
       }
       const removed = await removedRooms();
@@ -953,7 +954,10 @@ export default function App() {
     } catch (err) {
       if (isCurrent()) reportError(err);
     }
-  }, [notify, openTaskRoomFiles, reportError, t]);
+  }, [notify, openTaskRoomFiles, reportError, requestTab, t]);
+  useEffect(() => {
+    openNoticeRoom.current = (id) => void openTaskRoom(id, tabRef.current);
+  }, [openTaskRoom]);
 
   const dark = appearance === "dark";
   // macOS 用 Overlay 标题栏，红绿灯浮在自绘顶栏左侧，需要给它让位。

@@ -46,7 +46,7 @@ impl CheckClass {
             Outcome::Paused(..) | Outcome::Superseded => None,
             Outcome::Ok => Some(Self::Ok),
             Outcome::Discarded => Some(Self::Unknown),
-            Outcome::Throttled => Some(Self::Throttled),
+            Outcome::Throttled | Outcome::ThrottledUntil(_) => Some(Self::Throttled),
             Outcome::Failed => Some(Self::Failed),
             Outcome::Retry(_) | Outcome::RetryAt(_) => Some(Self::Retry),
             Outcome::Unknown => Some(Self::Unknown),
@@ -502,6 +502,34 @@ mod tests {
     ) {
         stats.dispatch(platform, room, started);
         stats.record_result(room, outcome, started + elapsed, unix);
+    }
+
+    #[test]
+    fn soop_throttle_and_subsequent_cooldown_have_different_causes() {
+        let unix = 1_000_020;
+        let stats = MonitorStats::new_at(unix - 1);
+        let start = Instant::now();
+        let until = start + Duration::from_secs(30);
+        for id in 0..107 {
+            record(
+                &stats,
+                "soop",
+                &format!("room-{id}"),
+                Outcome::ThrottledUntil(until),
+                start,
+                Duration::ZERO,
+                unix,
+            );
+        }
+        let b = stats.snapshot(unix).platforms["soop"];
+        assert_eq!(
+            (b.check_count_24h, b.check_throttled_24h, b.check_retry_24h),
+            (107, 107, 0)
+        );
+        assert_eq!(
+            CheckClass::from_outcome(Outcome::RetryAt(until)),
+            Some(CheckClass::Retry)
+        );
     }
 
     #[test]

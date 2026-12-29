@@ -3278,6 +3278,13 @@ test("overview trend persists in session store, pauses when hidden, remembers co
     /localStorage|sessionStorage|readOverviewCollapsed|writeOverviewCollapsed|OVERVIEW_COLLAPSED_STORAGE_KEY/,
   );
   assert.match(css, /@media \(max-height: 700px\)[\s\S]*?\.po-scroll\s*\{[^}]*max-height:\s*220px/);
+  // Five platform rows fit above the sticky total. In a short window the focus
+  // scroll area must still exclude both the header and the summary.
+  assert.match(css, /\.po-scroll\s*\{[^}]*max-height:\s*287px/);
+  assert.match(css, /@media \(max-height: 760px\)[\s\S]*?\.po-scroll\s*\{[^}]*max-height:\s*275px/);
+  for (const padding of ["30px 32px", "29px 31px", "27px 29px"]) {
+    assert.ok(css.includes(`scroll-padding-block: ${padding}`));
+  }
   assert.doesNotMatch(css, /max-height:\s*198px/);
 
   assert.doesNotMatch(drawer, /TREND_WINDOW_MS/, "drawer uses adaptive range, not fixed one-hour axis");
@@ -3312,4 +3319,23 @@ test("pure formatting and platform naming helpers stay deterministic", () => {
   assert.equal(formatDuration(3_725_000), "1:02:05");
   assert.equal(formatDuration(65_000), "01:05");
   assert.equal(formatDuration(null), "—");
+});
+
+test("SOOP room detail keeps per-action permissions separate and binds its schedule to the room", () => {
+  const soopMonitor = {
+    roomId: "room-1", lastCheckedAt: 999_998, lastOutcome: "ok",
+    plannedIntervalSecs: 67, nextCheckInSecs: 28, soopBaseSecs: 30,
+  };
+  const health = makeHealth({
+    platform: "soop", rooms: 1, roomStates: [makeState({ soopMonitor })],
+  });
+  const row = buildOverviewModel(makeCenter({ platforms: [health] }), {}).rows[0];
+  const views = viewsWith("room-1", null, { platform: "soop" });
+  views["room-1"].soopAccess = ["available", "denied"];
+  const [detail] = roomStateItems(row, views).items;
+  assert.deepEqual(detail.soopAccess, ["available", "denied"]);
+  assert.deepEqual(detail.soopMonitor, soopMonitor);
+  assert.equal(normalizeRoomStates({ ...health, monitorEnabled: false })[0].soopMonitor, undefined);
+  const mismatch = makeState({ soopMonitor: { ...soopMonitor, roomId: "room-2" } });
+  assert.equal(normalizeRoomStates({ ...health, roomStates: [mismatch] })[0].soopMonitor, undefined);
 });

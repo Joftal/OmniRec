@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { SoopSignInDialog } from "../settings/SoopSignIn";
 import { useTranslation } from "react-i18next";
 import { Dialog, DialogContent } from "../../components/arc/dialog/dialog";
 import { Checkbox } from "../../components/arc/checkbox/checkbox";
@@ -16,6 +17,8 @@ import {
   douyinPoolAdd,
   douyuFollowPage,
   huyaFollowPage,
+  soopFollowPage,
+  soopCancelFollow,
   onAccountRefresh,
   roomsImport,
   type BilibiliFollowStatusBatch,
@@ -41,12 +44,12 @@ type Props = {
 };
 
 type Filter = "all" | "live" | "room" | "new" | "existing";
-type Phase = "follows" | "status" | "ready" | "followError" | "statusError";
-type Source = "bilibili" | "douyu" | "douyin" | "huya";
+type Phase = "follows" | "status" | "ready" | "partial" | "followError" | "statusError";
+type Source = "bilibili" | "douyu" | "douyin" | "huya" | "soop";
 type LoadOp = { id: number; source: Source; accountKey: string };
 
 const FILTERS: Filter[] = ["all", "live", "room", "new", "existing"];
-const SOURCES: Source[] = ["bilibili", "douyu", "douyin", "huya"];
+const SOURCES: Source[] = ["bilibili", "douyu", "douyin", "huya", "soop"];
 
 function wait(ms: number) {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
@@ -57,6 +60,7 @@ async function currentAccountKey(platform: Source): Promise<string> {
   try {
     const list = await credentialsList();
     const item = list.find((entry) => entry.platform === platform);
+    if (platform === "soop" && item) return `soop:${item.uid}:${item.status}`;
     if (!item) return `${platform}:none`;
     return `${platform}:${item.accountId || item.uid || item.accountName || "unknown"}`;
   } catch {
@@ -157,7 +161,7 @@ export function followLoadViewState(params: {
       progressTone: "accent",
     };
   }
-  if (params.phase === "followError") {
+  if (params.phase === "followError" || params.phase === "partial") {
     if (params.userCount === 0) {
       return {
         kind: "follow_error_empty",
@@ -260,7 +264,7 @@ function FollowAvatar({ platform, user }: { platform: string; user: FollowingUse
 }
 
 /**
- * 关注导入（B 站 / 斗鱼 / 抖音 / 虎牙）。
+ * 关注导入（B 站 / 斗鱼 / 抖音 / 虎牙 / SOOP）。
  *
  * 同一弹窗、平台和账号内保留已加载页、游标、勾选与导入选项：失败页可续取，
  * B 站只补查失败/因冷却未请求的 UID，抖音游标失效时从头重读并按 UID 去重。
@@ -272,6 +276,19 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
 
   const [source, setSource] = useState<Source>("bilibili");
   const [phase, setPhase] = useState<Phase>("follows");
+  const [showLogin, setShowLogin] = useState(false);
+  const [needsLogin, setNeedsLogin] = useState(false);
+  const [soopPage, setSoopPage] = useState<Awaited<ReturnType<typeof soopFollowPage>>>();
+  const [group, setGroup] = useState("");
+  const soopUnknown = useMemo(() => new Set(soopPage?.unknown), [soopPage]);
+  const groups = useMemo(() => {
+    const entries = Object.entries(soopPage?.groups ?? {});
+    const counts = new Map<string, number>();
+    for (const [, name] of entries) if (name) counts.set(name, (counts.get(name) ?? 0) + 1);
+    return entries.flatMap(([id, name]) => name
+      ? [{ id, label: counts.get(name) === 1 ? name : name + " · " + id }] : [])
+      .sort((a, b) => a.label.localeCompare(b.label));
+  }, [soopPage]);
   const [users, setUsers] = useState<FollowingUser[]>([]);
   const [statuses, setStatuses] = useState<Map<string, LiveStatus>>(new Map());
   const [douyinMeta, setDouyinMeta] = useState<Map<string, DouyinFollow>>(new Map());
@@ -332,6 +349,10 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
     cooldownRef.current = 0;
     setPhase("follows");
     setUsers([]);
+    setSoopPage(undefined);
+    setNeedsLogin(false);
+    setShowLogin(false);
+    setGroup("");
     setStatuses(new Map());
     setDouyinMeta(new Map());
     setTotal(0);
@@ -578,6 +599,31 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
       setTotal(items.length);
     };
 
+    let soopRetryBatch: string | undefined;
+    const startSoop = async () => {
+      setNeedsLogin(false);
+      setPhase("follows");
+      try {
+        const page = await soopFollowPage(soopRetryBatch);
+        if (!alive()) return;
+        followStatuses.current = new Map(page.items.map(row => [row.uid, row]));
+        soopRetryBatch = page.resumable ? page.batch : undefined;
+        setSoopPage(page);
+        setGroup(current => !page.groupsKnown || (current.startsWith("+") && !page.groups[current.slice(1)]) ? "" : current);
+        publishFollowList();
+        setPageProgress({ done: page.items.length, total: page.total });
+        setPhase(page.complete ? "ready" : "partial");
+        setFollowErrorMessage(page.complete ? "" : t(page.resumable ? "soop.resumePage" : "soop.partial"));
+        resumeRef.current = page.complete && page.groupsKnown ? null : startSoop;
+      } catch (e) {
+        if (!alive()) return;
+        setFollowErrorMessage(describeError(e));
+        setPhase("followError");
+        setNeedsLogin((e as {code?: string})?.code === "soop_login");
+        resumeRef.current = startSoop;
+      }
+    };
+
     const startFollowPages = async () => {
       const ref = pageRef.current;
       const rowKey = (status: LiveStatus) =>
@@ -624,11 +670,20 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
       op.accountKey = key;
       if (source === "bilibili") await startBili();
       else if (source === "douyin") await startDouyin();
+      else if (source === "soop") {
+        if (key === "soop:none" || key.endsWith(":expired")) {
+          setNeedsLogin(true);
+          setPhase("followError");
+          return;
+        }
+        await startSoop();
+      }
       else await startFollowPages();
     })();
 
     return () => {
       if (opRef.current === op) opRef.current = null;
+      if (source === "soop") void soopCancelFollow().catch(() => {});
     };
   }, [open, source, sessionNonce]);
 
@@ -641,7 +696,7 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
       if (disposed) return;
       const key = await currentAccountKey(source);
       const op = opRef.current;
-      if (disposed || !op || !op.accountKey || op.accountKey === key) return;
+      if (disposed || !op || !op.accountKey || op.accountKey === key || showLogin) return;
       setSessionNonce((value) => value + 1);
     })
       .then((fn) => {
@@ -653,7 +708,7 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
       disposed = true;
       unlisten?.();
     };
-  }, [open, source]);
+  }, [open, source, showLogin]);
 
   // 冷却倒计时只控制重试入口，不自动发请求，更不自动提交导入。
   useEffect(() => {
@@ -687,7 +742,7 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
       if (view.room.platform !== source) continue;
       keys.add(view.room.roomKey);
       if (view.room.platformUid) keys.add(view.room.platformUid);
-      if (view.room.internalRoomId) keys.add(view.room.internalRoomId);
+      if (source !== "soop" && view.room.internalRoomId) keys.add(view.room.internalRoomId);
     }
     // 关注池里的主播还没建房，但已经导入过，不能再重复添加。
     if (source === "douyin") {
@@ -715,7 +770,7 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
   const isExisting = (user: FollowingUser, status?: LiveStatus) =>
     existing.has(user.uid) ||
     (!!status?.roomId && existing.has(status.roomId)) ||
-    (!!status?.shortId && existing.has(status.shortId));
+    (source !== "soop" && !!status?.shortId && existing.has(status.shortId));
   const isBatchUpgradable = (user: FollowingUser, status?: LiveStatus) =>
     (source === "douyin" || source === "huya" || source === "douyu") &&
     (batchUpgradableKeys.has(user.uid) ||
@@ -748,14 +803,18 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
     const text = query.trim().toLowerCase();
     return users.filter((user) => {
       const status = statuses.get(user.uid);
-      if (text && !user.uname.toLowerCase().includes(text) && !(status?.title ?? "").toLowerCase().includes(text)) {
+      if (source === "soop" && group) {
+        const tags = soopPage?.memberships[user.uid] ?? [];
+        if (group === "-" ? tags.length > 0 : !tags.includes(group.slice(1))) return false;
+      }
+      if (text && !user.uid.toLowerCase().includes(text) && !user.uname.toLowerCase().includes(text) && !(status?.title ?? "").toLowerCase().includes(text)) {
         return false;
       }
       switch (filter) {
         case "live":
           return !!status?.isLive;
         case "room":
-          return !!status?.roomId;
+          return source === "soop" ? !status?.isLive && !soopUnknown.has(user.uid) : !!status?.roomId;
         case "new":
           return canImport(user, status);
         case "existing":
@@ -764,7 +823,7 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
           return true;
       }
     });
-  }, [users, statuses, query, filter, existing, batchUpgradableKeys]);
+  }, [users, statuses, query, filter, existing, batchUpgradableKeys, source, group, soopPage, soopUnknown]);
 
   const counts = useMemo(() => {
     let live = 0;
@@ -775,14 +834,14 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
     for (const user of users) {
       const status = statuses.get(user.uid);
       if (status?.isLive) live += 1;
-      if (status?.roomId) room += 1;
+      if (source === "soop" ? !status?.isLive && !soopUnknown.has(user.uid) : status?.roomId) room += 1;
       if (isExisting(user, status)) added += 1;
       if (canImport(user, status)) fresh += 1;
       const meta = douyinMeta.get(user.uid);
       if (meta?.inPool && !meta.promotedRoomId) pool += 1;
     }
     return { all: users.length, live, room, existing: added, new: fresh, pool };
-  }, [users, statuses, existing, douyinMeta, batchUpgradableKeys]);
+  }, [users, statuses, existing, douyinMeta, batchUpgradableKeys, source, soopUnknown]);
 
   const visibleSelectable = filtered.filter((user) => canImport(user, statuses.get(user.uid)));
   const allVisibleSelected =
@@ -886,7 +945,7 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
           videoLoop: status?.videoLoop ?? false,
           internalRoomId: null,
         }));
-        imported = await roomsImport(items, monitor, autoRecord);
+        imported = await roomsImport(items, monitor, autoRecord, source === "soop" ? soopPage?.batch : undefined);
         acceptImport(imported);
       }
 
@@ -930,7 +989,7 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
   const filterLabel: Record<Filter, string> = {
     all: t("monitor.importFollow.filterAll"),
     live: t("monitor.importFollow.filterLive"),
-    room: t("monitor.importFollow.filterRoom"),
+    room: t(source === "soop" ? "monitor.importFollow.offline" : "monitor.importFollow.filterRoom"),
     new: t("monitor.importFollow.filterNew"),
     existing: t("monitor.importFollow.filterExisting"),
   };
@@ -953,8 +1012,7 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
       ? t("monitor.importFollow.followFailedDouyin")
       : source === "douyu"
         ? t("monitor.importFollow.followFailedDouyu")
-        : source === "huya"
-          ? t("monitor.importFollow.followFailedHuya")
+        : source === "soop" ? t("soop.followFailed") : source === "huya" ? t("monitor.importFollow.followFailedHuya")
           : t("monitor.importFollow.followFailed");
   const statusHint =
     loadState.kind === "loading_follows"
@@ -962,8 +1020,7 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
         ? t("monitor.importFollow.loadingDouyin", { done: pageProgress.done, n: users.length })
         : source === "douyu"
           ? t("monitor.importFollow.loadingDouyu", { done: pageProgress.done, total: pageProgress.total })
-          : source === "huya"
-            ? t("monitor.importFollow.loadingHuya", { done: pageProgress.done, total: pageProgress.total })
+          : source === "soop" ? t("soop.loading") : source === "huya" ? t("monitor.importFollow.loadingHuya", { done: pageProgress.done, total: pageProgress.total })
             : t("monitor.importFollow.loading", { done: pageProgress.done, total: pageProgress.total })
       : loadState.kind === "loading_status"
         ? t("monitor.importFollow.statusLoading", { n: users.length })
@@ -986,14 +1043,14 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
                     })
                   : source === "douyu"
                     ? t("monitor.importFollow.summaryDouyu", { total: users.length, live: counts.live })
-                    : source === "huya"
-                      ? t("monitor.importFollow.summaryHuya", { total: users.length, live: counts.live })
+                    : source === "soop" ? t("soop.summary", { total: users.length, live: counts.live }) : source === "huya" ? t("monitor.importFollow.summaryHuya", { total: users.length, live: counts.live })
                       : t("monitor.importFollow.summary", { total, room: counts.room, live: counts.live });
   const sourceLabel = {
     bilibili: t("monitor.importFollow.platformBilibili"),
     douyu: t("monitor.importFollow.platformDouyu"),
     douyin: t("monitor.importFollow.platformDouyin"),
     huya: t("monitor.importFollow.platformHuya"),
+    soop: t("platformName.soop"),
   };
 
   return (
@@ -1010,8 +1067,7 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
             ? t("monitor.importFollow.titleDouyin")
             : source === "douyu"
               ? t("monitor.importFollow.titleDouyu")
-              : source === "huya"
-                ? t("monitor.importFollow.titleHuya")
+              : source === "soop" ? t("soop.title") : source === "huya" ? t("monitor.importFollow.titleHuya")
                 : t("monitor.importFollow.title")
         }
         description={
@@ -1019,8 +1075,7 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
             ? t("monitor.importFollow.descriptionDouyin")
             : source === "douyu"
               ? t("monitor.importFollow.descriptionDouyu")
-              : source === "huya"
-                ? t("monitor.importFollow.descriptionHuya")
+              : source === "soop" ? t("soop.description") : source === "huya" ? t("monitor.importFollow.descriptionHuya")
                 : t("monitor.importFollow.description")
         }
         size="lg"
@@ -1040,13 +1095,19 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
                 ? t("monitor.importFollow.platformHintDouyin")
                 : source === "douyu"
                   ? t("monitor.importFollow.platformHintDouyu")
-                  : source === "huya"
-                    ? t("monitor.importFollow.platformHintHuya")
+                  : source === "soop" ? t("soop.platformHint") : source === "huya" ? t("monitor.importFollow.platformHintHuya")
                     : t("monitor.importFollow.platformHintBilibili")}
             </span>
           </div>
 
-          <div className="flex items-start gap-3 rounded-card border border-line bg-raised/40 px-3 py-2.5">
+          {source === "soop" && needsLogin ? (
+            <div className="flex items-center justify-between gap-3 rounded-card border border-line bg-raised/40 px-3 py-2.5">
+              <span className="text-body text-ink">{t("soop.hint")}</span>
+              <Button size="sm" variant="primary" onClick={() => setShowLogin(true)}>{t("soop.submit")}</Button>
+              {showLogin && <SoopSignInDialog close={() => setShowLogin(false)}
+                onSuccess={() => setSessionNonce(n => n + 1)}/>}
+            </div>
+          ) : <div className="flex items-start gap-3 rounded-card border border-line bg-raised/40 px-3 py-2.5">
             <div className="min-w-0 flex-1">
               <div className="text-body text-ink">{statusHint}</div>
               <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-line">
@@ -1059,16 +1120,17 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
                 />
               </div>
             </div>
-            {phase === "followError" ||
+          {phase === "partial" ||
+            phase === "followError" ||
             phase === "statusError" ||
             (phase === "ready" &&
-              ((source === "bilibili" && pendingUids.size > 0) ||
+              ((source === "soop" && !soopPage?.groupsKnown) || (source === "bilibili" && pendingUids.size > 0) ||
                 (source === "douyin" && safeFollowError !== ""))) ? (
               <Button
                 size="sm"
                 variant="secondary"
                 disabled={
-                  resuming ||
+                  resuming || importing ||
                   (phase === "ready" && source === "bilibili" && cooldownLeft > 0)
                 }
                 onClick={() => void runResume()}
@@ -1076,13 +1138,18 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
                 {resumeButtonLabel}
               </Button>
             ) : null}
-          </div>
+          </div>}
 
-          {loadState.kind === "follow_error_empty" ? (
+          {!needsLogin && loadState.kind === "follow_error_empty" ? (
             <InlineAlert tone="warning" className="mt-3">
               {safeFollowError || followFailedFallback}
             </InlineAlert>
           ) : null}
+          {source === "soop" && !!soopPage?.invalidIdentities && (
+            <InlineAlert tone="warning" className="mt-3">
+              {t("soop.invalidIdentities", { n: soopPage.invalidIdentities })}
+            </InlineAlert>
+          )}
           {loadState.kind === "follow_error_partial" ? (
             <InlineAlert tone="warning" className="mt-3">
               {safeFollowError
@@ -1139,6 +1206,14 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
           ) : null}
 
           <div className="mt-3 flex flex-wrap items-center gap-1.5">
+            {source === "soop" && soopPage && (soopPage.groupsKnown ? (
+              <select aria-label={t("soop.allGroups")} className="max-w-36 rounded-card border border-line bg-canvas p-1 text-caption text-ink"
+                value={group} onChange={event => setGroup(event.target.value)}>
+                <option value="">{t("soop.allGroups")}</option>
+                {groups.map(({ id, label }) => <option key={id} value={"+" + id}>{label}</option>)}
+                <option value="-">{t("soop.ungrouped")}</option>
+              </select>
+            ) : <span className="text-caption text-warn">{t("soop.groupsError")}</span>)}
             {FILTERS.map((key) => (
               <PageChip key={key} active={filter === key} onClick={() => setFilter(key)}>
                 {filterLabel[key]}
@@ -1196,7 +1271,7 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
               </div>
             ) : filtered.length === 0 ? (
               <div className="grid h-[190px] place-items-center text-body text-faint">
-                {loadState.isEmptyFailure
+                {needsLogin ? t("soop.signInToLoad") : loadState.isEmptyFailure
                   ? t("monitor.importFollow.emptyFollowFailed", { action: resumeButtonLabel })
                   : users.length === 0
                     ? t("monitor.importFollow.emptyFollows")
@@ -1211,7 +1286,7 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
                 const batchJoin = isBatchUpgradable(user, status);
                 const selectable = canImport(user, status);
                 const checked = selected.has(user.uid);
-                const statusPending = source === "bilibili" && pendingUids.has(user.uid);
+                const statusPending = source === "soop" ? soopUnknown.has(user.uid) : source === "bilibili" && pendingUids.has(user.uid);
                 const pendingConfirm = !!status?.roomId && pendingImport.has(status.roomId);
                 return (
                   <div
@@ -1233,6 +1308,7 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
                         <span className="min-w-0 truncate text-body font-medium text-ink" title={user.uname}>
                           {user.uname}
                         </span>
+                        {source === "soop" && <span className="truncate text-caption text-faint">{user.uid}</span>}
                         {status?.isLive && !pendingConfirm ? (
                           <Chip tone="live">
                             {t("monitor.importFollow.live")}
@@ -1255,7 +1331,7 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
                       </div>
                       <div className="mt-0.5 truncate text-caption text-faint" title={status?.title}>
                         {statusPending
-                          ? t("monitor.importFollow.statusPendingHint")
+                          ? t(source === "soop" ? "soop.statusPendingHint" : "monitor.importFollow.statusPendingHint")
                           : pooled
                             ? t("monitor.importFollow.poolHint")
                             : status?.roomId
@@ -1276,7 +1352,7 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
                             ? t("monitor.importFollow.offline")
                             : status?.isLive && (status.online ?? 0) > 0
                               ? t("monitor.importFollow.online", { n: status.online })
-                              : status?.roomId
+                              : status?.isLive ? "—" : status?.roomId
                                 ? t("monitor.importFollow.offline")
                                 : "—"}
                       </span>

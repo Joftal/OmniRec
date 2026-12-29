@@ -620,6 +620,310 @@ fn platform_cdn_lists_cover_four_platforms() {
 // ===== HLS 与 FLV 受控下载 =====
 
 #[tokio::test]
+#[ignore = "uses a process-local identity change; run in isolation with SOOP_TS_FIXTURE"]
+async fn soop_identity_change_during_segment_rejects_only_restricted_delivery() {
+    let _guard = crate::soop_auth::MEDIA_TEST_LOCK.lock().await;
+    // 只推进本测试进程的内存代次。测试期间不加载账号，不接入系统凭据。
+    let root = std::path::PathBuf::from(std::env::var_os("SOOP_TS_FIXTURE").unwrap());
+    let start = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let origin = TestOrigin::start(handler({
+        let start = start.clone();
+        let release = release.clone();
+        let root = root.clone();
+        move |req, stream| {
+            let start = start.clone();
+            let release = release.clone();
+            let root = root.clone();
+            async move {
+                let bytes = if req.path() == "/live.m3u8" {
+                    canned_response(200, "OK", &[("Content-Type","application/vnd.apple.mpegurl")],
+                        b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:2,\nfirst.ts\n#EXTINF:2,\nhold.ts\n#EXTINF:2,\nnext.ts\n")
+                } else {
+                    let part = match req.path() {
+                        "/first.ts" => 0,
+                        "/hold.ts" => {
+                            start.notify_one();
+                            release.notified().await;
+                            1
+                        },
+                        "/next.ts" => 2,
+                        _ => panic!("unexpected segment"),
+                    };
+                    let data = std::fs::read(root.join(format!("input-{part:02}.ts"))).unwrap();
+                    canned_response(200, "OK", &[("Content-Type","video/mp2t")], &data)
+                };
+                send_bytes(stream,&bytes).await;
+            }
+        }
+    })).await;
+    let backend = MockBackend::make();
+    let route = route_for("soop", None, true);
+    let client = local_client();
+    let open = async |restricted: bool| {
+        let mut cand = candidate(&origin.url("/live.m3u8"), StreamFormat::Hls, &[]);
+        if restricted {
+            cand.attrs.insert(
+                "soopIdentity".into(),
+                crate::soop_auth::identity().to_string(),
+            );
+        }
+        prepare_with(&route, &cand, options(&backend))
+            .await
+            .unwrap()
+    };
+    let paths = |bytes: Vec<u8>| {
+        String::from_utf8(bytes)
+            .unwrap()
+            .lines()
+            .filter(|s| s.starts_with("http://127.0.0.1:"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let public = open(false).await;
+    let old = open(true).await;
+    let public_urls = paths(local_get(&client, &public.url, &[]).await.2);
+    let old_urls = paths(local_get(&client, &old.url, &[]).await.2);
+    let save = |name: &str, bytes: &[u8]| {
+        use std::io::Write;
+        std::fs::File::create_new(root.join(name))
+            .unwrap()
+            .write_all(bytes)
+            .unwrap();
+    };
+    save("before.ts", &local_get(&client, &old_urls[0], &[]).await.2);
+    let change = async {
+        tokio::time::timeout(Duration::from_secs(4), start.notified())
+            .await
+            .unwrap();
+        crate::soop_auth::simulate_identity_change();
+        release.notify_one();
+    };
+    let (denied, _) = tokio::join!(local_get(&client, &old_urls[1], &[]), change);
+    assert_eq!(denied.0, 403);
+    assert_eq!(old.failure(), Some("soop_identity_changed"));
+    assert_eq!(local_get(&client, &old_urls[2], &[]).await.0, 403);
+    assert_eq!(local_get(&client, &public_urls[2], &[]).await.0, 200);
+    assert!(public.current());
+    let next = open(true).await;
+    assert_ne!(old.soop_identity(), next.soop_identity());
+    let next_urls = paths(local_get(&client, &next.url, &[]).await.2);
+    save("after.ts", &local_get(&client, &next_urls[2], &[]).await.2);
+    crate::soop_auth::simulate_identity_change();
+    assert_eq!(local_get(&client, &next.url, &[]).await.0, 403);
+    assert_eq!(local_get(&client, &public.url, &[]).await.0, 200);
+    assert!(backend.failures().is_empty());
+}
+
+#[tokio::test]
+async fn soop_shared_media_scopes_and_releases_watch_record_cycles() {
+    let _guard = crate::soop_auth::MEDIA_TEST_LOCK.lock().await;
+    use super::share::{ShareContext, ShareRole, SharedStreamHub};
+    let backend = MockBackend::make();
+    let hub = SharedStreamHub::new();
+    let origin = TestOrigin::start(handler(|req, stream| async move {
+        let bytes = match req.path() {
+            "/playlist.m3u8" => canned_response(
+                200,
+                "OK",
+                &[("Content-Type", "application/vnd.apple.mpegurl")],
+                b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:2,\npart.ts\n",
+            ),
+            "/part.ts" => {
+                canned_response(200, "OK", &[("Content-Type", "video/mp2t")], b"public-part")
+            }
+            _ => canned_response(404, "Not Found", &[], b""),
+        };
+        send_bytes(stream, &bytes).await;
+    }))
+    .await;
+    let route = route_for("soop", None, true);
+    let client = local_client();
+    let pair = |role, no: u64, restricted: bool| {
+        // 同一场的两个客户端各自取得不同的短期地址，只有授权、出口和媒体相同才能合流。
+        let url = origin.url(&format!(
+            "/playlist.m3u8?aid={}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut cand = candidate(&url, StreamFormat::Hls, &[]);
+        cand.attrs.insert("qn".into(), "540".into());
+        cand.attrs.insert("broadNo".into(), no.to_string());
+        if restricted {
+            cand.attrs.insert(
+                "soopIdentity".into(),
+                crate::soop_auth::identity().to_string(),
+            );
+        }
+        let ctx = ShareContext::new(
+            role,
+            "soop",
+            "channel",
+            1,
+            1,
+            Some(5),
+            &crate::platform::StreamGroup {
+                name: "SOOP".into(),
+                priority: 0,
+                candidates: vec![],
+            },
+            &cand,
+            1,
+            role == ShareRole::Viewer,
+        );
+        (cand, ctx)
+    };
+    for i in 0..20 {
+        let mut inputs = Vec::new();
+        let mut roles = [ShareRole::Recorder, ShareRole::Viewer];
+        if i % 2 == 1 {
+            roles.reverse();
+        }
+        for (role, no, restricted) in [
+            (roles[0], 1, false),
+            (roles[1], 1, false),
+            (roles[1], 1, true),
+            (roles[1], 2, false),
+        ] {
+            let (cand, ctx) = pair(role, no, restricted);
+            let lease = prepare_shared_with(
+                &route,
+                &cand,
+                ctx,
+                options(&backend),
+                hub.clone(),
+                |_, _| {},
+            )
+            .await
+            .expect("local SOOP lease");
+            inputs.push(lease);
+        }
+        assert_eq!(hub.hls_group_count(), 3);
+        assert!(inputs[0].is_shared() && inputs[1].is_shared());
+        assert!(!inputs[2].is_shared() && !inputs[3].is_shared());
+        let mut segments = Vec::new();
+        for input in &inputs[..2] {
+            let (status, _, body) = local_get(&client, &input.url, &[]).await;
+            assert_eq!(status, 200);
+            let url = String::from_utf8(body)
+                .unwrap()
+                .lines()
+                .find(|s| s.starts_with("http://127.0.0.1:"))
+                .unwrap()
+                .to_owned();
+            segments.push(url);
+        }
+        let before = origin.hits("/part.ts");
+        for url in &segments {
+            assert_eq!(local_get(&client, url, &[]).await.2, b"public-part");
+        }
+        assert_eq!(origin.hits("/part.ts"), before + 1);
+        inputs.remove(0);
+        assert_eq!(local_get(&client, &segments[1], &[]).await.0, 200);
+        drop(inputs);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while hub.hls_group_count() != 0 || backend.active.load(Ordering::SeqCst) != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("all SOOP leases released");
+        assert_eq!(hub.hls_global_bytes(), 0);
+    }
+    // 交替与原四平台混排。即使房间键和媒体路径碰巧相同，也不得复用另一平台的缓存。
+    for platform in ["bilibili", "douyin", "douyu", "huya"] {
+        let (cand, ctx) = pair(ShareRole::Viewer, 1, false);
+        let mut other_ctx = ctx.clone();
+        other_ctx.platform = platform.to_string();
+        let soop = prepare_shared_with(
+            &route,
+            &cand,
+            ctx,
+            options(&backend),
+            hub.clone(),
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        let other = prepare_shared_with(
+            &route_for(platform, None, true),
+            &cand,
+            other_ctx,
+            options(&backend),
+            hub.clone(),
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(hub.hls_group_count(), 2, "{platform}");
+        assert!(!soop.is_shared() && !other.is_shared());
+        drop(soop);
+        assert_eq!(local_get(&client, &other.url, &[]).await.0, 200);
+        drop(other);
+        assert_eq!(hub.hls_group_count(), 0);
+    }
+    let (mut cand, ctx) = pair(ShareRole::Viewer, 1, true);
+    cand.attrs.insert("soopIdentity".into(), "invalid".into());
+    assert!(
+        prepare_shared_with(&route, &cand, ctx, options(&backend), hub, |_, _| {})
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn soop_preload_is_not_a_media_grant_then_real_media_is_served() {
+    let backend = MockBackend::make();
+    let live = Arc::new(AtomicUsize::new(0));
+    let state = live.clone();
+    let origin=TestOrigin::start(handler(move |req,stream| {
+        let ready=state.load(Ordering::SeqCst)>0;
+        async move {
+            let bytes=match req.path() {
+                "/playlist.m3u8" => {
+                    let mut body=String::from("#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:20\n#EXTINF:2,\npreloading.ts\n");
+                    if ready {body.push_str("#EXTINF:2,\nreal.ts\n");}
+                    canned_response(200,"OK",&[("Content-Type","application/vnd.apple.mpegurl")],body.as_bytes())
+                }
+                "/real.ts"=>canned_response(200,"OK",&[("Content-Type","video/mp2t")],b"fixture-media"),
+                _=>canned_response(404,"Not Found",&[],b"no"),
+            };
+            send_bytes(stream,&bytes).await;
+        }
+    })).await;
+    let route = route_for("soop", None, true);
+    let cand = candidate(&origin.url("/playlist.m3u8"), StreamFormat::Hls, &[]);
+    for _ in 0..2 {
+        let result = prepare_with(&route, &cand, options(&backend)).await;
+        assert_eq!(
+            result.err().expect("preloads cannot start").code(),
+            "stream_not_ready"
+        );
+        assert_eq!(backend.active.load(Ordering::SeqCst), 0);
+    }
+    live.store(1, Ordering::SeqCst);
+    let input = prepare_with(&route, &cand, options(&backend))
+        .await
+        .expect("live");
+    let client = local_client();
+    let (status, _, body) = local_get(&client, &input.url, &[]).await;
+    assert_eq!(status, 200);
+    let playlist = String::from_utf8(body).unwrap();
+    assert!(playlist.contains("SEQUENCE:21") && !playlist.contains("preloading"));
+    let segments: Vec<_> = playlist
+        .lines()
+        .filter(|s| s.starts_with("http://127.0.0.1:"))
+        .collect();
+    assert_eq!(segments.len(), 1);
+    let (status, _, data) = local_get(&client, segments[0], &[]).await;
+    assert_eq!(status, 200);
+    assert_eq!(data, b"fixture-media");
+    live.store(0, Ordering::SeqCst);
+    assert_eq!(local_get(&client, &input.url, &[]).await.0, 503);
+    assert_eq!(input.failure(), Some("stream_not_ready"));
+    assert!(backend.failures().is_empty());
+}
+
+#[tokio::test]
 async fn controlled_hls_rewrites_variants_keys_init_segments_ranges_and_scopes_headers() {
     let backend = MockBackend::make();
     let port_a = Arc::new(AtomicUsize::new(0));

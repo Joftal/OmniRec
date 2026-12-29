@@ -20,7 +20,7 @@ use crate::monitor::MonitorStatusMap;
 use crate::recorder::Recorder;
 
 /// 已有任务页的平台展示顺序；新增但未列出的已注册平台按注册表顺序附后。
-const PLATFORM_ORDER: [&str; 4] = ["bilibili", "douyu", "douyin", "huya"];
+const PLATFORM_ORDER: [&str; 5] = ["bilibili", "douyu", "douyin", "huya", "soop"];
 const DAY_SECS: i64 = 24 * 60 * 60;
 
 /// 本次快照的监控上下文：开关与当前间隔。读取失败时均保持未知，不伪装关闭。
@@ -151,6 +151,13 @@ fn effective_monitor_outcome(
             // 调度器可能因过期回包/身份不匹配返回 Discarded/Unknown；真正的 Ok 必须调度时间新鲜。
             // 缓存 is_live=true 还须核对房间表最近一次有效房态时间；持续已确认离线不写库，
             // 旧 DB 时间不能把健康离线误判成过期。
+            let mut monitor = monitor;
+            if let (Some(base), Some(plan)) = (monitor.interval_secs, status.planned_interval_secs)
+            {
+                if base > 0 {
+                    monitor.interval_secs = Some(base.max(plan));
+                }
+            }
             let scheduler_fresh =
                 check_is_fresh_with_inflight(status.last_checked_at, monitor, now, status.inflight);
             let room_fresh = !room_is_live
@@ -2582,6 +2589,13 @@ fn build_platforms(
                         Some(next_check_in_secs.map_or(next, |current| current.min(next)));
                 }
                 room_states.push(PlatformRoomState {
+                    soop_monitor: status
+                        .filter(|_| {
+                            room.platform == "soop"
+                                && !room.monitor_paused
+                                && monitor.enabled == Some(true)
+                        })
+                        .cloned(),
                     room_id: room.id.clone(),
                     live_state: view.live_state().to_string(),
                     reason: view.reason.map(str::to_string),
@@ -4532,8 +4546,10 @@ mod tests {
         next_check_in_secs: i64,
     ) -> MonitorStatus {
         MonitorStatus {
+            soop_base_secs: None,
             room_id: room_id.into(),
             next_check_in_secs,
+            planned_interval_secs: None,
             inflight,
             backoff,
             throttle_streak: 0,
@@ -4730,6 +4746,60 @@ mod tests {
             .unwrap();
         assert!(huya.checking, "检查中不能覆盖失败结果字段");
         assert_eq!(huya.monitor_outcome.as_deref(), Some("failed"));
+    }
+
+    #[test]
+    fn soop_overview_shares_the_monitor_snapshot_and_drops_disabled_schedule() {
+        let root = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(Db::open(Path::new(":memory:")).unwrap());
+        let jobs = Jobs::new();
+        jobs.attach_db(db.clone());
+        let recorder = Recorder::new(db.clone(), root.path().to_owned(), None);
+        let fresh = crate::db::now_ts() - 39;
+        db.exec_batch_for_test(&format!(
+            "INSERT INTO room(id,platform,room_key,canonical_url,host_name,title,is_live,monitor_paused,last_checked_at,created_at,updated_at) VALUES
+            ('soop-test','soop','test','https://www.sooplive.com/station/test','h','t',1,0,{fresh},1,1);"
+        )).unwrap();
+        let mut status = monitor_status("soop-test", Some("ok"), Some(fresh), false, false, 28);
+        status.planned_interval_secs = Some(67);
+        status.soop_base_secs = Some(30);
+        let statuses = monitor_status_map(vec![status.clone()]);
+        for enabled in [true, false] {
+            db.set_setting(
+                crate::settings::KEY_MONITOR_INTERVAL,
+                if enabled { "30" } else { "0" },
+            )
+            .unwrap();
+            let center = build(&db, &recorder, &jobs, &statuses, Some("ffmpeg"), 100).unwrap();
+            let platform = center
+                .platforms
+                .iter()
+                .find(|p| p.platform == "soop")
+                .unwrap();
+            let detail = &platform.room_states[0];
+            assert_eq!(detail.soop_monitor.as_ref(), enabled.then_some(&status));
+            assert_eq!(platform.live, i64::from(enabled));
+        }
+    }
+
+    #[test]
+    fn soop_freshness_uses_bounded_snapshot_for_both_scheduler_and_room() {
+        let m = MonitorContext {
+            enabled: Some(true),
+            interval_secs: Some(30),
+        };
+        let mut s = monitor_status("soop", Some("ok"), Some(100), false, false, 28);
+        let outcome = |s: &MonitorStatus, t, room_at| {
+            effective_monitor_outcome(Some(s), Some(room_at), true, m, t)
+        };
+        assert_eq!(outcome(&s, 139, 100), Some("stale"));
+        s.planned_interval_secs = Some(67);
+        assert_eq!(outcome(&s, 139, 100), Some("ok"));
+        assert_eq!(outcome(&s, 178, 100), Some("ok"));
+        assert_eq!(outcome(&s, 179, 100), Some("stale"));
+        assert_eq!(outcome(&s, 139, 60), Some("stale"));
+        s.last_outcome = Some("failed".into());
+        assert_eq!(outcome(&s, 139, 100), Some("failed"));
     }
 
     #[test]
@@ -5169,7 +5239,7 @@ mod tests {
                 .iter()
                 .map(|platform| platform.platform.as_str())
                 .collect::<Vec<_>>(),
-            vec!["bilibili", "douyu", "douyin", "huya"]
+            vec!["bilibili", "douyu", "douyin", "huya", "soop"]
         );
         assert!(empty
             .platforms
@@ -8164,7 +8234,7 @@ mod tests {
             .unwrap();
         let per_platform = 100usize;
         let fresh = now - 5;
-        for platform in ["bilibili", "douyu", "douyin", "huya"] {
+        for platform in ["bilibili", "douyu", "douyin", "huya", "soop"] {
             let mut values = Vec::with_capacity(per_platform);
             for index in 0..per_platform {
                 let id = format!("{platform}-{index:03}");
@@ -8189,7 +8259,7 @@ mod tests {
             CheckRoute::Fallback,
             CheckRoute::Snapshot,
         ];
-        for platform in ["bilibili", "douyu", "douyin", "huya"] {
+        for platform in ["bilibili", "douyu", "douyin", "huya", "soop"] {
             for index in 0..per_platform {
                 let id = format!("{platform}-{index:03}");
                 let outcome = match index % 5 {
@@ -8217,7 +8287,7 @@ mod tests {
         let statuses: MonitorStatusMap = std::sync::Arc::new(std::sync::Mutex::new(statuses));
         let mut center = build(&db, &recorder, &jobs, &statuses, Some("ffmpeg"), 100).unwrap();
         apply_monitor_stats(&mut center, &stats);
-        assert_eq!(center.platforms.len(), 4);
+        assert_eq!(center.platforms.len(), 5);
         let mut total_rooms = 0i64;
         let mut total_live = 0i64;
         for platform in &center.platforms {

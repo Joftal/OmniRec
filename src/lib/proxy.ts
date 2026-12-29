@@ -10,7 +10,7 @@ import {
 // ---- 平台与草稿规范化 ----
 
 /** 平台注册表的稳定 ID 与界面展示顺序（后端保存时排序去重，默认全部未勾选）。 */
-export const PROXY_PLATFORMS = ["bilibili", "douyu", "huya", "douyin"] as const;
+export const PROXY_PLATFORMS = ["bilibili", "douyu", "huya", "douyin", "soop"] as const;
 export type ProxyPlatformId = (typeof PROXY_PLATFORMS)[number];
 
 /** 与后端保存口径一致：去重并按字典序排序。 */

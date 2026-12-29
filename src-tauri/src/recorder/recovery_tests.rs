@@ -1057,6 +1057,7 @@ async fn splicing_recovery_rejects_tampered_originals_and_keeps_manifest_and_pro
     manifest.reason = "network_wait_timeout".into();
     manifest.splicing = Some(splice_receipt);
     manifest.split_plan = Some(ManifestSplitPlan {
+        soop: false,
         on_title: false,
         max_duration_ms: None,
         max_size: None,
@@ -1209,6 +1210,7 @@ fn f1_gap_title_changes_and_danmaku_map_to_effective_media_windows() {
         (1u32, 100u64, (w / 1000) + 270),
     ];
     let policy = SplitPolicy {
+        soop: false,
         on_title: true,
         max_duration: None,
         max_size: None,
@@ -1379,6 +1381,7 @@ async fn fallback_raw_plan_recomputes_duration_split_and_keeps_duplicate_part() 
     base.version = 5;
     base.splicing = Some(splice_receipt);
     base.split_plan = Some(ManifestSplitPlan {
+        soop: false,
         on_title: false,
         max_duration_ms: Some(10_000),
         max_size: None,

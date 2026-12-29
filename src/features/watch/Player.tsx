@@ -136,6 +136,7 @@ type Props = {
   /** 观看区和回放剧院由父容器管理窗口全屏，独立播放器可用 DOM 全屏。 */
   workspaceFullscreen?: { active: boolean; toggle: () => void };
   danmakuIdentityPending?: boolean;
+  supportsDanmaku?: boolean;
   onToggleDanmaku?: () => void;
   /** 整段时长（毫秒）。给了才显示进度条：直播没有总时长，不给拖动。 */
   durationMs?: number;
@@ -186,6 +187,7 @@ type Props = {
     actual?: string;
     /** 偏好线路退让说明（已本地化、安全）。 */
     fallbackText?: string;
+    sourceHint?: string;
     onChange: (value: string | null) => void;
   };
   /** 重新解析并重连当前流；不传就只重建播放器。 */
@@ -372,6 +374,7 @@ export default function Player({
   danmakuToggleLabel,
   workspaceFullscreen,
   danmakuIdentityPending = false,
+  supportsDanmaku = true,
   onToggleDanmaku,
   durationMs,
   startMs = 0,
@@ -2337,6 +2340,7 @@ export default function Player({
             <span className="player-quality-row__value">{actualLineLabel}</span>
           </div>
         ) : null}
+        {menuLines.sourceHint ? <p className="player-quality-note">{menuLines.sourceHint}</p> : null}
         {lineFallbackNotice ? <p className="player-quality-note">{lineFallbackNotice}</p> : null}
       </div>
     ) : (
@@ -2712,7 +2716,7 @@ export default function Player({
 
       {/* 弹幕设置：298px 主题玻璃浮层，主面板与高级设置共用同一锚点。
           直播工作区经 portal 固定到观看区可见处，小格不被播放器高度裁剪；回放保持原锚点。 */}
-      {floatingSettings && settingsPortalHost && prefsOpen
+      {supportsDanmaku && floatingSettings && settingsPortalHost && prefsOpen
         ? createPortal(
             <motion.div
               ref={settingsLayerRef}
@@ -2735,7 +2739,7 @@ export default function Player({
             settingsPortalHost,
           )
         : null}
-      {!(floatingSettings && settingsPortalHost && prefsOpen) ? (
+      {supportsDanmaku && !(floatingSettings && settingsPortalHost && prefsOpen) ? (
         <AnimatePresence>
           {prefsOpen && !(floatingSettings && settingsPortalHost) ? (
             <motion.div
@@ -2942,7 +2946,7 @@ export default function Player({
               <PipIcon />
             </PlayerButton>
 
-            <PlayerButton
+            {supportsDanmaku && <><PlayerButton
               label={danmakuToggleLabel ?? (danmakuEnabled ? t("watch.danmakuHide") : t("watch.danmakuShow"))}
               active={danmakuEnabled}
               activeAppearance="icon"
@@ -2969,7 +2973,7 @@ export default function Player({
               }}
             >
               <DanmakuToggleIcon enabled />
-            </PlayerButton>
+            </PlayerButton></>}
 
             {onToggleFit ? (
               <PlayerButton

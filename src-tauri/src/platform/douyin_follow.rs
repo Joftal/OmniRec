@@ -671,6 +671,7 @@ pub(crate) fn promote_live_in_db(
     let now = now_ts();
     let canonical_url = format!("https://live.douyin.com/{}", live.web_rid);
     let draft = RoomRecord {
+        soop_start_source: None,
         id: uuid::Uuid::new_v4().to_string(),
         platform: "douyin".to_string(),
         room_key: live.web_rid.clone(),
@@ -1165,6 +1166,7 @@ mod tests {
         };
         let now = now_ts();
         let manual = RoomRecord {
+            soop_start_source: None,
             id: "manual-room".into(),
             platform: "douyin".into(),
             room_key: "938611933111".into(),

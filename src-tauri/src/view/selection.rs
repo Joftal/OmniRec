@@ -350,6 +350,7 @@ fn is_known_view_platform(platform: &str) -> bool {
         || platform.eq_ignore_ascii_case("douyu")
         || platform.eq_ignore_ascii_case("huya")
         || platform.eq_ignore_ascii_case("douyin")
+        || platform.eq_ignore_ascii_case("soop")
 }
 
 fn douyu_rate_for_qn(qn: u32) -> Option<i64> {
@@ -374,6 +375,10 @@ fn platform_known_regular(platform: &str, qn: u32) -> bool {
         qn >= 100_000 || matches!(qn, 80 | 150 | 250 | 400 | 10_000 | 15_000 | 20_000)
     } else if platform.eq_ignore_ascii_case("douyin") {
         matches!(qn, 10_000 | 400 | 250 | 150 | 80 | 79)
+    } else if platform.eq_ignore_ascii_case("soop") {
+        crate::platform::soop::preset_height(qn).is_some_and(|height| {
+            matches!(height, 2160 | 1440 | 1080 | 720 | 540 | 480 | 360 | 240)
+        })
     } else {
         false
     }
@@ -384,7 +389,7 @@ fn entry_has_regular_marker(entry: &QualityInfo) -> bool {
     let combined = format!("{} {hint}", entry.label).to_ascii_lowercase();
     [
         "原画", "蓝光", "超清", "高清", "标清", "极速", "流畅", "普通", "标准", "sdr", "2k", "4k",
-        "1080", "720", "480",
+        "1080", "720", "540", "480", "360",
     ]
     .iter()
     .any(|marker| combined.contains(marker))
@@ -840,6 +845,98 @@ mod tests {
             ..quality(400, "蓝光")
         };
         assert!(!unsupported(&unknown, &ViewCodecSupport::default()));
+    }
+
+    #[test]
+    fn soop_selects_nearest_fallback_and_reports_direction() {
+        let list = [quality(720, "720p"), quality(360, "360p")];
+        let groups = [group(
+            "SOOP",
+            0,
+            vec![
+                candidate(720, Codec::H264, StreamFormat::Hls),
+                candidate(360, Codec::H264, StreamFormat::Hls),
+            ],
+        )];
+        for (target, actual, direction) in [
+            (1080, 720, "lower"),
+            (540, 360, "lower"),
+            (180, 360, "higher"),
+            (720, 720, "same"),
+        ] {
+            assert_eq!(
+                picked_qn(pick(
+                    "soop",
+                    &list,
+                    &groups,
+                    target,
+                    None,
+                    0,
+                    &ViewCodecSupport::default()
+                )),
+                Some(actual)
+            );
+            assert_eq!(relation("soop", &list, target, actual), direction);
+        }
+    }
+
+    #[test]
+    fn soop_safe_ordinary_fallback_recognizes_regular_presets_and_secondary_ids() {
+        let can_play = support(Some(true), Some(true), None);
+        // 100_000 对 SOOP 属于无法解析高度的旧/未知档位（preset_height == None），
+        // 应落入安全普通档兜底，并识别 540p / 360p 及带子后缀的普通预设。
+        let secondary_720 = 720 * 100_000 + 12_345;
+        let qualities = vec![
+            quality(secondary_720, "720p · hd"),
+            quality(540, "540p"),
+            quality(360, "360p"),
+        ];
+        let groups = vec![group(
+            "SOOP",
+            0,
+            vec![
+                with_attr(
+                    candidate(1080, Codec::H265, StreamFormat::Hls),
+                    "videoType",
+                    "hdr",
+                ),
+                candidate(secondary_720, Codec::H264, StreamFormat::Hls),
+                candidate(540, Codec::H264, StreamFormat::Hls),
+                candidate(360, Codec::H264, StreamFormat::Hls),
+            ],
+        )];
+        let picked = pick("soop", &qualities, &groups, 100_000, None, 0, &can_play)
+            .expect("SOOP 应跳过 HDR 候选并回落到可确认的普通预设");
+        assert_eq!(picked_qn(Some(picked)), Some(secondary_720));
+        assert_eq!(
+            relation("soop", &qualities, 100_000, secondary_720),
+            "unknown"
+        );
+
+        // 仅含 540p / 360p 普通预设时同样可识别并安全兜底。
+        let lower_only = vec![quality(540, "540p"), quality(360, "360p")];
+        let lower_groups = vec![group(
+            "SOOP",
+            0,
+            vec![
+                candidate(540, Codec::H264, StreamFormat::Hls),
+                candidate(360, Codec::H264, StreamFormat::Hls),
+            ],
+        )];
+        assert_eq!(
+            picked_qn(pick(
+                "soop",
+                &lower_only,
+                &lower_groups,
+                100_000,
+                None,
+                0,
+                &can_play
+            )),
+            Some(540)
+        );
+        assert!(entry_has_regular_marker(&quality(540, "540p")));
+        assert!(entry_has_regular_marker(&quality(360, "360p")));
     }
 
     #[test]

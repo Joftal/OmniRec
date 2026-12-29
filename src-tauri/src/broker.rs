@@ -590,7 +590,7 @@ impl StreamBroker {
         let deadline = now + Duration::from_secs(seconds.clamp(5, 600));
         let entry = inner.viewing_until.entry(id.to_owned()).or_insert(deadline);
         *entry = (*entry).max(deadline);
-        tracing::warn!(status, seconds, "虎牙媒体源拒绝，暂停该房间观看重试");
+        tracing::warn!(status, seconds, "媒体源拒绝，暂停该房间观看重试");
     }
 
     pub(crate) fn view_backoff(&self, id: &str) -> Option<Duration> {
@@ -1562,6 +1562,13 @@ impl StreamBroker {
             }
             let routed = cached.value.as_ref();
             if routed.credential_generation != base.credential_generation
+                || (room.platform == "soop"
+                    && !crate::platform::soop::access::can_reuse(
+                        &room.room_key,
+                        &routed.plan,
+                        recording,
+                        cached.at,
+                    ))
                 || !manager.current(&routed.route)
                 || !cached_plan_still_valid(&routed.plan, &routed.route, manager)
             {
@@ -1698,7 +1705,13 @@ impl StreamBroker {
         let delay = err
             .retry_after()
             .map(Duration::from_secs)
-            .map(|ra| ra.clamp(base, Duration::from_secs(600)))
+            .map(|ra| {
+                if matches!(err, PlatformError::SoopRateLimited { .. }) {
+                    ra
+                } else {
+                    ra.clamp(base, Duration::from_secs(600))
+                }
+            })
             .unwrap_or(base);
         inner.failures.insert(
             gate_key.to_string(),
@@ -2006,6 +2019,13 @@ fn cooldown_error(failure: &Failure, now: Instant) -> Option<PlatformError> {
 /// 与 PlatformError::is_throttle 共用一套判定，避免 broker 与监控对同一个
 /// 错误码一个退避、一个不退避。
 fn should_backoff(err: &PlatformError) -> bool {
+    // 缺少房间密码或错密应终止本轮选流，但不代表平台限流。
+    // 旧密码由 SOOP 授权层锁止，不能让录制冷却拦住用户更正后的房态复核。
+    if crate::platform::soop::access::is_restriction(err.code())
+        && !matches!(err, PlatformError::Upstream { code: -610, .. })
+    {
+        return false;
+    }
     err.is_throttle() || (crate::platform::recording_selection() && err.prevents_alternate())
 }
 
@@ -2515,6 +2535,27 @@ mod tests {
         assert!(!should_backoff(&PlatformError::RoomNotFound("1".into())));
     }
 
+    #[tokio::test]
+    async fn soop_password_prompt_does_not_block_corrected_grant() {
+        crate::platform::for_recording(async {
+            for code in [-605, -607] {
+                let err = PlatformError::Upstream {
+                    code,
+                    message: String::new(),
+                };
+                assert!(err.prevents_alternate());
+                assert!(!should_backoff(&err));
+            }
+            for code in [403, 429, -610] {
+                assert!(should_backoff(&PlatformError::Upstream {
+                    code,
+                    message: String::new()
+                }));
+            }
+        })
+        .await;
+    }
+
     #[test]
     fn cooldown_reports_retry_after_instead_of_a_fake_network_error() {
         let now = Instant::now();
@@ -2739,6 +2780,21 @@ mod tests {
         assert!(inner.failures.contains_key(&room_gate(&room)));
     }
 
+    #[test]
+    fn soop_server_wait_overrides_broker_jitter_and_default_cap() {
+        let broker = StreamBroker::new();
+        for retry_after in [2, 900] {
+            let key = format!("soop:qa-{retry_after}");
+            broker.note_failure(
+                &mut broker.inner.lock().unwrap(),
+                &key,
+                &PlatformError::SoopRateLimited { retry_after },
+            );
+            let err = broker.backoff_error(&key).unwrap();
+            assert!(matches!(err, PlatformError::Throttled { .. }));
+            assert!((retry_after - 1..=retry_after).contains(&err.retry_after().unwrap()));
+        }
+    }
     #[test]
     fn note_failure_respects_and_clamps_server_retry_after() {
         let broker = StreamBroker::new();
@@ -3016,6 +3072,42 @@ mod media_candidate_tests {
             priority: 0,
             candidates,
         }
+    }
+
+    #[tokio::test]
+    async fn soop_cached_tiers_follow_the_latest_grant_for_each_action() {
+        use crate::platform::soop::{self, access};
+        let _guard = crate::soop_auth::MEDIA_TEST_LOCK.lock().await;
+        let owner = crate::soop_auth::identity();
+        let id = "qa_cached_tiers";
+        let extra = serde_json::json!({"roomId":"321"});
+        let mut item = candidate("original", "https://cdn.example/media.m3u8", 1.);
+        item.format = StreamFormat::Hls;
+        item.attrs.insert("broadNo".into(), "321".into());
+        let plan = StreamPlan {
+            groups: vec![group("SOOP", vec![item])],
+            qualities: vec![],
+        };
+        let grant = Ok(plan.clone());
+        access::observe(id, &extra, owner, false, &grant);
+        assert!(access::can_reuse(id, &plan, false, Instant::now()));
+        assert!(!access::can_reuse(id, &plan, true, Instant::now()));
+        access::observe(id, &extra, owner, true, &grant);
+        let cached = Instant::now();
+        assert!(access::can_reuse(id, &plan, true, cached));
+        access::observe(id, &extra, owner, true, &Err(soop::upstream(-612, "")));
+        assert!(!access::can_reuse(id, &plan, true, cached));
+        assert!(access::can_reuse(id, &plan, false, cached));
+        access::observe(id, &extra, owner, true, &grant);
+        assert!(!access::can_reuse(id, &plan, true, cached));
+        assert!(access::can_reuse(id, &plan, true, Instant::now()));
+        let mut other = plan.clone();
+        other.groups[0].candidates[0]
+            .attrs
+            .insert("broadNo".into(), "322".into());
+        assert!(!access::can_reuse(id, &other, true, Instant::now()));
+        access::clear(id);
+        assert!(!access::can_reuse(id, &plan, false, Instant::now()));
     }
 
     fn platform_err(code: &'static str, message: &str) -> AppError {

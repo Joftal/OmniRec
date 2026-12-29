@@ -21,6 +21,7 @@ enum PlatformKind {
     Douyu,
     Huya,
     Douyin,
+    Soop,
     Other,
 }
 
@@ -33,6 +34,8 @@ fn platform_kind(platform: &str) -> PlatformKind {
         PlatformKind::Huya
     } else if platform.eq_ignore_ascii_case("douyin") {
         PlatformKind::Douyin
+    } else if platform.eq_ignore_ascii_case("soop") {
+        PlatformKind::Soop
     } else {
         PlatformKind::Other
     }
@@ -158,6 +161,9 @@ pub(crate) fn compare_quality(
         PlatformKind::Douyu => compare_douyu(list, a, b),
         PlatformKind::Huya => compare_huya(list, a, b),
         PlatformKind::Douyin => compare_douyin(list, a, b),
+        PlatformKind::Soop => {
+            Some(super::soop::preset_height(a)?.cmp(&super::soop::preset_height(b)?))
+        }
         PlatformKind::Other => compare_by_list_order(list, a, b),
     }
 }
@@ -541,6 +547,7 @@ fn quality_kind(platform: PlatformKind, list: &[QualityInfo], qn: u32) -> Qualit
         }
         PlatformKind::Douyu => matches!(douyu_rate_for_qn(qn), Some(0 | 1 | 2 | 3 | 4 | 8)),
         PlatformKind::Douyin => douyin_known_rank(qn).is_some(),
+        PlatformKind::Soop => super::soop::preset_height(qn).is_some(),
         PlatformKind::Other => false,
     };
     if known_regular {
@@ -715,6 +722,27 @@ mod tests {
         assert_eq!(parse_kbps("蓝光8M"), Some(8_000));
         assert_eq!(parse_kbps("4K"), None);
         assert_eq!(parse_kbps("1080P"), None);
+    }
+
+    #[test]
+    fn soop_missing_tier_preserves_ordinary_and_special_boundaries() {
+        let qs = [
+            quality(720, "720p", None),
+            quality(360, "360p", None),
+            quality(2160, "HDR", None),
+        ];
+        assert_eq!(
+            compare_quality("soop", &qs, 1080, 720),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(
+            compare_quality("soop", &qs, 72_000_123, 720),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(compare_quality("soop", &qs, 50_000, 720), None);
+        assert!(allowed_quality("soop", &qs, 180, 360));
+        assert!(!allowed_quality("soop", &qs, 1080, 2160));
+        assert_eq!(compare_quality("other", &qs, 1080, 720), None);
     }
 
     #[test]

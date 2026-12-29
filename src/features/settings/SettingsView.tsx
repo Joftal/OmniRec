@@ -273,7 +273,7 @@ const SEARCH_INDEX: SearchEntry[] = [
   { page: "appearance", id: "set-language", titleKey: "settings.language", descKey: "settings.languageHint", extra: "语言 language english 中文" },
   { page: "proxy", id: "set-proxy-enabled", titleKey: "proxy.enable", descKey: "proxy.enableHint", extra: "代理 proxy 网络 network 开关 enable 关闭 disable 临时直连" },
   { page: "proxy", id: "set-proxy-url", titleKey: "proxy.address.label", descKey: "proxy.address.hint", extra: "代理 proxy 地址 url 主机 host 端口 port http https 7890 127.0.0.1 socks" },
-  { page: "proxy", id: "set-proxy-platforms", titleKey: "proxy.platforms.title", descKey: "proxy.platforms.tip", extra: "代理 proxy 平台 platform bilibili 哔哩哔哩 斗鱼 douyu 虎牙 huya 抖音 douyin" },
+  { page: "proxy", id: "set-proxy-platforms", titleKey: "proxy.platforms.title", descKey: "proxy.platforms.tip", extra: "代理 proxy 平台 platform bilibili 哔哩哔哩 斗鱼 douyu 虎牙 huya 抖音 douyin SOOP" },
   { page: "proxy", id: "set-proxy-runtime", titleKey: "proxy.runtime.title", descKey: "proxy.runtime.tip", extra: "运行状态 runtime 出口 直连 direct 临时直连 重检 recheck 复核 状态" },
   { page: "proxy", id: "set-proxy-test", titleKey: "proxy.test.title", descKey: "proxy.test.hint", extra: "测试 test 连接 草稿 draft 端口 延迟 unsaved" },
   { page: "proxy", id: "set-proxy-risks", titleKey: "proxy.risks.title", descKey: "proxy.risks.tip", extra: "风险 risk 说明 提示 vpn tun 漏录 出口 ip 加密" },

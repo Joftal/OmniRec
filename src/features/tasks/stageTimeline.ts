@@ -24,6 +24,10 @@ function stageKey(kind: string) {
   }
 }
 
+function isSessionNotice(event: TaskEvent) {
+  return event.taskId.startsWith("finalize:notice:") || event.taskId.startsWith("record:notice:");
+}
+
 function running(state: string) {
   return ["active", "running", "recording", "finalizing", "queued"].includes(state);
 }
@@ -184,7 +188,7 @@ export function stageTimeline(
       if (failed(event.state)) {
         eventIssue = event.message ? event.message : null;
       }
-      if (!event.taskId.startsWith("finalize:notice:") &&
+      if (!isSessionNotice(event) &&
           (event.state === stage.state || stage.state === "partial") &&
           ["done", "failed", "cancelled", "interrupted"].includes(event.state)) {
         eventEnd = event.at;
@@ -197,10 +201,10 @@ export function stageTimeline(
     let start = first(clocks.map((task) => task.startedAt));
     let end = last(clocks.map((task) => task.finishedAt));
     // 分页第一条可能已是 91% 的进度，最后一条也可能仍在运行。
-    // 队列和开始记录可作起点，只有终态可作终点。补写的收尾通知没有作业时钟。
+    // 队列和开始记录可作起点，只有终态可作终点。录制和收尾提示没有作业时钟。
     if (!hasOlder) {
       start ??= group.find((event) =>
-        !event.taskId.startsWith("finalize:notice:") &&
+        !isSessionNotice(event) &&
         (event.state === "queued" || (event.state === "running" &&
           ["preparing", "finalizing", "recording", "thumbnail", "commit"].includes(event.stage))))?.at ?? null;
     }

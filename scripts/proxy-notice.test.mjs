@@ -46,6 +46,28 @@ async function translator(lang) {
   return (key, params) => i18n.t(key, params);
 }
 
+test("SOOP auto-record access notices respect error preferences and keep account expiry separate", async () => {
+  const prefs = { notifyAuth: true, notifyError: false, notifyEnabled: true };
+  assert.equal(isAppNoticeAllowed("soop_access", prefs), false);
+  assert.equal(isAppNoticeAllowed("credential_expired", prefs), true);
+  for (const lang of ["zh-CN", "en-US"]) {
+    const t = await translator(lang);
+    for (const [code, key] of [
+      ["soop_login", "soop.loginError"],
+      ["soop_room_password", "soop.roomError"],
+      ["soop_room_password_invalid", "soop.roomWrongPassword"],
+    ]) {
+      const result = formatAppNotice({ kind: "soop_access", hostName: "Host", code }, t);
+      assert.equal(result.actionLabel, undefined);
+      const linked = formatAppNotice({ kind: "soop_access", hostName: "Host", code, roomId: "r1" }, t);
+      assert.equal(linked.actionLabel, t("soop.locateRoom"));
+      assert.match(result.title, /Host/);
+      assert.equal(result.body, t(key));
+      assert.equal(result.toastType, "warning");
+    }
+  }
+});
+
 function notice(overrides = {}) {
   return {
     kind: PROXY_NOTICE_KIND,

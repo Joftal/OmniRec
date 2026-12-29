@@ -44,6 +44,7 @@ mod secret;
 mod segment;
 mod session_cache;
 mod settings;
+mod soop_auth;
 mod state;
 mod stream;
 mod task_center;
@@ -422,6 +423,12 @@ pub fn run() {
             commands::layout_get,
             commands::layout_set,
             commands::credentials_list,
+            soop_auth::soop_login,
+            soop_auth::soop_cancel_login,
+            soop_auth::soop_verify,
+            soop_auth::soop_forget,
+            soop_auth::soop_room_password,
+            soop_auth::soop_room_password_status,
             commands::credential_save,
             commands::credential_delete,
             commands::bilibili_qr_start,
@@ -447,6 +454,8 @@ pub fn run() {
             commands::douyin_pool_remove,
             commands::douyu_follow_page,
             commands::huya_follow_page,
+            platform::soop_follow::soop_follow_page,
+            platform::soop_follow::soop_cancel_follow,
             commands::rooms_import,
             commands::media_list,
             commands::media_group_clips,

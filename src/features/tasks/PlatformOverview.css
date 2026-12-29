@@ -1,6 +1,8 @@
 /* 平台概览：全宽可折叠表、局部滚动、吸顶表头与吸底汇总。 */
 .po-scroll {
-  max-height: 243px;
+  /* Include both sticky edges in the focus scroll area, also for buttons inside a row. */
+  scroll-padding-block: 30px 32px;
+  max-height: 287px;
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -195,7 +197,8 @@
 
 @media (max-height: 760px) {
   .po-scroll {
-    max-height: 233px;
+    scroll-padding-block: 29px 31px;
+    max-height: 275px;
   }
   .po-table thead th {
     height: 29px;
@@ -213,8 +216,9 @@
 }
 
 @media (max-height: 700px) {
-  /* 27px 表头 + 4×41px 平台行 + 29px 吸底汇总 = 220px，保证第四平台与汇总完整可见。 */
+  /* 窄窗口保留任务列表空间，键盘滚动避开表头和汇总。 */
   .po-scroll {
+    scroll-padding-block: 27px 29px;
     max-height: 220px;
   }
   .po-table thead th {

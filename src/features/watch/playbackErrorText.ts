@@ -111,7 +111,7 @@ export function formatViewFailure(
       break;
     }
   }
-  if (!message && code !== "network" && code !== "ffmpeg_missing") return null;
+  if (!message && !code?.startsWith("soop_") && code !== "network" && code !== "ffmpeg_missing") return null;
   const summary = describeError({ code, message }, { t });
   return { summary, hint: null };
 }

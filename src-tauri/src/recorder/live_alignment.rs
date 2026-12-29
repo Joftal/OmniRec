@@ -722,20 +722,9 @@ impl SpsScanner {
     }
 }
 
-fn ts_payload(packet: &[u8]) -> Option<&[u8]> {
-    if packet.len() != TS_PACKET as usize || packet[0] != 0x47 {
-        return None;
-    }
-    let afc = (packet[3] >> 4) & 3;
-    if afc != 1 && afc != 3 {
-        return None;
-    }
-    let mut start = 4usize;
-    if afc == 3 {
-        start = 5 + packet[4] as usize;
-    }
-    (start < packet.len()).then_some(&packet[start..])
-}
+#[cfg(test)]
+use crate::segment::ts_clock::parse_pts;
+use crate::segment::ts_clock::{parse_pes_pts, ts_payload};
 
 fn pes_elementary(payload: &[u8]) -> Option<&[u8]> {
     if payload.len() < 10 || (payload[6] & 0xC0) != 0x80 {
@@ -743,33 +732,6 @@ fn pes_elementary(payload: &[u8]) -> Option<&[u8]> {
     }
     let header_len = 9usize.saturating_add(payload[8] as usize);
     payload.get(header_len..)
-}
-
-fn parse_pes_pts(payload: &[u8]) -> Option<i64> {
-    if payload.len() < 14 || (payload[6] & 0xC0) != 0x80 {
-        return None;
-    }
-    let flags = (payload[7] >> 6) & 3;
-    if flags != 2 && flags != 3 {
-        return None;
-    }
-    parse_pts(&payload[9..14])
-}
-
-fn parse_pts(bytes: &[u8]) -> Option<i64> {
-    if bytes.len() < 5 {
-        return None;
-    }
-    let b0 = bytes[0];
-    if (b0 & 0xE1) != 0x21 || bytes[2] & 1 != 1 || bytes[4] & 1 != 1 {
-        return None;
-    }
-    let pts = ((b0 as i64 >> 1) & 0x07) << 30
-        | (bytes[1] as i64) << 22
-        | ((bytes[2] as i64 >> 1) & 0x7f) << 15
-        | (bytes[3] as i64) << 7
-        | ((bytes[4] as i64 >> 1) & 0x7f);
-    Some(pts)
 }
 
 fn scan_range(

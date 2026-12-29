@@ -2,7 +2,7 @@
 import type { PlatformRoomState } from "./PlatformRoomState";
 
 /**
- * 四平台运行态势：登录态、房间/直播/录制数、批量关注与监控退避。
+ * 平台运行态势：登录态、房间/直播/录制数、批量关注与监控退避。
  */
 export type PlatformHealth = { platform: string,
 /**

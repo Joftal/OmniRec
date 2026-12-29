@@ -172,6 +172,7 @@ fn canonical_reference(reference: &RoomRef, info: &RoomInfo) -> RoomRef {
         "bilibili" => format!("https://live.bilibili.com/{stable}"),
         // 斗鱼别名同样归一到数字房间号，后续导入数字 room_id 才能命中同一行。
         "douyu" => format!("https://www.douyu.com/{stable}"),
+        "soop" => format!("https://play.sooplive.com/{stable}"),
         // 虎牙别名同样归一到数字房号，手动添加 lpl 与 660000 只保留一行。
         "huya" => format!("https://www.huya.com/{stable}"),
         "douyin" => format!("https://live.douyin.com/{stable}"),
@@ -263,7 +264,9 @@ async fn start_from_command_parts(
     {
         return;
     }
-    if !just_queried && douyin_start_needs_fresh_query(room, title.as_deref()) {
+    if !just_queried
+        && (room.platform == "soop" || douyin_start_needs_fresh_query(room, title.as_deref()))
+    {
         crate::monitor::check_room(app, db, broker, recorder, room).await;
         return;
     }
@@ -414,6 +417,7 @@ pub async fn room_add(
         info.host_name.clone()
     };
     let draft = RoomRecord {
+        soop_start_source: None,
         id: uuid::Uuid::new_v4().to_string(),
         platform: canonical.platform.clone(),
         room_key: canonical.room_key.clone(),
@@ -791,6 +795,14 @@ fn import_room_info(
             "liveStatus": if item.is_live { 1 } else { 0 },
         })
     };
+    if platform == "soop" {
+        extra = serde_json::json!({
+            "soopId": uid,
+            "roomId": item.internal_room_id,
+            "pending": item.started_at_source.as_deref() == Some("pending"),
+            "soopStartSource": item.started_at_source.as_deref().filter(|v|matches!(*v,"favorite_minute"|"favorite_second")),
+        });
+    }
     if platform == "douyin" {
         let source = if item.is_live && item.started_at.is_some() {
             import_douyin_start_source(item.started_at_source.as_deref())
@@ -954,7 +966,16 @@ fn apply_huya_import_confirmations(
     pending
 }
 
-/// 批量导入返回；`pending` 是已登记但开播状态待确认的虎牙房间号（未计入本次自动开录）。
+/// 合并多个平台的待确认房间号，保留原有项且避免重复。
+fn extend_pending_follow(pending: &mut Vec<String>, extra: Vec<String>) {
+    for key in extra {
+        if !key.is_empty() && !pending.iter().any(|existing| existing == &key) {
+            pending.push(key);
+        }
+    }
+}
+
+/// 批量导入返回；`pending` 是已登记但开播状态待确认的房间号（未计入本次自动开录）。
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoomsImportResult {
@@ -971,20 +992,32 @@ pub async fn rooms_import(
     items: Vec<ImportRoomInput>,
     monitor: Option<bool>,
     auto_record: Option<bool>,
+    soop_batch: Option<String>,
 ) -> Result<RoomsImportResult, AppError> {
     let mut items = items;
-    let mut pending_huya = Vec::new();
+    let mut pending_follow = Vec::new();
     let huya_targets = collect_huya_live_confirm_targets(&items);
     if !huya_targets.is_empty() {
         let outcome = crate::platform::huya_follow::confirm_live(huya_targets).await;
-        pending_huya = apply_huya_import_confirmations(&mut items, &outcome);
+        extend_pending_follow(
+            &mut pending_follow,
+            apply_huya_import_confirmations(&mut items, &outcome),
+        );
     }
     let monitor = monitor.unwrap_or(true);
     let auto_record = monitor && auto_record.unwrap_or(false);
     let settings = crate::settings::load(&state.db);
     let timestamp = now_ts();
     let import_started = Instant::now();
-    let outcome = import_rooms_batch(&state.db, items, monitor, auto_record, &settings, timestamp)?;
+    let outcome = if items.iter().any(|i| i.platform.as_deref() == Some("soop")) {
+        let _guard = crate::account::credential_write_guard();
+        let soop_pending =
+            crate::platform::soop_follow::validate(&mut items, soop_batch.as_deref())?;
+        extend_pending_follow(&mut pending_follow, soop_pending);
+        import_rooms_batch(&state.db, items, monitor, auto_record, &settings, timestamp)?
+    } else {
+        import_rooms_batch(&state.db, items, monitor, auto_record, &settings, timestamp)?
+    };
     let _ = app.emit(EVENT_ROOMS_CHANGED, ());
     tracing::info!(
         target: "omnirec_lib::commands",
@@ -996,7 +1029,7 @@ pub async fn rooms_import(
         rekeyed = outcome.rekeyed,
         upgraded = outcome.upgraded,
         failed = outcome.failed.len(),
-        pending = pending_huya.len(),
+        pending = pending_follow.len(),
         monitor,
         auto_record,
         elapsed_ms = import_started.elapsed().as_millis() as u64,
@@ -1019,7 +1052,7 @@ pub async fn rooms_import(
         added: outcome.added,
         existing: outcome.existing,
         failed: outcome.failed,
-        pending: pending_huya,
+        pending: pending_follow,
     })
 }
 
@@ -1091,8 +1124,9 @@ fn import_rooms_batch(
             "bilibili" => format!("https://live.bilibili.com/{room_id}"),
             "douyu" => format!("https://www.douyu.com/{room_id}"),
             "douyin" => format!("https://live.douyin.com/{room_id}"),
+            "soop" => format!("https://play.sooplive.com/{room_id}"),
             "huya" => format!("https://www.huya.com/{room_id}"),
-            _ => format!("https://live.bilibili.com/{room_id}"),
+            _ => return Err(AppError::User("不支持的导入平台".into())),
         };
         let mut known = db.find_room(platform, room_id)?;
         // 虎牙房间同时有数字房号、别名（如 lpl）和账号 UID。用户可能先按别名
@@ -1206,12 +1240,16 @@ fn import_rooms_batch(
                     canonical_url: canonical_url.clone(),
                     auto_record,
                     monitor_paused: !monitor,
-                    platform_uid: if is_bilibili || platform == "douyin" || platform == "huya" {
+                    platform_uid: if is_bilibili
+                        || platform == "douyin"
+                        || platform == "huya"
+                        || platform == "soop"
+                    {
                         uid_opt.map(str::to_string)
                     } else {
                         None
                     },
-                    batch_follow: matches!(platform, "douyin" | "huya" | "douyu"),
+                    batch_follow: matches!(platform, "douyin" | "huya" | "douyu" | "soop"),
                     internal_room_id: crate::db::internal_room_id_of(&info),
                     updated_at: timestamp,
                     ..room
@@ -1336,6 +1374,7 @@ fn import_rooms_batch(
         }
         let info = import_room_info(&item, platform, uid, &uname);
         let draft = RoomRecord {
+            soop_start_source: None,
             id: uuid::Uuid::new_v4().to_string(),
             platform: platform.to_string(),
             room_key: room_id.to_string(),
@@ -1375,12 +1414,16 @@ fn import_rooms_batch(
             notify_error: None,
             created_at: timestamp,
             updated_at: timestamp,
-            platform_uid: if is_bilibili || platform == "douyin" || platform == "huya" {
+            platform_uid: if is_bilibili
+                || platform == "douyin"
+                || platform == "huya"
+                || platform == "soop"
+            {
                 uid_opt.map(str::to_string)
             } else {
                 None
             },
-            batch_follow: matches!(platform, "douyin" | "huya" | "douyu"),
+            batch_follow: matches!(platform, "douyin" | "huya" | "douyu" | "soop"),
             internal_room_id: crate::db::internal_room_id_of(&info),
         };
         match db.insert_room(&draft, &info) {
@@ -1440,6 +1483,9 @@ fn purge_removed_room(
     recorder.purge_room_state(room_id);
     if let Some((platform, room_key)) = target {
         broker.purge_room(platform, room_key);
+        if platform == "soop" {
+            crate::platform::soop::access::clear(room_key);
+        }
     }
 }
 
@@ -1848,19 +1894,7 @@ fn line_infos(
                     support,
                 );
                 match picked {
-                    Some((selected, _)) => LineInfo {
-                        name: group.name.clone(),
-                        line_id: None,
-                        priority: group.priority,
-                        quality: candidate_quality_name(&selected, &plan.qualities),
-                        codec: selected
-                            .codec
-                            .filter(|codec| *codec != crate::platform::Codec::Unknown)
-                            .map(|codec| codec.as_str().to_string()),
-                        source_format: Some(selected.format.as_str().to_string()),
-                        unavailable_reason: None,
-                        candidates: group.candidates.iter().filter(|c| c.url.is_some()).count(),
-                    },
+                    Some((selected, _)) => watch_line_info(group, &selected, &plan.qualities),
                     None => LineInfo {
                         name: group.name.clone(),
                         line_id: None,
@@ -1878,6 +1912,26 @@ fn line_infos(
             }
         })
         .collect()
+}
+
+pub(crate) fn watch_line_info(
+    group: &crate::platform::StreamGroup,
+    selected: &crate::platform::StreamCandidate,
+    qualities: &[QualityInfo],
+) -> LineInfo {
+    LineInfo {
+        name: group.name.clone(),
+        line_id: None,
+        priority: group.priority,
+        quality: candidate_quality_name(selected, qualities),
+        codec: selected
+            .codec
+            .filter(|codec| *codec != crate::platform::Codec::Unknown)
+            .map(|codec| codec.as_str().to_string()),
+        source_format: Some(selected.format.as_str().to_string()),
+        unavailable_reason: None,
+        candidates: group.candidates.iter().filter(|c| c.url.is_some()).count(),
+    }
 }
 
 fn candidate_quality_name(
@@ -2070,8 +2124,13 @@ pub async fn record_start(
         .seed_manual_start_scene(&state.broker, &fresh, &info);
     state.recorder.clear_detect_error(&fresh.id);
     tracing::info!(target: "omnirec_lib::commands", room_id = %id, "手动开始录制");
-    // 手动开录视为用户重新授权本场自动录制（只解除本次停录抑制，不改库里的 auto_record）。
-    state.recorder.resume_auto(&id);
+    // SOOP 由录制器在成功接管后解除本场手停。取流或权限检查失败仍保留用户选择。
+    if fresh.platform != "soop" {
+        state.recorder.resume_auto(&id);
+    } else {
+        // A manual start must reauthorize even after a successful menu preview.
+        state.broker.invalidate_address(&reference);
+    }
     match state.recorder.start(&app, &state.broker, &fresh).await {
         Ok(_) => Ok(()),
         Err(err) => {
@@ -2275,6 +2334,7 @@ pub async fn view_retry(
 /// 播放器回报当前媒体源已解码首帧、确证解码失败或轻量回退原因；返回反馈是否被当前槽位接受。
 #[tauri::command]
 pub fn view_playback_feedback(
+    app: AppHandle,
     state: State<'_, AppState>,
     slot: u8,
     room_id: String,
@@ -2299,6 +2359,9 @@ pub fn view_playback_feedback(
         accepted,
         "观看播放反馈"
     );
+    if accepted && decoded {
+        crate::soop_auth::decoded_view(&app, &state, &room_id);
+    }
     accepted
 }
 
@@ -2511,6 +2574,7 @@ pub async fn session_burn_preflight(
     session_id: String,
     options: Option<BurnOptions>,
 ) -> Result<BurnPreflight, AppError> {
+    crate::danmaku::require_session(&state.db, &session_id)?;
     let _command = state.admit_media_command().await?;
     let session = session_file(&state, &session_id)?;
     let settings = crate::settings::load(&state.db);
@@ -2757,6 +2821,7 @@ pub async fn session_burn_danmaku(
     session_id: String,
     options: Option<BurnOptions>,
 ) -> Result<PostResult, AppError> {
+    crate::danmaku::require_session(&state.db, &session_id)?;
     let _command = state.admit_media_command().await?;
     let _media = state.db.use_media(&session_id)?;
     let (_burn, recovered) = prepare_burn(&state, &session_id)?;
@@ -2792,6 +2857,7 @@ pub async fn session_burn_retry(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<PostResult, AppError> {
+    crate::danmaku::require_session(&state.db, &session_id)?;
     let _command = state.admit_media_command().await?;
     let _media = state.db.use_media(&session_id)?;
     let (_burn, recovered) = prepare_burn(&state, &session_id)?;
@@ -4069,8 +4135,11 @@ async fn execute_merge_with_cancel(
         .duration_ms
         .map(|n| n as i64)
         .unwrap_or(edit.preview.duration_ms);
-    let auto_ass = crate::settings::load(db).record_danmaku_auto_ass;
     let room_id = plan.room_id.clone().unwrap_or_default();
+    let auto_ass = crate::settings::load(db).record_danmaku_auto_ass
+        && db
+            .get_room(&room_id)?
+            .is_none_or(|r| crate::danmaku::supports(&r));
     let pending = tokio::task::spawn_blocking(move || {
         let sha = match prior_hash {
             Some(sha) => sha,
@@ -5427,6 +5496,7 @@ mod tests {
 
     fn filtered_room(title: &str, include: Option<&str>, exclude: Option<&str>) -> RoomRecord {
         RoomRecord {
+            soop_start_source: None,
             id: "room".into(),
             platform: "bilibili".into(),
             room_key: "100".into(),
@@ -7103,6 +7173,20 @@ mod tests {
             vec!["880000".to_string()],
             "未复核项按具体房间号返回"
         );
+        let mut combined_pending = pending.clone();
+        extend_pending_follow(
+            &mut combined_pending,
+            vec![
+                "880000".to_string(),
+                "soop_uncertain".to_string(),
+                "".into(),
+            ],
+        );
+        assert_eq!(
+            combined_pending,
+            vec!["880000".to_string(), "soop_uncertain".to_string()],
+            "混合批次中 SOOP 待确认项应追加保留虎牙项并去重"
+        );
 
         for replay in &items[..2] {
             assert!(!replay.is_live, "重播必须改判为未开播");
@@ -8588,11 +8672,15 @@ pub async fn credential_save(
 
 #[tauri::command]
 pub async fn credential_delete(
+    app: AppHandle,
     state: State<'_, AppState>,
     platform: String,
 ) -> Result<(), AppError> {
     tracing::info!(target: "omnirec_lib::commands", platform = %platform, "删除平台登录凭据");
     crate::account::delete(&state.db, &platform)?;
+    if platform == "soop" {
+        crate::account::emit_account_refresh(&app);
+    }
     state.broker.clear_platform_groups(&platform);
     Ok(())
 }
@@ -8802,6 +8890,7 @@ pub async fn session_export_danmaku(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<PostResult, AppError> {
+    crate::danmaku::require_session(&state.db, &session_id)?;
     let _command = state.admit_media_command().await?;
     let _media = state.db.use_media(&session_id)?;
     let session = session_file(&state, &session_id)?;
@@ -8874,6 +8963,7 @@ pub async fn media_danmaku(
     to_ms: Option<i64>,
     variant: Option<String>,
 ) -> Result<Vec<DanmakuMessage>, AppError> {
+    crate::danmaku::require_session(&state.db, &session_id)?;
     let session = session_file(&state, &session_id)?;
     let variant = crate::local::PlaybackVariant::parse(variant.as_deref(), None);
     let duration = state
@@ -8930,9 +9020,15 @@ pub async fn media_search_danmaku(
             return Ok(cancelled());
         }
         let clips = db.media_group_items(&group_id)?;
-        let tracks = clips
+        let mut selected = clips
             .into_iter()
             .filter(|clip| session_id.as_ref().is_none_or(|id| *id == clip.id))
+            .peekable();
+        if selected.peek().is_some() && selected.clone().all(|clip| clip.platform == "soop") {
+            return Err(crate::danmaku::unsupported());
+        }
+        let tracks = selected
+            .filter(|clip| clip.platform != "soop")
             .filter_map(|clip| {
                 crate::replay_index::search::Track::from_clip(clip, variant, |id, target| {
                     local.playback_duration(id, target)

@@ -3,6 +3,7 @@ import { recordingNoticeDetail } from "../features/tasks/taskEventText.ts";
 import { sanitizeDisplayText } from "./describeError.ts";
 
 export interface NoticeInput {
+  roomId?: string;
   kind: string;
   hostName: string;
   detail?: string | null;
@@ -25,7 +26,7 @@ export interface FormattedAppNotice {
   title: string;
   body: string;
   toastType: NoticeToastType;
-  /** 仅代理汇总 Toast 使用：跳到「设置 → 代理」的动作文案。 */
+  /** 应用内通知的定位操作。 */
   actionLabel?: string;
 }
 
@@ -35,7 +36,7 @@ export const OPEN_PROXY_EVENT = "omnirec:open-proxy";
 export const PROXY_SETTINGS_ENTRY_KEY = "omnirec.settings.openPage";
 export const PROXY_SETTINGS_PAGE = "proxy";
 
-const KNOWN_PLATFORMS = new Set(["bilibili", "douyu", "huya", "douyin"]);
+const KNOWN_PLATFORMS = new Set(["bilibili", "douyu", "huya", "douyin", "soop"]);
 const QR_PLATFORMS = new Set(["bilibili", "douyu", "huya"]);
 const PROXY_DERIVED_KINDS = new Set([
   "view_failed",
@@ -47,7 +48,7 @@ const PROXY_DERIVED_KINDS = new Set([
 
 /** 按事件语义归属通知开关：开录/停录/画质调整归录制通知，登录失效归账号通知，其余归异常通知。 */
 export function isAppNoticeAllowed(kind: string, settings: NoticePreferences): boolean {
-  if (kind === "credential_expired") return settings.notifyAuth;
+  if (kind === "credential_expired" || kind === "soop_storage_pending") return settings.notifyAuth;
   if (kind === PROXY_NOTICE_KIND) return settings.notifyError;
   if (
     kind === "started" ||
@@ -156,6 +157,25 @@ export function formatAppNotice(
   }
 
   const safeHost = sanitizeDisplayText(notice.hostName);
+  if (notice.kind === "soop_storage_pending") {
+    return { title: "SOOP", body: translate("soop.storagePending"), toastType: "warning" };
+  }
+  if (notice.kind === "soop_access") {
+    return {
+      title: translate("soop.accessTitle", { host: safeHost }),
+      actionLabel: notice.roomId?.trim() ? translate("soop.locateRoom") : undefined,
+      body: translate(notice.code === "soop_region" ? "soop.region"
+        : notice.code === "soop_service" ? "soop.service"
+        : notice.code === "soop_age" ? "soop.age"
+        : notice.code === "soop_subscription" ? "soop.subscription"
+        : notice.code === "soop_restricted" ? "soop.restricted"
+        : notice.code === "soop_record_denied" ? "soop.recordDenied"
+        : notice.code === "soop_watch_denied" ? "soop.watchDenied"
+        : notice.code === "soop_room_password" ? "soop.roomError"
+        : notice.code === "soop_room_password_invalid" ? "soop.roomWrongPassword" : "soop.loginError"),
+      toastType: "warning",
+    };
+  }
   if (notice.kind === "view_failed") {
     const failure = formatViewFailure(notice.code, notice.detail, translate);
     const body = failure?.hint
@@ -203,7 +223,7 @@ export function formatAppNotice(
   const expiredPlatform = notice.kind === "credential_expired" ? rawDetail.toLowerCase() : "";
   const bodyKey =
     notice.kind === "credential_expired" && KNOWN_PLATFORMS.has(expiredPlatform)
-      ? QR_PLATFORMS.has(expiredPlatform)
+      ? expiredPlatform === "soop" ? "soop.expired" : QR_PLATFORMS.has(expiredPlatform)
         ? "notice.credentialExpired.bodyQr"
         : "notice.credentialExpired.bodyCookie"
       : useNoDetailBody

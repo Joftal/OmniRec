@@ -243,6 +243,7 @@ fn split_seam_uses_first_occurrence_for_title_size_duration_and_chat() {
     let metas = [(0, 1000, start + 100), (1, 250, start + 120)];
     for mode in ["title", "size", "duration"] {
         let split = SplitPolicy {
+            soop: false,
             on_title: mode == "title",
             max_duration: (mode == "duration").then(|| std::time::Duration::from_secs(96)),
             max_size: (mode == "size").then_some(1000),

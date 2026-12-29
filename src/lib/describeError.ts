@@ -612,6 +612,25 @@ export function describeError(
         ? (key, params) => defaultTranslate(key, params, options.lng)
         : registeredTranslator ?? ((key, params) => defaultTranslate(key, params)));
 
+    if (code === "soop_room_password") return tr("soop.roomError");
+    if (code === "soop_room_password_invalid") return tr("soop.roomWrongPassword");
+    if (code === "soop_record_denied") return tr("soop.recordDenied");
+    if (code === "soop_watch_denied") return tr("soop.watchDenied");
+    if (code === "soop_remember_failed") return tr("soop.keepBinding");
+    if (code === "soop_age") return tr("soop.age");
+    if (code === "soop_region") return tr("soop.region");
+    if (code === "soop_subscription") return tr("soop.subscription");
+    if (code === "soop_restricted") return tr("soop.restricted");
+    if (code === "soop_service") return tr("soop.service");
+    if (code === "soop_login") return tr("soop.loginError");
+    if (code === "soop_identity_conflict") return tr("soop.identityConflict");
+    if (code === "soop_credentials") return tr("soop.invalidCredentials");
+    if (code === "soop_unavailable") return tr("soop.unavailable");
+    if (code === "soop_challenge") return tr("soop.verificationRequired");
+    if (code === "soop_verification") return tr("soop.verifyError");
+    if (code === "soop_storage_capacity") return tr("soop.storageCapacity");
+    if (code === "soop_storage") return tr("soop.storageError");
+    if (code === "capability_unsupported") return tr("soop.unsupported");
     const published = rawMessage ? parsePublishedUnregistered(rawMessage) : null;
     if (published) {
       return formatPublishedError(published, tr);

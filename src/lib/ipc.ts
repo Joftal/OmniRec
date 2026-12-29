@@ -13,6 +13,7 @@ import type { DouyinFollow } from "./bindings/DouyinFollow";
 import type { DouyinFollowingPage } from "./bindings/DouyinFollowingPage";
 import type { DouyinPoolAddResult } from "./bindings/DouyinPoolAddResult";
 import type { DouyuFollowingPage } from "./bindings/DouyuFollowingPage";
+import type { SoopFollowingPage } from "./bindings/SoopFollowingPage";
 import type { HuyaFollowingPage } from "./bindings/HuyaFollowingPage";
 import type { FollowingPage } from "./bindings/FollowingPage";
 import type { FollowingUser } from "./bindings/FollowingUser";
@@ -257,8 +258,9 @@ export async function roomsImport(
   items: ImportRoomInput[],
   monitor = true,
   autoRecord = false,
+  soopBatch?: string,
 ): Promise<RoomsImportResult> {
-  return invoke<RoomsImportResult>("rooms_import", { items, monitor, autoRecord });
+  return invoke<RoomsImportResult>("rooms_import", { items, monitor, autoRecord, soopBatch });
 }
 
 export async function removedRooms(): Promise<RemovedRoom[]> {
@@ -973,6 +975,23 @@ export async function layoutSet(layout: string): Promise<void> {
 export async function credentialsList(): Promise<CredentialInfo[]> {
   return invoke<CredentialInfo[]>("credentials_list");
 }
+
+export const soopLogin = (username: string, password: string, remember: boolean) =>
+  invoke<CredentialInfo>("soop_login", { username, password, remember });
+export const soopVerify = async () => {
+  await invoke<void>("soop_verify");
+  const account = (await credentialsList()).find((item) => item.platform === "soop");
+  if (!account) throw new Error("SOOP");
+  return account.refreshStatus;
+};
+export const soopCancelLogin = () => invoke<void>("soop_cancel_login");
+export const soopForget = () => invoke<void>("soop_forget");
+export const soopRoomPasswordStatus = (roomId: string) =>
+  invoke<"saved" | "temporary" | "locked" | "suspended" | "none">("soop_room_password_status", { roomId });
+export const soopRoomPassword = (roomId: string, password: string | null, remember: boolean, manual = false, resume = false, watching = false) =>
+  invoke<"ok" | "temporary_only" | "cleanup_pending">("soop_room_password", { roomId, password, remember, resume, action: manual ? "manual" : watching ? "watch" : null });
+export const soopCancelFollow = () => invoke<void>("soop_cancel_follow");
+export const soopFollowPage = (batch?: string) => invoke<SoopFollowingPage>("soop_follow_page", { batch });
 
 export async function credentialSave(
   platform: string,

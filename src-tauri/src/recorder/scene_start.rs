@@ -1375,6 +1375,14 @@ impl Recorder {
             self.broadcast_room(app, room_id);
             return;
         }
+        if crate::soop_auth::awaiting_view(&room) {
+            return;
+        }
+        if let Some(code) = crate::platform::soop::access::record_block(&room) {
+            self.notify_soop_access(app, &room, code);
+            self.finish_scene_failure_state(room_id, request_id, &room, false);
+            return;
+        }
         let ctx = SceneStartContext {
             room_epoch: record.room_epoch,
             request_id: record.request_id,
@@ -1403,6 +1411,9 @@ impl Recorder {
                 });
                 if !still_same {
                     return;
+                }
+                if crate::platform::soop::access::is_restriction(err.code()) {
+                    self.notify_soop_access(app, &room, err.code());
                 }
                 if scene_error_is_stream_not_ready(&err) {
                     if !record.retry_used {

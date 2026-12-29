@@ -15,6 +15,14 @@ const run = {
   tasks: [task("fin", "finalize", 50, 2700), task("post", "post", 60, 2500)],
 };
 
+test("SOOP 授权换段提示可检索且不替代缺失的录制开始时间", () => {
+  const notice = event(7, "record:notice:x:soop_identity", "record", "recording", 33);
+  const [record] = stageTimeline({ ...run, startedAt: null }, [notice], false, false);
+  assert.equal(record.start, null);
+  assert.equal(record.end, 50);
+  assert.deepEqual(timelineEventRows([notice], false, 7), [notice]);
+});
+
 test("2,400 份进度合成四个阶段，加载旧页不改变任务时钟，检索只渲染命中事件", () => {
   const log = Array.from({ length: 2400 }, (_, i) => event(i + 1, "post", "post", "converting", 61 + i));
   for (const size of [200, 400, 2000]) {

@@ -55,6 +55,8 @@ impl TitleRefetchPermit {
 
 #[derive(Default)]
 struct RoomEvidence {
+    soop_broadcast: Option<String>,
+    previous_soop_broadcasts: std::collections::VecDeque<String>,
     last_obs: u64,
     last_live: Option<bool>,
     session_started: Option<i64>,
@@ -160,6 +162,10 @@ pub(crate) fn epoch(room_id: &str) -> u64 {
 /// 平台响应必须属于同一平台内的规范房间：任一已知稳定标识重合即可，
 /// 双方都缺标识时保留原行为（无法证伪，不因缺字段丢状态）。
 pub(crate) fn matches_room(room: &omnirec_ipc::RoomRecord, info: &RoomInfo) -> bool {
+    if room.platform == "soop" {
+        return info.stable_id.as_deref() == Some(room.room_key.as_str())
+            && (!info.is_live || crate::db::internal_room_id_of(info).is_some());
+    }
     let mut info_ids: Vec<String> = Vec::new();
     if let Some(id) = info
         .stable_id
@@ -218,6 +224,13 @@ pub(crate) fn observe_capture(
         explicit_empty,
         crate::scene::started_at_from_response(info),
         capturing,
+        (room.platform == "soop" && info.is_live).then(|| {
+            (
+                room.internal_room_id.as_deref(),
+                crate::db::internal_room_id_of(info).unwrap_or_default(),
+                crate::platform::soop::rotation_from(info),
+            )
+        }),
     )
 }
 
@@ -228,7 +241,7 @@ pub(crate) fn observe_parts(
     started_at: Option<i64>,
 ) -> Verdict {
     observe_full(
-        room_id, None, obs_id, is_live, started_at, None, None, false, true, false,
+        room_id, None, obs_id, is_live, started_at, None, None, false, true, false, None,
     )
 }
 
@@ -251,6 +264,7 @@ fn observe_with_source(
         false,
         true,
         false,
+        None,
     )
 }
 
@@ -295,6 +309,7 @@ fn observe_full(
     explicit_empty_title: bool,
     start_from_response: bool,
     capturing: bool,
+    soop: Option<(Option<&str>, String, Option<&str>)>,
 ) -> Verdict {
     let mut guard = lock();
     let entry = guard.rooms.entry(room_id.to_string()).or_default();
@@ -310,9 +325,39 @@ fn observe_full(
         }
     }
     // 先验证场次，再推进观测序号及在线状态。迟到的前场回包不能抹掉已收到的离线证据。
-    let reliable =
+    let mut reliable =
         reliable_from_observation(platform, started_at, started_source, start_from_response);
+    let mut broadcast_changed = false;
+    if let Some((stored, no, rotated_from)) = soop {
+        // The same broadcast can report minute precision in favorites, seconds
+        // in station metadata, or a new date at midnight. None indicates a cut.
+        let old = entry.soop_broadcast.as_deref().or(stored);
+        broadcast_changed = old.is_some_and(|id| id != no);
+        if broadcast_changed && entry.previous_soop_broadcasts.contains(&no) {
+            return Verdict::Stale;
+        }
+        if broadcast_changed {
+            if rotated_from.is_some() && !entry.ended {
+                if rotated_from != old {
+                    return Verdict::Stale;
+                }
+                broadcast_changed = false;
+            }
+            if let Some(old) = old {
+                if entry.previous_soop_broadcasts.len() == 32 {
+                    entry.previous_soop_broadcasts.pop_front();
+                }
+                entry.previous_soop_broadcasts.push_back(old.to_owned());
+            }
+        }
+        if !broadcast_changed && !entry.ended {
+            reliable = entry.committed_start.or(reliable);
+        }
+        entry.soop_broadcast = Some(no);
+    }
     if is_live
+        && !broadcast_changed
+        && platform != Some("soop")
         && reliable
             .zip(entry.committed_start)
             .is_some_and(|(new, old)| new < old)
@@ -323,7 +368,7 @@ fn observe_full(
         entry.last_obs = obs_id;
     }
     if is_live {
-        let was_ended = entry.ended;
+        let was_ended = entry.ended || broadcast_changed;
         if let Some(value) = started_at {
             if entry.session_started != Some(value) || entry.ended {
                 entry.session_started = Some(value);
@@ -717,11 +762,12 @@ pub(crate) fn confirm_scene(
             .committed_start
             .is_some_and(|committed| pending > committed)
     });
-    let incoming_newer = incoming.is_some_and(|incoming| {
-        entry
-            .committed_start
-            .is_some_and(|committed| incoming > committed)
-    });
+    let incoming_newer = platform != "soop"
+        && incoming.is_some_and(|incoming| {
+            entry
+                .committed_start
+                .is_some_and(|committed| incoming > committed)
+        });
     let new_scene = after_offline || pending_newer || incoming_newer;
     let pending_explicit_empty = entry.pending_explicit_empty;
     if new_scene {
@@ -1025,6 +1071,81 @@ mod tests {
             "internalRoomId": "100"
         }))
         .expect("room fixture")
+    }
+
+    #[test]
+    fn soop_rotation_requires_explicit_continuity_and_matching_parent() {
+        let mut room = scene_room("soop-rotation", "soop", "007");
+        room.internal_room_id = Some("101".into());
+        let r = |n: &str, old: &str, rotated: bool| {
+            crate::platform::soop::info(
+                "007",
+                "host",
+                &serde_json::json!({
+                    "broad_no":n,"user_id":"007","is_rotation":rotated,"previous_broad_no":old
+                }),
+                Some(1_800_000_000),
+            )
+            .unwrap()
+        };
+        assert!(matches!(
+            observe(&room, &r("101", "", false)),
+            Verdict::Live
+        ));
+        assert!(matches!(
+            observe(&room, &r("102", "99", true)),
+            Verdict::Stale
+        ));
+        assert!(matches!(
+            observe(&room, &r("102", "101", true)),
+            Verdict::Live
+        ));
+        assert!(!has_pending_scene(&room.id));
+        assert!(matches!(
+            observe(&room, &r("101", "", false)),
+            Verdict::Stale
+        ));
+        assert!(matches!(
+            observe(&room, &r("103", "102", true)),
+            Verdict::Live
+        ));
+        assert!(!has_pending_scene(&room.id));
+        assert!(matches!(
+            observe(&room, &r("101", "", false)),
+            Verdict::Stale
+        ));
+        assert!(matches!(
+            observe(&room, &r("104", "103", false)),
+            Verdict::Live
+        ));
+        assert!(has_pending_scene(&room.id));
+        forget(&room.id);
+    }
+    #[test]
+    fn soop_broadcast_overrides_timestamp_precision_and_midnight() {
+        let room = scene_room("soop-precision", "soop", "007");
+        let sample = |no: &str, at: i64| {
+            crate::platform::soop::info(
+                "007",
+                "host",
+                &serde_json::json!({"broad_no":no,"broad_title":"stream"}),
+                Some(at),
+            )
+            .unwrap()
+        };
+        let t = 1_800_000_000;
+        for at in [t, t + 25, t + 86400, t - 60] {
+            let info = sample("100", at);
+            assert!(matches!(observe(&room, &info), Verdict::Live));
+            assert!(!has_pending_scene(&room.id));
+            assert!(!confirm_scene(&room.id, "soop", Some(at), None, None).new_scene);
+        }
+        assert!(matches!(observe(&room, &sample("101", t)), Verdict::Live));
+        assert!(has_pending_scene(&room.id));
+        assert!(confirm_scene(&room.id, "soop", Some(t), None, None).new_scene);
+        assert!(matches!(observe(&room, &sample("100", t)), Verdict::Stale));
+        assert!(!matches_room(&room, &scene_info("wrong host", Some(t))));
+        forget(&room.id);
     }
 
     fn scene_info(title: &str, started_at: Option<i64>) -> RoomInfo {

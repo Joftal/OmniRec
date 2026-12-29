@@ -1,3 +1,5 @@
+import { soopSourceHint } from "../../lib/soopSource";
+import { isSoopRoomPasswordErrorCode } from "../../lib/soopRoomPassword";
 import { listenForDrag } from "./pointerDrag";
 import { layerHandlesKey } from "../../lib/keyboard";
 import {
@@ -20,10 +22,12 @@ import { formatPlaybackError, formatViewFailure } from "./playbackErrorText";
 import { sanitizeDisplayText } from "../../lib/describeError";
 import { useNotify } from "../../lib/notify";
 import AddRoomDialog from "../monitor/AddRoomDialog";
+import { SoopSignInDialog } from "../settings/SoopSignIn";
+import { SoopRoomPassword } from "../monitor/SoopRoomPassword";
 import DanmakuCanvas from "./DanmakuCanvas";
 import { ColumnDock, type ColumnMessages } from "./ColumnDanmaku";
 import { columnLayout, createColumnReader, isColumnLayout, type ChatPlacement, type ColumnSettings, type ReadingPosition } from "./columnChat";
-import { chatLayoutKey, chatLayoutTree, selectSingleListPlacement, singleListCanvasVisible, toggleSingleList, type SingleDanmakuListMode } from "./watchChatMode";
+import { chatLayoutKey, chatLayoutTree, supportsSlotChat, visibleChatRooms, selectSingleListPlacement, singleListCanvasVisible, toggleSingleList, type SingleDanmakuListMode } from "./watchChatMode";
 import DanmakuList from "./DanmakuList";
 import { canShowDanmakuList, createLiveDanmaku } from "./liveDanmaku";
 import { useSecondsLeft } from "../../lib/countdown";
@@ -91,6 +95,7 @@ import {
   nextOptionsRefreshState,
   optionsResponseApplies,
   playbackFeedbackTarget,
+  publishedWatchOptions,
   streamOptionsKey,
   watchSourceKey,
   type WatchOptionsCursor,
@@ -491,12 +496,14 @@ export default function WatchPage({ loadingFallback, seed, onSeedApplied, onImme
   // 版面格数由 order 决定，不再跟着后端会话数跳：替换房间时 count 不会短暂掉一格，
   // 也就不会触发「版式被重置」的莫名状态。
   const count = order.length;
-  const single = canShowDanmakuList(order, sessions);
+  const chatRooms = visibleChatRooms(order, watchedIds, id => roomById.get(id)?.room.platform);
+  const hasChat = chatRooms.size > 0;
+  const single = hasChat && canShowDanmakuList(order, sessions);
   const showList = single && danmakuList;
   const listInside = showList && danmakuListMode === "inside";
   const showRightList = showList && !listInside;
   const effectiveTree = leafCount(tree) === count ? tree : chatLayoutTree(count, columnChat);
-  const columnsAvailable = count >= 2 && isColumnLayout(effectiveTree);
+  const columnsAvailable = hasChat && count >= 2 && isColumnLayout(effectiveTree);
   const columns = columnsAvailable && columnChat;
   const columnAction = t(!columnsAvailable ? "watch.columnChat.unavailable" :
     columns ? "watch.columnChat.close" : "watch.columnChat.open");
@@ -1241,7 +1248,7 @@ export default function WatchPage({ loadingFallback, seed, onSeedApplied, onImme
                     compact={compact}
                     volume={volumes[session.roomId] ?? 0}
                     danmaku={danmaku[session.roomId] ?? true}
-                    columns={columns}
+                    columns={columns && chatRooms.has(session.roomId)}
                     cellWidth={rect.width}
                     cellHeight={rect.height}
                     showList={showList}
@@ -1541,7 +1548,7 @@ export default function WatchPage({ loadingFallback, seed, onSeedApplied, onImme
               </button>
             </>
           )}
-          {count >= 2 && (
+          {hasChat && count >= 2 && (
             <button type="button" aria-pressed={columns} aria-disabled={!columnsAvailable}
               aria-label={columnAction} title={columnAction}
               onClick={() => {
@@ -1797,6 +1804,8 @@ function SlotCell({
   const [folded, setFolded] = useState(false);
   const [reader] = useState(createColumnReader);
   const reading = useSyncExternalStore(reader.subscribe, reader.isReading);
+  const [passwordOpen, setPasswordOpen] = useState(false);
+  const [loginOpen, setLoginOpen] = useState(false);
   const [dockOverlay, setDockOverlay] = useState(false);
   const historyButton = useRef<HTMLButtonElement>(null);
   const layout = columns ? columnLayout(placement, aspect, cellWidth, cellHeight, folded) : null;
@@ -1805,10 +1814,11 @@ function SlotCell({
   const inside = columnInside || singleInside;
   const rightListOpen = !columns && showList && !listInside;
   const docked = columns && layout?.inside === false && layout.videoHeight < cellHeight;
-  const showOverlay = columns
+  const supportsChat = supportsSlotChat(room?.platform);
+  const showOverlay = !supportsChat ? false : columns
     ? layout?.inside === false && dockOverlay
     : singleListCanvasVisible(showList, singleInside, overlayWithList, overlayEnabled);
-  const danmaku = columns || showList || showOverlay;
+  const danmaku = supportsChat && (columns || showList || showOverlay);
   // 切布局、切单路位置或开关列表时清理阅读与临时状态；拖列宽、全屏、换位保持原样。
   useLayoutEffect(() => {
     setPlacement("auto");
@@ -1849,7 +1859,9 @@ function SlotCell({
   const sourceGeneration = session.sourceGeneration?.trim() ?? "";
   const currentSourceGeneration = sourceGeneration || null;
   const optionsKey = streamOptionsKey(session.roomId, session.requestedQn);
-  const options = optionsCache?.key === optionsKey ? optionsCache : null;
+  const published = publishedWatchOptions(room?.platform, session);
+  const queryOptions = published === undefined;
+  const options = queryOptions ? (optionsCache?.key === optionsKey ? optionsCache : null) : published;
   const qualities = options?.qualities ?? [];
   const lines = options?.lines ?? null;
   const optionsPendingRef = useRef<{ key: string; token: number } | null>(null);
@@ -1860,6 +1872,7 @@ function SlotCell({
   const currentSourceGenerationRef = useRef(currentSourceGeneration);
   currentSourceGenerationRef.current = currentSourceGeneration;
   const fetchOptions = useCallback(() => {
+    if (!queryOptions) return;
     const roomId = session.roomId;
     const qn = session.requestedQn;
     const key = streamOptionsKey(roomId, qn);
@@ -1891,6 +1904,7 @@ function SlotCell({
         // 旧源或旧请求报错只丢弃，不清空当前源已加载的清单。
       });
   }, [
+    queryOptions,
     currentSourceGeneration,
     optionsGate,
     session.roomId,
@@ -1903,8 +1917,9 @@ function SlotCell({
       optionsPendingRef.current = null;
       optionsLoadedRef.current = null;
     };
-  }, [optionsGate]);
+  }, [optionsGate, queryOptions]);
   useEffect(() => {
+    if (!queryOptions) return;
     const key = streamOptionsKey(session.roomId, session.requestedQn);
     const decision = nextOptionsRefreshState({
       previous: optionsCursorRef.current,
@@ -1917,6 +1932,7 @@ function SlotCell({
     currentSourceGeneration,
     fetchOptions,
     optionsGate,
+    queryOptions,
     session.roomId,
     session.requestedQn,
   ]);
@@ -1948,6 +1964,7 @@ function SlotCell({
     session.requestedQn,
     session.targetLabel,
   );
+  const sourceHint = soopSourceHint(room?.platform, lines);
   const lineDisplay = buildWatchLineDisplay({
     lines,
     preferredLine: session.preferredLine,
@@ -2204,23 +2221,25 @@ function SlotCell({
               options: lineDisplay.options,
               actual: lineDisplay.actual,
               fallbackText: lineDisplay.fallbackText,
+              sourceHint: sourceHint ? t(sourceHint) : undefined,
               onChange: onLine,
             }}
             onPlaybackFeedback={onPlaybackFeedback}
             onFatal={onSourceFatal}
             workspaceFullscreen={{ active: fullscreen, toggle: onFullscreen }}
             columnChat={playerColumnChat}
+            supportsDanmaku={supportsChat}
             danmakuEnabled={inside ? !hidden : showOverlay}
             danmakuToggleLabel={inside ? t(hidden ? "watch.columnChat.show" : "watch.columnChat.hide") : showList || columns
               ? t(showOverlay ? "watch.danmakuList.hideOverlay" : "watch.danmakuList.showOverlay")
               : undefined}
             danmakuIdentityPending={danmaku && danmakuConnection === "connected_unverified"}
-            onToggleDanmaku={inside ? () => {
+            onToggleDanmaku={!supportsChat ? undefined : inside ? () => {
               reader.move(null);
               setHidden(!hidden);
             } : columns ? () => setDockOverlay(!dockOverlay)
               : showList ? () => setOverlayWithList((value) => !value) : onToggleDanmaku}
-            overlay={
+            overlay={supportsChat &&
               <div className="pointer-events-none absolute inset-0">
                 <DanmakuCanvas live={live} enabled={showOverlay} />
               </div>
@@ -2251,6 +2270,10 @@ function SlotCell({
                 >
                   {t("watch.retry")}
                 </Button>
+                {room?.platform === "soop" && isSoopRoomPasswordErrorCode(session.errorCode) &&
+                  <Button size="sm" variant="secondary" onClick={() => setPasswordOpen(true)}>{t("soop.room")}</Button>}
+                {room?.platform === "soop" && session.errorCode === "soop_login" &&
+                  <Button size="sm" variant="secondary" onClick={() => setLoginOpen(true)}>{t("soop.submit")}</Button>}
                 <DropdownMenu
                   label={qualityTarget ?? t("watch.playback.quality")}
                   ariaLabel={t("watch.playback.quality")}
@@ -2320,6 +2343,8 @@ function SlotCell({
   return (
     <div className={cx("flex h-full w-full", showDock && "flex-col")}>
       {video}
+      {loginOpen && room?.platform === "soop" && <SoopSignInDialog close={() => setLoginOpen(false)} onSuccess={triggerRetry}/>}
+      {passwordOpen && room?.platform === "soop" && <SoopRoomPassword watching room={room} close={() => setPasswordOpen(false)} granted={triggerRetry}/>}
       {showDock && (
         <ColumnDock {...messages}
           avatar={avatar}

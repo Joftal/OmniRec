@@ -47,6 +47,7 @@ fn allowed_domains(platform: &str) -> Option<&'static [&'static str]> {
     Some(match platform {
         "bilibili" => &["hdslb.com", "biliimg.com", "bilibili.com"],
         "douyu" => &["douyucdn.cn", "douyucdn2.cn", "douyucdn.com", "douyu.com"],
+        "soop" => &["sooplive.com"],
         "huya" => &["huya.com", "msstatic.com", "huyaimg.com", "huyacdn.com"],
         "douyin" => &[
             "douyinpic.com",

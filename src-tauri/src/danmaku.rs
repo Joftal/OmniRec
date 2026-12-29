@@ -602,7 +602,35 @@ pub fn danmaku_connection_status(
     room_id: String,
     state: tauri::State<'_, crate::state::AppState>,
 ) -> String {
+    if state
+        .db
+        .get_room(&room_id)
+        .ok()
+        .flatten()
+        .is_some_and(|r| !supports(&r))
+    {
+        return "unsupported".into();
+    }
     danmaku_connection_code(state.danmaku.status(&room_id).as_ref()).to_string()
+}
+
+pub(crate) fn unsupported() -> crate::error::AppError {
+    crate::error::AppError::Platform {
+        code: "capability_unsupported",
+        message: "SOOP 不支持弹幕".into(),
+    }
+}
+
+pub(crate) fn require_session(db: &crate::db::Db, id: &str) -> Result<(), crate::error::AppError> {
+    if let Some(session) = db.get_session(id)? {
+        if db
+            .get_room(&session.room_id)?
+            .is_some_and(|r| !supports(&r))
+        {
+            return Err(unsupported());
+        }
+    }
+    Ok(())
 }
 
 /// 是否已有该平台的弹幕接入（M3 B 站；M7.3 起加斗鱼、虎牙）。
@@ -3325,6 +3353,7 @@ mod tests {
 
     pub(super) fn test_room() -> RoomRecord {
         RoomRecord {
+            soop_start_source: None,
             id: "room-1".into(),
             platform: "bilibili".into(),
             room_key: "100".into(),
@@ -6351,5 +6380,44 @@ mod capture_handoff_tests {
         assert_eq!(only.refs.load(Ordering::SeqCst), 0);
         assert!(release_conn_ref(&rooms, "room-1", &new).is_some());
         assert_eq!(new.refs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn soop_session_rejects_danmaku_with_capability_unsupported() {
+        let db = crate::db::Db::open(std::path::Path::new(":memory:")).expect("in-memory db");
+        db.exec_batch_for_test(
+            "INSERT INTO room (id,platform,room_key,canonical_url,host_name,title,created_at,updated_at) VALUES \
+             ('room-soop','soop','twinhayoung','https://play.sooplive.com/twinhayoung','SOOP主播','t',0,0), \
+             ('room-bili','bilibili','5055636','https://live.bilibili.com/5055636','B站主播','t',0,0)",
+        )
+        .expect("insert rooms");
+
+        let soop_room = db.get_room("room-soop").unwrap().unwrap();
+        let bili_room = db.get_room("room-bili").unwrap().unwrap();
+        assert!(!supports(&soop_room), "SOOP 房间不得支持弹幕");
+        assert!(supports(&bili_room), "B 站房间应继续支持弹幕");
+
+        db.exec_batch_for_test(
+            "INSERT INTO record_session (id, room_id, started_at, status) VALUES \
+             ('sess-soop','room-soop',1,'finished'), \
+             ('sess-bili','room-bili',1,'finished')",
+        )
+        .expect("insert sessions");
+
+        let err = require_session(&db, "sess-soop").expect_err("SOOP 会话必须被弹幕拒止拦截");
+        match err {
+            crate::error::AppError::Platform { code, .. } => {
+                assert_eq!(code, "capability_unsupported");
+            }
+            other => panic!("expected Platform(capability_unsupported), got {other:?}"),
+        }
+        assert!(
+            require_session(&db, "sess-bili").is_ok(),
+            "原平台会话必须放行"
+        );
+        assert!(
+            require_session(&db, "sess-missing").is_ok(),
+            "不存在的会话交由下游按缺失处理"
+        );
     }
 }

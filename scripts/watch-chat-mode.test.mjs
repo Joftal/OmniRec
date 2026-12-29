@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import {
+  visibleChatRooms,
   chatLayoutKey,
   chatLayoutTree,
   selectSingleListPlacement,
@@ -13,6 +14,21 @@ import { buildTree, portraitTree } from "../src/features/watch/split.ts";
 const read = (path) => readFileSync(new URL("../src/" + path, import.meta.url), "utf8");
 const watch = read("features/watch/WatchPage.tsx");
 const panel = read("features/watch/DanmakuSettingsPanel.tsx");
+
+test("SOOP 分屏换位、替换及恢复时仅保留可见旧平台的弹幕", () => {
+  const all = ["bilibili", "douyin", "douyu", "huya"];
+  const live = new Set([...all, "s1", "s2", "unknown"]);
+  const rooms = (order) => [...visibleChatRooms(order, live, id =>
+    all.includes(id) ? id : id.startsWith("s") ? "soop" : undefined)];
+  for (const id of all) {
+    assert.deepEqual(rooms(["s1", id, null, "s2"]), [id]);
+    assert.deepEqual(rooms([id, "s1", "s2", null]), [id]);
+  }
+  assert.deepEqual(rooms(["s1", "s2", null, "unknown"]), []);
+  assert.deepEqual(rooms(all), all);
+  live.delete("huya");
+  assert.deepEqual(rooms(all), all.slice(0, 3));
+});
 
 test("单路右侧与画内按钮互斥切换，点已启用按钮关闭，明确选位置保持开启", () => {
   const cases = [
@@ -113,10 +129,10 @@ test("单路右栏不触发 onAspect，画内复用 Player 契约与同一订阅
   assert.match(watch, /const keepHistory = columns \|\| \(count === 1 && danmaku\);/);
   assert.match(watch, /live\.setHistoryEnabled\(keepHistory\)/);
   assert.match(watch, /if \(danmaku\) return live\.connect\(onDanmakuBatch\);/);
-  assert.match(watch, /const danmaku = columns \|\| showList \|\| showOverlay;/);
+  assert.match(watch, /const danmaku = supportsChat && \(columns \|\| showList \|\| showOverlay\);/);
   // 画内开关打开期间暂停飘屏，隐藏也不恢复；切模式不改偏好或重建播放器。
   assert.match(watch, /danmakuEnabled=\{inside \? !hidden : showOverlay\}/);
-  assert.match(watch, /onToggleDanmaku=\{inside \? \(\) => \{\s+reader\.move\(null\);\s+setHidden\(!hidden\);/);
+  assert.match(watch, /onToggleDanmaku=\{!supportsChat \? undefined : inside \? \(\) => \{\s+reader\.move\(null\);\s+setHidden\(!hidden\);/);
   assert.match(watch, /messages: inside && !hidden \? messages : undefined,/);
   assert.match(watch, /<Player\s+key=\{sourceKey\}/);
   assert.match(watch, /<DanmakuCanvas live=\{live\} enabled=\{showOverlay\}/);
@@ -249,7 +265,7 @@ test("切布局、切单路位置与占位变化会触发阅读和临时状态�
   }
   assert.match(reset, /\}, \[chatLayoutKey, columns, reader\]\);/);
   // 多路分列仍只在左右/竖排可用，单路按钮仅在 single 时渲染。
-  assert.match(watch, /const columnsAvailable = count >= 2 && isColumnLayout\(effectiveTree\);/);
+  assert.match(watch, /const columnsAvailable = hasChat && count >= 2 && isColumnLayout\(effectiveTree\);/);
   assert.match(watch, /const columns = columnsAvailable && columnChat;/);
   assert.match(watch, /\{single && \(\s+<>\s+<button\s+ref=\{listButton\}/);
 });

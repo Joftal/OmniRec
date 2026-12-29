@@ -46,13 +46,14 @@ static REFRESH_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 static CREDENTIAL_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// 每个平台的登录操作次序：手动保存、扫码开始、退出都在发起时领取递增序号。
 /// 异步校验只携带序号、不持写锁；落库前在写锁内确认自己仍是最新操作。
-static LOGIN_SEQUENCE: [AtomicU64; 4] = [
+static LOGIN_SEQUENCE: [AtomicU64; 5] = [
+    AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
 ];
-const LOGIN_PLATFORMS: [&str; 4] = ["bilibili", "douyu", "huya", "douyin"];
+const LOGIN_PLATFORMS: [&str; 5] = ["bilibili", "douyu", "huya", "douyin", "soop"];
 static BILIBILI_QR: std::sync::Mutex<QrOperation> = std::sync::Mutex::new(QrOperation {
     generation: 0,
     key: None,
@@ -80,12 +81,12 @@ pub(crate) fn begin_login_operation_locked(platform: &str) -> u64 {
         .unwrap_or(0)
 }
 
-fn begin_login_operation(platform: &str) -> u64 {
+pub(crate) fn begin_login_operation(platform: &str) -> u64 {
     let _guard = credential_write_guard();
     begin_login_operation_locked(platform)
 }
 
-fn current_login_operation(platform: &str) -> u64 {
+pub(crate) fn current_login_operation(platform: &str) -> u64 {
     login_sequence(platform)
         .map(|sequence| sequence.load(Ordering::SeqCst))
         .unwrap_or(0)
@@ -332,6 +333,7 @@ pub(crate) fn info_for_row(db: &Db, row: &CredentialRow) -> CredentialInfo {
         "douyu" => crate::douyu_auth::has_refresh_token(db),
         "douyin" => crate::douyin_auth::has_session_cookie(&row.cookie),
         "huya" => crate::huya_auth::has_refresh_token(db),
+        "soop" => crate::soop_auth::remembered(&row.cookie),
         _ => false,
     };
     info_with_refresh(row, refreshable, load_refresh_status(db, &row.platform))
@@ -348,7 +350,11 @@ fn info_with_refresh(
         account_name: row.account_name.clone(),
         uid: row.uid.clone(),
         avatar: row.avatar.clone(),
-        cookie_names: credential::names(&row.cookie),
+        cookie_names: if row.platform == "soop" {
+            Vec::new()
+        } else {
+            credential::names(&row.cookie)
+        },
         status: row.status.clone(),
         refreshable,
         refresh_status,
@@ -421,6 +427,7 @@ fn platform_name(platform: &str) -> &'static str {
         "bilibili" => "哔哩哔哩",
         "douyu" => "斗鱼",
         "huya" => "虎牙",
+        "soop" => "SOOP",
         "douyin" => "抖音",
         _ => "该平台",
     }
@@ -1518,6 +1525,9 @@ pub async fn save_cookie(db: &Db, platform: &str, raw: &str) -> Result<Credentia
 }
 
 pub fn delete(db: &Db, platform: &str) -> Result<(), AppError> {
+    if platform == "soop" {
+        return crate::soop_auth::unbind(db);
+    }
     let _guard = credential_write_guard();
     begin_login_operation_locked(platform);
     db.delete_credential(platform).map_err(|err| {

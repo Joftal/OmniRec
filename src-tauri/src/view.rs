@@ -316,6 +316,8 @@ struct SlotState {
     scene_started_at: Option<i64>,
     /// 当前媒体源唯一标识；没有已发布的源时为 None。
     source_generation: Option<String>,
+    /// SOOP 授权只返回一条线路，直接沿用已选中的候选摘要，不保留取流地址。
+    source_line: Option<omnirec_ipc::LineInfo>,
     /// 当前媒体源建立时的场次标记；换场后的旧源不能参与新场基线。
     source_scene: Option<SceneStamp>,
     /// 当前媒体源首帧已由播放器确认解码。
@@ -376,6 +378,7 @@ impl SlotState {
             support: ViewCodecSupport::default(),
             scene_started_at: None,
             source_generation: None,
+            source_line: None,
             source_scene: None,
             source_first_frame: false,
             source_failed: false,
@@ -479,6 +482,13 @@ impl SlotState {
             error_code: self.error_code.clone(),
             waiting_reason: self.waiting_reason.clone(),
             source_generation: self.source_generation.clone(),
+            source_options: self
+                .source_line
+                .as_ref()
+                .map(|line| omnirec_ipc::StreamOptions {
+                    qualities: self.qualities.clone(),
+                    lines: vec![line.clone()],
+                }),
             actual_label: self.actual_label.clone(),
             target_label: self.target_label.clone(),
             quality_relation: self.quality_relation.clone(),
@@ -493,6 +503,7 @@ impl SlotState {
 
     fn clear_source_result(&mut self) {
         self.source_generation = None;
+        self.source_line = None;
         self.source_scene = None;
         self.source_first_frame = false;
         self.source_failed = false;
@@ -673,6 +684,8 @@ impl SlotState {
         self.waiting_reason = None;
         self.retry_at = None;
         self.source_generation = Some(source_generation);
+        self.source_line = (platform == crate::platform::soop::ID)
+            .then(|| crate::commands::watch_line_info(group, candidate, qualities));
         self.source_scene = Some(scene);
         self.source_first_frame = false;
         self.source_failed = false;
@@ -910,7 +923,7 @@ enum RoundResult {
 struct RoundFailure {
     code: Option<&'static str>,
     message: String,
-    /// 确证本地无法解码或没有兼容编码：直接进入手动重试/换档终态，不自动重试。
+    /// 需要用户处理授权或解码问题时，等待手动操作，不自动重试。
     terminal: bool,
 }
 
@@ -923,7 +936,9 @@ impl RoundFailure {
         Self {
             code,
             message: sanitize_log_line(&err.localized_message()),
-            terminal: false,
+            // Wait for explicit user action instead of retrying a restricted room in the background.
+            terminal: code == Some("soop_storage")
+                || code.is_some_and(crate::platform::soop::access::is_restriction),
         }
     }
 
@@ -972,6 +987,11 @@ fn is_rebuildable(code: Option<&str>) -> bool {
 /// 本轮是否还能为可重建临时网络故障换线：同一轮已换过一次就不再换，直接按本轮失败计数。
 fn should_switch_round(code: Option<&str>, already_switched: bool) -> bool {
     !already_switched && is_rebuildable(code)
+}
+
+/// 一次观看可以跨越多次授权变更。每个新身份只自动复核一次，避免对失效输入反复取流。
+fn claim_soop_recheck(last: &mut Option<u64>, identity: u64) -> bool {
+    last.replace(identity) != Some(identity)
 }
 
 /// 代理类失败由代理状态与汇总通知覆盖，view 不再额外发 view_failed。
@@ -1177,7 +1197,9 @@ impl ViewManager {
 
         // 先占住弹幕引用再起管道：这样弹幕能覆盖到第一帧，而不是等 ffmpeg 就绪。
         let generation = handle.lock().view_generation;
-        self.danmaku.retain(room, Some(generation));
+        if crate::danmaku::supports(room) {
+            self.danmaku.retain(room, Some(generation));
+        }
         self.emit(app);
         tracing::info!(room_id = %room.id, room = %room.host_name, slot, "打开观看");
         self.restart_supervisor(app, broker, slot, handle.clone(), room.clone());
@@ -1248,7 +1270,9 @@ impl ViewManager {
             .expect("观看槽位被污染")
             .insert(slot, handle.clone());
         let generation = handle.lock().view_generation;
-        self.danmaku.retain(room, Some(generation));
+        if crate::danmaku::supports(room) {
+            self.danmaku.retain(room, Some(generation));
+        }
         self.emit(app);
         tracing::info!(room_id = %room.id, room = %room.host_name, slot, "替换观看槽位");
         self.restart_supervisor(app, broker, slot, handle.clone(), room.clone());
@@ -1265,7 +1289,9 @@ impl ViewManager {
         tracing::debug!(room_id = %handle.room.id, slot, "摘除观看槽位并排后台收尾");
         self.slots.lock().expect("观看槽位被污染").remove(&slot);
         let generation = handle.lock().view_generation;
-        self.danmaku.release(&handle.room.id, Some(generation));
+        if crate::danmaku::supports(&handle.room) {
+            self.danmaku.release(&handle.room.id, Some(generation));
+        }
         {
             let mut state = handle.lock();
             state.closed = true;
@@ -1501,7 +1527,9 @@ impl ViewManager {
         tracing::info!(count = handles.len(), "离开观看页，收尾全部槽位");
         for handle in &handles {
             let generation = handle.lock().view_generation;
-            self.danmaku.release(&handle.room.id, Some(generation));
+            if crate::danmaku::supports(&handle.room) {
+                self.danmaku.release(&handle.room.id, Some(generation));
+            }
             let mut state = handle.lock();
             state.closed = true;
             state.generation += 1;
@@ -1529,7 +1557,9 @@ impl ViewManager {
 
         for handle in &handles {
             let generation = handle.lock().view_generation;
-            self.danmaku.release(&handle.room.id, Some(generation));
+            if crate::danmaku::supports(&handle.room) {
+                self.danmaku.release(&handle.room.id, Some(generation));
+            }
             let mut state = handle.lock();
             state.closed = true;
             state.generation += 1;
@@ -1754,6 +1784,7 @@ impl ViewManager {
     ) -> RoundResult {
         let mut fresh = first_fresh;
         let mut switched = false;
+        let mut rechecked_identity = None;
         loop {
             let outcome = self
                 .start_once(
@@ -1793,6 +1824,18 @@ impl ViewManager {
             }
             if let Some(code) = report.failure {
                 failure = media_failure(code);
+            }
+            // 旧输入失效时按当前身份重新取流，平台明确拒绝仍等待用户操作。
+            if failure.code == Some("soop_identity_changed") {
+                let state = handle.lock();
+                if state.closed || state.generation != generation {
+                    return RoundResult::Restart;
+                }
+                if !claim_soop_recheck(&mut rechecked_identity, crate::soop_auth::identity()) {
+                    return RoundResult::Failed(media_failure("soop_login"));
+                }
+                fresh = true;
+                continue;
             }
             if should_switch_round(failure.code, switched) {
                 let (closed, stale) = {
@@ -2485,6 +2528,7 @@ impl ViewManager {
                 state.line = Some(group.name.clone());
                 state.url = None;
                 state.source_generation = None;
+                state.source_line = None;
                 state.source_first_frame = false;
                 state.source_failed = false;
                 state.decode_failure_pending = false;
@@ -3881,6 +3925,16 @@ fn retain_prepare_failure(prev: Option<RoundFailure>, next: RoundFailure) -> Rou
 
 /// 最新媒体阻断/拒绝的本地化文案；保留原错误码，不归入解码终态。
 fn media_failure(code: &'static str) -> RoundFailure {
+    if code == "soop_login" {
+        return RoundFailure::from_error(&AppError::Platform {
+            code,
+            message: crate::i18n::text(
+                "请重新确认 SOOP 观看权限",
+                "Please confirm SOOP viewing access again.",
+            )
+            .into(),
+        });
+    }
     if code.starts_with("proxy_") {
         return RoundFailure::from_error(&AppError::Platform {
             code,
@@ -3888,6 +3942,10 @@ fn media_failure(code: &'static str) -> RoundFailure {
         });
     }
     let message = match code {
+        "stream_not_ready" => crate::i18n::text(
+            "媒体尚未就绪，请稍后重试",
+            "Media is not ready yet. Try again shortly.",
+        ),
         "media_incompatible" => crate::i18n::text(
             "媒体线路不兼容或目标不在允许范围",
             "The media route is incompatible or the target is not allowed.",
@@ -3923,6 +3981,7 @@ fn media_failure(code: &'static str) -> RoundFailure {
 /// 最新媒体拒绝/传输阻断不能被 decode_failed 覆盖，继续走既有退避或保护。
 fn is_latest_media_rejection(code: &str) -> bool {
     code.starts_with("proxy_")
+        || matches!(code, "soop_identity_changed" | "soop_login")
         || code == "platform_throttled"
         || matches!(
             code,
@@ -5022,6 +5081,90 @@ mod tests {
             direct_rejection_diagnosis("huya", true, true, "HTTP error 500\n"),
             None
         );
+    }
+
+    #[test]
+    fn soop_view_rechecks_once_per_identity_during_the_same_playback() {
+        let mut last = None;
+        for identity in [2, 3, 5] {
+            assert!(claim_soop_recheck(&mut last, identity));
+            assert!(!claim_soop_recheck(&mut last, identity));
+        }
+    }
+
+    #[test]
+    fn soop_menu_snapshot_only_contains_published_options_and_expires_with_source() {
+        let mut state = SlotState::new(0);
+        state.alive = true;
+        assert!(state.info(0, "room").source_options.is_none());
+        let qualities = vec![
+            quality_info(720, "720p", true, &["h264"]),
+            quality_info(360, "360p", true, &["h264"]),
+        ];
+        state.qualities = qualities.clone();
+        let item = candidate(StreamFormat::Hls, Codec::H264, 360);
+        let group = StreamGroup {
+            name: "SOOP".into(),
+            priority: 0,
+            candidates: vec![item.clone()],
+        };
+        for platform in ["bilibili", "douyu", "huya", "douyin", "soop"] {
+            state.publish_source(
+                platform,
+                &item,
+                &group,
+                &qualities,
+                &ViewCodecSupport::default(),
+                &[],
+                state.scene_stamp("room"),
+                "1".into(),
+                "local".into(),
+            );
+            let options = state.info(0, "room").source_options;
+            if platform == "soop" {
+                let options = options.unwrap();
+                assert_eq!(options.qualities.len(), 2);
+                assert_eq!(options.lines.len(), 1);
+                assert_eq!(options.lines[0].quality, "360p");
+                assert_eq!(options.lines[0].source_format.as_deref(), Some("hls"));
+                assert!(!serde_json::to_string(&options)
+                    .unwrap()
+                    .contains("example.com"));
+            } else {
+                assert!(options.is_none());
+            }
+        }
+        assert!(state.publish_terminal_failure(0, Some("soop_watch_denied"), "denied"));
+        assert!(state.info(0, "room").source_options.is_none());
+        assert!(state.revive_dead_slot());
+        assert!(state.info(0, "room").source_options.is_none());
+    }
+
+    #[test]
+    fn soop_access_prompt_waits_for_manual_action() {
+        assert!(media_failure("soop_login").terminal);
+        assert!(!media_failure("soop_identity_changed").terminal);
+        assert!(is_latest_media_rejection("soop_identity_changed"));
+        for code in [
+            "soop_login",
+            "soop_room_password",
+            "soop_room_password_invalid",
+            "soop_storage",
+            "soop_record_denied",
+            "soop_watch_denied",
+            "soop_subscription",
+            "soop_age",
+            "soop_region",
+            "soop_restricted",
+            "network",
+        ] {
+            let failure = RoundFailure::from_error(&AppError::Platform {
+                code,
+                message: "test".into(),
+            });
+            assert_eq!(failure.code, Some(code));
+            assert_eq!(failure.terminal, code != "network");
+        }
     }
 
     #[test]

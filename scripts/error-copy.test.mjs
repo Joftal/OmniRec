@@ -1062,13 +1062,13 @@ test("一致性回归：已保存未登记、确认弹窗/事件搜索/时间线
   assert.match(roomRecordingsSrc, /\{detail \?\?\s*\(playing\.item\.postState === "cancelled"\s*\? t\("media\.postCancelled"\)\s*: t\("media\.postFailed"\)\)\}/);
 });
 
-test("导入关注失败/中断/状态查询失败/空列表在四平台均不误报 0 位关注或 100% 完成", async () => {
+test("导入关注失败/中断/状态查询失败/空列表在五平台均不误报 0 位关注或 100% 完成", async () => {
   const extractVars = (str) => [...str.matchAll(/\{\{(\w+)\}\}/g)].map((m) => m[1]).sort().join(",");
   const { followLoadViewState } = await server.ssrLoadModule("/src/features/monitor/ImportFollowsDialog.tsx");
   const expiredErr = "抖音登录已过期，请前往设置 → 账号更新 Cookie。";
 
-  // 1. 四平台首屏失败无数据（含 qa-expired-follow.png 抖音登录过期）
-  for (const source of ["bilibili", "douyu", "douyin", "huya"]) {
+  // 1. 首屏失败无数据（含 qa-expired-follow.png 抖音登录过期）
+  for (const source of ["bilibili", "douyu", "douyin", "huya", "soop"]) {
     const emptyErr = followLoadViewState({
       phase: "followError",
       source,
@@ -1125,10 +1125,10 @@ test("导入关注失败/中断/状态查询失败/空列表在四平台均不�
   assert.equal(douyinPartialClamped.kind, "follow_error_partial");
   assert.equal(douyinPartialClamped.progressPercent, 96);
 
-  // 4. B 站 / 斗鱼 / 虎牙翻页中断（已有数据）：保留列表与进度比例，不误报 100%
-  for (const source of ["bilibili", "douyu", "huya"]) {
+  // 4. 翻页中断或 SOOP 返回部分数据时，保留列表与进度比例，不误报 100%
+  for (const source of ["bilibili", "douyu", "huya", "soop"]) {
     const partial = followLoadViewState({
-      phase: "followError",
+      phase: source === "soop" ? "partial" : "followError",
       source,
       userCount: 50,
       pageDone: 1,
@@ -1172,7 +1172,7 @@ test("导入关注失败/中断/状态查询失败/空列表在四平台均不�
   assert.equal(biliStatusPending.progressTone, "warn");
 
   // 6. 真正成功空列表与有数据列表维持 ready / 100%
-  for (const source of ["bilibili", "douyu", "douyin", "huya"]) {
+  for (const source of ["bilibili", "douyu", "douyin", "huya", "soop"]) {
     const trueEmpty = followLoadViewState({
       phase: "ready",
       source,
