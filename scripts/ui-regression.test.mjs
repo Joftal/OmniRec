@@ -2019,8 +2019,10 @@ test("F-57 F-66 new copy is localized in both locales and business callers pass 
     ["settings.aboutStudioDanmakuSync", "FLV / TS · Danmaku Sync", "FLV / TS · 弹幕同步"],
     ["settings.aboutStudioMp4RemuxLocal", "MP4 Remux · Local Only", "MP4 转封装 · 仅本地"],
     ["settings.aboutFfmpegVersionFallback", "OK", "正常"],
-    ["settings.aboutCopyright", "Copyright © 2026 OmniRec", "版权所有 © 2026 OmniRec"],
-    ["settings.aboutFooterTagline", "OmniRec · Capture Every Live Moment", "OmniRec · 留住每一场直播"],
+    ["settings.aboutCopyright", "© 2026 OmniRec", "© 2026 OmniRec"],
+    ["settings.aboutFolders", "Folders", "常用目录"],
+    ["settings.aboutRuntime", "Runtime", "运行环境"],
+    ["settings.aboutCopyInfo", "Copy Info", "复制信息"],
     ["monitor.tagRemove", "Remove {{tag}}", "移除 {{tag}}"],
     ["monitor.tagSelectedHint", "{{tag}} selected. Press Backspace to remove it.", "已选中 {{tag}}，按退格键移除。"],
     ["monitor.tagDuplicateHint", "{{tag}} is already added", "{{tag}} 已存在"],
@@ -2047,7 +2049,7 @@ test("F-57 F-66 new copy is localized in both locales and business callers pass 
     "Danmaku Sync",
     "MP4 Remux",
     "Capture Every Live Moment",
-    "Copyright © 2026 OmniRec",
+    "© 2026 OmniRec",
   ]) {
     assert.ok(!about.includes(literal), `AboutSection still hardcodes ${literal}`);
   }
@@ -2058,7 +2060,9 @@ test("F-57 F-66 new copy is localized in both locales and business callers pass 
     "settings.aboutStudioTitle",
     "settings.aboutFfmpegVersionFallback",
     "settings.aboutCopyright",
-    "settings.aboutFooterTagline",
+    "settings.aboutFolders",
+    "settings.aboutRuntime",
+    "settings.aboutCopyInfo",
   ]) {
     assert.ok(about.includes(`t("${key}"`), `AboutSection must use ${key}`);
   }

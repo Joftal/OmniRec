@@ -5,12 +5,10 @@ import {
   ArrowRight,
   CheckCircle2,
   Download,
-  ExternalLink,
+  ArrowUpRight,
   Loader2,
   RefreshCw,
-  ShieldCheck,
 } from "lucide-react";
-import brandLogo from "../../../assets/icons/common/png/app-icon/omnirec-icon-512.png";
 import { Dialog, DialogContent } from "../../components/arc/dialog/dialog";
 import { Button, StatusBadge, cx } from "../../components/ui/Controls";
 import {
@@ -19,9 +17,6 @@ import {
   describeError,
   isTauri,
   onUpdateDownloadProgress,
-  openUrl,
-  type ActiveTask,
-  type AppInfo,
   type ReleaseEntry,
   type UpdateCheckResult,
   type UpdateDownloadProgress,
@@ -29,6 +24,7 @@ import {
 } from "../../lib/ipc";
 import { useNotify } from "../../lib/notify";
 
+const CHANGELOG_SITE_URL = "https://joftal.github.io/OmniRec/";
 const GITHUB_RELEASES_URL = "https://github.com/Joftal/OmniRec/releases";
 
 function formatBytes(bytes: number): string {
@@ -59,87 +55,72 @@ function sourceLabel(source: string): string {
 export interface UpgradeDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  info: AppInfo | null;
+  currentVersion: string;
+  isMac: boolean;
   updateResult: UpdateCheckResult | null;
   checking: boolean;
   onRecheck: () => Promise<void>;
+  onOpenExternal: (url: string) => Promise<void>;
 }
 
 export default function UpgradeDialog({
   open,
   onOpenChange,
-  info,
+  currentVersion,
+  isMac,
   updateResult,
   checking,
   onRecheck,
+  onOpenExternal,
 }: UpgradeDialogProps) {
   const { t } = useTranslation();
   const notify = useNotify();
 
-  const [tasks, setTasks] = useState<ActiveTask[]>([]);
+  const [taskCount, setTaskCount] = useState<number | null>(null);
   const [downloading, setDownloading] = useState(false);
   const [progress, setProgress] = useState<UpdateDownloadProgress | null>(null);
   const [downloadDone, setDownloadDone] = useState<UpdateDownloadResult | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
 
-  const isMac = useMemo(() => {
-    if (info?.platform) return /mac|darwin/i.test(info.platform);
-    return /Mac/i.test(navigator.platform || navigator.userAgent);
-  }, [info?.platform]);
-
-  const currentVersion = updateResult?.currentVersion || info?.version || "0.1.0";
   const latestVersion = updateResult?.latestVersion || null;
-  const hasUpdate = Boolean(updateResult?.hasUpdate && latestVersion);
+  const offline = !updateResult || updateResult.source === "offline";
+  const hasUpdate = !offline && updateResult.hasUpdate && Boolean(latestVersion);
   const installerAsset = updateResult?.installerAsset ?? null;
-  const downloadUrl = updateResult?.downloadUrl || GITHUB_RELEASES_URL;
-
-  const targetRelease: ReleaseEntry | null = useMemo(() => {
-    if (!updateResult?.releases?.length) return null;
-    if (latestVersion) {
-      const matched = updateResult.releases.find((r) => r.version === latestVersion);
-      if (matched) return matched;
-    }
-    return updateResult.releases[0] ?? null;
-  }, [latestVersion, updateResult]);
+  const changelogUrl = updateResult?.changelogUrl || CHANGELOG_SITE_URL;
+  const releaseUrl = updateResult?.downloadUrl || GITHUB_RELEASES_URL;
 
   useEffect(() => {
-    if (!open) {
+    if (!open || !hasUpdate || checking) {
       setDownloadError(null);
+      setDownloadDone(null);
+      setTaskCount(null);
       return;
     }
     if (!isTauri()) return;
     let active = true;
     void activeTasks()
       .then((list) => {
-        if (active) setTasks(list);
+        if (active) setTaskCount(list.length);
       })
       .catch(() => {
-        if (active) setTasks([]);
+        if (active) setTaskCount(null);
       });
     let unlisten: (() => void) | null = null;
     void onUpdateDownloadProgress((ev) => {
       if (active) setProgress(ev);
-    }).then((fn) => {
-      if (active) unlisten = fn;
-      else fn();
-    });
+    })
+      .then((fn) => {
+        if (active) unlisten = fn;
+        else fn();
+      })
+      .catch((err) => {
+        if (active) notify.warning(err);
+      });
     return () => {
       active = false;
       unlisten?.();
     };
-  }, [open]);
-
-  const handleOpenExternal = useCallback(
-    async (url: string) => {
-      try {
-        if (isTauri()) await openUrl(url);
-        else window.open(url, "_blank", "noopener,noreferrer");
-      } catch (err) {
-        notify.error(describeError(err));
-      }
-    },
-    [notify],
-  );
+  }, [open, hasUpdate, checking, notify]);
 
   const handleDownloadInstaller = useCallback(async () => {
     if (!installerAsset || downloading || !isTauri()) return;
@@ -155,7 +136,6 @@ export default function UpgradeDialog({
     try {
       const res = await appDownloadUpdate(installerAsset.downloadUrl);
       setDownloadDone(res);
-      notify.success(t("settings.upgradeDownloadDoneToast"));
     } catch (err) {
       const message = describeError(err);
       setDownloadError(message);
@@ -163,7 +143,7 @@ export default function UpgradeDialog({
     } finally {
       setDownloading(false);
     }
-  }, [downloading, installerAsset, notify, t]);
+  }, [downloading, installerAsset, notify]);
 
   const percent = useMemo(() => {
     if (!progress) return 0;
@@ -174,43 +154,8 @@ export default function UpgradeDialog({
     return 0;
   }, [progress]);
 
-  const renderNoteBadge = (kind: string) => {
-    switch (kind) {
-      case "feat":
-        return (
-          <StatusBadge size="sm" tone="accent">
-            {t("settings.aboutTagFeat")}
-          </StatusBadge>
-        );
-      case "fix":
-        return (
-          <StatusBadge size="sm" tone="ok">
-            {t("settings.aboutTagFix")}
-          </StatusBadge>
-        );
-      case "perf":
-        return (
-          <StatusBadge size="sm" tone="warn">
-            {t("settings.aboutTagPerf")}
-          </StatusBadge>
-        );
-      default:
-        return <StatusBadge size="sm">{t("settings.aboutTagOther")}</StatusBadge>;
-    }
-  };
-
-  const noRelease = Boolean(
-    updateResult && updateResult.source !== "offline" && !updateResult.latestVersion,
-  );
-  const title = hasUpdate
-    ? t("settings.upgradeDialogTitleNew", { version: latestVersion })
-    : t("settings.upgradeDialogTitle");
-
-  const description = hasUpdate
-    ? t(isMac ? "settings.upgradeDialogDescMac" : "settings.upgradeDialogDescWin")
-    : noRelease
-      ? t("settings.upgradeDialogDescNoRelease")
-      : t("settings.upgradeDialogDescCurrent");
+  const showReleaseLink = hasUpdate && !installerAsset;
+  const recheckLabel = t(offline ? "settings.aboutRetryCheck" : "settings.aboutCheckUpdate");
 
   return (
     <Dialog
@@ -220,129 +165,69 @@ export default function UpgradeDialog({
         onOpenChange(next);
       }}
     >
-      <DialogContent title={title} description={description} size="md">
-        <div className="space-y-3.5">
-          {/* Scheme A Neo-Swiss Version Header Card */}
-          <div className="flex items-center gap-3.5 rounded-panel border border-line bg-canvas p-3.5">
-            <img
-              src={brandLogo}
-              alt="OmniRec"
-              width={48}
-              height={48}
-              draggable={false}
-              className="h-12 w-12 shrink-0 select-none object-contain"
-            />
-            <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="font-mono text-strong font-bold text-ink">
-                  v{currentVersion}
+      <DialogContent
+        size={hasUpdate ? "md" : "sm"}
+        title={t(hasUpdate ? "settings.upgradeDialogTitle" : "settings.aboutChangelogLink")}
+        aria-describedby={undefined}
+      >
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center gap-2 rounded-panel bg-canvas px-3 py-2">
+            <span className="wrap-anywhere font-mono text-heading font-semibold">v{currentVersion}</span>
+            {hasUpdate && (
+              <>
+                <ArrowRight size={15} className="text-muted" aria-hidden />
+                <span className="wrap-anywhere font-mono text-heading font-semibold text-accent-text">
+                  v{latestVersion}
                 </span>
-                {hasUpdate && latestVersion ? (
-                  <>
-                    <ArrowRight className="h-3.5 w-3.5 text-faint" aria-hidden />
-                    <span className="font-mono text-strong font-bold text-accent-text">
-                      v{latestVersion}
-                    </span>
-                    <StatusBadge size="sm" tone="accent">
-                      {t("settings.upgradeBadgeAvailable")}
-                    </StatusBadge>
-                  </>
-                ) : updateResult?.source === "offline" ? (
-                  <StatusBadge size="sm" tone="warn">
-                    {t("settings.upgradeBadgeOffline")}
-                  </StatusBadge>
-                ) : noRelease ? (
-                  <StatusBadge size="sm" tone="warn">
-                    {t("settings.upgradeBadgeNoRelease")}
-                  </StatusBadge>
-                ) : (
-                  <StatusBadge size="sm" tone="ok">
-                    {t("settings.upgradeBadgeLatest")}
-                  </StatusBadge>
-                )}
-              </div>
-              <div className="mt-1 flex flex-wrap items-center gap-2 text-caption text-muted">
-                {targetRelease?.publishedAt ? (
-                  <span className="font-mono">{targetRelease.publishedAt}</span>
-                ) : null}
-                {updateResult?.source && updateResult.source !== "offline" ? (
-                  <span className="rounded-badge border border-line bg-surface px-1.5 py-0.5 font-mono text-micro text-faint">
-                    {sourceLabel(updateResult.source)}
-                  </span>
-                ) : null}
-                {installerAsset ? (
-                  <span className="truncate font-mono text-micro text-faint">
-                    {installerAsset.name}
-                  </span>
-                ) : null}
-              </div>
-            </div>
+              </>
+            )}
+            <span
+              className="ml-auto text-caption text-muted"
+              title={offline ? undefined : sourceLabel(updateResult.source)}
+            >
+              {t(hasUpdate ? "settings.upgradeBadgeAvailable" : "settings.aboutCurrentVersion")}
+            </span>
+            <Button
+              size="sm"
+              variant="ghost"
+              title={recheckLabel}
+              aria-label={recheckLabel}
+              disabled={downloading || checking}
+              onClick={() => void onRecheck()}
+            >
+              <RefreshCw size={14} className={cx(checking && "animate-spin")} aria-hidden />
+            </Button>
           </div>
 
           {/* Active recording / post-processing guard banner */}
-          {tasks.length > 0 ? (
+          {hasUpdate && !checking && taskCount !== 0 ? (
             <div className="flex items-start gap-2.5 rounded-card border border-warn/35 bg-warn/10 px-3 py-2.5 text-caption text-warn">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden />
               <div className="min-w-0 flex-1 leading-relaxed">
-                {t("settings.upgradeActiveTasksWarning", { count: tasks.length })}
+                {taskCount === null
+                  ? t("settings.upgradeWaitForTasks")
+                  : t("settings.upgradeActiveTasksWarning", { count: taskCount })}
               </div>
             </div>
           ) : null}
 
-          {/* Data preservation guarantee strip */}
-          <div className="flex items-center justify-between gap-3 rounded-card border border-ok/30 bg-ok/10 px-3 py-2 text-caption font-medium text-ok">
-            <span className="flex items-center gap-2">
-              <ShieldCheck className="h-4 w-4 shrink-0" aria-hidden />
-              <span>{t("settings.upgradeDataPreserved")}</span>
-            </span>
-            <span className="shrink-0 font-mono text-micro">
-              {t("settings.upgradeAtomicBadge")}
-            </span>
-          </div>
+          {checking ? (
+            <p className="flex items-center gap-2 text-body text-muted" role="status">
+              <Loader2 size={14} className="animate-spin" aria-hidden />
+              {t("settings.aboutCheckingUpdate")}
+            </p>
+          ) : offline ? (
+            <p className="text-body text-muted">{t("settings.aboutChangelogOffline")}</p>
+          ) : (
+            <ReleaseNotes result={updateResult} onOpenExternal={onOpenExternal} />
+          )}
 
-          {/* Release notes box */}
-          <div className="rounded-panel border border-line bg-canvas p-3">
-            <div className="mb-2 flex items-center justify-between gap-2">
-              <span className="text-caption font-semibold text-ink">
-                {targetRelease
-                  ? t("settings.upgradeNotesHeading", { version: targetRelease.version })
-                  : t("settings.aboutChangelogTitle")}
-              </span>
-              {targetRelease?.url ? (
-                <button
-                  type="button"
-                  onClick={() => void handleOpenExternal(targetRelease.url)}
-                  className="focus-ring inline-flex items-center gap-1 text-caption font-medium text-accent-text hover:underline"
-                >
-                  <span>GitHub</span>
-                  <ExternalLink className="h-3 w-3" aria-hidden />
-                </button>
-              ) : null}
-            </div>
-            {checking && !updateResult ? (
-              <div className="flex items-center gap-2 py-4 text-body text-muted">
-                <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
-                <span>{t("settings.aboutCheckingUpdate")}</span>
-              </div>
-            ) : targetRelease && targetRelease.notes.length > 0 ? (
-              <ul className="max-h-48 space-y-1.5 overflow-y-auto pr-1 text-body leading-relaxed text-ink-soft">
-                {targetRelease.notes.slice(0, 12).map((note, idx) => (
-                  <li key={idx} className="flex items-baseline gap-2">
-                    {renderNoteBadge(note.kind)}
-                    <span>{note.text}</span>
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <p className="py-2 text-body text-faint">
-                {t(
-                  updateResult?.source === "offline"
-                    ? "settings.aboutChangelogOffline"
-                    : "settings.aboutChangelogEmpty",
-                )}
-              </p>
-            )}
-          </div>
+          {hasUpdate && (
+            <p className="text-caption leading-relaxed text-muted">
+              {t(isMac ? "settings.upgradeDialogDescMac" : "settings.upgradeDialogDescWin")}
+              {" "}{t("settings.upgradeDataPreserved")}
+            </p>
+          )}
 
           {/* In-app download progress / completion */}
           {downloading && progress ? (
@@ -379,7 +264,9 @@ export default function UpgradeDialog({
               <div className="flex items-center gap-2 font-semibold">
                 <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden />
                 <span>
-                  {t(isMac ? "settings.upgradeReadyMac" : "settings.upgradeReadyWin")}
+                  {downloadDone.opened
+                    ? t(isMac ? "settings.upgradeReadyMac" : "settings.upgradeReadyWin")
+                    : t("settings.upgradeOpenManually")}
                 </span>
               </div>
               <div className="break-all font-mono text-micro opacity-85">
@@ -388,79 +275,133 @@ export default function UpgradeDialog({
             </div>
           ) : null}
 
-          {/* Platform upgrade guidance note */}
-          <p className="text-caption leading-relaxed text-faint">
-            {t(isMac ? "settings.upgradeFootnoteMac" : "settings.upgradeFootnoteWin")}
-          </p>
-
-          {/* Footer actions */}
-          <div className="flex flex-wrap items-center justify-end gap-2 border-t border-line pt-3">
-            {hasUpdate ? (
-              <>
-                <Button
-                  size="md"
-                  variant="ghost"
-                  disabled={downloading}
-                  onClick={() => onOpenChange(false)}
-                >
-                  {t("settings.upgradeLater")}
-                </Button>
-                <Button
-                  size="md"
-                  variant="secondary"
-                  disabled={downloading}
-                  onClick={() => void handleOpenExternal(downloadUrl)}
-                >
-                  <span>GitHub Releases</span>
-                  <ExternalLink className="h-3.5 w-3.5" aria-hidden />
-                </Button>
-                {installerAsset ? (
-                  <Button
-                    size="md"
-                    variant="primary"
-                    loading={downloading}
-                    loadingLabel={t("settings.upgradeDownloadingShort")}
-                    onClick={() => void handleDownloadInstaller()}
-                  >
-                    <Download className="h-3.5 w-3.5" aria-hidden />
-                    <span>
-                      {installerAsset.size > 0
-                        ? t("settings.upgradeDownloadAssetSize", {
-                            size: formatBytes(installerAsset.size),
-                          })
-                        : t("settings.upgradeDownloadAsset")}
-                    </span>
-                  </Button>
-                ) : null}
-              </>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
+            <button type="button" className={LINK} onClick={() => void onOpenExternal(changelogUrl)}>
+              {t("settings.aboutFullChangelog")}
+              <ArrowUpRight size={14} aria-hidden />
+            </button>
+            {showReleaseLink ? (
+              <Button variant="primary" disabled={checking} onClick={() => void onOpenExternal(releaseUrl)}>
+                {t("settings.aboutDownloadUpdate")}
+                <ArrowUpRight size={14} aria-hidden />
+              </Button>
             ) : (
-              <>
-                <Button
-                  size="md"
-                  variant="secondary"
-                  loading={checking}
-                  loadingLabel={t("settings.aboutCheckingBtn")}
-                  onClick={() => void onRecheck()}
-                >
-                  <RefreshCw className={cx("h-3.5 w-3.5", checking && "animate-spin")} aria-hidden />
-                  <span>{t("settings.aboutCheckUpdate")}</span>
-                </Button>
-                <Button
-                  size="md"
-                  variant="secondary"
-                  onClick={() => void handleOpenExternal(downloadUrl)}
-                >
-                  <span>GitHub Releases</span>
-                  <ExternalLink className="h-3.5 w-3.5" aria-hidden />
-                </Button>
-                <Button size="md" variant="primary" onClick={() => onOpenChange(false)}>
-                  {t("settings.aboutCreditsClose")}
-                </Button>
-              </>
+              <button type="button" className={LINK} onClick={() => void onOpenExternal(GITHUB_RELEASES_URL)}>
+                {t("settings.aboutAllInstallers")}
+                <ArrowUpRight size={14} aria-hidden />
+              </button>
+            )}
+            {hasUpdate && installerAsset && (
+              <Button
+                variant="primary"
+                disabled={checking}
+                loading={downloading}
+                loadingLabel={t("settings.upgradeDownloadingShort")}
+                title={installerAsset.name}
+                onClick={() => void handleDownloadInstaller()}
+              >
+                <Download size={14} aria-hidden />
+                {installerAsset.size > 0
+                  ? t("settings.upgradeDownloadAssetSize", { size: formatBytes(installerAsset.size) })
+                  : t("settings.upgradeDownloadAsset")}
+              </Button>
             )}
           </div>
         </div>
       </DialogContent>
     </Dialog>
+  );
+}
+
+const LINK = "focus-ring inline-flex items-center gap-1 rounded-ctl py-1 text-field text-accent-text hover:underline";
+
+function ReleaseNotes({
+  result,
+  onOpenExternal,
+}: {
+  result: UpdateCheckResult;
+  onOpenExternal: UpgradeDialogProps["onOpenExternal"];
+}) {
+  const { t } = useTranslation();
+  // 预发布版可能排在正式版前面，不能把它的说明当成待升级版本。
+  const target = result.releases.find((entry) => entry.version === result.latestVersion);
+  const history = result.releases.filter((entry) => entry !== target).slice(0, target ? 2 : 3);
+
+  const renderNoteBadge = (kind: string) => {
+    switch (kind) {
+      case "feat":
+        return (
+          <StatusBadge size="sm" tone="accent">
+            {t("settings.aboutTagFeat")}
+          </StatusBadge>
+        );
+      case "fix":
+        return (
+          <StatusBadge size="sm" tone="ok">
+            {t("settings.aboutTagFix")}
+          </StatusBadge>
+        );
+      case "perf":
+        return (
+          <StatusBadge size="sm" tone="warn">
+            {t("settings.aboutTagPerf")}
+          </StatusBadge>
+        );
+      default:
+        return <StatusBadge size="sm">{t("settings.aboutTagOther")}</StatusBadge>;
+    }
+  };
+
+  function notes(release: ReleaseEntry) {
+    return (
+      <>
+        {release.notes.length > 0 ? (
+          <ul className="space-y-2 text-body leading-relaxed text-ink-soft">
+            {release.notes.map((note, idx) => (
+              <li key={idx} className="flex items-baseline gap-3">
+                {renderNoteBadge(note.kind)}
+                <span className="min-w-0 wrap-anywhere">{note.text}</span>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="text-body text-muted">{t("settings.aboutChangelogEmpty")}</p>
+        )}
+        {release.url && (
+          <button type="button" className={LINK} onClick={() => void onOpenExternal(release.url)}>
+            GitHub · v{release.version}
+            <ArrowUpRight size={12} aria-hidden />
+          </button>
+        )}
+      </>
+    );
+  }
+
+  return (
+    <div className="max-h-56 space-y-2 overflow-auto">
+      {target ? (
+        <>
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-body font-semibold">{t("settings.upgradeNotesHeading", { version: target.version })}</h3>
+            {target.prerelease && <StatusBadge size="sm" tone="warn">{t("settings.aboutTagPrerelease")}</StatusBadge>}
+            <span className="ml-auto text-caption text-faint">{target.publishedAt}</span>
+          </div>
+          {notes(target)}
+        </>
+      ) : (
+        <p className="text-body text-muted">
+          {t(result.latestVersion ? "settings.aboutChangelogEmpty" : "settings.upgradeDialogDescNoRelease")}
+        </p>
+      )}
+      {history.map((release) => (
+        <details key={release.version} className="border-t border-line pt-2">
+          <summary className="focus-ring cursor-pointer text-field text-muted">
+            v{release.version} {release.publishedAt}
+            {release.prerelease && <StatusBadge size="sm" tone="warn" className="ml-2">{t("settings.aboutTagPrerelease")}</StatusBadge>}
+          </summary>
+          <div className="mt-2 space-y-2">{notes(release)}</div>
+        </details>
+      ))}
+    </div>
   );
 }

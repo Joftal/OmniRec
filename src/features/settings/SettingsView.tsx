@@ -281,7 +281,7 @@ const SEARCH_INDEX: SearchEntry[] = [
   { page: "system", id: "set-close-action", titleKey: "settings.closeAction", descKey: "settings.closeActionHint", extra: "关闭 托盘 退出 close tray quit" },
   { page: "system", id: "set-prevent-sleep", titleKey: "settings.preventSleep", descKey: "settings.preventSleepHint", extra: "休眠 睡眠 唤醒 sleep power wake" },
   { page: "system", id: "set-uninstall-mac", titleKey: "settings.uninstallRowTitle", descKey: "settings.uninstallRowHint", extra: "卸载 清理 缓存 日志 uninstall cleanup cache macos", macOnly: true },
-  { page: "about", id: "set-about", titleKey: "settings.pageAbout", descKey: "settings.aboutBuild", extra: "版本 version 关于 about 构建 升级 update upgrade" },
+  { page: "about", id: "set-about", titleKey: "settings.pageAbout", descKey: "settings.pageAboutDesc", extra: "版本 version 关于 about 构建 升级 更新日志 检查更新 update upgrade changelog 环境 environment 复制信息 数据目录 日志目录 常用目录 folders 开源致谢 licenses 源码仓库 source code 反馈与建议 feedback GitHub" },
 ];
 
 const FIELD = cx(fieldClass("md"), "w-full");

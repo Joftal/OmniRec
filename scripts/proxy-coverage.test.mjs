@@ -170,7 +170,7 @@ test("WebView 远端图片：按平台向本机签发，未知/失败/过期只�
 });
 
 test("WebView 图片消费者与预加载：按来源平台解析，不直接绑定或回退远端地址", () => {
-  const localAssets = new Set(["src/features/settings/AboutSection.tsx", "src/features/settings/UpgradeDialog.tsx", "src/components/ui/PlatformBadge.tsx"]);
+  const localAssets = new Set(["src/features/settings/AboutSection.tsx", "src/components/ui/PlatformBadge.tsx"]);
   const resolverOnly = "src/features/watch/replayEmote.ts";
   const imageSink = /<img\b|\bnew\s+Image\s*\(|createElement\(\s*["']img["']\s*\)/;
   const entry = /\b(?:usePlatformImage|platformImage)\s*\(/;

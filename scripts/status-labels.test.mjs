@@ -18,7 +18,7 @@ before(async () => {
   server = await createServer({
     configFile: false,
     appType: "custom",
-    server: { middlewareMode: true, hmr: false, watch: null },
+    server: { middlewareMode: true, ws: false, hmr: false, watch: null },
     optimizeDeps: { noDiscovery: true },
     oxc: { jsx: { runtime: "automatic" } },
   });
