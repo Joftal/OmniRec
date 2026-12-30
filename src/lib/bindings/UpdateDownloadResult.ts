@@ -3,4 +3,4 @@
 /**
  * 应用内下载安装包完成后的本地文件结果。
  */
-export type UpdateDownloadResult = { filePath: string, opened: boolean, };
+export type UpdateDownloadResult = { ticket: string, };

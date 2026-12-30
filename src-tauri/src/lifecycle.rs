@@ -145,7 +145,9 @@ pub fn active_tasks(state: &AppState) -> Vec<ActiveTask> {
             detail: None,
         });
     }
-    if tasks.is_empty() && state.media_commands.try_write().is_err() {
+    if tasks.is_empty()
+        && (state.media_commands.try_write().is_err() || crate::post::active_count() > 0)
+    {
         tasks.push(ActiveTask {
             id: "media:command".into(),
             kind: "post".into(),

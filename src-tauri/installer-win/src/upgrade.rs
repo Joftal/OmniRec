@@ -1,0 +1,92 @@
+//! Only the embedded verified payload can be installed. Keep both the installation
+//! mutex and old files until the new main window confirms a successful startup.
+use crate::{install, install_receipt, payload, update_bridge::Plan, win_os};
+use std::{env, fs, io, path::Path, process::Command};
+
+fn verify(dir: &Path, plan: &Plan) -> io::Result<()> {
+    let exe = dir.join("omnirec.exe");
+    if !install::same_location(&exe, &plan.executable)
+        || win_os::read_installed_version().as_deref() != Some(&plan.old)
+        || install::install_hash(dir) != Some(payload::sha256_file(&exe)?.1)
+        || plan.new != env!("CARGO_PKG_VERSION")
+    {
+        return Err(io::Error::other("Installation changed"));
+    }
+    for name in FILES {
+        if !dir.join(name).symlink_metadata()?.is_file() {
+            return Err(io::Error::other("Unexpected installation file"));
+        }
+    }
+    Ok(())
+}
+
+const FILES: [&str; 3] = ["omnirec.exe", "uninstall.exe", install::MARKER];
+
+fn register(dir: &Path, version: &str) -> io::Result<()> {
+    let exe = dir.join("omnirec.exe");
+    let kb = (exe.metadata()?.len() / 1024).min(u64::from(u32::MAX)) as u32;
+    win_os::write_uninstall_registry(dir, &exe, &dir.join("uninstall.exe"), version, kb)
+        .map_err(io::Error::other)
+}
+
+pub fn run() -> io::Result<()> {
+    let plan = Plan::read()?;
+    let _mutex = win_os::operation_lock().map_err(io::Error::other)?;
+    let dir =
+        win_os::read_installed_dir().ok_or_else(|| io::Error::other("Missing registration"))?;
+    let dir = install::validate_install_dir(&dir.to_string_lossy()).map_err(io::Error::other)?;
+    verify(&dir, &plan)?;
+    let package = env::current_exe()?;
+    let located =
+        payload::locate_payload(&package)?.ok_or_else(|| io::Error::other("Missing payload"))?;
+    if located.meta.version != plan.new || !install::same_location(&plan.package, &package) {
+        return Err(io::Error::other("Mismatched package"));
+    }
+    let stage = tempfile::tempdir_in(&dir)?;
+    payload::extract_verified(&package, &located, &stage.path().join(FILES[0]), |_| {})?;
+    payload::copy_clean_uninstaller(&package, &located, &stage.path().join(FILES[1]))?;
+    fs::write(
+        stage.path().join(FILES[2]),
+        install_receipt::content(&located.meta.sha256),
+    )?;
+    let guard = plan.takeover()?;
+    verify(&dir, &plan)?;
+    if win_os::is_app_running().map_err(io::Error::other)? {
+        return Err(io::Error::other("Another instance is running"));
+    }
+    let backup = dir.join(format!(".upgrade-{}", plan.nonce));
+    fs::create_dir(&backup)?;
+    for name in FILES {
+        fs::copy(dir.join(name), backup.join(name))?;
+    }
+    plan.stage("replacing")?;
+    let mut replaced = Vec::new();
+    let install = (|| -> io::Result<bool> {
+        for name in FILES {
+            fs::rename(stage.path().join(name), dir.join(name))?;
+            replaced.push(name);
+        }
+        register(&dir, &plan.new)?;
+        plan.start(&plan.executable)
+    })();
+    if matches!(install, Ok(true)) {
+        for name in FILES {
+            let _ = fs::remove_file(backup.join(name));
+        }
+        let _ = fs::remove_dir(backup);
+    } else if !matches!(&install,Err(e) if e.kind()==io::ErrorKind::TimedOut)
+        && !win_os::is_app_running().map_err(io::Error::other)?
+        && plan.compatible()
+    {
+        for name in replaced.into_iter().rev() {
+            fs::rename(backup.join(name), dir.join(name))?;
+        }
+        register(&dir, &plan.old)?;
+        plan.stage("restored")?;
+        drop(guard);
+        Command::new(&plan.executable).spawn()?;
+    } else {
+        plan.stage("unconfirmed")?;
+    }
+    install.map(|_| ())
+}

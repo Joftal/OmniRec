@@ -435,6 +435,10 @@ fn read_room_snapshot_fields(
 }
 
 impl Db {
+    pub(crate) fn upgrade_challenge(&self) -> Result<String, AppError> {
+        self.secret.seal("OmniRec upgrade")
+    }
+
     pub fn open(path: &Path) -> Result<Self, AppError> {
         tracing::debug!(path = %path.display(), "打开数据库");
         let conn = Connection::open(path).map_err(db_err)?;

@@ -49,6 +49,7 @@ mod task_center;
 mod thumbs;
 mod tray;
 mod uninstall_mac;
+mod update_bridge;
 mod updater;
 mod view;
 mod window_state;
@@ -60,6 +61,9 @@ use tauri_plugin_notification::NotificationExt;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if updater::helper_mode() {
+        return;
+    }
     logging::init();
     // 通知可能在设置读出来之前发出：先按系统语言初始化，AppState::init 会覆盖为设置值。
     i18n::set_preference("system");
@@ -107,6 +111,10 @@ pub fn run() {
                 }
             };
             app.manage(lock);
+            if let Err(e) = updater::before_start(&paths.data_dir) {
+                tracing::error!(error = %e, "Update handoff failed");
+                std::process::exit(1);
+            }
 
             // 启动阶段只做轻量初始化：建目录 + 打开数据库 + 绑定回环端口 + 起监控循环。
             let state = match tauri::async_runtime::block_on(AppState::init(&handle, &paths)) {
@@ -349,6 +357,9 @@ pub fn run() {
             commands::app_open_data_dir,
             commands::app_check_update,
             commands::app_download_update,
+            commands::app_cancel_update,
+            commands::app_install_update,
+            commands::app_update_ready,
             commands::app_uninstall_preview,
             commands::app_uninstall_execute,
             commands::ffmpeg_status,
@@ -582,6 +593,7 @@ pub(crate) async fn drain_app_tasks(app: &tauri::AppHandle) {
                     // Once existing commands release their guards all media writes are finished.
                     if wait_media_idle(&state.media_commands, MEDIA_QUIESCE_TIMEOUT).await {
                         tracing::info!("退出前后台任务已收尾");
+                        updater::complete_drain();
                     } else {
                         tracing::warn!(
                             timeout_secs = MEDIA_QUIESCE_TIMEOUT.as_secs(),

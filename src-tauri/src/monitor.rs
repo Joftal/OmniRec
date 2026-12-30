@@ -980,6 +980,9 @@ pub fn spawn(
     stats: MonitorStats,
 ) {
     tokio::spawn(async move {
+        while crate::updater::waiting_for_ui() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         // 启动后先等 2 秒，避免和窗口首帧抢资源。
         tokio::time::sleep(Duration::from_secs(2)).await;
         let mut schedule: HashMap<String, Schedule> = HashMap::new();

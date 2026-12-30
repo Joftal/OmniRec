@@ -13,6 +13,14 @@ mod win_logic;
 #[cfg(windows)]
 mod gui;
 #[cfg(windows)]
+#[path = "../../src/update_bridge.rs"]
+mod update_bridge;
+#[cfg(windows)]
+#[path = "../../src/update_helper.rs"]
+mod update_helper;
+#[cfg(windows)]
+mod upgrade;
+#[cfg(windows)]
 mod win_os;
 
 use std::env;
@@ -35,6 +43,10 @@ fn system_zh() -> bool {
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+    #[cfg(windows)]
+    if args == ["--apply-update"] {
+        process::exit(if upgrade::run().is_ok() { 0 } else { 1 });
+    }
     let current_exe = env::current_exe().ok();
     let has_payload = current_exe
         .as_deref()

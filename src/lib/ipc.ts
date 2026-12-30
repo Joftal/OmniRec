@@ -168,14 +168,28 @@ export async function appOpenDataDir(): Promise<void> {
   return invoke<void>("app_open_data_dir");
 }
 
-export async function appCheckUpdate(): Promise<UpdateCheckResult> {
-  return invoke<UpdateCheckResult>("app_check_update");
+export type UpdateRoute = "github" | "auto" | "proxy";
+
+export async function appCheckUpdate(route: UpdateRoute): Promise<UpdateCheckResult> {
+  return invoke<UpdateCheckResult>("app_check_update", { route });
 }
 
 export const EVENT_UPDATE_DOWNLOAD_PROGRESS = "app://update-download-progress";
 
-export async function appDownloadUpdate(assetUrl: string): Promise<UpdateDownloadResult> {
-  return invoke<UpdateDownloadResult>("app_download_update", { assetUrl });
+export async function appDownloadUpdate(version: string, route: UpdateRoute): Promise<UpdateDownloadResult> {
+  return invoke<UpdateDownloadResult>("app_download_update", { version, route });
+}
+
+export async function appCancelUpdate(): Promise<void> {
+  return invoke<void>("app_cancel_update");
+}
+
+export async function appInstallUpdate(ticket: string): Promise<void> {
+  return invoke<void>("app_install_update", { ticket });
+}
+
+export async function appUpdateReady(): Promise<string> {
+  return invoke<string>("app_update_ready");
 }
 
 export async function onUpdateDownloadProgress(

@@ -26,8 +26,6 @@ const GITHUB_API_RELEASES_URL: &str =
     "https://api.github.com/repos/Joftal/OmniRec/releases?per_page=100";
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
-const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-const DOWNLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const MAX_API_PAGES: usize = 5;
 const MAX_FEED_BYTES: usize = 2 * 1024 * 1024;
 const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
@@ -273,7 +271,7 @@ struct GitHubApiRelease {
 }
 
 /// 按多源回退策略检查最新版本并拉取结构化更新日志。
-pub async fn check_for_updates(current_version: &str) -> UpdateCheckResult {
+async fn changelog(current_version: &str) -> UpdateCheckResult {
     let client = match reqwest::Client::builder()
         .timeout(REQUEST_TIMEOUT)
         .user_agent(format!("OmniRec/{current_version}"))
@@ -324,210 +322,324 @@ pub async fn check_for_updates(current_version: &str) -> UpdateCheckResult {
     )
 }
 
-/// 选择安装包保存目录：优先系统「下载」目录（存在且可写），否则回落到应用缓存的 `updates/`。
-fn resolve_download_dir(cache_dir: &Path) -> PathBuf {
-    #[cfg(target_os = "macos")]
-    let downloads = std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Downloads"));
-    #[cfg(target_os = "windows")]
-    let downloads = std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Downloads"));
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let downloads = std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Downloads"));
+mod install;
+mod release;
+use crate::i18n::text;
+use crate::state::AppState;
+use anyhow::{ensure, Context};
+use release::Target;
+use std::sync::Mutex;
 
-    if let Some(dir) = downloads.filter(|d| d.is_dir()) {
-        return dir;
+static OFFER: Mutex<Option<Target>> = Mutex::new(None);
+static READY: Mutex<Option<(String, Target)>> = Mutex::new(None);
+static CANCEL: AtomicBool = AtomicBool::new(false);
+
+fn routes(route: &str) -> &'static [&'static str] {
+    match route {
+        "auto" => &["github", "proxy"],
+        "proxy" => &["proxy"],
+        _ => &["github"],
     }
-    cache_dir.join("updates")
 }
 
-/// 下载官方安装包并自动打开（macOS 挂载 DMG，Windows 启动安装程序）。
-pub async fn download_and_open_installer(
-    app: &tauri::AppHandle,
-    asset_url: &str,
-    cache_dir: &Path,
-    current_version: &str,
-) -> Result<UpdateDownloadResult, String> {
-    let _guard =
-        DownloadGuard::try_acquire().ok_or_else(|| "已有安装包正在下载，请稍候完成".to_string())?;
-    let safe_url = sanitize_asset_download_url(asset_url)
-        .ok_or_else(|| "下载地址不受信任，仅允许从官方 GitHub Releases 下载安装包".to_string())?;
-    let file_name = url::Url::parse(&safe_url)
-        .ok()
-        .and_then(|u| {
-            u.path_segments()
-                .and_then(|mut s| s.next_back())
-                .map(str::to_string)
-        })
-        .filter(|n| is_safe_installer_filename(n))
-        .ok_or_else(|| "安装包文件名无效".to_string())?;
+fn test_origin() -> Option<String> {
+    release::test_key()?;
+    let origin = std::env::var("OMNIREC_TEST_UPDATE_ORIGIN").ok()?;
+    let port = origin
+        .strip_prefix("http://127.0.0.1:")?
+        .parse::<u16>()
+        .ok()?;
+    Some(format!("http://127.0.0.1:{port}"))
+}
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
-        .timeout(DOWNLOAD_TOTAL_TIMEOUT)
-        .user_agent(format!("OmniRec/{current_version}"))
-        .build()
-        .map_err(|e| format!("初始化下载客户端失败：{e}"))?;
-
-    let dest_dir = resolve_download_dir(cache_dir);
-    let emit_app = app.clone();
-    let emit_name = file_name.clone();
-    let file_path =
-        match download_to_dir(&client, &safe_url, &dest_dir, &file_name, |done, total| {
-            let _ = emit_app.emit(
-                EVENT_UPDATE_DOWNLOAD_PROGRESS,
-                UpdateDownloadProgress {
-                    file_name: emit_name.clone(),
-                    downloaded_bytes: done,
-                    total_bytes: total,
-                    stage: "downloading".into(),
-                },
-            );
-        })
-        .await
-        {
-            Ok(path) => path,
-            Err(err) => {
-                let _ = app.emit(
-                    EVENT_UPDATE_DOWNLOAD_PROGRESS,
-                    UpdateDownloadProgress {
-                        file_name,
-                        downloaded_bytes: 0,
-                        total_bytes: None,
-                        stage: "failed".into(),
-                    },
-                );
-                return Err(err);
-            }
-        };
-
-    let final_size = std::fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
-    let _ = app.emit(
-        EVENT_UPDATE_DOWNLOAD_PROGRESS,
-        UpdateDownloadProgress {
-            file_name: file_name.clone(),
-            downloaded_bytes: final_size,
-            total_bytes: Some(final_size),
-            stage: "opening".into(),
-        },
-    );
-
-    let opened = open_downloaded_installer(&file_path);
-    let _ = app.emit(
-        EVENT_UPDATE_DOWNLOAD_PROGRESS,
-        UpdateDownloadProgress {
-            file_name,
-            downloaded_bytes: final_size,
-            total_bytes: Some(final_size),
-            stage: "done".into(),
-        },
-    );
-
-    Ok(UpdateDownloadResult {
-        file_path: file_path.display().to_string(),
-        opened,
+fn route_url(route: &str, url: &str) -> Option<String> {
+    if release::test_key().is_some() {
+        return Some(format!(
+            "{}/{route}/{}",
+            test_origin()?,
+            url.strip_prefix(RELEASES_URL)?.trim_start_matches('/')
+        ));
+    }
+    Some(if route == "proxy" {
+        format!("https://gh-proxy.com/{url}")
+    } else {
+        url.into()
     })
+}
+
+fn download_client() -> anyhow::Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .user_agent(concat!("OmniRec/", env!("CARGO_PKG_VERSION")))
+        .no_gzip()
+        .referer(false)
+        .connect_timeout(Duration::from_secs(5))
+        .read_timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let u = attempt.url();
+            if attempt.previous().len() < 6
+                && u.scheme() == "https"
+                && u.port().is_none()
+                && u.username().is_empty()
+                && u.password().is_none()
+                && matches!(
+                    u.host_str(),
+                    Some(
+                        "github.com"
+                            | "release-assets.githubusercontent.com"
+                            | "objects.githubusercontent.com"
+                            | "gh-proxy.com"
+                    )
+                )
+                && release::test_key().is_none()
+            {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }));
+    if release::test_key().is_some() {
+        builder = builder.no_proxy();
+    }
+    Ok(builder.build()?)
+}
+
+fn cache(state: &AppState) -> PathBuf {
+    Path::new(&state.info.cache_dir).join("updates")
+}
+
+async fn signed_feed(url: &str, current: &str) -> Option<Target> {
+    let client = download_client().ok()?;
+    let resp = client.get(url).timeout(REQUEST_TIMEOUT).send().await.ok()?;
+    if resp.status() != reqwest::StatusCode::OK {
+        return None;
+    }
+    let raw = read_body_limited(resp, 128 * 1024).await.ok()?;
+    release::verify(&raw, current).ok()
+}
+
+pub async fn check_for_updates(state: &AppState, route: &str) -> UpdateCheckResult {
+    let current = &state.info.version;
+    let data = Path::new(&state.info.data_dir);
+    let mut result = if release::test_key().is_some() {
+        build_result(current, "preview", vec![])
+    } else {
+        changelog(current).await
+    };
+    // Unsigned feeds provide history and manual GitHub links only.
+    result.installer_asset = None;
+    if release::key().is_none() || !install::automatic_supported() {
+        return result;
+    }
+    let mut urls = vec![format!("{RELEASES_URL}/latest/download/update.json")];
+    if let Some(v) = result.latest_version.as_deref().and_then(parse_version) {
+        urls.push(format!("{RELEASES_URL}/download/v{v}/update.json"));
+    }
+    let mut requests = vec![];
+    for route in routes(route) {
+        for url in &urls {
+            if let Some(url) = route_url(route, url) {
+                requests.push(async move { (*route, signed_feed(&url, current).await) });
+            }
+        }
+    }
+    let mut candidates = futures_util::future::join_all(requests).await;
+    if let Ok(raw) = std::fs::read_to_string(cache(state).join("download.json")) {
+        candidates.push(("cache", release::verify(&raw, current).ok()));
+    }
+    let mut offer = OFFER.lock().unwrap();
+    *offer = candidates
+        .into_iter()
+        .filter_map(|(source, t)| Some((source, t?)))
+        .max_by_key(|(_, t)| t.issued)
+        .and_then(|(source, target)| {
+            target.remember(data).ok()?;
+            if result
+                .latest_version
+                .as_deref()
+                .and_then(parse_version)
+                .zip(parse_version(&target.version))
+                .is_some_and(|(v, t)| v > t)
+            {
+                return None;
+            }
+            result = target.result(current, source, std::mem::take(&mut result.releases));
+            Some(target)
+        });
+    result
+}
+
+pub fn cancel() {
+    CANCEL.store(true, Ordering::Release);
+}
+
+async fn cancelled() {
+    while !CANCEL.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn verify_range(resp: &reqwest::Response, offset: u64, size: u64) -> anyhow::Result<u64> {
+    let start = match resp.status() {
+        reqwest::StatusCode::OK => 0,
+        reqwest::StatusCode::PARTIAL_CONTENT => {
+            let value = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .context("Missing Content-Range")?
+                .to_str()?;
+            ensure!(
+                value == format!("bytes {offset}-{}/{size}", size - 1),
+                "Invalid Content-Range"
+            );
+            offset
+        }
+        code => anyhow::bail!("HTTP {code}"),
+    };
+    ensure!(
+        resp.content_length().is_none_or(|len| len == size - start),
+        "Unexpected download length"
+    );
+    Ok(start)
 }
 
 async fn download_to_dir(
     client: &reqwest::Client,
     url: &str,
-    dest_dir: &Path,
-    file_name: &str,
-    mut on_progress: impl FnMut(u64, Option<u64>),
-) -> Result<PathBuf, String> {
-    if !is_safe_installer_filename(file_name) {
-        return Err("安装包文件名无效".into());
+    dir: &Path,
+    target: &Target,
+    mut progress: impl FnMut(u64, &str),
+) -> anyhow::Result<PathBuf> {
+    let path = target.file(dir);
+    let size = target.asset.size;
+    if path.try_exists()? {
+        if target.validate_file(&path).is_ok() {
+            return Ok(path);
+        }
+        std::fs::remove_file(&path)?;
     }
-    tokio::fs::create_dir_all(dest_dir)
-        .await
-        .map_err(|e| format!("无法准备下载目录 {}：{e}", dest_dir.display()))?;
-
-    let mut resp = client
+    let part = dir.join(format!("{}.part", target.asset.name));
+    let offset = if part.try_exists()? {
+        let meta = part.symlink_metadata()?;
+        ensure!(meta.is_file(), "Invalid partial download");
+        if meta.len() >= size {
+            std::fs::remove_file(&part)?;
+            0
+        } else {
+            meta.len()
+        }
+    } else {
+        0
+    };
+    ensure!(
+        crate::disk::free_bytes(dir).is_some_and(|f| f > size - offset + 64 * 1024 * 1024),
+        "Insufficient space"
+    );
+    let mut req = client
         .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("下载安装包失败：{e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("下载安装包失败：HTTP {}", resp.status()));
+        .header(reqwest::header::ACCEPT_ENCODING, "identity");
+    if offset > 0 {
+        req = req.header(reqwest::header::RANGE, format!("bytes={offset}-"));
     }
-    let total = resp.content_length();
-    if let Some(len) = total {
-        if len > MAX_INSTALLER_BYTES {
-            return Err("安装包体积超出安全上限".into());
+    let mut resp = req.send().await.map_err(reqwest::Error::without_url)?;
+    let mut done = verify_range(&resp, offset, size)?;
+    if done == 0 && part.try_exists()? {
+        std::fs::remove_file(&part)?;
+    }
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(done == 0)
+        .append(done > 0)
+        .open(&part)
+        .await?;
+    ensure!(
+        file.metadata().await?.len() == done,
+        "Partial download changed"
+    );
+    progress(done, "downloading");
+    let mut last = Instant::now();
+    while let Some(chunk) = resp.chunk().await.map_err(reqwest::Error::without_url)? {
+        done += chunk.len() as u64;
+        ensure!(done <= size, "Oversized package");
+        file.write_all(&chunk).await?;
+        if last.elapsed() >= PROGRESS_EMIT_INTERVAL {
+            progress(done, "downloading");
+            last = Instant::now();
         }
     }
-
-    let final_path = dest_dir.join(file_name);
-    let part_path = dest_dir.join(format!("{file_name}.{}.part", std::process::id()));
-    let mut file = tokio::fs::File::create(&part_path)
-        .await
-        .map_err(|e| format!("无法创建下载临时文件：{e}"))?;
-
-    let mut downloaded: u64 = 0;
-    let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
-    on_progress(0, total);
-
-    let write_res: Result<(), String> = async {
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| format!("读取安装包数据流失败：{e}"))?
-        {
-            downloaded = downloaded.saturating_add(chunk.len() as u64);
-            if downloaded > MAX_INSTALLER_BYTES {
-                return Err("安装包体积超出安全上限".into());
-            }
-            file.write_all(&chunk)
-                .await
-                .map_err(|e| format!("写入安装包失败：{e}"))?;
-            if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
-                last_emit = Instant::now();
-                on_progress(downloaded, total);
-            }
-        }
-        file.flush()
-            .await
-            .map_err(|e| format!("刷新安装包文件失败：{e}"))?;
-        Ok(())
-    }
-    .await;
-
+    file.flush().await?;
+    file.sync_all().await?;
     drop(file);
-    if let Err(err) = write_res {
-        let _ = tokio::fs::remove_file(&part_path).await;
-        return Err(err);
+    ensure!(done == size, "Truncated download");
+    progress(done, "verifying");
+    if let Err(e) = target.validate_file(&part) {
+        std::fs::remove_file(&part)?;
+        return Err(e);
     }
-
-    if downloaded == 0 {
-        let _ = tokio::fs::remove_file(&part_path).await;
-        return Err("下载的安装包内容为空".into());
-    }
-
-    if final_path.exists() {
-        let _ = tokio::fs::remove_file(&final_path).await;
-    }
-    if let Err(err) = tokio::fs::rename(&part_path, &final_path).await {
-        let _ = tokio::fs::remove_file(&part_path).await;
-        return Err(format!("保存安装包失败：{err}"));
-    }
-    on_progress(downloaded, total.or(Some(downloaded)));
-    Ok(final_path)
+    tokio::fs::rename(part, &path).await?;
+    Ok(path)
 }
 
-fn open_downloaded_installer(path: &Path) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open").arg(path).spawn().is_ok()
+pub async fn download(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    version: &str,
+    route: &str,
+) -> anyhow::Result<UpdateDownloadResult> {
+    let _guard = DownloadGuard::try_acquire().context("Update already in progress")?;
+    CANCEL.store(false, Ordering::Release);
+    let target = OFFER
+        .lock()
+        .unwrap()
+        .clone()
+        .filter(|t| t.version == version)
+        .context("Check for updates again")?;
+    release::verify(&target.raw, &state.info.version)?;
+    target.remember(Path::new(&state.info.data_dir))?;
+    let dir = cache(state);
+    std::fs::create_dir_all(&dir)?;
+    ensure!(dir.symlink_metadata()?.is_dir(), "Invalid cache");
+    let tmp = tempfile::NamedTempFile::new_in(&dir)?;
+    std::io::Write::write_all(&mut tmp.as_file(), target.raw.as_bytes())?;
+    tmp.persist(dir.join("download.json"))?;
+    let client = download_client()?;
+    let mut last = None;
+    for &line in routes(route).iter().cycle().take(3) {
+        let Some(url) = route_url(line, &target.asset.download_url) else {
+            break;
+        };
+        let progress = |done, stage: &str| {
+            let _ = app.emit(
+                EVENT_UPDATE_DOWNLOAD_PROGRESS,
+                UpdateDownloadProgress {
+                    file_name: target.asset.name.clone(),
+                    downloaded_bytes: done,
+                    total_bytes: Some(target.asset.size),
+                    stage: stage.into(),
+                    route: line.into(),
+                },
+            );
+        };
+        let res = tokio::select! {
+            _=cancelled()=>anyhow::bail!("cancelled"),
+            r=download_to_dir(&client,&url,&dir,&target,progress)=>r
+        };
+        match res {
+            Ok(path) => {
+                progress(target.asset.size, "preparing");
+                let t = target.clone();
+                tauri::async_runtime::spawn_blocking(move || install::preflight(&path, &t))
+                    .await??;
+                ensure!(!CANCEL.load(Ordering::Acquire), "cancelled");
+                let ticket = uuid::Uuid::new_v4().to_string();
+                *READY.lock().unwrap() = Some((ticket.clone(), target));
+                return Ok(UpdateDownloadResult { ticket });
+            }
+            Err(err) => last = Some(err),
+        }
     }
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new(path).spawn().is_ok()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        let _ = path;
-        false
-    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!(text("更新源不可用", "Update source unavailable"))))
 }
+pub use install::{app_ready, apply, before_start, complete_drain, helper_mode, waiting_for_ui};
 
 async fn fetch_static_feed(
     client: &reqwest::Client,
@@ -1096,13 +1208,28 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let mut last_done = 0u64;
-        let path = download_to_dir(
-            &client,
-            &url,
-            dir.path(),
-            "OmniRec-0.2.0-macOS-arm64.dmg",
-            |done, _total| last_done = done,
+        use base64::Engine;
+        use sha2::Digest;
+        let target = Target {
+            version: "0.2.0".into(),
+            asset: ReleaseAsset {
+                name: "OmniRec-0.2.0-macOS-arm64.dmg".into(),
+                size: payload.len() as u64,
+                download_url: url.clone(),
+            },
+            hash: base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(&payload)),
+            raw: String::new(),
+            issued: 0,
+            notes: String::new(),
+        };
+        std::fs::write(
+            dir.path().join(format!("{}.part", target.asset.name)),
+            b"old",
         )
+        .unwrap();
+        let path = download_to_dir(&client, &url, dir.path(), &target, |done, _| {
+            last_done = done
+        })
         .await
         .unwrap();
         task.abort();

@@ -1,28 +1,59 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import {
-  AlertTriangle,
-  ArrowRight,
-  CheckCircle2,
-  Download,
-  ArrowUpRight,
-  Loader2,
-  RefreshCw,
-} from "lucide-react";
+import { AlertTriangle, ArrowRight, CheckCircle2, Download, ArrowUpRight, Loader2, RefreshCw } from "lucide-react";
 import { Dialog, DialogContent } from "../../components/arc/dialog/dialog";
-import { Button, StatusBadge, cx } from "../../components/ui/Controls";
+import { Button, Segmented, StatusBadge, Switch, cx } from "../../components/ui/Controls";
 import {
-  activeTasks,
-  appDownloadUpdate,
-  describeError,
-  isTauri,
-  onUpdateDownloadProgress,
-  type ReleaseEntry,
-  type UpdateCheckResult,
-  type UpdateDownloadProgress,
-  type UpdateDownloadResult,
+  activeTasks, appCancelUpdate, appDownloadUpdate, appInstallUpdate, appUpdateReady, describeError,
+  isTauri, onUpdateDownloadProgress, openUrl,
+  type ActiveTask, type ReleaseEntry, type UpdateCheckResult, type UpdateDownloadProgress, type UpdateRoute,
 } from "../../lib/ipc";
 import { useNotify } from "../../lib/notify";
+import { version } from "../../../package.json";
+import { checkUpdates, deferUpdate, preference, showUpdates, useUpdates } from "./updateStore";
+
+export function UpdateCenter({ isMac, dirty, onTasks }: {
+  isMac: boolean; dirty: () => boolean; onTasks: () => void;
+}) {
+  const { open, result, checking } = useUpdates();
+  const { t } = useTranslation();
+  const notify = useNotify();
+  const tr = useRef(t);
+  tr.current = t;
+  useEffect(() => {
+    if (!isTauri()) return;
+    let live = true;
+    const ready = window.setTimeout(() => {
+      void appUpdateReady().then((status) => {
+        if (!live) return;
+        if (status === "installed") {
+          preference("resume", "");
+          notify.success(tr.current("settings.upgradeInstalled", { version }));
+        } else if (status) {
+          notify.warning(tr.current(status === "restored" ? "settings.upgradeRestored" : "settings.upgradeUnconfirmed"));
+        }
+      }).catch(notify.error);
+    }, 250);
+    const run = async () => {
+      const res = await checkUpdates(Boolean(preference("resume")));
+      if (live && res?.hasUpdate) {
+        notify.info(tr.current("settings.aboutUpdateAvailable", { version: res.latestVersion, current: version }));
+      }
+    };
+    const delay = window.setTimeout(() => void run().catch(() => undefined), 9000);
+    const timer = window.setInterval(() => void checkUpdates(false).catch(() => undefined), 3600000);
+    return () => {
+      live = false;
+      window.clearTimeout(ready);
+      window.clearTimeout(delay);
+      window.clearInterval(timer);
+    };
+  }, [notify]);
+  return <UpgradeDialog open={open} onOpenChange={showUpdates} currentVersion={result?.currentVersion ?? version}
+    isMac={isMac} updateResult={result} checking={checking} dirty={dirty} onTasks={onTasks}
+    onRecheck={async () => { await checkUpdates(true); }}
+    onOpenExternal={async (url) => { try { await openUrl(url); } catch (err) { notify.error(err); } }} />;
+}
 
 const CHANGELOG_SITE_URL = "https://joftal.github.io/OmniRec/";
 const GITHUB_RELEASES_URL = "https://github.com/Joftal/OmniRec/releases";
@@ -53,6 +84,8 @@ function sourceLabel(source: string): string {
 }
 
 export interface UpgradeDialogProps {
+  dirty: () => boolean;
+  onTasks: () => void;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   currentVersion: string;
@@ -64,7 +97,7 @@ export interface UpgradeDialogProps {
 }
 
 export default function UpgradeDialog({
-  open,
+  dirty, onTasks, open,
   onOpenChange,
   currentVersion,
   isMac,
@@ -76,236 +109,204 @@ export default function UpgradeDialog({
   const { t } = useTranslation();
   const notify = useNotify();
 
-  const [taskCount, setTaskCount] = useState<number | null>(null);
+  const { automatic, route } = useUpdates();
+  const [tasks, setTasks] = useState<ActiveTask[] | null>(null);
   const [downloading, setDownloading] = useState(false);
   const [progress, setProgress] = useState<UpdateDownloadProgress | null>(null);
-  const [downloadDone, setDownloadDone] = useState<UpdateDownloadResult | null>(null);
-  const [downloadError, setDownloadError] = useState<string | null>(null);
-
-  const latestVersion = updateResult?.latestVersion || null;
+  const [ticket, setTicket] = useState("");
+  const [installing, setInstalling] = useState(false);
+  const [remind, setRemind] = useState(false);
+  const [error, setError] = useState("");
+  const [paused, setPaused] = useState(false);
+  const cancel = useRef<UpdateRoute | "pause" | null>(null);
+  const active = useRef(false);
+  const restored = useRef(false);
+  const latest = updateResult?.latestVersion || "";
   const offline = !updateResult || updateResult.source === "offline";
-  const hasUpdate = !offline && updateResult.hasUpdate && Boolean(latestVersion);
-  const installerAsset = updateResult?.installerAsset ?? null;
-  const changelogUrl = updateResult?.changelogUrl || CHANGELOG_SITE_URL;
-  const releaseUrl = updateResult?.downloadUrl || GITHUB_RELEASES_URL;
+  const available = !offline && updateResult.hasUpdate && !!latest;
+  const asset = available ? updateResult.installerAsset : null;
+  const ready = !!ticket && !!asset;
+  const idle = tasks?.length === 0;
+  const percent = progress?.totalBytes ? Math.min(100, Math.floor(progress.downloadedBytes * 100 / progress.totalBytes)) : 0;
 
   useEffect(() => {
-    if (!open || !hasUpdate || checking) {
-      setDownloadError(null);
-      setDownloadDone(null);
-      setTaskCount(null);
-      return;
-    }
     if (!isTauri()) return;
-    let active = true;
-    void activeTasks()
-      .then((list) => {
-        if (active) setTaskCount(list.length);
-      })
-      .catch(() => {
-        if (active) setTaskCount(null);
-      });
-    let unlisten: (() => void) | null = null;
-    void onUpdateDownloadProgress((ev) => {
-      if (active) setProgress(ev);
-    })
-      .then((fn) => {
-        if (active) unlisten = fn;
-        else fn();
-      })
-      .catch((err) => {
-        if (active) notify.warning(err);
-      });
-    return () => {
-      active = false;
-      unlisten?.();
-    };
-  }, [open, hasUpdate, checking, notify]);
-
-  const handleDownloadInstaller = useCallback(async () => {
-    if (!installerAsset || downloading || !isTauri()) return;
-    setDownloading(true);
-    setDownloadError(null);
-    setDownloadDone(null);
-    setProgress({
-      fileName: installerAsset.name,
-      downloadedBytes: 0,
-      totalBytes: installerAsset.size > 0 ? installerAsset.size : null,
-      stage: "downloading",
+    let live = true;
+    const subscription = onUpdateDownloadProgress((event) => {
+      if (live && active.current) setProgress(event);
     });
+    return () => { live = false; void subscription.then((stop) => stop()).catch(() => undefined); };
+  }, []);
+
+  useEffect(() => {
+    setTicket(""); setTasks(null); setProgress(null); setError(""); setRemind(false);
+    setPaused(!!latest && preference("resume") === "pause:" + latest);
+  }, [latest]);
+
+  useEffect(() => {
+    if (!ready || installing || (!open && !remind)) return;
+    let live = true;
+    let timer = 0;
+    const refresh = async () => {
+      const list = await activeTasks().catch(() => null);
+      if (!live) return;
+      setTasks(list);
+      if (remind && list?.length === 0) {
+        setRemind(false);
+        notify.info(t("settings.upgradeReady"));
+        onOpenChange(true);
+      }
+      timer = window.setTimeout(() => void refresh(), 1200);
+    };
+    void refresh();
+    return () => { live = false; window.clearTimeout(timer); };
+  }, [ready, installing, open, remind, notify, t, onOpenChange]);
+
+  useEffect(() => {
+    const status = installing ? t("settings.upgradeInstalling") : downloading ? t("settings.upgradeDownloadingShort") + " " + percent + "%"
+      : remind ? t("settings.upgradeAwait") : ready ? t("settings.upgradeReady") : paused ? t("settings.upgradePaused") : "";
+    useUpdates.setState({ status, busy: downloading || installing });
+  }, [downloading, installing, paused, percent, ready, remind, t]);
+
+  const download = useCallback(async (initial: UpdateRoute) => {
+    if (!asset || active.current || !isTauri()) return;
+    active.current = true;
+    setDownloading(true); setError(""); setPaused(false); setTicket(""); setTasks(null);
+    preference("resume", latest);
+    let line = initial;
     try {
-      const res = await appDownloadUpdate(installerAsset.downloadUrl);
-      setDownloadDone(res);
+      for (;;) {
+        cancel.current = null;
+        try {
+          const response = await appDownloadUpdate(latest, line);
+          if (!cancel.current) {
+            setTicket(response.ticket);
+            if (!useUpdates.getState().open) notify.success(t("settings.upgradeReady"));
+            return;
+          }
+        } catch (err) {
+          if (!cancel.current) throw err;
+        }
+        if (cancel.current === "pause") {
+          setPaused(true);
+          preference("resume", "pause:" + latest);
+          return;
+        }
+        line = cancel.current;
+      }
     } catch (err) {
-      const message = describeError(err);
-      setDownloadError(message);
-      notify.error(message);
+      preference("resume", "pause:" + latest);
+      setError(describeError(err));
+      if (!useUpdates.getState().open) notify.error(err);
     } finally {
+      active.current = false;
       setDownloading(false);
     }
-  }, [downloading, installerAsset, notify]);
+  }, [latest, asset, notify, t]);
 
-  const percent = useMemo(() => {
-    if (!progress) return 0;
-    if (progress.stage === "done" || progress.stage === "opening") return 100;
-    if (progress.totalBytes && progress.totalBytes > 0) {
-      return Math.min(100, Math.round((progress.downloadedBytes / progress.totalBytes) * 100));
+  useEffect(() => {
+    if (!restored.current && asset && preference("resume") === latest) {
+      restored.current = true;
+      void download(route);
     }
-    return 0;
-  }, [progress]);
+  }, [asset, latest, download, route]);
 
-  const showReleaseLink = hasUpdate && !installerAsset;
-  const recheckLabel = t(offline ? "settings.aboutRetryCheck" : "settings.aboutCheckUpdate");
+  function changeRoute(next: UpdateRoute) {
+    if (route === next) return;
+    preference("route", next);
+    useUpdates.setState({ route: next });
+    if (downloading) {
+      cancel.current = next;
+      void appCancelUpdate().catch(notify.error);
+    } else if (!asset) void onRecheck().catch(notify.error);
+  }
+
+  async function install() {
+    if (!ticket || !idle || installing) return;
+    if (dirty()) { setError(t("settings.upgradeDirty")); return; }
+    setInstalling(true); setError("");
+    try { await appInstallUpdate(ticket); }
+    catch (err) { setInstalling(false); setTasks(null); setError(describeError(err)); }
+  }
 
   return (
-    <Dialog
-      open={open}
-      onOpenChange={(next) => {
-        if (!next && downloading) return;
-        onOpenChange(next);
-      }}
-    >
-      <DialogContent
-        size={hasUpdate ? "md" : "sm"}
-        title={t(hasUpdate ? "settings.upgradeDialogTitle" : "settings.aboutChangelogLink")}
-        aria-describedby={undefined}
-      >
+    <Dialog open={open} onOpenChange={(next) => { if (!installing) onOpenChange(next); }}>
+      <DialogContent size={ready ? "sm" : "md"}
+        title={t(ready ? "settings.upgradeReady" : available ? "settings.upgradeDialogTitle" : "settings.aboutChangelogLink")}
+        aria-describedby={undefined}>
         <div className="space-y-4">
           <div className="flex flex-wrap items-center gap-2 rounded-panel bg-canvas px-3 py-2">
-            <span className="wrap-anywhere font-mono text-heading font-semibold">v{currentVersion}</span>
-            {hasUpdate && (
-              <>
-                <ArrowRight size={15} className="text-muted" aria-hidden />
-                <span className="wrap-anywhere font-mono text-heading font-semibold text-accent-text">
-                  v{latestVersion}
-                </span>
-              </>
-            )}
-            <span
-              className="ml-auto text-caption text-muted"
-              title={offline ? undefined : sourceLabel(updateResult.source)}
-            >
-              {t(hasUpdate ? "settings.upgradeBadgeAvailable" : "settings.aboutCurrentVersion")}
+            <span className="font-mono text-heading font-semibold">v{currentVersion}</span>
+            {available && <><ArrowRight size={15} className="text-muted" aria-hidden />
+              <span className="font-mono text-heading font-semibold text-accent-text">v{latest}</span></>}
+            <span className="ml-auto text-caption text-muted" title={updateResult ? sourceLabel(updateResult.source) : ""}>
+              {asset ? (isMac ? "macOS · arm64" : "Windows · x64") : t(available ? "settings.upgradeBadgeAvailable" : "settings.aboutCurrentVersion")}
             </span>
-            <Button
-              size="sm"
-              variant="ghost"
-              title={recheckLabel}
-              aria-label={recheckLabel}
-              disabled={downloading || checking}
-              onClick={() => void onRecheck()}
-            >
+            {!ready && <Button variant="ghost" size="sm" aria-label={t("settings.aboutCheckUpdate")} disabled={downloading || checking}
+              onClick={() => { setError(""); void onRecheck().catch(notify.error); }}>
               <RefreshCw size={14} className={cx(checking && "animate-spin")} aria-hidden />
-            </Button>
+            </Button>}
           </div>
-
-          {/* Active recording / post-processing guard banner */}
-          {hasUpdate && !checking && taskCount !== 0 ? (
-            <div className="flex items-start gap-2.5 rounded-card border border-warn/35 bg-warn/10 px-3 py-2.5 text-caption text-warn">
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden />
-              <div className="min-w-0 flex-1 leading-relaxed">
-                {taskCount === null
-                  ? t("settings.upgradeWaitForTasks")
-                  : t("settings.upgradeActiveTasksWarning", { count: taskCount })}
-              </div>
+          {ready ? (
+            <div className="space-y-3">
+              <p className="flex items-center gap-2 text-body font-medium text-ok"><CheckCircle2 size={16} />{t("settings.upgradeVerified")}</p>
+              {!idle && <div className="space-y-2 rounded-card border border-warn/35 bg-warn/10 p-3 text-caption text-warn">
+                <p className="flex items-start gap-2"><AlertTriangle size={16} className="shrink-0" />
+                  {tasks ? t("settings.upgradeActiveTasksWarning", { count: tasks.length }) : t("settings.upgradeUnknown")}</p>
+                <ul className="max-h-32 space-y-1 overflow-auto">{tasks?.map((task) =>
+                  <li key={task.id} className="truncate">{task.title} · {task.detail || task.kind}</li>)}</ul>
+                <Button size="sm" variant="ghost" onClick={() => { onOpenChange(false); onTasks(); }}>{t("settings.upgradeTasks")}</Button>
+              </div>}
+              <p className="text-caption leading-relaxed text-muted">{t("settings.upgradeRestartDesc")} {t("settings.upgradeDataPreserved")}</p>
             </div>
-          ) : null}
-
-          {checking ? (
-            <p className="flex items-center gap-2 text-body text-muted" role="status">
-              <Loader2 size={14} className="animate-spin" aria-hidden />
-              {t("settings.aboutCheckingUpdate")}
-            </p>
-          ) : offline ? (
-            <p className="text-body text-muted">{t("settings.aboutChangelogOffline")}</p>
-          ) : (
-            <ReleaseNotes result={updateResult} onOpenExternal={onOpenExternal} />
-          )}
-
-          {hasUpdate && (
-            <p className="text-caption leading-relaxed text-muted">
-              {t(isMac ? "settings.upgradeDialogDescMac" : "settings.upgradeDialogDescWin")}
-              {" "}{t("settings.upgradeDataPreserved")}
-            </p>
-          )}
-
-          {/* In-app download progress / completion */}
-          {downloading && progress ? (
-            <div className="space-y-2 rounded-card border border-line bg-surface p-3">
-              <div className="flex items-center justify-between gap-2 text-caption">
-                <span className="truncate font-medium text-ink">
-                  {progress.stage === "opening"
-                    ? t("settings.upgradeOpeningInstaller")
-                    : t("settings.upgradeDownloading", { file: progress.fileName })}
-                </span>
-                <span className="shrink-0 font-mono font-semibold text-ink">
-                  {progress.totalBytes
-                    ? `${percent}% · ${formatBytes(progress.downloadedBytes)} / ${formatBytes(progress.totalBytes)}`
-                    : formatBytes(progress.downloadedBytes)}
-                </span>
+          ) : <>
+            {checking ? <p role="status" className="flex items-center gap-2 text-body text-muted"><Loader2 className="animate-spin" size={15}/>{t("settings.aboutCheckingUpdate")}</p>
+              : offline ? <p className="text-body text-muted">{t("settings.aboutChangelogOffline")}</p>
+              : <ReleaseNotes result={updateResult} onOpenExternal={onOpenExternal} />}
+            {available && <p className="text-caption leading-relaxed text-muted">
+              {asset ? t("settings.upgradeWaitForTasks") : t(isMac ? "settings.upgradeDialogDescMac" : "settings.upgradeDialogDescWin")} {t("settings.upgradeDataPreserved")}
+            </p>}
+            <div className="space-y-2 rounded-panel border border-line p-3">
+              <div className="flex items-center justify-between gap-2 text-caption text-muted">
+                <span>{t("settings.upgradeRoute")}</span>
+                <Segmented<UpdateRoute> ariaLabel={t("settings.upgradeRoute")} value={route} onChange={changeRoute}
+                  items={[{ key: "github", label: "GitHub" }, { key: "auto", label: t("settings.upgradeAuto") }, { key: "proxy", label: "GH-Proxy" }].map((item) => ({...item, key: item.key as UpdateRoute, disabled: checking}))}/>
               </div>
-              <div className="h-1.5 overflow-hidden rounded-full bg-raised">
-                <div
-                  className="h-full rounded-full bg-accent transition-all duration-150"
-                  style={{ width: `${Math.max(4, percent)}%` }}
-                />
-              </div>
+              <p className="text-meta leading-relaxed text-muted">{t("settings.upgradeThirdParty")}</p>
+              {downloading ? <div className="space-y-2" role="status">
+                <div className="flex justify-between gap-2 text-caption">
+                  <span>{t(progress?.stage === "preparing" ? "settings.upgradePreparing" : progress?.stage === "verifying" ? "settings.upgradeVerifying" : "settings.upgradeDownloadingShort")} · {progress?.route === "proxy" ? "GH-Proxy" : "GitHub"}</span>
+                  <span className="font-mono">{percent}% · {formatBytes(progress?.downloadedBytes ?? 0)} / {formatBytes(asset?.size ?? 0)}</span>
+                </div>
+                <div className="h-1.5 overflow-hidden rounded-full bg-raised"><div className="h-full rounded-full bg-accent transition-all" style={{ width: percent + "%" }}/></div>
+              </div> : <div className="flex items-center justify-between border-t border-line pt-2 text-caption">
+                {t("settings.upgradeDaily")}
+                <Switch label={t("settings.upgradeDaily")} checked={automatic} onChange={(next) => {
+                  preference("automatic", next ? "on" : "off"); useUpdates.setState({ automatic: next });
+                }}/>
+              </div>}
             </div>
-          ) : null}
-
-          {downloadError ? (
-            <div className="rounded-card border border-rec/35 bg-rec/10 px-3 py-2 text-caption text-rec">
-              {downloadError}
-            </div>
-          ) : null}
-
-          {downloadDone ? (
-            <div className="space-y-1.5 rounded-card border border-ok/30 bg-ok/10 px-3 py-2.5 text-caption text-ok">
-              <div className="flex items-center gap-2 font-semibold">
-                <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden />
-                <span>
-                  {downloadDone.opened
-                    ? t(isMac ? "settings.upgradeReadyMac" : "settings.upgradeReadyWin")
-                    : t("settings.upgradeOpenManually")}
-                </span>
-              </div>
-              <div className="break-all font-mono text-micro opacity-85">
-                {downloadDone.filePath}
-              </div>
-            </div>
-          ) : null}
-
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
-            <button type="button" className={LINK} onClick={() => void onOpenExternal(changelogUrl)}>
-              {t("settings.aboutFullChangelog")}
-              <ArrowUpRight size={14} aria-hidden />
-            </button>
-            {showReleaseLink ? (
-              <Button variant="primary" disabled={checking} onClick={() => void onOpenExternal(releaseUrl)}>
-                {t("settings.aboutDownloadUpdate")}
-                <ArrowUpRight size={14} aria-hidden />
-              </Button>
-            ) : (
-              <button type="button" className={LINK} onClick={() => void onOpenExternal(GITHUB_RELEASES_URL)}>
-                {t("settings.aboutAllInstallers")}
-                <ArrowUpRight size={14} aria-hidden />
-              </button>
-            )}
-            {hasUpdate && installerAsset && (
-              <Button
-                variant="primary"
-                disabled={checking}
-                loading={downloading}
-                loadingLabel={t("settings.upgradeDownloadingShort")}
-                title={installerAsset.name}
-                onClick={() => void handleDownloadInstaller()}
-              >
-                <Download size={14} aria-hidden />
-                {installerAsset.size > 0
-                  ? t("settings.upgradeDownloadAssetSize", { size: formatBytes(installerAsset.size) })
-                  : t("settings.upgradeDownloadAsset")}
-              </Button>
-            )}
+          </>}
+          {error && <p role="alert" className="wrap-anywhere rounded-card bg-rec/10 px-3 py-2 text-caption text-rec">{error}</p>}
+          <div className="flex flex-wrap items-center justify-end gap-2 border-t border-line pt-3">
+            {ready ? <>
+              <Button variant="ghost" disabled={installing} onClick={() => {setRemind(false); onOpenChange(false);}}>{t("settings.upgradeLaterInstall")}</Button>
+              {idle || installing ? <Button variant="primary" loading={installing} loadingLabel={t("settings.upgradeInstalling")} onClick={() => void install()}>{t("settings.upgradeInstall")}</Button>
+                : <Button variant="primary" onClick={() => {setRemind(!remind); onOpenChange(false);}}>{t(remind ? "settings.upgradeCancelRemind" : "settings.upgradeRemind")}</Button>}
+            </> : downloading ? <>
+              <Button variant="ghost" onClick={() => { cancel.current = "pause"; void appCancelUpdate().catch(notify.error); }}>{t("settings.upgradePause")}</Button>
+              <Button variant="primary" onClick={() => onOpenChange(false)}>{t("settings.upgradeBackground")}</Button>
+            </> : <>
+              {available ? <>
+                <Button variant="ghost" disabled={checking} onClick={() => deferUpdate(latest, true)}>{t("settings.upgradeSkip")}</Button>
+                <Button variant="ghost" disabled={checking} onClick={() => deferUpdate(latest, false)}>{t("settings.upgradeLater")}</Button>
+              </> : <button type="button" className={LINK} onClick={() => void onOpenExternal(updateResult?.changelogUrl || CHANGELOG_SITE_URL)}>{t("settings.aboutFullChangelog")}<ArrowUpRight size={13}/></button>}
+              {asset ? <Button variant="primary" disabled={checking} onClick={() => void download(route)}>
+                <Download size={14} aria-hidden />{paused || error ? t("settings.upgradeResume") : t("settings.upgradeDownloadAssetSize", {size:formatBytes(asset.size)})}
+              </Button> : <Button variant={available ? "primary" : "ghost"} onClick={() => void onOpenExternal(updateResult?.downloadUrl || GITHUB_RELEASES_URL)}>
+                {t(available ? "settings.aboutDownloadUpdate" : "settings.aboutAllInstallers")}<ArrowUpRight size={14}/>
+              </Button>}
+            </>}
           </div>
         </div>
       </DialogContent>

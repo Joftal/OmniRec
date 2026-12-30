@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Dialog, DialogContent } from "../../components/arc/dialog/dialog";
 import {
@@ -13,10 +13,9 @@ import brandLogo from "../../../assets/icons/common/png/app-icon/omnirec-icon-51
 import { version as packageVersion } from "../../../package.json";
 import BrandWordmark from "../../components/BrandWordmark";
 import { Button, StatusBadge, cx } from "../../components/ui/Controls";
-import UpgradeDialog from "./UpgradeDialog";
+import { checkUpdates, showUpdates, useUpdates } from "./updateStore";
 import { DropdownMenu } from "../../components/arc/dropdown-menu/dropdown-menu";
 import {
-  appCheckUpdate,
   appOpenDataDir,
   describeError,
   isTauri,
@@ -30,10 +29,6 @@ import { useNotify } from "../../lib/notify";
 
 const GITHUB_REPO_URL = "https://github.com/Joftal/OmniRec";
 const GITHUB_ISSUES_URL = "https://github.com/Joftal/OmniRec/issues";
-
-// 会话级缓存：切换设置子页时不重复发起远端请求，点击「检查更新」仍强制刷新。
-let cachedUpdateResult: UpdateCheckResult | null = null;
-let pendingCheck: Promise<UpdateCheckResult> | null = null;
 
 interface AboutSectionProps {
   info: AppInfo | null;
@@ -72,62 +67,13 @@ function extractShortFfmpegVersion(raw?: string | null): string | null {
 
 export function AboutSection({ info, ffmpeg, highlighted }: AboutSectionProps) {
   const { t } = useTranslation();
-  const tRef = useRef(t);
-  tRef.current = t;
   const notify = useNotify();
-
-  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(cachedUpdateResult);
-  const [checking, setChecking] = useState(() => isTauri() && (!cachedUpdateResult || !!pendingCheck));
+  const { result: updateResult, checking, status } = useUpdates();
   const [creditsOpen, setCreditsOpen] = useState(false);
-  const [upgradeOpen, setUpgradeOpen] = useState(false);
   const version = info?.version || updateResult?.currentVersion || packageVersion;
   const platformLabel = formatPlatformLabel(info?.platform, t("settings.aboutPlatformDesktop"));
   const archLabel = info?.arch === "aarch64" ? "arm64" : info?.arch;
   const systemLabel = archLabel ? `${platformLabel} ${archLabel}` : platformLabel;
-
-  const runCheckUpdate = useCallback(
-    async (manual: boolean) => {
-      if (!isTauri()) return;
-      setChecking(true);
-      try {
-        pendingCheck ??= appCheckUpdate().finally(() => { pendingCheck = null; });
-        const res = await pendingCheck;
-        cachedUpdateResult = res;
-        setUpdateResult(res);
-        if (manual) {
-          const tr = tRef.current;
-          if (res.source === "offline") {
-            notify.warning(tr("settings.aboutUpdateOffline"));
-          } else if (!res.latestVersion) {
-            notify.warning(tr("settings.aboutNoRelease"));
-          } else if (res.hasUpdate) {
-            notify.info(
-              tr("settings.aboutUpdateAvailable", {
-                version: res.latestVersion,
-                current: res.currentVersion,
-              }),
-            );
-          } else {
-            notify.success(tr("settings.aboutUpToDate"));
-          }
-        }
-      } catch (err) {
-        cachedUpdateResult = null;
-        setUpdateResult(null);
-        if (manual) {
-          notify.error(describeError(err));
-        }
-      } finally {
-        setChecking(false);
-      }
-    },
-    [notify],
-  );
-
-  useEffect(() => {
-    if (cachedUpdateResult && !pendingCheck) return;
-    void runCheckUpdate(false);
-  }, [runCheckUpdate]);
 
   const openExternal = useCallback(
     async (url: string) => {
@@ -321,8 +267,9 @@ export function AboutSection({ info, ffmpeg, highlighted }: AboutSectionProps) {
           version={version}
           result={updateResult}
           checking={checking}
-          onCheck={() => void runCheckUpdate(true)}
-          onDetails={() => setUpgradeOpen(true)}
+          statusLabel={status}
+          onCheck={() => { showUpdates(true); if (updateResult) void checkUpdates(true).catch(notify.error); }}
+          onDetails={() => showUpdates(true)}
         />
         <div className={ROW}>
           <span className={LABEL}>{t("settings.aboutRuntime")}</span>
@@ -397,16 +344,6 @@ export function AboutSection({ info, ffmpeg, highlighted }: AboutSectionProps) {
           </div>
         </DialogContent>
       </Dialog>
-      <UpgradeDialog
-        open={upgradeOpen}
-        onOpenChange={setUpgradeOpen}
-        currentVersion={version}
-        isMac={info?.platform ? platformLabel === "macOS" : /Mac/i.test(navigator.platform || navigator.userAgent)}
-        updateResult={updateResult}
-        checking={checking}
-        onRecheck={() => runCheckUpdate(true)}
-        onOpenExternal={openExternal}
-      />
     </div>
   );
 }
@@ -420,17 +357,19 @@ interface VersionRowProps {
   version: string;
   result: UpdateCheckResult | null;
   checking: boolean;
+  statusLabel?: string;
   onCheck: () => void;
   onDetails: () => void;
 }
 
-export function AboutVersionRow({ version, result, checking, onCheck, onDetails }: VersionRowProps) {
+export function AboutVersionRow({ version, result, checking, statusLabel, onCheck, onDetails }: VersionRowProps) {
   const { t } = useTranslation();
-  const offline = !result || result.source === "offline";
-  const available = !checking && !offline && result.hasUpdate && result.latestVersion;
+  const offline = result?.source === "offline";
+  const available = !checking && !offline && result?.hasUpdate && result.latestVersion;
 
   function getStatus() {
     if (checking) return { text: t("settings.aboutCheckingUpdate"), color: "text-muted" };
+    if (!result) return { text: "", color: "text-muted" };
     if (offline) return { text: t("settings.aboutOffline"), color: "text-warn" };
     if (available) return { text: t("settings.aboutNewVersion", { version: available }), color: "text-accent-text" };
     if (result?.latestVersion) return { text: t("settings.aboutUpToDate"), color: "text-ok" };
@@ -444,7 +383,7 @@ export function AboutVersionRow({ version, result, checking, onCheck, onDetails 
       <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 wrap-anywhere">
         <strong className="font-mono text-heading tracking-tight text-ink">v{version}</strong>
         <span role="status" className={cx("text-caption font-medium", status.color)}>
-          {status.text}
+          {statusLabel || status.text}
         </span>
       </div>
       <div className={ACTIONS}>

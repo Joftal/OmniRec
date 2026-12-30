@@ -13,6 +13,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "=2.7.6", features = [] }
 
 [dependencies]
+ring = "=0.17.14"
 cookie_store = { version = "=0.22.1", default-features = false, features = ["serde_json"] }
 image = { version = "=0.25.10", default-features = false, features = ["gif", "png", "webp"] }
 gif = "=0.14.2"

@@ -26,6 +26,22 @@ pub struct Secret {
 }
 
 impl Secret {
+    pub(crate) fn matches(path: &Path, challenge: &str) -> bool {
+        if !path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() == 32)
+        {
+            return false;
+        }
+        let Ok(bytes) = read_key(path) else {
+            return false;
+        };
+        let Ok(cipher) = Aes256Gcm::new_from_slice(&bytes) else {
+            return false;
+        };
+        Self { cipher }.open(challenge).as_deref() == Some("OmniRec upgrade")
+    }
+
     /// 读密钥文件；不存在就生成一个（0600）。文件被截断/换行时另存为唯一 .bak 再重建。
     pub fn load_or_create(path: &Path) -> Result<Self, AppError> {
         let key = match read_key(path) {

@@ -99,7 +99,10 @@ for (const lng of ["zh-CN", "en-US"]) {
     const installerAsset = { name: "OmniRec.dmg", size: 1572864 };
     const ready = dialog({ ...update, installerAsset });
     assert.ok(ready.includes(t("upgradeDownloadAssetSize", { size: "1.5 MB" })));
-    assert.ok(ready.includes(t("upgradeDialogDescMac")) && ready.includes(t("upgradeWaitForTasks")));
+    assert.ok(ready.includes(t("upgradeWaitForTasks")) && ready.includes(t("upgradeThirdParty")));
+    assert.ok(ready.includes(t("upgradeSkip")) && ready.includes(t("upgradeLater")));
+    assert.ok(ready.includes("macOS · arm64") && ready.includes("GH-Proxy"));
+    assert.ok(!ready.includes(t("upgradeInstall")) && !ready.includes(t("upgradeDialogDescMac")));
     const fallback = dialog(update, "windows");
     assert.ok(fallback.includes(t("aboutDownloadUpdate")) && fallback.includes(t("upgradeDialogDescWin")));
     assert.ok(!fallback.includes(t("upgradeDownloadAsset")));

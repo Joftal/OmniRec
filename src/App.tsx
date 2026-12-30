@@ -75,6 +75,7 @@ import {
 } from "./features/settings/preferenceSync.ts";
 import { createSettingsConfirmationTracker } from "./features/settings/settingsConfirmation.ts";
 import { createAutoPlayPreferenceController } from "./features/settings/autoPlayPreference.ts";
+import { UpdateCenter } from "./features/settings/UpgradeDialog";
 import { useNotify } from "./lib/notify";
 import { applyTheme, resolveTheme, watchSystemTheme, type ThemeMode } from "./lib/theme";
 import { isLatestRequestSeq, nextRequestSeq } from "./lib/requestSequence";
@@ -1173,6 +1174,7 @@ export default function App() {
         onQuitNow={quitClose}
       />
 
+      <UpdateCenter isMac={isMac} dirty={() => settingsDirtyRef.current} onTasks={() => void requestTab("tasks")} />
       <ToastStack position="top-center" label={t("toast.region")} />
 
       {/* 未保存离开时已默认保存；底部 Undo toast 给一次撤销机会，超时或关闭即保留保存结果。 */}

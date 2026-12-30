@@ -3,8 +3,8 @@
 /**
  * 应用内下载官方安装包的实时进度事件（事件名 `app://update-download-progress`）。
  */
-export type UpdateDownloadProgress = { fileName: string, downloadedBytes: number, totalBytes: number | null,
+export type UpdateDownloadProgress = { fileName: string, downloadedBytes: number, totalBytes: number | null, route: string,
 /**
- * downloading | opening | done | failed
+ * downloading | verifying | preparing
  */
 stage: string, };

@@ -2233,7 +2233,8 @@ pub struct UpdateDownloadProgress {
     pub downloaded_bytes: u64,
     #[ts(type = "number | null")]
     pub total_bytes: Option<u64>,
-    /// downloading | opening | done | failed
+    pub route: String,
+    /// downloading | verifying | preparing
     pub stage: String,
 }
 
@@ -2242,8 +2243,7 @@ pub struct UpdateDownloadProgress {
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../../src/lib/bindings/")]
 pub struct UpdateDownloadResult {
-    pub file_path: String,
-    pub opened: bool,
+    pub ticket: String,
 }
 
 /// macOS 应用内「卸载与数据清理助手」预检快照。

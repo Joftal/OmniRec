@@ -50,23 +50,41 @@ pub fn app_open_data_dir(state: State<'_, AppState>) -> Result<(), AppError> {
     open_directory(&dir, "数据目录", "data directory")
 }
 
-/// 多源检查新版本并拉取近期更新日志（jsDelivr CDN -> GitHub Pages -> GitHub API）。
 #[tauri::command]
-pub async fn app_check_update(state: State<'_, AppState>) -> Result<UpdateCheckResult, AppError> {
-    Ok(crate::updater::check_for_updates(&state.info.version).await)
+pub async fn app_check_update(
+    state: State<'_, AppState>,
+    route: String,
+) -> Result<UpdateCheckResult, AppError> {
+    Ok(crate::updater::check_for_updates(&state, &route).await)
 }
 
-/// 在应用内下载官方安装包（仅限官方 GitHub Releases 校验过的直链），下载完成后自动打开。
 #[tauri::command]
 pub async fn app_download_update(
     app: AppHandle,
     state: State<'_, AppState>,
-    asset_url: String,
+    version: String,
+    route: String,
 ) -> Result<UpdateDownloadResult, AppError> {
-    let cache_dir = PathBuf::from(&state.info.cache_dir);
-    crate::updater::download_and_open_installer(&app, &asset_url, &cache_dir, &state.info.version)
+    crate::updater::download(&app, &state, &version, &route)
         .await
-        .map_err(AppError::User)
+        .map_err(|e| AppError::User(e.to_string()))
+}
+
+#[tauri::command]
+pub fn app_cancel_update() {
+    crate::updater::cancel();
+}
+
+#[tauri::command]
+pub async fn app_install_update(app: AppHandle, ticket: String) -> Result<(), AppError> {
+    crate::updater::apply(&app, &ticket)
+        .await
+        .map_err(|e| AppError::User(e.to_string()))
+}
+
+#[tauri::command]
+pub async fn app_update_ready(state: State<'_, AppState>) -> Result<String, AppError> {
+    crate::updater::app_ready(&state).map_err(|e| AppError::User(e.to_string()))
 }
 
 /// macOS 卸载与数据清理预检（只读扫描缓存、日志、配置档案字节数与当前活跃任务）。
