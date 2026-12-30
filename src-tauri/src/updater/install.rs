@@ -20,6 +20,8 @@ use tauri::Manager;
 
 #[cfg(target_os = "macos")]
 mod mac;
+mod probe;
+use probe::Probe;
 #[cfg(windows)]
 mod windows;
 static COMMIT: Mutex<Option<(ChildStdin, String)>> = Mutex::new(None);
@@ -59,12 +61,15 @@ fn space(path: &Path, size: u64) -> Result<()> {
 }
 
 pub(super) fn preflight(path: &Path, target: &Target) -> Result<()> {
+    let probe = Probe::new(60, Some(&super::CANCEL));
+    probe.check()?;
     target.validate_file(path)?;
+    probe.check()?;
     let exe = std::env::current_exe()?;
     let parent = exe.parent().context("Unknown installation")?;
     space(parent, target.asset.size * 5 + 128 * 1024 * 1024)?;
     #[cfg(target_os = "macos")]
-    mac::check(path, &target.version)?;
+    mac::check(path, &target.version, &probe)?;
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -75,14 +80,13 @@ pub(super) fn preflight(path: &Path, target: &Target) -> Result<()> {
                 "Update requires an installed copy"
             ))
         );
-        let result = Command::new(path)
-            .arg("--self-test")
-            .creation_flags(0x08000000)
-            .output()?;
+        let result = probe.run(
+            Command::new(path)
+                .arg("--self-test")
+                .creation_flags(0x08000000),
+        )?;
         ensure!(
-            result.status.success()
-                && String::from_utf8_lossy(&result.stdout)
-                    .starts_with(&format!("self-test ok: v{} ", target.version)),
+            result.starts_with(&format!("self-test ok: v{} ", target.version)),
             "Invalid installer"
         );
     }
@@ -387,11 +391,37 @@ pub fn before_start(data: &Path) -> Result<()> {
 pub fn waiting_for_ui() -> bool {
     WAITING.load(Ordering::Acquire)
 }
-pub fn release_monitor() {
+fn release_monitor() {
     WAITING.store(false, Ordering::Release);
 }
 
-pub fn app_ready(state: &AppState) -> Result<String> {
+// Serialize duplicate WebView notifications, including a reload during recovery.
+// An error is terminal for this process: a retry must never confirm a consumed
+// recovery sender after resume_work failed.
+pub async fn app_ready(app: &tauri::AppHandle, state: &AppState) -> Result<String> {
+    static CONFIRM: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = CONFIRM.lock().await;
+    let starting = waiting_for_ui();
+    if starting {
+        ensure!(!crate::lifecycle::force_quit(), "Startup aborted");
+        let data = Path::new(&state.info.data_dir);
+        verify_profile(data, &state.db.upgrade_challenge()?)?;
+        check_existing(data, true)?;
+        if let Err(error) = state.finish_upgrade(app).await {
+            tracing::error!(%error, "Failed to resume after upgrade");
+            crate::lifecycle::quit_now(app);
+            anyhow::bail!("Startup recovery failed");
+        }
+        ensure!(!crate::lifecycle::force_quit(), "Startup aborted");
+    }
+    let status = acknowledge(state)?;
+    if starting {
+        release_monitor();
+    }
+    Ok(status)
+}
+
+fn acknowledge(state: &AppState) -> Result<String> {
     let data = Path::new(&state.info.data_dir);
     let Some(mut j) = journal(data)? else {
         ensure!(!waiting_for_ui(), "Missing transaction");
@@ -492,6 +522,18 @@ mod tests {
         assert!(!d.join("secret.bin").exists());
         fs::write(d.join("secret.bin"), [17; 32]).unwrap();
         assert!(check_existing(d, true).is_err());
+    }
+
+    #[test]
+    fn upgrade_rejects_unreadable_account_metadata_even_with_a_valid_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&dir.path().join("omnirec.db")).unwrap();
+        db.exec_batch_for_test(
+            "INSERT INTO credential(platform, cookie, updated_at) VALUES('fixture', 'synthetic', 'invalid-date')",
+        ).unwrap();
+        db.reseal_credentials().unwrap();
+        check_existing(dir.path(), true).unwrap();
+        assert!(crate::credential::try_load_from_db(&db).is_err());
     }
 
     #[test]

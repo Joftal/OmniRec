@@ -40,13 +40,14 @@ fn advance_generation(platform: &str) {
 
 /// 启动时把库里的凭据灌进内存，之后 HTTP 层直接按 URL 取用。
 pub fn load_from_db(db: &crate::db::Db) {
-    let rows = match db.credentials() {
-        Ok(rows) => rows,
-        Err(err) => {
-            tracing::warn!(error = %err, "读取账号凭据失败");
-            return;
-        }
-    };
+    if let Err(err) = try_load_from_db(db) {
+        tracing::warn!(error = %err, "读取账号凭据失败");
+    }
+}
+
+/// Upgrade confirmation needs the actual outcome, including row conversion errors.
+pub(crate) fn try_load_from_db(db: &crate::db::Db) -> Result<(), crate::error::AppError> {
+    let rows = db.credentials()?;
     let mut guard = store().write().expect("凭据表被污染");
     let mut statuses = status_store().write().expect("凭据状态表被污染");
     guard.clear();
@@ -56,6 +57,7 @@ pub fn load_from_db(db: &crate::db::Db) {
         guard.insert(row.platform, row.cookie);
     }
     tracing::info!(count = guard.len(), "已加载账号凭据");
+    Ok(())
 }
 
 pub fn set(platform: &str, cookie: &str) {

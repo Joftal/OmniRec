@@ -372,7 +372,8 @@ export function AboutVersionRow({ version, result, checking, statusLabel, onChec
     if (!result) return { text: "", color: "text-muted" };
     if (offline) return { text: t("settings.aboutOffline"), color: "text-warn" };
     if (available) return { text: t("settings.aboutNewVersion", { version: available }), color: "text-accent-text" };
-    if (result?.latestVersion) return { text: t("settings.aboutUpToDate"), color: "text-ok" };
+    if (result.error) return { text: t("settings.upgradeCheckIncomplete"), color: "text-warn" };
+    if (result.latestVersion) return { text: t("settings.aboutUpToDate"), color: "text-ok" };
     return { text: t("settings.upgradeBadgeNoRelease"), color: "text-muted" };
   }
   const status = getStatus();

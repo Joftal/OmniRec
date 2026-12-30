@@ -97,16 +97,9 @@ pub async fn app_update_ready(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<String, AppError> {
-    let result = crate::updater::app_ready(&state).map_err(crate::updater::user_error)?;
-    if result == "installed" {
-        if let Err(error) = state.finish_upgrade(&app).await {
-            tracing::error!(%error,"Failed to resume after upgrade");
-            crate::lifecycle::quit_now(&app);
-            return Err(error);
-        }
-        crate::updater::release_monitor();
-    }
-    Ok(result)
+    crate::updater::app_ready(&app, &state)
+        .await
+        .map_err(crate::updater::user_error)
 }
 
 /// macOS 卸载与数据清理预检（只读扫描缓存、日志、配置档案字节数与当前活跃任务）。

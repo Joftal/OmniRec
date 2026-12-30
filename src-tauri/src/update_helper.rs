@@ -141,17 +141,31 @@ impl Plan {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()?;
+        let mut received = None;
         for _ in 0..900 {
             if child
                 .try_wait()
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Unknown child state"))?
                 .is_some()
             {
+                let _ = fs::remove_file(&ready);
                 return Ok(false);
             }
             if fs::read_to_string(&ready).is_ok_and(|s| s == self.new) {
-                // Never roll back a running app if writing the final receipt fails.
-                let _ = self.stage("installed");
+                // A child can still exit immediately after notifying us. Keep both
+                // installations until it has stayed alive for a short grace period.
+                if received
+                    .get_or_insert_with(std::time::Instant::now)
+                    .elapsed()
+                    < Duration::from_secs(1)
+                {
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                // A failed durable commit must leave both programs available.
+                self.stage("installed").map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, "Could not confirm startup")
+                })?;
                 let _ = fs::remove_file(ready);
                 return Ok(true);
             }
@@ -169,5 +183,44 @@ impl Plan {
             &self.data,
             &self.data.join(format!("upgrade-{}", self.nonce)),
         )
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn early_receipt_followed_by_startup_failure_does_not_confirm_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("startup");
+        fs::write(
+            &exe,
+            r#"#!/bin/sh
+printf "%s" "$OMNIREC_UPGRADE_VERSION" > "$OMNIREC_UPGRADE_DATA/ready-$OMNIREC_UPGRADE_NONCE"
+sleep 0.5
+exit 1
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        let plan = Plan {
+            pid: std::process::id(),
+            nonce: uuid::Uuid::new_v4().to_string(),
+            data: dir.path().into(),
+            old: "1.0.0".into(),
+            new: "1.1.0".into(),
+            challenge: String::new(),
+            package: dir.path().into(),
+            manifest: String::new(),
+            executable: exe.clone(),
+        };
+        assert!(!plan.start(&exe).unwrap());
+        assert!(!dir.path().join(format!("ready-{}", plan.nonce)).exists());
+        let j: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.path().join("update-state.json")).unwrap())
+                .unwrap();
+        assert_ne!(j["stage"], "installed");
     }
 }
