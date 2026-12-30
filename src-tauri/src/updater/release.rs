@@ -136,9 +136,13 @@ impl Target {
     }
     pub fn validate_file(&self, path: &Path) -> Result<()> {
         ensure!(
-            path.symlink_metadata()?.len() == self.asset.size
+            path.symlink_metadata()?.is_file()
+                && path.metadata()?.len() == self.asset.size
                 && crate::fsutil::file_sha256(path)? == self.hash,
-            "Invalid package checksum"
+            Notice(text(
+                "安装包校验失败，请重新下载或切换线路。",
+                "Package verification failed. Download again or switch sources."
+            ))
         );
         Ok(())
     }

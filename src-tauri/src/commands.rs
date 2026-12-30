@@ -67,7 +67,7 @@ pub async fn app_download_update(
 ) -> Result<UpdateDownloadResult, AppError> {
     crate::updater::download(&app, &state, &version, &route)
         .await
-        .map_err(|e| AppError::User(e.to_string()))
+        .map_err(crate::updater::user_error)
 }
 
 #[tauri::command]
@@ -79,12 +79,12 @@ pub fn app_cancel_update() {
 pub async fn app_install_update(app: AppHandle, ticket: String) -> Result<(), AppError> {
     crate::updater::apply(&app, &ticket)
         .await
-        .map_err(|e| AppError::User(e.to_string()))
+        .map_err(crate::updater::user_error)
 }
 
 #[tauri::command]
 pub async fn app_update_ready(state: State<'_, AppState>) -> Result<String, AppError> {
-    crate::updater::app_ready(&state).map_err(|e| AppError::User(e.to_string()))
+    crate::updater::app_ready(&state).map_err(crate::updater::user_error)
 }
 
 /// macOS 卸载与数据清理预检（只读扫描缓存、日志、配置档案字节数与当前活跃任务）。

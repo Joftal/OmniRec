@@ -22,6 +22,15 @@ fn verify(dir: &Path, plan: &Plan) -> io::Result<()> {
 
 const FILES: [&str; 3] = ["omnirec.exe", "uninstall.exe", install::MARKER];
 
+// Remove only this transaction's known copies after a confirmed start or
+// complete rollback. Never recursively remove an installation directory.
+fn discard_backup(backup: &Path) {
+    for name in FILES {
+        let _ = fs::remove_file(backup.join(name));
+    }
+    let _ = fs::remove_dir(backup);
+}
+
 fn register(dir: &Path, version: &str) -> io::Result<()> {
     let exe = dir.join("omnirec.exe");
     let kb = (exe.metadata()?.len() / 1024).min(u64::from(u32::MAX)) as u32;
@@ -70,10 +79,7 @@ pub fn run() -> io::Result<()> {
         plan.start(&plan.executable)
     })();
     if matches!(install, Ok(true)) {
-        for name in FILES {
-            let _ = fs::remove_file(backup.join(name));
-        }
-        let _ = fs::remove_dir(backup);
+        discard_backup(&backup);
     } else if !matches!(&install,Err(e) if e.kind()==io::ErrorKind::TimedOut)
         && !win_os::is_app_running().map_err(io::Error::other)?
         && plan.compatible()
@@ -83,6 +89,7 @@ pub fn run() -> io::Result<()> {
         }
         register(&dir, &plan.old)?;
         plan.stage("restored")?;
+        discard_backup(&backup);
         drop(guard);
         Command::new(&plan.executable).spawn()?;
     } else {

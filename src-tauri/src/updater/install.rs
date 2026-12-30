@@ -1,4 +1,4 @@
-use super::{release, Target};
+use super::{release, Notice, Target};
 use crate::{
     i18n::text,
     state::AppState,
@@ -48,8 +48,10 @@ pub fn helper_mode() -> bool {
 fn space(path: &Path, size: u64) -> Result<()> {
     ensure!(
         crate::disk::free_bytes(path).is_some_and(|bytes| bytes > size),
-        "{}",
-        text("更新所需空间不足", "Insufficient disk space")
+        Notice(text(
+            "更新所需空间不足，请释放磁盘空间后重试。",
+            "Not enough space to update. Free up disk space and retry."
+        ))
     );
     Ok(())
 }
@@ -66,8 +68,10 @@ pub(super) fn preflight(path: &Path, target: &Target) -> Result<()> {
         use std::os::windows::process::CommandExt;
         ensure!(
             parent.join(".omnirec-install").is_file(),
-            "{}",
-            text("请使用安装版更新", "Update requires an installed copy")
+            Notice(text(
+                "请使用安装版更新",
+                "Update requires an installed copy"
+            ))
         );
         let result = Command::new(path)
             .arg("--self-test")
@@ -90,11 +94,10 @@ fn verify_profile(data: &Path, challenge: &str) -> Result<()> {
         meta.is_file()
             && meta.len() > 0
             && crate::secret::Secret::matches(&data.join("secret.bin"), challenge),
-        "{}",
-        text(
+        Notice(text(
             "数据库或配套密钥异常，升级已停止",
             "Database or paired key could not be verified"
-        )
+        ))
     );
     let conn =
         rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -153,11 +156,10 @@ fn prepare(
     reader.read_line(&mut reply)?;
     ensure!(
         reply.trim() == format!("ready {}", plan.nonce),
-        "{}",
-        text(
+        Notice(text(
             "无法准备升级，请检查安装目录和权限，或使用手动安装",
             "Unable to stage the update. Check install permissions or install manually."
-        )
+        ))
     );
     Ok((input, plan.nonce))
 }
@@ -171,7 +173,7 @@ pub async fn apply(app: &tauri::AppHandle, ticket: &str) -> Result<()> {
     );
     ensure!(
         crate::lifecycle::active_tasks(&state).is_empty() && crate::post::active_count() == 0,
-        "{busy}"
+        Notice(busy)
     );
     let target = super::READY
         .lock()
@@ -196,7 +198,7 @@ pub async fn apply(app: &tauri::AppHandle, ticket: &str) -> Result<()> {
             *COMMIT.lock().unwrap() = Some(handoff);
             true
         }),
-        "{busy}"
+        Notice(busy)
     );
     super::READY.lock().unwrap().take();
     crate::lifecycle::cancel_auto_quit();

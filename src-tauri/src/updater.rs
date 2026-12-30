@@ -334,6 +334,34 @@ static OFFER: Mutex<Option<Target>> = Mutex::new(None);
 static READY: Mutex<Option<(String, Target)>> = Mutex::new(None);
 static CANCEL: AtomicBool = AtomicBool::new(false);
 
+// Only these messages may cross IPC. System errors from temporary files,
+// installation tools and HTTP clients can contain absolute paths or URLs.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct Notice(&'static str);
+
+pub(crate) fn user_error(err: anyhow::Error) -> crate::error::AppError {
+    let message = if let Some(Notice(msg)) = err.downcast_ref::<Notice>() {
+        *msg
+    } else if err.is::<reqwest::Error>() {
+        text(
+            "下载连接中断，请重试或切换线路。",
+            "The connection failed. Retry or switch download sources.",
+        )
+    } else if err.is::<std::io::Error>() {
+        text(
+            "无法读写更新文件，请检查可用空间和目录权限。",
+            "Cannot access update files. Check free space and folder permissions.",
+        )
+    } else {
+        text(
+            "无法完成更新，请重新检查版本或前往 GitHub 手动安装。",
+            "Could not complete the update. Check again or install manually from GitHub.",
+        )
+    };
+    crate::error::AppError::User(message.into())
+}
+
 fn routes(route: &str) -> &'static [&'static str] {
     match route {
         "auto" => &["github", "proxy"],
@@ -525,7 +553,10 @@ async fn download_to_dir(
     };
     ensure!(
         crate::disk::free_bytes(dir).is_some_and(|f| f > size - offset + 64 * 1024 * 1024),
-        "Insufficient space"
+        Notice(text(
+            "下载空间不足，请释放磁盘空间后重试。",
+            "Not enough space to download. Free up disk space and retry."
+        ))
     );
     let mut req = client
         .get(url)
@@ -595,7 +626,10 @@ pub async fn download(
         .clone()
         .filter(|t| t.version == version)
         .context("Check for updates again")?;
-    release::verify(&target.raw, &state.info.version)?;
+    release::verify(&target.raw, &state.info.version).context(Notice(text(
+        "更新信息已失效，请重新检查更新。",
+        "Update information is no longer valid. Check for updates again.",
+    )))?;
     target.remember(Path::new(&state.info.data_dir))?;
     let dir = cache(state);
     std::fs::create_dir_all(&dir)?;
@@ -968,6 +1002,15 @@ fn offline_result(current_version: &str, error: String) -> UpdateCheckResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_errors_only_show_safe_messages() {
+        let raw = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "/private/test-path");
+        let err = anyhow::Error::new(raw).context(Notice("Try again"));
+        assert_eq!(user_error(err).to_string(), "Try again");
+        let other = anyhow::anyhow!("failure at /private/test-path");
+        assert!(!user_error(other).to_string().contains("test-path"));
+    }
 
     #[test]
     fn semver_ordering_handles_stable_and_prerelease() {

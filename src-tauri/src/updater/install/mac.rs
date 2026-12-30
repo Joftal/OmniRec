@@ -134,7 +134,10 @@ fn mount(path: &Path, version: &str, copy: Option<&Path>) -> Result<()> {
 
 pub(super) fn check(path: &Path, version: &str) -> Result<()> {
     let app = current()?;
-    tempfile::tempdir_in(app.parent().context("Missing parent")?)?;
+    tempfile::tempdir_in(app.parent().context("Missing parent")?).context(Notice(text(
+        "安装目录不可写，请将 OmniRec 移到可写的应用程序目录后重试。",
+        "The installation folder is read-only. Move OmniRec to a writable Applications folder and retry."
+    )))?;
     mount(path, version, None)
 }
 
