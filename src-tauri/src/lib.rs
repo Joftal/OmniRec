@@ -48,6 +48,7 @@ mod stream;
 mod task_center;
 mod thumbs;
 mod tray;
+mod uninstall_mac;
 mod updater;
 mod view;
 mod window_state;
@@ -347,6 +348,9 @@ pub fn run() {
             commands::ui_language_set,
             commands::app_open_data_dir,
             commands::app_check_update,
+            commands::app_download_update,
+            commands::app_uninstall_preview,
+            commands::app_uninstall_execute,
             commands::ffmpeg_status,
             #[cfg(debug_assertions)]
             commands::demo_stream,

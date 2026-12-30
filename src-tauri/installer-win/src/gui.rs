@@ -1,4 +1,4 @@
-//! Frameless Liquid Glass WebView2 GUI powered by `tao` + `wry`.
+//! Frameless Neo-Swiss Porcelain Studio WebView2 GUI powered by `tao` + `wry`.
 
 use std::env;
 use std::path::PathBuf;
@@ -23,7 +23,6 @@ use crate::{perform_install, perform_uninstall};
 const UI_HTML_TEMPLATE: &str = include_str!("ui.html");
 const BRAND_LOGO_PNG: &[u8] =
     include_bytes!("../../../assets/icons/windows/app-icon/png/omnirec-win-512.png");
-const BANNER_JPEG: &[u8] = include_bytes!("../assets/banner-1600.jpg");
 
 /// Primary monitor work area (taskbar excluded), in physical pixels.
 fn primary_work_area() -> Option<(i32, i32, i32, i32)> {
@@ -64,6 +63,7 @@ struct BootState {
     dark: bool,
     install_dir: String,
     existing_install: bool,
+    existing_version: Option<String>,
     ffmpeg_found: bool,
 }
 
@@ -114,13 +114,11 @@ enum AppEvent {
 
 fn build_html(boot: &BootState) -> String {
     let logo_uri = format!("data:image/png;base64,{}", BASE64.encode(BRAND_LOGO_PNG));
-    let banner_uri = format!("data:image/jpeg;base64,{}", BASE64.encode(BANNER_JPEG));
     let boot_json = serde_json::to_string(boot)
         .unwrap_or_else(|_| "{}".to_string())
         .replace("</", "<\\/");
     UI_HTML_TEMPLATE
         .replace("__LOGO_DATA_URI__", &logo_uri)
-        .replace("__BANNER_DATA_URI__", &banner_uri)
         .replace("__BOOT_JSON__", &boot_json)
 }
 
@@ -141,6 +139,7 @@ pub fn run(mode: GuiMode, version: String) -> Result<(), String> {
         GuiMode::Uninstall => crate::resolve_uninstall_dir(None)?,
     };
     let existing = install::has_existing_install(&initial_dir);
+    let existing_version = existing.then(win_os::read_installed_version).flatten();
 
     let boot = BootState {
         mode: match mode {
@@ -156,6 +155,7 @@ pub fn run(mode: GuiMode, version: String) -> Result<(), String> {
         dark,
         install_dir: initial_dir.display().to_string(),
         existing_install: existing,
+        existing_version,
         ffmpeg_found: install::detect_ffmpeg().is_some(),
     };
     let html = build_html(&boot);
@@ -168,7 +168,7 @@ pub fn run(mode: GuiMode, version: String) -> Result<(), String> {
             GuiMode::Install => "OmniRec Setup",
             GuiMode::Uninstall => "OmniRec Uninstall",
         })
-        .with_inner_size(LogicalSize::new(500.0, 660.0))
+        .with_inner_size(LogicalSize::new(484.0, 496.0))
         .with_decorations(false)
         .with_resizable(false)
         .with_undecorated_shadow(true)
@@ -190,7 +190,7 @@ pub fn run(mode: GuiMode, version: String) -> Result<(), String> {
         ));
         let max_w = (work_w as f64 / scale - 32.0).max(400.0);
         let max_h = (work_h as f64 / scale - 24.0).max(440.0);
-        let logical = LogicalSize::new(500.0_f64.min(max_w), 660.0_f64.min(max_h));
+        let logical = LogicalSize::new(484.0_f64.min(max_w), 496.0_f64.min(max_h));
         window.set_inner_size(logical);
         let physical = logical.to_physical::<i32>(scale);
         let x = work_x + (work_w - physical.width) / 2;

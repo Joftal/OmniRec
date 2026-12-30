@@ -203,7 +203,7 @@ pub fn load(db: &Db) -> Option<WindowState> {
 
 /// 将窗口状态写入 `app_setting`。
 pub fn save(db: &Db, state: &WindowState) -> bool {
-    if !state.is_valid() {
+    if crate::uninstall_mac::is_purged() || !state.is_valid() {
         return false;
     }
     let result = serde_json::to_string(state)

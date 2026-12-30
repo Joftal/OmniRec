@@ -1,15 +1,23 @@
-//! 版本更新检测与多源更新日志拉取（方案 B：jsDelivr CDN -> GitHub Pages -> GitHub API）。
+//! 版本更新检测、多源更新日志拉取与官方安装包应用内下载（jsDelivr CDN -> GitHub Pages -> GitHub API）。
 //!
 //! 走后端 `reqwest` 发起请求，自动继承系统代理、避开 WebView CORS 限制并统一控制超时。
 
-use semver::Version;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-use omnirec_ipc::{ChangelogNote, ReleaseEntry, UpdateCheckResult};
+use omnirec_ipc::{
+    ChangelogNote, ReleaseAsset, ReleaseEntry, UpdateCheckResult, UpdateDownloadProgress,
+    UpdateDownloadResult,
+};
+use semver::Version;
 use serde::Deserialize;
+use tauri::Emitter;
+use tokio::io::AsyncWriteExt;
 
 pub const RELEASES_URL: &str = "https://github.com/Joftal/OmniRec/releases";
 pub const CHANGELOG_SITE_URL: &str = "https://joftal.github.io/OmniRec/";
+pub const EVENT_UPDATE_DOWNLOAD_PROGRESS: &str = "app://update-download-progress";
 
 const JSDELIVR_CHANGELOG_URL: &str =
     "https://cdn.jsdelivr.net/gh/Joftal/OmniRec@gh-pages/changelog.json";
@@ -18,8 +26,31 @@ const GITHUB_API_RELEASES_URL: &str =
     "https://api.github.com/repos/Joftal/OmniRec/releases?per_page=100";
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
+const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const DOWNLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const MAX_API_PAGES: usize = 5;
 const MAX_FEED_BYTES: usize = 2 * 1024 * 1024;
+const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(120);
+
+static DOWNLOAD_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct DownloadGuard;
+
+impl DownloadGuard {
+    fn try_acquire() -> Option<Self> {
+        DOWNLOAD_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for DownloadGuard {
+    fn drop(&mut self) {
+        DOWNLOAD_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
 
 /// 仅允许指向本项目官方 GitHub Releases 页面的 https 链接；
 /// 防止第三方 CDN/镜像被篡改时把用户导流到恶意下载页。
@@ -57,6 +88,136 @@ pub(crate) fn sanitize_release_url(raw: &str) -> String {
     }
 }
 
+/// 严格校验官方安装包直链：必须为 `https://github.com/Joftal/OmniRec/releases/download/<tag>/<file>`，
+/// 且文件名必须是安全的 `.dmg` 或 `.exe` 安装包。
+pub(crate) fn sanitize_asset_download_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !parsed
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
+    {
+        return None;
+    }
+    let segments: Vec<&str> = parsed.path_segments()?.collect();
+    if segments.len() != 6 {
+        return None;
+    }
+    if !segments[0].eq_ignore_ascii_case("Joftal")
+        || !segments[1].eq_ignore_ascii_case("OmniRec")
+        || !segments[2].eq_ignore_ascii_case("releases")
+        || !segments[3].eq_ignore_ascii_case("download")
+    {
+        return None;
+    }
+    let tag = segments[4];
+    let file = segments[5];
+    if tag.is_empty()
+        || tag == "."
+        || tag == ".."
+        || tag.to_ascii_lowercase().contains("%2e")
+        || !is_safe_installer_filename(file)
+    {
+        return None;
+    }
+    Some(parsed.into())
+}
+
+fn is_safe_installer_filename(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > 160
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.to_ascii_lowercase().contains("%2e")
+        || name.to_ascii_lowercase().contains("%2f")
+        || name.to_ascii_lowercase().contains("%5c")
+    {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".dmg") || lower.ends_with(".exe")
+}
+
+/// 从已校验的发布附件中选择最匹配指定系统与架构的官方安装包。
+pub(crate) fn select_installer_asset_for(
+    assets: &[ReleaseAsset],
+    os: &str,
+    arch: &str,
+) -> Option<ReleaseAsset> {
+    let valid: Vec<ReleaseAsset> = assets
+        .iter()
+        .filter_map(|asset| {
+            let url = sanitize_asset_download_url(&asset.download_url)?;
+            let name = asset.name.trim();
+            if !is_safe_installer_filename(name) {
+                return None;
+            }
+            Some(ReleaseAsset {
+                name: name.to_string(),
+                size: asset.size,
+                download_url: url,
+            })
+        })
+        .collect();
+
+    let pick = |pred: &dyn Fn(&str) -> bool| -> Option<ReleaseAsset> {
+        valid
+            .iter()
+            .find(|a| pred(&a.name.to_ascii_lowercase()))
+            .cloned()
+    };
+
+    match os {
+        "macos" => match arch {
+            "aarch64" => {
+                pick(&|n| n.ends_with(".dmg") && (n.contains("arm64") || n.contains("aarch64")))
+                    .or_else(|| pick(&|n| n.ends_with(".dmg") && n.contains("universal")))
+                    .or_else(|| {
+                        pick(&|n| {
+                            n.ends_with(".dmg")
+                                && !n.contains("x64")
+                                && !n.contains("x86_64")
+                                && !n.contains("intel")
+                        })
+                    })
+            }
+            "x86_64" => pick(&|n| {
+                n.ends_with(".dmg")
+                    && (n.contains("x64") || n.contains("x86_64") || n.contains("intel"))
+            })
+            .or_else(|| pick(&|n| n.ends_with(".dmg") && n.contains("universal")))
+            .or_else(|| {
+                pick(&|n| n.ends_with(".dmg") && !n.contains("arm64") && !n.contains("aarch64"))
+            }),
+            _ => pick(&|n| n.ends_with(".dmg") && n.contains("universal")),
+        },
+        "windows" => match arch {
+            "x86_64" => pick(&|n| {
+                n.ends_with(".exe")
+                    && n.contains("setup")
+                    && (n.contains("x64") || n.contains("x86_64"))
+            })
+            .or_else(|| {
+                pick(&|n| n.ends_with(".exe") && n.contains("setup") && !n.contains("arm64"))
+            }),
+            "aarch64" => {
+                pick(&|n| n.ends_with(".exe") && n.contains("setup") && n.contains("arm64"))
+            }
+            _ => pick(&|n| n.ends_with(".exe") && n.contains("setup")),
+        },
+        _ => None,
+    }
+}
+
 async fn read_body_limited(
     mut resp: reqwest::Response,
     max_bytes: usize,
@@ -88,6 +249,14 @@ struct StaticChangelogFeed {
 }
 
 #[derive(Debug, Deserialize)]
+struct GitHubApiAsset {
+    name: String,
+    #[serde(default)]
+    size: u64,
+    browser_download_url: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct GitHubApiRelease {
     tag_name: String,
     html_url: String,
@@ -99,6 +268,8 @@ struct GitHubApiRelease {
     published_at: Option<String>,
     #[serde(default)]
     body: Option<String>,
+    #[serde(default)]
+    assets: Vec<GitHubApiAsset>,
 }
 
 /// 按多源回退策略检查最新版本并拉取结构化更新日志。
@@ -151,6 +322,211 @@ pub async fn check_for_updates(current_version: &str) -> UpdateCheckResult {
         current_version,
         "无法连接更新源，请检查网络或前往 GitHub Releases 查看".to_string(),
     )
+}
+
+/// 选择安装包保存目录：优先系统「下载」目录（存在且可写），否则回落到应用缓存的 `updates/`。
+fn resolve_download_dir(cache_dir: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    let downloads = std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Downloads"));
+    #[cfg(target_os = "windows")]
+    let downloads = std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Downloads"));
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let downloads = std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Downloads"));
+
+    if let Some(dir) = downloads.filter(|d| d.is_dir()) {
+        return dir;
+    }
+    cache_dir.join("updates")
+}
+
+/// 下载官方安装包并自动打开（macOS 挂载 DMG，Windows 启动安装程序）。
+pub async fn download_and_open_installer(
+    app: &tauri::AppHandle,
+    asset_url: &str,
+    cache_dir: &Path,
+    current_version: &str,
+) -> Result<UpdateDownloadResult, String> {
+    let _guard =
+        DownloadGuard::try_acquire().ok_or_else(|| "已有安装包正在下载，请稍候完成".to_string())?;
+    let safe_url = sanitize_asset_download_url(asset_url)
+        .ok_or_else(|| "下载地址不受信任，仅允许从官方 GitHub Releases 下载安装包".to_string())?;
+    let file_name = url::Url::parse(&safe_url)
+        .ok()
+        .and_then(|u| {
+            u.path_segments()
+                .and_then(|mut s| s.next_back())
+                .map(str::to_string)
+        })
+        .filter(|n| is_safe_installer_filename(n))
+        .ok_or_else(|| "安装包文件名无效".to_string())?;
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
+        .timeout(DOWNLOAD_TOTAL_TIMEOUT)
+        .user_agent(format!("OmniRec/{current_version}"))
+        .build()
+        .map_err(|e| format!("初始化下载客户端失败：{e}"))?;
+
+    let dest_dir = resolve_download_dir(cache_dir);
+    let emit_app = app.clone();
+    let emit_name = file_name.clone();
+    let file_path =
+        match download_to_dir(&client, &safe_url, &dest_dir, &file_name, |done, total| {
+            let _ = emit_app.emit(
+                EVENT_UPDATE_DOWNLOAD_PROGRESS,
+                UpdateDownloadProgress {
+                    file_name: emit_name.clone(),
+                    downloaded_bytes: done,
+                    total_bytes: total,
+                    stage: "downloading".into(),
+                },
+            );
+        })
+        .await
+        {
+            Ok(path) => path,
+            Err(err) => {
+                let _ = app.emit(
+                    EVENT_UPDATE_DOWNLOAD_PROGRESS,
+                    UpdateDownloadProgress {
+                        file_name,
+                        downloaded_bytes: 0,
+                        total_bytes: None,
+                        stage: "failed".into(),
+                    },
+                );
+                return Err(err);
+            }
+        };
+
+    let final_size = std::fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
+    let _ = app.emit(
+        EVENT_UPDATE_DOWNLOAD_PROGRESS,
+        UpdateDownloadProgress {
+            file_name: file_name.clone(),
+            downloaded_bytes: final_size,
+            total_bytes: Some(final_size),
+            stage: "opening".into(),
+        },
+    );
+
+    let opened = open_downloaded_installer(&file_path);
+    let _ = app.emit(
+        EVENT_UPDATE_DOWNLOAD_PROGRESS,
+        UpdateDownloadProgress {
+            file_name,
+            downloaded_bytes: final_size,
+            total_bytes: Some(final_size),
+            stage: "done".into(),
+        },
+    );
+
+    Ok(UpdateDownloadResult {
+        file_path: file_path.display().to_string(),
+        opened,
+    })
+}
+
+async fn download_to_dir(
+    client: &reqwest::Client,
+    url: &str,
+    dest_dir: &Path,
+    file_name: &str,
+    mut on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<PathBuf, String> {
+    if !is_safe_installer_filename(file_name) {
+        return Err("安装包文件名无效".into());
+    }
+    tokio::fs::create_dir_all(dest_dir)
+        .await
+        .map_err(|e| format!("无法准备下载目录 {}：{e}", dest_dir.display()))?;
+
+    let mut resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("下载安装包失败：{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("下载安装包失败：HTTP {}", resp.status()));
+    }
+    let total = resp.content_length();
+    if let Some(len) = total {
+        if len > MAX_INSTALLER_BYTES {
+            return Err("安装包体积超出安全上限".into());
+        }
+    }
+
+    let final_path = dest_dir.join(file_name);
+    let part_path = dest_dir.join(format!("{file_name}.{}.part", std::process::id()));
+    let mut file = tokio::fs::File::create(&part_path)
+        .await
+        .map_err(|e| format!("无法创建下载临时文件：{e}"))?;
+
+    let mut downloaded: u64 = 0;
+    let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
+    on_progress(0, total);
+
+    let write_res: Result<(), String> = async {
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("读取安装包数据流失败：{e}"))?
+        {
+            downloaded = downloaded.saturating_add(chunk.len() as u64);
+            if downloaded > MAX_INSTALLER_BYTES {
+                return Err("安装包体积超出安全上限".into());
+            }
+            file.write_all(&chunk)
+                .await
+                .map_err(|e| format!("写入安装包失败：{e}"))?;
+            if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                last_emit = Instant::now();
+                on_progress(downloaded, total);
+            }
+        }
+        file.flush()
+            .await
+            .map_err(|e| format!("刷新安装包文件失败：{e}"))?;
+        Ok(())
+    }
+    .await;
+
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err(err);
+    }
+
+    if downloaded == 0 {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err("下载的安装包内容为空".into());
+    }
+
+    if final_path.exists() {
+        let _ = tokio::fs::remove_file(&final_path).await;
+    }
+    if let Err(err) = tokio::fs::rename(&part_path, &final_path).await {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err(format!("保存安装包失败：{err}"));
+    }
+    on_progress(downloaded, total.or(Some(downloaded)));
+    Ok(final_path)
+}
+
+fn open_downloaded_installer(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(path).spawn().is_ok()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new(path).spawn().is_ok()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 async fn fetch_static_feed(
@@ -223,12 +599,22 @@ pub fn parse_github_api_releases(raw: &str) -> Result<Vec<ReleaseEntry>, String>
             .unwrap_or("")
             .to_string();
         let notes = parse_release_notes(item.body.as_deref().unwrap_or(""));
+        let assets = item
+            .assets
+            .into_iter()
+            .map(|a| ReleaseAsset {
+                name: a.name,
+                size: a.size,
+                download_url: a.browser_download_url,
+            })
+            .collect();
         out.push(ReleaseEntry {
             version,
             published_at,
             url: item.html_url,
             prerelease: item.prerelease,
             notes,
+            assets,
         });
     }
     Ok(out)
@@ -368,6 +754,24 @@ fn classify_note(text: &str, fallback_kind: &'static str) -> (&'static str, Stri
     (fallback_kind, text.to_string())
 }
 
+fn sanitize_assets(assets: Vec<ReleaseAsset>) -> Vec<ReleaseAsset> {
+    assets
+        .into_iter()
+        .filter_map(|asset| {
+            let url = sanitize_asset_download_url(&asset.download_url)?;
+            let name = asset.name.trim().to_string();
+            if !is_safe_installer_filename(&name) {
+                return None;
+            }
+            Some(ReleaseAsset {
+                name,
+                size: asset.size,
+                download_url: url,
+            })
+        })
+        .collect()
+}
+
 pub fn build_result(
     current_version: &str,
     source: &str,
@@ -386,21 +790,28 @@ pub fn build_result(
         })
         .max_by(|(va, _), (vb, _)| va.cmp_precedence(vb));
 
-    let (latest_version, has_update, download_url) = match (current, best) {
+    let (latest_version, has_update, download_url, installer_asset) = match (current, best) {
         (Some(cur), Some((latest_v, entry))) => {
             let newer = latest_v.cmp_precedence(&cur).is_gt();
+            let asset = select_installer_asset_for(
+                &entry.assets,
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+            );
             (
                 Some(entry.version.clone()),
                 newer,
                 sanitize_release_url(&entry.url),
+                asset,
             )
         }
         (_, Some((_, entry))) => (
             Some(entry.version.clone()),
             false,
             sanitize_release_url(&entry.url),
+            select_installer_asset_for(&entry.assets, std::env::consts::OS, std::env::consts::ARCH),
         ),
-        _ => (None, false, RELEASES_URL.to_string()),
+        _ => (None, false, RELEASES_URL.to_string(), None),
     };
 
     UpdateCheckResult {
@@ -418,9 +829,11 @@ pub fn build_result(
             .take(8)
             .map(|mut entry| {
                 entry.url = sanitize_release_url(&entry.url);
+                entry.assets = sanitize_assets(entry.assets);
                 entry
             })
             .collect(),
+        installer_asset,
     }
 }
 
@@ -434,6 +847,7 @@ fn offline_result(current_version: &str, error: String) -> UpdateCheckResult {
         source: "offline".to_string(),
         error: Some(error),
         releases: Vec::new(),
+        installer_asset: None,
     }
 }
 
@@ -463,6 +877,7 @@ mod tests {
                 url: "https://github.com/Joftal/OmniRec/releases/tag/v0.2.0-rc.1".into(),
                 prerelease: true,
                 notes: vec![],
+                assets: vec![],
             },
             ReleaseEntry {
                 version: "0.1.0".into(),
@@ -470,6 +885,7 @@ mod tests {
                 url: "https://github.com/Joftal/OmniRec/releases/tag/v0.1.0".into(),
                 prerelease: false,
                 notes: vec![],
+                assets: vec![],
             },
         ];
 
@@ -572,10 +988,135 @@ mod tests {
             url: "https://evil.example/fake.exe".into(),
             prerelease: false,
             notes: vec![],
+            assets: vec![ReleaseAsset {
+                name: "OmniRec-9.9.9-Windows-x64-setup.exe".into(),
+                size: 123,
+                download_url: "https://evil.example/fake.exe".into(),
+            }],
         }];
         let res = build_result("0.1.0", "jsdelivr", tainted);
         assert_eq!(res.download_url, RELEASES_URL);
         assert_eq!(res.releases[0].url, RELEASES_URL);
+        assert!(res.releases[0].assets.is_empty());
+        assert!(res.installer_asset.is_none());
+    }
+
+    #[test]
+    fn sanitize_and_select_installer_asset_matches_os_and_arch() {
+        let valid_mac_arm =
+            "https://github.com/Joftal/OmniRec/releases/download/v0.2.0/OmniRec-0.2.0-macOS-arm64.dmg";
+        let valid_mac_uni =
+            "https://github.com/Joftal/OmniRec/releases/download/v0.2.0/OmniRec-0.2.0-macOS-universal.dmg";
+        let valid_win_x64 =
+            "https://github.com/Joftal/OmniRec/releases/download/v0.2.0/OmniRec-0.2.0-Windows-x64-setup.exe";
+
+        assert_eq!(
+            sanitize_asset_download_url(valid_mac_arm).as_deref(),
+            Some(valid_mac_arm)
+        );
+        for bad in [
+            "https://github.com/Joftal/OmniRec/releases/tag/v0.2.0",
+            "https://github.com/Joftal/OmniRec/releases/download/v0.2.0/SHA256SUMS.txt",
+            "https://github.com/Joftal/OmniRec/releases/download/v0.2.0/../../evil.dmg",
+            "https://evil.example/Joftal/OmniRec/releases/download/v0.2.0/OmniRec.dmg",
+            "https://github.com/Joftal/OmniRec/releases/download/v0.2.0/OmniRec.dmg?x=1",
+        ] {
+            assert!(
+                sanitize_asset_download_url(bad).is_none(),
+                "非法附件直链必须被拒绝：{bad}"
+            );
+        }
+
+        let assets = vec![
+            ReleaseAsset {
+                name: "OmniRec-0.2.0-macOS-universal.dmg".into(),
+                size: 40_000_000,
+                download_url: valid_mac_uni.into(),
+            },
+            ReleaseAsset {
+                name: "OmniRec-0.2.0-macOS-arm64.dmg".into(),
+                size: 28_000_000,
+                download_url: valid_mac_arm.into(),
+            },
+            ReleaseAsset {
+                name: "OmniRec-0.2.0-Windows-x64-setup.exe".into(),
+                size: 24_000_000,
+                download_url: valid_win_x64.into(),
+            },
+            ReleaseAsset {
+                name: "OmniRec-0.2.0-tampered.dmg".into(),
+                size: 100,
+                download_url: "https://evil.example/bad.dmg".into(),
+            },
+        ];
+
+        assert_eq!(
+            select_installer_asset_for(&assets, "macos", "aarch64")
+                .unwrap()
+                .name,
+            "OmniRec-0.2.0-macOS-arm64.dmg"
+        );
+        assert_eq!(
+            select_installer_asset_for(&assets, "macos", "x86_64")
+                .unwrap()
+                .name,
+            "OmniRec-0.2.0-macOS-universal.dmg"
+        );
+        assert_eq!(
+            select_installer_asset_for(&assets, "windows", "x86_64")
+                .unwrap()
+                .name,
+            "OmniRec-0.2.0-Windows-x64-setup.exe"
+        );
+        assert!(select_installer_asset_for(&assets, "linux", "x86_64").is_none());
+    }
+
+    #[tokio::test]
+    async fn download_to_dir_streams_and_atomically_renames() {
+        use axum::{routing::get, Router};
+
+        let payload = vec![0x5Au8; 64 * 1024];
+        let body = payload.clone();
+        let server = Router::new().route(
+            "/OmniRec-0.2.0-macOS-arm64.dmg",
+            get(move || {
+                let body = body.clone();
+                async move { body }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = format!(
+            "http://{}/OmniRec-0.2.0-macOS-arm64.dmg",
+            listener.local_addr().unwrap()
+        );
+        let task = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut last_done = 0u64;
+        let path = download_to_dir(
+            &client,
+            &url,
+            dir.path(),
+            "OmniRec-0.2.0-macOS-arm64.dmg",
+            |done, _total| last_done = done,
+        )
+        .await
+        .unwrap();
+        task.abort();
+
+        assert_eq!(path, dir.path().join("OmniRec-0.2.0-macOS-arm64.dmg"));
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+        assert_eq!(last_done, payload.len() as u64);
+        assert!(
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .all(|e| !e.file_name().to_string_lossy().ends_with(".part")),
+            "下载完成后不得残留 .part 文件"
+        );
     }
 
     #[tokio::test]
@@ -643,7 +1184,14 @@ mod tests {
               "url": "https://github.com/Joftal/OmniRec/releases/tag/v0.2.0",
               "prerelease": false,
               "notes": [
-                { "kind": "feat", "text": "液态玻璃安装器" }
+                { "kind": "feat", "text": "新安装与升级体验" }
+              ],
+              "assets": [
+                {
+                  "name": "OmniRec-0.2.0-macOS-arm64.dmg",
+                  "size": 28000000,
+                  "downloadUrl": "https://github.com/Joftal/OmniRec/releases/download/v0.2.0/OmniRec-0.2.0-macOS-arm64.dmg"
+                }
               ]
             }
           ]
@@ -651,6 +1199,7 @@ mod tests {
         let parsed = parse_static_feed(feed_json).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].version, "0.2.0");
+        assert_eq!(parsed[0].assets.len(), 1);
 
         let res = build_result("0.1.0", "jsdelivr", parsed);
         assert!(res.has_update);
@@ -660,7 +1209,7 @@ mod tests {
 ## 安装说明
 - macOS 请拖拽安装
 ## What's Changed
-* feat: 液态玻璃安装器 in https://github.com/Joftal/OmniRec/pull/1
+* feat: 新安装与升级体验 in https://github.com/Joftal/OmniRec/pull/1
 * fix(merge): 修复 FLV 合并时长核验
 * 优化：减少空闲轮询开销
 "#;

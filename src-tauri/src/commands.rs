@@ -11,8 +11,8 @@ use omnirec_ipc::{
     ImportRoomInput, LineInfo, LiveStatus, LogStatus, MediaFile, MediaItem, MediaPage,
     MonitorStatus, Playback, PostResult, QrPoll, QrTicket, QualityInfo, RecordSession,
     RecordingUsage, RefreshStatus, RemovedRoom, RoomRecord, RoomView, SessionSummary, Settings,
-    StreamOptions, TaskCenter, TaskEventSearch, TrashInfo, UpdateCheckResult, ViewCodecSupport,
-    ViewSlotInfo,
+    StreamOptions, TaskCenter, TaskEventSearch, TrashInfo, UninstallPreview, UninstallResult,
+    UpdateCheckResult, UpdateDownloadResult, ViewCodecSupport, ViewSlotInfo,
 };
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_notification::NotificationExt;
@@ -54,6 +54,38 @@ pub fn app_open_data_dir(state: State<'_, AppState>) -> Result<(), AppError> {
 #[tauri::command]
 pub async fn app_check_update(state: State<'_, AppState>) -> Result<UpdateCheckResult, AppError> {
     Ok(crate::updater::check_for_updates(&state.info.version).await)
+}
+
+/// 在应用内下载官方安装包（仅限官方 GitHub Releases 校验过的直链），下载完成后自动打开。
+#[tauri::command]
+pub async fn app_download_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    asset_url: String,
+) -> Result<UpdateDownloadResult, AppError> {
+    let cache_dir = PathBuf::from(&state.info.cache_dir);
+    crate::updater::download_and_open_installer(&app, &asset_url, &cache_dir, &state.info.version)
+        .await
+        .map_err(AppError::User)
+}
+
+/// macOS 卸载与数据清理预检（只读扫描缓存、日志、配置档案字节数与当前活跃任务）。
+#[tauri::command]
+pub async fn app_uninstall_preview(
+    state: State<'_, AppState>,
+) -> Result<UninstallPreview, AppError> {
+    crate::uninstall_mac::preview(&state)
+}
+
+/// 执行 macOS 卸载前的数据清理，并可选在访达中定位 `OmniRec.app`。
+#[tauri::command]
+pub async fn app_uninstall_execute(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    purge_data: bool,
+    reveal_app: bool,
+) -> Result<UninstallResult, AppError> {
+    crate::uninstall_mac::execute(&app, &state, purge_data, reveal_app).await
 }
 
 /// 当前实际使用的 ffmpeg：手动配置、PATH、候选目录或缺失。

@@ -8,7 +8,7 @@ use std::fmt::Write as FmtWrite;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
@@ -51,6 +51,7 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 static STATE: OnceLock<Arc<LogState>> = OnceLock::new();
 static TX: OnceLock<SyncSender<LogMsg>> = OnceLock::new();
 static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+static FILE_WRITING_SUSPENDED: AtomicBool = AtomicBool::new(false);
 
 enum LogMsg {
     Write(Vec<u8>),
@@ -374,6 +375,9 @@ impl LogState {
     }
 
     fn write_chunk(&self, buf: &[u8]) {
+        if FILE_WRITING_SUSPENDED.load(Ordering::Acquire) {
+            return;
+        }
         let mut inner = self.inner.lock().expect("日志状态被污染");
         let was_pending = inner.dir.is_none();
         let pending_before = inner.pending.len();
@@ -728,6 +732,16 @@ pub fn cleanup(retention_days: u32) {
 pub fn flush() {
     if let Some(tx) = TX.get() {
         let _ = tx.try_send(LogMsg::Flush);
+    }
+}
+
+/// 卸载清理日志目录前调用：关闭当前日志文件句柄并停止继续落盘，避免刚删完的日志立刻被重建。
+pub fn suspend_file_output() {
+    FILE_WRITING_SUSPENDED.store(true, Ordering::Release);
+    if let Some(state) = STATE.get() {
+        if let Ok(mut inner) = state.inner.lock() {
+            inner.close();
+        }
     }
 }
 

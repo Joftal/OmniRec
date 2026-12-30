@@ -39,6 +39,7 @@ import ProxySection from "./ProxySection";
 import DanmakuSettingsPanel from "../watch/DanmakuSettingsPanel";
 import "../watch/player-controls.css";
 import { AboutSection } from "./AboutSection";
+import UninstallAssistantDialog from "./UninstallAssistantDialog";
 import {
   BURN_AUDIO_OPTIONS,
   BURN_CRF_MAX,
@@ -224,7 +225,7 @@ function PageIcon({ page, size = 15, className }: { page: PageKey; size?: number
   );
 }
 
-type SearchEntry = { page: PageKey; id: string; titleKey: string; descKey?: string; extra: string };
+type SearchEntry = { page: PageKey; id: string; titleKey: string; descKey?: string; extra: string; macOnly?: boolean };
 
 const SEARCH_INDEX: SearchEntry[] = [
   { page: "account", id: "set-account", titleKey: "settings.navAccount", descKey: "settings.pageAccountDesc", extra: "cookie 登录 扫码 qr login account" },
@@ -279,7 +280,8 @@ const SEARCH_INDEX: SearchEntry[] = [
   { page: "proxy", id: "set-proxy-risks", titleKey: "proxy.risks.title", descKey: "proxy.risks.tip", extra: "风险 risk 说明 提示 vpn tun 漏录 出口 ip 加密" },
   { page: "system", id: "set-close-action", titleKey: "settings.closeAction", descKey: "settings.closeActionHint", extra: "关闭 托盘 退出 close tray quit" },
   { page: "system", id: "set-prevent-sleep", titleKey: "settings.preventSleep", descKey: "settings.preventSleepHint", extra: "休眠 睡眠 唤醒 sleep power wake" },
-  { page: "about", id: "set-about", titleKey: "settings.pageAbout", descKey: "settings.aboutBuild", extra: "版本 version 关于 about 构建" },
+  { page: "system", id: "set-uninstall-mac", titleKey: "settings.uninstallRowTitle", descKey: "settings.uninstallRowHint", extra: "卸载 清理 缓存 日志 uninstall cleanup cache macos", macOnly: true },
+  { page: "about", id: "set-about", titleKey: "settings.pageAbout", descKey: "settings.aboutBuild", extra: "版本 version 关于 about 构建 升级 update upgrade" },
 ];
 
 const FIELD = cx(fieldClass("md"), "w-full");
@@ -467,6 +469,7 @@ export default function SettingsView({
   const [logStatus, setLogStatus] = useState<LogStatus | null>(null);
   const [ffmpeg, setFfmpeg] = useState<FfmpegStatus | null>(null);
   const [trash, setTrash] = useState<TrashInfo | null>(null);
+  const [uninstallOpen, setUninstallOpen] = useState(false);
   // 分割体积在 UI 上允许 MB/GB 切换，落库统一存 MB；草稿态保留用户正在输入的小数（如 1.05）。
   const [sizeUnit, setSizeUnit] = useState<"MB" | "GB">("MB");
   const [sizeDraft, setSizeDraft] = useState<string | null>(null);
@@ -1034,12 +1037,13 @@ export default function SettingsView({
     const needle = query.trim().toLowerCase();
     if (!needle) return [];
     return SEARCH_INDEX.filter((entry) => {
+      if (entry.macOnly && !isMac) return false;
       const hay = [t(entry.titleKey), entry.descKey ? t(entry.descKey) : "", entry.extra]
         .join(" ")
         .toLowerCase();
       return hay.includes(needle);
     });
-  }, [query, t]);
+  }, [isMac, query, t]);
 
   const renderBody = () => {
     if (!settings) {
@@ -2209,6 +2213,25 @@ export default function SettingsView({
               />
             </Row>
           </Section>
+
+          {isMac ? (
+            <Section title={t("settings.sectionMaintenance")}>
+              <Row
+                id="set-uninstall-mac"
+                focus={focusId === "set-uninstall-mac"}
+                title={t("settings.uninstallRowTitle")}
+                tip={t("settings.uninstallRowHint")}
+              >
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => setUninstallOpen(true)}
+                >
+                  {t("settings.uninstallEntryButton")}
+                </Button>
+              </Row>
+            </Section>
+          ) : null}
         </div>
       );
     }
@@ -2324,6 +2347,13 @@ export default function SettingsView({
           </motion.div>
         ) : null}
       </AnimatePresence>
+
+      {isMac ? (
+        <UninstallAssistantDialog
+          open={uninstallOpen}
+          onOpenChange={setUninstallOpen}
+        />
+      ) : null}
     </div>
   );
 }

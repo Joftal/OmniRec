@@ -19,6 +19,8 @@ import {
 import brandLogo from "../../../assets/icons/common/png/app-icon/omnirec-icon-512.png";
 import BrandWordmark from "../../components/BrandWordmark";
 import { Button, StatusBadge, cx } from "../../components/ui/Controls";
+import UpgradeDialog from "./UpgradeDialog";
+import UninstallAssistantDialog from "./UninstallAssistantDialog";
 import {
   appCheckUpdate,
   appOpenDataDir,
@@ -86,6 +88,12 @@ export function AboutSection({ info, ffmpeg, highlighted }: AboutSectionProps) {
   const [changelogOpen, setChangelogOpen] = useState(true);
   const [expandedReleases, setExpandedReleases] = useState<Record<string, boolean>>({});
   const [creditsOpen, setCreditsOpen] = useState(false);
+  const [upgradeOpen, setUpgradeOpen] = useState(false);
+  const [uninstallOpen, setUninstallOpen] = useState(false);
+
+  const isMac = info?.platform
+    ? /mac|darwin/i.test(info.platform)
+    : /Mac/i.test(navigator.platform || navigator.userAgent);
 
   const version = info?.version || "0.1.0";
   const platformLabel = formatPlatformLabel(info?.platform, t("settings.aboutPlatformDesktop"));
@@ -189,7 +197,6 @@ export function AboutSection({ info, ffmpeg, highlighted }: AboutSectionProps) {
   }, [updateResult]);
 
   const changelogSiteUrl = updateResult?.changelogUrl || CHANGELOG_SITE_URL;
-  const downloadUrl = updateResult?.downloadUrl || GITHUB_RELEASES_URL;
 
   const techStack = useMemo(
     () => [
@@ -563,16 +570,18 @@ export function AboutSection({ info, ffmpeg, highlighted }: AboutSectionProps) {
                   : t("settings.aboutCheckUpdate")}
               </span>
             </Button>
-            {updateResult?.hasUpdate ? (
-              <Button
-                size="sm"
-                variant="primary"
-                onClick={() => void openExternal(downloadUrl)}
-              >
-                <span>{t("settings.aboutDownloadUpdate")}</span>
-                <ExternalLink className="h-3.5 w-3.5" />
-              </Button>
-            ) : null}
+            <Button
+              size="sm"
+              variant={updateResult?.hasUpdate ? "primary" : "secondary"}
+              onClick={() => setUpgradeOpen(true)}
+            >
+              <ArrowUpCircle className="h-3.5 w-3.5" />
+              <span>
+                {updateResult?.hasUpdate
+                  ? t("settings.aboutOpenUpgrade")
+                  : t("settings.aboutUpgradeDetails")}
+              </span>
+            </Button>
           </div>
         </div>
 
@@ -812,6 +821,15 @@ export function AboutSection({ info, ffmpeg, highlighted }: AboutSectionProps) {
             >
               {t("settings.aboutLinkCredits")}
             </button>
+            {isMac ? (
+              <button
+                type="button"
+                onClick={() => setUninstallOpen(true)}
+                className="focus-ring font-medium text-muted hover:text-rec hover:underline"
+              >
+                {t("settings.uninstallEntryButton")}
+              </button>
+            ) : null}
           </div>
         </div>
         <div className="text-right">
@@ -852,6 +870,22 @@ export function AboutSection({ info, ffmpeg, highlighted }: AboutSectionProps) {
           </div>
         </DialogContent>
       </Dialog>
+
+      <UpgradeDialog
+        open={upgradeOpen}
+        onOpenChange={setUpgradeOpen}
+        info={info}
+        updateResult={updateResult}
+        checking={checking}
+        onRecheck={() => runCheckUpdate(true)}
+      />
+
+      {isMac ? (
+        <UninstallAssistantDialog
+          open={uninstallOpen}
+          onOpenChange={setUninstallOpen}
+        />
+      ) : null}
     </div>
   );
 }

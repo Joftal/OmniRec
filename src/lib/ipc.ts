@@ -23,6 +23,7 @@ import type { LiveStatus } from "./bindings/LiveStatus";
 import type { QrPoll } from "./bindings/QrPoll";
 import type { QrTicket } from "./bindings/QrTicket";
 import type { RefreshStatus } from "./bindings/RefreshStatus";
+import type { ReleaseAsset } from "./bindings/ReleaseAsset";
 import type { ReleaseEntry } from "./bindings/ReleaseEntry";
 import type { BurnOptions } from "./bindings/BurnOptions";
 import type { BurnPreflight } from "./bindings/BurnPreflight";
@@ -59,7 +60,11 @@ import type { SystemHealth } from "./bindings/SystemHealth";
 import type { TaskView } from "./bindings/TaskView";
 import type { TaskRecord } from "./bindings/TaskRecord";
 import type { TrashInfo } from "./bindings/TrashInfo";
+import type { UninstallPreview } from "./bindings/UninstallPreview";
+import type { UninstallResult } from "./bindings/UninstallResult";
 import type { UpdateCheckResult } from "./bindings/UpdateCheckResult";
+import type { UpdateDownloadProgress } from "./bindings/UpdateDownloadProgress";
+import type { UpdateDownloadResult } from "./bindings/UpdateDownloadResult";
 import type { PostResult } from "./bindings/PostResult";
 import type { AppNotice } from "./bindings/AppNotice";
 import type { RecordingInfo } from "./bindings/RecordingInfo";
@@ -135,8 +140,13 @@ export type {
   Settings,
   StreamOptions,
   ChangelogNote,
+  ReleaseAsset,
   ReleaseEntry,
+  UninstallPreview,
+  UninstallResult,
   UpdateCheckResult,
+  UpdateDownloadProgress,
+  UpdateDownloadResult,
   ViewCodecSupport,
   ViewSlotInfo,
   ProxyDraft,
@@ -160,6 +170,31 @@ export async function appOpenDataDir(): Promise<void> {
 
 export async function appCheckUpdate(): Promise<UpdateCheckResult> {
   return invoke<UpdateCheckResult>("app_check_update");
+}
+
+export const EVENT_UPDATE_DOWNLOAD_PROGRESS = "app://update-download-progress";
+
+export async function appDownloadUpdate(assetUrl: string): Promise<UpdateDownloadResult> {
+  return invoke<UpdateDownloadResult>("app_download_update", { assetUrl });
+}
+
+export async function onUpdateDownloadProgress(
+  handler: (progress: UpdateDownloadProgress) => void,
+): Promise<UnlistenFn> {
+  return listen<UpdateDownloadProgress>(EVENT_UPDATE_DOWNLOAD_PROGRESS, (event) =>
+    handler(event.payload),
+  );
+}
+
+export async function appUninstallPreview(): Promise<UninstallPreview> {
+  return invoke<UninstallPreview>("app_uninstall_preview");
+}
+
+export async function appUninstallExecute(
+  purgeData: boolean,
+  revealApp: boolean,
+): Promise<UninstallResult> {
+  return invoke<UninstallResult>("app_uninstall_execute", { purgeData, revealApp });
 }
 
 export { describeError } from "./describeError";

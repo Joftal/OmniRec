@@ -4767,6 +4767,77 @@ impl Db {
             .any(|p| crate::paths::path_key(Path::new(p)).starts_with(&cache_key)))
     }
 
+    /// 收集所有已登记的媒体根目录与录像/弹幕/烧录/恢复文件路径，供卸载清理做路径重叠保护。
+    /// 任一非空路径不是绝对路径时返回 `Ok(None)`（保守中止清理，避免误删历史相对路径录像）。
+    pub fn protected_media_paths(
+        &self,
+        extra_media_root: &Path,
+    ) -> Result<Option<Vec<std::path::PathBuf>>, AppError> {
+        let mut out = Vec::new();
+        if !extra_media_root.as_os_str().is_empty() {
+            if !extra_media_root.is_absolute() {
+                return Ok(None);
+            }
+            out.push(extra_media_root.to_path_buf());
+        }
+        let conn = self.lock();
+        if let Some(root) = conn
+            .query_row(
+                "SELECT value FROM app_setting WHERE key = 'media.root'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(db_err)?
+            .filter(|v| !v.is_empty())
+        {
+            let p = std::path::PathBuf::from(root);
+            if !p.is_absolute() {
+                return Ok(None);
+            }
+            out.push(p);
+        }
+        {
+            let mut roots = conn
+                .prepare("SELECT path FROM media_root_history")
+                .map_err(db_err)?;
+            for row in roots
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(db_err)?
+            {
+                let value = row.map_err(db_err)?;
+                if value.is_empty() {
+                    continue;
+                }
+                let p = std::path::PathBuf::from(value);
+                if !p.is_absolute() {
+                    return Ok(None);
+                }
+                out.push(p);
+            }
+        }
+        for value in Self::media_paths(&conn)?.into_iter().flatten() {
+            if value.is_empty() {
+                continue;
+            }
+            let p = std::path::PathBuf::from(value);
+            if !p.is_absolute() {
+                return Ok(None);
+            }
+            out.push(p);
+        }
+        Ok(Some(out))
+    }
+
+    /// 卸载清理数据目录前调用：把 WAL 刷回并切为 DELETE 模式，随后置为只读，
+    /// 防止后台轮询或退出收尾在已清理目录重新创建 `omnirec.db-wal` / `-shm`。
+    pub fn freeze_for_uninstall(&self) {
+        let conn = self.lock();
+        let _ = conn.execute_batch(
+            "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE; PRAGMA query_only = ON;",
+        );
+    }
+
     /// Locate legacy relative media paths under the selected library. Only adopt a
     /// unique existing file; unresolved rows can be retried when the user selects its volume.
     pub fn locate_legacy_media(

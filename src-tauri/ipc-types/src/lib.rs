@@ -2178,6 +2178,18 @@ pub struct ChangelogNote {
     pub text: String,
 }
 
+/// 单个官方发布安装包附件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../src/lib/bindings/")]
+pub struct ReleaseAsset {
+    pub name: String,
+    #[ts(type = "number")]
+    pub size: u64,
+    #[serde(alias = "url", alias = "browser_download_url")]
+    pub download_url: String,
+}
+
 /// 单个发布版本的摘要与更新条目。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -2188,6 +2200,8 @@ pub struct ReleaseEntry {
     pub url: String,
     pub prerelease: bool,
     pub notes: Vec<ChangelogNote>,
+    #[serde(default)]
+    pub assets: Vec<ReleaseAsset>,
 }
 
 /// 版本更新检查结果（优先走 jsDelivr CDN，回退 GitHub Pages 与 GitHub API）。
@@ -2204,4 +2218,62 @@ pub struct UpdateCheckResult {
     pub source: String,
     pub error: Option<String>,
     pub releases: Vec<ReleaseEntry>,
+    /// 匹配当前操作系统与架构的官方安装包附件；不可用时为 None，前端回退到 GitHub Releases 页面。
+    #[serde(default)]
+    pub installer_asset: Option<ReleaseAsset>,
+}
+
+/// 应用内下载官方安装包的实时进度事件（事件名 `app://update-download-progress`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../src/lib/bindings/")]
+pub struct UpdateDownloadProgress {
+    pub file_name: String,
+    #[ts(type = "number")]
+    pub downloaded_bytes: u64,
+    #[ts(type = "number | null")]
+    pub total_bytes: Option<u64>,
+    /// downloading | opening | done | failed
+    pub stage: String,
+}
+
+/// 应用内下载安装包完成后的本地文件结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../src/lib/bindings/")]
+pub struct UpdateDownloadResult {
+    pub file_path: String,
+    pub opened: bool,
+}
+
+/// macOS 应用内「卸载与数据清理助手」预检快照。
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../src/lib/bindings/")]
+pub struct UninstallPreview {
+    pub supported: bool,
+    pub data_dir: String,
+    pub cache_dir: String,
+    pub log_dir: String,
+    pub media_root: String,
+    pub app_bundle_path: Option<String>,
+    #[ts(type = "number")]
+    pub cache_bytes: u64,
+    #[ts(type = "number")]
+    pub log_bytes: u64,
+    #[ts(type = "number")]
+    pub profile_bytes: u64,
+    pub active_tasks: Vec<ActiveTask>,
+}
+
+/// macOS 卸载前数据清理执行结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../src/lib/bindings/")]
+pub struct UninstallResult {
+    #[ts(type = "number")]
+    pub freed_bytes: u64,
+    pub purged_profile: bool,
+    pub revealed_app: bool,
+    pub app_bundle_path: Option<String>,
 }

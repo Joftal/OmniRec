@@ -17,162 +17,163 @@
       width: 680px;
       height: 420px;
       overflow: hidden;
-      background:
-        radial-gradient(ellipse 52% 58% at 26% 52%, rgba(114, 162, 255, 0.24), transparent 68%),
-        radial-gradient(ellipse 50% 56% at 74% 52%, rgba(255, 174, 198, 0.24), transparent 68%),
-        radial-gradient(ellipse 60% 42% at 50% 0%, rgba(255, 255, 255, 0.92), transparent 72%),
-        linear-gradient(148deg, #f3f7ff 0%, #ffffff 48%, #fdf4f8 100%);
-      color: #14171c;
+      background-color: #f8f9f4;
+      background-image: radial-gradient(rgba(24, 24, 27, 0.075) 1px, transparent 1px);
+      background-size: 16px 16px;
+      color: #18181b;
     }
-    /* Subtle liquid-glass hairline border frame */
+    /* Precision Swiss outer hairline frame */
     .canvas::before {
       content: "";
       position: absolute;
       inset: 14px;
-      border-radius: 20px;
-      border: 1px solid rgba(47, 107, 255, 0.08);
-      background: linear-gradient(180deg, rgba(255, 255, 255, 0.48) 0%, rgba(255, 255, 255, 0.12) 100%);
+      border-radius: 16px;
+      border: 1px solid #e3e4dc;
+      background: linear-gradient(180deg, rgba(255, 255, 255, 0.56) 0%, rgba(248, 249, 244, 0.2) 100%);
       pointer-events: none;
-    }
-    .backdrop {
-      position: absolute;
-      inset: 0;
-      z-index: 0;
-      background: url("../../assets/banner.jpeg") center 32% / cover no-repeat;
-      opacity: 0.055;
-      filter: blur(22px) saturate(1.12);
-      transform: scale(1.08);
-      transform-origin: center;
     }
     .header {
       position: absolute;
-      top: 26px;
+      top: 28px;
       left: 34px;
       right: 34px;
-      text-align: left;
+      padding-bottom: 14px;
+      border-bottom: 1px solid #e4e5de;
       z-index: 3;
       display: flex;
       align-items: center;
+      justify-content: space-between;
       gap: 14px;
     }
+    .brand-group {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
     .brand-logo {
-      width: 72px;
-      height: 72px;
+      width: 34px;
+      height: 34px;
       display: block;
       object-fit: contain;
       flex-shrink: 0;
-      filter: drop-shadow(0 8px 16px rgba(20, 23, 28, 0.10));
+      filter: drop-shadow(0 3px 6px rgba(24, 24, 27, 0.1));
     }
-    .brand-copy {
-      min-width: 0;
-    }
-    .brand-row {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-    .brand {
-      font-size: 21px;
+    .brand-name {
+      font-size: 17px;
       font-weight: 700;
-      letter-spacing: 0.12em;
-      color: #14171c;
+      letter-spacing: -0.01em;
+      color: #18181b;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .brand-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 999px;
+      background: #fe3d30;
+      display: inline-block;
+      margin-top: -8px;
     }
     .pill {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 10.5px;
       font-weight: 600;
-      letter-spacing: 0.04em;
-      padding: 2.5px 9px;
-      border-radius: 999px;
-      background: rgba(47, 107, 255, 0.10);
-      color: #2456d6;
-      border: 1px solid rgba(47, 107, 255, 0.16);
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: #f1f2ec;
+      color: #5f6368;
+      border: 1px solid #e3e4dc;
     }
     .subtitle {
-      margin-top: 6px;
-      font-size: 12.5px;
-      font-weight: 450;
-      color: #5b6678;
+      font-size: 12px;
+      font-weight: 500;
+      color: #5f6368;
       letter-spacing: 0.01em;
-      line-height: 1.45;
     }
-    /* Whisper-soft ambient drop rings under Finder's real icons at (180, 206) and (500, 206) */
-    .halo {
+    /* Drop target pads precisely aligned with Finder icons at (180, 206) and (500, 206) */
+    .pad {
       position: absolute;
       top: 134px;
       width: 144px;
       height: 144px;
-      border-radius: 36px;
+      border-radius: 28px;
       z-index: 1;
     }
-    .halo-left {
+    .pad-left {
       left: 108px;
-      background: radial-gradient(circle, rgba(255, 255, 255, 0.78) 0%, rgba(255, 255, 255, 0.18) 65%, transparent 100%);
-      box-shadow: 0 12px 34px -18px rgba(47, 107, 255, 0.25);
+      background: rgba(255, 255, 255, 0.84);
+      border: 1px solid #e2e3db;
+      box-shadow: 0 10px 26px -16px rgba(24, 24, 27, 0.18);
     }
-    .halo-right {
+    .pad-right {
       left: 428px;
-      background: radial-gradient(circle, rgba(255, 255, 255, 0.78) 0%, rgba(255, 255, 255, 0.18) 65%, transparent 100%);
-      box-shadow: 0 12px 34px -18px rgba(235, 109, 90, 0.22);
+      background: rgba(255, 255, 255, 0.56);
+      border: 1.5px dashed #cfd1c7;
     }
-    /* Sleek graduated 3-chevron flow centered at (340, 198) */
-    .chevrons {
+    /* Precision dashed trajectory centered at (340, 206) */
+    .trajectory {
       position: absolute;
       left: 50%;
-      top: 198px;
+      top: 206px;
       transform: translate(-50%, -50%);
       display: flex;
+      flex-direction: column;
       align-items: center;
+      gap: 6px;
       z-index: 2;
+    }
+    .trajectory-label {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 9.5px;
+      font-weight: 600;
+      letter-spacing: 0.12em;
+      color: #8c9096;
     }
     .footer {
       position: absolute;
-      bottom: 48px;
-      left: 0;
-      right: 0;
+      bottom: 36px;
+      left: 34px;
+      right: 34px;
       text-align: center;
       font-size: 11px;
-      color: #7c8799;
-      letter-spacing: 0.03em;
+      color: #6b7078;
+      letter-spacing: 0.02em;
       z-index: 2;
     }
     .footer .sep {
       margin: 0 6px;
-      opacity: 0.45;
+      color: #c5c7be;
     }
   </style>
 </head>
 <body>
   <div class="canvas">
-    <div class="backdrop"></div>
     <div class="header">
-      <img class="brand-logo" src="../../assets/icons/common/png/app-icon/omnirec-icon-512.png" alt="OmniRec" />
-      <div class="brand-copy">
-        <div class="brand-row">
-          <span class="brand">OmniRec</span>
-          <span class="pill">macOS</span>
-        </div>
-        <div class="subtitle">将 OmniRec 拖入「应用程序」以完成安装</div>
+      <div class="brand-group">
+        <img class="brand-logo" src="../../assets/icons/windows/app-icon/png/omnirec-win-256.png" alt="OmniRec" />
+        <span class="brand-name">OmniRec<span class="brand-dot"></span></span>
+        <span class="pill">macOS 13.3+</span>
       </div>
+      <div class="subtitle">拖入右侧「应用程序」即可安装或覆盖升级</div>
     </div>
 
-    <div class="halo halo-left"></div>
-    <div class="halo halo-right"></div>
+    <div class="pad pad-left"></div>
+    <div class="pad pad-right"></div>
 
-    <div class="chevrons">
-      <svg width="78" height="32" viewBox="0 0 78 32" fill="none">
-        <path d="M12 7L21 16L12 25" stroke="#2F6BFF" stroke-opacity="0.28" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
-        <path d="M34 7L43 16L34 25" stroke="#2F6BFF" stroke-opacity="0.58" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
-        <path d="M56 7L65 16L56 25" stroke="#2F6BFF" stroke-opacity="0.92" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <div class="trajectory">
+      <svg width="96" height="24" viewBox="0 0 96 24" fill="none">
+        <line x1="4" y1="12" x2="82" y2="12" stroke="#8C9096" stroke-width="1.6" stroke-dasharray="4 5" stroke-linecap="round"/>
+        <path d="M75 6L84 12L75 18" stroke="#FE3D30" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>
+      <span class="trajectory-label">DRAG TO INSTALL</span>
     </div>
 
     <div class="footer">
-      <span>多平台直播录制</span><span class="sep">·</span>
-      <span>四路分屏观看</span><span class="sep">·</span>
-      <span>哔哩哔哩</span><span class="sep">·</span>
-      <span>斗鱼</span><span class="sep">·</span>
-      <span>虎牙</span><span class="sep">·</span>
-      <span>抖音</span>
+      <span>跨平台直播监控</span><span class="sep">·</span>
+      <span>无损分段录制</span><span class="sep">·</span>
+      <span>弹幕归档与本地回放</span><span class="sep">·</span>
+      <span>覆盖升级自动保留配置与录像</span>
     </div>
   </div>
 </body>

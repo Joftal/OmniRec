@@ -785,6 +785,13 @@ pub fn read_installed_dir() -> Option<PathBuf> {
     })
 }
 
+pub fn read_installed_version() -> Option<String> {
+    read_reg_string(HKEY_CURRENT_USER, UNINSTALL_REG_SUBKEY, "DisplayVersion").and_then(|s| {
+        let trimmed = crate::install::sanitize_dir_input(&s);
+        (!trimmed.is_empty()).then_some(trimmed)
+    })
+}
+
 pub fn delete_uninstall_registry() -> Result<(), String> {
     let subkey_w = to_wide(UNINSTALL_REG_SUBKEY);
     let rc = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, subkey_w.as_ptr()) };

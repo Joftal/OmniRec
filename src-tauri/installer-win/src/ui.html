@@ -3,74 +3,56 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>OmniRec</title>
+<title>OmniRec Setup</title>
 <style>
   :root {
-    --bg-a: #f4f7fc;
-    --bg-b: #eef2fa;
-    --blob-1: rgba(120, 174, 245, 0.34);
-    --blob-2: rgba(246, 174, 188, 0.28);
-    --blob-3: rgba(164, 198, 250, 0.24);
-    --surface: rgba(255, 255, 255, 0.68);
-    --surface-strong: rgba(255, 255, 255, 0.84);
-    --surface-subtle: rgba(255, 255, 255, 0.46);
-    --border: rgba(255, 255, 255, 0.78);
-    --border-soft: rgba(15, 23, 42, 0.08);
-    --text: #101828;
-    --text-2: #475467;
-    --text-3: #667085;
-    --accent: #3b82f6;
-    --accent-2: #60a5fa;
-    --accent-deep: #2563eb;
-    --accent-shadow: rgba(59, 130, 246, 0.28);
-    --ok-bg: rgba(16, 185, 129, 0.11);
-    --ok-text: #047857;
-    --ok-border: rgba(16, 185, 129, 0.24);
-    --warn-bg: rgba(245, 158, 11, 0.11);
-    --warn-text: #b45309;
-    --warn-border: rgba(245, 158, 11, 0.24);
-    --danger: #e11d48;
-    --danger-bg: rgba(225, 29, 72, 0.09);
-    --danger-border: rgba(225, 29, 72, 0.22);
-    --track: rgba(15, 23, 42, 0.08);
-    --ctrl-hover: rgba(15, 23, 42, 0.06);
-    --icon-ring: rgba(255, 255, 255, 0.88);
-    --icon-shadow: rgba(37, 99, 235, 0.16);
-    --banner-opacity: 0.095;
+    --bg: #f8f9f4;
+    --surface: #ffffff;
+    --sub: #f1f2ec;
+    --ink: #18181b;
+    --muted: #5f6368;
+    --faint: #8c9096;
+    --line: #e4e5de;
+    --line-strong: #d3d5cc;
+    --primary-bg: #18181b;
+    --primary-fg: #f8f9f4;
+    --primary-hover: #2c2c31;
+    --rec: #fe3d30;
+    --rec-soft: rgba(254, 61, 48, 0.09);
+    --rec-line: rgba(254, 61, 48, 0.34);
+    --ok: #0f9d6e;
+    --ok-soft: rgba(16, 185, 129, 0.09);
+    --ok-line: rgba(16, 185, 129, 0.32);
+    --warn: #c47a07;
+    --warn-soft: rgba(245, 158, 11, 0.11);
+    --warn-line: rgba(245, 158, 11, 0.34);
+    --grid-dot: rgba(24, 24, 27, 0.065);
+    --icon-shadow: rgba(24, 24, 27, 0.14);
   }
 
   html.dark {
-    --bg-a: #0c1220;
-    --bg-b: #101828;
-    --blob-1: rgba(59, 130, 246, 0.26);
-    --blob-2: rgba(236, 118, 152, 0.18);
-    --blob-3: rgba(96, 165, 250, 0.16);
-    --surface: rgba(22, 32, 50, 0.68);
-    --surface-strong: rgba(28, 40, 62, 0.84);
-    --surface-subtle: rgba(255, 255, 255, 0.05);
-    --border: rgba(255, 255, 255, 0.13);
-    --border-soft: rgba(255, 255, 255, 0.10);
-    --text: #f3f6fc;
-    --text-2: #cbd5e1;
-    --text-3: #94a3b8;
-    --accent: #60a5fa;
-    --accent-2: #93c5fd;
-    --accent-deep: #3b82f6;
-    --accent-shadow: rgba(59, 130, 246, 0.34);
-    --ok-bg: rgba(16, 185, 129, 0.16);
-    --ok-text: #6ee7b7;
-    --ok-border: rgba(52, 211, 153, 0.28);
-    --warn-bg: rgba(245, 158, 11, 0.16);
-    --warn-text: #fcd34d;
-    --warn-border: rgba(251, 191, 36, 0.28);
-    --danger: #fb7185;
-    --danger-bg: rgba(244, 63, 94, 0.14);
-    --danger-border: rgba(251, 113, 133, 0.28);
-    --track: rgba(255, 255, 255, 0.10);
-    --ctrl-hover: rgba(255, 255, 255, 0.10);
-    --icon-ring: rgba(255, 255, 255, 0.18);
-    --icon-shadow: rgba(0, 0, 0, 0.42);
-    --banner-opacity: 0.145;
+    --bg: #121316;
+    --surface: #1a1c20;
+    --sub: #16181c;
+    --ink: #f5f5f2;
+    --muted: #a1a5ae;
+    --faint: #6f7480;
+    --line: #282b32;
+    --line-strong: #373b44;
+    --primary-bg: #f5f5f2;
+    --primary-fg: #121316;
+    --primary-hover: #e5e5e0;
+    --rec: #ff5447;
+    --rec-soft: rgba(255, 84, 71, 0.13);
+    --rec-line: rgba(255, 84, 71, 0.38);
+    --ok: #34d399;
+    --ok-soft: rgba(52, 211, 153, 0.11);
+    --ok-line: rgba(52, 211, 153, 0.34);
+    --warn: #fbbf24;
+    --warn-soft: rgba(251, 191, 36, 0.12);
+    --warn-line: rgba(251, 191, 36, 0.36);
+    --grid-dot: rgba(245, 245, 242, 0.055);
+    --icon-shadow: rgba(0, 0, 0, 0.48);
   }
 
   * {
@@ -85,63 +67,38 @@
     width: 100%;
     height: 100%;
     overflow: hidden;
-    font-family: "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", -apple-system, sans-serif;
-    color: var(--text);
-    background: linear-gradient(155deg, var(--bg-a) 0%, var(--bg-b) 100%);
+    font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", -apple-system, sans-serif;
+    background: var(--bg);
+    color: var(--ink);
     -webkit-font-smoothing: antialiased;
   }
 
   .shell {
-    position: relative;
     width: 100%;
     height: 100%;
+    min-width: 0;
+    overflow: hidden;
     display: flex;
     flex-direction: column;
-    overflow: hidden;
-    border: 1px solid var(--border);
-    background:
-      radial-gradient(280px 240px at 16% 12%, var(--blob-1), transparent 72%),
-      radial-gradient(260px 240px at 88% 18%, var(--blob-2), transparent 74%),
-      radial-gradient(280px 220px at 54% 96%, var(--blob-3), transparent 75%),
-      linear-gradient(160deg, var(--bg-a), var(--bg-b));
+    background: var(--bg);
+    background-image: radial-gradient(var(--grid-dot) 1px, transparent 1px);
+    background-size: 16px 16px;
+    border: 1px solid var(--line);
   }
 
-  .shell::after {
-    content: "";
-    position: absolute;
-    inset: 0;
-    z-index: 0;
-    pointer-events: none;
-    background-image: var(--banner-image);
-    background-size: cover;
-    background-position: center 36%;
-    opacity: var(--banner-opacity);
-    filter: blur(26px) saturate(1.12);
-    transform: scale(1.1);
+  .mono {
+    font-family: "Cascadia Mono", "Consolas", ui-monospace, SFMono-Regular, monospace;
   }
 
-  .shell::before {
-    content: "";
-    position: absolute;
-    inset: 0;
-    z-index: 1;
-    pointer-events: none;
-    background: linear-gradient(180deg, rgba(255, 255, 255, 0.44) 0%, rgba(255, 255, 255, 0) 26%);
-    opacity: 0.7;
-  }
-
-  html.dark .shell::before {
-    opacity: 0.12;
-  }
-
+  /* ── Topbar ── */
   .topbar {
-    position: relative;
-    z-index: 4;
     height: 44px;
-    padding: 0 12px 0 16px;
+    padding: 0 12px 0 18px;
     display: flex;
     align-items: center;
     justify-content: space-between;
+    background: var(--bg);
+    border-bottom: 1px solid var(--line);
     flex-shrink: 0;
   }
 
@@ -155,40 +112,49 @@
   }
 
   .brand-label {
-    font-size: 12px;
-    font-weight: 600;
-    letter-spacing: 0.04em;
-    color: var(--text-2);
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    color: var(--ink);
+  }
+
+  .brand-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--rec);
+    display: inline-block;
+    margin-left: -4px;
   }
 
   .ver-pill {
     font-size: 11px;
     font-weight: 600;
-    color: var(--text-3);
-    background: var(--surface-subtle);
-    border: 1px solid var(--border-soft);
-    border-radius: 999px;
-    padding: 2px 8px;
+    padding: 2px 7px;
+    border-radius: 5px;
+    border: 1px solid var(--line);
+    background: var(--sub);
+    color: var(--muted);
   }
 
   .win-actions {
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: 3px;
   }
 
   .icon-btn {
     height: 28px;
     min-width: 28px;
-    padding: 0 7px;
-    border-radius: 999px;
+    padding: 0 6px;
     border: 1px solid transparent;
+    border-radius: 7px;
     background: transparent;
-    color: var(--text-2);
+    color: var(--muted);
+    font-family: inherit;
     font-size: 11.5px;
     font-weight: 600;
     cursor: pointer;
-    outline: none;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -196,238 +162,603 @@
   }
 
   .icon-btn:hover {
-    background: var(--ctrl-hover);
-    color: var(--text);
-  }
-
-  .icon-btn:focus-visible {
-    box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.35);
+    background: var(--sub);
+    border-color: var(--line);
+    color: var(--ink);
   }
 
   .icon-btn.close:hover {
-    background: rgba(225, 29, 72, 0.14);
-    color: var(--danger);
+    background: var(--rec);
+    border-color: var(--rec);
+    color: #ffffff;
   }
 
+  /* ── Main Content ── */
   .main {
-    position: relative;
-    z-index: 2;
     flex: 1;
+    min-height: 0;
+    min-width: 0;
+    padding: 20px 24px 18px;
     display: flex;
     flex-direction: column;
-    padding: 4px 30px 22px;
-    overflow: hidden;
+    gap: 14px;
+    overflow-x: hidden;
+    overflow-y: auto;
   }
 
   .hero {
     display: flex;
-    flex-direction: column;
     align-items: center;
-    text-align: center;
-    margin-top: 0;
+    gap: 15px;
     flex-shrink: 0;
   }
 
   .brand-logo {
-    width: clamp(78px, 16vh, 106px);
-    height: clamp(78px, 16vh, 106px);
+    width: 60px;
+    height: 60px;
     display: block;
     object-fit: contain;
-    filter: drop-shadow(0 16px 26px var(--icon-shadow));
+    flex-shrink: 0;
+    filter: drop-shadow(0 8px 16px var(--icon-shadow));
     -webkit-user-drag: none;
   }
 
-  html.dark .brand-logo {
-    filter: drop-shadow(0 18px 34px rgba(0, 0, 0, 0.55)) drop-shadow(0 0 20px rgba(96, 165, 250, 0.16));
+  .hero-copy {
+    min-width: 0;
+    flex: 1;
   }
 
   h1 {
-    margin-top: 8px;
-    font-size: 22px;
+    font-size: 20px;
     font-weight: 700;
     letter-spacing: -0.02em;
-    color: var(--text);
+    line-height: 1.25;
+    color: var(--ink);
   }
 
   .subtitle {
-    margin-top: 4px;
+    margin-top: 3px;
     font-size: 12.5px;
-    color: var(--text-2);
     line-height: 1.45;
+    color: var(--muted);
   }
 
-  .pill-row {
-    margin-top: 10px;
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: center;
-    gap: 6px;
-  }
-
-  .status-pill {
-    display: inline-flex;
-    align-items: center;
-    font-size: 11.5px;
-    font-weight: 500;
-    padding: 4px 10px;
-    border-radius: 999px;
-    border: 1px solid var(--border-soft);
-    background: var(--surface);
-    color: var(--text-2);
-    backdrop-filter: blur(14px);
-  }
-
-  .status-pill.ok {
-    background: var(--ok-bg);
-    color: var(--ok-text);
-    border-color: var(--ok-border);
-  }
-
-  .status-pill.warn {
-    background: var(--warn-bg);
-    color: var(--warn-text);
-    border-color: var(--warn-border);
-  }
-
-  .status-pill.upgrade {
-    background: rgba(59, 130, 246, 0.11);
-    color: var(--accent-deep);
-    border-color: rgba(59, 130, 246, 0.24);
-  }
-
-  html.dark .status-pill.upgrade {
-    color: var(--accent-2);
-  }
-
+  /* ── Views ── */
   .view {
     display: none;
-    flex-direction: column;
     flex: 1;
-    margin-top: 14px;
+    flex-direction: column;
+    gap: 12px;
     min-height: 0;
-    overflow-y: auto;
-    scrollbar-width: none;
-  }
-
-  .view::-webkit-scrollbar {
-    width: 0;
-    height: 0;
   }
 
   .view.active {
     display: flex;
   }
 
-  .glass-card {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 18px;
-    padding: 14px 16px;
-    backdrop-filter: blur(18px);
-    box-shadow: 0 8px 24px -16px rgba(15, 23, 42, 0.18);
+  /* ── Status Badges ── */
+  .badge-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
   }
 
-  .cta-wrap {
-    margin-top: auto;
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 3px 9px;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    color: var(--muted);
+  }
+
+  .badge.ok {
+    color: var(--ok);
+    border-color: var(--ok-line);
+    background: var(--ok-soft);
+  }
+
+  .badge.warn {
+    color: var(--warn);
+    border-color: var(--warn-line);
+    background: var(--warn-soft);
+  }
+
+  .badge.rec {
+    color: var(--rec);
+    border-color: var(--rec-line);
+    background: var(--rec-soft);
+  }
+
+  /* ── Cards ── */
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 13px 15px;
     display: flex;
     flex-direction: column;
     gap: 10px;
   }
 
-  .primary-btn {
-    position: relative;
-    overflow: hidden;
-    width: 100%;
-    height: 46px;
-    border: none;
-    outline: none;
-    border-radius: 14px;
-    background: linear-gradient(135deg, var(--accent) 0%, var(--accent-deep) 100%);
-    color: #ffffff;
-    font-size: 14.5px;
+  .panel-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 12.5px;
+  }
+
+  .panel-label {
+    color: var(--muted);
+    flex-shrink: 0;
+  }
+
+  .field-label {
+    display: block;
+    font-size: 12px;
     font-weight: 600;
-    letter-spacing: 0.01em;
+    color: var(--ink);
+    margin-bottom: 6px;
+  }
+
+  .path-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .path-input {
+    flex: 1;
+    min-width: 0;
+    height: 34px;
+    padding: 0 10px;
+    border-radius: 8px;
+    border: 1px solid var(--line-strong);
+    background: var(--sub);
+    color: var(--ink);
+    font-family: "Cascadia Mono", "Consolas", monospace;
+    font-size: 11.5px;
+    outline: none;
+    -webkit-user-select: text;
+    user-select: text;
+    transition: border-color 140ms ease, background 140ms ease;
+  }
+
+  .path-input:focus {
+    border-color: var(--ink);
+    background: var(--surface);
+  }
+
+  .browse-btn {
+    height: 34px;
+    padding: 0 12px;
+    border-radius: 8px;
+    border: 1px solid var(--line-strong);
+    background: var(--surface);
+    color: var(--ink);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
     cursor: pointer;
-    box-shadow:
-      0 10px 24px -8px var(--accent-shadow),
-      inset 0 1px 0 rgba(255, 255, 255, 0.35);
-    transition: transform 120ms ease, filter 140ms ease, opacity 140ms ease, box-shadow 140ms ease;
+    flex-shrink: 0;
+    transition: background 140ms ease, border-color 140ms ease;
+  }
+
+  .browse-btn:hover:not(:disabled) {
+    background: var(--sub);
+  }
+
+  .browse-btn:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
+  .check-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--muted);
+    cursor: pointer;
+  }
+
+  .check-row input[type="checkbox"] {
+    width: 15px;
+    height: 15px;
+    accent-color: var(--primary-bg);
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .check-row.danger input[type="checkbox"] {
+    accent-color: var(--rec);
+  }
+
+  /* ── Upgrade Summary Box ── */
+  .upgrade-box {
+    display: none;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .upgrade-box.show {
+    display: flex;
+  }
+
+  .guarantee-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 11px;
+    border-radius: 9px;
+    border: 1px solid var(--ok-line);
+    background: var(--ok-soft);
+    color: var(--ok);
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+
+  /* ── Error Alert ── */
+  .error-box {
+    display: none;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--rec-line);
+    background: var(--rec-soft);
+    color: var(--rec);
+    font-size: 12px;
+    line-height: 1.45;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .error-box.show {
+    display: flex;
+  }
+
+  .error-retry-btn {
+    display: none;
+    padding: 5px 10px;
+    border-radius: 7px;
+    border: 1px solid var(--rec-line);
+    background: var(--surface);
+    color: var(--rec);
+    font-family: inherit;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .error-retry-btn.show {
+    display: inline-flex;
+  }
+
+  .error-retry-btn:hover {
+    background: var(--rec);
+    color: #ffffff;
+  }
+
+  /* ── Uninstall 2-Column Diff Grid ── */
+  .diff-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+  }
+
+  .diff-box {
+    border-radius: 10px;
+    padding: 11px 12px;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    font-size: 12px;
+  }
+
+  .diff-head {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    margin-bottom: 6px;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .diff-head.remove { color: var(--rec); }
+  .diff-head.keep { color: var(--ok); }
+
+  .diff-box ul {
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    color: var(--muted);
+    font-size: 11.5px;
+    line-height: 1.45;
+  }
+
+  .diff-box li::before {
+    content: "· ";
+    font-weight: 700;
+  }
+
+  .diff-box li.em-danger {
+    color: var(--rec);
+    font-weight: 600;
+  }
+
+  .diff-box li.em-safe {
+    color: var(--ink);
+    font-weight: 600;
+  }
+
+  .purge-card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 11px;
+    padding: 11px 13px;
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    cursor: pointer;
+    transition: border-color 150ms ease, background 150ms ease;
+  }
+
+  .purge-card.checked {
+    border-color: var(--rec-line);
+    background: var(--rec-soft);
+  }
+
+  .purge-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+
+  .purge-card.checked .purge-title {
+    color: var(--rec);
+  }
+
+  .purge-desc {
+    margin-top: 2px;
+    font-size: 11.5px;
+    color: var(--muted);
+    line-height: 1.4;
+  }
+
+  .path-meta {
+    font-size: 11px;
+    color: var(--faint);
+    word-break: break-all;
+    padding: 0 2px;
+  }
+
+  /* ── Progress View ── */
+  .progress-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .progress-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+
+  .progress-pct {
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--ink);
+  }
+
+  .progress-track {
+    height: 6px;
+    border-radius: 999px;
+    background: var(--line);
+    overflow: hidden;
+  }
+
+  .progress-fill {
+    height: 100%;
+    width: 0%;
+    border-radius: 999px;
+    background: var(--primary-bg);
+    transition: width 240ms ease;
+  }
+
+  .progress-fill.danger {
+    background: var(--rec);
+  }
+
+  .step-list {
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    padding-top: 4px;
+  }
+
+  .step-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 12px;
+    color: var(--faint);
+    transition: color 150ms ease;
+  }
+
+  .step-item.active {
+    color: var(--ink);
+    font-weight: 600;
+  }
+
+  .step-item.done {
+    color: var(--muted);
+  }
+
+  .step-dot {
+    width: 20px;
+    height: 20px;
+    border-radius: 999px;
+    border: 1px solid var(--line-strong);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 10.5px;
+    font-weight: 700;
+    flex-shrink: 0;
+  }
+
+  .step-item.active .step-dot {
+    background: var(--primary-bg);
+    color: var(--primary-fg);
+    border-color: var(--primary-bg);
+  }
+
+  .step-item.done .step-dot {
+    background: var(--ok);
+    color: #ffffff;
+    border-color: var(--ok);
+  }
+
+  /* ── Done View ── */
+  .done-panel {
+    align-items: center;
+    text-align: center;
+    padding: 26px 20px;
+    gap: 10px;
+  }
+
+  .done-badge {
+    width: 42px;
+    height: 42px;
+    border-radius: 999px;
+    background: var(--ok-soft);
+    border: 1px solid var(--ok-line);
+    color: var(--ok);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 20px;
+    font-weight: 700;
+  }
+
+  .done-title {
+    font-size: 16px;
+    font-weight: 700;
+    color: var(--ink);
+  }
+
+  .done-desc {
+    font-size: 12px;
+    color: var(--muted);
+    line-height: 1.55;
+    max-width: 360px;
+    word-break: break-all;
+  }
+
+  /* ── CTA Area ── */
+  .cta-wrap {
+    margin-top: auto;
+    padding-top: 4px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .btn-row {
+    display: flex;
+    gap: 8px;
+  }
+
+  .primary-btn {
+    width: 100%;
+    height: 42px;
+    border: none;
+    border-radius: 10px;
+    background: var(--primary-bg);
+    color: var(--primary-fg);
+    font-family: inherit;
+    font-size: 13.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 140ms ease, transform 100ms ease, opacity 140ms ease;
   }
 
   .primary-btn:hover:not(:disabled) {
-    filter: brightness(1.05);
-    transform: translateY(-1px);
+    background: var(--primary-hover);
   }
 
   .primary-btn:active:not(:disabled) {
-    transform: translateY(0);
-  }
-
-  .primary-btn:focus-visible {
-    box-shadow:
-      0 10px 24px -8px var(--accent-shadow),
-      0 0 0 3px rgba(59, 130, 246, 0.34);
+    transform: scale(0.99);
   }
 
   .primary-btn:disabled {
-    opacity: 0.6;
+    opacity: 0.55;
     cursor: default;
   }
 
   .primary-btn.danger {
-    background: linear-gradient(135deg, #f43f5e 0%, #e11d48 100%);
-    box-shadow: 0 10px 24px -8px rgba(225, 29, 72, 0.32);
+    background: var(--rec);
+    color: #ffffff;
+  }
+
+  .primary-btn.danger:hover:not(:disabled) {
+    background: #e53428;
   }
 
   .secondary-btn {
-    width: 100%;
-    height: 40px;
-    border-radius: 12px;
-    border: 1px solid var(--border-soft);
+    height: 42px;
+    padding: 0 18px;
+    border-radius: 10px;
+    border: 1px solid var(--line-strong);
     background: var(--surface);
-    color: var(--text);
+    color: var(--ink);
+    font-family: inherit;
     font-size: 13px;
     font-weight: 600;
     cursor: pointer;
-    outline: none;
     transition: background 140ms ease;
   }
 
   .secondary-btn:hover {
-    background: var(--surface-strong);
-  }
-
-  .secondary-btn:focus-visible,
-  .options-toggle:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 2px;
+    background: var(--sub);
   }
 
   .options-toggle {
     align-self: center;
-    background: transparent;
     border: none;
-    outline: none;
-    color: var(--text-3);
+    background: transparent;
+    color: var(--muted);
+    font-family: inherit;
     font-size: 12px;
-    font-weight: 500;
+    font-weight: 600;
     cursor: pointer;
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    padding: 4px 10px;
-    border-radius: 999px;
-    transition: color 140ms ease, background 140ms ease;
+    gap: 4px;
+    padding: 2px 6px;
+    border-radius: 6px;
   }
 
   .options-toggle:hover {
-    color: var(--text);
-    background: var(--ctrl-hover);
+    color: var(--ink);
+    background: var(--sub);
   }
 
-  .chevron {
-    display: inline-block;
-    transition: transform 180ms ease;
+  .options-toggle .chevron {
+    transition: transform 160ms ease;
   }
 
   .options-toggle.open .chevron {
@@ -436,272 +767,36 @@
 
   .options-panel {
     display: none;
-    flex-direction: column;
-    gap: 10px;
-    margin-bottom: 12px;
   }
 
   .options-panel.open {
     display: flex;
   }
 
-  .field-label {
-    display: block;
-    font-size: 11.5px;
-    font-weight: 600;
-    color: var(--text-2);
-    margin-bottom: 5px;
-  }
-
-  .path-row {
-    display: flex;
-    gap: 6px;
-  }
-
-  .path-input {
-    flex: 1;
-    min-width: 0;
-    height: 34px;
-    padding: 0 10px;
-    border-radius: 10px;
-    border: 1px solid var(--border-soft);
-    background: var(--surface-strong);
-    color: var(--text);
-    font-size: 12px;
-    font-family: "Cascadia Mono", "Consolas", monospace;
-    outline: none;
-    -webkit-user-select: text;
-    user-select: text;
-  }
-
-  .path-input:focus {
-    border-color: var(--accent);
-  }
-
-  .browse-btn {
-    height: 34px;
-    padding: 0 12px;
-    border-radius: 10px;
-    border: 1px solid var(--border-soft);
-    background: var(--surface-strong);
-    color: var(--text);
-    font-size: 12px;
-    font-weight: 600;
-    cursor: pointer;
-    white-space: nowrap;
-  }
-
-  .browse-btn:hover {
-    border-color: var(--accent);
-    color: var(--accent-deep);
-  }
-
-  .check-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-size: 12.5px;
-    color: var(--text-2);
-    cursor: pointer;
-  }
-
-  .check-row input {
-    width: 15px;
-    height: 15px;
-    accent-color: var(--accent);
-    cursor: pointer;
-  }
-
   .foot-note {
     text-align: center;
-    font-size: 11.5px;
-    color: var(--text-3);
-  }
-
-  .error-box {
-    display: none;
-    padding: 10px 12px;
-    border-radius: 12px;
-    background: var(--danger-bg);
-    border: 1px solid var(--danger-border);
-    color: var(--danger);
-    font-size: 12px;
-    line-height: 1.45;
-    margin-bottom: 10px;
-  }
-
-  .error-box.show {
-    display: block;
-  }
-
-  .progress-head {
-    display: flex;
-    justify-content: space-between;
-    align-items: baseline;
-    margin-bottom: 10px;
-  }
-
-  .progress-title {
-    font-size: 13.5px;
-    font-weight: 600;
-    color: var(--text);
-  }
-
-  .progress-pct {
-    font-size: 13px;
-    font-weight: 700;
-    color: var(--accent-deep);
-    font-variant-numeric: tabular-nums;
-  }
-
-  html.dark .progress-pct {
-    color: var(--accent-2);
-  }
-
-  .progress-track {
-    position: relative;
-    height: 8px;
-    border-radius: 999px;
-    background: var(--track);
-    overflow: hidden;
-  }
-
-  .progress-fill {
-    position: relative;
-    height: 100%;
-    width: 0%;
-    border-radius: 999px;
-    background: linear-gradient(90deg, var(--accent-2), var(--accent), var(--accent-deep));
-    transition: width 220ms cubic-bezier(0.22, 1, 0.36, 1);
-    overflow: hidden;
-  }
-
-  .progress-fill::after {
-    content: "";
-    position: absolute;
-    inset: 0;
-    background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.55), transparent);
-    transform: translateX(-100%);
-    animation: shimmer 1.5s infinite;
-  }
-
-  @keyframes shimmer {
-    100% {
-      transform: translateX(100%);
-    }
-  }
-
-  .step-list {
-    margin-top: 16px;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-
-  .step-item {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    font-size: 12.5px;
-    color: var(--text-3);
-    transition: color 180ms ease;
-  }
-
-  .step-item.active {
-    color: var(--text);
-    font-weight: 600;
-  }
-
-  .step-item.done {
-    color: var(--ok-text);
-  }
-
-  .step-dot {
-    width: 18px;
-    height: 18px;
-    border-radius: 50%;
-    border: 1.5px solid currentColor;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    font-size: 10px;
-    flex-shrink: 0;
-  }
-
-  .step-item.done .step-dot {
-    background: var(--ok-bg);
-  }
-
-  .done-badge {
-    width: 48px;
-    height: 48px;
-    margin: 2px auto 12px;
-    border-radius: 50%;
-    background: var(--ok-bg);
-    border: 1px solid var(--ok-border);
-    color: var(--ok-text);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    font-size: 22px;
-    font-weight: 700;
-  }
-
-  .done-title {
-    text-align: center;
-    font-size: 16px;
-    font-weight: 700;
-    color: var(--text);
-  }
-
-  .done-desc {
-    margin-top: 6px;
-    text-align: center;
-    font-size: 12px;
-    color: var(--text-2);
-    line-height: 1.5;
-    word-break: break-all;
-  }
-
-  .btn-row {
-    display: flex;
-    gap: 8px;
-  }
-
-  .btn-row .primary-btn {
-    flex: 1.6;
-  }
-
-  .btn-row .secondary-btn {
-    flex: 1;
-    height: 46px;
-  }
-
-  .info-list {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    font-size: 12.5px;
-    color: var(--text-2);
-    line-height: 1.5;
+    font-size: 11px;
+    color: var(--faint);
+    line-height: 1.4;
   }
 </style>
 </head>
 <body>
-<div class="shell" style="--banner-image: url('__BANNER_DATA_URI__')">
+<div class="shell">
   <div class="topbar">
     <div class="drag-area" id="dragArea">
       <span class="brand-label">OmniRec</span>
-      <span class="ver-pill" id="versionPill">v0.1.0</span>
+      <span class="brand-dot" aria-hidden="true"></span>
+      <span class="ver-pill mono" id="versionPill">v0.1.0</span>
     </div>
     <div class="win-actions">
       <button class="icon-btn" id="langBtn" title="Switch language">EN</button>
       <button class="icon-btn" id="themeBtn" title="Toggle theme"></button>
       <button class="icon-btn" id="minBtn" title="Minimize">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><line x1="5" y1="12" x2="19" y2="12"/></svg>
       </button>
       <button class="icon-btn close" id="closeBtn" title="Close">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
       </button>
     </div>
   </div>
@@ -709,91 +804,129 @@
   <div class="main">
     <div class="hero">
       <img class="brand-logo" src="__LOGO_DATA_URI__" alt="OmniRec" />
-      <h1 id="heroTitle">安装 OmniRec</h1>
-      <div class="subtitle" id="heroSub">多平台直播录制与弹幕同步桌面端</div>
-      <div class="pill-row" id="pillRow"></div>
+      <div class="hero-copy">
+        <h1 id="heroTitle">安装 OmniRec</h1>
+        <div class="subtitle" id="heroSub">跨平台直播监控、无损录制与本地回放工作室</div>
+      </div>
     </div>
 
-    <!-- Ready View (Install) -->
+    <!-- Ready View (Install / Upgrade) -->
     <div class="view active" id="viewReady">
-      <div class="error-box" id="readyError"></div>
+      <div class="error-box" id="readyError">
+        <span id="readyErrorText"></span>
+        <button class="error-retry-btn" id="readyRetryBtn" type="button"></button>
+      </div>
 
-      <div class="glass-card options-panel" id="optionsPanel">
+      <div class="badge-row" id="pillRow"></div>
+
+      <!-- Upgrade Details Panel -->
+      <div class="panel upgrade-box" id="upgradeBox">
+        <div class="panel-row">
+          <span class="panel-label" id="upgradeVerLabel">版本变更</span>
+          <span class="mono" id="upgradeVerValue" style="font-weight:700;"></span>
+        </div>
+        <div class="panel-row">
+          <span class="panel-label" id="upgradeDirLabel">升级目录</span>
+          <span class="mono" id="upgradeDirValue" style="font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
+        </div>
+        <div class="guarantee-strip">
+          <span id="upgradeGuarantee">账号、房间规则与录像将完整保留</span>
+          <span class="mono" style="font-size:10.5px;">SHA-256</span>
+        </div>
+      </div>
+
+      <!-- Install Options Panel -->
+      <div class="panel options-panel" id="optionsPanel">
         <div>
           <label class="field-label" id="dirLabel" for="installDirInput">安装目录</label>
           <div class="path-row">
             <input class="path-input" id="installDirInput" type="text" spellcheck="false" />
-            <button class="browse-btn" id="browseBtn">浏览...</button>
+            <button class="browse-btn" id="browseBtn" type="button">浏览…</button>
           </div>
         </div>
         <label class="check-row">
           <input type="checkbox" id="shortcutCheck" checked />
-          <span id="shortcutLabel">创建桌面快捷方式（同时创建开始菜单入口）</span>
+          <span id="shortcutLabel">创建桌面与开始菜单快捷方式</span>
         </label>
       </div>
 
       <div class="cta-wrap">
-        <button class="options-toggle" id="optionsToggle" aria-controls="optionsPanel" aria-expanded="false">
+        <button class="options-toggle" id="optionsToggle" type="button" aria-controls="optionsPanel" aria-expanded="false">
           <span id="optionsToggleText">自定义安装选项</span>
           <svg class="chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
         </button>
-        <button class="primary-btn" id="installBtn">立即安装</button>
-        <div class="foot-note" id="footNote">安装到当前用户目录，无需管理员权限</div>
+        <button class="primary-btn" id="installBtn" type="button">立即安装</button>
+        <div class="foot-note" id="footNote">安装到当前用户目录，配置与日志保存在系统应用数据目录</div>
       </div>
     </div>
 
     <!-- Progress View -->
     <div class="view" id="viewProgress">
-      <div class="glass-card">
+      <div class="panel" style="gap:12px;">
         <div class="progress-head">
-          <span class="progress-title" id="progressTitle">正在准备安装...</span>
-          <span class="progress-pct" id="progressPct">0%</span>
+          <span class="progress-title" id="progressTitle">正在准备安装…</span>
+          <span class="progress-pct mono" id="progressPct">0%</span>
         </div>
         <div class="progress-track">
           <div class="progress-fill" id="progressFill"></div>
         </div>
         <div class="step-list" id="stepList">
-          <div class="step-item" data-step="0"><span class="step-dot">1</span><span id="stepText0">校验并释放主程序</span></div>
+          <div class="step-item" data-step="0"><span class="step-dot">1</span><span id="stepText0">校验 SHA-256 并释放主程序</span></div>
           <div class="step-item" data-step="1"><span class="step-dot">2</span><span id="stepText1">创建快捷方式与卸载入口</span></div>
           <div class="step-item" data-step="2"><span class="step-dot">3</span><span id="stepText2">完成安装校验</span></div>
         </div>
       </div>
+      <div class="foot-note" id="progressNote">安装或升级失败时自动回滚至原状</div>
     </div>
 
     <!-- Done View -->
     <div class="view" id="viewDone">
-      <div class="glass-card">
+      <div class="panel done-panel">
         <div class="done-badge">✓</div>
         <div class="done-title" id="doneTitle">OmniRec 已准备就绪</div>
         <div class="done-desc" id="doneDesc"></div>
       </div>
       <div class="cta-wrap">
         <div class="btn-row" id="doneInstallBtns">
-          <button class="primary-btn" id="launchBtn">立即启动</button>
-          <button class="secondary-btn" id="finishBtn">完成</button>
+          <button class="primary-btn" id="launchBtn" type="button" style="flex:1.4;">立即启动</button>
+          <button class="secondary-btn" id="finishBtn" type="button" style="flex:1;">完成</button>
         </div>
-        <button class="primary-btn" id="uninstallDoneBtn" style="display:none;">关闭窗口</button>
+        <button class="primary-btn" id="uninstallDoneBtn" type="button" style="display:none;">关闭窗口</button>
       </div>
     </div>
 
     <!-- Uninstall Confirm View -->
     <div class="view" id="viewUninstall">
-      <div class="error-box" id="uninstallError"></div>
-      <div class="glass-card">
-        <div class="info-list">
-          <div id="uninstLine1">将从本机移除 OmniRec 主程序、缓存与日志及桌面/开始菜单快捷方式。</div>
-          <div id="uninstLine2" style="color: var(--ok-text); font-weight: 600;">您的录制视频、数据库与平台账号配置将被完整保留。</div>
-          <div id="uninstPath" style="font-family: Consolas, monospace; font-size: 11.5px; color: var(--text-3); word-break: break-all;"></div>
-        </div>
-        <label class="check-row" style="margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border-soft);">
-          <input type="checkbox" id="purgeDataCheck" />
-          <span id="purgeDataLabel">同时删除账号与设置数据（保留录像）</span>
-        </label>
+      <div class="error-box" id="uninstallError">
+        <span id="uninstallErrorText"></span>
+        <button class="error-retry-btn" id="uninstallRetryBtn" type="button"></button>
       </div>
+
+      <div class="diff-grid">
+        <div class="diff-box">
+          <div class="diff-head remove"><span id="diffRemoveHead">将移除</span></div>
+          <ul id="diffRemoveList"></ul>
+        </div>
+        <div class="diff-box">
+          <div class="diff-head keep"><span id="diffKeepHead">完整保留</span></div>
+          <ul id="diffKeepList"></ul>
+        </div>
+      </div>
+
+      <label class="purge-card" id="purgeCard">
+        <div>
+          <div class="purge-title" id="purgeDataLabel">同时删除账号与设置数据</div>
+          <div class="purge-desc" id="purgeDataDesc">仅清理归属本安装的数据库、房间与 WebView2 登录态，录像绝不删除</div>
+        </div>
+        <input type="checkbox" id="purgeDataCheck" style="width:15px;height:15px;margin-top:2px;accent-color:var(--rec);flex-shrink:0;" />
+      </label>
+
+      <div class="path-meta mono" id="uninstPath"></div>
+
       <div class="cta-wrap">
         <div class="btn-row">
-          <button class="primary-btn danger" id="confirmUninstallBtn">确认卸载</button>
-          <button class="secondary-btn" id="cancelUninstallBtn">取消</button>
+          <button class="primary-btn danger" id="confirmUninstallBtn" type="button" style="flex:1.4;">确认卸载</button>
+          <button class="secondary-btn" id="cancelUninstallBtn" type="button" style="flex:1;">取消</button>
         </div>
       </div>
     </div>
@@ -808,85 +941,119 @@ const I18N = {
     titleInstall: "安装 OmniRec",
     titleUpgrade: "升级 OmniRec",
     titleUninstall: "卸载 OmniRec",
-    subtitleInstall: "多平台直播录制与弹幕同步桌面端",
-    subtitleUninstall: "卸载桌面客户端（保留录像与配置）",
-    subtitleUninstallPurge: "卸载桌面客户端并清理本安装的配置",
-    ffmpegOk: "已检测到 FFmpeg",
-    ffmpegMissing: "未检测到 FFmpeg · 录制前请先安装 FFmpeg",
-    upgradePill: "检测到已安装版本 · 保留数据覆盖升级",
-    dirLabel: "安装目录",
-    browse: "浏览...",
-    shortcut: "创建桌面快捷方式（同时创建开始菜单入口）",
+    subtitleInstall: "跨平台直播监控、无损录制与本地回放工作室",
+    subtitleUpgrade: "检测到已有安装 · 原子覆盖升级并完整保留数据",
+    subtitleUninstall: "仅移除主程序与运行缓存 · 录像与账号完整保留",
+    subtitleUninstallPurge: "移除主程序与本安装配置 · 本地录像仍完整保留",
+    ffmpegOk: "已就绪：FFmpeg",
+    ffmpegMissing: "未检测到 FFmpeg（稍后可在设置配置）",
+    noAdminBadge: "无需管理员权限",
+    upgradePill: "原地覆盖升级",
+    upgradeVerLabel: "版本变更",
+    upgradeDirLabel: "安装目录",
+    upgradeGuarantee: "账号、房间规则与录像将 100% 保留",
+    dirLabel: "安装位置",
+    browse: "浏览…",
+    shortcut: "创建桌面与开始菜单快捷方式",
     optShow: "自定义安装选项",
     optHide: "收起安装选项",
-    installBtn: "立即安装",
-    installAppRunning: "检测到 OmniRec 正在运行，请先关闭应用后再安装或升级。",
-    installDirNonEmpty: "目录非空，请选择新的 OmniRec 专用子目录",
-    upgradeBtn: "立即升级",
-    footNote: "安装到当前用户目录，数据与日志保存在系统应用数据目录",
+    installBtn: "立即安装 OmniRec",
+    upgradeBtn: "立即升级至 v{ver}",
+    installAppRunning: "检测到 OmniRec 正在运行，如正在录制请先停录并从托盘退出后重试。",
+    installDirNonEmpty: "目录非空，请选择新的 OmniRec 专用子目录。",
+    retryBtn: "重新检测并继续",
+    footNote: "配置存放在系统应用数据目录 · 录像默认保存至「视频\\omnirec」",
+    progressNoteInstall: "校验失败或写入中断时将自动回滚至原状",
+    progressNoteUninstall: "已自动保护所有数据库登记的录像与弹幕路径",
     step0: "校验 SHA-256 并释放主程序",
-    step1: "创建快捷方式与卸载入口",
-    step2: "完成安装校验",
-    progExtract: "正在释放并校验 OmniRec...",
-    progShortcut: "正在创建快捷方式与卸载信息...",
+    step1: "创建快捷方式与系统卸载登记",
+    step2: "完成完整性核验",
+    progExtract: "正在校验并释放 OmniRec…",
+    progShortcut: "正在创建快捷方式与系统登记…",
     progDone: "安装完成",
-    doneInstallTitle: "OmniRec 安装完成",
-    doneUpgradeTitle: "OmniRec 升级完成",
-    doneUninstallTitle: "已卸载 OmniRec",
-    doneUninstallDesc: "主程序、缓存与快捷方式已移除，您的录像和账号配置仍保存在本地。",
-    doneUninstallPurgedDesc: "已移除程序和可确认归属的账号配置。录像、共享档案及自定义目录保留在本地。",
-    launch: "立即启动",
+    progUninst: "正在移除主程序、缓存与快捷方式…",
+    doneInstallTitle: "OmniRec 已准备就绪",
+    doneUpgradeTitle: "已成功升级至 v{ver}",
+    doneUninstallTitle: "OmniRec 已卸载完成",
+    doneInstallDesc: "安装目录：{dir}",
+    doneUninstallDesc: "主程序、缓存日志与快捷方式已移除，您的录像和账号配置仍完整保存在本地。",
+    doneUninstallPurgedDesc: "已移除主程序与归属本安装的账号配置。录像、共享档案与自定义目录均已保留。",
+    launch: "立即启动 OmniRec",
     finish: "完成",
     closeWin: "关闭窗口",
-    uninstLine1: "将从本机移除 OmniRec 主程序、运行缓存/日志及快捷方式。",
-    uninstLine2: "您的录制视频、数据库与平台账号配置将被完整保留。",
-    uninstLine2Purge: "将清理本安装的数据库、房间与账号配置。录像、共享档案与自定义目录保留。",
-    purgeDataLabel: "同时删除账号与设置数据（保留录像）",
+    diffRemoveHead: "将移除",
+    diffKeepHead: "完整保留",
+    remApp: "主程序与快捷方式",
+    remCache: "播放缓存与运行日志",
+    remProfile: "数据库、房间与登录凭据",
+    keepMedia: "全部录制视频与弹幕",
+    keepProfile: "数据库、房间与账号配置",
+    keepWebview: "WebView2 登录状态",
+    keepShared: "共享档案与自定义目录",
+    purgeDataLabel: "同时删除账号与设置数据",
+    purgeDataDesc: "仅清理归属本安装的 %APPDATA% 配置与 WebView2 登录态，绝不删除录像",
     confirmUninst: "确认卸载",
-    cancel: "取消",
-    progUninst: "正在移除程序与快捷方式..."
+    confirmUninstPurge: "卸载并清理配置",
+    cancel: "取消"
   },
   en: {
     titleInstall: "Install OmniRec",
     titleUpgrade: "Upgrade OmniRec",
     titleUninstall: "Uninstall OmniRec",
-    subtitleInstall: "Multi-platform live recording & danmaku studio",
-    subtitleUninstall: "Uninstall desktop app (recordings & settings kept)",
-    subtitleUninstallPurge: "Uninstall desktop app and remove its profile",
-    ffmpegOk: "FFmpeg detected",
-    ffmpegMissing: "FFmpeg not found · Install before recording",
-    upgradePill: "Existing install detected · Data preserved",
-    dirLabel: "Install folder",
-    browse: "Browse...",
-    shortcut: "Create Desktop shortcut (Start Menu always added)",
+    subtitleInstall: "Live monitoring, lossless recording & local replay studio",
+    subtitleUpgrade: "Existing install detected · Atomic upgrade with data preserved",
+    subtitleUninstall: "Removes app & cache only · Recordings and accounts stay safe",
+    subtitleUninstallPurge: "Removes app & its profile · Recordings always stay safe",
+    ffmpegOk: "FFmpeg ready",
+    ffmpegMissing: "FFmpeg not found (configurable later in Settings)",
+    noAdminBadge: "User-scope · No admin",
+    upgradePill: "In-place upgrade",
+    upgradeVerLabel: "Version",
+    upgradeDirLabel: "Install folder",
+    upgradeGuarantee: "Accounts, rooms & recordings are 100% preserved",
+    dirLabel: "Install location",
+    browse: "Browse…",
+    shortcut: "Create Desktop and Start Menu shortcuts",
     optShow: "Customize options",
     optHide: "Hide options",
-    installBtn: "Install Now",
-    installAppRunning: "OmniRec is running. Close it before installing or upgrading.",
-    installDirNonEmpty: "This folder is not empty. Choose a new folder for OmniRec.",
-    upgradeBtn: "Upgrade Now",
-    footNote: "Installs for current user · Data & logs use standard system folders",
+    installBtn: "Install OmniRec",
+    upgradeBtn: "Upgrade to v{ver}",
+    installAppRunning: "OmniRec is running. Stop active recordings and quit from the tray, then retry.",
+    installDirNonEmpty: "This folder is not empty. Please choose a new dedicated folder.",
+    retryBtn: "Retry now",
+    footNote: "Settings in %APPDATA% · Default recordings in Videos\\omnirec",
+    progressNoteInstall: "Automatically rolls back to the previous state if anything fails",
+    progressNoteUninstall: "All database-registered recordings and danmaku archives are protected",
     step0: "Verify SHA-256 & extract binary",
     step1: "Create shortcuts & uninstall entry",
-    step2: "Finalize installation",
-    progExtract: "Extracting & verifying OmniRec...",
-    progShortcut: "Creating shortcuts & app registration...",
+    step2: "Finalize integrity check",
+    progExtract: "Verifying & extracting OmniRec…",
+    progShortcut: "Creating shortcuts & app registration…",
     progDone: "Installation complete",
+    progUninst: "Removing binaries, cache & shortcuts…",
     doneInstallTitle: "OmniRec is ready",
-    doneUpgradeTitle: "OmniRec upgraded",
+    doneUpgradeTitle: "Upgraded to v{ver}",
     doneUninstallTitle: "OmniRec uninstalled",
-    doneUninstallDesc: "App binaries, cache, and shortcuts were removed. Recordings and account data were kept.",
-    doneUninstallPurgedDesc: "Removed the application and its identified profile. Recordings, shared profiles and custom directories were kept.",
+    doneInstallDesc: "Installed to: {dir}",
+    doneUninstallDesc: "Binaries, cache, logs and shortcuts were removed. Recordings and account data were kept.",
+    doneUninstallPurgedDesc: "Removed app and its owned profile. Recordings, shared profiles and custom folders were kept.",
     launch: "Launch OmniRec",
     finish: "Done",
     closeWin: "Close",
-    uninstLine1: "Removes the OmniRec executable, cache/logs, and Start Menu/Desktop shortcuts.",
-    uninstLine2: "Your recordings, database, and saved credentials will be preserved.",
-    uninstLine2Purge: "Remove this installation’s database, rooms and accounts. Keep recordings, shared profiles and custom directories.",
-    purgeDataLabel: "Also delete account & settings data (keep recordings)",
+    diffRemoveHead: "Will Remove",
+    diffKeepHead: "Will Keep",
+    remApp: "App binary & shortcuts",
+    remCache: "Playback cache & logs",
+    remProfile: "Database, rooms & credentials",
+    keepMedia: "All recordings & danmaku",
+    keepProfile: "Database, rooms & accounts",
+    keepWebview: "WebView2 sign-in sessions",
+    keepShared: "Shared profiles & custom paths",
+    purgeDataLabel: "Also delete account & settings data",
+    purgeDataDesc: "Removes only this install's %APPDATA% profile & WebView2 state; recordings are never deleted",
     confirmUninst: "Uninstall",
-    cancel: "Cancel",
-    progUninst: "Removing application & shortcuts..."
+    confirmUninstPurge: "Uninstall & Purge Data",
+    cancel: "Cancel"
   }
 };
 
@@ -895,8 +1062,9 @@ const state = {
   dark: !!BOOT.dark,
   mode: BOOT.mode === "uninstall" ? "uninstall" : "install",
   existing: !!BOOT.existingInstall,
+  existingVersion: BOOT.existingVersion || null,
   ffmpegFound: !!BOOT.ffmpegFound,
-  optionsOpen: false,
+  optionsOpen: !BOOT.existingInstall,
   busy: false,
   browsing: false,
   purged: false,
@@ -911,8 +1079,12 @@ function send(cmd, payload = {}) {
   }
 }
 
-function t(key) {
-  return (I18N[state.lang] && I18N[state.lang][key]) || key;
+function t(key, vars = {}) {
+  let raw = (I18N[state.lang] && I18N[state.lang][key]) || key;
+  for (const [k, v] of Object.entries(vars)) {
+    raw = raw.replaceAll("{" + k + "}", String(v));
+  }
+  return raw;
 }
 
 function showView(id) {
@@ -929,59 +1101,115 @@ function applyTheme() {
   document.getElementById("themeBtn").innerHTML = state.dark ? SUN_ICON : MOON_ICON;
 }
 
+function setListItems(el, items) {
+  el.innerHTML = "";
+  for (const item of items) {
+    const li = document.createElement("li");
+    li.textContent = item.text;
+    if (item.cls) li.className = item.cls;
+    el.appendChild(li);
+  }
+}
+
 function renderTexts() {
   const uninstall = state.mode === "uninstall";
+  const purgeChecked = document.getElementById("purgeDataCheck").checked;
+  const ver = BOOT.version || "0.1.0";
+
   document.getElementById("heroTitle").textContent =
     t(uninstall ? "titleUninstall" : state.existing ? "titleUpgrade" : "titleInstall");
-  document.getElementById("doneTitle").textContent = t(uninstall ? "doneUninstallTitle" : state.existing ? "doneUpgradeTitle" : "doneInstallTitle");
-  document.getElementById("doneDesc").textContent = uninstall ? t(state.purged ? "doneUninstallPurgedDesc" : "doneUninstallDesc") : state.installDir;
-  if (state.readyErrorKey) {
-    document.getElementById("readyError").textContent = t(state.readyErrorKey);
-  }
-  document.getElementById("versionPill").textContent = "v" + BOOT.version;
+  document.getElementById("heroSub").textContent = uninstall
+    ? t(purgeChecked ? "subtitleUninstallPurge" : "subtitleUninstall")
+    : t(state.existing ? "subtitleUpgrade" : "subtitleInstall");
+
+  document.getElementById("versionPill").textContent =
+    !uninstall && state.existing && state.existingVersion && state.existingVersion !== ver
+      ? "v" + state.existingVersion + " → v" + ver
+      : "v" + ver;
   document.getElementById("langBtn").textContent = state.lang === "zh" ? "EN" : "中";
-  const purgeChecked = document.getElementById("purgeDataCheck").checked;
-  document.getElementById("heroSub").textContent =
-    state.mode === "uninstall"
-      ? (purgeChecked ? t("subtitleUninstallPurge") : t("subtitleUninstall"))
-      : t("subtitleInstall");
 
   const pillRow = document.getElementById("pillRow");
   pillRow.innerHTML = "";
-  if (state.mode === "install") {
+  if (!uninstall) {
     const ff = document.createElement("span");
-    ff.className = "status-pill " + (state.ffmpegFound ? "ok" : "warn");
+    ff.className = "badge " + (state.ffmpegFound ? "ok" : "warn");
     ff.textContent = t(state.ffmpegFound ? "ffmpegOk" : "ffmpegMissing");
     pillRow.appendChild(ff);
-
     if (state.existing) {
       const up = document.createElement("span");
-      up.className = "status-pill upgrade";
+      up.className = "badge ok";
       up.textContent = t("upgradePill");
       pillRow.appendChild(up);
+    } else {
+      const na = document.createElement("span");
+      na.className = "badge";
+      na.textContent = t("noAdminBadge");
+      pillRow.appendChild(na);
     }
+  }
+
+  // Upgrade box
+  const upBox = document.getElementById("upgradeBox");
+  upBox.classList.toggle("show", !uninstall && state.existing);
+  document.getElementById("upgradeVerLabel").textContent = t("upgradeVerLabel");
+  document.getElementById("upgradeVerValue").textContent =
+    state.existingVersion ? ("v" + state.existingVersion + " → v" + ver) : ("→ v" + ver);
+  document.getElementById("upgradeDirLabel").textContent = t("upgradeDirLabel");
+  document.getElementById("upgradeDirValue").textContent = state.installDir;
+  document.getElementById("upgradeGuarantee").textContent = t("upgradeGuarantee");
+
+  if (state.readyErrorKey) {
+    document.getElementById("readyErrorText").textContent = t(state.readyErrorKey);
+    document.getElementById("readyRetryBtn").textContent = t("retryBtn");
   }
 
   document.getElementById("dirLabel").textContent = t("dirLabel");
   document.getElementById("browseBtn").textContent = t("browse");
   document.getElementById("shortcutLabel").textContent = t("shortcut");
   document.getElementById("optionsToggleText").textContent = state.optionsOpen ? t("optHide") : t("optShow");
-  document.getElementById("installBtn").textContent = state.existing ? t("upgradeBtn") : t("installBtn");
+  document.getElementById("installBtn").textContent = state.existing ? t("upgradeBtn", { ver }) : t("installBtn");
   document.getElementById("footNote").textContent = t("footNote");
+  document.getElementById("progressNote").textContent = t(uninstall ? "progressNoteUninstall" : "progressNoteInstall");
 
   document.getElementById("stepText0").textContent = t("step0");
   document.getElementById("stepText1").textContent = t("step1");
   document.getElementById("stepText2").textContent = t("step2");
+
+  document.getElementById("doneTitle").textContent = uninstall
+    ? t("doneUninstallTitle")
+    : state.existing
+      ? t("doneUpgradeTitle", { ver })
+      : t("doneInstallTitle");
+  document.getElementById("doneDesc").textContent = uninstall
+    ? t(state.purged ? "doneUninstallPurgedDesc" : "doneUninstallDesc")
+    : state.installDir;
   document.getElementById("launchBtn").textContent = t("launch");
   document.getElementById("finishBtn").textContent = t("finish");
   document.getElementById("uninstallDoneBtn").textContent = t("closeWin");
 
-  document.getElementById("uninstLine1").textContent = t("uninstLine1");
-  const line2 = document.getElementById("uninstLine2");
-  line2.textContent = purgeChecked ? t("uninstLine2Purge") : t("uninstLine2");
-  line2.style.color = purgeChecked ? "var(--danger)" : "var(--ok-text)";
+  // Uninstall 2-column checklist
+  document.getElementById("diffRemoveHead").textContent = t("diffRemoveHead");
+  document.getElementById("diffKeepHead").textContent = t("diffKeepHead");
+  const removeItems = [
+    { text: t("remApp") },
+    { text: t("remCache") }
+  ];
+  if (purgeChecked) removeItems.push({ text: t("remProfile"), cls: "em-danger" });
+  setListItems(document.getElementById("diffRemoveList"), removeItems);
+
+  const keepItems = [{ text: t("keepMedia"), cls: "em-safe" }];
+  if (purgeChecked) {
+    keepItems.push({ text: t("keepShared") });
+  } else {
+    keepItems.push({ text: t("keepProfile") });
+    keepItems.push({ text: t("keepWebview") });
+  }
+  setListItems(document.getElementById("diffKeepList"), keepItems);
+
+  document.getElementById("purgeCard").classList.toggle("checked", purgeChecked);
   document.getElementById("purgeDataLabel").textContent = t("purgeDataLabel");
-  document.getElementById("confirmUninstallBtn").textContent = t("confirmUninst");
+  document.getElementById("purgeDataDesc").textContent = t("purgeDataDesc");
+  document.getElementById("confirmUninstallBtn").textContent = t(purgeChecked ? "confirmUninstPurge" : "confirmUninst");
   document.getElementById("cancelUninstallBtn").textContent = t("cancel");
   document.getElementById("uninstPath").textContent = state.installDir;
 }
@@ -989,7 +1217,9 @@ function renderTexts() {
 function setProgress(pct, stage) {
   const clamped = Math.max(0, Math.min(100, pct | 0));
   document.getElementById("progressPct").textContent = clamped + "%";
-  document.getElementById("progressFill").style.width = clamped + "%";
+  const fill = document.getElementById("progressFill");
+  fill.style.width = clamped + "%";
+  fill.classList.toggle("danger", state.mode === "uninstall");
   const titles = [t("progExtract"), t("progShortcut"), t("progDone")];
   document.getElementById("progressTitle").textContent =
     state.mode === "uninstall" ? t("progUninst") : (titles[stage] || t("progExtract"));
@@ -1021,15 +1251,20 @@ function showError(msg, installDirError, readyErrorKey = null) {
   state.busy = false;
   if (state.mode === "uninstall") {
     showView("viewUninstall");
-    const box = document.getElementById("uninstallError");
-    box.textContent = msg;
-    box.classList.add("show");
+    document.getElementById("uninstallErrorText").textContent = msg;
+    const retryBtn = document.getElementById("uninstallRetryBtn");
+    const isRunning = /运行|running/i.test(msg);
+    retryBtn.textContent = t("retryBtn");
+    retryBtn.classList.toggle("show", isRunning);
+    document.getElementById("uninstallError").classList.add("show");
   } else {
     showView("viewReady");
     state.readyErrorKey = readyErrorKey;
-    const box = document.getElementById("readyError");
-    box.textContent = msg;
-    box.classList.add("show");
+    document.getElementById("readyErrorText").textContent = msg;
+    const retryBtn = document.getElementById("readyRetryBtn");
+    retryBtn.textContent = t("retryBtn");
+    retryBtn.classList.toggle("show", readyErrorKey === "installAppRunning");
+    document.getElementById("readyError").classList.add("show");
     if (installDirError) {
       setOptionsOpen(true);
       document.getElementById("installDirInput").focus();
@@ -1092,6 +1327,36 @@ window.__installerEvent = function (ev) {
   }
 };
 
+function startInstall() {
+  if (state.busy || state.browsing) return;
+  state.readyErrorKey = null;
+  document.getElementById("readyError").classList.remove("show");
+  state.busy = true;
+  state.installDir = document.getElementById("installDirInput").value.trim();
+  showView("viewProgress");
+  document.getElementById("stepList").style.display = "flex";
+  setProgress(2, 0);
+  send("install", {
+    dir: state.installDir,
+    desktopShortcut: document.getElementById("shortcutCheck").checked,
+    lang: state.lang
+  });
+}
+
+function startUninstall() {
+  if (state.busy) return;
+  document.getElementById("uninstallError").classList.remove("show");
+  state.busy = true;
+  showView("viewProgress");
+  document.getElementById("stepList").style.display = "none";
+  setProgress(35, 0);
+  send("uninstall", {
+    dir: state.installDir,
+    purgeData: document.getElementById("purgeDataCheck").checked,
+    lang: state.lang
+  });
+}
+
 // Wire controls
 document.getElementById("dragArea").addEventListener("mousedown", (e) => {
   if (e.button === 0) send("drag");
@@ -1125,21 +1390,8 @@ document.getElementById("browseBtn").addEventListener("click", () => {
   document.getElementById("installBtn").disabled = true;
   send("browse", { currentDir: document.getElementById("installDirInput").value, lang: state.lang });
 });
-document.getElementById("installBtn").addEventListener("click", () => {
-  if (state.busy || state.browsing) return;
-  state.readyErrorKey = null;
-  document.getElementById("readyError").classList.remove("show");
-  state.busy = true;
-  state.installDir = document.getElementById("installDirInput").value.trim();
-  showView("viewProgress");
-  document.getElementById("stepList").style.display = "flex";
-  setProgress(2, 0);
-  send("install", {
-    dir: state.installDir,
-    desktopShortcut: document.getElementById("shortcutCheck").checked,
-    lang: state.lang
-  });
-});
+document.getElementById("installBtn").addEventListener("click", startInstall);
+document.getElementById("readyRetryBtn").addEventListener("click", startInstall);
 document.getElementById("launchBtn").addEventListener("click", () => {
   send("launch", { exePath: state.installedExe, lang: state.lang });
 });
@@ -1147,21 +1399,9 @@ document.getElementById("finishBtn").addEventListener("click", () => send("close
 document.getElementById("uninstallDoneBtn").addEventListener("click", () => send("close"));
 document.getElementById("cancelUninstallBtn").addEventListener("click", () => send("close"));
 document.getElementById("purgeDataCheck").addEventListener("change", () => renderTexts());
-document.getElementById("confirmUninstallBtn").addEventListener("click", () => {
-  if (state.busy) return;
-  document.getElementById("uninstallError").classList.remove("show");
-  state.busy = true;
-  showView("viewProgress");
-  document.getElementById("stepList").style.display = "none";
-  setProgress(35, 0);
-  send("uninstall", {
-    dir: state.installDir,
-    purgeData: document.getElementById("purgeDataCheck").checked,
-    lang: state.lang
-  });
-});
+document.getElementById("confirmUninstallBtn").addEventListener("click", startUninstall);
+document.getElementById("uninstallRetryBtn").addEventListener("click", startUninstall);
 
-// Prevent browser refresh / context menu so it feels native.
 window.addEventListener("contextmenu", (e) => e.preventDefault());
 window.addEventListener("keydown", (e) => {
   if (e.key === "F5" || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "r")) {
@@ -1172,7 +1412,7 @@ window.addEventListener("keydown", (e) => {
 // Boot
 document.getElementById("installDirInput").value = state.installDir;
 applyTheme();
-renderTexts();
+setOptionsOpen(state.optionsOpen);
 showView(state.mode === "uninstall" ? "viewUninstall" : "viewReady");
 </script>
 </body>
