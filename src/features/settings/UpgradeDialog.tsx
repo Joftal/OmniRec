@@ -30,18 +30,19 @@ export function UpdateCenter({ isMac, dirty, onTasks }: {
           preference("resume", "");
           notify.success(tr.current("settings.upgradeInstalled", { version }));
         } else if (status) {
+          preference("resume", "");
           notify.warning(tr.current(status === "restored" ? "settings.upgradeRestored" : "settings.upgradeUnconfirmed"));
         }
       }).catch(notify.error);
     }, 250);
-    const run = async () => {
-      const res = await checkUpdates(Boolean(preference("resume")));
+    const run = async (resume = false) => {
+      const res = await checkUpdates(resume);
       if (live && res?.hasUpdate) {
         notify.info(tr.current("settings.aboutUpdateAvailable", { version: res.latestVersion, current: version }));
       }
     };
-    const delay = window.setTimeout(() => void run().catch(() => undefined), 9000);
-    const timer = window.setInterval(() => void checkUpdates(false).catch(() => undefined), 3600000);
+    const delay = window.setTimeout(() => void run(!!preference("resume")).catch(() => undefined), 9000);
+    const timer = window.setInterval(() => void run().catch(() => undefined), 3600000);
     return () => {
       live = false;
       window.clearTimeout(ready);
@@ -172,6 +173,7 @@ export default function UpgradeDialog({
     if (!asset || active.current || !isTauri()) return;
     active.current = true;
     setDownloading(true); setError(""); setPaused(false); setTicket(""); setTasks(null);
+    restored.current = true;
     preference("resume", latest);
     let line = initial;
     try {

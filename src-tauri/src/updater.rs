@@ -453,15 +453,7 @@ pub async fn check_for_updates(state: &AppState, route: &str) -> UpdateCheckResu
         .max_by_key(|(_, t)| t.issued)
         .and_then(|(source, target)| {
             target.remember(data).ok()?;
-            if result
-                .latest_version
-                .as_deref()
-                .and_then(parse_version)
-                .zip(parse_version(&target.version))
-                .is_some_and(|(v, t)| v > t)
-            {
-                return None;
-            }
+            // An unsigned mirror cannot mask a valid signed offer.
             result = target.result(current, source, std::mem::take(&mut result.releases));
             Some(target)
         });
@@ -507,6 +499,7 @@ async fn download_to_dir(
     url: &str,
     dir: &Path,
     target: &Target,
+    allow_switch: bool,
     mut progress: impl FnMut(u64, &str),
 ) -> anyhow::Result<PathBuf> {
     let path = target.file(dir);
@@ -557,10 +550,19 @@ async fn download_to_dir(
     );
     progress(done, "downloading");
     let mut last = Instant::now();
+    let began = last;
+    let resumed_from = done;
     while let Some(chunk) = resp.chunk().await.map_err(reqwest::Error::without_url)? {
         done += chunk.len() as u64;
         ensure!(done <= size, "Oversized package");
         file.write_all(&chunk).await?;
+        if began.elapsed() > Duration::from_secs(30)
+            && done - resumed_from < 32 * 1024 * began.elapsed().as_secs()
+            && allow_switch
+        {
+            file.flush().await?;
+            anyhow::bail!("Slow download");
+        }
         if last.elapsed() >= PROGRESS_EMIT_INTERVAL {
             progress(done, "downloading");
             last = Instant::now();
@@ -621,7 +623,7 @@ pub async fn download(
         };
         let res = tokio::select! {
             _=cancelled()=>anyhow::bail!("cancelled"),
-            r=download_to_dir(&client,&url,&dir,&target,progress)=>r
+            r=download_to_dir(&client,&url,&dir,&target,route=="auto" && line=="github",progress)=>r
         };
         match res {
             Ok(path) => {
@@ -1184,6 +1186,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resume_requires_the_exact_signed_byte_range() {
+        use axum::{routing::get, Router};
+        let server = Router::new().route(
+            "/ok",
+            get(|| async {
+                (
+                    reqwest::StatusCode::PARTIAL_CONTENT,
+                    [("Content-Range", "bytes 3-5/6")],
+                    "def",
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}/ok", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+        let resp = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(url)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(verify_range(&resp, 3, 6).unwrap(), 3);
+        assert!(verify_range(&resp, 2, 6).is_err());
+        assert!(verify_range(&resp, 3, 7).is_err());
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn download_to_dir_streams_and_atomically_renames() {
         use axum::{routing::get, Router};
 
@@ -1227,7 +1261,7 @@ mod tests {
             b"old",
         )
         .unwrap();
-        let path = download_to_dir(&client, &url, dir.path(), &target, |done, _| {
+        let path = download_to_dir(&client, &url, dir.path(), &target, false, |done, _| {
             last_done = done
         })
         .await

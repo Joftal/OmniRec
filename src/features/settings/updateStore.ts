@@ -32,6 +32,7 @@ export function showUpdates(open = true) {
 }
 
 export function deferUpdate(version: string, skip: boolean) {
+  preference("resume", "");
   preference(skip ? "skip" : "later", skip ? version : String(Date.now() + day));
   showUpdates(false);
 }

@@ -91,6 +91,14 @@ OmniRec 在本地保存应用数据库、账号状态、任务记录、弹幕文
 
 运行时数据、日志和录制文件不属于源码的一部分。提交代码前请检查 Git 工作区，确认没有意外加入数据库、媒体文件、凭据或调试日志。
 
+## 桌面更新
+
+在「设置 → 关于」检查版本。默认使用 GitHub，选择「自动切换」或「GH-Proxy」后，第三方 gh-proxy.com 可以收到公开版本和安装包请求。请先确认服务条款适用于你的分发场景。取消下载会保留可续传的部分，后台下载不会中断录制。安装前请保存设置，等待任务完成后再确认重启。未签名或无法核验的更新仅提供官方手动入口。
+
+维护者在 GitHub 仓库变量 `OMNIREC_UPDATE_PUBLIC_KEY` 配置 Ed25519 的 32 字节原始公钥（标准 Base64），在受保护的发布环境中保管同一密钥对的 PKCS#8 PEM 私钥 `OMNIREC_UPDATE_PRIVATE_KEY`。从 main 正式发布时，工作流为完整安装包生成独立签名的 `update.json`，有效期 90 天。macOS 自动替换还要求同一团队的 Developer ID 签名和公证。请在首个公开版本编译前配置公钥，旧版客户端需要手动升级一次。
+
+非发布预览构建可指定独立的 `test_update_key` 公钥。仅此类客户端识别 `OMNIREC_TEST_UPDATE_ORIGIN=http://127.0.0.1:端口`。下载 Actions 工件并核对摘要后，用本地测试密钥和 `VERSION` 运行 `node scripts/ci/sign-update.mjs <安装包目录> [说明文件]`。测试源在 `/github/` 和 `/proxy/` 下提供 `latest/download/update.json` 和 `download/v<版本>/<文件名>`，仅对本机开放。测试密钥不得用于正式发布。
+
 ## 目录结构
 
 ```text

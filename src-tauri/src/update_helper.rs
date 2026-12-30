@@ -137,17 +137,22 @@ impl Plan {
             .stderr(std::process::Stdio::null())
             .spawn()?;
         for _ in 0..600 {
-            if child.try_wait()?.is_some() {
+            if child
+                .try_wait()
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Unknown child state"))?
+                .is_some()
+            {
                 return Ok(false);
             }
             if fs::read_to_string(&ready).is_ok_and(|s| s == self.new) {
-                self.stage("installed")?;
+                // Never roll back a running app if writing the final receipt fails.
+                let _ = self.stage("installed");
                 let _ = fs::remove_file(ready);
                 return Ok(true);
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        self.stage("unconfirmed")?;
+        let _ = self.stage("unconfirmed");
         Err(io::Error::new(
             io::ErrorKind::TimedOut,
             "Startup not confirmed",

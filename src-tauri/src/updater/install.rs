@@ -146,6 +146,9 @@ fn prepare(
     let mut input = child.stdin.take().context("Update pipe")?;
     writeln!(input, "{}", serde_json::to_string(&plan)?)?;
     let mut reader = BufReader::new(child.stdout.take().context("Update handshake")?);
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
     let mut reply = String::new();
     reader.read_line(&mut reply)?;
     ensure!(
@@ -156,9 +159,6 @@ fn prepare(
             "Unable to stage the update. Check install permissions or install manually."
         )
     );
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
     Ok((input, plan.nonce))
 }
 
@@ -232,9 +232,7 @@ pub fn before_start(data: &Path) -> Result<()> {
         WAITING.store(true, Ordering::Release);
     } else if data.join("update.lock").try_exists()? {
         let _guard = update_bridge::lock(data)?;
-        if journal(data)
-            .is_some_and(|j| !matches!(j["stage"].as_str(), Some("installed" | "restored")))
-        {
+        if journal(data).is_some() {
             ensure!(
                 data.join("omnirec.db").is_file()
                     && fs::metadata(data.join("secret.bin"))?.len() == 32,
@@ -265,4 +263,24 @@ pub fn app_ready(state: &AppState) -> Result<String> {
         }
     }
     Ok(String::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn upgrade_never_regenerates_a_missing_or_mismatched_key() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let db = crate::db::Db::open(&data.join("omnirec.db")).unwrap();
+        let challenge = db.upgrade_challenge().unwrap();
+        verify_profile(data, &challenge).unwrap();
+        let key = data.join("secret.bin");
+        fs::rename(&key, data.join("original")).unwrap();
+        assert!(verify_profile(data, &challenge).is_err());
+        assert!(!key.exists());
+        fs::write(&key, [0; 32]).unwrap();
+        assert!(verify_profile(data, &challenge).is_err());
+        assert_eq!(fs::read(&key).unwrap(), vec![0; 32]);
+    }
 }

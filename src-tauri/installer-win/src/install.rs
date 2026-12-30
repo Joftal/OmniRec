@@ -377,6 +377,53 @@ impl From<&str> for TargetDirError {
     }
 }
 
+/// Versions before the standard-profile change appended a second line.
+/// Accept it *only* during an in-place install, never as uninstall authority.
+/// An old local profile must not silently turn into a blank system profile.
+fn compatible_legacy_install(
+    dir: &Path,
+    registered: Option<&Path>,
+    external: Option<&Path>,
+) -> bool {
+    let marker = dir.join(MARKER);
+    if !registered.is_some_and(|r| same_location(r, dir))
+        || !marker
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() <= 80)
+    {
+        return false;
+    }
+    let Ok(receipt) = std::fs::read_to_string(marker) else {
+        return false;
+    };
+    let mut lines = receipt.lines();
+    let Some(hash) = lines.next() else {
+        return false;
+    };
+    let profile = lines.next();
+    if lines.next().is_some()
+        || !dir
+            .join("omnirec.exe")
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file())
+        || !crate::payload::sha256_file(&dir.join("omnirec.exe")).is_ok_and(|(_, h)| h == hash)
+    {
+        return false;
+    }
+    match profile {
+        Some("system") => external.is_none() && !dir.join("data/omnirec.db").exists(),
+        Some("external") => external.is_some_and(|root| {
+            root.is_absolute()
+                && root.join("omnirec.db").is_file()
+                && root
+                    .join("secret.bin")
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() == 32)
+        }),
+        _ => false,
+    }
+}
+
 /// 只在空目录、可验证的产品安装或留有归属凭据的目录安装。
 /// 已登记的有效安装须原位升级，主程序与其他文件混放时拒绝覆盖。
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -394,7 +441,11 @@ pub fn check_target_dir_policy(
             return Err("所选目录含有无法确认为 OmniRec 的同名程序".into());
         }
         if install_dir.join(MARKER).exists() && install_hash(install_dir).is_none() {
-            return Err("安装标记冲突，请选择新的专用目录".into());
+            let external = std::env::var_os("OMNIREC_DATA_DIR").map(PathBuf::from);
+            if compatible_legacy_install(install_dir, registered_dir, external.as_deref()) {
+                return Ok(());
+            }
+            return Err("无法核对旧版本安装标记或数据路径，请保留原数据并检查安装目录".into());
         }
         if registered_dir.is_some_and(|dir| same_location(dir, install_dir))
             && (has_existing_install(install_dir) || install_hash(install_dir).is_some())
@@ -462,6 +513,42 @@ pub fn is_reusable_preserved_dir(dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_profile_requires_registered_matching_install_and_paired_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("omnirec.exe"), b"old").unwrap();
+        let (_, hash) = crate::payload::sha256_file(&root.join("omnirec.exe")).unwrap();
+        let mark =
+            |class: &str| std::fs::write(root.join(MARKER), format!("{hash}\n{class}")).unwrap();
+        mark("system");
+        assert!(compatible_legacy_install(root, Some(root), None));
+        assert!(!compatible_legacy_install(root, None, None));
+        mark("local");
+        assert!(!compatible_legacy_install(root, Some(root), None));
+        mark("external");
+        assert!(!compatible_legacy_install(root, Some(root), None));
+        let profile = tempfile::tempdir().unwrap();
+        std::fs::write(profile.path().join("omnirec.db"), b"fixture").unwrap();
+        assert!(!compatible_legacy_install(
+            root,
+            Some(root),
+            Some(profile.path())
+        ));
+        std::fs::write(profile.path().join("secret.bin"), [0; 32]).unwrap();
+        assert!(compatible_legacy_install(
+            root,
+            Some(root),
+            Some(profile.path())
+        ));
+        std::fs::write(root.join("omnirec.exe"), b"changed").unwrap();
+        assert!(!compatible_legacy_install(
+            root,
+            Some(root),
+            Some(profile.path())
+        ));
+    }
 
     #[test]
     fn cli_parses_pack_self_test_silent_and_uninstall() {
