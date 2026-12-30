@@ -15,21 +15,14 @@ pub(super) fn current() -> Result<PathBuf> {
     Ok(app.into())
 }
 
-fn run_checked(cmd: &mut Command) -> Result<String> {
-    let out = cmd.output()?;
-    ensure!(
-        out.status.success(),
-        "{} failed: {}",
-        cmd.get_program().to_string_lossy(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(String::from_utf8(out.stdout)?.trim().into())
+pub(super) fn validate(app: &Path, version: &str) -> Result<()> {
+    validate_with(app, version, &Probe::new(20, None))
 }
 
-pub(super) fn validate(app: &Path, version: &str) -> Result<()> {
+fn validate_with(app: &Path, version: &str, probe: &Probe<'_>) -> Result<()> {
     ensure!(app.symlink_metadata()?.is_dir(), "Invalid bundle");
     let prop = |k: &str| {
-        run_checked(
+        probe.run(
             Command::new("/usr/libexec/PlistBuddy")
                 .args(["-c", &format!("Print :{k}")])
                 .arg(app.join("Contents/Info.plist")),
@@ -50,7 +43,7 @@ pub(super) fn validate(app: &Path, version: &str) -> Result<()> {
             && exe.parent() == Some(app.join("Contents/MacOS").as_path()),
         "Unexpected executable"
     );
-    run_checked(
+    probe.run(
         Command::new("/usr/bin/lipo")
             .arg(exe)
             .args(["-verify_arch", "arm64"]),
@@ -60,7 +53,7 @@ pub(super) fn validate(app: &Path, version: &str) -> Result<()> {
             .map(|v| v.parse::<u32>())
             .collect::<Result<Vec<_>, _>>()
     };
-    let os = run_checked(Command::new("/usr/bin/sw_vers").arg("-productVersion"))?;
+    let os = probe.run(Command::new("/usr/bin/sw_vers").arg("-productVersion"))?;
     ensure!(
         components(&os)? >= components(&prop("LSMinimumSystemVersion")?)?,
         "This update requires a newer macOS"
@@ -70,47 +63,69 @@ pub(super) fn validate(app: &Path, version: &str) -> Result<()> {
     Ok(())
 }
 
-fn mount(path: &Path, version: &str, copy: Option<&Path>) -> Result<()> {
-    let mount = tempfile::tempdir()?;
-    run_checked(
-        Command::new("/usr/bin/hdiutil")
-            .args([
-                "attach",
-                "-readonly",
-                "-nobrowse",
-                "-noautoopen",
-                "-mountpoint",
-            ])
-            .arg(mount.path())
-            .arg(path),
-    )?;
-    let source = mount.path().join("OmniRec.app");
+fn mount(path: &Path, version: &str, copy: Option<&Path>, probe: &Probe<'_>) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    // Never recursively delete a mountpoint, even on an interrupted attach.
+    let mount = tempfile::tempdir()?.keep();
     let result = (|| -> Result<()> {
-        validate(&source, version)?;
+        probe.run(
+            Command::new("/usr/bin/hdiutil")
+                .args([
+                    "attach",
+                    "-readonly",
+                    "-nobrowse",
+                    "-noautoopen",
+                    "-mountpoint",
+                ])
+                .arg(&mount)
+                .arg(path),
+        )?;
+        let source = mount.join("OmniRec.app");
+        validate_with(&source, version, probe)?;
         if let Some(dest) = copy {
-            run_checked(Command::new("/usr/bin/ditto").arg(source).arg(dest))?;
-            validate(dest, version)?;
+            probe.run(Command::new("/usr/bin/ditto").arg(source).arg(dest))?;
+            validate_with(dest, version, probe)?;
         }
         Ok(())
     })();
-    if let Err(e) = run_checked(
-        Command::new("/usr/bin/hdiutil")
-            .arg("detach")
-            .arg(mount.path()),
-    ) {
-        let _ = mount.keep();
-        return Err(e);
+    // Cleanup has its own deadline and must finish even after a pause.
+    let mounted = || -> Result<bool> {
+        if !mount.try_exists()? {
+            return Ok(false);
+        }
+        Ok(mount.metadata()?.dev()
+            != mount
+                .parent()
+                .context("Missing mount parent")?
+                .metadata()?
+                .dev())
+    };
+    for _ in 0..2 {
+        if !mounted()? {
+            break;
+        }
+        let _ = Probe::new(8, None).run(Command::new("/usr/bin/hdiutil").arg("detach").arg(&mount));
+    }
+    ensure!(
+        !mounted()?,
+        Notice(text(
+            "无法卸载更新镜像，请在访达中推出后重试。",
+            "Eject the update disk image in Finder and retry."
+        ))
+    );
+    if mount.try_exists()? {
+        fs::remove_dir(mount)?;
     }
     result
 }
 
-pub(super) fn check(path: &Path, version: &str) -> Result<()> {
+pub(super) fn check(path: &Path, version: &str, probe: &Probe<'_>) -> Result<()> {
     let app = current()?;
     tempfile::tempdir_in(app.parent().context("Missing parent")?).context(Notice(text(
         "安装目录不可写，请将 OmniRec 移到可写的应用程序目录后重试。",
         "The installation folder is read-only. Move OmniRec to a writable Applications folder and retry."
     )))?;
-    mount(path, version, None)
+    mount(path, version, None, probe)
 }
 
 fn swap(a: &Path, b: &Path) -> Result<()> {
@@ -141,7 +156,7 @@ pub(super) fn run() -> Result<()> {
         .rand_bytes(0)
         .tempdir_in(parent)?;
     let next = staging.path().join("OmniRec.app");
-    mount(&plan.package, &plan.new, Some(&next))?;
+    mount(&plan.package, &plan.new, Some(&next), &Probe::new(90, None))?;
     let guard = plan.takeover()?;
     if let Err(e) = plan
         .stage("replacing")

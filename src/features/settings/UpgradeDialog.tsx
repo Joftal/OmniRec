@@ -10,7 +10,7 @@ import {
 } from "../../lib/ipc";
 import { useNotify } from "../../lib/notify";
 import { version } from "../../../package.json";
-import { checkUpdates, deferUpdate, preference, showUpdates, useUpdates } from "./updateStore";
+import { checkUpdates, deferUpdate, preference, showUpdates, updateBusy, useUpdates } from "./updateStore";
 
 export function UpdateCenter({ isMac, dirty, onTasks }: {
   isMac: boolean; dirty: () => boolean; onTasks: () => void;
@@ -58,7 +58,7 @@ export function UpdateCenter({ isMac, dirty, onTasks }: {
       await run();
     };
     const delay = window.setTimeout(() => void startup().catch(() => undefined), 9000);
-    const timer = window.setInterval(() => void run().catch(() => undefined), 3600000);
+    const timer = window.setInterval(() => void run().catch(() => undefined), 60000);
     return () => {
       live = false;
       window.clearTimeout(readyTimer);
@@ -130,7 +130,7 @@ export default function UpgradeDialog({
   const [tasks, setTasks] = useState<ActiveTask[] | null>(null);
   const [downloading, setDownloading] = useState(false);
   const [progress, setProgress] = useState<UpdateDownloadProgress | null>(null);
-  const [ticket, setTicket] = useState("");
+  const [ticket, setTicket] = useState<{ id: string; version: string } | null>(null);
   const [installing, setInstalling] = useState(false);
   const [remind, setRemind] = useState(false);
   const [error, setError] = useState("");
@@ -143,7 +143,9 @@ export default function UpgradeDialog({
   const offline = !updateResult || updateResult.source === "offline";
   const available = !offline && updateResult.hasUpdate && !!latest;
   const asset = available ? updateResult.installerAsset : null;
-  const ready = !!ticket && !!asset;
+  const ready = !!ticket;
+  const replacement = ticket && asset && latest !== ticket.version;
+  const displayed = ticket?.version ?? (available ? latest : "");
   const idle = tasks?.length === 0;
   const percent = progress?.totalBytes ? Math.min(100, Math.floor(progress.downloadedBytes * 100 / progress.totalBytes)) : 0;
 
@@ -157,7 +159,8 @@ export default function UpgradeDialog({
   }, []);
 
   useEffect(() => {
-    setTicket(""); setTasks(null); setProgress(null); setError(""); setRemind(false);
+    if (ticket) return;
+    setTasks(null); setProgress(null); setError(""); setRemind(false);
     setPaused(!!latest && preference("resume") === "pause:" + latest);
   }, [latest]);
 
@@ -183,13 +186,14 @@ export default function UpgradeDialog({
   useEffect(() => {
     const status = installing ? t("settings.upgradeInstalling") : downloading ? t("settings.upgradeDownloadingShort") + " " + percent + "%"
       : remind ? t("settings.upgradeAwait") : ready ? t("settings.upgradeReady") : paused ? t("settings.upgradePaused") : "";
-    useUpdates.setState({ status, busy: downloading || installing || discarding || ready });
+    useUpdates.setState({ status, busy: updateBusy(downloading, installing, discarding) });
   }, [downloading, installing, discarding, paused, percent, ready, remind, t]);
 
   const download = useCallback(async (initial: UpdateRoute) => {
-    if (!asset || active.current || !isTauri()) return;
+    if (!asset || active.current || !isTauri() || useUpdates.getState().checking) return;
     active.current = true;
-    setDownloading(true); setError(""); setPaused(false); setTicket(""); setTasks(null);
+    useUpdates.setState({ busy: true });
+    setDownloading(true); setError(""); setPaused(false); setTicket(null); setTasks(null); setRemind(false); setProgress(null);
     restored.current = true;
     preference("resume", latest);
     let line = initial;
@@ -199,7 +203,7 @@ export default function UpgradeDialog({
         try {
           const response = await appDownloadUpdate(latest, line);
           if (!cancel.current) {
-            setTicket(response.ticket);
+            setTicket({ id: response.ticket, version: latest });
             if (!useUpdates.getState().open) notify.success(t("settings.upgradeReady"));
             return;
           }
@@ -220,6 +224,7 @@ export default function UpgradeDialog({
       if (!useUpdates.getState().open) notify.error(err);
     } finally {
       active.current = false;
+      useUpdates.setState({ busy: false });
       setDownloading(false);
     }
   }, [latest, asset, notify, t]);
@@ -251,7 +256,7 @@ export default function UpgradeDialog({
     try {
       await appDiscardUpdate();
       preference("resume", "");
-      setTicket(""); setError(""); setTasks(null); setPaused(false); setRemind(false); setProgress(null);
+      setTicket(null); setError(""); setTasks(null); setPaused(false); setRemind(false); setProgress(null);
     } catch (err) { setError(describeError(err)); }
     finally { setDiscarding(false); }
   }
@@ -262,16 +267,16 @@ export default function UpgradeDialog({
   }
 
   async function install() {
-    if (!ticket || !idle || installing) return;
+    if (!ticket || !idle || installing || checking || discarding) return;
     if (dirty()) { setError(t("settings.upgradeDirty")); return; }
     setInstalling(true); setError("");
-    try { await appInstallUpdate(ticket); }
+    try { await appInstallUpdate(ticket.id); }
     catch (err) {
       setInstalling(false);
       const list = await activeTasks().catch(() => null);
       setTasks(list);
       if (list?.length === 0) {
-        setTicket(""); setPaused(true); setRemind(false);
+        setTicket(null); setPaused(true); setRemind(false);
         preference("resume", "pause:" + latest);
       }
       setError(describeError(err));
@@ -286,12 +291,12 @@ export default function UpgradeDialog({
         <div className="space-y-4">
           <div className="flex flex-wrap items-center gap-2 rounded-panel bg-canvas px-3 py-2">
             <span className="font-mono text-heading font-semibold">v{currentVersion}</span>
-            {available && <><ArrowRight size={15} className="text-muted" aria-hidden />
-              <span className="font-mono text-heading font-semibold text-accent-text">v{latest}</span></>}
+            {displayed && <><ArrowRight size={15} className="text-muted" aria-hidden />
+              <span className="font-mono text-heading font-semibold text-accent-text">v{displayed}</span></>}
             <span className="ml-auto text-caption text-muted" title={updateResult ? sourceLabel(updateResult.source) : ""}>
               {asset ? (isMac ? "macOS · arm64" : "Windows · x64") : t(available ? "settings.upgradeBadgeAvailable" : "settings.aboutCurrentVersion")}
             </span>
-            {!ready && <Button variant="ghost" size="sm" aria-label={t("settings.aboutCheckUpdate")} disabled={downloading || checking}
+            {!installing && <Button variant="ghost" size="sm" aria-label={t("settings.aboutCheckUpdate")} disabled={downloading || checking || discarding}
               onClick={() => { setError(""); void onRecheck().catch(notify.error); }}>
               <RefreshCw size={14} className={cx(checking && "animate-spin")} aria-hidden />
             </Button>}
@@ -299,6 +304,11 @@ export default function UpgradeDialog({
           {ready ? (
             <div className="space-y-3">
               <p className="flex items-center gap-2 text-body font-medium text-ok"><CheckCircle2 size={16} />{t("settings.upgradeVerified")}</p>
+              {replacement && <div className="space-y-2 rounded-card border border-line p-3 text-caption">
+                <p>{t("settings.upgradeNewer", { version: latest })}</p>
+                <Button size="sm" variant="ghost" disabled={checking || installing || discarding}
+                  onClick={() => void download(route)}>{t("settings.upgradeReplace", { version: latest })}</Button>
+              </div>}
               {!idle && <div className="space-y-2 rounded-card border border-warn/35 bg-warn/10 p-3 text-caption text-warn">
                 <p className="flex items-start gap-2"><AlertTriangle size={16} className="shrink-0" />
                   {tasks ? t("settings.upgradeActiveTasksWarning", { count: tasks.length }) : t("settings.upgradeUnknown")}</p>
@@ -342,7 +352,7 @@ export default function UpgradeDialog({
             {(ready || paused) && !downloading && !installing && <Button variant="ghost" disabled={discarding || checking} onClick={() => void discard()}>{t("settings.upgradeDiscard")}</Button>}
             {ready ? <>
               <Button variant="ghost" disabled={installing || discarding} onClick={() => {setRemind(false); onOpenChange(false);}}>{t("settings.upgradeLaterInstall")}</Button>
-              {idle || installing ? <Button variant="primary" disabled={discarding} loading={installing} loadingLabel={t("settings.upgradeInstalling")} onClick={() => void install()}>{t("settings.upgradeInstall")}</Button>
+              {idle || installing ? <Button variant="primary" disabled={checking || discarding} loading={installing} loadingLabel={t("settings.upgradeInstalling")} onClick={() => void install()}>{replacement ? t("settings.upgradeInstallVersion", { version: ticket.version }) : t("settings.upgradeInstall")}</Button>
                 : <Button variant="primary" onClick={() => {setRemind(!remind); onOpenChange(false);}}>{t(remind ? "settings.upgradeCancelRemind" : "settings.upgradeRemind")}</Button>}
             </> : downloading ? <>
               <Button variant="ghost" onClick={() => { cancel.current = "pause"; void appCancelUpdate().catch(notify.error); }}>{t("settings.upgradePause")}</Button>

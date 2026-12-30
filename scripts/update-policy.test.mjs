@@ -60,3 +60,66 @@ test("renewal authenticates the original release and preserves immutable asset i
   assert.deepEqual(m.assets,manifest.assets);
   assert.equal(m.expires-m.issued,90*86400);
 });
+
+test("pending installers allow checks, failed checks retry early and manual checks bypass the timer", async t => {
+  const storage = new Map();
+  const realNow = Date.now;
+  let now = realNow();
+  let calls = 0;
+  let response;
+  const minute = 60000;
+  globalThis.localStorage = {getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value)};
+  globalThis.testUpdateRequest = () => {
+    calls++;
+    if (response instanceof Error) throw response;
+    return response;
+  };
+  const server = await createServer({
+    configFile: false, appType: "custom",
+    server: {middlewareMode: true, hmr: false, ws: false, watch: null},
+    optimizeDeps: {noDiscovery: true},
+    plugins: [{name: "stub-updater", load(id) {
+      if (id.endsWith("/lib/ipc.ts")) return "export const isTauri=()=>true; export const appCheckUpdate=async()=>globalThis.testUpdateRequest()";
+    }}],
+  });
+  t.after(async () => {
+    Date.now = realNow;
+    delete globalThis.testUpdateRequest;
+    delete globalThis.localStorage;
+    await server.close();
+  });
+  const {checkUpdates, preference, useUpdates, updateBusy} = await server.ssrLoadModule("/src/features/settings/updateStore.ts");
+  Date.now = () => now;
+  preference("resume", "0.2.1");
+  useUpdates.setState({status:"Update ready",busy:updateBusy(false,false,false)});
+  const latest = {source:"github",latestVersion:"0.2.2",hasUpdate:true,installerAsset:{name:"new"}};
+  response = latest;
+  assert.equal(await checkUpdates(false), latest);
+  assert.equal(preference("resume"), "0.2.1");
+  await checkUpdates(false);
+  assert.equal(calls, 1);
+  for (const [failure, delay] of [
+    [{source:"offline"},15],
+    [{...latest,source:"jsdelivr",installerAsset:null,error:"missing"},30],
+    [{...latest,source:"cache"},30],
+    [new Error("IPC"),15],
+  ]) {
+    response = failure;
+    if (failure instanceof Error) await assert.rejects(checkUpdates(true),/IPC/);
+    else await checkUpdates(true);
+    const before = calls;
+    assert.equal(preference("checked"), "");
+    now += delay * minute - 1;
+    await checkUpdates(false);
+    assert.equal(calls,before);
+    response = latest;
+    now += 1;
+    assert.equal(await checkUpdates(false), latest);
+    assert.equal(calls,before+1);
+    assert.equal(preference("retry"), "");
+  }
+  for (const flags of [[true,false,false],[false,true,false],[false,false,true]]) {
+    useUpdates.setState({busy:updateBusy(...flags)});
+    assert.equal(await checkUpdates(true), undefined);
+  }
+});

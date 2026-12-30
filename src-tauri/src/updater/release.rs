@@ -180,6 +180,10 @@ impl Target {
     }
     // A reissue may extend expiry, but may never silently replace the same binary.
     pub fn remember(&self, data: &Path) -> Result<()> {
+        self.check_trust(data, true)
+    }
+
+    pub(super) fn check_trust(&self, data: &Path, persist: bool) -> Result<()> {
         let path = data.join(if test_key().is_some() {
             "preview-update.json"
         } else {
@@ -197,6 +201,9 @@ impl Target {
             if self.issued == issued && new == old {
                 return Ok(());
             }
+        }
+        if !persist {
+            return Ok(());
         }
         let tmp = tempfile::NamedTempFile::new_in(data)?;
         serde_json::to_writer(&tmp, &(self.issued, &self.version, &self.hash))?;
@@ -237,11 +244,18 @@ mod tests {
         }
         let temp = tempfile::tempdir().unwrap();
         good.remember(temp.path()).unwrap();
+        let mut next = good.clone();
+        next.version = "1.0.0-rc.3".into();
+        next.issued += 1;
+        next.check_trust(temp.path(), false).unwrap();
+        good.remember(temp.path()).unwrap();
         let mut replay = good.clone();
         replay.issued -= 1;
         assert!(replay.remember(temp.path()).is_err());
         replay.issued += 2;
         replay.hash = "replaced".into();
         assert!(replay.remember(temp.path()).is_err());
+        next.remember(temp.path()).unwrap();
+        assert!(good.check_trust(temp.path(), false).is_err());
     }
 }

@@ -546,6 +546,13 @@ pub async fn check_for_updates(state: &AppState, route: &str) -> UpdateCheckResu
             candidates.push(("cache", Ok(t)));
         }
     }
+    // A local copy can restore an interrupted download but cannot establish
+    // whether a newer version is available online.
+    let online_version = candidates
+        .iter()
+        .filter(|(s, _)| *s != "cache")
+        .filter_map(|(_, t)| parse_version(&t.as_ref().ok()?.version))
+        .max();
     let mut valid: Vec<_> = candidates
         .into_iter()
         .filter_map(|(source, t)| Some((source, t.ok()?)))
@@ -553,16 +560,42 @@ pub async fn check_for_updates(state: &AppState, route: &str) -> UpdateCheckResu
     valid.sort_by_cached_key(|(_, t)| std::cmp::Reverse((parse_version(&t.version), t.issued)));
     let mut offer = OFFER.lock().unwrap();
     *offer = None;
+    let mut ready = READY.lock().unwrap();
     for (source, target) in valid {
-        if target.remember(data).is_err() {
+        // Keep the committed trust record and ticket for the user's existing
+        // package until they actually choose to replace it.
+        let pending = ready
+            .as_ref()
+            .is_some_and(|(_, t)| t.version != target.version);
+        if target.check_trust(data, !pending).is_err() {
             failure = FeedError::Invalid;
             continue;
         }
+        if let Some((_, saved)) = ready.as_mut() {
+            if saved.version == target.version && saved.hash == target.hash {
+                *saved = target.clone();
+            }
+        }
         result = target.result(current, source, std::mem::take(&mut result.releases));
+        if source == "cache" && online_version != parse_version(&target.version) {
+            result.error = Some(
+                text(
+                    "仅使用已校验的本地更新，稍后将重新检查。",
+                    "Using a verified cached update. Will check again later.",
+                )
+                .into(),
+            );
+        }
         *offer = Some(target);
         return result;
     }
-    if result.has_update || matches!(failure, FeedError::Invalid | FeedError::Expired) {
+    if failure == FeedError::NoUpgrade && !result.has_update {
+        // A verified "already current" response is useful even if history is offline.
+        if result.source == "offline" || result.latest_version.is_none() {
+            result.source = "verified".into();
+            result.latest_version = Some(current.clone());
+        }
+    } else {
         result.error = Some(
             match failure {
                 FeedError::Expired => text(
@@ -611,6 +644,12 @@ async fn cancelled() {
 }
 
 fn verify_range(resp: &reqwest::Response, offset: u64, size: u64) -> anyhow::Result<u64> {
+    ensure!(
+        resp.headers()
+            .get(reqwest::header::CONTENT_ENCODING)
+            .is_none_or(|encoding| encoding.as_bytes().eq_ignore_ascii_case(b"identity")),
+        "Unsupported content encoding"
+    );
     let start = match resp.status() {
         reqwest::StatusCode::OK => 0,
         reqwest::StatusCode::PARTIAL_CONTENT => {
@@ -670,14 +709,37 @@ async fn download_to_dir(
             "Not enough space to download. Free up disk space and retry."
         ))
     );
-    let mut req = client
-        .get(url)
-        .header(reqwest::header::ACCEPT_ENCODING, "identity");
-    if offset > 0 {
-        req = req.header(reqwest::header::RANGE, format!("bytes={offset}-"));
+    let get = || {
+        client
+            .get(url)
+            .header(reqwest::header::ACCEPT_ENCODING, "identity")
+    };
+    let mut resp = if offset > 0 {
+        get().header(reqwest::header::RANGE, format!("bytes={offset}-"))
+    } else {
+        get()
     }
-    let mut resp = req.send().await.map_err(reqwest::Error::without_url)?;
-    let mut done = verify_range(&resp, offset, size)?;
+    .send()
+    .await
+    .map_err(reqwest::Error::without_url)?;
+    // Only an explicit range rejection or inconsistent partial response warrants
+    // a full request. Preserve progress on ordinary outages and HTTP errors.
+    let mut done = match verify_range(&resp, offset, size) {
+        Ok(n) => n,
+        Err(_)
+            if offset > 0
+                && matches!(
+                    resp.status(),
+                    reqwest::StatusCode::PARTIAL_CONTENT
+                        | reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+                ) =>
+        {
+            drop(resp);
+            resp = get().send().await.map_err(reqwest::Error::without_url)?;
+            verify_range(&resp, 0, size)?
+        }
+        Err(error) => return Err(error),
+    };
     if done == 0 && part.try_exists()? {
         std::fs::remove_file(&part)?;
     }
@@ -746,6 +808,7 @@ pub async fn download(
     let dir = cache(state);
     std::fs::create_dir_all(&dir)?;
     ensure!(dir.symlink_metadata()?.is_dir(), "Invalid cache");
+    READY.lock().unwrap().take();
     crate::update_files::clear_cache(&dir, Some(&target.asset.name))?;
     let tmp = tempfile::NamedTempFile::new_in(&dir)?;
     std::io::Write::write_all(&mut tmp.as_file(), target.raw.as_bytes())?;
@@ -788,9 +851,7 @@ pub async fn download(
     }
     Err(last.unwrap_or_else(|| anyhow::anyhow!(text("更新源不可用", "Update source unavailable"))))
 }
-pub use install::{
-    app_ready, apply, before_start, complete_drain, helper_mode, release_monitor, waiting_for_ui,
-};
+pub use install::{app_ready, apply, before_start, complete_drain, helper_mode, waiting_for_ui};
 
 async fn fetch_static_feed(
     client: &reqwest::Client,
@@ -1341,6 +1402,91 @@ mod tests {
             "OmniRec-0.2.0-Windows-x64-setup.exe"
         );
         assert!(select_installer_asset_for(&assets, "linux", "x86_64").is_none());
+    }
+
+    #[tokio::test]
+    async fn rejected_resume_falls_back_once_but_outages_preserve_progress() {
+        use axum::{
+            http::{HeaderMap, StatusCode},
+            response::IntoResponse,
+            routing::get,
+            Router,
+        };
+        use base64::Engine;
+        use sha2::Digest;
+        use std::sync::{atomic::AtomicUsize, Arc};
+
+        for mode in ["refused", "wrong-range", "outage", "corrupt"] {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let requests = hits.clone();
+            let server = Router::new().route(
+                "/",
+                get(move |headers: HeaderMap| {
+                    let i = requests.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        assert_eq!(headers["accept-encoding"], "identity");
+                        if i == 0 {
+                            assert_eq!(headers["range"], "bytes=3-");
+                            return match mode {
+                                "wrong-range" => (
+                                    StatusCode::PARTIAL_CONTENT,
+                                    [("Content-Range", "bytes 4-5/6")],
+                                    "ef",
+                                )
+                                    .into_response(),
+                                "outage" => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                                _ => StatusCode::RANGE_NOT_SATISFIABLE.into_response(),
+                            };
+                        }
+                        assert!(!headers.contains_key("range"));
+                        if mode == "corrupt" {
+                            "xxxxxx"
+                        } else {
+                            "abcdef"
+                        }
+                        .into_response()
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let task = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+            let d = tempfile::tempdir().unwrap();
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let target = Target {
+                version: "1.2.3".into(),
+                asset: ReleaseAsset {
+                    name: "OmniRec-v1.2.3-macOS-arm64.dmg".into(),
+                    size: 6,
+                    download_url: url.clone(),
+                },
+                hash: base64::engine::general_purpose::STANDARD
+                    .encode(sha2::Sha256::digest(b"abcdef")),
+                raw: String::new(),
+                issued: 0,
+                notes: String::new(),
+            };
+            let part = d.path().join(format!("{}.part", target.asset.name));
+            std::fs::write(&part, b"abc").unwrap();
+            let result = download_to_dir(&client, &url, d.path(), &target, false, |_, _| {}).await;
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                if mode == "outage" { 1 } else { 2 }
+            );
+            match mode {
+                "outage" => {
+                    assert!(result.is_err());
+                    assert_eq!(std::fs::read(&part).unwrap(), b"abc");
+                }
+                "corrupt" => {
+                    assert!(result.is_err() && !target.file(d.path()).exists() && !part.exists())
+                }
+                _ => assert_eq!(std::fs::read(result.unwrap()).unwrap(), b"abcdef"),
+            }
+            task.abort();
+        }
     }
 
     #[tokio::test]

@@ -9,7 +9,17 @@ export function preference(key: string, value?: string): string {
 }
 
 const saved = preference("route");
-const day = 86400000;
+const minute = 60000;
+const day = 1440 * minute;
+
+function scheduleRetry(now: number, delayMinutes: number) {
+  preference("checked", "");
+  preference("retry", String(now + delayMinutes * minute));
+}
+
+export function updateBusy(downloading: boolean, installing: boolean, discarding: boolean) {
+  return downloading || installing || discarding;
+}
 interface UpdateState {
   result: UpdateCheckResult | null;
   checking: boolean;
@@ -41,15 +51,27 @@ export async function checkUpdates(manual: boolean) {
   const { route, checking, busy, automatic } = useUpdates.getState();
   if (!isTauri() || checking || busy) return;
   const now = Date.now();
-  if (!manual && (!automatic || (now >= Number(preference("checked")) && now - Number(preference("checked")) < day))) return;
+  const checked = Number(preference("checked"));
+  const retry = Number(preference("retry"));
+  if (!manual && (!automatic || (checked > 0 && now >= checked && now - checked < day)
+    || (retry > now && retry - now <= 30 * minute))) return;
   useUpdates.setState({ checking: true });
 
   try {
     const result = await appCheckUpdate(route);
-    if (result.source !== "offline") preference("checked", String(now));
+    const offline = result.source === "offline";
+    const incomplete = offline || !!result.error || result.source === "cache";
+    if (incomplete) scheduleRetry(now, offline ? 15 : 30);
+    else {
+      preference("retry", "");
+      preference("checked", String(now));
+    }
     const skip = !manual && (preference("skip") === result.latestVersion || Number(preference("later")) > now);
     useUpdates.setState({ result });
-    return skip ? undefined : result;
+    return skip || (!manual && incomplete) ? undefined : result;
+  } catch (error) {
+    scheduleRetry(now, 15);
+    throw error;
   } finally {
     useUpdates.setState({ checking: false });
   }
