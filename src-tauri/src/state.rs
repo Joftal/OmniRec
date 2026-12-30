@@ -93,6 +93,13 @@ async fn resume_work(
     crate::commands::cleanup_stale_merge_locks(&data_dir.join("pending-merges"));
     db.auto_abandon_unfinished()?;
     db.reseal_credentials()?;
+    // Fail before scheduling background work if the upgraded profile cannot
+    // be loaded. Ordinary launches keep their existing best-effort behavior.
+    if crate::updater::waiting_for_ui() {
+        crate::credential::try_load_from_db(db)?;
+    } else {
+        crate::credential::load_from_db(db);
+    }
     let settings = crate::settings::load(db);
     db.locate_legacy_media(
         std::path::Path::new(&settings.media_root),
@@ -166,8 +173,6 @@ async fn resume_work(
         crate::commands::auto_merge::schedule(&recovery_app, None);
     });
 
-    // 账号凭据先灌进内存，之后所有 HTTP 请求按域名自动带上。
-    crate::credential::load_from_db(db);
     // 自动续期与复验是两条独立的循环：
     // - 续期每 12 小时问一次 cookie/info，需要时才轮换 Cookie；
     // - 复验每 30 分钟打一次 nav，只负责发现失效。

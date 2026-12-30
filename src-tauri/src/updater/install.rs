@@ -525,6 +525,18 @@ mod tests {
     }
 
     #[test]
+    fn upgrade_rejects_unreadable_account_metadata_even_with_a_valid_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&dir.path().join("omnirec.db")).unwrap();
+        db.exec_batch_for_test(
+            "INSERT INTO credential(platform, cookie, updated_at) VALUES('fixture', 'synthetic', 'invalid-date')",
+        ).unwrap();
+        db.reseal_credentials().unwrap();
+        check_existing(dir.path(), true).unwrap();
+        assert!(crate::credential::try_load_from_db(&db).is_err());
+    }
+
+    #[test]
     fn retained_profile_survives_and_explicit_purge_can_start_fresh() {
         let root = tempfile::tempdir().unwrap();
         let d = root.path();
