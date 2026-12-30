@@ -71,6 +71,16 @@ pub async fn app_download_update(
 }
 
 #[tauri::command]
+pub fn app_cached_update(state: State<'_, AppState>) -> Option<UpdateCheckResult> {
+    crate::updater::cached(&state)
+}
+
+#[tauri::command]
+pub fn app_discard_update(state: State<'_, AppState>) -> Result<(), AppError> {
+    crate::updater::discard(&state).map_err(crate::updater::user_error)
+}
+
+#[tauri::command]
 pub fn app_cancel_update() {
     crate::updater::cancel();
 }
@@ -83,8 +93,20 @@ pub async fn app_install_update(app: AppHandle, ticket: String) -> Result<(), Ap
 }
 
 #[tauri::command]
-pub async fn app_update_ready(state: State<'_, AppState>) -> Result<String, AppError> {
-    crate::updater::app_ready(&state).map_err(crate::updater::user_error)
+pub async fn app_update_ready(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, AppError> {
+    let result = crate::updater::app_ready(&state).map_err(crate::updater::user_error)?;
+    if result == "installed" {
+        if let Err(error) = state.finish_upgrade(&app).await {
+            tracing::error!(%error,"Failed to resume after upgrade");
+            crate::lifecycle::quit_now(&app);
+            return Err(error);
+        }
+        crate::updater::release_monitor();
+    }
+    Ok(result)
 }
 
 /// macOS 卸载与数据清理预检（只读扫描缓存、日志、配置档案字节数与当前活跃任务）。

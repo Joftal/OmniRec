@@ -50,6 +50,9 @@ mod thumbs;
 mod tray;
 mod uninstall_mac;
 mod update_bridge;
+mod update_files;
+#[cfg(windows)]
+mod update_registry;
 mod updater;
 mod view;
 mod window_state;
@@ -113,7 +116,7 @@ pub fn run() {
             app.manage(lock);
             if let Err(e) = updater::before_start(&paths.data_dir) {
                 tracing::error!(error = %e, "Update handoff failed");
-                std::process::exit(1);
+                exit_startup(&handle,1,i18n::text("无法确认更新或原档案完整性。请检查原数据目录、数据库及配套密钥，保留恢复点并重新运行安装程序。","Could not verify the update or original profile. Check the data folder, database and paired key. Keep recovery files and rerun setup."));
             }
 
             // 启动阶段只做轻量初始化：建目录 + 打开数据库 + 绑定回环端口 + 起监控循环。
@@ -127,6 +130,15 @@ pub fn run() {
             let media_fallback = state.media_fallback.clone();
             let log_fallback = state.log_fallback.clone();
             app.manage(state);
+            if updater::waiting_for_ui() {
+                let watchdog=handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(70)).await;
+                    if updater::waiting_for_ui() {
+                        exit_startup(&watchdog,1,i18n::text("更新后未能确认界面和数据，已保留恢复点，请重新启动。","Update startup could not be confirmed. Recovery files were kept. Please restart."));
+                    }
+                });
+            }
             #[cfg(target_os = "macos")]
             if let Err(err) = crate::lifecycle::install_macos_quit_handler() {
                 tracing::error!(%err, "无法安装 macOS 退出请求保护");
@@ -142,11 +154,11 @@ pub fn run() {
                     ))
                     .body(if i18n::is_english() {
                         format!(
-                            "{configured} is unavailable. New recordings are now saved to {actual}; the setting has been updated to the latter."
+                            "{configured} is unavailable. New recordings will use {actual} for this session."
                         )
                     } else {
                         format!(
-                            "{configured} 当前不可用，新录像已改存到 {actual}；设置里已同步为后者"
+                            "{configured} 当前不可用，本次启动的新录像改存到 {actual}"
                         )
                     })
                     .show()
@@ -358,6 +370,8 @@ pub fn run() {
             commands::app_check_update,
             commands::app_download_update,
             commands::app_cancel_update,
+            commands::app_discard_update,
+            commands::app_cached_update,
             commands::app_install_update,
             commands::app_update_ready,
             commands::app_uninstall_preview,

@@ -26,24 +26,7 @@ fn run_checked(cmd: &mut Command) -> Result<String> {
     Ok(String::from_utf8(out.stdout)?.trim().into())
 }
 
-pub(super) fn team(app: &Path) -> Result<String> {
-    let out = Command::new("/usr/bin/codesign")
-        .args(["-dv", "--verbose=4"])
-        .arg(app)
-        .output()?;
-    let s = String::from_utf8_lossy(&out.stderr);
-    let id = s
-        .lines()
-        .find_map(|l| l.strip_prefix("TeamIdentifier="))
-        .context("Missing team")?;
-    ensure!(
-        out.status.success() && id.len() == 10 && id.bytes().all(|b| b.is_ascii_alphanumeric()),
-        "Missing Developer ID"
-    );
-    Ok(id.into())
-}
-
-fn validate(app: &Path, version: &str) -> Result<()> {
+pub(super) fn validate(app: &Path, version: &str) -> Result<()> {
     ensure!(app.symlink_metadata()?.is_dir(), "Invalid bundle");
     let prop = |k: &str| {
         run_checked(
@@ -82,19 +65,8 @@ fn validate(app: &Path, version: &str) -> Result<()> {
         components(&os)? >= components(&prop("LSMinimumSystemVersion")?)?,
         "This update requires a newer macOS"
     );
-    run_checked(
-        Command::new("/usr/bin/codesign")
-            .args(["--verify", "--deep", "--strict"])
-            .arg(app),
-    )?;
-    if release::test_key().is_none() {
-        ensure!(team(app)? == team(&current()?)?, "Unexpected developer");
-        run_checked(
-            Command::new("/usr/sbin/spctl")
-                .args(["--assess", "--type", "execute"])
-                .arg(app),
-        )?;
-    }
+    // Distribution is developer-certificate free. The signed manifest pins
+    // the full DMG. Preserve quarantine attributes and all system launch checks.
     Ok(())
 }
 
@@ -165,16 +137,18 @@ pub(super) fn run() -> Result<()> {
     let install_lock = fs::File::open(&original)?;
     install_lock.try_lock()?;
     let staging = tempfile::Builder::new()
-        .prefix(".OmniRec-upgrade-")
+        .prefix(&format!(".OmniRec-upgrade-{}", plan.nonce))
+        .rand_bytes(0)
         .tempdir_in(parent)?;
     let next = staging.path().join("OmniRec.app");
     mount(&plan.package, &plan.new, Some(&next))?;
     let guard = plan.takeover()?;
-    plan.stage("replacing")?;
-    if let Err(e) = swap(&original, &next) {
-        plan.stage("restored")?;
-        drop(guard);
-        Command::new(&plan.executable).spawn()?;
+    if let Err(e) = plan
+        .stage("replacing")
+        .map_err(anyhow::Error::from)
+        .and_then(|_| swap(&original, &next))
+    {
+        plan.restart_old(guard);
         return Err(e);
     }
     // Keep the previous program on the installation volume until health is confirmed.
@@ -186,11 +160,27 @@ pub(super) fn run() -> Result<()> {
         && plan.compatible()
     {
         swap(&original, &next)?;
-        plan.stage("restored")?;
-        drop(guard);
-        Command::new(&plan.executable).spawn()?;
+        plan.restart_old(guard);
+        let _ = fs::remove_dir_all(backup);
     } else {
         plan.stage("unconfirmed")?;
     }
+    Ok(())
+}
+
+// Only the bundle in our deterministic transaction directory may be reclaimed.
+pub(super) fn cleanup(id: &str, version: &str) -> Result<()> {
+    let app = current()?;
+    let dir = app
+        .parent()
+        .context("Missing install folder")?
+        .join(format!(".OmniRec-upgrade-{id}"));
+    if !crate::update_files::regular(&dir, true) {
+        return Ok(());
+    }
+    let bundle = dir.join("OmniRec.app");
+    validate(&bundle, version)?;
+    fs::remove_dir_all(bundle)?;
+    fs::remove_dir(dir)?;
     Ok(())
 }

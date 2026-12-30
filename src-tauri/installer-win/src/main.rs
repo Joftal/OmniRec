@@ -8,6 +8,8 @@ mod install_receipt;
 mod payload;
 #[path = "../../src/session_cache.rs"]
 mod session_cache;
+#[path = "../../src/update_files.rs"]
+mod update_files;
 mod win_logic;
 
 #[cfg(windows)]
@@ -18,6 +20,9 @@ mod update_bridge;
 #[cfg(windows)]
 #[path = "../../src/update_helper.rs"]
 mod update_helper;
+#[cfg(windows)]
+#[path = "../../src/update_registry.rs"]
+mod update_registry;
 #[cfg(windows)]
 mod upgrade;
 #[cfg(windows)]

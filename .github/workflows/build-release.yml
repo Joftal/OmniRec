@@ -69,6 +69,10 @@ jobs:
             echo "::error::隔离测试仅接受非发布预览版和有效的 Ed25519 公钥"
             exit 1
           fi
+          if [[ "$PUBLISH" == true && ( "$GITHUB_REF" != refs/heads/main || -z "$OMNIREC_UPDATE_PUBLIC_KEY" ) ]]; then
+            echo "::error::正式发布需要 main 分支与更新清单公钥"
+            exit 1
+          fi
           node scripts/ci/set-version.mjs --check "$VERSION"
           if [[ "$VERSION" == *-* ]]; then IS_PRE=true; else IS_PRE=false; fi
           if [[ "$IS_PRE" != "$PRERELEASE" ]]; then
@@ -384,6 +388,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
+    environment: update-signing
     concurrency:
       group: publish-github-release
       cancel-in-progress: false
@@ -477,9 +482,8 @@ jobs:
             ')
             args+=("--latest=$latest")
           fi
-          if [[ -f release-assets/update.json ]]; then
-            attachments+=(release-assets/update.json)
-          fi
+          test -s release-assets/update.json
+          attachments+=(release-assets/update.json)
           gh release create "v$VERSION" "${attachments[@]}" release-assets/SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \

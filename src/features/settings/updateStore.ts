@@ -34,20 +34,21 @@ export function showUpdates(open = true) {
 export function deferUpdate(version: string, skip: boolean) {
   preference("resume", "");
   preference(skip ? "skip" : "later", skip ? version : String(Date.now() + day));
-  showUpdates(false);
+  useUpdates.setState({ status: "", open: false });
 }
 
 export async function checkUpdates(manual: boolean) {
   const { route, checking, busy, automatic } = useUpdates.getState();
   if (!isTauri() || checking || busy) return;
   const now = Date.now();
-  if (!manual && (!automatic || now - Number(preference("checked")) < day)) return;
+  if (!manual && (!automatic || (now >= Number(preference("checked")) && now - Number(preference("checked")) < day))) return;
   useUpdates.setState({ checking: true });
-  preference("checked", String(now));
+
   try {
     const result = await appCheckUpdate(route);
+    if (result.source !== "offline") preference("checked", String(now));
     const skip = !manual && (preference("skip") === result.latestVersion || Number(preference("later")) > now);
-    useUpdates.setState({ result: skip ? { ...result, hasUpdate: false } : result });
+    useUpdates.setState({ result });
     return skip ? undefined : result;
   } finally {
     useUpdates.setState({ checking: false });

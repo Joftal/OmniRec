@@ -24,29 +24,26 @@ impl Plan {
         let mut line = String::new();
         io::stdin().lock().read_line(&mut line)?;
         let plan: Plan = serde_json::from_str(&line)?;
-        check(
-            plan.nonce.len() == 36
-                && plan
-                    .nonce
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() || b == b'-')
-                && plan.data.is_absolute()
-                && plan.pid > 1,
-        )?;
+        check(crate::update_files::nonce(&plan.nonce) && plan.data.is_absolute() && plan.pid > 1)?;
         regular(&plan.data.join("omnirec.db"))?;
         regular(&plan.data.join("secret.bin"))?;
         Ok(plan)
     }
 
     pub fn stage(&self, stage: &str) -> io::Result<()> {
-        let mut f = tempfile::NamedTempFile::new_in(&self.data)?;
-        serde_json::to_writer(
-            &mut f,
-            &serde_json::json!({"stage":stage,"nonce":self.nonce,"old":self.old,"new":self.new}),
-        )?;
-        f.as_file().sync_all()?;
-        f.persist(self.data.join("update-state.json"))?;
-        Ok(())
+        crate::update_bridge::write_state(
+            &self.data,
+            &serde_json::json!({
+                "stage":stage,"nonce":self.nonce,"old":self.old,"new":self.new,
+                "executable":self.executable,"protocol":2
+            }),
+        )
+    }
+
+    pub fn restart_old(&self, guard: File) {
+        let _ = self.stage("restored");
+        drop(guard);
+        let _ = Command::new(&self.executable).spawn();
     }
 
     // Keep the update lock throughout takeover. Do not accept EOF as consent.
@@ -89,6 +86,15 @@ impl Plan {
             .write(true)
             .open(self.data.join("instance.lock"))?;
         instance.try_lock().map_err(io::Error::from)?;
+        if let Err(error) = self.snapshot() {
+            drop(instance);
+            self.restart_old(guard);
+            return Err(error);
+        }
+        Ok(guard)
+    }
+
+    fn snapshot(&self) -> io::Result<()> {
         self.stage("snapshot")?;
         // All DB connections have closed. Keep the entire set together, never
         // repair a live profile by copying a single old database over it.
@@ -119,8 +125,7 @@ impl Plan {
         }
         let saved = self.data.join(format!("upgrade-{}", self.nonce));
         fs::rename(recovery.path(), saved)?;
-        self.stage("prepared")?;
-        Ok(guard)
+        self.stage("prepared")
     }
 
     // A timeout with a live process requires manual recovery, never overwrite it.
@@ -136,7 +141,7 @@ impl Plan {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()?;
-        for _ in 0..600 {
+        for _ in 0..900 {
             if child
                 .try_wait()
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Unknown child state"))?
@@ -160,19 +165,9 @@ impl Plan {
     }
 
     pub fn compatible(&self) -> bool {
-        fn schema(path: &Path) -> Option<Vec<String>> {
-            let db = rusqlite::Connection::open_with_flags(
-                path,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )
-            .ok()?;
-            let mut stmt = db
-                .prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type,name")
-                .ok()?;
-            let rows = stmt.query_map([], |r| r.get(0)).ok()?;
-            rows.collect::<rusqlite::Result<_>>().ok()
-        }
-        let previous = self.data.join(format!("upgrade-{}/omnirec.db", self.nonce));
-        schema(&previous).is_some_and(|old| schema(&self.data.join("omnirec.db")) == Some(old))
+        crate::update_bridge::unchanged(
+            &self.data,
+            &self.data.join(format!("upgrade-{}", self.nonce)),
+        )
     }
 }

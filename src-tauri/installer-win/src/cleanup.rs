@@ -261,6 +261,10 @@ fn clean_local_runtime(
                 crate::session_cache::clean(&path)?;
                 remove_empty(&path)?;
             }
+            "updates" => {
+                crate::update_files::clear_cache(&path, None)?;
+                remove_empty(&path)?;
+            }
             "thumbs" => {
                 for file in fs::read_dir(&path)? {
                     let file = file?.path();
@@ -343,25 +347,15 @@ fn purge_profile(dir: &Path, protected: &[PathBuf]) -> io::Result<()> {
         if is_protected(&actual, protected) {
             return Ok(());
         }
-        files.push(name);
+        files.push(src);
     }
-    let backup = tempfile::tempdir_in(dir)?;
-    let mut staged = Vec::new();
-    for name in files {
-        let src = dir.join(name);
-        if let Err(err) = fs::rename(&src, backup.path().join(name)) {
-            let backup = backup.keep();
-            for previous in staged {
-                fs::rename(backup.join(previous), dir.join(previous)).map_err(|restore| {
-                    io::Error::other(format!("{err}; {restore}; {}", backup.display()))
-                })?;
-            }
-            fs::remove_dir(backup)?;
-            return Err(err);
+    for path in crate::update_files::profile_files(dir)? {
+        if is_protected(&path, protected) {
+            return Err(io::Error::other("Protected update profile"));
         }
-        staged.push(name);
+        files.push(path);
     }
-    backup.close()?;
+    crate::update_files::purge(dir, &files)?;
     // 勾选 --purge-data 清除数据库后，同步按白名单清理 pending-merges/ 内的合并锁与断点凭据
     // （仅限 *.lock / *.json 且避开受保护路径），保留任何外部/用户文件。
     let pending = dir.join("pending-merges");

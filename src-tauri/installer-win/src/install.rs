@@ -445,6 +445,9 @@ pub fn check_target_dir_policy(
             if compatible_legacy_install(install_dir, registered_dir, external.as_deref()) {
                 return Ok(());
             }
+            if install_dir.join("data/omnirec.db").exists() {
+                return Err("检测到旧便携档案，请保留整个 data 目录。退出旧版后，使用 OMNIREC_DATA_DIR 指向原档案并在独立目录安装".into());
+            }
             return Err("无法核对旧版本安装标记或数据路径，请保留原数据并检查安装目录".into());
         }
         if registered_dir.is_some_and(|dir| same_location(dir, install_dir))

@@ -916,7 +916,7 @@
       <label class="purge-card" id="purgeCard">
         <div>
           <div class="purge-title" id="purgeDataLabel">同时删除账号与设置数据</div>
-          <div class="purge-desc" id="purgeDataDesc">仅清理归属本安装的数据库、房间与 WebView2 登录态，录像绝不删除</div>
+          <div class="purge-desc" id="purgeDataDesc">仅清理归属本安装的数据库、升级恢复点与 WebView2 登录态，录像绝不删除</div>
         </div>
         <input type="checkbox" id="purgeDataCheck" style="width:15px;height:15px;margin-top:2px;accent-color:var(--rec);flex-shrink:0;" />
       </label>
@@ -985,13 +985,13 @@ const I18N = {
     diffKeepHead: "完整保留",
     remApp: "主程序与快捷方式",
     remCache: "播放缓存与运行日志",
-    remProfile: "数据库、房间与登录凭据",
+    remProfile: "数据库、凭据与升级恢复点",
     keepMedia: "全部录制视频与弹幕",
     keepProfile: "数据库、房间与账号配置",
     keepWebview: "WebView2 登录状态",
     keepShared: "共享档案与自定义目录",
     purgeDataLabel: "同时删除账号与设置数据",
-    purgeDataDesc: "仅清理归属本安装的 %APPDATA% 配置与 WebView2 登录态，绝不删除录像",
+    purgeDataDesc: "仅清理归属本安装的 %APPDATA% 配置、升级恢复点与 WebView2 登录态，绝不删除录像",
     confirmUninst: "确认卸载",
     confirmUninstPurge: "卸载并清理配置",
     cancel: "取消"
@@ -1044,13 +1044,13 @@ const I18N = {
     diffKeepHead: "Will Keep",
     remApp: "App binary & shortcuts",
     remCache: "Playback cache & logs",
-    remProfile: "Database, rooms & credentials",
+    remProfile: "Profile & update backups",
     keepMedia: "All recordings & danmaku",
     keepProfile: "Database, rooms & accounts",
     keepWebview: "WebView2 sign-in sessions",
     keepShared: "Shared profiles & custom paths",
     purgeDataLabel: "Also delete account & settings data",
-    purgeDataDesc: "Removes only this install's %APPDATA% profile & WebView2 state; recordings are never deleted",
+    purgeDataDesc: "Removes only this install's profile, update backups and WebView2 data. Recordings stay intact.",
     confirmUninst: "Uninstall",
     confirmUninstPurge: "Uninstall & Purge Data",
     cancel: "Cancel"

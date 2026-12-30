@@ -26,6 +26,15 @@ pub struct Secret {
 }
 
 impl Secret {
+    pub(crate) fn existing(path: &Path) -> Option<Self> {
+        if !crate::update_files::regular(path, false) {
+            return None;
+        }
+        Aes256Gcm::new_from_slice(&read_key(path).ok()?)
+            .ok()
+            .map(|cipher| Self { cipher })
+    }
+
     pub(crate) fn matches(path: &Path, challenge: &str) -> bool {
         if !path
             .symlink_metadata()

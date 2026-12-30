@@ -18,6 +18,7 @@ use crate::stream::StreamServer;
 use crate::view::ViewManager;
 
 pub struct AppState {
+    delayed_start: tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     pub info: AppInfo,
     /// 回环播放服务；正式版也持有，供受限图片路由复用。
     pub server: Arc<StreamServer>,
@@ -80,7 +81,161 @@ pub(crate) async fn recover_recordings(
     }
 }
 
+// Migrations finish first. No recorder recovery, retention, external account
+// maintenance or scheduled jobs are started until the updated UI has checked in.
+async fn resume_work(
+    app: &AppHandle,
+    db: &Arc<Db>,
+    jobs: &Arc<crate::jobs::Jobs>,
+    data_dir: &std::path::Path,
+    recovery_done_tx: tokio::sync::oneshot::Sender<()>,
+) -> Result<(), AppError> {
+    crate::commands::cleanup_stale_merge_locks(&data_dir.join("pending-merges"));
+    db.auto_abandon_unfinished()?;
+    db.reseal_credentials()?;
+    let settings = crate::settings::load(db);
+    db.locate_legacy_media(
+        std::path::Path::new(&settings.media_root),
+        db.get_setting(crate::settings::KEY_MEDIA_ROOT)?
+            .as_deref()
+            .map(std::path::Path::new),
+    )?;
+
+    // 先杀掉上次崩溃遗留、还在往分片里写的 ffmpeg（A6）：
+    // 否则后面的「分片合成 mp4」会和它同时动同一批文件，产物直接坏掉。
+    let mut deferred = crate::recorder::reap_orphans(db)?;
+    // 试录候选不在正式会话表里，需在正式收尾前按预留身份停进程并解决双写弹幕副本。
+    let trial_deferred = db.recover_quality_trials_after_reap(&deferred)?;
+    deferred.extend(trial_deferred);
+    crate::recorder::source_delivery::recover(db, &mut deferred)?;
+    // 收尾要放在合并之前：合并会删掉分片，之后就取不到最后写入时间了（I1）。
+    let count = db.close_orphan_sessions(&deferred)?;
+    if count > 0 {
+        tracing::info!(count, "收尾上次异常退出的录制记录");
+    }
+    let burn_db = db.clone();
+    match tauri::async_runtime::spawn_blocking(move || burn_db.recover_published_burns()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => tracing::warn!(%err, "恢复烧录成品登记失败"),
+        Err(err) => tracing::warn!(%err, "恢复烧录成品登记任务失败"),
+    }
+    let post_db = db.clone();
+    let mut registered_post = false;
+    match tauri::async_runtime::spawn_blocking(move || post_db.recover_pending_post_outputs()).await
+    {
+        Ok(Ok(count)) if count > 0 => {
+            registered_post = true;
+            tracing::info!(count, "恢复待登记的手动后处理成品");
+        }
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => tracing::warn!(%err, "恢复待登记后处理成品失败"),
+        Err(err) => tracing::warn!(%err, "恢复待登记后处理成品任务失败"),
+    }
+    // 启动时清一次：长期不录制时录制收尾不会触发，磁盘只涨不降。
+    crate::retention::enforce_tasks(db);
+    // 分片合成搬到后台（I2）：10 GB 残留分片要合并几分钟，不能挡主窗口出现。
+    // 收尾后这些会话已是 aborted，recover_parts 会从「失败/中止」列表里捞回来。
+    let recovery_db = db.clone();
+    let recovery_app = app.clone();
+    // 恢复也可能跑很久的后处理：登记成任务，退出提示里能看见，也不会被静默打断。
+
+    jobs.mark_interrupted();
+    // 烧录是独立派生任务：上次进程中断时只把 burn_state 收口，主文件保持可播。
+    match db.recover_interrupted_burns() {
+        Ok(count) if count > 0 => {
+            tracing::info!(count, "收尾上次异常退出的弹幕烧录记录")
+        }
+        Ok(_) => {}
+        Err(err) => tracing::warn!(error = %err, "恢复中断的弹幕烧录状态失败"),
+    }
+    let recovery_jobs = jobs.clone();
+
+    tauri::async_runtime::spawn(async move {
+        recover_recordings(
+            &recovery_db,
+            &recovery_jobs,
+            &deferred,
+            registered_post,
+            |event| {
+                let _ = recovery_app.emit(event, ());
+            },
+        )
+        .await;
+        crate::cross_clip::schedule(&recovery_db, None);
+        let _ = recovery_done_tx.send(());
+        crate::commands::auto_merge::schedule(&recovery_app, None);
+    });
+
+    // 账号凭据先灌进内存，之后所有 HTTP 请求按域名自动带上。
+    crate::credential::load_from_db(db);
+    // 自动续期与复验是两条独立的循环：
+    // - 续期每 12 小时问一次 cookie/info，需要时才轮换 Cookie；
+    // - 复验每 30 分钟打一次 nav，只负责发现失效。
+    let db_for_refresh = db.clone();
+    let app_for_refresh = app.clone();
+    tauri::async_runtime::spawn(async move {
+        crate::account::refresh_loop(db_for_refresh, app_for_refresh).await;
+    });
+
+    // B 站登录态会过期，启动后异步复验一次；之后每 30 分钟再看一次，
+    // 运行中 Cookie 失效也能及时发现（网络慢不该拖住启动）。
+    let db_for_auth = db.clone();
+    let app_for_auth = app.clone();
+    tauri::async_runtime::spawn(async move {
+        // 留出前端挂载 app://notice 监听器的短暂缓冲窗口，避免启动首轮过期通知丢失。
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        loop {
+            crate::account::revalidate(&db_for_auth, &app_for_auth).await;
+            tokio::time::sleep(crate::account::REVALIDATE_INTERVAL).await;
+        }
+    });
+
+    // 斗鱼的续期/复验单独一条循环：LTP0 每 3 天才需要换票，并带 6h/24h 退避；
+    // 不复用 B 站的 refresh_loop，避免两个平台的节奏互相影响。
+    let db_for_douyu = db.clone();
+    let app_for_douyu = app.clone();
+    tauri::async_runtime::spawn(async move {
+        crate::douyu_auth::maintenance_loop(db_for_douyu, app_for_douyu).await;
+    });
+
+    let db_for_douyin = db.clone();
+    let app_for_douyin = app.clone();
+    tauri::async_runtime::spawn(async move {
+        crate::douyin_auth::maintenance_loop(db_for_douyin, app_for_douyin).await;
+    });
+
+    crate::platform::soop::access::init(app);
+    crate::soop_auth::init(app, db, data_dir);
+    tauri::async_runtime::spawn(crate::soop_auth::maintenance(db.clone(), app.clone()));
+
+    // 虎牙：单条保活循环统一负责 6 小时 checkLogin 复验与 20 分钟 cookieExchange 续期，
+    // 失败按 6h/24h 退避，新登录/保存时立即唤醒。
+    let db_for_huya = db.clone();
+    let app_for_huya = app.clone();
+    tauri::async_runtime::spawn(async move {
+        crate::huya_auth::maintenance_loop(db_for_huya, app_for_huya).await;
+    });
+
+    Ok(())
+}
+
 impl AppState {
+    pub async fn finish_upgrade(&self, app: &AppHandle) -> Result<(), AppError> {
+        let mut pending = self.delayed_start.lock().await;
+        if let Some(tx) = pending.take() {
+            resume_work(
+                app,
+                &self.db,
+                &self.jobs,
+                std::path::Path::new(&self.info.data_dir),
+                tx,
+            )
+            .await?;
+            crate::retention::enforce_with_thumbnails(&self.db, Some(self.thumbs.dir()));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn admit_media_command(
         &self,
     ) -> Result<tokio::sync::RwLockReadGuard<'_, ()>, AppError> {
@@ -115,8 +270,6 @@ impl AppState {
             AppError::from_io(err, &data_dir)
         })?;
 
-        crate::commands::cleanup_stale_merge_locks(&data_dir.join("pending-merges"));
-
         let db_path = data_dir.join("omnirec.db");
         #[cfg(windows)]
         let new_system_profile = !db_path
@@ -149,8 +302,7 @@ impl AppState {
         tracing::info!(db = %db_path.display(), "数据库已打开");
         // 设置要最早读：手动 ffmpeg 路径必须在后处理恢复启动前生效，
         // 否则启动瞬间的合成会退回 PATH，日志里还会报「未找到 ffmpeg」。
-        db.auto_abandon_unfinished()?;
-        db.reseal_credentials()?;
+
         let mut settings = crate::settings::load(&db);
         // 后续错误序列化、系统通知都按这个语言输出。
         crate::i18n::set_preference(&settings.language);
@@ -159,130 +311,16 @@ impl AppState {
         let proxy_config = crate::proxy::config::load(&db);
         crate::settings::note_proxy_config_applied(&proxy_config);
         let proxy = crate::proxy::init(app.clone(), db.clone(), proxy_config);
-        db.locate_legacy_media(
-            std::path::Path::new(&settings.media_root),
-            db.get_setting(crate::settings::KEY_MEDIA_ROOT)?
-                .as_deref()
-                .map(std::path::Path::new),
-        )?;
         crate::settings::apply_ffmpeg_path(&settings.ffmpeg_path);
-        // 先杀掉上次崩溃遗留、还在往分片里写的 ffmpeg（A6）：
-        // 否则后面的「分片合成 mp4」会和它同时动同一批文件，产物直接坏掉。
-        let mut deferred = crate::recorder::reap_orphans(&db)?;
-        // 试录候选不在正式会话表里，需在正式收尾前按预留身份停进程并解决双写弹幕副本。
-        let trial_deferred = db.recover_quality_trials_after_reap(&deferred)?;
-        deferred.extend(trial_deferred);
-        crate::recorder::source_delivery::recover(&db, &mut deferred)?;
-        // 收尾要放在合并之前：合并会删掉分片，之后就取不到最后写入时间了（I1）。
-        let count = db.close_orphan_sessions(&deferred)?;
-        if count > 0 {
-            tracing::info!(count, "收尾上次异常退出的录制记录");
-        }
-        let burn_db = db.clone();
-        match tauri::async_runtime::spawn_blocking(move || burn_db.recover_published_burns()).await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => tracing::warn!(%err, "恢复烧录成品登记失败"),
-            Err(err) => tracing::warn!(%err, "恢复烧录成品登记任务失败"),
-        }
-        let post_db = db.clone();
-        let mut registered_post = false;
-        match tauri::async_runtime::spawn_blocking(move || post_db.recover_pending_post_outputs())
-            .await
-        {
-            Ok(Ok(count)) if count > 0 => {
-                registered_post = true;
-                tracing::info!(count, "恢复待登记的手动后处理成品");
-            }
-            Ok(Ok(_)) => {}
-            Ok(Err(err)) => tracing::warn!(%err, "恢复待登记后处理成品失败"),
-            Err(err) => tracing::warn!(%err, "恢复待登记后处理成品任务失败"),
-        }
-        // 启动时清一次：长期不录制时录制收尾不会触发，磁盘只涨不降。
-        crate::retention::enforce_tasks(&db);
-        // 分片合成搬到后台（I2）：10 GB 残留分片要合并几分钟，不能挡主窗口出现。
-        // 收尾后这些会话已是 aborted，recover_parts 会从「失败/中止」列表里捞回来。
-        let recovery_db = db.clone();
-        let recovery_app = app.clone();
-        // 恢复也可能跑很久的后处理：登记成任务，退出提示里能看见，也不会被静默打断。
         let jobs = crate::jobs::Jobs::new();
         jobs.attach_db(db.clone());
-        jobs.mark_interrupted();
-        // 烧录是独立派生任务：上次进程中断时只把 burn_state 收口，主文件保持可播。
-        match db.recover_interrupted_burns() {
-            Ok(count) if count > 0 => {
-                tracing::info!(count, "收尾上次异常退出的弹幕烧录记录")
-            }
-            Ok(_) => {}
-            Err(err) => tracing::warn!(error = %err, "恢复中断的弹幕烧录状态失败"),
+        let (recovery_done_tx, recovery_done_rx) = tokio::sync::oneshot::channel();
+        let mut delayed_start = None;
+        if crate::updater::waiting_for_ui() {
+            delayed_start = Some(recovery_done_tx);
+        } else {
+            resume_work(app, &db, &jobs, &data_dir, recovery_done_tx).await?;
         }
-        let recovery_jobs = jobs.clone();
-        let (recovery_done_tx, recovery_done_rx) = tokio::sync::oneshot::channel::<()>();
-        tauri::async_runtime::spawn(async move {
-            recover_recordings(
-                &recovery_db,
-                &recovery_jobs,
-                &deferred,
-                registered_post,
-                |event| {
-                    let _ = recovery_app.emit(event, ());
-                },
-            )
-            .await;
-            crate::cross_clip::schedule(&recovery_db, None);
-            let _ = recovery_done_tx.send(());
-            crate::commands::auto_merge::schedule(&recovery_app, None);
-        });
-
-        // 账号凭据先灌进内存，之后所有 HTTP 请求按域名自动带上。
-        crate::credential::load_from_db(&db);
-        // 自动续期与复验是两条独立的循环：
-        // - 续期每 12 小时问一次 cookie/info，需要时才轮换 Cookie；
-        // - 复验每 30 分钟打一次 nav，只负责发现失效。
-        let db_for_refresh = db.clone();
-        let app_for_refresh = app.clone();
-        tauri::async_runtime::spawn(async move {
-            crate::account::refresh_loop(db_for_refresh, app_for_refresh).await;
-        });
-
-        // B 站登录态会过期，启动后异步复验一次；之后每 30 分钟再看一次，
-        // 运行中 Cookie 失效也能及时发现（网络慢不该拖住启动）。
-        let db_for_auth = db.clone();
-        let app_for_auth = app.clone();
-        tauri::async_runtime::spawn(async move {
-            // 留出前端挂载 app://notice 监听器的短暂缓冲窗口，避免启动首轮过期通知丢失。
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            loop {
-                crate::account::revalidate(&db_for_auth, &app_for_auth).await;
-                tokio::time::sleep(crate::account::REVALIDATE_INTERVAL).await;
-            }
-        });
-
-        // 斗鱼的续期/复验单独一条循环：LTP0 每 3 天才需要换票，并带 6h/24h 退避；
-        // 不复用 B 站的 refresh_loop，避免两个平台的节奏互相影响。
-        let db_for_douyu = db.clone();
-        let app_for_douyu = app.clone();
-        tauri::async_runtime::spawn(async move {
-            crate::douyu_auth::maintenance_loop(db_for_douyu, app_for_douyu).await;
-        });
-
-        let db_for_douyin = db.clone();
-        let app_for_douyin = app.clone();
-        tauri::async_runtime::spawn(async move {
-            crate::douyin_auth::maintenance_loop(db_for_douyin, app_for_douyin).await;
-        });
-
-        crate::platform::soop::access::init(app);
-        crate::soop_auth::init(app, &db, &paths.data_dir);
-        tauri::async_runtime::spawn(crate::soop_auth::maintenance(db.clone(), app.clone()));
-
-        // 虎牙：单条保活循环统一负责 6 小时 checkLogin 复验与 20 分钟 cookieExchange 续期，
-        // 失败按 6h/24h 退避，新登录/保存时立即唤醒。
-        let db_for_huya = db.clone();
-        let app_for_huya = app.clone();
-        tauri::async_runtime::spawn(async move {
-            crate::huya_auth::maintenance_loop(db_for_huya, app_for_huya).await;
-        });
 
         // 设置里的媒体目录优先；目录不可用或不可写时回落到默认值，不要让用户因为改错路径就打不开应用。
         let mut media_root = PathBuf::from(&settings.media_root);
@@ -304,8 +342,10 @@ impl AppState {
                 actual = %media_root.display(),
                 "媒体目录不可用，已回落到默认目录"
             );
-            if let Err(err) = crate::settings::persist_media_root(&db, &settings.media_root) {
-                tracing::warn!(error = %err, "回落的媒体目录写库失败");
+            if !crate::updater::waiting_for_ui() {
+                if let Err(err) = crate::settings::persist_media_root(&db, &settings.media_root) {
+                    tracing::warn!(error = %err, "回落的媒体目录写库失败");
+                }
             }
             media_fallback = Some((configured, settings.media_root.clone()));
         }
@@ -342,7 +382,9 @@ impl AppState {
         }
         let cleanup_jobs = jobs.clone();
         tauri::async_runtime::spawn(async move {
-            let _ = recovery_done_rx.await;
+            if recovery_done_rx.await.is_err() {
+                return;
+            }
             while crate::post::active_count() > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
@@ -401,7 +443,9 @@ impl AppState {
             .as_ref()
             .map(|d| d.path().to_owned())
             .unwrap_or(cache_root);
-        crate::retention::enforce_with_thumbnails(&db, Some(&cache_root.join("thumbs")));
+        if delayed_start.is_none() {
+            crate::retention::enforce_with_thumbnails(&db, Some(&cache_root.join("thumbs")));
+        }
         let view = ViewManager::new(cache_root.join("view"), server.clone(), danmaku.clone());
         view.clean_cache().await;
         crate::settings::apply(&settings, &recorder);
@@ -466,6 +510,7 @@ impl AppState {
         );
 
         Ok(Self {
+            delayed_start: tokio::sync::Mutex::new(delayed_start),
             info,
             server,
             #[cfg(debug_assertions)]

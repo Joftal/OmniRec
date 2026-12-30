@@ -20,13 +20,15 @@ use tauri::Manager;
 
 #[cfg(target_os = "macos")]
 mod mac;
+#[cfg(windows)]
+mod windows;
 static COMMIT: Mutex<Option<(ChildStdin, String)>> = Mutex::new(None);
 static WAITING: AtomicBool = AtomicBool::new(false);
 
 pub fn automatic_supported() -> bool {
     #[cfg(target_os = "macos")]
     {
-        release::test_key().is_some() || mac::team(&mac::current().unwrap_or_default()).is_ok()
+        mac::current().is_ok()
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -115,13 +117,30 @@ fn prepare(
     let old = env!("CARGO_PKG_VERSION");
     release::verify(&target.raw, old)?.remember(&data)?;
     verify_profile(&data, &challenge)?;
+    check_existing(&data, true).context(Notice(text(
+        "无法核对账号或密钥，请保留原数据并检查档案。",
+        "Check your original profile and its key before updating.",
+    )))?;
     let mut bytes = 64 * 1024 * 1024;
     for name in ["omnirec.db", "omnirec.db-wal", "omnirec.db-shm"] {
         bytes += fs::metadata(data.join(name))
             .map(|m| m.len())
             .unwrap_or_default();
     }
-    space(&data, bytes)?;
+    let executable = std::env::current_exe()?;
+    let parent = executable.parent().context("Invalid executable")?;
+    let install_bytes = target
+        .asset
+        .size
+        .saturating_mul(5)
+        .saturating_add(fs::metadata(&executable)?.len())
+        .saturating_add(128 * 1024 * 1024);
+    if crate::disk::volume_key(parent) == crate::disk::volume_key(&data) {
+        space(&data, bytes.saturating_add(install_bytes))?;
+    } else {
+        space(&data, bytes)?;
+        space(parent, install_bytes)?;
+    }
     target.validate_file(&package)?;
     let plan = Plan {
         pid: std::process::id(),
@@ -212,35 +231,155 @@ pub fn complete_drain() {
     }
 }
 
-fn journal(data: &Path) -> Option<serde_json::Value> {
-    serde_json::from_slice(&fs::read(data.join("update-state.json")).ok()?).ok()
+fn journal(data: &Path) -> Result<Option<serde_json::Value>> {
+    let path = data.join("update-state.json");
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    ensure!(
+        crate::update_files::regular(&path, false),
+        "Invalid update record"
+    );
+    Ok(Some(serde_json::from_slice(&fs::read(path)?)?))
+}
+
+// Do this before Db::open can create a key or migrate the original tables.
+fn check_existing(data: &Path, required: bool) -> Result<()> {
+    let path = data.join("omnirec.db");
+    let key = data.join("secret.bin");
+    if !path.try_exists()? {
+        ensure!(
+            !required
+                && !key.try_exists()?
+                && !data.join("omnirec.db-wal").try_exists()?
+                && !data.join("omnirec.db-shm").try_exists()?,
+            "Incomplete existing profile"
+        );
+        return Ok(());
+    }
+    ensure!(
+        crate::update_files::regular(&path, false) && path.metadata()?.len() > 0,
+        "Invalid database"
+    );
+    let secret = crate::secret::Secret::existing(&key).context("Missing or damaged profile key")?;
+    let conn =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    for (table, column) in [
+        ("credential", "cookie"),
+        ("credential_secret", "refresh_token"),
+        ("credential_secret", "device_id"),
+    ] {
+        let present: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+            [table, column],
+            |r| r.get(0),
+        )?;
+        if !present {
+            continue;
+        }
+        let mut st = conn.prepare(&format!(
+            "SELECT {column} FROM {table} WHERE {column} IS NOT NULL"
+        ))?;
+        for stored in st.query_map([], |r| r.get::<_, String>(0))? {
+            let stored = stored?;
+            ensure!(
+                !crate::secret::Secret::is_sealed(&stored) || secret.open(&stored).is_some(),
+                "Unreadable profile credentials"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn recover(data: &Path, j: &mut serde_json::Value) -> Result<()> {
+    let stage = j["stage"].as_str().context("Missing stage")?;
+    if matches!(stage, "installed" | "restored" | "acknowledged") {
+        return Ok(());
+    }
+    let id = j["nonce"]
+        .as_str()
+        .filter(|n| crate::update_files::nonce(n))
+        .context("Invalid transaction")?
+        .to_owned();
+    let new = j["new"] == env!("CARGO_PKG_VERSION");
+    let old = j["old"] == env!("CARGO_PKG_VERSION");
+    if j["protocol"] != 2 || (!new && !old) {
+        // Legacy installations and subsequent manual repairs never use paths from an old transaction.
+        return Ok(());
+    }
+    let exe = std::env::current_exe()?;
+    ensure!(
+        j["executable"]
+            .as_str()
+            .is_some_and(|p| Path::new(p) == exe),
+        "Different installation"
+    );
+    if matches!(
+        stage,
+        "replacing" | "restoring" | "starting" | "unconfirmed"
+    ) {
+        #[cfg(windows)]
+        windows::reconcile(&id, new)?;
+        #[cfg(target_os = "macos")]
+        mac::validate(&mac::current()?, env!("CARGO_PKG_VERSION"))?;
+        if old {
+            ensure!(
+                update_bridge::unchanged(data, &data.join(format!("upgrade-{id}"))),
+                "Data changed. Preserve recovery files"
+            );
+        }
+    } else {
+        ensure!(
+            old && matches!(stage, "snapshot" | "prepared"),
+            "Unexpected update state"
+        );
+    }
+    if new {
+        // The helper died after installing the new executable. Complete the normal
+        // health handshake locally and keep backups until the window is ready.
+        WAITING.store(true, Ordering::Release);
+    } else {
+        j["stage"] = "restored".into();
+        update_bridge::write_state(data, j)?;
+        #[cfg(windows)]
+        let _ = windows::cleanup(&id);
+        #[cfg(target_os = "macos")]
+        if let Some(v) = j["new"].as_str() {
+            let _ = mac::cleanup(&id, v);
+        }
+    }
+    Ok(())
 }
 
 pub fn before_start(data: &Path) -> Result<()> {
-    if let Ok(nonce) = std::env::var("OMNIREC_UPGRADE_NONCE") {
+    let session = std::env::var("OMNIREC_UPGRADE_NONCE").ok();
+    let _guard = if session.is_none()
+        && (data.join("update.lock").try_exists()?
+            || data.join("update-state.json").try_exists()?)
+    {
+        Some(update_bridge::lock(data)?)
+    } else {
+        None
+    };
+    let current = journal(data)?;
+    check_existing(data, current.is_some())?;
+    if let Some(nonce) = session {
         ensure!(
-            uuid::Uuid::parse_str(&nonce).is_ok()
+            crate::update_files::nonce(&nonce)
                 && std::env::var("OMNIREC_UPGRADE_VERSION")? == env!("CARGO_PKG_VERSION")
                 && Path::new(&std::env::var_os("OMNIREC_UPGRADE_DATA").context("Missing profile")?)
                     == data,
-            "Wrong version or data directory"
+            "Wrong update destination"
         );
-        let j = journal(data).context("Missing transaction")?;
+        let j = current.context("Missing transaction")?;
         ensure!(
             j["stage"] == "starting" && j["nonce"] == nonce,
             "Invalid update session"
         );
         verify_profile(data, &std::env::var("OMNIREC_UPGRADE_CHALLENGE")?)?;
         WAITING.store(true, Ordering::Release);
-    } else if data.join("update.lock").try_exists()? {
-        let _guard = update_bridge::lock(data)?;
-        if journal(data).is_some() {
-            ensure!(
-                data.join("omnirec.db").is_file()
-                    && fs::metadata(data.join("secret.bin"))?.len() == 32,
-                "Incomplete update profile"
-            );
-        }
+    } else if let Some(mut j) = current {
+        recover(data, &mut j)?;
     }
     Ok(())
 }
@@ -248,21 +387,70 @@ pub fn before_start(data: &Path) -> Result<()> {
 pub fn waiting_for_ui() -> bool {
     WAITING.load(Ordering::Acquire)
 }
+pub fn release_monitor() {
+    WAITING.store(false, Ordering::Release);
+}
 
 pub fn app_ready(state: &AppState) -> Result<String> {
     let data = Path::new(&state.info.data_dir);
+    let Some(mut j) = journal(data)? else {
+        ensure!(!waiting_for_ui(), "Missing transaction");
+        return Ok(String::new());
+    };
     if waiting_for_ui() {
-        let nonce = std::env::var("OMNIREC_UPGRADE_NONCE")?;
-        verify_profile(data, &std::env::var("OMNIREC_UPGRADE_CHALLENGE")?)?;
-        fs::write(data.join(format!("ready-{nonce}")), &state.info.version)?;
-        WAITING.store(false, Ordering::Release);
+        let nonce = j["nonce"]
+            .as_str()
+            .filter(|n| crate::update_files::nonce(n))
+            .context("Invalid transaction")?
+            .to_owned();
+        let challenge = state.db.upgrade_challenge()?;
+        verify_profile(data, &challenge)?;
+        check_existing(data, true)?;
+        ensure!(j["new"] == state.info.version, "Unexpected version");
+        let connected = std::env::var("OMNIREC_UPGRADE_NONCE").is_ok();
+        if connected {
+            let mut receipt = tempfile::NamedTempFile::new_in(data)?;
+            receipt.write_all(state.info.version.as_bytes())?;
+            receipt.as_file().sync_all()?;
+            receipt.persist(data.join(format!("ready-{nonce}")))?;
+        }
+        // The child can persist the receipt itself if the helper has quit.
+        if !connected || update_bridge::lock(data).is_ok() {
+            j["stage"] = "installed".into();
+            update_bridge::write_state(data, &j)?;
+            #[cfg(windows)]
+            let _ = windows::cleanup(&nonce);
+            #[cfg(target_os = "macos")]
+            if let Some(v) = j["old"].as_str() {
+                let _ = mac::cleanup(&nonce, v);
+            }
+        }
+        let root = data.to_owned();
+        let cache = super::cache(state);
+        tauri::async_runtime::spawn_blocking(move || {
+            for _ in 0..100 {
+                if let Ok(_lock) = update_bridge::lock(&root) {
+                    if journal(&root).is_ok_and(|r| {
+                        r.is_some_and(|v| v["nonce"] == nonce && v["stage"] == "installed")
+                    }) {
+                        let _ = crate::update_files::retain_confirmed(&root, &nonce);
+                        if let Some(_guard) = super::DownloadGuard::try_acquire() {
+                            let _ = crate::update_files::clear_cache(&cache, None);
+                        }
+                    }
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
         return Ok("installed".into());
     }
-    if let Some(j) = journal(data) {
-        let stage = j["stage"].as_str().unwrap_or_default();
-        if stage != "installed" && update_bridge::lock(data).is_ok() {
-            return Ok(stage.into());
-        }
+    let status = j["stage"].as_str().unwrap_or_default().to_owned();
+    if !matches!(status.as_str(), "installed" | "acknowledged") {
+        let _guard = update_bridge::lock(data)?;
+        j["stage"] = "acknowledged".into();
+        update_bridge::write_state(data, &j)?;
+        return Ok(status);
     }
     Ok(String::new())
 }
@@ -284,5 +472,72 @@ mod tests {
         fs::write(&key, [0; 32]).unwrap();
         assert!(verify_profile(data, &challenge).is_err());
         assert_eq!(fs::read(&key).unwrap(), vec![0; 32]);
+    }
+
+    #[test]
+    fn missing_key_and_same_length_wrong_key_never_open_an_existing_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let d = root.path();
+        check_existing(d, false).unwrap();
+        let db = crate::db::Db::open(&d.join("omnirec.db")).unwrap();
+        db.exec_batch_for_test(
+            "INSERT INTO credential(platform,cookie,updated_at) VALUES('fixture','synthetic',0)",
+        )
+        .unwrap();
+        db.reseal_credentials().unwrap();
+        drop(db);
+        check_existing(d, true).unwrap();
+        fs::rename(d.join("secret.bin"), d.join("saved")).unwrap();
+        assert!(check_existing(d, false).is_err());
+        assert!(!d.join("secret.bin").exists());
+        fs::write(d.join("secret.bin"), [17; 32]).unwrap();
+        assert!(check_existing(d, true).is_err());
+    }
+
+    #[test]
+    fn retained_profile_survives_and_explicit_purge_can_start_fresh() {
+        let root = tempfile::tempdir().unwrap();
+        let d = root.path();
+        drop(crate::db::Db::open(&d.join("omnirec.db")).unwrap());
+        drop(update_bridge::lock(d).unwrap());
+        update_bridge::write_state(d, &serde_json::json!({"stage":"installed"})).unwrap();
+        crate::uninstall_mac::clean_dirs(d, &d.join("cache"), &d.join("logs"), &[], false).unwrap();
+        before_start(d).unwrap();
+        assert!(d.join("secret.bin").exists());
+        crate::uninstall_mac::clean_dirs(d, &d.join("cache"), &d.join("logs"), &[], true).unwrap();
+        before_start(d).unwrap();
+        assert!(!d.join("update-state.json").exists() && !d.join("update.lock").exists());
+    }
+
+    #[test]
+    fn rollback_refuses_row_changes_even_if_the_schema_is_the_same() {
+        let root = tempfile::tempdir().unwrap();
+        let d = root.path();
+        let point = d.join("copy");
+        fs::create_dir(&point).unwrap();
+        let db = crate::db::Db::open(&d.join("omnirec.db")).unwrap();
+        db.set_setting("test", "before").unwrap();
+        drop(db);
+        for file in ["omnirec.db", "secret.bin"] {
+            fs::copy(d.join(file), point.join(file)).unwrap();
+        }
+        assert!(update_bridge::unchanged(d, &point));
+        let db = crate::db::Db::open(&d.join("omnirec.db")).unwrap();
+        db.set_setting("test", "after").unwrap();
+        assert!(!update_bridge::unchanged(d, &point));
+        drop(db);
+        assert!(!update_bridge::unchanged(d, &point));
+    }
+
+    #[test]
+    fn interrupted_snapshot_recovers_once_without_replacing_user_data() {
+        let root = tempfile::tempdir().unwrap();
+        let d = root.path();
+        let mut j = serde_json::json!({"protocol":2,"stage":"snapshot","nonce":uuid::Uuid::new_v4().to_string(),
+            "executable":std::env::current_exe().unwrap(),"old":env!("CARGO_PKG_VERSION"),"new":"99.0.0"});
+        recover(d, &mut j).unwrap();
+        assert_eq!(journal(d).unwrap().unwrap()["stage"], "restored");
+        recover(d, &mut j).unwrap();
+        assert_eq!(j["stage"], "restored");
     }
 }

@@ -180,6 +180,14 @@ export async function appDownloadUpdate(version: string, route: UpdateRoute): Pr
   return invoke<UpdateDownloadResult>("app_download_update", { version, route });
 }
 
+export async function appDiscardUpdate(): Promise<void> {
+  return invoke<void>("app_discard_update");
+}
+
+export async function appCachedUpdate(): Promise<UpdateCheckResult | null> {
+  return invoke<UpdateCheckResult | null>("app_cached_update");
+}
+
 export async function appCancelUpdate(): Promise<void> {
   return invoke<void>("app_cancel_update");
 }

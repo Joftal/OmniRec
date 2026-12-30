@@ -28,6 +28,7 @@ fn discard_backup(backup: &Path) {
     for name in FILES {
         let _ = fs::remove_file(backup.join(name));
     }
+    let _ = fs::remove_file(backup.join("hashes.json"));
     let _ = fs::remove_dir(backup);
 }
 
@@ -59,19 +60,48 @@ pub fn run() -> io::Result<()> {
         install_receipt::content(&located.meta.sha256),
     )?;
     let guard = plan.takeover()?;
-    verify(&dir, &plan)?;
-    if win_os::is_app_running().map_err(io::Error::other)? {
-        return Err(io::Error::other("Another instance is running"));
-    }
     let backup = dir.join(format!(".upgrade-{}", plan.nonce));
-    fs::create_dir(&backup)?;
-    for name in FILES {
-        fs::copy(dir.join(name), backup.join(name))?;
+    let mut created = false;
+    let staged = (|| -> io::Result<()> {
+        verify(&dir, &plan)?;
+        if win_os::is_app_running().map_err(io::Error::other)? {
+            return Err(io::Error::other("Another instance is running"));
+        }
+        fs::create_dir(&backup)?;
+        created = true;
+        let mut digests = serde_json::Map::new();
+        for name in FILES {
+            let dest = backup.join(name);
+            fs::copy(dir.join(name), &dest)?;
+            fs::File::options().write(true).open(&dest)?.sync_all()?;
+            fs::File::options()
+                .write(true)
+                .open(stage.path().join(name))?
+                .sync_all()?;
+            digests.insert(
+                name.into(),
+                serde_json::json!([
+                    payload::sha256_file(&dest)?.1,
+                    payload::sha256_file(&stage.path().join(name))?.1
+                ]),
+            );
+        }
+        let mut receipt = fs::File::create_new(backup.join("hashes.json"))?;
+        serde_json::to_writer(&mut receipt, &digests)?;
+        receipt.sync_all()?;
+        plan.stage("replacing")
+    })();
+    if let Err(err) = staged {
+        if created {
+            discard_backup(&backup);
+        }
+        plan.restart_old(guard);
+        return Err(err);
     }
-    plan.stage("replacing")?;
     let mut replaced = Vec::new();
     let install = (|| -> io::Result<bool> {
-        for name in FILES {
+        // The running executable identifies which set to recover after power loss.
+        for name in [FILES[1], FILES[2], FILES[0]] {
             fs::rename(stage.path().join(name), dir.join(name))?;
             replaced.push(name);
         }
@@ -84,6 +114,7 @@ pub fn run() -> io::Result<()> {
         && !win_os::is_app_running().map_err(io::Error::other)?
         && plan.compatible()
     {
+        plan.stage("restoring")?;
         for name in replaced.into_iter().rev() {
             fs::rename(backup.join(name), dir.join(name))?;
         }

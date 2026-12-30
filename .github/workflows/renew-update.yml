@@ -1,0 +1,58 @@
+name: Refresh stable update metadata
+on:
+  schedule:
+    - cron: '17 3 1 * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: publish-github-release
+jobs:
+  renew:
+    if: github.ref == 'refs/heads/main' && vars.OMNIREC_UPDATE_PUBLIC_KEY != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    environment: update-signing
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version-file: .node-version
+      - name: Read the latest stable release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh release list --exclude-drafts --exclude-pre-releases --json tagName,isLatest --jq '.[]|select(.isLatest)|.tagName')
+          [[ -n "$tag" ]] || exit 0
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh release download "$tag" -p update.json -O "$RUNNER_TEMP/original.json"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+      - name: Verify original and renew validity
+        if: steps.release.outputs.version != ''
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          OMNIREC_UPDATE_PUBLIC_KEY: ${{ vars.OMNIREC_UPDATE_PUBLIC_KEY }}
+          OMNIREC_UPDATE_PRIVATE_KEY: ${{ secrets.OMNIREC_UPDATE_PRIVATE_KEY }}
+        run: node scripts/ci/renew-update.mjs "$RUNNER_TEMP/original.json" "$RUNNER_TEMP/update.json"
+      - name: Publish only the refreshed metadata
+        if: steps.release.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          git init --initial-branch=update-feed
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          gh auth setup-git
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          if git ls-remote --exit-code origin refs/heads/update-feed > /dev/null; then
+            git fetch origin update-feed
+            git reset --mixed FETCH_HEAD
+            test "$(git ls-tree --name-only HEAD)" = "update.json"
+          fi
+          git add update.json
+          git commit -m "Refresh stable update metadata"
+          git push origin HEAD:refs/heads/update-feed

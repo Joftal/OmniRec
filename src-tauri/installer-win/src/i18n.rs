@@ -26,6 +26,8 @@ pub fn localize_error_en(message: &str) -> String {
 
 fn exact_translation(message: &str) -> Option<String> {
     let translated = match message {
+        "检测到旧便携档案，请保留整个 data 目录。退出旧版后，使用 OMNIREC_DATA_DIR 指向原档案并在独立目录安装" => "Keep the entire portable data folder. Close the old app, set OMNIREC_DATA_DIR to that folder and install separately.",
+        "无法核对旧版本安装标记或数据路径，请保留原数据并检查安装目录" => "Could not verify this installation or its profile. Preserve your data and check the installation folder.",
         // install.rs: CLI / payload / path validation / directory policy
         "用法: --pack <stub.exe> <omnirec.exe> <version> <out-setup.exe>" => {
             "Usage: --pack <stub.exe> <omnirec.exe> <version> <out-setup.exe>"

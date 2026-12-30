@@ -5,6 +5,14 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use ring::signature::{UnparsedPublicKey, ED25519};
 use std::fs;
 
+#[derive(Debug, thiserror::Error)]
+pub(super) enum Rejection {
+    #[error("Invalid update validity period")]
+    Time,
+    #[error("Not a newer version")]
+    Current,
+}
+
 #[derive(Deserialize)]
 struct Envelope {
     payload: String,
@@ -77,13 +85,13 @@ fn authenticate(
             && now < m.expires
             && m.expires > m.issued
             && m.expires - m.issued <= 90 * 86400,
-        "Invalid update validity period"
+        Rejection::Time
     );
     let v = Version::parse(&m.version)?;
     let cur = Version::parse(current)?;
     ensure!(
         v.build.is_empty() && v.cmp_precedence(&cur).is_gt(),
-        "Not a newer version"
+        Rejection::Current
     );
     let preview = !v.pre.is_empty();
     ensure!(

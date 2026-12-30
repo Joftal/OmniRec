@@ -33,10 +33,10 @@ const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(120);
 
 static DOWNLOAD_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
-struct DownloadGuard;
+pub(crate) struct DownloadGuard;
 
 impl DownloadGuard {
-    fn try_acquire() -> Option<Self> {
+    pub(crate) fn try_acquire() -> Option<Self> {
         DOWNLOAD_IN_FLIGHT
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .ok()
@@ -435,57 +435,169 @@ fn cache(state: &AppState) -> PathBuf {
     Path::new(&state.info.cache_dir).join("updates")
 }
 
-async fn signed_feed(url: &str, current: &str) -> Option<Target> {
-    let client = download_client().ok()?;
-    let resp = client.get(url).timeout(REQUEST_TIMEOUT).send().await.ok()?;
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum FeedError {
+    Network,
+    Invalid,
+    Expired,
+    NoUpgrade,
+}
+
+async fn signed_feed(url: &str, current: &str) -> Result<Target, FeedError> {
+    let client = download_client().map_err(|_| FeedError::Network)?;
+    let resp = client
+        .get(url)
+        .timeout(REQUEST_TIMEOUT)
+        .send()
+        .await
+        .map_err(|_| FeedError::Network)?;
     if resp.status() != reqwest::StatusCode::OK {
-        return None;
+        return Err(FeedError::Network);
     }
-    let raw = read_body_limited(resp, 128 * 1024).await.ok()?;
-    release::verify(&raw, current).ok()
+    let raw = read_body_limited(resp, 128 * 1024)
+        .await
+        .map_err(|_| FeedError::Invalid)?;
+    release::verify(&raw, current).map_err(|err| match err.downcast_ref::<release::Rejection>() {
+        Some(release::Rejection::Time) => FeedError::Expired,
+        Some(release::Rejection::Current) => FeedError::NoUpgrade,
+        _ => FeedError::Invalid,
+    })
+}
+
+async fn offers(
+    current: &str,
+    route: &str,
+    urls: &[String],
+) -> Vec<(&'static str, Result<Target, FeedError>)> {
+    let mut requests = vec![];
+    for line in routes(route) {
+        for url in urls {
+            if let Some(url) = route_url(line, url) {
+                requests.push(async move { (*line, signed_feed(&url, current).await) });
+            }
+        }
+    }
+    futures_util::future::join_all(requests).await
 }
 
 pub async fn check_for_updates(state: &AppState, route: &str) -> UpdateCheckResult {
     let current = &state.info.version;
     let data = Path::new(&state.info.data_dir);
-    let mut result = if release::test_key().is_some() {
-        build_result(current, "preview", vec![])
-    } else {
-        changelog(current).await
+    let preview = release::test_key().is_some();
+    let enabled = release::key().is_some() && install::automatic_supported();
+    let history = async {
+        if preview {
+            build_result(current, "preview", vec![])
+        } else if !enabled {
+            changelog(current).await
+        } else {
+            tokio::time::timeout(REQUEST_TIMEOUT, changelog(current))
+                .await
+                .unwrap_or_else(|_| offline_result(current, String::new()))
+        }
     };
-    // Unsigned feeds provide history and manual GitHub links only.
-    result.installer_asset = None;
-    if release::key().is_none() || !install::automatic_supported() {
-        return result;
-    }
-    let mut urls = vec![format!("{RELEASES_URL}/latest/download/update.json")];
-    if let Some(v) = result.latest_version.as_deref().and_then(parse_version) {
-        urls.push(format!("{RELEASES_URL}/download/v{v}/update.json"));
-    }
-    let mut requests = vec![];
-    for route in routes(route) {
-        for url in &urls {
-            if let Some(url) = route_url(route, url) {
-                requests.push(async move { (*route, signed_feed(&url, current).await) });
-            }
+    let mut urls = vec![];
+    if enabled {
+        urls.push(format!("{RELEASES_URL}/latest/download/update.json"));
+        if !preview {
+            urls.push(
+                "https://raw.githubusercontent.com/Joftal/OmniRec/update-feed/update.json"
+                    .to_string(),
+            );
         }
     }
-    let mut candidates = futures_util::future::join_all(requests).await;
-    if let Ok(raw) = std::fs::read_to_string(cache(state).join("download.json")) {
-        candidates.push(("cache", release::verify(&raw, current).ok()));
+    let (mut result, mut candidates) = tokio::join!(history, offers(current, route, &urls));
+    result.installer_asset = None;
+    result.error = None;
+    if !enabled {
+        return result;
     }
-    let mut offer = OFFER.lock().unwrap();
-    *offer = candidates
+    if let Some(v) = result.latest_version.as_deref().and_then(parse_version) {
+        if result.has_update
+            && !candidates
+                .iter()
+                .any(|(_, t)| t.as_ref().is_ok_and(|t| t.version == v.to_string()))
+        {
+            candidates.extend(
+                offers(
+                    current,
+                    route,
+                    &[format!("{RELEASES_URL}/download/v{v}/update.json")],
+                )
+                .await,
+            );
+        }
+    }
+    let mut failure = FeedError::Network;
+    for (_, t) in &candidates {
+        match t {
+            Err(FeedError::NoUpgrade) => failure = FeedError::NoUpgrade,
+            Err(FeedError::Expired) if failure != FeedError::NoUpgrade => {
+                failure = FeedError::Expired
+            }
+            Err(FeedError::Invalid) if failure == FeedError::Network => {
+                failure = FeedError::Invalid
+            }
+            _ => {}
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string(cache(state).join("download.json")) {
+        if let Ok(t) = release::verify(&raw, current) {
+            candidates.push(("cache", Ok(t)));
+        }
+    }
+    let mut valid: Vec<_> = candidates
         .into_iter()
-        .filter_map(|(source, t)| Some((source, t?)))
-        .max_by_key(|(_, t)| t.issued)
-        .and_then(|(source, target)| {
-            target.remember(data).ok()?;
-            // An unsigned mirror cannot mask a valid signed offer.
-            result = target.result(current, source, std::mem::take(&mut result.releases));
-            Some(target)
-        });
+        .filter_map(|(source, t)| Some((source, t.ok()?)))
+        .collect();
+    valid.sort_by_cached_key(|(_, t)| std::cmp::Reverse((parse_version(&t.version), t.issued)));
+    let mut offer = OFFER.lock().unwrap();
+    *offer = None;
+    for (source, target) in valid {
+        if target.remember(data).is_err() {
+            failure = FeedError::Invalid;
+            continue;
+        }
+        result = target.result(current, source, std::mem::take(&mut result.releases));
+        *offer = Some(target);
+        return result;
+    }
+    if result.has_update || matches!(failure, FeedError::Invalid | FeedError::Expired) {
+        result.error = Some(
+            match failure {
+                FeedError::Expired => text(
+                    "更新清单已过期或系统时间有误，请检查时间或前往 GitHub。",
+                    "Update metadata has expired. Check your clock or visit GitHub.",
+                ),
+                FeedError::Network => text(
+                    "无法取得更新清单，请切换线路或前往 GitHub。",
+                    "Update metadata unavailable. Switch sources or visit GitHub.",
+                ),
+                _ => text(
+                    "更新清单未通过校验，请重新检查或前往 GitHub。",
+                    "Update metadata could not be verified. Check again or visit GitHub.",
+                ),
+            }
+            .into(),
+        );
+    }
     result
+}
+
+pub fn cached(state: &AppState) -> Option<UpdateCheckResult> {
+    let raw = std::fs::read_to_string(cache(state).join("download.json")).ok()?;
+    let t = release::verify(&raw, &state.info.version).ok()?;
+    t.remember(Path::new(&state.info.data_dir)).ok()?;
+    let result = t.result(&state.info.version, "cache", vec![]);
+    *OFFER.lock().unwrap() = Some(t);
+    Some(result)
+}
+
+pub fn discard(state: &AppState) -> anyhow::Result<()> {
+    let _guard = DownloadGuard::try_acquire().context("Update in progress")?;
+    READY.lock().unwrap().take();
+    crate::update_files::clear_cache(&cache(state), None)?;
+    Ok(())
 }
 
 pub fn cancel() {
@@ -634,6 +746,7 @@ pub async fn download(
     let dir = cache(state);
     std::fs::create_dir_all(&dir)?;
     ensure!(dir.symlink_metadata()?.is_dir(), "Invalid cache");
+    crate::update_files::clear_cache(&dir, Some(&target.asset.name))?;
     let tmp = tempfile::NamedTempFile::new_in(&dir)?;
     std::io::Write::write_all(&mut tmp.as_file(), target.raw.as_bytes())?;
     tmp.persist(dir.join("download.json"))?;
@@ -675,7 +788,9 @@ pub async fn download(
     }
     Err(last.unwrap_or_else(|| anyhow::anyhow!(text("更新源不可用", "Update source unavailable"))))
 }
-pub use install::{app_ready, apply, before_start, complete_drain, helper_mode, waiting_for_ui};
+pub use install::{
+    app_ready, apply, before_start, complete_drain, helper_mode, release_monitor, waiting_for_ui,
+};
 
 async fn fetch_static_feed(
     client: &reqwest::Client,

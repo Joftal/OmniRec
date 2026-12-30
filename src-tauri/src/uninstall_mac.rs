@@ -121,8 +121,7 @@ fn is_merge_artifact(name: &str) -> bool {
 }
 
 fn is_installer_download(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.ends_with(".dmg") || lower.ends_with(".exe") || lower.ends_with(".part")
+    crate::update_files::cache_file(name)
 }
 
 fn is_owned_session_file(name: &str) -> bool {
@@ -278,6 +277,11 @@ pub(crate) fn scan_cleanup_bytes(
                 profile_bytes = profile_bytes.saturating_add(file_len_if_regular(&p));
             }
         }
+        for file in crate::update_files::profile_files(data_dir).unwrap_or_default() {
+            if !is_protected(&file, protected) {
+                profile_bytes = profile_bytes.saturating_add(crate::update_files::size(&file));
+            }
+        }
         let pending = data_dir.join("pending-merges");
         if is_regular(&pending, true) && !is_protected(&pending, protected) {
             if let Ok(entries) = fs::read_dir(&pending) {
@@ -370,6 +374,7 @@ pub(crate) fn clean_dirs(
     }
 
     if purge_data && is_regular(data_dir, true) {
+        let mut files = crate::update_files::profile_files(data_dir)?;
         for name in [
             "instance.lock",
             "secret.bin",
@@ -380,13 +385,14 @@ pub(crate) fn clean_dirs(
             "omnirec.db",
         ] {
             let path = data_dir.join(name);
-            if is_regular(&path, false) && !is_protected(&path, protected) {
-                let len = file_len_if_regular(&path);
-                fs::remove_file(&path)?;
-                freed = freed.saturating_add(len);
+            if is_regular(&path, false) {
+                files.push(path);
             }
         }
-
+        if files.iter().any(|p| is_protected(p, protected)) {
+            return Err(io::Error::other("Protected profile"));
+        }
+        freed = freed.saturating_add(crate::update_files::purge(data_dir, &files)?);
         let pending = data_dir.join("pending-merges");
         if is_regular(&pending, true) && !is_protected(&pending, protected) {
             for entry in fs::read_dir(&pending)? {
@@ -489,6 +495,15 @@ pub async fn execute(
         ));
     }
 
+    let _update = crate::updater::DownloadGuard::try_acquire().ok_or_else(|| {
+        AppError::User(
+            crate::i18n::text(
+                "请先暂停下载或等待更新完成",
+                "Pause the download or wait for the update",
+            )
+            .into(),
+        )
+    })?;
     let tasks = crate::lifecycle::active_tasks(state);
     if !tasks.is_empty() {
         return Err(AppError::User(
