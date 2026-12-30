@@ -18,13 +18,21 @@ pub(crate) enum TrayStatus {
     Monitoring,
     Recording,
     Paused,
+    Error,
 }
 
 impl TrayStatus {
-    /// 录制优先于监控，监控优先于暂停，最后才是待机。
-    pub(crate) fn from_activity(recording: bool, monitoring: bool, paused: bool) -> Self {
+    /// 录制优先于异常，异常优先于监控，监控优先于暂停，最后才是待机。
+    pub(crate) fn from_activity(
+        recording: bool,
+        error: bool,
+        monitoring: bool,
+        paused: bool,
+    ) -> Self {
         if recording {
             Self::Recording
+        } else if error {
+            Self::Error
         } else if monitoring {
             Self::Monitoring
         } else if paused {
@@ -79,10 +87,11 @@ impl TrayAppearance {
     #[cfg(all(not(windows), not(target_os = "macos")))]
     fn image(self) -> tauri::Result<Image<'static>> {
         let bytes: &[u8] = match self.status {
-            TrayStatus::Idle => include_bytes!("../../assets/icons/tray_and_menubar/windows/omnirec-tray-idle-dark-24x24.png"),
-            TrayStatus::Monitoring => include_bytes!("../../assets/icons/tray_and_menubar/windows/omnirec-tray-monitoring-dark-24x24.png"),
-            TrayStatus::Recording => include_bytes!("../../assets/icons/tray_and_menubar/windows/omnirec-tray-recording-dark-24x24.png"),
-            TrayStatus::Paused => include_bytes!("../../assets/icons/tray_and_menubar/windows/omnirec-tray-paused-dark-24x24.png"),
+            TrayStatus::Idle => include_bytes!("../../assets/icons/common/png/tray/dark/tray-idle-24.png"),
+            TrayStatus::Monitoring => include_bytes!("../../assets/icons/common/png/tray/dark/tray-monitoring-24.png"),
+            TrayStatus::Recording => include_bytes!("../../assets/icons/common/png/tray/dark/tray-recording-24.png"),
+            TrayStatus::Paused => include_bytes!("../../assets/icons/common/png/tray/dark/tray-paused-24.png"),
+            TrayStatus::Error => include_bytes!("../../assets/icons/common/png/tray/dark/tray-error-24.png"),
         };
         Image::from_bytes(bytes)
     }
@@ -201,21 +210,25 @@ mod tests {
     use super::TrayStatus;
 
     #[test]
-    fn status_prioritizes_recording_then_monitoring_then_paused() {
+    fn status_prioritizes_recording_then_error_then_monitoring_then_paused() {
         assert_eq!(
-            TrayStatus::from_activity(true, true, true),
+            TrayStatus::from_activity(true, true, true, true),
             TrayStatus::Recording
         );
         assert_eq!(
-            TrayStatus::from_activity(false, true, true),
+            TrayStatus::from_activity(false, true, true, true),
+            TrayStatus::Error
+        );
+        assert_eq!(
+            TrayStatus::from_activity(false, false, true, true),
             TrayStatus::Monitoring
         );
         assert_eq!(
-            TrayStatus::from_activity(false, false, true),
+            TrayStatus::from_activity(false, false, false, true),
             TrayStatus::Paused
         );
         assert_eq!(
-            TrayStatus::from_activity(false, false, false),
+            TrayStatus::from_activity(false, false, false, false),
             TrayStatus::Idle
         );
     }
@@ -311,21 +324,24 @@ mod macos {
         status: TrayStatus,
         dark_menubar: Option<bool>,
     ) -> tauri::Result<Image<'static>> {
-        // 彩色版保留录制红点和监控青波，按菜单栏明暗选白框/深灰框；
+        // 彩色版保留录制朱红、监控翡翠绿、暂停琥珀黄与异常感叹号，按菜单栏明暗选浅墨/曜石黑主笔触；
         // 主题未知时用 Template 图，让系统按菜单栏颜色自动反色。
         let bytes: &[u8] = match (status, dark_menubar) {
-            (TrayStatus::Idle, Some(true)) => include_bytes!("../../assets/icons/tray_and_menubar/macos/omnirec-menubar-idle-dark@2x.png"),
-            (TrayStatus::Idle, Some(false)) => include_bytes!("../../assets/icons/tray_and_menubar/macos/omnirec-menubar-idle-light@2x.png"),
-            (TrayStatus::Monitoring, Some(true)) => include_bytes!("../../assets/icons/tray_and_menubar/macos/omnirec-menubar-monitoring-dark@2x.png"),
-            (TrayStatus::Monitoring, Some(false)) => include_bytes!("../../assets/icons/tray_and_menubar/macos/omnirec-menubar-monitoring-light@2x.png"),
-            (TrayStatus::Recording, Some(true)) => include_bytes!("../../assets/icons/tray_and_menubar/macos/omnirec-menubar-recording-dark@2x.png"),
-            (TrayStatus::Recording, Some(false)) => include_bytes!("../../assets/icons/tray_and_menubar/macos/omnirec-menubar-recording-light@2x.png"),
-            (TrayStatus::Paused, Some(true)) => include_bytes!("../../assets/icons/tray_and_menubar/macos/omnirec-menubar-paused-dark@2x.png"),
-            (TrayStatus::Paused, Some(false)) => include_bytes!("../../assets/icons/tray_and_menubar/macos/omnirec-menubar-paused-light@2x.png"),
-            (TrayStatus::Idle, None) => include_bytes!("../../assets/icons/tray_and_menubar/macos/omnirec-menubar-idle-Template@2x.png"),
-            (TrayStatus::Monitoring, None) => include_bytes!("../../assets/icons/tray_and_menubar/macos/omnirec-menubar-monitoring-Template@2x.png"),
-            (TrayStatus::Recording, None) => include_bytes!("../../assets/icons/tray_and_menubar/macos/omnirec-menubar-recording-Template@2x.png"),
-            (TrayStatus::Paused, None) => include_bytes!("../../assets/icons/tray_and_menubar/macos/omnirec-menubar-paused-Template@2x.png"),
+            (TrayStatus::Idle, Some(true)) => include_bytes!("../../assets/icons/macos/tray/color/dark/tray-idle@2x.png"),
+            (TrayStatus::Idle, Some(false)) => include_bytes!("../../assets/icons/macos/tray/color/light/tray-idle@2x.png"),
+            (TrayStatus::Monitoring, Some(true)) => include_bytes!("../../assets/icons/macos/tray/color/dark/tray-monitoring@2x.png"),
+            (TrayStatus::Monitoring, Some(false)) => include_bytes!("../../assets/icons/macos/tray/color/light/tray-monitoring@2x.png"),
+            (TrayStatus::Recording, Some(true)) => include_bytes!("../../assets/icons/macos/tray/color/dark/tray-recording@2x.png"),
+            (TrayStatus::Recording, Some(false)) => include_bytes!("../../assets/icons/macos/tray/color/light/tray-recording@2x.png"),
+            (TrayStatus::Paused, Some(true)) => include_bytes!("../../assets/icons/macos/tray/color/dark/tray-paused@2x.png"),
+            (TrayStatus::Paused, Some(false)) => include_bytes!("../../assets/icons/macos/tray/color/light/tray-paused@2x.png"),
+            (TrayStatus::Error, Some(true)) => include_bytes!("../../assets/icons/macos/tray/color/dark/tray-error@2x.png"),
+            (TrayStatus::Error, Some(false)) => include_bytes!("../../assets/icons/macos/tray/color/light/tray-error@2x.png"),
+            (TrayStatus::Idle, None) => include_bytes!("../../assets/icons/macos/tray/template/tray-idleTemplate@2x.png"),
+            (TrayStatus::Monitoring, None) => include_bytes!("../../assets/icons/macos/tray/template/tray-monitoringTemplate@2x.png"),
+            (TrayStatus::Recording, None) => include_bytes!("../../assets/icons/macos/tray/template/tray-recordingTemplate@2x.png"),
+            (TrayStatus::Paused, None) => include_bytes!("../../assets/icons/macos/tray/template/tray-pausedTemplate@2x.png"),
+            (TrayStatus::Error, None) => include_bytes!("../../assets/icons/macos/tray/template/tray-errorTemplate@2x.png"),
         };
         Image::from_bytes(bytes)
     }
@@ -338,10 +354,11 @@ mod macos {
             TrayStatus::Monitoring,
             TrayStatus::Recording,
             TrayStatus::Paused,
+            TrayStatus::Error,
         ] {
             for dark_menubar in [None, Some(false), Some(true)] {
                 let icon = image(status, dark_menubar).unwrap();
-                assert_eq!((icon.width(), icon.height()), (32, 32));
+                assert_eq!((icon.width(), icon.height()), (44, 44));
             }
         }
     }
@@ -394,30 +411,36 @@ mod windows {
 
     pub(super) fn image(appearance: TrayAppearance) -> tauri::Result<Image<'static>> {
         let bytes: &[u8] = match (appearance.status, appearance.light_taskbar) {
-            (TrayStatus::Idle, false) => include_bytes!(
-                "../../assets/icons/tray_and_menubar/windows/omnirec-tray-idle-dark.ico"
-            ),
-            (TrayStatus::Idle, true) => include_bytes!(
-                "../../assets/icons/tray_and_menubar/windows/omnirec-tray-idle-light.ico"
-            ),
-            (TrayStatus::Monitoring, false) => include_bytes!(
-                "../../assets/icons/tray_and_menubar/windows/omnirec-tray-monitoring-dark.ico"
-            ),
-            (TrayStatus::Monitoring, true) => include_bytes!(
-                "../../assets/icons/tray_and_menubar/windows/omnirec-tray-monitoring-light.ico"
-            ),
-            (TrayStatus::Recording, false) => include_bytes!(
-                "../../assets/icons/tray_and_menubar/windows/omnirec-tray-recording-dark.ico"
-            ),
-            (TrayStatus::Recording, true) => include_bytes!(
-                "../../assets/icons/tray_and_menubar/windows/omnirec-tray-recording-light.ico"
-            ),
-            (TrayStatus::Paused, false) => include_bytes!(
-                "../../assets/icons/tray_and_menubar/windows/omnirec-tray-paused-dark.ico"
-            ),
-            (TrayStatus::Paused, true) => include_bytes!(
-                "../../assets/icons/tray_and_menubar/windows/omnirec-tray-paused-light.ico"
-            ),
+            (TrayStatus::Idle, false) => {
+                include_bytes!("../../assets/icons/windows/tray/ico/dark/tray-idle.ico")
+            }
+            (TrayStatus::Idle, true) => {
+                include_bytes!("../../assets/icons/windows/tray/ico/light/tray-idle.ico")
+            }
+            (TrayStatus::Monitoring, false) => {
+                include_bytes!("../../assets/icons/windows/tray/ico/dark/tray-monitoring.ico")
+            }
+            (TrayStatus::Monitoring, true) => {
+                include_bytes!("../../assets/icons/windows/tray/ico/light/tray-monitoring.ico")
+            }
+            (TrayStatus::Recording, false) => {
+                include_bytes!("../../assets/icons/windows/tray/ico/dark/tray-recording.ico")
+            }
+            (TrayStatus::Recording, true) => {
+                include_bytes!("../../assets/icons/windows/tray/ico/light/tray-recording.ico")
+            }
+            (TrayStatus::Paused, false) => {
+                include_bytes!("../../assets/icons/windows/tray/ico/dark/tray-paused.ico")
+            }
+            (TrayStatus::Paused, true) => {
+                include_bytes!("../../assets/icons/windows/tray/ico/light/tray-paused.ico")
+            }
+            (TrayStatus::Error, false) => {
+                include_bytes!("../../assets/icons/windows/tray/ico/dark/tray-error.ico")
+            }
+            (TrayStatus::Error, true) => {
+                include_bytes!("../../assets/icons/windows/tray/ico/light/tray-error.ico")
+            }
         };
         let icon = ico::IconDir::read(Cursor::new(bytes))?;
         let size = appearance.icon_size;
@@ -440,15 +463,16 @@ mod windows {
             TrayStatus::Monitoring,
             TrayStatus::Recording,
             TrayStatus::Paused,
+            TrayStatus::Error,
         ];
         let sizes = [
             (16, 16),
-            (20, 24),
+            (20, 20),
             (24, 24),
             (32, 32),
             (40, 48),
             (48, 48),
-            (64, 64),
+            (64, 48),
         ];
         for status in states {
             for light_taskbar in [false, true] {

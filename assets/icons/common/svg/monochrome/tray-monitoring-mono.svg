@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" role="img" aria-label="OmniRec Tray - Monitoring (Monochrome)">
+  <title>OmniRec Tray - Monitoring (Monochrome)</title>
+  <path d="M 15.594 3.044 A 9.650 9.650 0 1 0 20.956 8.406 A 3.850 3.850 0 0 1 18.837 9.908 A 7.150 7.150 0 1 1 14.092 5.163 A 3.850 3.850 0 0 1 15.594 3.044 Z" fill="currentColor" />
+  <path d="M 9.50 9.59 Q 9.50 8.10 10.78 8.86 L 14.86 11.27 Q 16.10 12.00 14.86 12.73 L 10.78 15.14 Q 9.50 15.90 9.50 14.41 Z" fill="currentColor" />
+  <circle cx="17.8" cy="6.2" r="2.55" fill="currentColor" />
+</svg>

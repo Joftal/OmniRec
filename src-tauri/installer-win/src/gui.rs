@@ -22,7 +22,7 @@ use crate::{perform_install, perform_uninstall};
 
 const UI_HTML_TEMPLATE: &str = include_str!("ui.html");
 const BRAND_LOGO_PNG: &[u8] =
-    include_bytes!("../../../assets/icons/brand/omnirec-logo-full-512.png");
+    include_bytes!("../../../assets/icons/windows/app-icon/png/omnirec-win-512.png");
 const BANNER_JPEG: &[u8] = include_bytes!("../assets/banner-1600.jpg");
 
 /// Primary monitor work area (taskbar excluded), in physical pixels.

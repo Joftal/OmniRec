@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" role="img" aria-label="OmniRec Tray - Recording (Monochrome)">
+  <title>OmniRec Tray - Recording (Monochrome)</title>
+  <path d="M 15.594 3.044 A 9.650 9.650 0 1 0 20.956 8.406 A 3.850 3.850 0 0 1 18.837 9.908 A 7.150 7.150 0 1 1 14.092 5.163 A 3.850 3.850 0 0 1 15.594 3.044 Z" fill="currentColor" />
+  <circle cx="12.0" cy="12.0" r="3.6" fill="currentColor" />
+  <circle cx="17.8" cy="6.2" r="2.55" fill="currentColor" />
+</svg>

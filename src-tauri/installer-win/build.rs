@@ -1,7 +1,7 @@
 fn main() {
     #[cfg(windows)]
     {
-        let icon = "../../assets/icons/app_icon/windows/omnirec.ico";
+        let icon = "../../assets/icons/windows/app-icon/OmniRec.ico";
         println!("cargo:rerun-if-changed=build.rs");
         println!("cargo:rerun-if-changed={icon}");
         println!("cargo:rerun-if-changed=windows.manifest");

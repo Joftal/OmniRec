@@ -1,5 +1,5 @@
 fn main() {
-    println!("cargo:rerun-if-changed=../assets/icons/app_icon/windows/omnirec.ico");
+    println!("cargo:rerun-if-changed=../assets/icons/windows/app-icon/OmniRec.ico");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         // The linker embeds one manifest for every final target, including libtest.
         let attrs = tauri_build::WindowsAttributes::new_without_app_manifest();

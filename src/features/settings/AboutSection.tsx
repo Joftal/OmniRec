@@ -16,7 +16,7 @@ import {
   Loader2,
   RefreshCw,
 } from "lucide-react";
-import brandLogo from "../../../assets/icons/brand/omnirec-logo-full-512.png";
+import brandLogo from "../../../assets/icons/common/png/app-icon/omnirec-icon-512.png";
 import BrandWordmark from "../../components/BrandWordmark";
 import { Button, StatusBadge, cx } from "../../components/ui/Controls";
 import {

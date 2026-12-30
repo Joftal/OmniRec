@@ -27,17 +27,17 @@
     "shortDescription": "全平台直播监控与自动录制工具",
     "longDescription": "OmniRec 支持监控和自动录制哔哩哔哩、斗鱼、虎牙、抖音和 SOOP 直播间，并提供四路分屏观看、录制文件管理与任务追踪。除 SOOP 外，其他四个平台还支持弹幕记录。",
     "icon": [
-      "../assets/icons/app_icon/png/omnirec-app-icon-32x32.png",
-      "../assets/icons/app_icon/png/omnirec-app-icon-16x16.png",
-      "../assets/icons/app_icon/png/omnirec-app-icon-24x24.png",
-      "../assets/icons/app_icon/png/omnirec-app-icon-48x48.png",
-      "../assets/icons/app_icon/png/omnirec-app-icon-64x64.png",
-      "../assets/icons/app_icon/png/omnirec-app-icon-128x128.png",
-      "../assets/icons/app_icon/png/omnirec-app-icon-256x256.png",
-      "../assets/icons/app_icon/png/omnirec-app-icon-512x512.png",
-      "../assets/icons/app_icon/png/omnirec-app-icon-1024x1024.png",
-      "../assets/icons/app_icon/macos/OmniRec.icns",
-      "../assets/icons/app_icon/windows/omnirec.ico"
+      "../assets/icons/common/png/app-icon/omnirec-icon-256.png",
+      "../assets/icons/common/png/app-icon/omnirec-icon-16.png",
+      "../assets/icons/common/png/app-icon/omnirec-icon-24.png",
+      "../assets/icons/common/png/app-icon/omnirec-icon-32.png",
+      "../assets/icons/common/png/app-icon/omnirec-icon-48.png",
+      "../assets/icons/common/png/app-icon/omnirec-icon-64.png",
+      "../assets/icons/common/png/app-icon/omnirec-icon-128.png",
+      "../assets/icons/common/png/app-icon/omnirec-icon-512.png",
+      "../assets/icons/common/png/app-icon/omnirec-icon-1024.png",
+      "../assets/icons/macos/app-icon/OmniRec.icns",
+      "../assets/icons/windows/app-icon/OmniRec.ico"
     ],
     "macOS": {
       "minimumSystemVersion": "13.3"

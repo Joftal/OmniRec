@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="OmniRec App Icon">
+  <title>OmniRec</title>
+  <rect x="100" y="100" width="824" height="824" rx="185" ry="185" fill="#F8F9F4" />
+  <rect x="101" y="101" width="822" height="822" rx="184" ry="184" fill="none" stroke="#E5E6E0" stroke-width="2" />
+  <path d="M 643.790 264.955 A 280.000 280.000 0 1 0 759.045 380.210 A 86.000 86.000 0 0 1 707.174 424.233 A 214.000 214.000 0 1 1 599.767 316.826 A 86.000 86.000 0 0 1 643.790 264.955 Z" fill="#1E1E1E" />
+  <path d="M 430.00 431.69 Q 430.00 394.00 462.82 412.53 L 605.07 492.84 Q 639.00 512.00 605.07 531.16 L 462.82 611.47 Q 430.00 630.00 430.00 592.31 Z" fill="#1E1E1E" />
+  <circle cx="682.0" cy="342.0" r="59.0" fill="#FE3D30" />
+</svg>

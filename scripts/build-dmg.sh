@@ -269,7 +269,7 @@ codesign --verify --deep --strict "$APP_COPY"
 ln -s /Applications "$STAGE/payload/Applications"
 
 BG_TIFF="$ROOT/src-tauri/installer/macos/dmg-bg.tiff"
-VOL_ICON="$ROOT/assets/icons/app_icon/macos/OmniRec.icns"
+VOL_ICON="$ROOT/assets/icons/macos/app-icon/OmniRec.icns"
 DS_GEN="$ROOT/scripts/installer/make-ds-store.py"
 [[ -f "$BG_TIFF" ]] || { echo "找不到 DMG 背景图：$BG_TIFF" >&2; exit 1; }
 [[ -f "$DS_GEN" ]] || { echo "找不到 .DS_Store 生成脚本：$DS_GEN" >&2; exit 1; }

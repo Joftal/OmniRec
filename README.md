@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/icons/brand/omnirec-logo-full-1024.png" alt="OmniRec" width="360" />
+  <img src="assets/icons/common/png/app-icon/omnirec-icon-512.png" alt="OmniRec" width="128" />
 </p>
 
 <h1 align="center">OmniRec</h1>

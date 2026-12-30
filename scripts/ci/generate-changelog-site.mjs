@@ -358,8 +358,9 @@ function renderHtml(feed) {
   .nav-brand img {
     width: 28px;
     height: 28px;
-    border-radius: 7px;
-    box-shadow: 0 3px 10px -3px rgba(47, 107, 255, 0.35);
+    display: block;
+    object-fit: contain;
+    filter: drop-shadow(0 3px 8px rgba(20, 23, 28, 0.14));
   }
   .nav-brand-name {
     font-size: 15px;
@@ -476,12 +477,12 @@ function renderHtml(feed) {
     flex-wrap: wrap;
   }
   .hero-icon {
-    width: 48px;
-    height: 48px;
-    border-radius: 12px;
-    box-shadow: 0 6px 16px -6px rgba(47, 107, 255, 0.35);
+    width: 52px;
+    height: 52px;
     display: block;
+    object-fit: contain;
     flex-shrink: 0;
+    filter: drop-shadow(0 6px 14px rgba(20, 23, 28, 0.12));
   }
   .hero-title-group h1 {
     font-size: 23px;
@@ -1518,10 +1519,10 @@ async function main() {
   };
 
   mkdirSync(outDir, { recursive: true });
-  const appIcon = resolve("assets/icons/app_icon/png/omnirec-app-icon-256x256.png");
+  const appIcon = resolve("assets/icons/windows/app-icon/png/omnirec-win-256.png");
   copyFileSync(appIcon, join(outDir, "icon.png"));
   for (const name of ["favicon.ico", "favicon-16x16.png", "favicon-32x32.png", "apple-touch-icon.png"]) {
-    copyFileSync(resolve("assets/icons/web_favicon", name), join(outDir, name));
+    copyFileSync(resolve("public", name), join(outDir, name));
   }
 
   writeFileSync(join(outDir, "changelog.json"), JSON.stringify(changelogFeed, null, 2) + "\n");

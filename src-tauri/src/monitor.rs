@@ -1043,19 +1043,43 @@ pub fn spawn(
             );
             snapshot_statuses(&schedule, &statuses, &batches, &rooms_cache);
             // 自动检测关闭或所有房间都被手动暂停时显示「已暂停」；
+            // 活跃监控房间被网络/代理异常阻断或全部已检房间最近检查均失败时显示「异常」；
             // 只有真的还有房间在轮询时才算监控中。
-            let (configured_rooms, monitoring_rooms) = rooms_cache
-                .as_ref()
-                .map(|(_, rooms, _)| {
-                    (
-                        rooms.len(),
-                        rooms.iter().filter(|room| !room.monitor_paused).count(),
-                    )
-                })
-                .unwrap_or((0, 0));
+            let (configured_rooms, monitoring_rooms, network_paused, checked_active, failed_active) =
+                rooms_cache
+                    .as_ref()
+                    .map(|(_, rooms, _)| {
+                        let mut active = 0usize;
+                        let mut net_paused = false;
+                        let mut checked = 0usize;
+                        let mut failed = 0usize;
+                        for room in rooms {
+                            if room.monitor_paused {
+                                continue;
+                            }
+                            active += 1;
+                            if let Some(entry) = schedule.get(&room.id) {
+                                if entry.network_pause.is_some() {
+                                    net_paused = true;
+                                }
+                                if let Some(outcome) = entry.last_outcome {
+                                    checked += 1;
+                                    if outcome == "failed" {
+                                        failed += 1;
+                                    }
+                                }
+                            }
+                        }
+                        (rooms.len(), active, net_paused, checked, failed)
+                    })
+                    .unwrap_or((0, 0, false, 0, 0));
             let auto_monitoring = base_secs > 0;
+            let monitor_error = auto_monitoring
+                && monitoring_rooms > 0
+                && (network_paused || (checked_active > 0 && failed_active == checked_active));
             let tray_status = TrayStatus::from_activity(
                 recorder.active_count() > 0,
+                monitor_error,
                 auto_monitoring && monitoring_rooms > 0,
                 configured_rooms > 0 && (monitoring_rooms == 0 || !auto_monitoring),
             );
