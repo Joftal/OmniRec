@@ -611,7 +611,15 @@ mod tests {
         fs::write(media.join("clip.mp4"), b"video").unwrap();
 
         // 默认卸载：清理缓存与日志，保留账号数据库、密钥、WebView2 登录态与录像。
-        clean_with_env(&install_dir, false, Some(&roaming), Some(&local), None, None).unwrap();
+        clean_with_env(
+            &install_dir,
+            false,
+            Some(&roaming),
+            Some(&local),
+            None,
+            None,
+        )
+        .unwrap();
         assert!(!local.join("thumbs").exists());
         assert!(!local.join("logs").exists());
         assert!(local.join("EBWebView/Default/State").is_file());
@@ -637,8 +645,11 @@ mod tests {
         create_test_db(&roaming, Some(&install_dir), None);
         {
             let db = Connection::open(roaming.join("omnirec.db")).unwrap();
-            db.execute("INSERT INTO record_session(file_path) VALUES('old/clip.mp4')", [])
-                .unwrap();
+            db.execute(
+                "INSERT INTO record_session(file_path) VALUES('old/clip.mp4')",
+                [],
+            )
+            .unwrap();
         }
         let log = local.join("logs/omnirec-2026-12-06.log");
         fs::write(&log, b"keep").unwrap();

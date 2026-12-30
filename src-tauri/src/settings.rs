@@ -1824,12 +1824,16 @@ mod tests {
             db.get_setting(KEY_FFMPEG_PATH).unwrap().as_deref(),
             Some("missing-tool.exe")
         );
-        assert!(
-            validate_media_root_location(&dir.path().join("cache").join("clips"), &dir.path().join("cache")).is_err()
-        );
-        assert!(
-            validate_media_root_location(&dir.path().join("Recording"), &dir.path().join("cache")).is_ok()
-        );
+        assert!(validate_media_root_location(
+            &dir.path().join("cache").join("clips"),
+            &dir.path().join("cache")
+        )
+        .is_err());
+        assert!(validate_media_root_location(
+            &dir.path().join("Recording"),
+            &dir.path().join("cache")
+        )
+        .is_ok());
     }
 
     #[cfg(unix)]
