@@ -43,7 +43,8 @@ export function showUpdates(open = true) {
 
 export function deferUpdate(version: string, skip: boolean) {
   preference("resume", "");
-  preference(skip ? "skip" : "later", skip ? version : String(Date.now() + day));
+  preference("skip", skip ? version : "");
+  preference("later", skip ? "" : String(Date.now() + day));
   useUpdates.setState({ status: "", open: false });
 }
 
@@ -53,7 +54,10 @@ export async function checkUpdates(manual: boolean) {
   const now = Date.now();
   const checked = Number(preference("checked"));
   const retry = Number(preference("retry"));
-  if (!manual && (!automatic || (checked > 0 && now >= checked && now - checked < day)
+  const later = Number(preference("later"));
+  const reminderDue = later > 0 && now >= later;
+  // An intervening check must not move the reminder another day out.
+  if (!manual && (!automatic || (!reminderDue && checked > 0 && now >= checked && now - checked < day)
     || (retry > now && retry - now <= 30 * minute))) return;
   useUpdates.setState({ checking: true });
 
@@ -63,10 +67,11 @@ export async function checkUpdates(manual: boolean) {
     const incomplete = offline || !!result.error || result.source === "cache";
     if (incomplete) scheduleRetry(now, offline ? 15 : 30);
     else {
+      if (reminderDue) preference("later", "");
       preference("retry", "");
       preference("checked", String(now));
     }
-    const skip = !manual && (preference("skip") === result.latestVersion || Number(preference("later")) > now);
+    const skip = !manual && (preference("skip") === result.latestVersion || later > now);
     useUpdates.setState({ result });
     return skip || (!manual && incomplete) ? undefined : result;
   } catch (error) {

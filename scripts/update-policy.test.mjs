@@ -7,7 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { createServer } from "vite";
 
-test("automatic checks honor opt-out and deferral does not falsify version information", async t => {
+async function reminderStore(t) {
   const storage = new Map();
   globalThis.localStorage = { getItem: k => storage.get(k) ?? null, setItem: (k,v) => storage.set(k,v) };
   const server = await createServer({
@@ -22,7 +22,11 @@ test("automatic checks honor opt-out and deferral does not falsify version infor
     }}],
   });
   t.after(async()=>{delete globalThis.localStorage;await server.close();});
-  const {useUpdates,checkUpdates,deferUpdate,preference} = await server.ssrLoadModule("/src/features/settings/updateStore.ts");
+  return server.ssrLoadModule("/src/features/settings/updateStore.ts");
+}
+
+test("automatic checks honor opt-out and deferral does not falsify version information", async t => {
+  const {useUpdates,checkUpdates,deferUpdate,preference} = await reminderStore(t);
   preference("resume","pause:0.3.0");
   useUpdates.setState({automatic:false});
   await checkUpdates(false);
@@ -35,8 +39,45 @@ test("automatic checks honor opt-out and deferral does not falsify version infor
     assert.equal(await checkUpdates(false),undefined);
     assert.equal(useUpdates.getState().result.hasUpdate,true);
     assert.equal((await checkUpdates(true)).latestVersion,"0.3.0");
-    preference("later","");
   }
+});
+
+test("the last choice wins when switching between skip and remind later", async t => {
+  const {deferUpdate, preference, checkUpdates} = await reminderStore(t);
+  deferUpdate("0.3.0", true);
+  deferUpdate("0.3.0", false);
+  assert.equal(preference("skip"), "");
+  assert.ok(Number(preference("later")) > Date.now());
+  deferUpdate("0.3.0", true);
+  assert.equal(preference("skip"), "0.3.0");
+  assert.equal(preference("later"), "");
+  assert.equal(await checkUpdates(false), undefined);
+  assert.equal((await checkUpdates(true)).latestVersion, "0.3.0");
+});
+
+test("a daily check just before the reminder deadline does not postpone it another day", async t => {
+  const {deferUpdate, preference, checkUpdates, useUpdates} = await reminderStore(t);
+  const minute = 60_000;
+  const day = 1440 * minute;
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  await checkUpdates(true);
+  now += 10 * minute;
+  deferUpdate("0.3.0", false);
+  const due = now + day;
+  assert.equal(Number(preference("later")), due);
+  now = due - 10 * minute;
+  assert.equal(await checkUpdates(false), undefined);
+  assert.equal(Number(preference("checked")), now);
+  now = due - 1;
+  assert.equal((await checkUpdates(true)).latestVersion, "0.3.0");
+  now = due;
+  useUpdates.setState({automatic: false});
+  assert.equal(await checkUpdates(false), undefined);
+  useUpdates.setState({automatic: true});
+  assert.equal((await checkUpdates(false))?.latestVersion, "0.3.0");
+  assert.equal(preference("later"), "");
+  assert.equal(await checkUpdates(false), undefined);
 });
 
 test("renewal authenticates the original release and preserves immutable asset identities",t=>{
