@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Generate the static OmniRec changelog website (`index.html`, `icon.png`),
+ * Publish the OmniRec website under site/ alongside the root changelog (`index.html`, `icon.png`),
  * structured feed (`changelog.json` — consumed by desktop app via jsDelivr / GitHub Pages),
  * and minimal version descriptor (`latest.json`).
  *
@@ -9,7 +9,7 @@
  *   node scripts/ci/generate-changelog-site.mjs --input fixtures.json --out dist-site
  */
 
-import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, globSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -1483,6 +1483,19 @@ renderAll();
 `;
 }
 
+// Keep the desktop client's changelog and feed URLs at the Pages root.
+function publishWebsite(outDir) {
+  const target = join(outDir, "site");
+  mkdirSync(join(target, "images"), { recursive: true });
+  const images = globSync("images/*.{svg,webp,jpg,png}", { cwd: "website" });
+  for (const file of [
+    "index.html", "site.css", "site.js", "recorder.css", "recorder.js",
+    "inter-latin.woff2", "Inter-LICENSE.txt", ...images,
+  ]) {
+    copyFileSync(join("website", file), join(target, file));
+  }
+}
+
 async function main() {
   const { outDir, inputFile } = parseArgs(process.argv.slice(2));
   const releases = await fetchReleases(inputFile);
@@ -1529,6 +1542,7 @@ async function main() {
   writeFileSync(join(outDir, "latest.json"), JSON.stringify(latestPayload, null, 2) + "\n");
   writeFileSync(join(outDir, "index.html"), renderHtml(changelogFeed));
   writeFileSync(join(outDir, ".nojekyll"), "");
+  publishWebsite(outDir);
 
   console.log(
     `changelog site generated in ${outDir}: ${releases.length} release(s), latest=${latestPayload.version}`,

@@ -36,8 +36,28 @@ function generate(t, releases) {
     document, localStorage: { getItem: () => null }, navigator: { language: "zh" },
     matchMedia: () => ({ matches: false }),
   });
-  return { feed: JSON.parse(read("changelog.json")), latest: JSON.parse(read("latest.json")), elements };
+  return { feed: JSON.parse(read("changelog.json")), latest: JSON.parse(read("latest.json")), elements, read };
 }
+
+test("Pages keeps the changelog at the root and publishes the complete website under site/", t => {
+  const { read } = generate(t, []);
+  assert.match(read("index.html"), /OmniRec Changelog/);
+  const html = read("site/index.html");
+  assert.match(html, /<h1 id="headline">OmniRec/);
+  const assets = new Set();
+  for (const [, path] of html.matchAll(/(?:src|href)="([^"#]+)"/g)) {
+    if (!path.startsWith("https://")) assets.add(path);
+  }
+  for (const path of assets) {
+    assert.doesNotMatch(path, /^(?:\/|\.\.\/)/);
+    const content = read(join("site", path));
+    assert.ok(content.length > 0, path);
+    if (path.endsWith(".css")) {
+      for (const [, url] of content.matchAll(/url\(["']?([^"')]+)["']?\)/g)) assets.add(url);
+    }
+  }
+  assert.match(read("site/Inter-LICENSE.txt"), /SIL Open Font License/);
+});
 
 test("backports, RC numbering, platform notes and the filtered Latest badge", t => {
   const releases = ["1.1.9", "2.0.0", "3.0.0-rc.2", "3.0.0-rc.10"].map(tag_name => ({
@@ -338,6 +358,7 @@ test("workflow governance uses strict design, dependency audit, safe push auth a
   assert.match(audit, /for target_os in macos windows/);
 
   const deploy = readFileSync(new URL("../../.github/workflows/deploy-changelog.yml", import.meta.url), "utf8");
+  assert.match(deploy, /- 'website\/\*\*'/);
   assert.doesNotMatch(deploy, /x-access-token:\$\{GH_TOKEN\}@/);
   assert.match(deploy, /base64 -w0/);
   assert.match(deploy, /git -c "http\.https:\/\/github\.com\/\.extraheader=AUTHORIZATION: basic \$\{AUTH\}" push --force "https:\/\/github\.com\/\$\{GH_REPO\}\.git" gh-pages/);

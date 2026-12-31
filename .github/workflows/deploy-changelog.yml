@@ -8,6 +8,7 @@ on:
   push:
     branches: [main]
     paths:
+      - 'website/**'
       - scripts/ci/generate-changelog-site.mjs
       - assets/icons/windows/app-icon/png/omnirec-win-256.png
       - public/favicon.ico
@@ -27,7 +28,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build changelog site & push gh-pages
+    name: Build website and changelog & push gh-pages
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -41,7 +42,7 @@ jobs:
         with:
           node-version-file: .node-version
 
-      - name: Generate changelog site and JSON feeds
+      - name: Generate website, changelog and JSON feeds
         env:
           GITHUB_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
