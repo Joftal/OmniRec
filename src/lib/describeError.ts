@@ -622,6 +622,7 @@ export function describeError(
     if (code === "soop_subscription") return tr("soop.subscription");
     if (code === "soop_restricted") return tr("soop.restricted");
     if (code === "soop_service") return tr("soop.service");
+    if (code === "soop_follow_denied") return tr("soop.followFailed");
     if (code === "soop_login") return tr("soop.loginError");
     if (code === "soop_identity_conflict") return tr("soop.identityConflict");
     if (code === "soop_credentials") return tr("soop.invalidCredentials");

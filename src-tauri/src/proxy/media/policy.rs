@@ -65,6 +65,7 @@ pub(crate) struct Policy {
     platform: String,
     candidate_host: String,
     pub(super) soop_identity: Option<u64>,
+    pub(super) soop_broadcast: Option<String>,
     candidate_path: String,
     candidate_https_443: bool,
     allow_loopback: bool,
@@ -124,6 +125,7 @@ impl Policy {
             platform: platform.to_ascii_lowercase(),
             candidate_host,
             soop_identity: None,
+            soop_broadcast: None,
             candidate_path: candidate.path().to_string(),
             candidate_https_443: candidate.scheme() == "https"
                 && candidate.port_or_known_default() == Some(443),
@@ -133,6 +135,7 @@ impl Policy {
 
     pub(super) fn bind_identity(mut self, candidate: &crate::platform::StreamCandidate) -> Self {
         if self.platform == "soop" {
+            self.soop_broadcast = candidate.attrs.get("broadNo").cloned();
             self.soop_identity = candidate
                 .attrs
                 .get("soopIdentity")

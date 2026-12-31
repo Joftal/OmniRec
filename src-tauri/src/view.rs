@@ -878,6 +878,10 @@ impl Slot {
 /// 槽位放弃重连时播报一次：前端据此弹系统通知（观看失败）。
 /// 代理类错误由代理状态与汇总通知负责，这里不额外播报，只在非代理错误时调用。
 fn notify_failure(app: &AppHandle, room: &RoomRecord, detail: &str, code: Option<&'static str>) {
+    if room.platform == "soop" && code == Some("soop_login") && crate::soop_auth::account_blocked()
+    {
+        return; // The shared account check owns the expiry notification.
+    }
     let detail = sanitize_log_line(detail);
     let notice = omnirec_ipc::AppNotice {
         kind: "view_failed".into(),

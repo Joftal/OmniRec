@@ -2857,6 +2857,9 @@ test("SOOP access, storage and login notices distinguish blocked operations from
       assert.equal(notice.body, translation.soop[name]);
       assert.equal(describeError({ code }, { t, lng: lang }), translation.soop[name]);
     }
+    const refused = describeError({ code: "soop_follow_denied" }, { t, lng: lang });
+    assert.equal(refused, translation.soop.followFailed);
+    assert.doesNotMatch(refused, /登录|sign in|sign-in/i);
     const pending = formatAppNotice({ kind: "soop_storage_pending", hostName: "SOOP" }, t);
     assert.equal(pending.body, translation.soop.storagePending);
     for (const [code, name] of [

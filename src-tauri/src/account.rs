@@ -336,7 +336,13 @@ pub(crate) fn info_for_row(db: &Db, row: &CredentialRow) -> CredentialInfo {
         "soop" => crate::soop_auth::remembered(&row.cookie),
         _ => false,
     };
-    info_with_refresh(row, refreshable, load_refresh_status(db, &row.platform))
+    let mut info = info_with_refresh(row, refreshable, load_refresh_status(db, &row.platform));
+    if row.platform == "soop" && crate::soop_auth::verifying() {
+        // The on-disk expiry lock protects a pending password submission across crashes.
+        info.status = "ok".into();
+        info.refresh_status.outcome = "checking".into();
+    }
+    info
 }
 
 fn info_with_refresh(

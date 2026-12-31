@@ -14,7 +14,7 @@ pub(crate) mod access;
 pub struct Soop;
 pub const ID: &str = "soop";
 const PLAYER: &str = "https://play.sooplive.com";
-const LIVE: &str = "https://live.sooplive.com/afreeca/player_live_api.php";
+pub(crate) const LIVE: &str = "https://live.sooplive.com/afreeca/player_live_api.php";
 
 pub fn valid_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -346,7 +346,11 @@ async fn channel_raw(
         fields.push(("quality", q))
     }
     let req = request(http::client().post(LIVE).form(&fields), LIVE, PLAYER);
-    let body = read(http::execute(ID, Purpose::Stream, req, false, 0).await?).await?;
+    let response = http::execute(ID, Purpose::Stream, req, false, 0).await?;
+    if matches!(response.status().as_u16(), 401 | 403) {
+        return Err(upstream(-610, "SOOP 请求未获允许或服务暂不可用"));
+    }
+    let body = read(response).await?;
     body.get("CHANNEL")
         .filter(|v| v.is_object())
         .cloned()
@@ -363,11 +367,7 @@ async fn channel(
     if quality.is_none() && is_bare_result_zero(&c) {
         return Err(Error::NotLive);
     }
-    let result = channel_response(&c, !password.is_empty());
-    if matches!(result, Err(Error::Upstream { code: -606, .. })) {
-        soop_auth::request_verification();
-    }
-    result.map(|()| c)
+    channel_response(&c, !password.is_empty()).map(|()| c)
 }
 
 fn is_bare_result_zero(c: &Value) -> bool {
@@ -398,9 +398,6 @@ fn classify_password_aid_zero(
         return Error::NotLive;
     }
     if let Err(err) = channel_response(confirm_live, false) {
-        if matches!(err, Error::Upstream { code: -606, .. }) {
-            soop_auth::request_verification();
-        }
         return err;
     }
     if text(&confirm_live["BNO"]) != no || !text(&confirm_live["BJID"]).eq_ignore_ascii_case(id) {
@@ -592,10 +589,51 @@ async fn try_tiers<T, F: std::future::Future<Output = Result<T, Error>>>(
     Err(Error::StreamNotReady("SOOP".into()))
 }
 pub(crate) async fn plan(id: &str, qn: u32, explicit: Option<&str>) -> Result<StreamPlan, Error> {
+    Box::pin(resolve_plan(id, qn, explicit, true)).await
+}
+
+/// Re-check a password room after the shared account flight renewed the
+/// session. This path deliberately cannot start another account check.
+pub(crate) async fn plan_after_recovery(
+    id: &str,
+    qn: u32,
+    explicit: Option<&str>,
+) -> Result<StreamPlan, Error> {
+    Box::pin(resolve_plan(id, qn, explicit, false)).await
+}
+
+// A refusal of the renewed session must not submit another login for the same lookup.
+pub(crate) async fn replay_plan(id: &str, qn: u32) -> Result<StreamPlan, Error> {
+    Box::pin(resolve_plan(id, qn, None, false)).await
+}
+
+// Recorders waiting for a shared login resume through plan(), while failed
+// lookups use replay_plan(). Both compete for the same network slots.
+static PLAN_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+
+async fn resolve_plan(
+    id: &str,
+    qn: u32,
+    explicit: Option<&str>,
+    recover: bool,
+) -> Result<StreamPlan, Error> {
     let version = credential::generation(ID);
     let identity = soop_auth::identity();
+    let operation = crate::account::current_login_operation(ID);
     let started = std::time::Instant::now();
-    let room = station(id, Purpose::Stream).await?;
+    let room = {
+        let _slot = PLAN_SLOTS
+            .acquire()
+            .await
+            .expect("SOOP plan gate never closes");
+        if version != credential::generation(ID)
+            || identity != soop_auth::identity()
+            || operation != crate::account::current_login_operation(ID)
+        {
+            return Err(upstream(-606, "SOOP 登录状态已变化，请重新取流"));
+        }
+        station(id, Purpose::Stream).await?
+    };
     if !room.is_live {
         return Err(Error::NotLive);
     }
@@ -606,8 +644,34 @@ pub(crate) async fn plan(id: &str, qn: u32, explicit: Option<&str>) -> Result<St
         &room, id, &no, qn, explicit, version, identity, recording, started,
     )
     .await;
+    // Only the authenticated player endpoint can request a session check.
+    // The broker re-enters with the new generation, scene and route. No old
+    // grant or rejected room password is replayed in the previous scope.
+    if recover
+        && matches!(
+            result,
+            Err(Error::Upstream {
+                code: -606 | -610,
+                ..
+            })
+        )
+    {
+        soop_auth::recover(version, Some(id)).await?;
+        if soop_auth::account_blocked() && version != credential::generation(ID) {
+            let failure = Err(upstream(-606, "请先登录 SOOP"));
+            access::observe_at(
+                id,
+                &room.extra,
+                soop_auth::identity(),
+                recording,
+                &failure,
+                started,
+            )?;
+            return failure;
+        }
+    }
     if version != credential::generation(ID) || identity != soop_auth::identity() {
-        return Err(malformed());
+        return Err(upstream(-606, "SOOP 登录状态已变化，请重新取流"));
     }
     if explicit.is_none() || result.is_err() {
         access::observe_at(id, &room.extra, identity, recording, &result, started)?;
@@ -660,6 +724,12 @@ async fn resolve_live(
     } else {
         None
     };
+    // Do not occupy a stream slot while waiting for the single password-room
+    // lock. Public rooms must continue to make progress during that wait.
+    let _slot = PLAN_SLOTS
+        .acquire()
+        .await
+        .expect("SOOP plan gate never closes");
     if version != credential::generation(ID) || identity != soop_auth::identity() {
         return Err(malformed());
     }
@@ -722,11 +792,7 @@ async fn resolve_live(
                     &confirm,
                 ));
             }
-            let grant_status = channel_response(&grant, !password.is_empty());
-            if matches!(grant_status, Err(Error::Upstream { code: -606, .. })) {
-                soop_auth::request_verification();
-            }
-            grant_status?;
+            channel_response(&grant, !password.is_empty())?;
             check(&grant)?;
             let aid = text(&grant["AID"]);
             if aid.is_empty() {
@@ -745,7 +811,12 @@ async fn resolve_live(
             let req = http::client()
                 .get(assign)
                 .header("Referer", format!("{PLAYER}/"));
-            let v = read(http::execute(ID, Purpose::Stream, req, true, 0).await?).await?;
+            let v = read(http::execute(ID, Purpose::Stream, req, true, 0).await?)
+                .await
+                .map_err(|e| match e {
+                    Error::Upstream { code: -610, .. } => upstream(-608, "SOOP 媒体地址分配被拒绝"),
+                    other => other,
+                })?;
             let value = text(&v["view_url"]);
             if value.is_empty() {
                 if !v["error"].is_null() || v.get("result").is_some_and(|r| !flag(r)) {
@@ -845,6 +916,38 @@ impl PlatformAdapter for Soop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn soop_resumed_and_replayed_plans_share_slots_and_release_on_cancel_or_error() {
+        // Invalid IDs fail immediately at station() without making HTTP requests.
+        let held = PLAN_SLOTS.try_acquire_many(16).unwrap();
+        let mut waiting = Vec::new();
+        for i in 0..1024 {
+            let mut request = Box::pin(async move {
+                match i % 3 {
+                    0 => plan("", 0, None).await,
+                    1 => replay_plan("", 0).await,
+                    _ => plan("", 0, Some("")).await,
+                }
+            });
+            assert!(futures_util::poll!(&mut request).is_pending());
+            waiting.push(request);
+        }
+        drop(held);
+        assert_eq!(PLAN_SLOTS.available_permits(), 0);
+        // Cancel both admitted requests and waiters. Let Tokio yield as needed
+        // while draining a queue larger than its cooperative scheduling budget.
+        waiting.drain(..32);
+        let results = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            futures_util::future::join_all(waiting),
+        )
+        .await
+        .expect("no SOOP request should remain blocked");
+        assert!(results.iter().all(Result::is_err));
+        assert_eq!(PLAN_SLOTS.available_permits(), 16);
+    }
+
     #[tokio::test]
     async fn soop_fallback_stops_on_first_success_or_non_media_failure() {
         let mut calls = Vec::new();

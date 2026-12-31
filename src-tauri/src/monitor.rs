@@ -1256,7 +1256,9 @@ fn batchable_platform(
     {
         return Some("douyin");
     }
-    if room.platform == "soop" && crate::credential::is_ok("soop") {
+    if room.platform == "soop"
+        && (crate::credential::is_ok("soop") || crate::soop_auth::verifying())
+    {
         return Some("soop");
     }
     if huya_ready && is_huya_required_batch_room(room) {
@@ -2173,7 +2175,7 @@ fn tick(
         batch_due.insert(platform, due);
         batch_cooldown.insert(platform, cooldown_active);
     }
-    let anonymous_soop = if crate::credential::is_ok("soop") {
+    let anonymous_soop = if crate::credential::is_ok("soop") || crate::soop_auth::verifying() {
         0
     } else {
         rooms

@@ -1791,6 +1791,7 @@ struct Active {
     first_part: u32,
     /// 旧进程退出释放租约后仍需保留，避免重连把不同账号的媒体追加到同一文件。
     soop_identity: Option<u64>,
+    soop_broadcast: Option<String>,
     /// 受控下载租约：必须保留到对应进程退出，退出后立即释放。
     media_input: Option<crate::proxy::media::MediaInput>,
     /// 房间平台，用于等待通知与代理版本查询。
@@ -1964,6 +1965,11 @@ impl ActiveAssemble {
             progress: self.progress,
             first_part: self.first_part,
             soop_identity: self.media_input.as_ref().and_then(|m| m.soop_identity()),
+            soop_broadcast: self
+                .media_input
+                .as_ref()
+                .and_then(|m| m.soop_broadcast())
+                .map(str::to_owned),
             media_input: self.media_input,
             platform: self.platform,
             writer_start_ms: self.writer_start_ms,
@@ -4212,7 +4218,10 @@ impl Recorder {
         room: &RoomRecord,
         code: &'static str,
     ) {
+        // The account check owns the single expiry notice. Do not spend the
+        // room's notice claim on it (a later subscription failure still matters).
         if room.platform != "soop"
+            || (code == "soop_login" && crate::soop_auth::account_blocked())
             || !room.internal_room_id.as_deref().is_some_and(|no| {
                 self.db
                     .claim_soop_access_notice(&room.id, no)
@@ -4766,7 +4775,7 @@ impl Recorder {
                 }
                 attempts += 1;
             }
-            let credential_generation = crate::credential::generation(&room.platform);
+            let mut credential_generation = crate::credential::generation(&room.platform);
             let outcome = if scene.is_some() {
                 acquire_scene_media_once(
                     broker,
@@ -4805,6 +4814,21 @@ impl Recorder {
             self.check_auto_start_guard(&room.id, auto_guard)?;
             if self.auto_start_cancelled(&room.id, auto_epoch) {
                 return Err(AppError::User("自动录制已关闭".into()));
+            }
+            if room.platform == "soop" {
+                // An in-flight account check may already have been joined and
+                // retried inside the broker. Keep only the renewed, current plan.
+                match &outcome {
+                    AcquireOutcome::Ready(media) => {
+                        credential_generation = media.routed.credential_generation()
+                    }
+                    AcquireOutcome::Failed(err)
+                        if err.code() == "soop_login" && crate::soop_auth::account_blocked() =>
+                    {
+                        return Err(crate::soop_auth::required());
+                    }
+                    _ => {}
+                }
             }
             if credential_generation != crate::credential::generation(&room.platform) {
                 continue 'launch;
@@ -8490,7 +8514,37 @@ impl Recorder {
                 self.observe_process_end_with_probe(Some(app), room_id, status, Some("soop_login"))
                     .await;
                 self.detach_dead_child(room_id);
-                if self.stop_reason(room_id).is_none() {
+                if crate::soop_auth::verifying() {
+                    let room = self.db.get_room(room_id).ok().flatten();
+                    {
+                        let mut inner = self.inner.lock().expect("录制状态被污染");
+                        if let Some(active) = inner.get_mut(room_id) {
+                            active.recording.waiting_reason = Some("soop_login".into());
+                        }
+                    }
+                    self.broadcast_room(app, room_id);
+                    let channel = room.as_ref().map(|r| r.room_key.as_str());
+                    tokio::select! {
+                        _ = crate::soop_auth::wait_for_session(channel) => {}
+                        _ = self.sleep_respawn_delay(room_id, session_id, Duration::from_secs(120)) => {
+                            if self.respawn_abort_reason(room_id, session_id).is_some() {
+                                return WatchStep::Continue;
+                            }
+                            return WatchStep::Finalize {status, reason: Some("soop_access_changed".into()), confirmed:false};
+                        }
+                    }
+                    if self.respawn_abort_reason(room_id, session_id).is_some() {
+                        return WatchStep::Continue;
+                    }
+                    {
+                        let mut inner = self.inner.lock().expect("录制状态被污染");
+                        if let Some(active) = inner.get_mut(room_id) {
+                            active.recording.waiting_reason = None;
+                        }
+                    }
+                    self.broadcast_room(app, room_id);
+                }
+                if self.stop_reason(room_id).is_none() && !crate::soop_auth::account_blocked() {
                     let outcome = self
                         .respawn_inner(app, broker, room_id, RespawnSpec::resume(false))
                         .await;
@@ -9353,35 +9407,44 @@ impl Recorder {
                 }
             }
             let early_used = early_expected.is_some();
-            let outcome: acquisition::RespawnAcquireOutcome =
-                if let Some(expected) = early_expected.as_ref() {
-                    acquisition::acquire_media_early_once_with_clock(
-                        broker,
-                        room_id,
-                        &reference,
-                        line.as_deref(),
-                        prefs,
-                        remaining.take(),
-                        selection.as_ref(),
-                        expected,
-                        Some(&**self),
-                    )
-                    .await
+            let outcome: acquisition::RespawnAcquireOutcome = if let Some(expected) =
+                early_expected.as_ref()
+            {
+                acquisition::acquire_media_early_once_with_clock(
+                    broker,
+                    room_id,
+                    &reference,
+                    line.as_deref(),
+                    prefs,
+                    remaining.take(),
+                    selection.as_ref(),
+                    expected,
+                    Some(&**self),
+                )
+                .await
+            } else {
+                let acquire = acquire_media_once_with_clock(
+                    broker,
+                    room_id,
+                    &reference,
+                    line.as_deref(),
+                    prefs,
+                    fresh,
+                    remaining.take(),
+                    selection.as_ref(),
+                    Some(&**self),
+                );
+                if platform == "soop" {
+                    tokio::select! {
+                        result = acquire => result.into(),
+                        cancelled = self.sleep_respawn_delay(room_id, &session_id, Duration::from_secs(120)) => {
+                            return if cancelled { RespawnOutcome::Cancelled } else { RespawnOutcome::Failed };
+                        }
+                    }
                 } else {
-                    acquire_media_once_with_clock(
-                        broker,
-                        room_id,
-                        &reference,
-                        line.as_deref(),
-                        prefs,
-                        fresh,
-                        remaining.take(),
-                        selection.as_ref(),
-                        Some(&**self),
-                    )
-                    .await
-                    .into()
-                };
+                    acquire.await.into()
+                }
+            };
             match outcome {
                 acquisition::RespawnAcquireOutcome::Ready(a) => {
                     let Ok(Some(latest)) = self.db.get_room(room_id) else {
@@ -9622,6 +9685,24 @@ impl Recorder {
             && crate::monitor::evidence::live_judgment_usable(room_id)
         {
             self.settle_short_promotion(room_id);
+        }
+        if platform == "soop"
+            && !self
+                .inner
+                .lock()
+                .expect("录制状态被污染")
+                .get(room_id)
+                .is_some_and(|active| {
+                    same_soop_broadcast_after_recovery(
+                        active.soop_broadcast.as_deref(),
+                        acquired.candidate.attrs.get("broadNo").map(String::as_str),
+                        active.soop_identity_expired(),
+                    )
+                })
+        {
+            // The refreshed station has already moved on. Leave the new
+            // broadcast to normal scene detection and the user's current rules.
+            return RespawnOutcome::Failed;
         }
         let requested_qn = acquired.prefs.qn;
         let candidate = acquired.candidate.clone();
@@ -13268,6 +13349,24 @@ fn unconfirmed_end(final_status: &str, reason: &str, confirmed_end: bool) -> boo
         && (reason == "stream_interrupted" || (reason == "stream_ended" && !confirmed_end))
 }
 
+fn same_soop_broadcast_after_recovery(
+    previous: Option<&str>,
+    next: Option<&str>,
+    reauthorizing: bool,
+) -> bool {
+    match (previous, next) {
+        (Some(old), Some(new)) if !old.is_empty() => old.eq_ignore_ascii_case(new),
+        // If an authenticated recording had a confirmed broadcast number, an
+        // unmarked replacement is never safe to append to the old file.
+        (Some(old), None) if !old.is_empty() => false,
+        // A missing previous marker is possible for a public stream. It still
+        // needs the identity guard when the recovery path was authenticated.
+        (None, None) => !reauthorizing,
+        (None, Some(_)) => !reauthorizing,
+        _ => false,
+    }
+}
+
 /// 收尾通知类型：确认下播才发 ended；未确认中断与等待超时不弹通知。
 fn final_notice_kind(
     final_status: &str,
@@ -13277,6 +13376,7 @@ fn final_notice_kind(
 ) -> Option<&'static str> {
     match (final_status, reason) {
         ("finished", "stream_ended") if confirmed_end => Some("ended"),
+        ("finished", "soop_access_changed") => Some("soop_interrupted"),
         ("aborted", "disk_full") => Some("disk_full"),
         ("aborted", "disk_lost") => Some("disk_lost"),
         ("failed", _) if failed_streak == 1 || failed_streak == FAILED_STREAK_LIMIT => {
@@ -13308,6 +13408,10 @@ fn capture_notice_for(
             kind: "disk_lost",
             detail: None,
         }),
+        "soop_interrupted" if active.notify_error => Some(CaptureNotice {
+            kind: "soop_interrupted",
+            detail: None,
+        }),
         "failed" if active.notify_error => Some(CaptureNotice {
             kind: "failed",
             detail: error.map(crate::i18n::translate),
@@ -13317,6 +13421,35 @@ fn capture_notice_for(
 }
 
 fn emit_capture_notice(app: &AppHandle, room_id: &str, host_name: &str, notice: &CaptureNotice) {
+    if notice.kind == "soop_interrupted" {
+        // A shared failure can finish many recordings together. Coalesce only
+        // actual interruptions, respecting each recording's error preference.
+        static ROOMS: std::sync::LazyLock<Mutex<HashSet<String>>> =
+            std::sync::LazyLock::new(Default::default);
+        let first = {
+            let mut pending = ROOMS.lock().unwrap_or_else(|e| e.into_inner());
+            let first = pending.is_empty();
+            pending.insert(room_id.to_owned());
+            first
+        };
+        if first {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let rooms = std::mem::take(&mut *ROOMS.lock().unwrap_or_else(|e| e.into_inner()));
+                let _ = app.emit(
+                    EVENT_APP_NOTICE,
+                    AppNotice {
+                        kind: "soop_interrupted".into(),
+                        host_name: "SOOP".into(),
+                        waiting_count: Some(rooms.len() as u32),
+                        ..Default::default()
+                    },
+                );
+            });
+        }
+        return;
+    }
     emit_notice(app, notice.kind, room_id, host_name, notice.detail.clone());
 }
 
@@ -18762,6 +18895,7 @@ mod tests {
             progress: timeline::Progress::default(),
             first_part: 0,
             soop_identity: None,
+            soop_broadcast: None,
             media_input: None,
             platform: "bilibili".into(),
             writer_start_ms: 0,
@@ -24926,6 +25060,33 @@ mod tests {
             "华为云 1",
             now
         ));
+    }
+
+    #[test]
+    fn soop_recovery_needs_same_confirmed_broadcast_and_reports_interruption() {
+        assert!(same_soop_broadcast_after_recovery(
+            Some("01"),
+            Some("01"),
+            true
+        ));
+        assert!(!same_soop_broadcast_after_recovery(
+            Some("01"),
+            Some("02"),
+            true
+        ));
+        assert!(!same_soop_broadcast_after_recovery(None, None, true));
+        assert!(same_soop_broadcast_after_recovery(None, None, false));
+        assert!(!same_soop_broadcast_after_recovery(
+            Some("01"),
+            Some("02"),
+            false
+        ));
+        assert!(!same_soop_broadcast_after_recovery(Some("01"), None, false));
+        assert_eq!(
+            final_notice_kind("finished", "soop_access_changed", false, 0),
+            Some("soop_interrupted")
+        );
+        assert_eq!(final_notice_kind("finished", "stopped", true, 0), None);
     }
 
     #[tokio::test]

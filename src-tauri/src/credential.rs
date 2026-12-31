@@ -89,9 +89,13 @@ pub fn set_status(platform: &str, status: &str) {
     }
 }
 
+pub(crate) fn has(platform: &str) -> bool {
+    store().read().expect("凭据表被污染").contains_key(platform)
+}
+
 /// 只有 Cookie 存在且状态为 ok 才算登录态可用。
 pub fn is_ok(platform: &str) -> bool {
-    if get(platform).is_none() {
+    if !has(platform) {
         return false;
     }
     status_store()
