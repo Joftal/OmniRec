@@ -1,0 +1,403 @@
+@font-face {
+  font-family: Inter;
+  src: url(inter-latin.woff2) format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+:root {
+  --ink: #171818;
+  --muted: #636562;
+  --paper: #f7f7f5;
+  --rule: #17181824;
+  --red: #fa3e30;
+  --nav: 72px;
+  --frame: min(88vw, 1470px);
+  --scene: max(645px, 100svh - var(--nav));
+  --unit: min(1vw, 16.7px);
+  --device: min(47vw, 81svh, 775px);
+  font: 16px/1.6 Inter, "PingFang SC", "Microsoft YaHei", sans-serif;
+  background: var(--paper);
+  color: var(--ink);
+  -webkit-font-smoothing: antialiased;
+  scroll-padding-top: var(--nav);
+  scroll-behavior: smooth;
+}
+
+* { box-sizing: border-box }
+body, h1, h2, h3, p, button { margin: 0 }
+body:has(dialog[open]) { overflow: hidden }
+button, a { color: inherit; -webkit-tap-highlight-color: transparent }
+button { font: inherit; padding: 0; background: none; border: 0; cursor: pointer }
+a { text-decoration: none }
+button:focus-visible, a:focus-visible, summary:focus-visible {
+  outline: 3px solid #297bc3;
+  outline-offset: 4px;
+}
+svg {
+  width: 1.25em;
+  height: 1.25em;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  fill: none;
+  flex: none;
+}
+.symbols { position: absolute; width: 0; height: 0 }
+img { display: block }
+.frame { width: var(--frame); margin: 0 auto }
+.external { transform: rotate(-45deg); width: .95em; height: .95em }
+.pill, .actions, .brand, .header-row, nav, .repo, .services, .services a,
+.scroll-cue, .channel-tuner, .kicker, .demo-note, .platform-list, footer .frame {
+  display: flex;
+  align-items: center;
+}
+.pill {
+  min-height: 3.35em;
+  padding: 0 1.6em;
+  border-radius: 30em;
+  justify-content: center;
+  gap: .55em;
+  font-size: clamp(15px, 1.1vw, 18px);
+  font-weight: 600;
+  transition: background .22s, box-shadow .22s, transform .22s;
+  white-space: nowrap;
+}
+.primary { background: var(--ink); color: white }
+.secondary { box-shadow: inset 0 0 0 1px #17181847 }
+.secondary svg { width: 1.08em }
+.actions { gap: 14px; flex-wrap: wrap }
+.pill:active { transform: scale(.97) }
+header {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  border-bottom: 1px solid var(--rule);
+  background: #f7f7f5e8;
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+}
+.header-row { height: calc(var(--nav) - 1px) }
+.brand { font-weight: 720; letter-spacing: -.055em; font-size: 23px; gap: .4em; margin-right: auto }
+nav { gap: clamp(22px, 2.6vw, 44px); font-weight: 500; font-size: 15px }
+nav a, footer a { transition: color .2s }
+.repo { gap: .45em; font-weight: 590; line-height: 1; border-left: 1px solid var(--rule); padding-left: 2.3em }
+.repo .external { margin-left: -.25em }
+.header-row .pill { font-size: 14px; margin-left: 2.2em; min-height: 2.8em; padding-inline: 1.3em }
+.menu { display: none }
+
+/* A single piece of hardware travels between the introductory and feature spreads. */
+.story {
+  position: relative;
+  isolation: isolate;
+  overflow: clip;
+  background: radial-gradient(ellipse at 77% 17%, #e7e7e3, transparent 36%),
+              radial-gradient(ellipse at 20% 77%, #e8e8e4, transparent 36%);
+}
+.story::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: url(images/grain.jpg);
+  opacity: .028;
+}
+.stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: sticky;
+  top: var(--nav);
+  height: var(--scene);
+  margin-bottom: calc(-1 * var(--scene));
+  z-index: 1;
+  pointer-events: none;
+}
+.studio {
+  position: relative;
+  width: var(--device);
+  aspect-ratio: 1.35;
+  container-type: inline-size;
+  transform: translate3d(var(--shift, calc(var(--frame) * .233)), var(--lift, -4%), 0);
+}
+.hero, .features {
+  min-height: var(--scene);
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.intro { padding-bottom: min(5svh, 64px) }
+.intro:has(:focus-visible), .feature-copy:has(:focus-visible) { opacity: 1 !important }
+h1 {
+  font-size: calc(8.25 * var(--unit));
+  letter-spacing: -.065em;
+  font-weight: 675;
+  line-height: 1.09;
+  margin-left: -.052em;
+}
+h1 span { color: var(--red); margin-left: .012em }
+.hero h2 {
+  font-size: calc(2.85 * var(--unit));
+  line-height: 1.38;
+  margin: .42em 0 .52em;
+  font-weight: 665;
+  letter-spacing: -.035em;
+}
+.intro p, .platforms p {
+  color: var(--muted);
+  font-size: clamp(16px, calc(1.29 * var(--unit)), 21px);
+  line-height: 1.8;
+}
+.intro .actions { margin: clamp(26px, 2.5vw, 42px) 0 clamp(30px, 3vw, 52px) }
+.services { gap: 1.28em; width: fit-content; color: #585a59; font-size: clamp(12px, 1vw, 16px); font-weight: 520 }
+.services a { gap: .45em; white-space: nowrap }
+.services img, .platform-list img { width: 1.65em; height: 1.65em; border-radius: 26%; transition: transform .26s }
+.scroll-cue, .channel-tuner { position: absolute; bottom: clamp(24px, 5vh, 64px); height: 40px }
+.scroll-cue { color: var(--muted); font-size: 13px; gap: 12px; letter-spacing: .04em }
+.scroll-cue svg { width: 18px; height: 18px; transform: rotate(90deg); animation: nudge 2.5s ease infinite }
+@keyframes nudge { 50% { transform: translateY(5px) rotate(90deg) } }
+.channel-tuner { right: 0; gap: 18px }
+.channel-tuner span { font: 12px ui-monospace, "SFMono-Regular", monospace; color: var(--muted); word-spacing: .25em }
+.channel-tuner b { font-weight: 650; color: var(--ink) }
+.channel-tuner button, .close, footer a:last-child {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  border: 1px solid #17181832;
+  transition: background .2s;
+}
+.channel-tuner button:first-child svg { transform: rotate(180deg) }
+h2 { font-size: clamp(38px, calc(3.8 * var(--unit)), 64px); letter-spacing: -.05em; line-height: 1.25; font-weight: 680 }
+.features { justify-content: flex-end }
+.feature-copy { width: 43% }
+.kicker { gap: 10px; font-size: 14px; font-weight: 550; margin-bottom: 1.3em }
+.kicker span { width: 8px; height: 8px; border-radius: 50%; background: var(--red) }
+.steps { margin-top: clamp(24px, 4vh, 50px); border-block-start: 1px solid var(--rule) }
+.step, details { border-bottom: 1px solid var(--rule) }
+.step button, summary {
+  width: 100%;
+  display: flex;
+  text-align: left;
+  align-items: center;
+  font-size: clamp(19px, 1.55vw, 25px);
+  font-weight: 600;
+  gap: 1.25em;
+  padding: .82em 0;
+}
+.step button span { color: var(--muted); font: .68em ui-monospace, monospace; transition: color .25s }
+.step [aria-expanded=true] span { color: #d22c21 }
+.step i, summary::after {
+  content: "";
+  width: 16px;
+  height: 16px;
+  flex: none;
+  margin-left: auto;
+  background: linear-gradient(currentColor 0 0) center / 100% 1.5px no-repeat,
+              linear-gradient(currentColor 0 0) center / 1.5px 100% no-repeat;
+  transition: transform .2s;
+}
+.step [aria-expanded=true] i, details[open] summary::after { transform: rotate(180deg); background-size: 100% 1.5px, 0 0 }
+.step > div { display: grid; grid-template-rows: 1fr; transition: grid-template-rows .36s ease }
+.step > div[inert] { grid-template-rows: 0fr }
+.step p, details p { font-size: clamp(15px, 1.11vw, 18px); color: var(--muted); line-height: 1.85 }
+.step p { overflow: hidden; padding-left: 2.82em }
+.step p::after { display: block; content: ""; height: 1.4em }
+.demo-note { gap: .55em; margin-top: 2em; font-size: 14px; color: var(--muted) }
+.demo-note svg { color: var(--red); width: 1em }
+.platforms, .faq { padding-block: clamp(84px, 10vw, 170px) }
+.platforms { text-align: center; background: #1a1b1b; color: white }
+.platforms .kicker { justify-content: center }
+.platforms p { margin-top: 1.25em; color: #bdbebb }
+.platform-list { margin: 3.5em auto 2.5em; width: min(100%, 900px); justify-content: space-around }
+.platform-list button { flex: 1; color: #aeaeae; transition: color .25s; font-size: clamp(15px, 1.3vw, 22px); font-weight: 550 }
+.platform-list img { margin: 0 auto 1em; width: 3.8em; height: 3.8em }
+.platform-list button[aria-pressed=true] { color: white }
+.platform-list [aria-pressed=true] img {
+  outline: 2px solid var(--red);
+  outline-offset: .32em;
+  transform: translateY(-4px);
+  box-shadow: 0 .6em 2em #fa3e3026;
+}
+.example {
+  display: inline-flex;
+  align-items: center;
+  gap: .75em;
+  border: 1px solid #ffffff24;
+  border-radius: 14px;
+  padding: .88em 1.3em;
+  background: #101111;
+}
+.example::before { content: ""; width: .5em; height: .5em; border-radius: 50%; background: var(--red) }
+.example code { font-family: ui-monospace, "SFMono-Regular", monospace; font-size: 1em }
+.platforms small { display: block; margin-top: 1.35em; color: #bdbebb; font-size: 14px }
+.faq { display: grid; grid-template-columns: 38% 1fr }
+.faq > div { border-top: 1px solid var(--rule) }
+summary { cursor: pointer; list-style: none; padding: 1.3em 0; font-size: clamp(17px, 1.25vw, 21px); font-weight: 550 }
+summary::-webkit-details-marker { display: none }
+details p { padding: 0 2em 1.6em 0 }
+details a { color: var(--ink); text-decoration: underline; text-underline-offset: .18em }
+footer { border-top: 1px solid var(--rule) }
+footer .frame { gap: 2em; padding-block: 32px; font-size: 14px }
+footer a:last-child svg { transform: rotate(-90deg) }
+dialog {
+  color: inherit;
+  border: 1px solid var(--rule);
+  border-radius: 26px;
+  width: min(490px, 92vw);
+  padding: clamp(24px, 4vw, 40px);
+  background: var(--paper);
+  box-shadow: 0 30px 100px #0002;
+}
+dialog[open] { animation: in .24s ease-out }
+@keyframes in { from { opacity: 0; transform: translateY(16px) } }
+dialog::backdrop { background: #10111055; backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px) }
+.close { position: absolute; top: 20px; right: 20px; border: 0 }
+dialog h2 { margin-block: .68em .35em; font-size: 32px }
+dialog p { font-size: 15px; color: var(--muted); margin-block: .8em }
+dialog .actions { margin-top: 2em }
+dialog .pill { font-size: 14px }
+
+@media (hover:hover) {
+  nav a:hover, footer a:hover, .scroll-cue:hover { color: #d52b1e }
+  .primary:hover { background: #313232; box-shadow: 0 6px 14px #1919181c; transform: translateY(-2px) }
+  .secondary:hover, .channel-tuner button:hover, footer a:last-child:hover, .close:hover { background: #fff }
+  .services a:hover img, .platform-list button:hover img { transform: translateY(-3px) }
+  .step button:hover span { color: #d22c21 }
+}
+
+@media (min-width: 901px) and (max-width: 1150px) {
+  :root { --frame: 91vw; --nav: 64px }
+  .services { gap: 1em; font-size: 12px }
+  .repo { padding-left: 1.5em }
+  .hero h2 { font-size: 3.2vw }
+  .intro p { font-size: 15px }
+  .steps { margin-top: 24px }
+}
+
+/* On narrow screens the demo stays above the controls while the steps scroll. */
+@media (max-width: 900px) {
+  :root {
+    --nav: 60px;
+    --frame: min(89vw, 624px);
+    --device: min(82vw, 48svh, 540px);
+    --stage: calc(var(--device) * .93);
+  }
+  .header-row { width: 90vw }
+  .brand { font-size: 20px; gap: .35em }
+  .brand img { width: 26px; height: 26px }
+  .header-row .pill { min-height: 2.65em; font-size: 13px; margin-left: .65em; padding-inline: 1.12em }
+  .menu { display: grid; align-content: center; justify-content: center; width: 40px; height: 44px; gap: 5px; margin: 0 -9px 0 9px }
+  .menu i { width: 19px; height: 1.5px; background: currentColor; transition: transform .2s }
+  .menu[aria-expanded=true] i:first-child { transform: translateY(3.25px) rotate(45deg) }
+  .menu[aria-expanded=true] i:last-child { transform: translateY(-3.25px) rotate(-45deg) }
+  nav {
+    position: absolute;
+    inset: 100% 0 auto;
+    border-block: 1px solid var(--rule);
+    background: var(--paper);
+    display: none;
+    padding: 10px 5vw;
+    box-shadow: 0 24px 32px #15161514;
+  }
+  nav.open { display: block }
+  nav a { display: block; padding: 14px 0 }
+  .repo { display: flex; padding: 14px 0; border: 0 }
+  .story { display: flex; flex-direction: column; background: var(--paper) }
+  .hero, .features { min-height: auto; justify-content: center }
+  .hero { order: -1; text-align: center; padding-top: clamp(38px, 7svh, 82px) }
+  .intro { padding-bottom: 18px }
+  h1 { font-size: min(18.8vw, 112px); letter-spacing: -.068em }
+  .hero h2 { font-size: min(6.6vw, 36px); margin: .5em 0 }
+  .intro p { font-size: clamp(13px, 3.5vw, 18px); line-height: 1.7 }
+  .intro .actions { justify-content: center; gap: 12px; margin: 1.55em 0 }
+  .pill { font-size: clamp(14px, 3.5vw, 17px); min-height: 3.2em; padding-inline: 1.35em }
+  .services { margin: auto; gap: 1.3em; font-size: clamp(11px, 2.8vw, 15px) }
+  .scroll-cue, .channel-tuner { display: none }
+  .stage {
+    margin: 0;
+    height: var(--stage);
+    background: linear-gradient(var(--paper) 80%, transparent);
+  }
+  .stage::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(ellipse at center, #e0dfdb, transparent 69%);
+  }
+  .features { padding-bottom: 72px; scroll-margin-top: var(--stage) }
+  .feature-copy { width: 100%; padding-top: 24px }
+  .features .kicker { display: none }
+  h2 { font-size: clamp(30px, 6.8vw, 40px) }
+  .steps { margin-top: 1.1em }
+  .step button { font-size: 17px; padding-block: .8em; gap: .92em; scroll-margin-top: var(--stage) }
+  .step p { padding-left: 2.2em; font-size: 14px; line-height: 1.65 }
+  .demo-note { font-size: 13px; margin-top: 1.2em }
+  .platforms, .faq { padding-block: 72px }
+  .platforms h2 { font-size: min(6.9vw, 38px) }
+  .platforms p { font-size: 14px; text-wrap: balance }
+  .platform-list { justify-content: space-between; margin-block: 2.5em }
+  .platform-list button { font-size: clamp(12px, 2.8vw, 16px) }
+  .platform-list img { width: 3em; height: 3em; margin-bottom: .75em }
+  .platforms small { font-size: 12px; text-wrap: balance; min-height: 3.2em }
+  .example { font-size: clamp(11px, 3.15vw, 15px) }
+  .faq { display: block }
+  .faq h2 { margin-bottom: 1em }
+  .faq summary { padding-block: 1.1em; font-size: 16px }
+  footer .frame { width: 90vw; font-size: 12px; gap: 1.25em }
+  footer .brand { font-size: 17px }
+  footer .brand img { width: 22px; height: 22px }
+  footer a:last-child { width: 32px; height: 32px }
+}
+
+@media (max-width: 500px) {
+  .services { gap: 1.6em }
+  .services a { font-size: 0; min-height: 26px; min-width: 26px; justify-content: center }
+  .services img { width: 23px; height: 23px }
+  dialog .actions { flex-direction: column; align-items: stretch }
+  dialog .pill { flex: 1 }
+  .intro .pill { padding-inline: 1.18em }
+}
+@media (max-width: 500px) and (max-height: 720px) {
+  .hero { padding-top: 4svh }
+  .intro { padding-bottom: 10px }
+  .intro .actions { margin: 1.15em 0 }
+  .hero h2 { margin: .36em 0 }
+}
+@media (max-width: 900px) and (min-height: 521px) and (max-height: 750px) {
+  .step button { font-size: 16px; padding-block: .62em }
+  .feature-copy { padding-top: 16px }
+  .steps { margin-top: 12px }
+  .step p::after { height: .85em }
+  .demo-note { margin-top: .85em }
+  .features h2 { font-size: 26px }
+  .stage { background: linear-gradient(var(--paper) 93%, transparent) }
+}
+@media (max-width: 365px) {
+  .header-row .pill svg, footer a:last-child { display: none }
+  .intro .pill { font-size: 13px }
+  .intro .actions { margin-block: .9em }
+  .hero { padding-top: 3svh }
+  .intro { padding-bottom: 0 }
+}
+@media (max-width: 900px) and (max-height: 520px) {
+  :root { --device: min(67vw, 380px) }
+  .stage { position: relative; top: auto }
+  .features { scroll-margin-top: calc(var(--stage) * .7) }
+  .step button { scroll-margin-top: 0 }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .intro { animation: arrive .6s cubic-bezier(.2,.67,.25,1) }
+  .hardware { animation: settle .95s cubic-bezier(.17,.65,.22,1) }
+  @keyframes arrive { from { transform: translateY(14px) } }
+  @keyframes settle { from { transform: translateY(5%) rotateZ(-8deg) rotateX(30deg) rotateY(-24deg) } }
+}
+@media (prefers-reduced-motion: reduce) {
+  :root { scroll-behavior: auto }
+  *, *::before, *::after { animation: none !important; transition: none !important }
+  .comments span:nth-child(n+6) { display: none }
+  .comments span:nth-child(odd) { right: 8% }
+  .comments span:nth-child(even) { left: 8% }
+}

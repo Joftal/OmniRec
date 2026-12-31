@@ -10,6 +10,11 @@
 
 <p align="center">桌面端直播监控、观看与自动录制工具</p>
 
+<p align="center">
+  <a href="https://joftal.github.io/OmniRec/site/">官网与交互演示</a> ·
+  <a href="https://joftal.github.io/OmniRec/">更新日志</a>
+</p>
+
 OmniRec 面向需要长期跟踪直播间的用户，提供跨平台房间监控、自动录制、弹幕记录、本地回放和录制文件管理。应用使用本地数据库保存房间、账号设置、任务和媒体索引，录像文件由用户自行管理。
 
 > 当前版本处于开发预览阶段。功能和界面仍可能调整，请在使用前备份重要录像和应用数据。
@@ -125,6 +130,7 @@ OmniRec/
 ├── src/             React + Vite 前端
 ├── src-tauri/       Rust + Tauri 桌面端与本地服务
 ├── assets/          应用图标、品牌资源和内置资源
+├── website/         官网与交互演示
 ├── scripts/         构建、检查和开发辅助脚本
 ├── package.json     前端命令与依赖
 └── src-tauri/       Rust 依赖和桌面端配置

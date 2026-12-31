@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OmniRec — 多平台直播监控与自动录制</title>
+  <meta name="description" content="OmniRec 是适用于 macOS 和 Windows 的直播录制工具。监控五大直播平台，开播自动录制，四路分屏观看，在本地回放画面与弹幕。">
+  <meta name="theme-color" content="#f7f7f5">
+  <link rel="icon" href="images/mark.svg">
+  <link rel="preload" href="inter-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="images/lake.webp" as="image">
+  <link rel="stylesheet" href="site.css">
+  <link rel="stylesheet" href="recorder.css">
+  <script defer src="recorder.js"></script>
+  <script defer src="site.js"></script>
+</head>
+<body id="top">
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
+    <symbol id="play" viewBox="0 0 24 24"><path d="M6 5.1Q6 2.8 8 4l12 7q1.6 1 0 2L8 20q-2 1.2-2-1.1Z" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="pause" viewBox="0 0 24 24"><path d="M8 5v14m8-14v14" stroke-width="5" stroke-linecap="butt"/></symbol>
+    <symbol id="skip" viewBox="0 0 24 24"><path d="M3 5.5q0-1.9 1.8-.9l10.7 6.5q1.4.9 0 1.8L4.8 19.4Q3 20.4 3 18.5Z" fill="currentColor" stroke="none"/><path d="M19 5v14" stroke-width="3.2" stroke-linecap="butt"/></symbol>
+    <symbol id="github" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M12 .7a11.6 11.6 0 0 0-3.67 22.61c.58.1.79-.25.79-.56v-2.16c-3.23.7-3.91-1.37-3.91-1.37-.53-1.33-1.29-1.69-1.29-1.69-1.05-.72.08-.71.08-.71 1.17.08 1.78 1.19 1.78 1.19 1.03 1.78 2.71 1.27 3.37.97.1-.75.4-1.26.73-1.55-2.58-.29-5.29-1.29-5.29-5.74 0-1.27.45-2.3 1.19-3.12-.12-.3-.51-1.47.11-3.07 0 0 .98-.31 3.19 1.19a11.1 11.1 0 0 1 5.82 0c2.21-1.5 3.19-1.19 3.19-1.19.62 1.6.23 2.77.11 3.07.74.82 1.19 1.85 1.19 3.12 0 4.46-2.72 5.44-5.3 5.73.42.36.79 1.06.79 2.14v3.19c0 .31.21.67.8.56A11.6 11.6 0 0 0 12 .7Z"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="M5 5l14 14M19 5 5 19"/></symbol>
+  </svg>
+
+  <header>
+    <div class="frame header-row">
+      <a class="brand" href="#top" aria-label="OmniRec 首页"><img width="30" height="30" src="images/mark.svg" alt="">OmniRec</a>
+      <nav id="nav" aria-label="主导航">
+        <a href="#demo">功能演示</a>
+        <a href="#platforms">支持平台</a>
+        <a href="#faq">常见问题</a>
+        <a href="https://github.com/Joftal/OmniRec" class="repo" target="_blank" rel="noopener"><svg><use href="#github"/></svg>GitHub<svg class="external"><use href="#arrow"/></svg></a>
+      </nav>
+      <button class="pill primary" data-get><svg><use href="#download"/></svg>获取桌面版</button>
+      <button class="menu" aria-expanded="false" aria-controls="nav" aria-label="导航菜单"><i></i><i></i></button>
+    </div>
+  </header>
+
+  <main>
+    <div class="story">
+      <div class="stage">
+        <div class="studio">
+          <div class="machine" role="group" aria-label="OmniRec 交互演示，使用示例画面，可切换频道、暂停预览和模拟录制">
+            <div class="shadow"></div>
+            <div class="hardware">
+              <div class="back">
+                <div class="cable" aria-hidden="true"><div class="plug"></div></div>
+                <i class="dial"></i><i class="switch"></i>
+              </div>
+              <div class="shell">
+                <div class="bezel">
+                  <div class="display">
+                    <div class="library-title">媒体库 <span>4 段录像</span></div>
+                    <div class="channels">
+                      <button class="selected" aria-label="冰川湖日落"><img src="images/lake.webp" alt="夕阳洒在雪峰和湖面上"><span>冰川湖日落</span><time>01:22:05</time></button>
+                      <button aria-label="东京夜景"><img src="images/city.webp" alt="夜幕中的东京塔"><span>东京夜景</span><time>00:43:21</time></button>
+                      <button aria-label="音乐现场"><img src="images/concert.webp" alt="舞台灯光与现场观众"><span>音乐现场</span><time>02:15:17</time></button>
+                      <button aria-label="雪山星空"><img src="images/night.webp" alt="雪山上空的银河"><span>雪山星空</span><time>00:56:04</time></button>
+                    </div>
+                    <div class="hud" aria-hidden="true">
+                      <i></i><i></i><i></i><i></i>
+                      <div class="readout"><strong>REC</strong><time>00:12:36</time></div>
+                      <div class="signal"><b></b><b></b><b></b><b></b><span></span></div>
+                      <div class="spec">1080P <span>60 FPS</span></div>
+                      <div class="meter"></div>
+                      <div class="crosshair"></div>
+                    </div>
+                    <div class="comments" aria-hidden="true"></div>
+                    <div class="message" role="status"></div>
+                    <div class="paused-icon"><svg><use href="#play"/></svg></div>
+                  </div>
+                </div>
+                <div class="console">
+                  <div class="nameplate" aria-hidden="true"><img src="images/mark.svg" alt="">OmniRec</div>
+                  <div class="grille"></div>
+                  <div class="transport">
+                    <button data-key="prev" aria-label="上一个频道" title="上一个频道"><svg><use href="#skip"/></svg></button>
+                    <button data-key="play" aria-label="暂停预览" title="暂停预览"><svg><use href="#pause"/></svg></button>
+                    <button data-key="next" aria-label="下一个频道" title="下一个频道"><svg><use href="#skip"/></svg></button>
+                  </div>
+                  <div class="record-light" aria-hidden="true">REC</div>
+                  <button class="record" data-key="record" aria-label="停止模拟录制" title="停止模拟录制"><i></i></button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <section class="hero frame" aria-labelledby="headline">
+        <div class="intro">
+          <h1 id="headline">OmniRec<span>.</span></h1>
+          <h2>开播即录，随时回看。</h2>
+          <p>在 macOS 和 Windows 上监控多个直播间。<br>直播自动录制，画面和弹幕同步保存在本地。</p>
+          <div class="actions">
+            <button class="pill primary" data-get><svg><use href="#download"/></svg>获取桌面版</button>
+            <a class="pill secondary" href="#demo"><svg><use href="#play"/></svg>体验演示</a>
+          </div>
+          <div class="services">
+            <a href="#platforms" data-platform="bilibili" aria-label="查看哔哩哔哩支持详情"><img src="images/bilibili.webp" alt="">哔哩哔哩</a>
+            <a href="#platforms" data-platform="douyin" aria-label="查看抖音支持详情"><img src="images/douyin.webp" alt="">抖音</a>
+            <a href="#platforms" data-platform="douyu" aria-label="查看斗鱼支持详情"><img src="images/douyu.webp" alt="">斗鱼</a>
+            <a href="#platforms" data-platform="huya" aria-label="查看虎牙支持详情"><img src="images/huya.webp" alt="">虎牙</a>
+            <a href="#platforms" data-platform="soop" aria-label="查看SOOP支持详情"><img src="images/soop.webp" alt="">SOOP</a>
+          </div>
+        </div>
+        <a class="scroll-cue" href="#demo"><svg><use href="#arrow"/></svg>滚动探索</a>
+        <div class="channel-tuner" role="group" aria-label="演示频道">
+          <button aria-label="上一个频道" data-step="-1"><svg><use href="#arrow"/></svg></button>
+          <span><b>01</b> / 04</span>
+          <button aria-label="下一个频道" data-step="1"><svg><use href="#arrow"/></svg></button>
+        </div>
+      </section>
+
+      <section class="features frame" id="demo" aria-labelledby="feature-title">
+        <div class="feature-copy">
+          <div class="kicker"><span></span>功能演示</div>
+          <h2 id="feature-title">从开播到回放。</h2>
+          <div class="steps">
+            <div class="step">
+              <h3><button aria-expanded="true" aria-controls="auto"><span>01</span>开播自动录制<i></i></button></h3>
+              <div id="auto"><p>把直播间加入监控列表，开启自动录制。检测到开播后，OmniRec 会按你选的画质开始录制，遇到断流会尝试恢复。</p></div>
+            </div>
+            <div class="step">
+              <h3><button aria-expanded="false" aria-controls="split"><span>02</span>四路分屏观看<i></i></button></h3>
+              <div id="split" inert><p>最多同时看四个直播间。想专心看一路，点一下演示画面就能放大，再点一次回到分屏。</p></div>
+            </div>
+            <div class="step">
+              <h3><button aria-expanded="false" aria-controls="replay"><span>03</span>弹幕同步回放<i></i></button></h3>
+              <div id="replay" inert><p>回放录像时，弹幕会跟着画面重新出现。还可以导出 ASS 字幕，或把弹幕直接烧录到视频里。</p></div>
+            </div>
+            <div class="step">
+              <h3><button aria-expanded="false" aria-controls="library"><span>04</span>本地媒体库<i></i></button></h3>
+              <div id="library" inert><p>按直播间管理录像和分片，把一场直播合并成完整视频。试着选一段演示录像回看。</p></div>
+            </div>
+          </div>
+          <div class="demo-note"><svg><use href="#play"/></svg><span></span></div>
+        </div>
+      </section>
+    </div>
+
+    <section class="platforms" id="platforms" aria-labelledby="platform-title">
+      <div class="frame">
+        <div class="kicker"><span></span>支持平台</div>
+        <h2 id="platform-title">五个平台，一个监控列表。</h2>
+        <p>用房间链接添加主播，或登录平台账号导入关注列表。</p>
+        <div class="platform-list" role="group" aria-label="选择直播平台，查看支持详情">
+          <button data-platform="bilibili" data-url="live.bilibili.com/房间号" aria-pressed="true"><img src="images/bilibili.webp" alt="">哔哩哔哩</button>
+          <button data-platform="douyin" data-url="live.douyin.com/房间号" aria-pressed="false"><img src="images/douyin.webp" alt="">抖音</button>
+          <button data-platform="douyu" data-url="www.douyu.com/房间号" aria-pressed="false"><img src="images/douyu.webp" alt="">斗鱼</button>
+          <button data-platform="huya" data-url="www.huya.com/房间号" aria-pressed="false"><img src="images/huya.webp" alt="">虎牙</button>
+          <button data-platform="soop" data-url="play.sooplive.com/频道ID" aria-pressed="false"><img src="images/soop.webp" alt="">SOOP</button>
+        </div>
+        <div class="support-info" aria-live="polite" aria-atomic="true">
+          <div class="example"><code>https://live.bilibili.com/房间号</code></div>
+          <small>支持监控、录制、导入关注和弹幕采集。</small>
+        </div>
+      </div>
+    </section>
+
+    <section class="faq frame" id="faq" aria-labelledby="faq-title">
+      <h2 id="faq-title">常见问题</h2>
+      <div>
+        <details><summary>需要一直开着电脑吗？</summary><p>需要。监控和录制都在本机进行，请保持电脑唤醒、网络连接，并让 OmniRec 持续运行。</p></details>
+        <details><summary>支持哪些系统？需要安装 FFmpeg 吗？</summary><p>支持 macOS 13.3 及以上版本和 Windows。录制与回放需要 FFmpeg 和 ffprobe，可在「设置 → 存储」指定路径。烧录弹幕还需要 FFmpeg 支持 libass 和 libx264。<a href="https://github.com/Joftal/OmniRec#系统要求" target="_blank" rel="noopener">查看安装说明 ↗</a></p></details>
+        <details><summary>需要登录直播平台吗？</summary><p>部分公开房间可以直接添加。导入关注列表、观看受限直播或选择某些画质时，需要按平台要求登录相应账号。</p></details>
+        <details><summary>录好的视频和弹幕存在哪里？</summary><p>录像和弹幕文件保存在本地，你可以在「设置 → 存储」中查看录制路径，在媒体库中查找、回放和管理录像。</p></details>
+        <details><summary>可以录制哪些直播？</summary><p>请只录制自己拥有权利或已获得授权的直播，并遵守各平台的服务条款。分享、剪辑或发布前，请确认获得了相应许可。</p></details>
+      </div>
+    </section>
+    <footer>
+      <div class="frame">
+        <a class="brand" href="#top"><img src="images/mark.svg" alt="" width="30" height="30">OmniRec</a>
+        <a href="https://joftal.github.io/OmniRec/" target="_blank" rel="noopener">更新日志</a>
+        <a href="https://github.com/Joftal/OmniRec/issues" target="_blank" rel="noopener">问题反馈</a>
+        <a href="#top" aria-label="返回顶部"><svg><use href="#arrow"/></svg></a>
+      </div>
+    </footer>
+  </main>
+
+  <dialog aria-labelledby="get-title">
+    <button class="close" aria-label="关闭"><svg><use href="#close"/></svg></button>
+    <img src="images/mark.svg" width="52" height="52" alt="">
+    <h2 id="get-title">获取 OmniRec</h2>
+    <p>适用于 macOS 13.3 及以上版本和 Windows。</p>
+    <p>OmniRec 正在开发预览中，暂未公开发布安装包。可在 GitHub 查看发布进度，或按开发文档从源码构建。</p>
+    <div class="actions">
+      <a class="pill primary" href="https://github.com/Joftal/OmniRec/releases" target="_blank" rel="noopener">GitHub 发布页<svg class="external"><use href="#arrow"/></svg></a>
+      <a class="pill secondary" href="https://github.com/Joftal/OmniRec#开始开发" target="_blank" rel="noopener">从源码构建</a>
+    </div>
+  </dialog>
+</body>
+</html>
