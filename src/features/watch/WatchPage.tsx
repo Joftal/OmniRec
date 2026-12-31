@@ -1,3 +1,4 @@
+import { subscribeActivity, windowActive } from "../../lib/windowActivity";
 import { soopSourceHint } from "../../lib/soopSource";
 import { isSoopRoomPasswordErrorCode } from "../../lib/soopRoomPassword";
 import { listenForDrag } from "./pointerDrag";
@@ -113,7 +114,8 @@ import { listen } from "@tauri-apps/api/event";
 import { invoke } from "../../lib/invoke";
 import { logUi } from "../../lib/uiLog";
 import { isProxyError } from "../../lib/appNoticeFormat";
-import { usePlatformImage } from "../../lib/platformImage";
+import VirtualRows, { byRoom } from "../../components/ui/VirtualRows";
+import PlatformPreview from "../../components/ui/PlatformPreview";
 
 const MAX_SLOTS = 4;
 
@@ -131,17 +133,8 @@ function RemoteAvatar({
   className: string;
   fallback?: ReactNode;
 }) {
-  const src = usePlatformImage(platform, url);
-  const [failed, setFailed] = useState<string | null>(null);
-  if (!src || failed === src) return <>{fallback}</>;
   return (
-    <img
-      src={src}
-      alt=""
-      referrerPolicy="no-referrer"
-      className={className}
-      onError={() => setFailed(src)}
-    />
+    <PlatformPreview platform={platform} url={url} kind="avatar" className={className} fallback={fallback} />
   );
 }
 
@@ -379,26 +372,42 @@ export default function WatchPage({ loadingFallback, seed, onSeedApplied, onImme
       }
     };
 
+    let reloadWhenVisible = false;
     const scheduleRoomsReload = () => {
+      if (!windowActive()) {
+        reloadWhenVisible = true;
+        return;
+      }
       if (disposed) return;
       // 集合级变化（添加/移除/导入）仍然整表重拉；单房间变化走下面的增量事件。
       if (roomsTimer !== undefined) window.clearTimeout(roomsTimer);
       roomsTimer = window.setTimeout(() => {
         roomsTimer = undefined;
+        if (!windowActive()) {
+          reloadWhenVisible = true;
+          return;
+        }
         void roomSync.refresh(roomsList)
           .then(() => { if (!disposed) setRooms(roomSync.current); })
           .catch(() => undefined);
       }, 200);
     };
+    const syncActivity = () => {
+      const active = windowActive();
+      roomSync.setPaused(!active, setRooms);
+      if (active && reloadWhenVisible) {
+        reloadWhenVisible = false;
+        scheduleRoomsReload();
+      }
+    };
+    const stopActivity = subscribeActivity(syncActivity);
+    syncActivity();
     void keepListener(onRoomsChanged(scheduleRoomsReload));
     const roomReady = keepListener(onRoomChanged((view) => {
       if (disposed) return;
-      const next = roomSync.patch(view);
-      if (!next) {
+      if (!roomSync.enqueue(view, setRooms)) {
         scheduleRoomsReload();
-        return;
       }
-      setRooms(next);
     }));
 
     // 先订阅 onViewChanged，订阅生效后才拉取初始快照；期间若收到视图事件会重新拉取，
@@ -478,6 +487,8 @@ export default function WatchPage({ loadingFallback, seed, onSeedApplied, onImme
     return () => {
       disposed = true;
       if (roomsTimer !== undefined) window.clearTimeout(roomsTimer);
+      stopActivity();
+      roomSync.dispose();
       mount.dispose();
       for (const off of listeners) off();
     };
@@ -555,7 +566,7 @@ export default function WatchPage({ loadingFallback, seed, onSeedApplied, onImme
   // 房间被移除后，格子里的 id 也要跟着消失，避免留下点不掉的占位。
   useEffect(() => {
     if (!booted || !roomsLoaded) return;
-    const alive = new Set(rooms.map((view) => view.room.id));
+    const alive = roomById;
     const removedIds = orderRef.current.filter(
       (id): id is string => typeof id === "string" && !alive.has(id),
     );
@@ -568,7 +579,7 @@ export default function WatchPage({ loadingFallback, seed, onSeedApplied, onImme
     for (const roomId of removedIds) {
       if (!orderRef.current.includes(roomId)) clearRoomPrefs(roomId);
     }
-  }, [rooms, booted, roomsLoaded, clearRoomPrefs]);
+  }, [roomById, booted, roomsLoaded, clearRoomPrefs]);
 
   // 切 Tab 会卸载本页，防抖还没到点就先把布局落库。
   useEffect(() => {
@@ -1068,16 +1079,18 @@ export default function WatchPage({ loadingFallback, seed, onSeedApplied, onImme
     return () => window.removeEventListener("keydown", onKey);
   }, [toggleFullscreen]);
 
-  const candidates = rooms.filter((view) => view.room.isLive && !watchedIds.has(view.room.id));
-
-  const filtered = candidates.filter((view) => {
+  const candidates = useMemo(
+    () => rooms.filter((view) => view.room.isLive && !watchedIds.has(view.room.id)),
+    [rooms, watchedIds],
+  );
+  const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase();
-    if (!needle) return true;
-    return (
+    if (!needle) return candidates;
+    return candidates.filter(view =>
       confirmedRoomTitle(view).toLowerCase().includes(needle) ||
-      (view.room.hostName ?? "").toLowerCase().includes(needle)
+      (view.room.hostName ?? "").toLowerCase().includes(needle),
     );
-  });
+  }, [candidates, query]);
 
   const layoutOptions: Array<{ kind: LayoutVariant; label: string; glyph: LayoutKind }> =
     count === 4
@@ -1152,9 +1165,8 @@ export default function WatchPage({ loadingFallback, seed, onSeedApplied, onImme
                         <p className="text-caption leading-4 text-faint">{t("watch.emptyNoLive")}</p>
                       </div>
                     ) : (
-                      <ScrollArea className="min-h-0 flex-1" orientation="vertical" fade={16} label={t("watch.emptyLiveTitle")}>
-                        <div className="space-y-0.5 p-2">
-                          {candidates.map((view) => (
+                      <ScrollArea className="min-h-0 flex-1" orientation="vertical" fade={16} label={t("watch.emptyLiveTitle")} viewportClassName="p-2">
+                        <VirtualRows items={candidates} getKey={byRoom} estimate={52} renderRow={view => (
                             <button
                               key={view.room.id}
                               type="button"
@@ -1184,8 +1196,7 @@ export default function WatchPage({ loadingFallback, seed, onSeedApplied, onImme
                                 <path d="m6 3 5 5-5 5" strokeLinecap="round" strokeLinejoin="round" />
                               </svg>
                             </button>
-                          ))}
-                        </div>
+                        )} />
                       </ScrollArea>
                     )}
                   </div>
@@ -1335,9 +1346,9 @@ export default function WatchPage({ loadingFallback, seed, onSeedApplied, onImme
                   <InlineEmpty icon="watch" title={t("watch.panel.empty")} className="py-4" />
                 </div>
               ) : (
-                <ScrollArea className="min-h-0 flex-1" orientation="vertical" fade={16} label={t("watch.panel.available")}>
-                  <div className="space-y-0.5 px-2 pb-2">
-                    {filtered.map((view) => (
+                <ScrollArea className="min-h-0 flex-1" orientation="vertical" fade={16} label={t("watch.panel.available")}
+                  viewportClassName="px-2 pb-2" onScroll={() => setPicker(null)}>
+                  <VirtualRows items={filtered} getKey={byRoom} estimate={52} filterKey={query} renderRow={view => (
                       <div
                         key={view.room.id}
                         onPointerEnter={(event) => showPlacement(view.room.id, event.currentTarget)}
@@ -1388,8 +1399,7 @@ export default function WatchPage({ loadingFallback, seed, onSeedApplied, onImme
                           </svg>
                         </button>
                       </div>
-                    ))}
-                  </div>
+                  )} />
                 </ScrollArea>
               )}
 
@@ -1494,17 +1504,7 @@ export default function WatchPage({ loadingFallback, seed, onSeedApplied, onImme
           aria-label={t("watch.panel.title")}
           className="focus-ring group flex min-h-0 w-full flex-1 flex-col items-center gap-1 px-1.5 py-2 text-muted hover:text-ink"
         >
-          <span className="flex min-h-0 w-full flex-1 flex-col items-center gap-1.5 overflow-hidden pt-0.5">
-            {candidates.map((view) => (
-              <RemoteAvatar
-                key={view.room.id}
-                platform={view.room.platform}
-                url={view.room.avatarUrl}
-                className="h-7 w-7 shrink-0 rounded-full bg-raised object-cover ring-2 ring-surface"
-                fallback={<span className="h-7 w-7 shrink-0 rounded-full bg-raised ring-2 ring-surface" />}
-              />
-            ))}
-          </span>
+          <CandidateRail candidates={candidates} />
           <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-ctl border border-line text-faint transition-colors group-hover:border-line-strong group-hover:bg-raised group-hover:text-ink">
             <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden>
               {panelOpen ? (
@@ -2396,5 +2396,36 @@ function MiniLayout({ tree, target }: { tree: SplitNode; target: number }) {
         />
       ))}
     </svg>
+  );
+}
+
+
+// 窄栏只是展开按钮的预览。完整候选列表在可滚动的面板内。
+function CandidateRail({ candidates }: { candidates: RoomView[] }) {
+  const rail = useRef<HTMLSpanElement>(null);
+  const [visible, setVisible] = useState(0);
+  useLayoutEffect(() => {
+    const element = rail.current;
+    if (!element) return;
+    const observer = new ResizeObserver(([entry]) => {
+      // h-7 + gap-1.5，随根字号和窗口高度变化。
+      const rem = parseFloat(getComputedStyle(document.documentElement).fontSize);
+      setVisible(Math.ceil(entry.contentRect.height / (2.125 * rem)));
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+  return (
+    <span ref={rail} className="flex min-h-0 w-full flex-1 flex-col items-center gap-1.5 overflow-hidden pt-0.5">
+      {candidates.slice(0, visible).map((view) => (
+        <RemoteAvatar
+          key={view.room.id}
+          platform={view.room.platform}
+          url={view.room.avatarUrl}
+          className="h-7 w-7 shrink-0 rounded-full bg-raised object-cover ring-2 ring-surface"
+          fallback={<span className="h-7 w-7 shrink-0 rounded-full bg-raised ring-2 ring-surface" />}
+        />
+      ))}
+    </span>
   );
 }

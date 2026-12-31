@@ -391,6 +391,7 @@ type OrphanSessionRow = (String, Option<String>, i64, String, Option<i64>);
 /// 写库后对比前后快照，避免 SQLite 对同值 UPDATE 也报告 changed>0 而制造无用作废。
 #[derive(Clone, PartialEq, Eq)]
 struct RoomSnapshotFields {
+    platform: String,
     title: String,
     host_name: String,
     avatar_url: Option<String>,
@@ -405,13 +406,47 @@ struct RoomSnapshotFields {
     last_checked_at: Option<i64>,
 }
 
+/// 只有同一场的缺图响应可以沿用旧封面。离线仍保留历史资料，展示由房态决定。
+fn room_cover<'a>(previous: Option<&'a RoomSnapshotFields>, info: &'a RoomInfo) -> Option<&'a str> {
+    if let Some(url) = info
+        .cover_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+    {
+        return Some(url);
+    }
+    let old = previous?;
+    if info.is_live {
+        let changed_broadcast = matches!(old.platform.as_str(), "soop" | "douyin")
+            && old
+                .internal_room_id
+                .as_deref()
+                .zip(internal_room_id_of(info).as_deref())
+                .is_some_and(|(before, after)| {
+                    before != after
+                        && !(old.platform == "soop"
+                            && crate::platform::soop::rotation_from(info) == Some(before))
+                });
+        // 抖音两种时间来源不可直接比较。其余平台复用秒/毫秒归一化与来源检查。
+        if !old.is_live
+            || changed_broadcast
+            || crate::scene::verdict(&old.platform, old.started_at, None, info)
+                == crate::scene::SceneVerdict::NewScene
+        {
+            return None;
+        }
+    }
+    old.cover_url.as_deref()
+}
+
 fn read_room_snapshot_fields(
     conn: &Connection,
     id: &str,
 ) -> rusqlite::Result<Option<RoomSnapshotFields>> {
     conn.query_row(
         "SELECT title, host_name, avatar_url, cover_url, area_name, is_live, started_at,
-                online, platform_uid, internal_room_id, batch_follow, last_checked_at
+                online, platform_uid, internal_room_id, batch_follow, last_checked_at, platform
            FROM room WHERE id = ?1",
         params![id],
         |row| {
@@ -428,6 +463,7 @@ fn read_room_snapshot_fields(
                 internal_room_id: row.get(9)?,
                 batch_follow: row.get::<_, i64>(10)? != 0,
                 last_checked_at: row.get(11)?,
+                platform: row.get(12)?,
             })
         },
     )
@@ -462,6 +498,8 @@ impl Db {
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_record_session_group_key
                             ON record_session (COALESCE(group_id, id));
+             CREATE INDEX IF NOT EXISTS idx_record_session_group_id
+                            ON record_session (group_id) WHERE group_id IS NOT NULL;
              CREATE INDEX IF NOT EXISTS idx_task_history_session_state_finished
                             ON task_history (session_id, state, finished_at);
              CREATE INDEX IF NOT EXISTS idx_task_history_state_finished
@@ -604,11 +642,59 @@ impl Db {
     }
 
     pub fn list_rooms(&self) -> Result<Vec<RoomRecord>, AppError> {
+        self.list_rooms_with(&room_select_sql())
+    }
+
+    /// 调度缓存不展示上场录像的分辨率，不必每次刷新都逐房聚合整组片段。
+    pub(crate) fn list_monitor_rooms(&self) -> Result<Vec<RoomRecord>, AppError> {
+        self.list_rooms_with(&room_select_with_specs("NULL"))
+    }
+
+    /// 监控首屏仅需要两个入口计数，明细（含历史录像聚合）在打开时读取。
+    pub(crate) fn room_aux_counts(&self) -> Result<(i64, i64), AppError> {
+        self.lock()
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM room WHERE removed_at IS NOT NULL),
+                    (SELECT COUNT(*) FROM douyin_follow WHERE promoted_room_id IS NULL)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(db_err)
+    }
+
+    /// 监控身份校验不需要录像规格。和完整查询共用字段映射，保留软删除标记。
+    pub(crate) fn monitor_room(&self, id: &str) -> Result<Option<RoomRecord>, AppError> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare_cached(&format!("{} WHERE id = ?1", room_select_with_specs("NULL")))
+            .map_err(db_err)?;
+        stmt.query_row([id], map_room).optional().map_err(db_err)
+    }
+
+    pub(crate) fn monitor_room_changes(&self, ids: &[&str]) -> Result<Vec<RoomRecord>, AppError> {
+        let mut changed = Vec::with_capacity(ids.len());
+        let select = room_select_with_specs("NULL");
+        for chunk in ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let conn = self.lock();
+            let mut stmt = conn
+                .prepare_cached(&format!("{select} WHERE id IN ({placeholders})"))
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(chunk), map_room)
+                .map_err(db_err)?;
+            for row in rows {
+                changed.push(row.map_err(db_err)?);
+            }
+        }
+        Ok(changed)
+    }
+
+    fn list_rooms_with(&self, select: &str) -> Result<Vec<RoomRecord>, AppError> {
         let conn = self.lock();
         let mut stmt = conn
             .prepare(&format!(
-                "{} WHERE removed_at IS NULL ORDER BY created_at ASC",
-                room_select_sql()
+                "{select} WHERE removed_at IS NULL ORDER BY created_at ASC"
             ))
             .map_err(db_err)?;
         let rows = stmt.query_map([], map_room).map_err(db_err)?;
@@ -628,27 +714,47 @@ impl Db {
             let rows = stmt.query_map([], map_room).map_err(db_err)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?
         };
-        rooms
+        if rooms.is_empty() {
+            return Ok(Vec::new());
+        }
+        // 和 ROOM_TASK_CTE 一样按原任务统计，合并成品只计字节。先限定移除的房间，
+        // 再利用 (room_id, group_key) 索引取录像，避免为每个房间重复编译和执行查询。
+        let mut stmt = conn
+            .prepare(
+                "WITH groups_by_room AS (
+                 SELECT s.room_id, SUM(s.file_size) AS bytes,
+                        MAX(s.reason IS NOT 'merge') AS original,
+                        MAX(s.reason IS NOT 'merge' AND s.status = 'recording') AS active
+                   FROM room r CROSS JOIN record_session s ON s.room_id = r.id
+                  WHERE r.removed_at IS NOT NULL AND s.status <> 'absorbed'
+                  GROUP BY s.room_id, COALESCE(s.group_id, s.id)
+             )
+             SELECT room_id, SUM(original AND NOT active), COALESCE(SUM(bytes), 0)
+               FROM groups_by_room GROUP BY room_id",
+            )
+            .map_err(db_err)?;
+        let totals = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    (row.get::<_, i64>(1)?, row.get::<_, i64>(2)?),
+                ))
+            })
+            .map_err(db_err)?
+            .collect::<Result<HashMap<_, _>, _>>()
+            .map_err(db_err)?;
+        Ok(rooms
             .into_iter()
             .map(|room| {
-                let (session_count, total_bytes) = conn
-                    .query_row(
-                        &format!(
-                            "{ROOM_TASK_CTE}
-                             SELECT (SELECT COUNT(*) FROM tasks),
-                                    (SELECT COALESCE(SUM(file_size), 0) FROM scoped)"
-                        ),
-                        params![room.id],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .map_err(db_err)?;
-                Ok(RemovedRoom {
+                let (session_count, total_bytes) =
+                    totals.get(&room.id).copied().unwrap_or_default();
+                RemovedRoom {
                     room,
                     session_count,
                     total_bytes,
-                })
+                }
             })
-            .collect()
+            .collect())
     }
 
     pub fn get_room(&self, id: &str) -> Result<Option<RoomRecord>, AppError> {
@@ -806,17 +912,21 @@ impl Db {
 
     fn write_room(conn: &Connection, room: &RoomRecord, info: &RoomInfo) -> Result<(), AppError> {
         let now = now_ts();
-        let existing: Option<(String, String)> = conn
+        let existing: Option<String> = conn
             .query_row(
-                "SELECT id,host_name FROM room WHERE platform = ?1 AND room_key = ?2",
+                "SELECT id FROM room WHERE platform = ?1 AND room_key = ?2",
                 params![room.platform, room.room_key],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| row.get(0),
             )
             .optional()
             .map_err(db_err)?;
-        let (started_at, source) =
-            soop_start(conn, existing.as_ref().map_or(&room.id, |(id, _)| id), info)?;
-        let existing_host = existing.map(|(_, name)| name);
+        let previous = if let Some(id) = &existing {
+            read_room_snapshot_fields(conn, id).map_err(db_err)?
+        } else {
+            None
+        };
+        let (started_at, source) = soop_start(conn, existing.as_ref().unwrap_or(&room.id), info)?;
+        let existing_host = previous.as_ref().map(|old| old.host_name.clone());
         // 平台在主播资料失败时会给出「主播 UID」占位名：只给没有历史昵称的新房用。
         let has_history = existing_host
             .as_deref()
@@ -851,7 +961,7 @@ impl Db {
                     title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE title END,
                     host_name = CASE WHEN excluded.host_name <> '' THEN excluded.host_name ELSE host_name END,
                     avatar_url = COALESCE(excluded.avatar_url, avatar_url),
-                    cover_url = COALESCE(excluded.cover_url, cover_url),
+                    cover_url = excluded.cover_url,
                     area_name = COALESCE(excluded.area_name, area_name),
                     is_live = excluded.is_live,
                     started_at = excluded.started_at,
@@ -879,7 +989,7 @@ impl Db {
                     },
                     host_name.as_str(),
                     info.avatar_url,
-                    info.cover_url,
+                    room_cover(previous.as_ref(), info),
                     info.area_name,
                     info.is_live as i64,
                     started_at,
@@ -1035,7 +1145,7 @@ impl Db {
                 title = CASE WHEN ?2 <> '' THEN ?2 ELSE title END,
                 host_name = CASE WHEN ?3 <> '' THEN ?3 ELSE host_name END,
                 avatar_url = COALESCE(?4, avatar_url),
-                cover_url = COALESCE(?5, cover_url),
+                cover_url = ?5,
                 area_name = COALESCE(?6, area_name),
                 -- 在播缺开播时间时保留本场已有证据；下播清空，不能带给下一场。
                 started_at = CASE
@@ -1057,7 +1167,7 @@ impl Db {
                     info.room_name,
                     host_name,
                     info.avatar_url,
-                    info.cover_url,
+                    room_cover(previous_snapshot.as_ref(), info),
                     info.area_name,
                     info.is_live as i64,
                     started_at,
@@ -1151,7 +1261,33 @@ impl Db {
         Ok(())
     }
 
-    /// 关注池列表：在播的排前面，其次按最近检查时间。
+    /// 关注导入只需当前页的入池、转正标记。缺少键表示未入池，空值表示尚未转正。
+    pub(crate) fn douyin_follow_membership(
+        &self,
+        items: &[DouyinFollow],
+    ) -> Result<HashMap<String, Option<String>>, AppError> {
+        let conn = self.lock();
+        let mut saved = HashMap::new();
+        for chunk in items.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let mut stmt = conn
+                .prepare_cached(&format!(
+                    "SELECT uid, promoted_room_id FROM douyin_follow WHERE uid IN ({placeholders})"
+                ))
+                .map_err(db_err)?;
+            let params = rusqlite::params_from_iter(chunk.iter().map(|item| &item.uid));
+            let rows = stmt
+                .query_map(params, |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(db_err)?;
+            for row in rows {
+                let (uid, room_id) = row.map_err(db_err)?;
+                saved.insert(uid, room_id);
+            }
+        }
+        Ok(saved)
+    }
+
+    #[cfg(test)]
     pub fn list_douyin_follows(&self) -> Result<Vec<DouyinFollow>, AppError> {
         let conn = self.lock();
         let mut stmt = conn
@@ -1634,6 +1770,7 @@ impl Db {
             (removed, changed)
         };
         if removed.1 > 0 {
+            crate::monitor::note_room_membership_changed();
             crate::monitor::note_room_snapshot_changed_for(id);
             crate::monitor::bump_room_epoch(id);
             crate::monitor::bump_room_check_generation(id);
@@ -4984,16 +5121,16 @@ impl Db {
     /// 所有按 group_id 精确查询的路径也能覆盖旧数据。
     ///
     /// 只处理「已有片段明确指向它」的行，不猜测哪些 session 属于同一场。
+    /// 一次收集被片段引用的首段，再按主键更新，避免无分段的历史记录两两扫描。
     pub fn backfill_session_groups(&self) -> Result<usize, AppError> {
         self.lock()
             .execute(
                 "UPDATE record_session
                     SET group_id = id
                   WHERE group_id IS NULL
-                    AND EXISTS (
-                        SELECT 1 FROM record_session AS clip
-                         WHERE clip.group_id = record_session.id
-                           AND clip.id <> record_session.id
+                    AND id IN (
+                        SELECT group_id FROM record_session
+                         WHERE group_id IS NOT NULL AND group_id <> id
                     )",
                 [],
             )
@@ -6316,18 +6453,8 @@ fn soop_start(
     }
     Ok((info.started_at, incoming.map(str::to_owned)))
 }
-fn room_select_sql() -> &'static str {
-    "SELECT
-    room.id, room.platform, room.room_key, room.canonical_url, room.title, room.host_name,
-    room.avatar_url, room.cover_url, room.area_name, room.is_live, room.started_at, room.online,
-    room.auto_record, room.monitor_paused, room.record_qn, room.view_qn, room.record_line,
-    room.last_checked_at, room.last_session_id, room.last_session_started_at,
-    room.last_session_duration_ms, room.last_session_status, room.last_session_reason,
-    room.last_session_file_size, room.note, room.tags, room.title_include, room.title_exclude,
-    room.split_max_duration_sec, room.split_max_size_mb, room.notify_live, room.notify_error,
-    room.created_at, room.updated_at, room.last_session_quality, room.platform_uid,
-    room.batch_follow, room.internal_room_id, room.removed_at,
-    CASE WHEN room.last_session_id IS NULL THEN NULL ELSE (
+fn room_select_sql() -> String {
+    room_select_with_specs("CASE WHEN room.last_session_id IS NULL THEN NULL ELSE (
         SELECT CASE
             WHEN COUNT(*) = 0 THEN NULL
             WHEN quality_specs_mixed(
@@ -6348,8 +6475,24 @@ fn room_select_sql() -> &'static str {
                  FROM record_session ls
                 WHERE ls.id = room.last_session_id
            )
-    ) END, room.soop_start_source
+    ) END")
+}
+
+fn room_select_with_specs(specs: &str) -> String {
+    format!(
+        "SELECT
+    room.id, room.platform, room.room_key, room.canonical_url, room.title, room.host_name,
+    room.avatar_url, room.cover_url, room.area_name, room.is_live, room.started_at, room.online,
+    room.auto_record, room.monitor_paused, room.record_qn, room.view_qn, room.record_line,
+    room.last_checked_at, room.last_session_id, room.last_session_started_at,
+    room.last_session_duration_ms, room.last_session_status, room.last_session_reason,
+    room.last_session_file_size, room.note, room.tags, room.title_include, room.title_exclude,
+    room.split_max_duration_sec, room.split_max_size_mb, room.notify_live, room.notify_error,
+    room.created_at, room.updated_at, room.last_session_quality, room.platform_uid,
+    room.batch_follow, room.internal_room_id, room.removed_at,
+    {specs}, room.soop_start_source
   FROM room"
+    )
 }
 
 fn parse_room_spec_summary(raw: Option<String>) -> (Option<u32>, Option<u32>, bool) {
@@ -8487,6 +8630,7 @@ mod tests {
         assert!(rows[0].monitor);
         assert!(!rows[0].auto_record);
         assert!(rows[0].promoted_room_id.is_none());
+        assert_eq!(db.douyin_follow_membership(&rows).unwrap()["u-1"], None);
 
         db.mark_douyin_follow_promoted("u-1", "room-1")
             .expect("标记转正失败");
@@ -8512,6 +8656,19 @@ mod tests {
         assert!(!saved.monitor);
         assert!(saved.auto_record);
         assert_eq!(saved.promoted_room_id.as_deref(), Some("room-1"));
+        let mut other = item.clone();
+        other.uid = "u-2".into();
+        db.upsert_douyin_follow(&other, true, false).unwrap();
+        let mut page = vec![other; 500];
+        page.push(item.clone());
+        page[0].uid = "not-in-pool".into();
+        let members = db.douyin_follow_membership(&page).unwrap();
+        assert_eq!(members.len(), 2);
+        assert_eq!(members["u-2"], None);
+        assert_eq!(members["u-1"].as_deref(), Some("room-1"));
+        assert!(db.douyin_follow_membership(&[]).unwrap().is_empty());
+        assert!(db.douyin_follow_membership(&page[..1]).unwrap().is_empty());
+        db.remove_douyin_follows(&["u-2".into()]).unwrap();
 
         // 用户移除房间时关注池项一并删除：只解绑 promoted_room_id 会让池扫描
         // 在下一轮把刚删掉的房间重新转正。
@@ -11884,6 +12041,31 @@ mod tests {
     }
 
     #[test]
+    fn removed_totals_separate_rooms_active_groups_and_absorbed_files() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        db.exec_batch_for_test(
+            "INSERT INTO room(id,platform,room_key,canonical_url,created_at,updated_at,removed_at)
+             VALUES ('a','soop','a','test',1,1,3),('b','soop','b','test',1,1,2),
+                    ('c','soop','c','test',1,1,1),('d','soop','d','test',1,1,NULL);
+             INSERT INTO record_session(id,room_id,started_at,status,reason,file_size,group_id)
+             VALUES ('1','a',1,'finished',NULL,10,'g'),('2','a',2,'recording',NULL,12,'g'),
+                    ('3','a',3,'absorbed',NULL,50,NULL),('4','b',4,'finished',NULL,4,'g'),
+                    ('5','b',5,'finished','merge',5,'g'),('6','d',6,'finished',NULL,8,NULL);",
+        )
+        .unwrap();
+        let sums: Vec<_> = db
+            .list_removed_rooms()
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.room.id, r.session_count, r.total_bytes))
+            .collect();
+        assert_eq!(
+            sums,
+            [("a".into(), 0, 22), ("b".into(), 1, 9), ("c".into(), 0, 0)]
+        );
+    }
+
+    #[test]
     fn empty_and_disk_lost_finish_do_not_register_present_media_file() {
         let db = Db::open(Path::new(":memory:")).expect("内存库");
         db.exec_batch_for_test(
@@ -11991,6 +12173,58 @@ mod tests {
         assert_eq!(row.avatar_url.as_deref(), Some("https://a.jpg"));
         assert_eq!(row.cover_url.as_deref(), Some("https://c.jpg"));
         assert_eq!(row.area_name.as_deref(), Some("颜值"));
+        let mut live = RoomInfo {
+            is_live: true,
+            started_at: Some(1700000100),
+            ..offline
+        };
+        db.update_room_info("r-dy", &live).unwrap();
+        assert_eq!(db.get_room("r-dy").unwrap().unwrap().cover_url, None);
+        live.cover_url = Some("https://new.jpg".into());
+        db.update_room_info("r-dy", &live).unwrap();
+        live.cover_url = None;
+        let current = db.get_room("r-dy").unwrap().unwrap();
+        let same = db.insert_room(&current, &live).unwrap();
+        assert_eq!(same.cover_url.as_deref(), Some("https://new.jpg"));
+        live.started_at = Some(1700000200);
+        assert_eq!(
+            db.insert_room(&same, &live).unwrap().cover_url,
+            same.cover_url
+        );
+        db.exec_batch_for_test("UPDATE room SET internal_room_id='100' WHERE id='r-dy'")
+            .unwrap();
+        live.extra = serde_json::json!({"roomId":"101"});
+        assert_eq!(db.insert_room(&same, &live).unwrap().cover_url, None);
+    }
+
+    #[test]
+    fn live_cover_respects_broadcast_rotation_and_normalized_scene_times() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        db.exec_batch_for_test(
+            "INSERT INTO room(id,platform,room_key,canonical_url,is_live,started_at,cover_url,internal_room_id,created_at,updated_at)
+             VALUES('s','soop','a','test',1,1700000000,'old','100',1,1),
+                   ('b','bilibili','1','test',1,1700000000,'old','1',1,1);"
+        ).unwrap();
+        let mut info = RoomInfo {
+            host_name: String::new(),
+            room_name: String::new(),
+            avatar_url: None,
+            cover_url: None,
+            area_name: None,
+            is_live: true,
+            started_at: Some(1700000000000),
+            online: None,
+            stable_id: None,
+            extra: serde_json::json!({}),
+        };
+        let snapshot = |id| read_room_snapshot_fields(&db.lock(), id).unwrap().unwrap();
+        assert_eq!(room_cover(Some(&snapshot("b")), &info), Some("old"));
+        info.started_at = Some(1700001000);
+        assert_eq!(room_cover(Some(&snapshot("b")), &info), None);
+        info.extra = serde_json::json!({"soopId":"a","roomId":"101","soopRotatedFrom":"100"});
+        assert_eq!(room_cover(Some(&snapshot("s")), &info), Some("old"));
+        info.extra = serde_json::json!({"soopId":"a","roomId":"101"});
+        assert_eq!(room_cover(Some(&snapshot("s")), &info), None);
     }
 
     #[test]
@@ -12164,6 +12398,18 @@ mod tests {
 
         // 单次 list_rooms 查询返回所有房间的最近一场实际规格；合并成片不顶替原组。
         let rooms = db.list_rooms().unwrap();
+        let scheduled = db.list_monitor_rooms().unwrap();
+        assert_eq!(scheduled.len(), rooms.len());
+        for (schedule, full) in scheduled.iter().zip(&rooms) {
+            let mut expected = full.clone();
+            expected.last_session_video_width = None;
+            expected.last_session_video_height = None;
+            expected.last_session_specs_mixed = false;
+            assert_eq!(
+                serde_json::to_value(schedule).unwrap(),
+                serde_json::to_value(expected).unwrap()
+            );
+        }
         let find_room = |id: &str| rooms.iter().find(|r| r.id == id).unwrap();
         let same = find_room("rm-same");
         assert_eq!(same.last_session_video_width, Some(1920));

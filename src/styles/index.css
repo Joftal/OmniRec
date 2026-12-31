@@ -352,10 +352,12 @@ input[type="number"]::-webkit-outer-spin-button {
   ::view-transition-new(root) { animation: none; clip-path: none; }
 }
 
-/* 首次布局由行的 min-height 占位。多行内容离屏后记住实测高度，避免滚动时反复收缩。 */
-.monitor-row {
-  content-visibility: auto;
-  contain-intrinsic-block-size: auto 0px;
+/* 离线封面由主题选择同一份本地资源，不向平台请求历史封面。 */
+.offline-thumb {
+  background: center / cover no-repeat url("../assets/offline-light.svg");
+}
+[data-theme="dark"] .offline-thumb {
+  background-image: url("../assets/offline-dark.svg");
 }
 
 /* 只读房间标签按文本取色，编辑态由 TagInput 单独处理。 */

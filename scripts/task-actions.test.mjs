@@ -742,6 +742,36 @@ test("pollWhileVisible never overlaps async loads and resumes once when visible"
   doc.dispatchEvent(new Event("visibilitychange"));
   visible(true);
   assert.equal(calls, 4);
+
+  // 即时首轮也必须遵循同一个并发上限。反复恢复只补一次，首轮失败不会卡死轮询。
+  const first = deferred();
+  const resumed = deferred();
+  let immediateCalls = 0;
+  const dispose = pollWhileVisible(
+    () => ++immediateCalls === 1 ? first.promise : resumed.promise,
+    1000,
+    async cb => { visible = cb; return () => {}; },
+    true,
+  );
+  assert.equal(immediateCalls, 1);
+  for (let i = 0; i < 5; i++) {
+    tick();
+    visible(false);
+    visible(true);
+  }
+  assert.equal(immediateCalls, 1);
+  first.reject(new Error("initial IPC failed"));
+  await settle();
+  assert.equal(immediateCalls, 2);
+  tick();
+  assert.equal(immediateCalls, 2);
+  resumed.resolve();
+  await settle();
+  tick();
+  assert.equal(immediateCalls, 3);
+  dispose();
+  await settle();
+  assert.equal(intervals.size, 0);
 });
 
 test("task load scheduler keeps one read in flight and preserves refreshes and pagination", async () => {
@@ -911,7 +941,8 @@ test("task page and app wire the new task action flows without breaking scope", 
   assert.ok(navEnd > 0);
   assert.ok(app.indexOf(anchor) > navEnd, "task-lab toolbar anchor must stay after nav");
   assert.doesNotMatch(reportsHook, /normalizedKeyRef/);
-  assert.match(reportsHook, /load\(targets, activeKeyRef\.current\)/);
+  assert.match(reportsHook, /load\(targets\)/);
+  assert.match(reportsHook, /idTokensRef\.current\.get\(id\) === tokens\.get\(id\)/);
   const zh = JSON.parse(read("../src/i18n/zh-CN.json"));
   const en = JSON.parse(read("../src/i18n/en-US.json"));
   assert.equal(zh.tasks.retryCancelled, "重试已取消");

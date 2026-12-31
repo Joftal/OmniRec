@@ -736,10 +736,9 @@ export default function SettingsView({
     }
     setFocusId(null);
     void load();
-    void loadLogs();
     void loadFfmpeg();
     // 运行中日志目录可能失效并回落到默认目录；设置页开着时也要让状态行跟上。
-    const stopPolling = pollWhileVisible(loadLogs, 5000, onWindowVisibility);
+    const stopPolling = pollWhileVisible(loadLogs, 5000, onWindowVisibility, true);
     return () => stopPolling();
   }, [load, loadLogs, loadFfmpeg]);
 

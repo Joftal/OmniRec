@@ -56,7 +56,7 @@ before(async () => {
         if (id.endsWith("/TaskDetailDrawer.tsx")) {
           return code.replace("return createPortal(", "return (").replace(/,\s*document\.body,\s*\);/, ");");
         }
-        if (id.endsWith("/MonitorPage.tsx")) return code + "\nexport { MonitorDiagnostics };";
+        if (id.endsWith("/MonitorPage.tsx")) return code + "\nexport { MonitorDiagnostics, MonitorDiagnosticRows };";
       },
     }],
     server: { middlewareMode: true, hmr: false, watch: null },
@@ -598,6 +598,17 @@ test("观看页和通知保留不同的超时、断流和限流处理建议", ()
     assert.equal(formatViewFailure(null, "  ", t), null);
     const limited = t === tZh ? "平台请求过快，请 30 秒后重试" : "Too many requests. Retry in 30 seconds.";
     assert.deepEqual(formatViewFailure("platform_throttled", limited, t), { summary: limited, hint: null });
+  }
+});
+
+test("Fake-IP 图片提示只解释隧道设置，不包含图片地址或代理凭据", () => {
+  for (const [t, dict] of [[tZh, zh], [tEn, en]]) {
+    const hint = formatAppNotice({ kind: "image_tunnel_missing", hostName: "", detail: "private.example" }, t);
+    assert.equal(hint.title, dict.notice.imageTunnel.title);
+    assert.equal(hint.toastType, "warning");
+    assert.match(hint.body, /Fake-IP.*TUN/);
+    assert.doesNotMatch(hint.body, /private\.example/);
+    assert.equal(hint.actionLabel, dict.notice.proxyUnavailable.openSettings);
   }
 });
 
@@ -1440,6 +1451,54 @@ test("时间线直接重试最新失败的片段，单项不重复，禁止重�
   assert.equal(buttons(tied, false, "failed", events.slice(1)).length, 0);
   assert.match(buttons(tied, false, "failed", events)[0], /3\s*\/\s*3/);
   assert.match(buttons(tied, false, "failed", [{ ...events[0], id: 22 }, events[1]])[0], /2\s*\/\s*3/);
+});
+
+test("监控首屏加载时显示未知计数，短期预览只读且不会覆盖定向跳转", async t => {
+  const { default: MonitorPage } = await server.ssrLoadModule("/src/features/monitor/MonitorPage.tsx");
+  const { ToastStackProvider } = await server.ssrLoadModule("/src/components/arc/toast-stack/toast-stack.tsx");
+  const { default: i18n } = await server.ssrLoadModule("/src/i18n/index.ts");
+  // VirtualRows 在浏览器布局完成后才测量行高，服务端只检查首帧的文字与交互边界。
+  const original = Object.getOwnPropertyDescriptor(globalThis, "ResizeObserver");
+  Object.defineProperty(globalThis, "ResizeObserver", { configurable: true, value: class {} });
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, "ResizeObserver", original);
+    else delete globalThis.ResizeObserver;
+  });
+  for (const [locale, dict] of [["zh-CN", zh], ["en-US", en]]) {
+    await i18n.changeLanguage(locale);
+    const page = props => render(h(I18nextProvider, { i18n }, h(ToastStackProvider, null, h(MonitorPage, props))));
+    const compact = html => html.replace(/<[^>]+>/g, "").replaceAll(" ", "");
+    const initial = page({});
+    assert.match(initial, /aria-busy="true"/);
+    assert.ok(initial.includes(dict.common.loading));
+    assert.ok(compact(initial).includes(dict.monitor.filterAll + "—"));
+    assert.ok(compact(initial).includes(dict.monitor.onlyRecording.replaceAll(" ", "") + "—"));
+    const previewCache = { read: () => ({ locale, total: 10000, recording: 7, rows: [], expires: Date.now() + 1000 }) };
+    const warm = page({ previewCache });
+    assert.match(warm, /\sinert=""/);
+    assert.ok(compact(warm).includes(dict.monitor.filterAll + "10000"));
+    assert.ok(compact(warm).includes(dict.monitor.onlyRecording.replaceAll(" ", "") + "7"));
+    assert.equal(page({ previewCache, seed: { roomId: "new", nonce: 1 } }), initial);
+  }
+});
+
+test("最近检查与调度同步，手动刷新及切换房间时不显示旧时间", async t => {
+  const { MonitorDiagnosticRows } = await server.ssrLoadModule("/src/features/monitor/MonitorPage.tsx");
+  const { default: i18n } = await server.ssrLoadModule("/src/i18n/index.ts");
+  const now = 1_800_000_000;
+  t.mock.timers.enable({ apis: ["Date"], now: now * 1000 });
+  for (const locale of ["zh-CN", "en-US"]) {
+    await i18n.changeLanguage(locale);
+    const rel = new Intl.RelativeTimeFormat(locale, { numeric: "auto" });
+    const schedule = { roomId: "a", lastCheckedAt: now - 5, lastOutcome: "ok", nextCheckInSecs: 25 };
+    const rows = (lastCheckedAt, status) => render(h(I18nextProvider, { i18n }, h(MonitorDiagnosticRows, {
+      roomId: "a", roomLabel: "a", lastCheckedAt, status, error: null, onCopy() {},
+    })));
+    assert.ok(rows(now - 600, schedule).includes(rel.format(-5, "second")));
+    assert.ok(rows(now - 2, schedule).includes(rel.format(-2, "second")));
+    assert.equal(rows(now - 600, { ...schedule, roomId: "b" }), rows(now - 600, null));
+    assert.ok(rows(null, null).includes("—"));
+  }
 });
 
 test("监控最近错误和悬浮提示与观看页一致，保留附加说明", async () => {

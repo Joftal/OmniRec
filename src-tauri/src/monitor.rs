@@ -29,6 +29,8 @@ use crate::settings;
 use crate::tray::{TrayAppearance, TrayStatus};
 
 pub(crate) mod evidence;
+#[cfg(test)]
+mod scale_tests;
 pub(crate) mod soop_budget;
 pub(crate) mod stats;
 pub(crate) use stats::{CheckRoute, MonitorStats};
@@ -83,7 +85,7 @@ pub(crate) fn forget_room_evidence(room_id: &str) {
 }
 
 /// 进程内房间快照写入版本：本地刷新、录制配置、关注晋升、暂停/恢复等写入成功后递增，
-/// 让监控循环的 2 秒房间缓存不会继续派发已知过期快照。
+/// 让监控循环的房间缓存不会继续派发已知过期快照。
 static ROOM_SNAPSHOT_REVISION: AtomicU64 = AtomicU64::new(0);
 /// 房间集合变化（新增/恢复/合并/关注转正）会让缓存里出现或消失整行：
 /// 这类低频变化只触发一次全量重读，普通房态/配置写入仍按房间局部换行。
@@ -114,11 +116,12 @@ fn note_room_snapshot_revision() -> u64 {
 /// 只标记一个房间的快照需要刷新：下一次 tick 按 id 局部重读该行，
 /// 不会因为大房间列表里单个房间的写入而全量重查房间表。
 pub(crate) fn note_room_snapshot_changed_for(room_id: &str) -> u64 {
-    let revision = note_room_snapshot_revision();
-    room_snapshot_versions()
+    // 先持锁，再发布版本。读端看到新全局版本后加同一把锁，必能看到对应行。
+    let mut versions = room_snapshot_versions()
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(room_id.to_string(), revision);
+        .unwrap_or_else(|p| p.into_inner());
+    let revision = note_room_snapshot_revision();
+    versions.insert(room_id.to_string(), revision);
     revision
 }
 
@@ -195,10 +198,9 @@ const JITTER_PCT: i64 = 10;
 const BACKOFF_JITTER_PCT: i64 = 20;
 /// 调度节拍：每秒检查一次谁到期。
 const TICK: Duration = Duration::from_secs(1);
-/// 设置与房间列表的读库缓存（B7）：每秒一拍、每次都查一遍 SQLite 没有意义。
-/// 2 秒的延迟对「改间隔 / 加房间 / 暂停监控」完全无感，读库却从 1 次/秒降到 0.5 次/秒。
 const SETTINGS_TTL: Duration = Duration::from_secs(2);
-const ROOMS_TTL: Duration = Duration::from_secs(2);
+/// 每秒检查本地版本，房间集合变化立即重读。全表定期核对独立于各平台的检测间隔。
+const ROOMS_TTL: Duration = Duration::from_secs(30);
 /// 首次检测最多往后拖这么久（G1）。
 ///
 /// 以前首个排期直接散在「一整个检测间隔」里：间隔调成 30 分钟，
@@ -991,7 +993,7 @@ pub fn spawn(
         let mut settings = settings::load(&db);
         let mut settings_at = Instant::now();
         // 房间列表缓存：单独的 Option 而不是包在 tick 里，跨拍复用（B7）。
-        // 第三项与房间列表共用 2 秒 TTL 缓存「是否存在待首播抖音关注」。
+        // 第三项单独跟踪版本以缓存「是否存在待首播抖音关注」。
         // 并行修订号记录读取时的房间快照版本，本地刷新/配置/晋升写入后立即失效重读。
         let mut rooms_cache: Option<RoomsCache> = None;
         let mut rooms_cache_meta = RoomsCacheMeta::default();
@@ -1044,7 +1046,13 @@ pub fn spawn(
                 backoff_on,
                 &stats,
             );
-            snapshot_statuses(&schedule, &statuses, &batches, &rooms_cache);
+            snapshot_statuses_indexed(
+                &schedule,
+                &statuses,
+                &batches,
+                &rooms_cache,
+                &rooms_cache_meta.positions,
+            );
             // 自动检测关闭或所有房间都被手动暂停时显示「已暂停」；
             // 活跃监控房间被网络/代理异常阻断或全部已检房间最近检查均失败时显示「异常」；
             // 只有真的还有房间在轮询时才算监控中。
@@ -1325,9 +1333,12 @@ type RoomsCache = (Instant, Vec<omnirec_ipc::RoomRecord>, bool);
 /// 这样单个房间的手动刷新/配置修改不会迫使大列表全量重读，也不会继续派发旧行。
 #[derive(Default)]
 struct RoomsCacheMeta {
+    revision: u64,
+    positions: HashMap<String, usize>,
     membership_revision: u64,
-    follows_revision: u64,
-    room_revisions: HashMap<String, u64>,
+    follows_revision: Option<u64>,
+    // 与 rooms 同序，成员变化时同步重建；每拍不用再按房间 ID 重复查表。
+    room_revisions: Vec<u64>,
 }
 
 fn snapshot_room_versions() -> HashMap<String, u64> {
@@ -1343,27 +1354,37 @@ fn load_rooms_cache(
     meta: &mut RoomsCacheMeta,
     now: Instant,
 ) -> bool {
-    // 版本快照必须在 list_rooms 之前取：读期间新发生的写入即使让行内容变新，
+    // 版本快照必须在 list_monitor_rooms 之前取：读期间新发生的写入即使让行内容变新，
     // 其版本也只会比缓存记录更新，下一拍会按 id 再补读，不会出现旧行配新版本。
+    let revision = ROOM_SNAPSHOT_REVISION.load(Ordering::Acquire);
     let versions_before = snapshot_room_versions();
     let membership_before = room_membership_revision();
     let follows_before = douyin_follows_revision();
-    match db.list_rooms() {
+    match db.list_monitor_rooms() {
         Ok(rooms) => {
-            let has_pending = db.has_pending_douyin_follows().unwrap_or(false);
+            let (has_pending, follows_revision) = match db.has_pending_douyin_follows() {
+                Ok(pending) => (pending, Some(follows_before)),
+                Err(err) => {
+                    // 关注池失败不能中断其他平台，也不能把失败当作空池缓存 30 秒。
+                    tracing::warn!(%err, "读取待首播关注失败");
+                    (cache.as_ref().is_some_and(|(_, _, pending)| *pending), None)
+                }
+            };
             let room_revisions = rooms
                 .iter()
-                .map(|room| {
-                    (
-                        room.id.clone(),
-                        versions_before.get(&room.id).copied().unwrap_or(0),
-                    )
-                })
+                .map(|room| versions_before.get(&room.id).copied().unwrap_or(0))
+                .collect();
+            let positions = rooms
+                .iter()
+                .enumerate()
+                .map(|(i, room)| (room.id.clone(), i))
                 .collect();
             *cache = Some((now, rooms, has_pending));
             *meta = RoomsCacheMeta {
+                revision,
+                positions,
                 membership_revision: membership_before,
-                follows_revision: follows_before,
+                follows_revision,
                 room_revisions,
             };
             true
@@ -1392,83 +1413,83 @@ fn refresh_rooms_cache(
         // 已知过期/成员已变时不能退回旧缓存继续派发：读库失败跳过本拍，下一拍重试。
         return load_rooms_cache(db, cache, meta, now);
     }
-    if meta.follows_revision != douyin_follows_revision() {
+    if meta.follows_revision != Some(douyin_follows_revision()) {
         let before = douyin_follows_revision();
         match db.has_pending_douyin_follows() {
             Ok(has_pending) => {
                 if let Some((_, _, pending)) = cache.as_mut() {
                     *pending = has_pending;
                 }
-                meta.follows_revision = before;
+                meta.follows_revision = Some(before);
             }
             Err(err) => tracing::warn!(%err, "读取待首播关注失败"),
         }
     }
-    // 单房间版本变化：仅把这些行重读换入缓存；无变化则沿用 2 秒缓存。
-    let dirty: Vec<String> = {
+    let revision = ROOM_SNAPSHOT_REVISION.load(Ordering::Acquire);
+    if revision == meta.revision {
+        return true;
+    }
+    let (_, rooms, _) = cache.as_mut().expect("房间缓存已初始化");
+    // 直接保留位置，局部更新不会改变顺序。一次批量读前后分别核对版本。
+    let dirty: Vec<_> = {
         let versions = room_snapshot_versions()
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some((_, rooms, _)) = cache.as_ref() else {
-            return false;
-        };
+            .unwrap_or_else(|p| p.into_inner());
         rooms
             .iter()
-            .filter_map(|room| {
-                let cached = meta.room_revisions.get(&room.id).copied().unwrap_or(0);
+            .enumerate()
+            .filter_map(|(index, room)| {
                 let current = versions.get(&room.id).copied().unwrap_or(0);
-                (cached != current).then(|| room.id.clone())
+                (meta.room_revisions[index] != current).then_some((index, current))
             })
             .collect()
     };
-    if dirty.is_empty() {
-        return true;
-    }
-    let cached_count = cache.as_ref().map_or(0, |(_, rooms, _)| rooms.len());
-    // 大量房间同时变化（例如一整批监控结果落库）时，一条列表查询比 N 条点查更省。
-    if dirty.len() >= 8 && dirty.len() * 4 >= cached_count {
-        // 大量脏行需要全量重读，失败时同样不能用已知含旧行的缓存派发本拍。
+    if dirty.len() >= 8 && dirty.len() * 4 >= rooms.len() {
         return load_rooms_cache(db, cache, meta, now);
     }
-    for id in dirty {
-        let mut settled = None;
-        for attempt in 0..3 {
-            let before = room_snapshot_room_revision(&id);
-            let row = match db.get_room(&id) {
-                Ok(row) => row,
-                Err(err) => {
-                    tracing::warn!(%err, room_id = %id, "刷新单房间缓存失败");
-                    return false;
-                }
-            };
-            let after = room_snapshot_room_revision(&id);
-            if before == after {
-                settled = Some((row, before));
-                break;
-            }
-            if attempt == 2 {
-                // 写入仍在并发推进：保留旧行和旧版本号，下一拍重新按版本校验。
+    if !dirty.is_empty() {
+        let ids: Vec<_> = dirty
+            .iter()
+            .map(|&(idx, _)| rooms[idx].id.as_str())
+            .collect();
+        let changed = match db.monitor_room_changes(&ids) {
+            Ok(rows) => rows,
+            Err(err) => {
+                tracing::warn!(%err, "批量刷新监控房间失败");
                 return false;
             }
+        };
+        if changed.len() != dirty.len() || changed.iter().any(|row| row.removed_at.is_some()) {
+            return load_rooms_cache(db, cache, meta, now);
         }
-        let Some((row, version)) = settled else {
-            return false;
-        };
-        let Some((_, rooms, _)) = cache.as_mut() else {
-            return false;
-        };
-        match row {
-            Some(room) if room.removed_at.is_none() => {
-                if let Some(existing) = rooms.iter_mut().find(|existing| existing.id == id) {
-                    *existing = room;
-                } else {
-                    rooms.push(room);
+        let versions = dirty.into_iter().collect::<HashMap<_, _>>();
+        for mut row in changed {
+            let Some(&idx) = meta.positions.get(&row.id) else {
+                return load_rooms_cache(db, cache, meta, now);
+            };
+            let Some(mut before) = versions.get(&idx).copied() else {
+                return false;
+            };
+            // 并发写入只重读有竞争的行。连续变化则跳过本拍，下次仍会对比版本。
+            for _ in 0..2 {
+                let after = room_snapshot_room_revision(&row.id);
+                if before == after {
+                    break;
+                }
+                before = after;
+                match db.monitor_room(&row.id) {
+                    Ok(Some(latest)) if latest.removed_at.is_none() => row = latest,
+                    _ => return false,
                 }
             }
-            _ => rooms.retain(|room| room.id != id),
+            if before != room_snapshot_room_revision(&row.id) {
+                return false;
+            }
+            meta.room_revisions[idx] = before;
+            rooms[idx] = row;
         }
-        meta.room_revisions.insert(id, version);
     }
+    meta.revision = revision;
     true
 }
 
@@ -1507,33 +1528,33 @@ fn soop_planned_interval(
     Some(entry.interval_secs.max(secs).max(budget).max(1))
 }
 
-/// 每秒把排期快照写给命令层；详情抽屉只读这一份，不直接碰调度内部。
+#[cfg(test)]
 fn snapshot_statuses(
     schedule: &HashMap<String, Schedule>,
     statuses: &MonitorStatusMap,
     batches: &HashMap<&'static str, BatchState>,
-    rooms_cache: &Option<(Instant, Vec<omnirec_ipc::RoomRecord>, bool)>,
+    cache: &Option<RoomsCache>,
+) {
+    let positions = cache
+        .iter()
+        .flat_map(|(_, rows, _)| rows.iter().enumerate())
+        .map(|(idx, room)| (room.id.clone(), idx))
+        .collect();
+    snapshot_statuses_indexed(schedule, statuses, batches, cache, &positions);
+}
+
+/// 复用调度索引与状态对象。每拍仍核对代次、平台可用性和冷却后的实际倒计时。
+fn snapshot_statuses_indexed(
+    schedule: &HashMap<String, Schedule>,
+    statuses: &MonitorStatusMap,
+    batches: &HashMap<&'static str, BatchState>,
+    rooms_cache: &Option<RoomsCache>,
+    positions: &HashMap<String, usize>,
 ) {
     let now = Instant::now();
-    let mut batch_platform_by_room: HashMap<&str, &'static str> = HashMap::new();
-    let mut soop_rooms = HashSet::new();
-    if let Some((_, rooms, _)) = rooms_cache.as_ref() {
-        let douyu_ready = douyu_batch_ready(crate::credential::is_ok("douyu"));
-        let douyin_ready = douyin_batch_ready(crate::credential::is_ok("douyin"));
-        let huya_ready = huya_batch_ready(crate::credential::is_ok("huya"));
-        for room in rooms {
-            if room.monitor_paused {
-                continue;
-            }
-            if room.platform == "soop" {
-                soop_rooms.insert(room.id.as_str());
-            }
-            if let Some(platform) = batchable_platform(room, douyu_ready, douyin_ready, huya_ready)
-            {
-                batch_platform_by_room.insert(room.id.as_str(), platform);
-            }
-        }
-    }
+    let douyu_ready = douyu_batch_ready(crate::credential::is_ok("douyu"));
+    let douyin_ready = douyin_batch_ready(crate::credential::is_ok("douyin"));
+    let huya_ready = huya_batch_ready(crate::credential::is_ok("huya"));
     let mut guard = statuses.lock().expect("监控状态锁被污染");
     guard.retain(|id, _| schedule.contains_key(id));
     for (id, entry) in schedule {
@@ -1542,21 +1563,41 @@ fn snapshot_statuses(
             guard.remove(id);
             continue;
         }
-        let batch_platform = batch_platform_by_room.get(id.as_str()).copied();
+        let room = rooms_cache
+            .as_ref()
+            .and_then(|(_, rooms, _)| rooms.get(*positions.get(id)?))
+            .filter(|room| !room.monitor_paused);
+        let batch_platform =
+            room.and_then(|room| batchable_platform(room, douyu_ready, douyin_ready, huya_ready));
         let next_at = effective_next_check_at(entry, batch_platform, batches);
         // 只计算正常排期。冷却会推迟倒计时，但不能延长旧房态的有效期。
-        let planned_interval_secs = if soop_rooms.contains(id.as_str()) {
+        let planned_interval_secs = if room.is_some_and(|r| r.platform == "soop") {
             let batch = batch_platform.and_then(|p| batches.get(p));
             soop_planned_interval(entry, batch, guard.get(id), now)
         } else {
             None
         };
+        let remaining = next_at.saturating_duration_since(now).as_secs() as i64;
+        if let Some(status) = guard.get_mut(id) {
+            status.next_check_in_secs = remaining;
+            status.soop_base_secs = entry.soop_base_secs;
+            status.planned_interval_secs = planned_interval_secs;
+            status.inflight = entry.inflight;
+            status.backoff = entry.backoff;
+            status.throttle_streak = entry.throttle_streak;
+            status.error_count = entry.error_count;
+            status.last_checked_at = entry.last_checked_at;
+            if status.last_outcome.as_deref() != entry.last_outcome {
+                status.last_outcome = entry.last_outcome.map(str::to_owned);
+            }
+            continue;
+        }
         guard.insert(
             id.clone(),
             omnirec_ipc::MonitorStatus {
                 soop_base_secs: entry.soop_base_secs,
                 room_id: id.clone(),
-                next_check_in_secs: next_at.saturating_duration_since(now).as_secs() as i64,
+                next_check_in_secs: remaining,
                 planned_interval_secs,
                 inflight: entry.inflight,
                 backoff: entry.backoff,
@@ -1639,7 +1680,34 @@ fn apply(
     cap: Duration,
     backoff_on: bool,
 ) {
-    let now = Instant::now();
+    apply_at(
+        id,
+        entry,
+        outcome,
+        RetryPolicy {
+            base,
+            cap,
+            backoff_on,
+        },
+        Instant::now(),
+        crate::db::now_ts(),
+    );
+}
+
+// 单调时间决定下一拍，墙钟时间只用于展示和统计。测试可独立推进两者。
+fn apply_at(
+    id: &str,
+    entry: &mut Schedule,
+    outcome: Outcome,
+    policy: RetryPolicy,
+    now: Instant,
+    unix: i64,
+) {
+    let RetryPolicy {
+        base,
+        cap,
+        backoff_on,
+    } = policy;
     entry.inflight = false;
     entry.inflight_token = 0;
     entry.discard_inflight = false;
@@ -1649,21 +1717,12 @@ fn apply(
         // 本地更新取代了旧快照：保留上一次有效结果与时间，不写成 unknown，
         // 也不清掉既有失败/退避约束。健康/首检房间由统一短补查出口调度，
         // 批量房不能再只改 next_at 而被平台拍点忽略。
-        schedule_superseded_recheck(
-            id,
-            entry,
-            RetryPolicy {
-                base,
-                cap,
-                backoff_on,
-            },
-            now,
-        );
+        schedule_superseded_recheck(id, entry, policy, now);
         return;
     }
     entry.superseded_recheck = false;
     entry.superseded_recheck_attempts = 0;
-    entry.last_checked_at = Some(crate::db::now_ts());
+    entry.last_checked_at = Some(unix);
     entry.last_outcome = Some(match outcome {
         Outcome::Ok => "ok",
         Outcome::Discarded => "unknown",
@@ -1870,7 +1929,7 @@ fn tick(
     if recorder.is_shutting_down() {
         return;
     }
-    // 房间列表最多 2 秒读一次：调度本身仍按 1 秒一拍，只是不再每次都查库（B7）。
+    // 调度仍为每秒一拍。无变化时只检查版本，定期核对全表。
     // 本地写入按房间版本增量刷新，避免旧快照被派发后才被 Superseded 拒收。
     if !refresh_rooms_cache(db, rooms_cache, rooms_cache_meta, Instant::now()) {
         return;
@@ -1967,9 +2026,9 @@ fn tick(
     }
 
     // 房间被删掉后清掉它的排期，避免长跑后 map 越来越大。
-    let alive: HashSet<&str> = rooms.iter().map(|room| room.id.as_str()).collect();
-    schedule.retain(|id, _| alive.contains(id.as_str()));
-    stats.retain_rooms(&alive);
+    let alive = &rooms_cache_meta.positions;
+    schedule.retain(|id, _| alive.contains_key(id));
+    stats.retain_rooms(alive);
     // 删除后重加会递增身份代次：旧排期（含在途令牌）与旧路径必须立即作废。
     let stale_epochs: Vec<String> = schedule
         .iter()
@@ -2009,7 +2068,7 @@ fn tick(
     }
     // 本拍活跃（未暂停）的手动房：只作为关注批量接口的免费探测对象，
     // 不进入 batch_rooms、不标记 inflight，仍按自己的错峰单房排期运行。
-    let mut manual_rooms_by_platform: HashMap<&'static str, Vec<omnirec_ipc::RoomRecord>> =
+    let mut manual_rooms_by_platform: HashMap<&'static str, Vec<&omnirec_ipc::RoomRecord>> =
         HashMap::new();
     for room in rooms {
         if room.monitor_paused {
@@ -2020,13 +2079,13 @@ fn tick(
                 manual_rooms_by_platform
                     .entry("douyu")
                     .or_default()
-                    .push(room.clone());
+                    .push(room);
             }
             "douyin" if !room.room_key.trim().is_empty() && !room.batch_follow => {
                 manual_rooms_by_platform
                     .entry("douyin")
                     .or_default()
-                    .push(room.clone());
+                    .push(room);
             }
             "huya"
                 if (!room.room_key.trim().is_empty()
@@ -2039,7 +2098,7 @@ fn tick(
                 manual_rooms_by_platform
                     .entry("huya")
                     .or_default()
-                    .push(room.clone());
+                    .push(room);
             }
             _ => {}
         }
@@ -2125,12 +2184,13 @@ fn tick(
     let anonymous_period = soop_budget::period(base, anonymous_soop, Duration::ZERO);
     let mut batch_rooms: HashMap<&'static str, Vec<BatchCandidate>> = HashMap::new();
 
-    for room in rooms {
+    for (room_index, room) in rooms.iter().enumerate() {
         // 手动暂停监控的房间完全不参与轮询；已有录制继续，直到用户停止或平台断流。
         if room.monitor_paused {
             recorder.cancel_scene_start(&room.id);
-            schedule.remove(&room.id);
-            stats.forget_room(&room.id);
+            if schedule.remove(&room.id).is_some() {
+                stats.forget_room(&room.id);
+            }
             continue;
         }
         let anonymous = room.platform == "soop" && anonymous_soop > 0;
@@ -2138,17 +2198,21 @@ fn tick(
         let base = if anonymous { anonymous_period } else { base };
         let room_monitor_epoch = room_epoch(&room.id);
         let room_monitor_generation = room_check_generation(&room.id);
-        let entry = schedule.entry(room.id.clone()).or_insert_with(|| {
-            let first = now + Duration::from_secs(spread(&room.id, base) as u64);
-            Schedule {
-                grid_at: first,
-                next_at: first,
-                interval_secs: base,
-                epoch: room_monitor_epoch,
-                check_generation: room_monitor_generation,
-                ..Default::default()
-            }
-        });
+        let entry = if let Some(entry) = schedule.get_mut(&room.id) {
+            entry
+        } else {
+            schedule.entry(room.id.clone()).or_insert_with(|| {
+                let first = now + Duration::from_secs(spread(&room.id, base) as u64);
+                Schedule {
+                    grid_at: first,
+                    next_at: first,
+                    interval_secs: base,
+                    epoch: room_monitor_epoch,
+                    check_generation: room_monitor_generation,
+                    ..Default::default()
+                }
+            })
+        };
         entry.soop_base_secs = soop_base_secs;
         entry.soop_single_secs = if anonymous { base } else { 0 };
         resume_network_room(entry, &room.id, base, now, |purpose| {
@@ -2190,11 +2254,7 @@ fn tick(
                 BatchRoomPlan::Batch => {
                     // 收集时同时绑定房间快照、身份代次与缓存版本，派发前再验，
                     // 防止收集后被改配置/改房态的旧行拿新令牌或写回已清理状态。
-                    let snapshot_revision = rooms_cache_meta
-                        .room_revisions
-                        .get(&room.id)
-                        .copied()
-                        .unwrap_or(0);
+                    let snapshot_revision = rooms_cache_meta.room_revisions[room_index];
                     let candidate = reserve_batch_candidate(
                         entry,
                         room,
@@ -2213,11 +2273,7 @@ fn tick(
             }
         }
 
-        let cached_revision = rooms_cache_meta
-            .room_revisions
-            .get(&room.id)
-            .copied()
-            .unwrap_or(0);
+        let cached_revision = rooms_cache_meta.room_revisions[room_index];
         // 从缓存读入到真正派发之间的校验：配置代次/身份已变直接作废，
         // 本地房态写入导致缓存版本前进时也不拿旧快照发请求；短补查身份
         // 统一从条目继承，不因房间是非批量单房而退回普通拍点清零预算。
@@ -2392,14 +2448,9 @@ fn tick(
         let douyin_pending_only = platform == "douyin" && douyin_ready && has_pending_douyin;
         let has_required_work = !rooms.is_empty() || douyin_pending_only;
         let probe_platform = matches!(platform, "douyin" | "douyu" | "huya");
-        let manual_rooms = if probe_platform {
-            manual_rooms_by_platform
-                .get(platform)
-                .cloned()
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let manual_rooms = manual_rooms_by_platform
+            .remove(platform)
+            .unwrap_or_default();
         let mut manual_probe_only = false;
         if probe_platform && !has_required_work {
             let next_at = state
@@ -2420,11 +2471,8 @@ fn tick(
         } else if rooms.is_empty() && !douyin_pending_only {
             continue;
         }
-        let probe_rooms = if probe_platform {
-            manual_rooms
-        } else {
-            Vec::new()
-        };
+        // 只有真正发车的异步批次才需要持有房间资料。
+        let probe_rooms: Vec<_> = manual_rooms.into_iter().cloned().collect();
         tracing::debug!(
             target: "omnirec_lib::monitor",
             platform,
@@ -4309,7 +4357,12 @@ fn batch_room_info(
             .avatar_url
             .clone()
             .or_else(|| room.avatar_url.clone()),
-        cover_url: status.cover_url.clone().or_else(|| room.cover_url.clone()),
+        // 在播缺图交由数据库结合前一场状态处理，不能把历史封面当成新响应。
+        cover_url: if status.is_live {
+            status.cover_url.clone()
+        } else {
+            status.cover_url.clone().or_else(|| room.cover_url.clone())
+        },
         area_name: status.area_name.clone().or_else(|| room.area_name.clone()),
         is_live: status.is_live,
         started_at,
@@ -4899,7 +4952,7 @@ fn snapshot_promotion_room(
     if room_epoch(&original.id) != dispatch_epoch {
         return None;
     }
-    let current = db.get_room(&original.id).ok().flatten()?;
+    let current = db.monitor_room(&original.id).ok().flatten()?;
     if !snapshot_promotion_allowed(&current, original, info) {
         return None;
     }
@@ -4918,7 +4971,7 @@ fn degraded_room_snapshot(
     if room_epoch(&original.id) != dispatch_epoch || !original.batch_follow {
         return None;
     }
-    let current = db.get_room(&original.id).ok().flatten()?;
+    let current = db.monitor_room(&original.id).ok().flatten()?;
     // 降级只能把本次关注批量标记改回单房，不能借较新落库的旧快照覆盖房态。
     if current.removed_at.is_some()
         || !room_config_fields_match(&current, original)
@@ -4968,7 +5021,7 @@ fn room_snapshot_state(
     if expected_epoch.is_some_and(|expected| expected != epoch) {
         return SnapshotState::Invalid;
     }
-    let Ok(Some(current)) = db.get_room(&room.id) else {
+    let Ok(Some(current)) = db.monitor_room(&room.id) else {
         return SnapshotState::Invalid;
     };
     if current.removed_at.is_some() || !room_identity_matches_snapshot(&current, room) {
@@ -5276,7 +5329,7 @@ async fn apply_room_info(
     }
 
     // 状态落库后重新读取房间行：读取失败/已移除时不能拿旧快照启动或停录。
-    let current = match db.get_room(&room.id) {
+    let current = match db.monitor_room(&room.id) {
         Ok(Some(current)) if current.removed_at.is_none() => current,
         Ok(_) => return (Outcome::Discarded, None),
         Err(err) => {
@@ -6870,8 +6923,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("omnirec.db")).unwrap();
         db.exec_batch_for_test(
-            "INSERT INTO room (id, platform, room_key, platform_uid, internal_room_id, canonical_url, host_name, title, is_live, auto_record, monitor_paused, batch_follow, created_at, updated_at)
-             VALUES ('dy-289-change', 'douyin', 'W-CHANGE', 'U0', 'OLD-ROOM', 'https://live.douyin.com/W-CHANGE', '主播', '旧标题', 0, 1, 0, 1, 0, 0)",
+            "INSERT INTO room (id, platform, room_key, platform_uid, internal_room_id, canonical_url, host_name, title, cover_url, is_live, auto_record, monitor_paused, batch_follow, created_at, updated_at)
+             VALUES ('dy-289-change', 'douyin', 'W-CHANGE', 'U0', 'OLD-ROOM', 'https://live.douyin.com/W-CHANGE', '主播', '旧标题', 'old.jpg', 0, 1, 0, 1, 0, 0)",
         )
         .unwrap();
         let snapshot = db.get_room("dy-289-change").unwrap().unwrap();
@@ -6895,6 +6948,7 @@ mod tests {
 
         let after = db.get_room(&snapshot.id).unwrap().unwrap();
         assert_eq!(after.id, snapshot.id, "首轮写入不得更换房间 ID");
+        assert_eq!(after.cover_url, None, "关注流新场缺图不能带出旧封面");
         assert!(after.batch_follow);
         assert!(after.is_live);
         assert_eq!(after.platform_uid.as_deref(), Some("U1"));
@@ -7334,6 +7388,13 @@ mod tests {
             started_at: None,
             ..status
         };
+        let live = omnirec_ipc::LiveStatus {
+            is_live: true,
+            ..offline.clone()
+        };
+        assert!(batch_room_info(&live, &offline_room, "bilibili")
+            .cover_url
+            .is_none());
         let info = batch_room_info(&offline, &offline_room, "bilibili");
         assert_eq!(info.started_at, None, "离线房间不能沿用上一场的开播时间");
         assert_eq!(info.cover_url.as_deref(), Some("https://old/cover.jpg"));
@@ -10047,7 +10108,7 @@ mod tests {
             epoch: room_epoch(id),
             generation: room_check_generation(id),
         };
-        let revision = meta.room_revisions.get(id).copied().unwrap_or(0);
+        let revision = meta.room_revisions[meta.positions[id]];
         (cache, meta, room, revision, identity)
     }
 
@@ -10403,7 +10464,7 @@ mod tests {
             plan_batch_room(&schedule[id], true, false, false, now),
             BatchRoomPlan::Batch
         );
-        let snapshot_revision = meta.room_revisions.get(id).copied().unwrap_or(0);
+        let snapshot_revision = meta.room_revisions[meta.positions[id]];
         let candidate = reserve_batch_candidate(
             schedule.get_mut(id).unwrap(),
             &room,
@@ -10481,7 +10542,7 @@ mod tests {
             &mut entry,
             &room,
             identity,
-            meta.room_revisions.get(id).copied().unwrap_or(0),
+            meta.room_revisions[meta.positions[id]],
         );
         // 收集后本地刷新房态（同代次）：旧快照不得派发，保留既有健康结果并转短补查。
         let info = snapshot_info("新标题", false, Some(9), "8812");
@@ -10539,7 +10600,7 @@ mod tests {
             epoch: single.epoch,
             generation: single.check_generation,
         };
-        let stale_revision = meta.room_revisions.get(id).copied().unwrap_or(0);
+        let stale_revision = meta.room_revisions[meta.positions[id]];
         db.update_room_info(id, &snapshot_info("再次刷新", true, Some(11), "8812"))
             .unwrap();
         assert!(
@@ -10580,7 +10641,7 @@ mod tests {
             &mut meta,
             now + secs(1)
         ));
-        let fresh_revision = meta.room_revisions.get(id).copied().unwrap_or(0);
+        let fresh_revision = meta.room_revisions[meta.positions[id]];
         assert!(validate_single_dispatch(
             id,
             &mut short,
@@ -10956,7 +11017,7 @@ mod tests {
             },
         )]);
         let (tx, mut rx) = mpsc::unbounded_channel::<CheckReply>();
-        let revision = meta.room_revisions.get(id).copied().unwrap_or(0);
+        let revision = meta.room_revisions[meta.positions[id]];
 
         // 正常单房拍点：从条目推导 short=false，按 single 路径占位。
         let normal_token = dispatch_due_single_room(
@@ -11057,7 +11118,7 @@ mod tests {
             start + secs(1)
         ));
         let fresh_room = cached_room(&cache, id).unwrap();
-        let fresh_revision = meta.room_revisions.get(id).copied().unwrap_or(0);
+        let fresh_revision = meta.room_revisions[meta.positions[id]];
         assert_ne!(fresh_revision, revision);
         let short_due = schedule[id].next_at;
         let short_token = dispatch_due_single_room(
@@ -11460,7 +11521,7 @@ mod tests {
         let epoch = room_epoch(id);
         let generation = room_check_generation(id);
         let identity = CheckIdentity { epoch, generation };
-        let revision = meta.room_revisions.get(id).copied().unwrap_or(0);
+        let revision = meta.room_revisions[meta.positions[id]];
         let unix = crate::db::now_ts();
         let stats = MonitorStats::new_at(unix - 10);
         let base = secs(30);
@@ -12096,7 +12157,7 @@ mod tests {
             error_count: 1,
             ..Default::default()
         };
-        let revision = meta.room_revisions.get(id).copied().unwrap_or(0);
+        let revision = meta.room_revisions[meta.positions[id]];
         let candidate = reserve_batch_candidate(&mut entry, &room, identity, revision);
         db.update_room_info(id, &snapshot_info("本地新标题", false, Some(5), id))
             .unwrap();
@@ -12159,7 +12220,7 @@ mod tests {
             eval_now + secs(1)
         ));
         let fresh_room = cached_room(&cache, id).unwrap();
-        let fresh_revision = meta.room_revisions.get(id).copied().unwrap_or(0);
+        let fresh_revision = meta.room_revisions[meta.positions[id]];
         let due_now = Instant::now();
         schedule.insert(
             id.to_string(),
@@ -12419,7 +12480,7 @@ mod tests {
         ));
         let refreshed = cached_room(&cache, id).unwrap();
         assert_eq!(refreshed.title, "本地更新一");
-        let refreshed_revision = meta.room_revisions.get(id).copied().unwrap_or(0);
+        let refreshed_revision = meta.room_revisions[meta.positions[id]];
         assert_ne!(refreshed_revision, revision);
         let second_due = schedule[id].next_at;
         let second = dispatch_due_single_room(
@@ -12469,7 +12530,7 @@ mod tests {
         assert!(refresh_rooms_cache(&db, &mut cache, &mut meta, normal_due));
         let latest = cached_room(&cache, id).unwrap();
         assert_eq!(latest.title, "本地更新二");
-        let latest_revision = meta.room_revisions.get(id).copied().unwrap_or(0);
+        let latest_revision = meta.room_revisions[meta.positions[id]];
         assert_ne!(latest_revision, refreshed_revision);
         assert_eq!(
             dispatch_due_single_room(
@@ -12588,7 +12649,7 @@ mod tests {
         ));
         let fresh_room = cached_room(&cache, id).unwrap();
         assert_eq!(fresh_room.title, "本地新标题");
-        let fresh_revision = meta.room_revisions.get(id).copied().unwrap_or(0);
+        let fresh_revision = meta.room_revisions[meta.positions[id]];
         assert_ne!(fresh_revision, revision);
         let token = dispatch_due_single_room(
             &fresh_room,

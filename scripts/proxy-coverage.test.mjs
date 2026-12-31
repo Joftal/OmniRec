@@ -180,6 +180,11 @@ test("WebView 图片消费者与预加载：按来源平台解析，不直接绑
   for (const path of files) {
     const src = read(path);
     if (!imageSink.test(src) || localAssets.has(path)) continue;
+    if (path === "src/features/media/RoomRecordingsPage.tsx") {
+      assert.deepEqual([...src.matchAll(/\bsrc=\{([^}]+)\}/g)].map(m => m[1]), ["cover"], "录像页只直接显示本地封面");
+      assert.doesNotMatch(src, /new\s+Image\s*\(/);
+      continue;
+    }
     if (path === resolverOnly) {
       assert.ok(flat(src).includes('resolveRemote?awaitresolveRemote('), `${path} 远端来源必须经注入解析器`);
       assert.doesNotMatch(src, /resolveRemote\([^)]*\)\s*(?:\|\||\?\?)/, `${path} 解析失败不得回退原地址`);
@@ -191,12 +196,12 @@ test("WebView 图片消费者与预加载：按来源平台解析，不直接绑
     for (const m of src.matchAll(/\bsrc=\{\s*([^}]+?)\s*\}/g)) assert.doesNotMatch(flat(m[1]), remoteRef, `${path} 不得把远端原地址直接写入 img src`);
     for (const m of src.matchAll(/\.src\s*=\s*([^;\n]+)/g)) assert.doesNotMatch(flat(m[1]), remoteRef, `${path} 不得把远端原地址直接写入 Image.src`);
   }
-  for (const path of ["src/features/monitor/MonitorPage.tsx", "src/features/monitor/ImportFollowsDialog.tsx", "src/features/watch/WatchPage.tsx", "src/features/tasks/TaskPresentation.tsx", "src/features/media/RoomRecordingsPage.tsx"]) {
-    assert.match(flat(read(path)), /usePlatformImage\([^,)]*platform[^,)]*,/i, `${path} 必须把来源平台传给 usePlatformImage`);
+  for (const path of ["src/features/monitor/MonitorPage.tsx", "src/features/monitor/ImportFollowsDialog.tsx", "src/features/monitor/DouyinPoolDialog.tsx", "src/features/watch/WatchPage.tsx", "src/features/tasks/TaskPresentation.tsx", "src/features/media/RoomRecordingsPage.tsx"]) {
+    assert.match(read(path), /<PlatformPreview\s+platform=(?:\{[^}]*platform[^}]*\}|"douyin")[^>]*kind="avatar"/i, path);
   }
-  const monitor = read("src/features/monitor/MonitorPage.tsx");
-  const stable = monitor.slice(monitor.indexOf("function StableImage"), monitor.indexOf("function AvatarFallback"));
-  assert.match(stable, /usePlatformImage\s*\(/, "StableImage 预加载必须使用平台图片入口");
-  assert.match(stable, /new\s+Image\s*\(/, "StableImage 预加载必须使用解析后的签发地址");
+  const preview = read("src/components/ui/PlatformPreview.tsx");
+  assert.match(preview, /usePlatformImage\(platform, url, kind\)/);
+  assert.match(preview, /visible && props.url \? <VisiblePreview/);
+  assert.doesNotMatch(preview, /new\s+Image\s*\(/);
   assert.match(read("src/features/watch/DanmakuCanvas.tsx"), /createReplayImageDecoder\((?:[^;]|\n)*?platformImage\s*\(\s*"bilibili"/, "回放表情解码必须注入 platformImage 解析器");
 });

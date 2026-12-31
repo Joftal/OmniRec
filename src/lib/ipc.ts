@@ -231,6 +231,11 @@ export async function roomsList(): Promise<RoomView[]> {
   return invoke<RoomView[]>("rooms_list");
 }
 
+/** [已移除房间数, 抖音待首播数] */
+export function roomAuxCounts(): Promise<[number, number]> {
+  return invoke<[number, number]>("room_aux_counts");
+}
+
 // input 支持房间号、直播间链接、主播主页链接；解析在 Rust 侧完成。
 export async function roomAdd(
   input: string,

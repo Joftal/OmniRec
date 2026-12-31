@@ -42,19 +42,64 @@ export function mergeRoomViews(prev: RoomView[], next: RoomView[]): RoomView[] {
   return merged;
 }
 
-/**
- * 两个页面各持有一个实例。只在读取列表期间暂存单房间事件，防止迟到的快照
- * 覆盖新标题。房间是否仍在列表由快照决定，不从事件重新添加已移除的房间。
- */
+/** 单房间事件立即登记到在途快照，按 ID 合并后再向 UI 发布。成员和顺序由快照决定。 */
 export class RoomViewSync {
-  current: RoomView[] = [];
+  private rows: RoomView[] = [];
+  private positions = new Map<string, number>();
   private pending = new Set<Map<string, RoomView>>();
+  private queued = new Map<string, RoomView>();
+  private paused = false;
+  private timer?: ReturnType<typeof setTimeout>;
 
-  patch(view: RoomView): RoomView[] | null {
-    for (const changes of this.pending) changes.set(view.room.id, view);
-    const next = patchRoomView(this.current, view);
-    if (next) this.current = next;
+  /** 用户操作需要即时读到最新房态，即使尚未到批量发布时间。 */
+  get current(): RoomView[] {
+    let next = this.rows;
+    for (const [id, view] of this.queued) {
+      const index = this.positions.get(id);
+      if (index === undefined || sameRoomView(next[index], view)) continue;
+      if (next === this.rows) next = this.rows.slice();
+      next[index] = view;
+    }
+    this.queued.clear();
+    this.rows = next;
     return next;
+  }
+
+  set current(next: RoomView[]) {
+    this.queued.clear();
+    this.rows = next;
+    this.positions = new Map(next.map((view, index) => [view.room.id, index]));
+  }
+
+  enqueue(view: RoomView, publish: (rows: RoomView[]) => void): boolean {
+    const id = view.room.id;
+    for (const changes of this.pending) changes.set(id, view);
+    if (!this.positions.has(id)) return false;
+    this.queued.set(id, view);
+    if (this.paused) return true;
+    // 固定时间窗而非防抖，连续来事件也不会无限推迟刷新。
+    this.timer ??= setTimeout(() => {
+      this.timer = undefined;
+      publish(this.current);
+    }, 32);
+    return true;
+  }
+
+  /** 隐藏时每个 ID 只留最新值。恢复时发布一次，包含操作期间已提前读取的行。 */
+  setPaused(paused: boolean, publish: (rows: RoomView[]) => void) {
+    if (this.paused === paused) return;
+    this.paused = paused;
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    if (!paused) publish(this.current);
+  }
+
+  dispose() {
+    this.paused = false;
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    this.queued.clear();
+    this.pending.clear();
   }
 
   async refresh(fetch: () => Promise<RoomView[]>): Promise<RoomView[]> {
@@ -69,7 +114,8 @@ export class RoomViewSync {
         this.pending.delete(earlier);
       }
       const latest = snapshot.map((view) => changes.get(view.room.id) ?? view);
-      this.current = mergeRoomViews(this.current, latest);
+      // 请求前的事件已由快照覆盖，请求后的事件已在 latest 中。不能再回放旧队列。
+      this.current = mergeRoomViews(this.rows, latest);
       return this.current;
     } finally {
       this.pending.delete(changes);

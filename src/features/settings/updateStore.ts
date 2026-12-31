@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { appCheckUpdate, isTauri, type UpdateCheckResult, type UpdateRoute } from "../../lib/ipc";
+import { appCachedUpdate, appCheckUpdate, isTauri, type UpdateCheckResult, type UpdateRoute } from "../../lib/ipc";
 
 export function preference(key: string, value?: string): string {
   try {
@@ -12,9 +12,13 @@ const saved = preference("route");
 const minute = 60000;
 const day = 1440 * minute;
 
+// 每次启动都应检查。检查间隔和失败退避只在本次运行内生效，提醒偏好仍跨启动保留。
+let lastChecked: number | undefined;
+let retryAt = 0;
+
 function scheduleRetry(now: number, delayMinutes: number) {
-  preference("checked", "");
-  preference("retry", String(now + delayMinutes * minute));
+  lastChecked = undefined;
+  retryAt = now + delayMinutes * minute;
 }
 
 export function updateBusy(downloading: boolean, installing: boolean, discarding: boolean) {
@@ -48,17 +52,64 @@ export function deferUpdate(version: string, skip: boolean) {
   useUpdates.setState({ status: "", open: false });
 }
 
+export function startUpdateChecks(onAvailable: (version: string) => void) {
+  let live = true;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let stopWaiting: (() => void) | undefined;
+
+  const run = async () => {
+    const result = await checkUpdates(false).catch(() => undefined);
+    if (live && result?.hasUpdate && result.latestVersion) onAvailable(result.latestVersion);
+  };
+
+  const startup = async () => {
+    const saved = preference("resume");
+    const { result, checking, busy } = useUpdates.getState();
+    if (!saved || result || checking || busy) return run();
+
+    const cached = await appCachedUpdate().catch(() => null);
+    if (!live) return;
+    const current = useUpdates.getState();
+    if (!cached || current.result || current.checking || current.busy) return run();
+
+    // 续传依赖缓存中的安装包，等下载结束再刷新版本。已暂停的下载可立即检查。
+    const resuming = current.automatic && cached.installerAsset && saved === cached.latestVersion;
+    if (resuming) {
+      stopWaiting = useUpdates.subscribe((next, prev) => {
+        if (prev.busy && !next.busy) {
+          stopWaiting?.();
+          void run();
+        }
+      });
+    }
+    useUpdates.setState({ result: cached });
+    if (!resuming) await run();
+  };
+
+  // 从首次检查开始计时。每分钟只判断是否到期，兼顾休眠唤醒、提醒和失败重试。
+  const delay = setTimeout(() => {
+    timer = setInterval(run, minute);
+    void startup();
+  }, 9000);
+  return () => {
+    live = false;
+    clearTimeout(delay);
+    clearInterval(timer);
+    stopWaiting?.();
+  };
+}
+
 export async function checkUpdates(manual: boolean) {
   const { route, checking, busy, automatic } = useUpdates.getState();
   if (!isTauri() || checking || busy) return;
   const now = Date.now();
-  const checked = Number(preference("checked"));
-  const retry = Number(preference("retry"));
   const later = Number(preference("later"));
   const reminderDue = later > 0 && now >= later;
-  // An intervening check must not move the reminder another day out.
-  if (!manual && (!automatic || (!reminderDue && checked > 0 && now >= checked && now - checked < day)
-    || (retry > now && retry - now <= 30 * minute))) return;
+  if (!manual) {
+    if (!automatic || (retryAt > now && retryAt - now <= 30 * minute)) return;
+    // An intervening check must not move the reminder another day out.
+    if (!reminderDue && lastChecked !== undefined && now >= lastChecked && now - lastChecked < day) return;
+  }
   useUpdates.setState({ checking: true });
 
   try {
@@ -68,8 +119,8 @@ export async function checkUpdates(manual: boolean) {
     if (incomplete) scheduleRetry(now, offline ? 15 : 30);
     else {
       if (reminderDue) preference("later", "");
-      preference("retry", "");
-      preference("checked", String(now));
+      retryAt = 0;
+      lastChecked = now;
     }
     const skip = !manual && (preference("skip") === result.latestVersion || later > now);
     useUpdates.setState({ result });

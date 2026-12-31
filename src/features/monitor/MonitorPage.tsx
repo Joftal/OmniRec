@@ -1,3 +1,4 @@
+import { subscribeActivity, windowActive } from "../../lib/windowActivity";
 import { soopSourceHint } from "../../lib/soopSource";
 import { isSoopRoomPasswordErrorCode } from "../../lib/soopRoomPassword";
 import { SoopSignInDialog } from "../settings/SoopSignIn";
@@ -26,14 +27,16 @@ import TagBadge from "../../components/ui/TagBadge";
 import { FilterChip, PageChip, PageSearch, PageShell, PageToolbar } from "../../components/ui/PageShell";
 import { LayoutGlyph, type LayoutKind } from "../../components/ui/LayoutGlyph";
 import AddRoomDialog from "./AddRoomDialog";
+import { useRoomExtras } from "./useRoomExtras";
 import DouyinPoolDialog from "./DouyinPoolDialog";
 import ImportFollowsDialog from "./ImportFollowsDialog";
 import RoomRules from "./RoomRules";
 import InlineNote from "./InlineNote";
+import VirtualRows, { byRoom } from "../../components/ui/VirtualRows";
+import { ROW_H } from "../../components/ui/rowWindow";
 import InlineTags from "./InlineTags";
 import { parseTags, type GlobalSplitDefaults } from "./roomRuleInput";
 import {
-  douyinPoolList,
   isTauri,
   mediaReveal,
   monitorStatus,
@@ -43,7 +46,6 @@ import {
   openUrl,
   recordStart,
   recordStop,
-  removedRooms,
   roomRestore,
   type RemovedRoom,
   type RoomRecord,
@@ -59,7 +61,6 @@ import {
   sessionSummary,
   settingsGet,
   viewOpen,
-  type DouyinFollow,
   type LineInfo,
   type MonitorStatus,
   type QualityInfo,
@@ -108,17 +109,18 @@ import {
   roomTimeLabel,
 } from "./roomMediaSpec";
 import { formatRestore, parseRestoreInfo } from "./restoreState";
-import { liveStatus, recordingGapStatus, recordingStatus } from "./roomStatus";
+import { liveStatus, recordingGapStatus, recordingStatus, roomPreview } from "./roomStatus";
 import { SoopAccess, soopPeriodText } from "../../components/SoopAccess";
+import { PREVIEW_ROWS, roomListIndex, type MonitorPreviewCache, type RoomListIndex } from "./roomListIndex";
 import { RoomViewSync } from "./roomViewPatch";
 import {
-  confirmedRoomTitle,
   displayRoomTitle,
   isLiveTitleMissing,
   parseRoomTitleState,
 } from "./roomTitleState";
 import { addBusyKey, removeBusyKey } from "../../lib/busySet";
-import { usePlatformImage } from "../../lib/platformImage";
+import { monitorFrame, rememberMonitorImage, retainMonitorFrames } from "../../lib/platformImage";
+import PlatformPreview from "../../components/ui/PlatformPreview";
 import { clockMs, datetime, dateTimeParts, pad, recordedClock } from "../recording/recordingTime";
 import { STATUS_TEXT, StatusLabel, WaitingRemaining } from "../recording/RecordingStatus";
 import { isProxyError } from "../../lib/appNoticeFormat";
@@ -208,7 +210,6 @@ const ROW_ACTION_GROUP_STYLE = {
   "--fbg-outer": "8px",
   "--fbg-radius": "6px",
 } as CSSProperties;
-const ROW_H = 76;
 
 /**
  * 录制有效时长只读后端快照里的已写入媒体时长：断流/等待期间后端冻结，前端不再按墙钟推算。
@@ -252,15 +253,11 @@ function RecordingUsageRows({ sessionId }: { sessionId: string }) {
     setUsage(null);
     if (!isTauri()) return;
     let alive = true;
-    const load = () => {
-      void recordingUsage(sessionId)
-        .then((next) => {
-          if (alive) setUsage(next);
-        })
-        .catch(() => undefined);
+    const load = async () => {
+      const next = await recordingUsage(sessionId);
+      if (alive) setUsage(next);
     };
-    load();
-    const stopPolling = pollWhileVisible(load, 3000, onWindowVisibility);
+    const stopPolling = pollWhileVisible(load, 3000, onWindowVisibility, true);
     return () => {
       alive = false;
       stopPolling();
@@ -277,48 +274,49 @@ function RecordingUsageRows({ sessionId }: { sessionId: string }) {
   );
 }
 
-/** 监控排期：独立轮询，避免 1s 一次的状态更新带动整个监控表。*/
-function MonitorDiagnostics({
-  roomId,
-  roomLabel,
-  lastCheckedAt,
-  error,
-  specEntry,
-  targetQualityEntry,
-  reportLines,
-  onCopy,
-}: {
+type MonitorDiagnosticsProps = {
   roomId: string;
   roomLabel: string;
   lastCheckedAt: number | null;
+  soopAccess?: RoomView["soopAccess"];
   error: string | null;
   specEntry?: { label: string; value: string } | null;
   targetQualityEntry?: { label: string; value: string } | null;
   reportLines?: readonly string[] | null;
   onCopy: (text: string) => void;
-}) {
-  const { t } = useTranslation();
+};
+
+/** 监控排期独立轮询，避免每秒带动整个监控表更新。 */
+function MonitorDiagnostics(props: MonitorDiagnosticsProps) {
+  const { roomId } = props;
   const [status, setStatus] = useState<MonitorStatus | null>(null);
 
   useEffect(() => {
     setStatus(null);
     if (!isTauri()) return;
     let alive = true;
-    const load = () => {
-      void monitorStatus(roomId)
-        .then((next) => {
-          if (alive) setStatus(next);
-        })
-        .catch(() => undefined);
+    const load = async () => {
+      const next = await monitorStatus(roomId);
+      if (alive) setStatus(next);
     };
-    load();
-    const stopPolling = pollWhileVisible(load, 1000, onWindowVisibility);
+    const stopPolling = pollWhileVisible(load, 1000, onWindowVisibility, true);
     return () => {
       alive = false;
       stopPolling();
     };
   }, [roomId]);
 
+  return <MonitorDiagnosticRows {...props} status={status} />;
+}
+
+function MonitorDiagnosticRows({
+  roomId, roomLabel, lastCheckedAt: storedAt, soopAccess, error, specEntry, targetQualityEntry,
+  reportLines, onCopy, status: snapshot,
+}: MonitorDiagnosticsProps & { status: MonitorStatus | null }) {
+  const { t, i18n } = useTranslation();
+  const status = snapshot?.roomId === roomId ? snapshot : null;
+  // 连续离线不重复更新房间表。排期反映最近一次尝试，手动刷新则可能比排期更新。
+  const lastCheckedAt = Math.max(storedAt ?? 0, status?.lastCheckedAt ?? 0);
   const nextCheck = status
     ? status.inflight
       ? t("monitor.checking")
@@ -354,6 +352,18 @@ function MonitorDiagnostics({
 
   return (
     <>
+      <div className="flex items-center gap-3 border-t border-line px-3 py-2">
+        <span className="shrink-0 text-caption text-faint">{t("monitor.lastChecked")}</span>
+        <span
+          className="min-w-0 flex-1 truncate text-right text-body text-ink-soft"
+          title={lastCheckedAt ? datetime(lastCheckedAt) : undefined}
+        >
+          {timeAgo(lastCheckedAt, i18n.resolvedLanguage ?? "zh-CN")}
+        </span>
+      </div>
+      {soopAccess && <div className="border-t border-line px-3 py-2">
+        <SoopAccess access={soopAccess} />
+      </div>}
       {period && <div className="border-t border-line px-3 py-2 text-caption text-muted">{period}</div>}
       <div className="flex items-center gap-3 border-t border-line px-3 py-2">
         <span className="shrink-0 text-caption text-faint">{t("monitor.nextCheck")}</span>
@@ -454,129 +464,53 @@ function compactNumber(value: number, locale: string): string {
   }).format(value);
 }
 
-/**
- * 新图预加载成功后再替换 src：平台封面/头像地址一变就直接换 src，
- * webview 会先清掉旧图再加载，列表看起来像闪了一下。
- * 远端地址只交给 platformImage 解析，预加载和 img 都只使用返回的本机地址或占位。
- */
-function StableImage({
-  platform,
-  url,
-  className,
-  style,
-  onError,
-  placeholder,
-}: {
-  platform: string;
-  url: string;
-  onError?: () => void;
-  className?: string;
-  style?: CSSProperties;
-  placeholder?: ReactNode;
-}) {
-  const resolved = usePlatformImage(platform, url);
-  const [shown, setShown] = useState<{ platform: string; url: string; src: string } | null>(null);
-  const onErrorRef = useRef(onError);
-  onErrorRef.current = onError;
-  // 平台、远端地址或路由签发版本变化后旧地址立即失效，不再作为 src 展示。
-  const currentShown =
-    shown && shown.platform === platform && shown.url === url && shown.src === resolved
-      ? shown.src
-      : null;
-  useEffect(() => {
-    if (!resolved) return;
-    let cancelled = false;
-    const onError = onErrorRef.current;
-    const image = new Image();
-    image.referrerPolicy = "no-referrer";
-    image.onload = () => {
-      if (!cancelled) setShown({ platform, url, src: resolved });
-    };
-    // 新地址失败时保留旧图，并通知调用方把失败地址换掉（双图都失败时退回首字母占位）。
-    image.onerror = () => {
-      if (!cancelled) onError?.();
-    };
-    image.src = resolved;
-    return () => {
-      cancelled = true;
-    };
-  }, [platform, url, resolved]);
-  if (!currentShown) {
-    return <>{placeholder ?? <span className={className} style={style} aria-hidden />}</>;
-  }
-  const shownSrc = currentShown;
+function Avatar({ room, size: px, cacheOnly }: { room: RoomView["room"]; size: number; cacheOnly?: boolean }) {
   return (
-    <img
-      src={shownSrc}
-      onError={() => {
-        setShown((current) => (current && current.src === shownSrc ? null : current));
-        onErrorRef.current?.();
-      }}
-      alt=""
-      referrerPolicy="no-referrer"
-      loading="lazy"
-      decoding="async"
-      className={className}
-      style={style}
+    <PlatformPreview
+      platform={room.platform}
+      url={room.avatarUrl}
+      cacheOnly={cacheOnly}
+      kind="avatar"
+      className="rounded-full bg-raised"
+      style={{ width: px, height: px }}
+      fallback={
+        <span
+          className="flex h-full w-full items-center justify-center text-caption font-semibold text-white"
+          style={{ backgroundColor: PLATFORM_DOT[room.platform] ?? "#8a8f98" }}
+        >
+          {(room.hostName || room.roomKey || "?").slice(0, 1).toUpperCase()}
+        </span>
+      }
     />
   );
 }
 
-function AvatarFallback({ room, size: px }: { room: RoomView["room"]; size: number }) {
-  return (
-    <span
-      className="flex shrink-0 items-center justify-center rounded-full text-caption font-semibold text-white"
-      style={{ width: px, height: px, backgroundColor: PLATFORM_DOT[room.platform] ?? "#8a8f98" }}
-    >
-      {(room.hostName || room.roomKey || "?").slice(0, 1).toUpperCase()}
+function lastSession(room: RoomRecord) {
+  if (room.lastSessionId === null || room.lastSessionStartedAt === null) return undefined;
+  return { id: room.lastSessionId, startedAt: room.lastSessionStartedAt, durationMs: room.lastSessionDurationMs };
+}
+
+function Thumb({ view, detail = false, cacheOnly }: { view: RoomView; detail?: boolean; cacheOnly?: boolean }) {
+  const { room } = view;
+  const mode = roomPreview(view);
+  if (mode === "offline") {
+    return <div className="offline-thumb h-full w-full rounded-badge" aria-hidden />;
+  }
+  const placeholder = (
+    <span className="flex h-full w-full items-center justify-center rounded-badge bg-raised text-heading font-semibold text-faint">
+      {room.hostName.slice(0, 1) || "?"}
     </span>
   );
-}
-
-/** 头像：没有 avatarUrl 时用平台色 + 首字母占位。*/
-function Avatar({ room, size: px }: { room: RoomView["room"]; size: number }) {
-  const src = room.avatarUrl;
-  const [failedAvatar, setFailedAvatar] = useState<string | null>(null);
-  return src && src !== failedAvatar ? (
-    <StableImage
-      platform={room.platform}
-      url={src}
-      onError={() => setFailedAvatar(src)}
-      className="shrink-0 rounded-full bg-raised object-cover"
-      style={{ width: px, height: px }}
-      placeholder={<AvatarFallback room={room} size={px} />}
-    />
-  ) : (
-    <AvatarFallback room={room} size={px} />
-  );
-}
-
-function Thumb({ room }: { room: RoomView["room"] }) {
-  const [failedUrls, setFailedUrls] = useState<string[]>([]);
-  const candidates = [room.coverUrl, room.avatarUrl].filter(
-    (u): u is string => typeof u === "string" && u.length > 0 && !failedUrls.includes(u),
-  );
-  const src = candidates[0] ?? null;
+  if (mode !== "cover") return placeholder;
   return (
-    <div className="relative h-full w-full overflow-hidden rounded-badge bg-raised">
-      {src ? (
-        <StableImage
-          platform={room.platform}
-          url={src}
-          onError={() => setFailedUrls((prev) => (prev.includes(src) ? prev : [...prev, src]))}
-          className="h-full w-full object-cover"
-          placeholder={
-            <div className="flex h-full w-full items-center justify-center text-heading font-semibold text-faint">
-              {room.hostName.slice(0, 1) || "?"}
-            </div>
-          }
-        />
-      ) : (
-        <div className="flex h-full w-full items-center justify-center text-heading font-semibold text-faint">
-          {room.hostName.slice(0, 1) || "?"}
-        </div>
-      )}
-    </div>
+    <PlatformPreview
+      platform={room.platform}
+      url={room.coverUrl}
+      cacheOnly={cacheOnly}
+      kind={detail ? "detail" : "cover"}
+      className="h-full w-full rounded-badge bg-raised"
+      fallback={placeholder}
+    />
   );
 }
 
@@ -623,12 +557,14 @@ function SortHead({
 }
 
 export default function MonitorPage({
+  previewCache,
   seed,
   onSeedApplied,
   onOpenWatch,
   onOpenRoomFiles,
   onOpenTasks,
 }: {
+  previewCache?: MonitorPreviewCache;
   seed?: { roomId: string; nonce: number } | null;
   onSeedApplied?: () => void;
   onOpenWatch?: (roomIds?: string[], kind?: LayoutKind) => void;
@@ -645,13 +581,24 @@ export default function MonitorPage({
   };
 
   const [views, setViews] = useState<RoomView[]>([]);
+  const [previous, setPrevious] = useState(() => !seed ? previewCache?.read(locale) : undefined);
   // 事件回调里要读当前列表，不能依赖闭包里的旧 views。
   const [roomSync] = useState(() => new RoomViewSync());
+  const scroller = useRef<HTMLDivElement>(null);
   // 行级渲染缓存：键是房间 id，签名不变就复用上一次的 React 元素。
-  const rowCache = useRef(new Map<string, { sig: string; node: ReactNode }>());
+  const rowCache = useRef(new Map<string, { view: RoomView; sig: string; node: ReactNode }>());
   const [drawerSummary, setDrawerSummary] = useState<SessionSummary | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
+  useEffect(() => {
+    if (!previous) return;
+    if (loaded || loadFailed || seed || previous.locale !== locale) {
+      setPrevious(undefined);
+      return;
+    }
+    const timer = window.setTimeout(() => setPrevious(undefined), Math.max(0, previous.expires - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [previous, loaded, loadFailed, seed, locale]);
   const reloadTimer = useRef<number | null>(null);
   const loadInFlight = useRef(false);
   const loadQueued = useRef(false);
@@ -664,10 +611,8 @@ export default function MonitorPage({
   const [onlyRecording, setOnlyRecording] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
-  const [pendingPool, setPendingPool] = useState<DouyinFollow[]>([]);
-  const [poolOpen, setPoolOpen] = useState(false);
-  const [removed, setRemoved] = useState<RemovedRoom[]>([]);
-  const [removedOpen, setRemovedOpen] = useState(false);
+  const { refresh: refreshExtras, removedCount, poolCount, removed: archive, pool } = useRoomExtras();
+  const { items: removed, setItems: setRemoved, open: removedOpen, change: setRemovedOpen } = archive;
   const [removedBusy, setRemovedBusy] = useState<Set<string>>(() => new Set());
   const [busyMap, setBusyMap] = useState<Record<string, "watch" | "record" | "busy">>({});
   const busyRef = useRef<Record<string, "watch" | "record" | "busy">>({});
@@ -684,6 +629,7 @@ export default function MonitorPage({
   // 房间下播后把它从多选里摘掉，避免带着离线房间进分屏。
   useEffect(() => {
     setPicked((prev) => {
+      if (!prev.size) return prev;
       const live = new Set(views.filter((view) => view.room.isLive).map((view) => view.room.id));
       const next = new Set([...prev].filter((id) => live.has(id)));
       return next.size === prev.size ? prev : next;
@@ -815,22 +761,9 @@ export default function MonitorPage({
     }
   }, [notify]);
 
-  const refreshPendingPool = useCallback(async () => {
-    if (!isTauri()) {
-      setPendingPool([]);
-      return;
-    }
-    try {
-      setPendingPool(await douyinPoolList());
-    } catch {
-      // 待首播关注入口只做轻量提示；刷新失败不打断主列表加载。
-    }
-  }, []);
-
   // 单飞：同一时刻只有一条 rooms_list 在路上；期间的刷新请求合并成一次尾随刷新。
   const load = useCallback(async () => {
     if (!isTauri()) {
-      setPendingPool([]);
       setLoaded(true);
       return;
     }
@@ -842,16 +775,15 @@ export default function MonitorPage({
     try {
       do {
         loadQueued.current = false;
+        refreshExtras();
         try {
           await roomSync.refresh(roomsList);
           const next = roomSync.current;
           setViews(next);
-          // 房间被移除后别再留着它的行缓存。
+          const ids = new Set(next.map(view => view.room.id));
           for (const id of rowCache.current.keys()) {
-            if (!next.some((view) => view.room.id === id)) rowCache.current.delete(id);
+            if (!ids.has(id)) rowCache.current.delete(id);
           }
-          setRemoved(await removedRooms());
-          await refreshPendingPool();
           loadErrorShown.current = false;
           setLoadFailed(false);
         } catch (err) {
@@ -866,7 +798,7 @@ export default function MonitorPage({
       loadInFlight.current = false;
       setLoaded(true);
     }
-  }, [notify, refreshPendingPool, roomSync]);
+  }, [notify, refreshExtras, roomSync]);
 
   const retryLoad = () => {
     setLoadFailed(false);
@@ -875,10 +807,19 @@ export default function MonitorPage({
   };
 
   // rooms://changed 会成串到达：200ms 合并；load 自身负责单飞与尾随刷新。
+  const reloadWhenVisible = useRef(false);
   const requestReload = useCallback(() => {
+    if (!windowActive()) {
+      reloadWhenVisible.current = true;
+      return;
+    }
     if (reloadTimer.current) window.clearTimeout(reloadTimer.current);
     reloadTimer.current = window.setTimeout(() => {
       reloadTimer.current = null;
+      if (!windowActive()) {
+        reloadWhenVisible.current = true;
+        return;
+      }
       void load();
     }, 200);
   }, [load]);
@@ -891,9 +832,18 @@ export default function MonitorPage({
     let unlistenAll: (() => void) | undefined;
     let unlistenOne: (() => void) | undefined;
     let alive = true;
+    const syncActivity = () => {
+      const active = windowActive();
+      roomSync.setPaused(!active, setViews);
+      if (active && reloadWhenVisible.current) {
+        reloadWhenVisible.current = false;
+        requestReload();
+      }
+    };
+    const stopActivity = subscribeActivity(syncActivity);
+    syncActivity();
     onRoomsChanged(() => {
-      requestReload();
-      void refreshPendingPool();
+      if (alive) requestReload();
     })
       .then((fn) => {
         if (alive) unlistenAll = fn;
@@ -902,13 +852,10 @@ export default function MonitorPage({
       .catch(() => undefined);
     const ready = onRoomChanged((view) => {
       if (!alive) return;
-      const next = roomSync.patch(view);
-      if (!next) {
+      if (!roomSync.enqueue(view, setViews)) {
         // 列表里还没有这个房间（例如刚导入）：退回一次全量刷新。
         requestReload();
-        return;
       }
-      setViews(next);
     })
       .then((fn) => {
         if (alive) unlistenOne = fn;
@@ -920,10 +867,12 @@ export default function MonitorPage({
     return () => {
       alive = false;
       if (reloadTimer.current) window.clearTimeout(reloadTimer.current);
+      stopActivity();
+      roomSync.dispose();
       if (unlistenAll) unlistenAll();
       if (unlistenOne) unlistenOne();
     };
-  }, [load, requestReload, refreshPendingPool, roomSync]);
+  }, [load, requestReload, roomSync]);
 
   useLayoutEffect(() => {
     setRecordOptions(null);
@@ -958,84 +907,41 @@ export default function MonitorPage({
     [locale],
   );
 
-  const counts = useMemo(() => {
-    const map: Record<string, number> = { all: views.length };
-    for (const view of views) map[view.room.platform] = (map[view.room.platform] ?? 0) + 1;
-    return map;
-  }, [views]);
-  const recordingCount = useMemo(() => views.filter((view) => view.recording).length, [views]);
-
-  // 标签筛选：按出现次数倒序，同次数按名称；选项里保留计数。
-  const tagOptions = useMemo(() => {
-    const countsByTag = new Map<string, number>();
-    for (const view of views) {
-      for (const value of parseTags(view.room.tags)) {
-        countsByTag.set(value, (countsByTag.get(value) ?? 0) + 1);
-      }
-    }
-    return [...countsByTag.entries()]
-      .sort((a, b) => b[1] - a[1] || collator.compare(a[0], b[0]))
-      .map(([value, count]) => ({ value, label: value, count }));
-  }, [views, collator]);
-
-  const lastByRoom = useMemo(() => {
-    const map = new Map<string, { id: string; startedAt: number; durationMs: number }>();
-    for (const view of views) {
-      const room = view.room;
-      if (room.lastSessionId !== null && room.lastSessionStartedAt !== null) {
-        map.set(room.id, {
-          id: room.lastSessionId,
-          startedAt: room.lastSessionStartedAt,
-          durationMs: room.lastSessionDurationMs,
-        });
-      }
-    }
-    return map;
-  }, [views]);
-
-  const shown = useMemo(() => {
-    const needle = query.trim().toLowerCase();
-    const list = views.filter((view) => {
-      if (platform !== "all" && view.room.platform !== platform) return false;
-      if (tag !== "all" && !parseTags(view.room.tags).includes(tag)) return false;
-      if (onlyRecording && !view.recording) return false;
-      if (!needle) return true;
-      return [
-        confirmedRoomTitle(view),
-        view.room.hostName,
-        view.room.roomKey,
-        view.room.note,
-        view.room.tags,
-        view.room.areaName ?? "",
-        view.room.canonicalUrl,
-        t("platformName." + view.room.platform, { defaultValue: view.room.platform }),
-        PLATFORM_ALIASES[view.room.platform] ?? "",
-      ]
-        .join(" ")
-        .toLowerCase()
-        .includes(needle);
-    });
-    // 默认按主播名称（中文按拼音、数字按数值）；点表头再叠加状态排序。
-    const label = (view: RoomView) =>
-      view.room.hostName || confirmedRoomTitle(view) || view.room.roomKey;
-    const byName = (a: RoomView, b: RoomView) => collator.compare(label(a), label(b));
-    if (!sort) return list.sort(byName);
-    const rank = (view: RoomView) =>
-      sort.key === "live" ? (view.room.isLive ? 1 : 0) : view.recording ? 1 : 0;
-    return list.sort((a, b) => {
-      const diff = rank(b) - rank(a);
-      return (sort.dir === "asc" ? diff : -diff) || byName(a, b);
-    });
-  }, [views, query, platform, tag, onlyRecording, sort, collator, t]);
+  const platformText = useCallback((key: string) =>
+    [t("platformName." + key, { defaultValue: key }), PLATFORM_ALIASES[key] ?? ""].join(" "), [t]);
+  const committedIndex = useRef<RoomListIndex | undefined>(undefined);
+  const index = useMemo(() => roomListIndex(views, {
+    query, platform, tag, onlyRecording, sort, collator, platformText,
+  }, committedIndex.current), [views, query, platform, tag, onlyRecording, sort, collator, platformText]);
+  const previewIds = useMemo(
+    () => new Set(index.byName.slice(0, PREVIEW_ROWS).map(i => index.keys[i])),
+    [index.byName, index.keys],
+  );
+  useLayoutEffect(() => { committedIndex.current = index; }, [index]);
+  useLayoutEffect(() => {
+    if (!loaded || loadFailed || !previewCache) return;
+    const release = retainMonitorFrames();
+    return () => {
+      release();
+      const latest = committedIndex.current;
+      if (latest) previewCache.remember(latest, locale, (...args) => !!monitorFrame(...args));
+    };
+  }, [loaded, loadFailed, previewCache, locale]);
+  const { counts, recordingCount, tagOptions, shown, keys } = index;
+  const countsReady = loaded && (!loadFailed || views.length > 0);
+  const preview = !loaded && !loadFailed && !seed && !queryInput && !onlyRecording &&
+    previous?.locale === locale ? previous : undefined;
+  const getRowKey = useCallback((position: number) => keys[position], [keys]);
 
   // 分屏入口：顺序沿用当前表格顺序（筛选 + 排序），余下的按房间列表补齐。
   const pickedIds = useMemo(() => {
-    const ordered = shown.map((view) => view.room.id).filter((id) => picked.has(id));
-    for (const view of views) {
-      if (picked.has(view.room.id) && !ordered.includes(view.room.id)) ordered.push(view.room.id);
+    if (!picked.size) return [];
+    const ordered = shown.map(getRowKey).filter((id) => picked.has(id));
+    for (const id of keys) {
+      if (picked.has(id) && !ordered.includes(id)) ordered.push(id);
     }
     return ordered.slice(0, 4);
-  }, [shown, views, picked]);
+  }, [shown, keys, picked, getRowKey]);
 
   // 按选中数量给出可选版式：1 单画面、2 左右/上下、3 上大下二/左大右二、4 田字。
   const splitModes: { kind: LayoutKind; label: string }[] =
@@ -1059,20 +965,19 @@ export default function MonitorPage({
       prev?.key !== key ? { key, dir: "asc" } : prev.dir === "asc" ? { key, dir: "desc" } : null,
     );
 
-  const selected = useMemo(() => views.find((view) => view.room.id === selectedId) ?? null, [views, selectedId]);
+  const selected = useMemo(() => selectedId ? views.find((view) => view.room.id === selectedId) ?? null : null, [views, selectedId]);
   const drawerOpen = Boolean(selectedId && selected);
   // 列表与详情共享同一份批量按需加载结果；仅在对应组/当前会话报告变化事件到达时局部刷新。
-  const reportIds = useMemo(() => {
-    const ids = shown.map((view) => monitorReportIdForView(view));
-    if (selected) ids.push(monitorReportIdForView(selected));
-    return ids;
-  }, [shown, selected]);
+  const [windowIndices, setWindowIndices] = useState<number[]>([]);
+  const reportViews = useMemo(() => {
+    const rows = windowIndices.map(i => views[shown[i]]).filter(Boolean);
+    if (selected && !rows.includes(selected)) rows.push(selected);
+    return rows;
+  }, [windowIndices, shown, views, selected]);
+  const reportIds = useMemo(() => reportViews.map(monitorReportIdForView), [reportViews]);
   const expandReportEventIds = useCallback(
-    (changedId: string) => {
-      const targets = selected ? [...shown, selected] : shown;
-      return expandMonitorReportChangedIds(changedId, targets);
-    },
-    [shown, selected],
+    (changedId: string) => expandMonitorReportChangedIds(changedId, reportViews),
+    [reportViews],
   );
   const reportsById = useRecordingReports(reportIds, {
     expandChangedIds: expandReportEventIds,
@@ -1169,11 +1074,6 @@ export default function MonitorPage({
     }
   };
 
-  const reveal = async (roomId: string) => {
-    const last = lastByRoom.get(roomId);
-    if (last) await revealSession(last.id);
-  };
-
   const refreshRoom = (roomId: string) =>
     void run(roomId, async () => {
       await roomRefresh(roomId);
@@ -1202,11 +1102,8 @@ export default function MonitorPage({
     setRemovedBusy((prev) => addBusyKey(prev, roomId));
     try {
       await roomRestore(item.room.id);
-      setRemoved((prev) => {
-        const next = prev.filter((one) => one.room.id !== item.room.id);
-        if (next.length === 0) setRemovedOpen(false);
-        return next;
-      });
+      if (removed.length === 1) setRemovedOpen(false);
+      else setRemoved(prev => prev.filter(one => one.room.id !== roomId));
       notify.success(t("monitor.restored"));
       await load();
     } catch (err) {
@@ -1690,7 +1587,6 @@ export default function MonitorPage({
     const rowReportId = monitorReportIdForView(view);
     const gap = rowReportId ? recordingGapStatus(t, reportsById[rowReportId]) : null;
     const sig = JSON.stringify({
-      view,
       gap,
       selected: selectedId === room.id,
       picked: picked.has(room.id),
@@ -1703,9 +1599,14 @@ export default function MonitorPage({
       tasks: Boolean(onOpenTasks),
     });
     const hit = rowCache.current.get(room.id);
-    if (hit?.sig === sig) return hit.node;
+    if (hit?.view === view && hit.sig === sig) return hit.node;
     const node = renderRow(view, gap);
-    rowCache.current.set(room.id, { sig, node });
+    rowCache.current.set(room.id, { view, sig, node });
+    // 仅保留最近渲染的窗口，避免滚完整张表后所有行的闭包常驻。
+    if (rowCache.current.size > 64) {
+      const oldest = rowCache.current.keys().next().value;
+      if (oldest !== undefined) rowCache.current.delete(oldest);
+    }
     return node;
   };
 
@@ -1723,7 +1624,7 @@ export default function MonitorPage({
     const watchBusy = roomBusy === "watch";
     const starting = !isRecording && view.recordingTransition === "starting";
     const recordBusy = roomBusy === "record" || starting;
-    const last = starting ? undefined : lastByRoom.get(room.id);
+    const last = starting ? undefined : lastSession(room);
     const rowTime = roomTimeLabel(room, view.recording, last);
     const start = dateTimeParts(rowTime?.seconds);
     // 录制中只看当前正式录制快照，绝不回退或混合 room.lastSession*；
@@ -1768,7 +1669,7 @@ export default function MonitorPage({
         )}
       >
         <div className="relative aspect-video w-[120px]">
-          <Thumb room={room} />
+          <Thumb view={view} cacheOnly={!!preview} />
           {room.isLive ? (
             <div
               className={cx(
@@ -1816,7 +1717,7 @@ export default function MonitorPage({
         </div>
         <span className="truncate text-body text-ink-soft">{t("platformName." + room.platform)}</span>
         <span className="flex min-w-0 items-center gap-2">
-          <Avatar room={room} size={26} />
+          <Avatar room={room} size={26} cacheOnly={!!preview} />
           <span className="min-w-0 flex-1">
             <span
               className="line-clamp-2 text-balance wrap-anywhere text-strong font-medium leading-5 text-ink"
@@ -1891,7 +1792,9 @@ export default function MonitorPage({
             <div className="flex flex-wrap items-baseline justify-between gap-x-1">
               <span>{t(view.recording ? "monitor.timeRecorded" : "monitor.timeLastDuration")}</span>
               <span className={cx("text-body", isRecording ? STATUS_TEXT[recordStatus.tone] : "text-ink-soft")}>
-                {view.recording ? (
+                {view.recording && preview ? (
+                  clockMs(taskDisplayDurationMs(view.recording.taskElapsedBaseMs, view.recording.mediaDurationMs ?? 0))
+                ) : view.recording ? (
                   <LiveDuration key={view.recording.taskId ?? view.recording.sessionId} roomId={room.id} sessionId={view.recording.sessionId} mediaDurationMs={view.recording.mediaDurationMs} taskElapsedBaseMs={view.recording.taskElapsedBaseMs} />
                 ) : (
                   recordedClock(durationMs)
@@ -1899,7 +1802,7 @@ export default function MonitorPage({
               </span>
             </div>
           ) : null}
-          {view.recording?.deadlineMs != null ? (
+          {!preview && view.recording?.deadlineMs != null ? (
             <WaitingRemaining deadlineMs={view.recording.deadlineMs} layout="row" />
           ) : null}
           {!rowTime && !view.recording && !last ? <span className="text-faint">—</span> : null}
@@ -2021,7 +1924,7 @@ export default function MonitorPage({
                 key: "reveal",
                 label: t("monitor.reveal"),
                 disabled: !last,
-                onSelect: () => void reveal(room.id),
+                onSelect: () => { if (last) void revealSession(last.id); },
               },
             ]}
           />
@@ -2034,7 +1937,7 @@ export default function MonitorPage({
     const titleMissing = isLiveTitleMissing(view);
     const roomBusy = busyMap[room.id] ?? null;
     const busy = roomBusy !== null;
-    const last = lastByRoom.get(room.id);
+    const last = lastSession(room);
     const recording = view.recording;
     const isRecording = Boolean(recording);
     const starting = !isRecording && view.recordingTransition === "starting";
@@ -2317,13 +2220,13 @@ export default function MonitorPage({
               aria-label={room.isLive ? t("monitor.watch") : t("monitor.watchOffline")}
               title={room.isLive ? t("monitor.watch") : t("monitor.watchOffline")}
               className={cx(
-                "focus-ring group relative block w-full cursor-pointer overflow-hidden rounded-card p-0 text-left disabled:cursor-not-allowed disabled:opacity-60",
+                "focus-ring group relative block w-full cursor-pointer overflow-hidden rounded-card p-0 text-left disabled:cursor-not-allowed",
                 room.isLive &&
                   "[&_img]:transition-transform [&_img]:duration-300 [&_img]:ease-out group-hover:[&_img]:scale-[1.02]",
               )}
             >
               <div className="aspect-video w-full">
-                <Thumb room={room} />
+                <Thumb view={view} detail />
               </div>
               {room.isLive ? (
                 <span className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/0 opacity-0 transition-opacity duration-150 group-hover:bg-black/25 group-hover:opacity-100 group-focus-visible:bg-black/25 group-focus-visible:opacity-100">
@@ -2628,20 +2531,9 @@ export default function MonitorPage({
                   label={t("monitor.addMonitor")}
                 />
               </div>
-              <div className="flex items-center gap-3 border-t border-line px-3 py-2">
-                <span className="shrink-0 text-caption text-faint">{t("monitor.lastChecked")}</span>
-                <span
-                  className="min-w-0 flex-1 truncate text-right text-body text-ink-soft"
-                  title={room.lastCheckedAt ? datetime(room.lastCheckedAt) : undefined}
-                >
-                  {room.lastCheckedAt ? timeAgo(room.lastCheckedAt, locale) : "—"}
-                </span>
-              </div>
-              {view.soopAccess && <div className="border-t border-line px-3 py-2">
-                <SoopAccess access={view.soopAccess} />
-              </div>}
               <MonitorDiagnostics
                 roomId={room.id}
+                soopAccess={view.soopAccess}
                 roomLabel={`${room.hostName || room.roomKey} · ${
                   titleMissing ? t("monitor.titleMissing") : room.title || room.roomKey
                 }`}
@@ -2910,16 +2802,13 @@ export default function MonitorPage({
         open={importOpen}
         onOpenChange={setImportOpen}
         rooms={views}
-        onImported={async () => {
-          await load();
-          await refreshPendingPool();
-        }}
+        onImported={load}
       />
       <DouyinPoolDialog
-        open={poolOpen}
-        onOpenChange={setPoolOpen}
-        items={pendingPool}
-        onChanged={refreshPendingPool}
+        open={pool.open}
+        onOpenChange={pool.change}
+        items={pool.items}
+        onChanged={refreshExtras}
       />
 
       <PageToolbar className="pt-4">
@@ -2932,7 +2821,7 @@ export default function MonitorPage({
           }}
         >
           {t("monitor.filterAll")}
-          <span className="tnum ml-1.5 text-caption opacity-60">{counts.all ?? 0}</span>
+          <span className="tnum ml-1.5 text-caption opacity-60">{countsReady ? counts.all : preview?.total ?? "—"}</span>
         </PageChip>
         <SelectMenu
           variant="chip"
@@ -2971,7 +2860,7 @@ export default function MonitorPage({
         <FilterChip
           active={onlyRecording}
           onClick={() => setOnlyRecording((on) => !on)}
-          count={recordingCount}
+          count={countsReady ? recordingCount : preview?.recording ?? "—"}
         >
           {t("monitor.onlyRecording")}
         </FilterChip>
@@ -2982,13 +2871,14 @@ export default function MonitorPage({
             placeholder={t("monitor.searchPlaceholder")}
             clearLabel={t("common.clear")}
           />
-          {pendingPool.length > 0 ? (
+          {poolCount > 0 ? (
             <Button
               size="lg"
               variant="secondary"
-              onClick={() => setPoolOpen(true)}
+              loading={pool.opening}
+              onClick={() => pool.change(true)}
             >
-              {t("monitor.pendingPool.entry", { n: pendingPool.length })}
+              {t("monitor.pendingPool.entry", { n: poolCount })}
             </Button>
           ) : null}
           <Button
@@ -3010,13 +2900,24 @@ export default function MonitorPage({
       </PageToolbar>
 
       <div className="flex min-h-0 flex-1 flex-col">
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-auto">
-          {loaded && views.length > 0 ? (
+        <div
+          ref={scroller}
+          aria-busy={!loaded}
+          inert={!!preview}
+          className="flex min-h-0 min-w-0 flex-1 flex-col overflow-auto"
+          onLoadCapture={event => {
+            const img = event.target;
+            if (!previewCache || !loaded || !(img instanceof HTMLImageElement)) return;
+            const id = img.closest<HTMLElement>("[data-row-id]")?.dataset.rowId;
+            if (id && previewIds.has(id)) rememberMonitorImage(img);
+          }}
+        >
+          {(loaded && views.length > 0) || preview ? (
             <div
               className="sticky top-0 z-10 grid shrink-0 items-center border-b border-line bg-canvas px-5 py-2.5 text-caption font-medium text-muted"
               style={gridStyle}
             >
-              <span />
+              <span>{preview ? t("common.loading") : null}</span>
               <SortHead
                 label={t("monitor.colLive")}
                 active={sort?.key === "live"}
@@ -3040,7 +2941,11 @@ export default function MonitorPage({
           ) : null}
 
           <div className={cx("flex-1", picked.size > 0 ? "pb-20" : "")}>
-            {!loaded ? (
+            {preview ? (
+              <div className="opacity-60">
+                <VirtualRows items={preview.rows} getKey={byRoom} renderRow={view => renderRow(view, null)} scroller={scroller} />
+              </div>
+            ) : !loaded ? (
               <div className="flex h-full items-center justify-center gap-2 text-body text-faint">
                 <span className="h-3.5 w-3.5 animate-spin rounded-full border-[1.5px] border-line-strong border-t-accent" />
                 {t("common.loading")}
@@ -3072,17 +2977,25 @@ export default function MonitorPage({
                 icon={<EmptyArt kind={query ? "search" : "filter"} />}
               />
             ) : (
-              shown.map(renderRowCached)
+              <VirtualRows
+                items={shown}
+                getKey={getRowKey}
+                onWindowChange={setWindowIndices}
+                renderRow={position => renderRowCached(views[position])}
+                scroller={scroller}
+                filterKey={JSON.stringify([query, platform, tag, onlyRecording, sort, locale])}
+              />
             )}
           </div>
         </div>
-        {removed.length > 0 ? (
+        {removedCount > 0 ? (
           <button
             type="button"
+            disabled={archive.opening}
             onClick={() => setRemovedOpen(true)}
             className="focus-ring flex shrink-0 items-center gap-2 border-t border-line px-5 py-2 text-left text-caption text-faint transition-colors hover:bg-raised hover:text-ink"
           >
-            <span>{t("monitor.removedEntry", { n: removed.length })}</span>
+            <span>{t("monitor.removedEntry", { n: removedCount })}</span>
             <span>{t("monitor.removedHint")}</span>
           </button>
         ) : null}
@@ -3095,7 +3008,7 @@ export default function MonitorPage({
           size="md"
         >
           <div className="max-h-[55vh] overflow-auto">
-            {removed.map((item) => (
+            <VirtualRows items={removed} getKey={byRoom} estimate={60} renderRow={item => (
               <div
                 key={item.room.id}
                 className="flex items-center gap-3 rounded-ctl px-3 py-2.5 hover:bg-raised"
@@ -3131,7 +3044,7 @@ export default function MonitorPage({
                   {t("monitor.restore")}
                 </Button>
               </div>
-            ))}
+            )} />
           </div>
           <div className="mt-4 flex justify-end">
             <Button size="sm" variant="ghost" onClick={() => setRemovedOpen(false)}>

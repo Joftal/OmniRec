@@ -3,7 +3,7 @@
 //! 只保存固定分钟桶的计数与耗时总和，以及等待结果配对的房间 ID/平台与单调时钟起点。
 //! 不保存主播名、房间链接、凭据、媒体或请求/响应内容；应用到重启即清空。
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -403,14 +403,14 @@ impl MonitorStats {
     }
 
     /// 清理已移除房间的在途记录与路径，保持内存随现有房间有界。
-    pub(crate) fn retain_rooms(&self, alive: &HashSet<&str>) {
+    pub(crate) fn retain_rooms(&self, alive: &HashMap<String, usize>) {
         let mut inner = self.lock();
         inner
             .pending
-            .retain(|room_id, _| alive.contains(room_id.as_str()));
+            .retain(|room_id, _| alive.contains_key(room_id));
         inner
             .routes
-            .retain(|room_id, _| alive.contains(room_id.as_str()));
+            .retain(|room_id, _| alive.contains_key(room_id));
     }
 
     /// 监控关闭或进程停摆：旧派发不得跨关停配对或复用路径，已统计的 24h 样本保留。
@@ -961,7 +961,7 @@ mod tests {
         let now = Instant::now();
         stats.dispatch("bilibili", "removed", now);
         stats.dispatch("bilibili", "kept", now);
-        let alive: HashSet<&str> = ["kept"].into_iter().collect();
+        let alive = HashMap::from([("kept".to_string(), 0)]);
         stats.retain_rooms(&alive);
         stats.record_result(
             "removed",
@@ -1088,7 +1088,7 @@ mod tests {
         stats.dispatch("douyu", "removed", now);
         assert_eq!(stats.room_route("douyu", "legacy", 0), "unknown");
         assert_eq!(stats.room_route("douyu", "removed", 0), "unknown");
-        let alive: HashSet<&str> = ["legacy"].into_iter().collect();
+        let alive = HashMap::from([("legacy".to_string(), 0)]);
         stats.retain_rooms(&alive);
         stats.record_result("legacy", Outcome::Ok, now + Duration::from_millis(30), unix);
         stats.record_result(

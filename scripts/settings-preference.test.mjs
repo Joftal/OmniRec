@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { runInNewContext } from "node:vm";
 
 import {
   applyConfirmedSettingsPreferences,
@@ -43,7 +44,7 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-function makeThemeHarness({ systemDark = false } = {}) {
+function makeThemeHarness({ systemDark = false, initialTheme = 'light' } = {}) {
   let prefersDark = systemDark;
   let nextTimerId = 1;
   const timers = new Map();
@@ -55,6 +56,7 @@ function makeThemeHarness({ systemDark = false } = {}) {
   const resolveTheme = (mode) =>
     mode === "system" ? (prefersDark ? "dark" : "light") : mode;
   const coordinator = createThemeCoordinator({
+    initialTheme,
     intents,
     setThemeState: (theme, appearance) => states.push({ theme, appearance }),
     resolveTheme,
@@ -96,6 +98,41 @@ function makeThemeHarness({ systemDark = false } = {}) {
     },
   };
 }
+
+test("建窗主题在首帧与 React 保持一致，兼容根元素稍后创建和系统明暗切换", () => {
+  const script = readFileSync(new URL("../src-tauri/src/startup-theme.js", import.meta.url), "utf8");
+  for (const mode of ["dark", "light", "system"]) {
+    for (const dark of [true, false]) {
+      const expected = mode === "system" ? (dark ? "dark" : "light") : mode;
+      for (const immediate of [false, true]) {
+        const root = { dataset: {} };
+        const document = { documentElement: immediate ? root : null };
+        let observed, disconnected = false;
+        runInNewContext(script.replace("__MODE__", mode), {
+          document, matchMedia: () => ({ matches: dark }),
+          MutationObserver: class {
+            constructor(cb) { observed = cb; }
+            observe(target) { assert.equal(target, document); }
+            disconnect() { disconnected = true; }
+          },
+        });
+        if (!immediate) {
+          observed();
+          assert.equal(disconnected, false);
+          document.documentElement = root;
+          observed();
+          assert.equal(disconnected, true);
+        }
+        assert.deepEqual(root.dataset, { startupTheme: mode, theme: expected });
+      }
+      const h = makeThemeHarness({ systemDark: dark, initialTheme: mode });
+      assert.deepEqual(h.getState(), { theme: mode, appearance: expected });
+      h.setSystemDark(!dark);
+      h.coordinator.syncSystemTheme();
+      assert.equal(h.getState().appearance, mode === "system" ? (dark ? "light" : "dark") : mode);
+    }
+  }
+});
 
 test("顶栏主题 320ms 延迟应用、连续切换、system 解析与实际明暗保持一致", () => {
   const h = makeThemeHarness({ systemDark: true });

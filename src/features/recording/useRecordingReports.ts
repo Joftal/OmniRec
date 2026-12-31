@@ -1,5 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   EVENT_RECORDING_REPORT_CHANGED,
   isTauri,
@@ -40,9 +40,6 @@ export function useRecordingReports(
   const anyEvent = Boolean(options?.anyEvent);
   const [reports, setReports] = useState<Record<string, RecordingReport>>({});
   const activeIdsRef = useRef(ids);
-  activeIdsRef.current = ids;
-  const activeKeyRef = useRef(normalizedKey);
-  activeKeyRef.current = normalizedKey;
   const expandChangedIdsRef = useRef(options?.expandChangedIds);
   expandChangedIdsRef.current = options?.expandChangedIds;
   const anyEventRef = useRef(anyEvent);
@@ -51,7 +48,7 @@ export function useRecordingReports(
   const tokenSeqRef = useRef(0);
   const mountedRef = useRef(true);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
@@ -59,7 +56,7 @@ export function useRecordingReports(
     };
   }, []);
 
-  const load = useCallback((targetIds: string[], requestKey: string) => {
+  const load = useCallback((targetIds: string[]) => {
     if (!isTauri() || targetIds.length === 0) return;
     const tokens = new Map<string, number>();
     for (const id of targetIds) {
@@ -70,7 +67,7 @@ export function useRecordingReports(
     void reportBatcher
       .load(targetIds)
       .then((fresh) => {
-        if (!mountedRef.current || activeKeyRef.current !== requestKey) return;
+        if (!mountedRef.current) return;
         const accepted: string[] = [];
         for (const id of tokens.keys()) {
           if (idTokensRef.current.get(id) === tokens.get(id)) accepted.push(id);
@@ -81,15 +78,24 @@ export function useRecordingReports(
         );
       })
       .catch(() => {
-        // 查询失败保留上次结果；下一次事件或重新打开详情时会再次查询，不做轮询重试。
+        // 保留上次结果，下次窗口变化或收到事件再查，不能删除更新请求的令牌。
+        for (const [id, token] of tokens) {
+          if (idTokensRef.current.get(id) === token) idTokensRef.current.delete(id);
+        }
       });
   }, []);
 
-  useEffect(() => {
-    idTokensRef.current.clear();
+  useLayoutEffect(() => {
+    activeIdsRef.current = enabled ? ids : [];
     if (!enabled || ids.length === 0) {
+      idTokensRef.current.clear();
       setReports((prev) => (Object.keys(prev).length === 0 ? prev : {}));
       return;
+    }
+    // 相邻滚动窗口往往只差一行。保留交集的结果和在途请求，离开再进入必须换令牌。
+    const active = new Set(ids);
+    for (const id of idTokensRef.current.keys()) {
+      if (!active.has(id)) idTokensRef.current.delete(id);
     }
     setReports((prev) => {
       const next: Record<string, RecordingReport> = {};
@@ -98,8 +104,8 @@ export function useRecordingReports(
       }
       return Object.keys(next).length === Object.keys(prev).length ? prev : next;
     });
-    load(ids, normalizedKey);
-  }, [enabled, ids, normalizedKey, load]);
+    load(ids.filter(id => !idTokensRef.current.has(id)));
+  }, [enabled, ids, load]);
 
   const hasIds = ids.length > 0;
   // 事件订阅只随“是否启用/是否有关注项”切换，不随所选 Run 的 ID 变化反复重建。
@@ -115,9 +121,9 @@ export function useRecordingReports(
       const expanded = expandChangedIdsRef.current?.(changedId) ?? [changedId];
       const targets = currentIds.filter((id) => expanded.includes(id));
       if (targets.length > 0) {
-        load(targets, activeKeyRef.current);
+        load(targets);
       } else if (anyEventRef.current) {
-        load(currentIds, activeKeyRef.current);
+        load(currentIds);
       }
     })
       .then((off) => {

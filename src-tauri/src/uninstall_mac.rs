@@ -199,6 +199,24 @@ fn remove_empty(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn avatar_cache_files(cache: &Path, protected: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
+    let dir = cache.join(crate::stream::preview::CACHE_DIR);
+    if !is_regular(&dir, true) || is_protected(&dir, protected) {
+        return Ok(Vec::new());
+    }
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if crate::stream::preview::owned_file(&path)
+            && is_regular(&path, false)
+            && !is_protected(&path, protected)
+        {
+            files.push(path);
+        }
+    }
+    Ok(files)
+}
+
 /// 统计可清理的运行缓存、日志与配置档案字节数（严格与 `clean_dirs` 白名单一致）。
 pub(crate) fn scan_cleanup_bytes(
     data_dir: &Path,
@@ -211,6 +229,9 @@ pub(crate) fn scan_cleanup_bytes(
         for sub in ["view", "play"] {
             cache_bytes = cache_bytes
                 .saturating_add(scan_session_cache_bytes(&cache_dir.join(sub), protected));
+        }
+        for path in avatar_cache_files(cache_dir, protected).unwrap_or_default() {
+            cache_bytes = cache_bytes.saturating_add(file_len_if_regular(&path));
         }
         let thumbs = cache_dir.join("thumbs");
         if is_regular(&thumbs, true) && !is_protected(&thumbs, protected) {
@@ -324,6 +345,11 @@ pub(crate) fn clean_dirs(
             }
         }
 
+        for path in avatar_cache_files(cache_dir, protected)? {
+            let len = file_len_if_regular(&path);
+            fs::remove_file(path)?;
+            freed = freed.saturating_add(len);
+        }
         let thumbs = cache_dir.join("thumbs");
         if is_regular(&thumbs, true) && !is_protected(&thumbs, protected) {
             for entry in fs::read_dir(&thumbs)? {
@@ -636,6 +662,11 @@ mod tests {
         )
         .unwrap();
         fs::write(cache.join("thumbs").join("foreign.jpg"), b"keep").unwrap();
+        let dir = cache.join(crate::stream::preview::CACHE_DIR);
+        fs::create_dir_all(&dir).unwrap();
+        let avatar = dir.join(format!("{}.webp", "a".repeat(64)));
+        fs::write(&avatar, vec![1u8; 80]).unwrap();
+        fs::write(dir.join("foreign.webp"), b"keep").unwrap();
         fs::write(
             cache.join("updates").join("OmniRec-0.2.0.dmg"),
             vec![3u8; 200],
@@ -649,12 +680,14 @@ mod tests {
 
         let protected = vec![normalize_compare_path(&media)];
         let (c_bytes, l_bytes, p_bytes) = scan_cleanup_bytes(&data, &cache, &logs, &protected);
-        assert_eq!(c_bytes, 900);
+        assert_eq!(c_bytes, 980);
         assert_eq!(l_bytes, 100);
         assert_eq!(p_bytes, 532);
 
         let freed = clean_dirs(&data, &cache, &logs, &protected, false).unwrap();
-        assert_eq!(freed, 1000);
+        assert_eq!(freed, 1080);
+        assert!(!avatar.exists());
+        assert_eq!(fs::read(dir.join("foreign.webp")).unwrap(), b"keep");
         assert!(!cache.join("view").join(session_id).exists());
         assert!(!cache
             .join("thumbs")

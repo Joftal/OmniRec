@@ -10,6 +10,7 @@ use axum::routing::get;
 use axum::Router;
 
 use super::images::{ImageHub, ProxyTransport, ServeOutcome, MAX_BATCH_ITEMS};
+use super::preview::ImageKind;
 
 /// 只服务本机回环的 HLS 缓存目录与受限图片资源。
 ///
@@ -28,6 +29,12 @@ pub struct StreamServer {
 }
 
 impl StreamServer {
+    pub async fn start_with_cache(root: &std::path::Path) -> anyhow::Result<Arc<Self>> {
+        let hub = ImageHub::new(Arc::new(ProxyTransport)).with_cache(root);
+        Self::start_with_hub(Arc::new(hub)).await
+    }
+
+    #[cfg(test)]
     pub async fn start() -> anyhow::Result<Arc<Self>> {
         let hub = Arc::new(ImageHub::new(Arc::new(ProxyTransport)));
         Self::start_with_hub(hub).await
@@ -59,9 +66,9 @@ impl StreamServer {
     }
 
     /// 校验并签发图片回环地址；失败返回 None（调用方展示占位）。
-    pub fn issue_image(&self, platform: &str, url: &str) -> Option<String> {
+    fn issue_image(&self, platform: &str, url: &str, kind: ImageKind) -> Option<String> {
         self.images
-            .issue(self.port, &self.image_token, platform, url)
+            .issue(self.port, &self.image_token, platform, url, kind)
     }
 
     pub fn port(&self) -> u16 {
@@ -235,7 +242,11 @@ async fn serve_image(
 }
 
 /// 批量签发图片回环资源：输入（平台 ID，候选远端地址），未通过平台/地址校验的项返回 None。
-pub fn issue_images(server: &StreamServer, items: &[(String, String)]) -> Vec<Option<String>> {
+fn issue_images(
+    server: &StreamServer,
+    items: &[(String, String)],
+    kind: ImageKind,
+) -> Vec<Option<String>> {
     items
         .iter()
         .enumerate()
@@ -243,7 +254,7 @@ pub fn issue_images(server: &StreamServer, items: &[(String, String)]) -> Vec<Op
             if index >= MAX_BATCH_ITEMS {
                 return None;
             }
-            server.issue_image(platform, url)
+            server.issue_image(platform, url, kind)
         })
         .collect()
 }
@@ -254,10 +265,11 @@ pub fn issue_images(server: &StreamServer, items: &[(String, String)]) -> Vec<Op
 pub async fn proxy_images(
     app: tauri::AppHandle,
     items: Vec<(String, String)>,
+    kind: Option<ImageKind>,
 ) -> Vec<Option<String>> {
     use tauri::Manager as _;
     let state = app.state::<crate::state::AppState>();
-    issue_images(&state.server, &items)
+    issue_images(&state.server, &items, kind.unwrap_or_default())
 }
 
 struct SessionDir {
@@ -836,7 +848,7 @@ mod tests {
                 "https://127.0.0.1/a.png".to_string(),
             ),
         ];
-        let issued = issue_images(&server, &items);
+        let issued = issue_images(&server, &items, ImageKind::Original);
         assert_eq!(issued.len(), items.len());
         assert!(issued[0].is_some());
         assert!(issued[1].is_none() && issued[2].is_none() && issued[4].is_none());
@@ -921,7 +933,7 @@ mod tests {
                 )
             })
             .collect();
-        let result = issue_images(&server, &oversize);
+        let result = issue_images(&server, &oversize, ImageKind::Original);
         assert_eq!(result.len(), MAX_BATCH_ITEMS + 2);
         assert!(result[..MAX_BATCH_ITEMS].iter().all(Option::is_some));
         assert!(result[MAX_BATCH_ITEMS..].iter().all(Option::is_none));
@@ -931,7 +943,11 @@ mod tests {
     async fn image_route_expires_on_revision_change_and_serves_placeholder_on_failure() {
         let (server, transport) = start_image_server().await;
         let first = server
-            .issue_image("bilibili", "https://i0.hdslb.com/a.png")
+            .issue_image(
+                "bilibili",
+                "https://i0.hdslb.com/a.png",
+                ImageKind::Original,
+            )
             .unwrap();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         assert_eq!(
@@ -954,7 +970,11 @@ mod tests {
             .fail
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let resigned = server
-            .issue_image("bilibili", "https://i0.hdslb.com/a.png")
+            .issue_image(
+                "bilibili",
+                "https://i0.hdslb.com/a.png",
+                ImageKind::Original,
+            )
             .unwrap();
         assert_ne!(first, resigned);
         let placeholder = client.get(&resigned).send().await.unwrap();

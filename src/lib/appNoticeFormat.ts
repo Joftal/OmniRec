@@ -155,6 +155,14 @@ export function formatAppNotice(
   if (notice.kind === PROXY_NOTICE_KIND) {
     return formatProxyNotice(notice, translate);
   }
+  if (notice.kind === "image_tunnel_missing") {
+    return {
+      title: translate("notice.imageTunnel.title"),
+      body: translate("notice.imageTunnel.body"),
+      actionLabel: translate("notice.proxyUnavailable.openSettings"),
+      toastType: "warning",
+    };
+  }
 
   const safeHost = sanitizeDisplayText(notice.hostName);
   if (notice.kind === "soop_storage_pending") {
