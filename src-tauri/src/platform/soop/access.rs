@@ -73,7 +73,16 @@ pub(crate) fn is_restriction(code: &'static str) -> bool {
 
 fn changed() {
     if let Some(app) = APP.get() {
-        let _ = app.emit(crate::recorder::EVENT_ROOMS_CHANGED, ());
+        // A shared renewal can update hundreds of room permissions in one burst.
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static PENDING: AtomicBool = AtomicBool::new(false);
+        if !PENDING.swap(true, Ordering::AcqRel) {
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                PENDING.store(false, Ordering::Release);
+                let _ = app.emit(crate::recorder::EVENT_ROOMS_CHANGED, ());
+            });
+        }
     }
 }
 pub(crate) fn clear(id: &str) {
@@ -81,6 +90,35 @@ pub(crate) fn clear(id: &str) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .retain(|(channel, _), _| channel != id);
+    changed();
+}
+
+// Retire all previous media grants immediately. An account recovery does not
+// turn a subscription, password or recording prohibition into permission.
+pub(crate) fn suspend(previous: u64, next: u64) {
+    let mut map = EVIDENCE.lock().unwrap_or_else(|e| e.into_inner());
+    for sample in map.values_mut().filter(|s| s.owner == previous) {
+        sample.owner = next;
+        for value in &mut sample.status {
+            if *value == "available" {
+                *value = "unknown";
+            }
+        }
+    }
+    drop(map);
+    changed();
+}
+
+pub(crate) fn session_restored() {
+    let mut map = EVIDENCE.lock().unwrap_or_else(|e| e.into_inner());
+    for sample in map.values_mut() {
+        for value in &mut sample.status {
+            if *value == "soop_login" {
+                *value = "unknown";
+            }
+        }
+    }
+    drop(map);
     changed();
 }
 
@@ -148,13 +186,21 @@ pub(super) fn observe_at(
     if owner != crate::soop_auth::identity() {
         return Ok(());
     }
-    map.retain(|_, s| {
-        s.owner == owner
-            && s.updated
-                .iter()
-                .flatten()
-                .any(|time| time.elapsed() < EVIDENCE_TTL)
-    });
+    // Reads check TTL independently. Sweep once per minute or identity change,
+    // rather than scanning the whole table for each room in a recovery wave.
+    static LAST_SWEEP: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
+    let mut sweep = LAST_SWEEP.lock().unwrap_or_else(|e| e.into_inner());
+    if sweep.is_none_or(|(last, at)| last != owner || at.elapsed() >= Duration::from_secs(60)) {
+        map.retain(|_, s| {
+            s.owner == owner
+                && s.updated
+                    .iter()
+                    .flatten()
+                    .any(|time| time.elapsed() < EVIDENCE_TTL)
+        });
+        *sweep = Some((owner, Instant::now()));
+    }
+    drop(sweep);
     let sample = map.entry((id.into(), no)).or_insert_with(|| Sample {
         owner,
         updated: [None; 2],
@@ -309,6 +355,32 @@ pub(crate) fn recheck_on_change(room: &omnirec_ipc::RoomRecord, info: &super::Ro
 mod tests {
     use super::*;
     use serde_json::json;
+    #[tokio::test]
+    async fn soop_same_account_recovery_only_removes_login_evidence() {
+        let _guard = crate::soop_auth::MEDIA_TEST_LOCK.lock().await;
+        let owner = crate::soop_auth::identity();
+        let id = "qa_recovery";
+        let extra = json!({"roomId":"92768"});
+        for code in [-612, -614, -615, -605, -616, -610] {
+            let denied = upstream(code, "");
+            let expected = denied.code();
+            observe(id, &extra, owner, true, &Err(denied));
+            observe(id, &extra, owner, false, &Err(upstream(-606, "")));
+            session_restored();
+            let map = EVIDENCE.lock().unwrap();
+            assert_eq!(
+                map[&(id.into(), "92768".into())].current(),
+                ["unknown", expected]
+            );
+        }
+        observe(id, &extra, owner, true, &Err(upstream(-606, "")));
+        session_restored();
+        assert_eq!(
+            EVIDENCE.lock().unwrap()[&(id.into(), "92768".into())].current(),
+            ["unknown", "unknown"]
+        );
+        clear(id);
+    }
     #[tokio::test]
     async fn soop_late_media_results_cannot_undo_a_newer_decision() {
         let _guard = crate::soop_auth::MEDIA_TEST_LOCK.lock().await;

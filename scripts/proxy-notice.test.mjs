@@ -1091,3 +1091,18 @@ test("Rust notice module keeps clock-testable fixed windows and required hooks",
   assert.match(source, /fn claim_during_preference_outage_resignals_same_incident_after_recovery/);
   assert.match(source, /fn concurrent_claim_returns_summary_exactly_once_and_recomputes_waiting/);
 });
+
+test("SOOP aggregates expired rooms and distinguishes stopped recordings", async () => {
+  const prefs = { notifyAuth: true, notifyError: false, notifyEnabled: true };
+  assert.equal(isAppNoticeAllowed("soop_interrupted", prefs), false);
+  for (const lang of ["zh-CN", "en-US"]) {
+    const t = await translator(lang);
+    const notice = { hostName: "SOOP", detail: "soop", waitingCount: 500 };
+    const expired = formatAppNotice({ ...notice, kind: "credential_expired" }, t);
+    assert.equal(expired.body, t("soop.expiredRooms", { n: 500 }));
+    assert.match(expired.body, /500/);
+    const interrupted = formatAppNotice({ ...notice, kind: "soop_interrupted" }, t);
+    assert.equal(interrupted.body, t("soop.interrupted", { n: 500 }));
+    assert.equal(interrupted.toastType, "error");
+  }
+});

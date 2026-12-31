@@ -859,7 +859,19 @@ impl StreamBroker {
         let mut media_refetched = false;
         let mut last_error: Option<PlatformError> = None;
 
+        let soop_operation =
+            (room.platform == "soop").then(|| crate::account::current_login_operation("soop"));
+        let mut soop_replay = false;
         for _ in 0..MAX_RESOLVE_ATTEMPTS {
+            if let Some(op) = soop_operation {
+                crate::soop_auth::wait_for_session(Some(&room.room_key)).await;
+                if op != crate::account::current_login_operation("soop") {
+                    return Err(crate::platform::soop::upstream(
+                        -606,
+                        "SOOP 登录操作已取消或账号已变化",
+                    ));
+                }
+            }
             let manager = crate::proxy::manager();
             let route = match forced_route.take() {
                 Some(route) if manager.current(&route) => route,
@@ -933,7 +945,13 @@ impl StreamBroker {
             let adapter = adapter_for(&room.platform)?;
             let started = Instant::now();
             let (result, next_route) = crate::platform::http::pinned(route.clone(), async {
-                adapter.stream_plan(room, qn).await
+                if soop_replay {
+                    // Keep the recovery path boxed like PlatformAdapter::stream_plan.
+                    // Inlining the full HTTP future here also enlarges non-SOOP recorders.
+                    Box::pin(crate::platform::soop::replay_plan(&room.room_key, qn)).await
+                } else {
+                    adapter.stream_plan(room, qn).await
+                }
             })
             .await;
             let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -1119,14 +1137,17 @@ impl StreamBroker {
                     }
                 }
                 Err(err) => {
-                    tracing::warn!(
-                        platform = room.platform,
-                        room = %room.room_key,
-                        qn,
-                        elapsed_ms,
-                        error = %err,
-                        "取流请求失败"
-                    );
+                    if soop_operation.is_some() && err.code() == "soop_login" {
+                        if crate::soop_auth::account_blocked() && !crate::soop_auth::verifying() {
+                            return Err(err);
+                        }
+                        if !cred_current {
+                            if soop_replay {
+                                return Err(err);
+                            }
+                            soop_replay = true;
+                        }
+                    }
                     if !epoched || !cred_current {
                         tracing::debug!(
                             platform = room.platform,
@@ -1137,6 +1158,14 @@ impl StreamBroker {
                         drop(guard);
                         continue;
                     }
+                    tracing::warn!(
+                        platform = room.platform,
+                        room = %room.room_key,
+                        qn,
+                        elapsed_ms,
+                        error = %err,
+                        "取流请求失败"
+                    );
                     let retry_route = next_route.clone();
                     let actual_route = next_route.unwrap_or_else(|| route.clone());
                     if !manager.current(&actual_route) {
@@ -2452,6 +2481,18 @@ mod tests {
             stable_id: None,
             extra,
         }
+    }
+
+    #[test]
+    fn soop_replay_does_not_inline_http_state_into_the_recording_stack() {
+        // This future is nested in the desktop command, recording and retry
+        // futures. Embedding the SOOP HTTP chain here overflowed a Tokio worker
+        // on manual start during a pending account check.
+        let broker = StreamBroker::new();
+        let room = room("soop", "testroom");
+        let request = broker.media_plan(&room, 360, true);
+        let bytes = std::mem::size_of_val(&request);
+        assert!(bytes < 16 * 1024, "media_plan future grew to {bytes} bytes");
     }
 
     #[test]

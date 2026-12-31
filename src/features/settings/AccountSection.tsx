@@ -1080,6 +1080,7 @@ export default function AccountSection({
               const expired = item.status === "expired";
               const isChecking = Boolean(checkingPlatforms[spec.id]);
               const isLoggingOut = loggingOut.has(spec.id);
+              const checkingSoop = spec.id === "soop" && item.refreshStatus.outcome === "checking";
               const statusWarn = isRefreshWarning(item.refreshStatus);
               const hasRefreshWarn = statusWarn && Boolean(item.refreshStatus.message);
 
@@ -1129,7 +1130,7 @@ export default function AccountSection({
                       </span>
                     </div>
                     <StatusBadge tone={expired ? "warn" : "ok"} size="sm">
-                      {expired ? t("account.expired") : t("account.connected")}
+                      {checkingSoop ? t("soop.checking") : expired ? t("account.expired") : t("account.connected")}
                     </StatusBadge>
                   </div>
 
@@ -1141,7 +1142,7 @@ export default function AccountSection({
                       )}
                       title={checkSummary ? `${checkSummary}\n${autoRefreshDesc}` : autoRefreshDesc}
                     >
-                      {checkSummary ?? autoRefreshDesc}
+                      {checkingSoop ? t("soop.checking") : checkSummary ?? autoRefreshDesc}
                     </p>
 
                     {hasRefreshWarn ? (() => {

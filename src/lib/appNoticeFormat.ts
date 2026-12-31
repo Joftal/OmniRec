@@ -165,6 +165,13 @@ export function formatAppNotice(
   }
 
   const safeHost = sanitizeDisplayText(notice.hostName);
+  if (notice.kind === "soop_interrupted") {
+    return {
+      title: translate("soop.interruptedTitle"),
+      body: translate("soop.interrupted", { n: String(notice.waitingCount ?? 1) }),
+      toastType: "error",
+    };
+  }
   if (notice.kind === "soop_storage_pending") {
     return { title: "SOOP", body: translate("soop.storagePending"), toastType: "warning" };
   }
@@ -231,7 +238,7 @@ export function formatAppNotice(
   const expiredPlatform = notice.kind === "credential_expired" ? rawDetail.toLowerCase() : "";
   const bodyKey =
     notice.kind === "credential_expired" && KNOWN_PLATFORMS.has(expiredPlatform)
-      ? expiredPlatform === "soop" ? "soop.expired" : QR_PLATFORMS.has(expiredPlatform)
+      ? expiredPlatform === "soop" ? (notice.waitingCount ? "soop.expiredRooms" : "soop.expired") : QR_PLATFORMS.has(expiredPlatform)
         ? "notice.credentialExpired.bodyQr"
         : "notice.credentialExpired.bodyCookie"
       : useNoDetailBody
@@ -240,6 +247,7 @@ export function formatAppNotice(
   const body = translate(bodyKey, {
     host: safeHost,
     platform: detail,
+    ...(notice.waitingCount ? { n: String(notice.waitingCount) } : {}),
     detail,
   });
   const toastType: NoticeToastType =

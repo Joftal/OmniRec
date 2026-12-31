@@ -209,6 +209,7 @@ impl PlatformError {
             PlatformError::Upstream { code: -615, .. } => "soop_age",
             PlatformError::Upstream { code: -616, .. } => "soop_region",
             PlatformError::Upstream { code: -618, .. } => "soop_service",
+            PlatformError::Upstream { code: -619, .. } => "soop_follow_denied",
             PlatformError::Upstream { .. } => "platform_upstream",
             PlatformError::Network(_) => "network",
             PlatformError::Parse(_) => "parse",

@@ -1,6 +1,8 @@
-//! SOOP sign-in. Credentials are submitted once, with no redirect or transport retry.
+//! SOOP sign-in. Never replay a password submission with an unknown outcome.
 //! Only persistent cookies and opaque Keychain / Credential Manager references enter the sealed column.
 mod journal;
+mod recovery;
+pub(crate) use recovery::{recover, wait_for_session};
 mod vault;
 
 use crate::{
@@ -79,7 +81,7 @@ fn remember_failed() -> AppError {
 fn stale() -> AppError {
     AppError::User("SOOP 登录操作已取消或账号已变化".into())
 }
-fn required() -> AppError {
+pub(crate) fn required() -> AppError {
     AppError::Platform {
         code: "soop_login",
         message: "请登录 SOOP 账号后重试".into(),
@@ -131,7 +133,13 @@ fn expired_refresh_status(err: &AppError) -> RefreshStatus {
         ..Default::default()
     }
 }
+// Account maintenance starts before the webview is built. Give its notice
+// listener the same startup window as the other account checks, without
+// delaying verification or blocking the first recording.
+static NOTICE_READY: OnceLock<std::time::Instant> = OnceLock::new();
+
 pub fn init(app: &AppHandle, db: &Arc<Db>, path: &std::path::Path) {
+    let _ = NOTICE_READY.set(std::time::Instant::now() + Duration::from_secs(5));
     vault::init(path);
     if !journal::recover(db) {
         let app = app.clone();
@@ -173,6 +181,16 @@ fn header(j: &CookieStore, url: &str) -> Option<String> {
         .join("; ");
     (!s.is_empty()).then_some(s)
 }
+fn same_request_cookies(a: &CookieStore, b: &CookieStore) -> bool {
+    [
+        VERIFY,
+        soop::LIVE,
+        crate::platform::soop_follow::LIST,
+        crate::platform::soop_follow::GROUPS,
+    ]
+    .iter()
+    .all(|url| header(a, url) == header(b, url))
+}
 pub fn cookie(url: &str) -> Option<String> {
     if !credential::is_ok(ID) {
         return None;
@@ -197,9 +215,14 @@ async fn verify(j: &mut CookieStore) -> Result<Option<(String, String)>> {
         .header("Origin", ORIGIN)
         .header("Referer", format!("{ORIGIN}/"));
     let r = http::execute(ID, Purpose::Account, req, true, 0).await?;
-    absorb(j, &r);
+    let mut candidate = j.clone();
+    absorb(&mut candidate, &r);
     let v = soop::read(r).await?;
-    verified_identity(&v)
+    let identity = verified_identity(&v)?;
+    if identity.is_some() {
+        *j = candidate;
+    }
+    Ok(identity)
 }
 fn verified_identity(v: &serde_json::Value) -> Result<Option<(String, String)>> {
     let id = v["CHANNEL"]["LOGIN_ID"]
@@ -266,7 +289,86 @@ fn login_failure(body: &serde_json::Value) -> AppError {
         message: message.into(),
     }
 }
-async fn authenticate(user: &str, password: &str) -> Result<Active> {
+#[derive(Clone, Copy)]
+enum AccountRequest {
+    Verify,
+    SubmitLogin,
+}
+
+impl AccountRequest {
+    fn retry_delay(self, code: &str, attempt: usize) -> Option<Duration> {
+        let retryable = match self {
+            Self::Verify => matches!(code, "network" | "proxy_unavailable" | "platform_upstream"),
+            // A password POST is retryable only when the transport proved the
+            // request was never sent. A received 503 is ambiguous and must not
+            // submit the credentials a second time.
+            Self::SubmitLogin => code == "soop_submit_unsent",
+        };
+        if !retryable {
+            return None;
+        }
+        [2, 6].get(attempt).copied().map(Duration::from_secs)
+    }
+
+    async fn run<T, F: std::future::Future<Output = Result<T>>>(
+        self,
+        key: (u64, u64),
+        mut send: impl FnMut() -> F,
+    ) -> Result<T> {
+        let mut attempt = 0;
+        loop {
+            if key != recovery::key() {
+                return Err(stale());
+            }
+            let err = match send().await {
+                Ok(value) => return Ok(value),
+                Err(err) => err,
+            };
+            let Some(delay) = self.retry_delay(err.code(), attempt) else {
+                return Err(err);
+            };
+            attempt += 1;
+            tokio::time::sleep(delay).await;
+        }
+    }
+}
+
+fn submit_unsent() -> AppError {
+    AppError::Platform {
+        code: "soop_submit_unsent",
+        message: "SOOP 登录请求未发出，请稍后重试".into(),
+    }
+}
+
+fn normalize_submit_error(err: AppError) -> AppError {
+    if err.code() == "soop_submit_unsent" {
+        AppError::Platform {
+            code: "soop_unavailable",
+            message: "SOOP 登录服务暂时不可用，请稍后重试".into(),
+        }
+    } else {
+        err
+    }
+}
+
+async fn verify_with_retry(
+    j: &mut CookieStore,
+    key: (u64, u64),
+) -> Result<Option<(String, String)>> {
+    let (jar, identity) = AccountRequest::Verify
+        .run(key, || {
+            let mut candidate = j.clone();
+            async move {
+                let identity = verify(&mut candidate).await?;
+                Ok((candidate, identity))
+            }
+        })
+        .await?;
+    *j = jar;
+    Ok(identity)
+}
+
+async fn submit_login(user: &str, password: &str) -> Result<CookieStore> {
     if !soop::valid_id(user) || password.is_empty() {
         return Err(required());
     }
@@ -286,20 +388,66 @@ async fn authenticate(user: &str, password: &str) -> Result<Active> {
         .header("Referer", format!("{ORIGIN}/"))
         .form(&fields);
     let mut j = CookieStore::default();
-    let response = http::execute(ID, Purpose::Account, req, false, 0).await?;
+    let unavailable = || AppError::Platform {
+        code: "soop_unavailable",
+        message: "SOOP 登录服务暂时不可用，请稍后重试".into(),
+    };
+    let response = http::submit_once(ID, Purpose::Account, req)
+        .await
+        .map_err(|(e, unsent)| {
+            if unsent {
+                submit_unsent()
+            } else {
+                AppError::from(e)
+            }
+        })?;
+    if response.status().as_u16() == 503 {
+        return Err(unavailable());
+    }
     absorb(&mut j, &response);
     let body = soop::read(response).await?;
     if soop::text(&body["RESULT"]) != "1" {
         return Err(login_failure(&body));
     }
-    let (uid, nick) = match verify(&mut j).await? {
+    Ok(j)
+}
+
+async fn authenticate_auto(user: &str, password: &str, key: (u64, u64)) -> Result<Active> {
+    let mut jar = AccountRequest::SubmitLogin
+        .run(key, || submit_login(user, password))
+        .await
+        .map_err(normalize_submit_error)?;
+    // A successful submission is never repeated because the read-only verification failed.
+    let verified = verify_with_retry(&mut jar, key).await?;
+    confirmed_login(user, jar, verified)
+}
+
+async fn authenticate(user: &str, password: &str) -> Result<Active> {
+    let mut jar = submit_login(user, password)
+        .await
+        .map_err(normalize_submit_error)?;
+    let verified = verify(&mut jar).await?;
+    confirmed_login(user, jar, verified)
+}
+
+fn confirmed_login(
+    user: &str,
+    j: CookieStore,
+    verified: Option<(String, String)>,
+) -> Result<Active> {
+    let (uid, nick) = match verified {
         Some((id, nick)) if id.eq_ignore_ascii_case(user) => (id, nick),
         Some(_) => return Err(identity_conflict()),
         None => return Err(required()),
     };
     Ok(Active { uid, nick, jar: j })
 }
-fn persist(db: &Db, active: Active, reference: Option<String>) -> Result<CredentialInfo> {
+fn persist(
+    db: &Db,
+    active: Active,
+    reference: Option<String>,
+    automatic: bool,
+) -> Result<CredentialInfo> {
     let mut cookies = Vec::new();
     jar::save(&active.jar, &mut cookies).map_err(|_| storage())?;
     let cookie = Saved { cookies, reference }.encode()?;
@@ -318,16 +466,25 @@ fn persist(db: &Db, active: Active, reference: Option<String>) -> Result<Credent
         cookie,
     };
     db.save_login(&row, None)?;
-    if !credential::is_ok(ID) || credential::get(ID).as_deref() != Some(&row.cookie) {
-        credential::set(ID, &row.cookie);
-    }
     {
         let mut current = SESSION.write().unwrap_or_else(|e| e.into_inner());
         if current.as_ref().map(|s| &s.uid) != Some(&active.uid) {
             advance_identity();
+        }
+        if !automatic {
             crate::platform::soop_follow::invalidate();
         }
+        // Install the jar before publishing its new generation to the broker.
+        // Session-only cookies are intentionally absent from the persistent jar.
+        let publish = !credential::is_ok(ID)
+            || credential::get(ID).as_deref() != Some(&row.cookie)
+            || current
+                .as_ref()
+                .is_none_or(|old| !same_request_cookies(&old.jar, &active.jar));
         *current = Some(active);
+        if publish {
+            credential::set(ID, &row.cookie);
+        }
     }
     account::save_refresh_status(
         db,
@@ -432,7 +589,7 @@ pub async fn soop_login(
             .transpose()?
             .and_then(|s| s.reference);
         journal::track(&state.db, previous.as_deref())?;
-        let info = persist(&state.db, active, reference.clone())?;
+        let info = persist(&state.db, active, reference.clone(), false)?;
         active_rooms()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -479,60 +636,26 @@ pub async fn soop_forget(app: AppHandle, state: State<'_, AppState>) -> Result<(
     notify(&app);
     Ok(())
 }
-// Share the result, including failure, only among overlapping checks of the
-// same account operation and route. A new manual check after completion is fresh.
-type CheckKey = (u64, u64);
-type SharedCheck = Arc<tokio::sync::OnceCell<Result<()>>>;
-struct Checks(Mutex<Option<(CheckKey, SharedCheck)>>);
-impl Checks {
-    const fn new() -> Self {
-        Self(Mutex::new(None))
-    }
-    async fn run(
-        &self,
-        key: CheckKey,
-        check: impl std::future::Future<Output = Result<()>>,
-    ) -> Result<()> {
-        let cell = {
-            let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.as_ref().is_none_or(|(k, _)| *k != key) {
-                *guard = Some((key, Arc::new(tokio::sync::OnceCell::new())));
-            }
-            guard.as_ref().unwrap().1.clone()
-        };
-        let result = cell.get_or_init(|| check).await;
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if guard
-            .as_ref()
-            .is_some_and(|(_, shared)| Arc::ptr_eq(shared, &cell))
-        {
-            *guard = None;
-        }
-        result.as_ref().map(|_| ()).map_err(|e| AppError::Platform {
-            code: e.code(),
-            message: e.localized_message(),
-        })
-    }
-}
-static CHECKS: Checks = Checks::new();
 static APP: OnceLock<AppHandle> = OnceLock::new();
-fn check_key() -> CheckKey {
-    (
-        account::current_login_operation(ID),
-        proxy::manager().revision(ID, Purpose::Account),
-    )
+pub(crate) fn account_blocked() -> bool {
+    credential::has(ID) && !credential::is_ok(ID)
 }
-async fn check(db: &Db, app: &AppHandle, key: CheckKey) -> Result<()> {
-    CHECKS.run(key, check_once(db, app, key)).await
+pub(crate) fn verifying() -> bool {
+    identity_pending() && recovery::checking()
 }
-async fn check_once(db: &Db, app: &AppHandle, key: CheckKey) -> Result<()> {
+
+async fn check_once(db: &Db, app: &AppHandle, flight: &recovery::Flight) -> Result<()> {
     let _busy = BUSY.lock().await;
-    if key != check_key() {
+    let key = flight.key;
+    if key != recovery::key() {
         return Err(stale());
     }
     let seq = key.0;
     let was_active = credential::is_ok(ID);
-    let result = check_session(db, app, seq).await;
+    if was_active && identity_pending() {
+        account::emit_account_refresh(app);
+    }
+    let result = check_session(db, app, key).await;
     if let Err(err) = &result {
         let _guard = account::credential_write_guard();
         // Keep the last good identity on transport errors, and never write
@@ -541,18 +664,31 @@ async fn check_once(db: &Db, app: &AppHandle, key: CheckKey) -> Result<()> {
             return result;
         }
         if was_active && !credential::is_ok(ID) {
+            clear_active();
             account::save_refresh_status(db, ID, &expired_refresh_status(err));
-            account::emit_account_refresh(app);
             // One notice per transition, after any permitted recovery attempt.
-            let _ = app.emit(
-                crate::recorder::EVENT_APP_NOTICE,
-                omnirec_ipc::AppNotice {
-                    kind: "credential_expired".into(),
-                    detail: Some(ID.into()),
-                    host_name: "SOOP".into(),
-                    ..Default::default()
-                },
-            );
+            let notice = omnirec_ipc::AppNotice {
+                kind: "credential_expired".into(),
+                waiting_count: Some(flight.affected()),
+                detail: Some(ID.into()),
+                host_name: "SOOP".into(),
+                ..Default::default()
+            };
+            if let Some(delay) = NOTICE_READY
+                .get()
+                .and_then(|at| at.checked_duration_since(std::time::Instant::now()))
+            {
+                let app = app.clone();
+                let generation = credential::generation(ID);
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    if credential::generation(ID) == generation && account_blocked() {
+                        let _ = app.emit(crate::recorder::EVENT_APP_NOTICE, notice);
+                    }
+                });
+            } else {
+                let _ = app.emit(crate::recorder::EVENT_APP_NOTICE, notice);
+            }
         } else if credential::is_ok(ID) {
             account::save_refresh_status(
                 db,
@@ -570,13 +706,13 @@ async fn check_once(db: &Db, app: &AppHandle, key: CheckKey) -> Result<()> {
                     ..Default::default()
                 },
             );
-            account::emit_account_refresh(app);
         }
     }
     result
 }
 
-async fn check_session(db: &Db, app: &AppHandle, seq: u64) -> Result<()> {
+async fn check_session(db: &Db, app: &AppHandle, key: (u64, u64)) -> Result<()> {
+    let seq = key.0;
     let row = row(db)?;
     if row.status == "expired" {
         return Err(required());
@@ -592,7 +728,8 @@ async fn check_session(db: &Db, app: &AppHandle, seq: u64) -> Result<()> {
         Some(j) => j,
         None => jar::load(saved.cookies.as_slice()).map_err(|_| storage())?,
     };
-    let identity = http::scoped(route.clone(), verify(&mut j)).await?;
+    let identity = http::scoped(route.clone(), verify_with_retry(&mut j, key)).await?;
+    let previous = credential::generation(ID);
     let current = || {
         credential::get(ID).as_deref() == Some(row.cookie.as_str())
             && proxy::manager().current(&route)
@@ -605,7 +742,8 @@ async fn check_session(db: &Db, app: &AppHandle, seq: u64) -> Result<()> {
             jar: j,
         }
     } else {
-        // Only a definite, account-level expiry may cause one password attempt.
+        // Persist the lock before submission. Suspend cookie and room-secret use
+        // immediately, but retain same-account, same-broadcast grants until completion.
         {
             let _guard = account::credential_write_guard();
             if !current() {
@@ -621,7 +759,11 @@ async fn check_session(db: &Db, app: &AppHandle, seq: u64) -> Result<()> {
                 return Err(stale());
             }
             credential::set_status(ID, "expired");
-            clear_active();
+            let prior = self::identity();
+            advance_identity();
+            soop::access::suspend(prior, self::identity());
+            // The preview cannot be imported while the credential is suspended.
+            // Only a confirmed renewal of the same UID may reuse its selections.
         }
         notify(app);
         let data = if identity.is_none() {
@@ -637,56 +779,35 @@ async fn check_session(db: &Db, app: &AppHandle, seq: u64) -> Result<()> {
         if !current() {
             return Err(stale());
         }
-        http::scoped(route.clone(), authenticate(&user, &password)).await?
+        http::scoped(route.clone(), authenticate_auto(&user, &password, key)).await?
     };
     {
         let _guard = account::credential_write_guard();
         if !current() || active.uid != row.uid {
             return Err(stale());
         }
-        persist(db, active, saved.reference)?;
+        let starting = SESSION.read().unwrap_or_else(|e| e.into_inner()).is_none();
+        persist(db, active, saved.reference, true)?;
+        if !starting && previous != credential::generation(ID) {
+            crate::platform::soop_follow::renew_preview(previous, credential::generation(ID));
+        }
+        if starting || previous != credential::generation(ID) {
+            soop::access::session_restored();
+        }
     }
-    notify(app);
+    if previous != credential::generation(ID) {
+        account::clear_platform_stream_cache(app, ID);
+    }
     Ok(())
 }
 #[tauri::command]
 pub async fn soop_verify(app: AppHandle, state: State<'_, AppState>) -> Result<()> {
-    check(&state.db, &app, check_key()).await
+    recovery::check(&state.db, &app).await
 }
-pub(crate) fn request_verification() {
-    use std::time::Instant;
-    static LAST: Mutex<Option<(CheckKey, Instant)>> = Mutex::new(None);
-    let (Some(app), Some(db)) = (APP.get(), DB.get().and_then(|d| d.upgrade())) else {
-        return;
-    };
-    let key = check_key();
-    if !credential::is_ok(ID) {
-        return;
-    }
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if last.is_some_and(|(k, at)| k == key && at.elapsed() < Duration::from_secs(60)) {
-        return;
-    }
-    *last = Some((key, Instant::now()));
-    // Do not queue another pass behind an active manual or scheduled check.
-    if CHECKS
-        .0
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|(k, c)| *k == key && Arc::strong_count(c) > 1)
-    {
-        return;
-    }
-    tauri::async_runtime::spawn(async move {
-        let _ = check(&db, app, key).await;
-    });
-}
-
 pub async fn maintenance(db: Arc<Db>, app: AppHandle) {
     loop {
         if credential::is_ok(ID) {
-            let _ = check(&db, &app, check_key()).await;
+            let _ = recovery::check(&db, &app).await;
         }
         tokio::time::sleep(Duration::from_secs(1800)).await;
     }
@@ -815,7 +936,8 @@ fn saved_room(db: &Db, k: &str) -> Result<Option<String>> {
     Ok(db.get_setting(k)?.filter(|s| !s.is_empty()))
 }
 fn identity_pending() -> bool {
-    credential::get(ID).is_some() && SESSION.read().map(|s| s.is_none()).unwrap_or(true)
+    credential::has(ID)
+        && (!credential::is_ok(ID) || SESSION.read().map(|s| s.is_none()).unwrap_or(true))
 }
 
 fn room_password_status_in(
@@ -1060,12 +1182,17 @@ pub async fn soop_room_password(
         .ok_or_else(stale)?;
     let id = &room.room_key;
     let watching = action == Some(GrantAction::Watch);
+    let operation = account::current_login_operation(ID);
+    wait_for_session(Some(id)).await;
+    if operation != account::current_login_operation(ID) {
+        return Err(stale());
+    }
     if identity_pending() {
         return Err(required());
     }
     let epoch = crate::monitor::room_epoch(&room_id);
-    let generation = credential::generation(ID);
-    let owner = identity();
+    let mut generation = credential::generation(ID);
+    let mut owner = identity();
     let key = binding(id);
     let previous = saved_room(&state.db, &key)?;
     let resume_key = if resume.unwrap_or(false) {
@@ -1090,7 +1217,20 @@ pub async fn soop_room_password(
         if owner != identity() || generation != credential::generation(ID) || key != binding(id) {
             return Err(stale());
         }
-        let plan = http::scoped(route.clone(), soop::plan(id, 0, Some(&value))).await;
+        let mut plan = http::scoped(route.clone(), soop::plan(id, 0, Some(&value))).await;
+        if matches!(plan, Err(PlatformError::Upstream { code: -606, .. }))
+            && operation == account::current_login_operation(ID)
+            && generation != credential::generation(ID)
+            && credential::is_ok(ID)
+        {
+            generation = credential::generation(ID);
+            owner = identity();
+            plan = http::scoped(
+                route.clone(),
+                soop::plan_after_recovery(id, 0, Some(&value)),
+            )
+            .await;
+        }
         if let (Some(reference), Err(PlatformError::Upstream { code: -607, .. })) =
             (resume_key, &plan)
         {
@@ -1226,33 +1366,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn soop_concurrent_checks_share_one_failure_and_recover_for_next_operation() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let checks = Checks::new();
-        let identities = AtomicUsize::new(0);
-        let relogins = AtomicUsize::new(0);
-        let work = || async {
-            identities.fetch_add(1, Ordering::Relaxed);
-            tokio::task::yield_now().await;
-            relogins.fetch_add(1, Ordering::Relaxed);
-            Err(required())
-        };
-        let results =
-            futures_util::future::join_all((0..32).map(|_| checks.run((1, 1), work()))).await;
-        assert!(results
-            .iter()
-            .all(|r| r.as_ref().unwrap_err().code() == "soop_login"));
-        assert_eq!(identities.load(Ordering::Relaxed), 1);
-        assert_eq!(relogins.load(Ordering::Relaxed), 1);
-        let (old, new, route) = tokio::join!(
-            checks.run((1, 1), work()),
-            checks.run((2, 1), async { Ok(()) }),
-            checks.run((2, 2), work())
-        );
-        assert!(old.is_err() && new.is_ok() && route.is_err());
-        assert_eq!(identities.load(Ordering::Relaxed), 3);
-    }
     #[test]
     fn soop_view_wait_is_scoped_and_abandoned_requests_expire() {
         let mut pending = PendingView {
@@ -1278,6 +1391,33 @@ mod tests {
         pending.granted_at -= Duration::from_secs(91);
         assert!(!pending.current("channel", 7));
     }
+    #[test]
+    fn soop_retry_budget_never_replays_an_ambiguous_password_submission() {
+        use AccountRequest::*;
+        for code in ["network", "proxy_unavailable", "platform_upstream"] {
+            assert!(Verify.retry_delay(code, 0).is_some());
+            assert_eq!(SubmitLogin.retry_delay(code, 0), None);
+        }
+        for code in [
+            "soop_credentials",
+            "soop_challenge",
+            "soop_verification",
+            "soop_identity_conflict",
+            "platform_throttled",
+            "parse",
+            "proxy_stale",
+        ] {
+            assert_eq!(Verify.retry_delay(code, 0), None);
+            assert_eq!(SubmitLogin.retry_delay(code, 0), None);
+        }
+        for (request, code) in [(SubmitLogin, "soop_submit_unsent"), (Verify, "network")] {
+            assert_eq!(request.retry_delay(code, 0), Some(Duration::from_secs(2)));
+            assert_eq!(request.retry_delay(code, 1), Some(Duration::from_secs(6)));
+            assert_eq!(request.retry_delay(code, 2), None);
+        }
+        assert_eq!(SubmitLogin.retry_delay("soop_unavailable", 0), None);
+    }
+
     #[test]
     fn soop_challenge_only_when_requested() {
         use serde_json::json;
@@ -1403,6 +1543,8 @@ mod tests {
         jar::save(&cookies, &mut buf).unwrap();
         let restored = jar::load(buf.as_slice()).unwrap();
         assert_eq!(header(&restored, VERIFY).unwrap(), "sample2=persistent");
+        assert!(same_request_cookies(&cookies, &cookies.clone()));
+        assert!(!same_request_cookies(&cookies, &restored));
         assert!(!remembered(
             &Saved {
                 cookies: buf,

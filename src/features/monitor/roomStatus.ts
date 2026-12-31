@@ -48,6 +48,9 @@ export function activeRecordingStatus(
   t: TFunction,
   recording: Pick<RecordingInfo, "phase" | "deadlineMs" | "waitingReason">,
 ): RoomStatus {
+  if (recording.phase === "reconnecting" && recording.waitingReason === "soop_login") {
+    return { label: t("soop.waiting"), tone: "warning" };
+  }
   const wait = recordingWaitKind(recording);
   if (wait) {
     return {

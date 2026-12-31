@@ -249,6 +249,13 @@ impl MediaInput {
         }
     }
 
+    pub(crate) fn soop_broadcast(&self) -> Option<&str> {
+        match &self.inner {
+            InputInner::Controlled(session) => session.core.policy.soop_broadcast.as_deref(),
+            InputInner::OrdinaryDirect { .. } => None,
+        }
+    }
+
     pub(crate) fn is_soop_hls(&self) -> bool {
         self.is_playlist
             && matches!(&self.inner, InputInner::Controlled(s) if s.core.media_route.platform == "soop")

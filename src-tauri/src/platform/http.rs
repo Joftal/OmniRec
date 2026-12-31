@@ -679,6 +679,7 @@ async fn execute_request(
     purpose: Purpose,
     request: reqwest::Request,
     options: ExecOptions,
+    unsent_request: &mut bool,
 ) -> Result<reqwest::Response, PlatformError> {
     let manager = crate::proxy::manager();
     let initial_url = request.url().clone();
@@ -768,6 +769,7 @@ async fn execute_request(
                         classify_failure(&manager, &route, &current_target, &err, deadline).await;
                     let stage = error_stage(&err);
                     let unsent = provably_unsent(&err);
+                    *unsent_request = unsent && redirects_used == 0 && !failover_used;
                     let detail = format!(
                         "{} → {}：{}",
                         redact_url(current_url.as_str()),
@@ -966,8 +968,35 @@ pub async fn execute(
             redirects,
             auto_cookie: false,
         },
+        &mut false,
     )
     .await
+}
+
+/// Report a proven connection failure separately from an ambiguous POST timeout.
+/// No redirects, automatic cookie injection or replay of submitted requests.
+pub(crate) async fn submit_once(
+    platform: &str,
+    purpose: Purpose,
+    request: reqwest::RequestBuilder,
+) -> Result<reqwest::Response, (PlatformError, bool)> {
+    let request = request
+        .build()
+        .map_err(|err| (PlatformError::Network(err.without_url().to_string()), false))?;
+    let mut unsent = false;
+    execute_request(
+        platform,
+        purpose,
+        request,
+        ExecOptions {
+            replay: false,
+            redirects: 0,
+            auto_cookie: false,
+        },
+        &mut unsent,
+    )
+    .await
+    .map_err(|e| (e, unsent))
 }
 
 /// 发请求时保留 HTTP 412 为普通 `Network` 错误（携带 `HTTP 412` 文案），
@@ -1000,6 +1029,7 @@ async fn send_inner(
             redirects: options.redirects,
             auto_cookie,
         },
+        &mut false,
     )
     .await?;
 

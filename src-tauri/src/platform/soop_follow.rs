@@ -20,8 +20,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const LIST: &str = "https://myapi.sooplive.com/api/favorite";
-const GROUPS: &str = "https://myapi.sooplive.com/api/favorite/group/list";
+pub(crate) const LIST: &str = "https://myapi.sooplive.com/api/favorite";
+pub(crate) const GROUPS: &str = "https://myapi.sooplive.com/api/favorite/group/list";
 struct Preview {
     generation: u64,
     at: Instant,
@@ -47,18 +47,36 @@ pub fn invalidate() {
     PREVIEW.lock().unwrap_or_else(|e| e.into_inner()).take();
 }
 
+/// A completed snapshot belongs to the same verified account. Cursors belong
+/// to a particular session and must never be sent after renewal.
+pub(crate) fn renew_preview(previous: u64, generation: u64) {
+    let mut guard = PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(preview) = guard.as_mut().filter(|p| p.generation == previous) {
+        preview.generation = generation;
+        preview.resume = None;
+    }
+}
+
 async fn request(url: &str) -> Result<Value, Error> {
     if crate::soop_auth::cookie(url).is_none() {
-        crate::soop_auth::request_verification();
         return Err(soop::upstream(-606, "请先登录 SOOP"));
     }
     let req = soop::request(http::client().get(url), url, "https://www.sooplive.com");
     let r = http::execute(ID, Purpose::Follow, req, true, 0).await?;
     if matches!(r.status().as_u16(), 401 | 403) {
-        crate::soop_auth::request_verification();
         return Err(soop::upstream(-606, "请复验 SOOP 登录状态"));
     }
-    soop::read(r).await
+    let body = soop::read(r).await?;
+    if !body["data"].is_array()
+        && ["result", "error_code", "ERROR_CODE"].iter().any(|field| {
+            body[*field]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("login_required"))
+        })
+    {
+        return Err(soop::upstream(-606, "请复验 SOOP 登录状态"));
+    }
+    Ok(body)
 }
 
 fn decode(v: &Value, groups: Option<&Value>) -> Result<SoopFollowingPage, Error> {
@@ -353,6 +371,56 @@ async fn fetch(
     batch: Option<&str>,
     round: Option<&crate::monitor::soop_budget::Round>,
 ) -> Result<Fetched, Error> {
+    let seq = crate::account::current_login_operation(ID);
+    crate::soop_auth::wait_for_session(None).await;
+    let current = || {
+        seq == crate::account::current_login_operation(ID)
+            && preview.is_none_or(|token| token == REQUEST.load(Ordering::Acquire))
+    };
+    if !current() {
+        return Err(soop::malformed());
+    }
+    let generation = credential::generation(ID);
+    let mut result = fetch_once(preview, batch, round, true).await;
+    if !current() {
+        // Preserve a real platform rate-limit response for the monitor. A
+        // concurrent account renewal must not turn it into a cancelled-page
+        // parse error and lose Retry-After handling.
+        if generation != credential::generation(ID)
+            && matches!(&result, Err(err) if err.is_rate_limited())
+        {
+            return result.map_err(|err| follow_error(err, credential::is_ok(ID)));
+        }
+        return Err(soop::malformed());
+    }
+    let rejected = matches!(result, Err(Error::Upstream { code: -606, .. }));
+    if rejected || (result.is_err() && generation != credential::generation(ID)) {
+        let changed = crate::soop_auth::recover(generation, None).await?;
+        if changed && current() {
+            // Resume tokens and partial pages belong to the previous session.
+            result = fetch_once(preview, None, round, false).await;
+        }
+    }
+    result.map_err(|err| follow_error(err, credential::is_ok(ID)))
+}
+
+// The favorites endpoint can refuse a session that the identity endpoint
+// has just confirmed. Only a missing or expired account needs a login prompt.
+fn follow_error(err: Error, signed_in: bool) -> Error {
+    match err {
+        Error::Upstream { code: -606, .. } if signed_in => {
+            soop::upstream(-619, "暂时无法读取 SOOP 关注列表，请稍后重试")
+        }
+        other => other,
+    }
+}
+
+async fn fetch_once(
+    preview: Option<u64>,
+    batch: Option<&str>,
+    round: Option<&crate::monitor::soop_budget::Round>,
+    allow_recovery: bool,
+) -> Result<Fetched, Error> {
     let generation = credential::generation(ID);
     let route = http::route_for(ID, Purpose::Follow, None)?;
     let current = || {
@@ -386,6 +454,7 @@ async fn fetch(
         }
         match http::scoped(route.clone(), request(&link)).await {
             Ok(v) => next = pages.append(v),
+            Err(e @ Error::Upstream { code: -606, .. }) => return Err(e),
             Err(e)
                 if !pages.rows.is_empty()
                     && preview.is_some()
@@ -410,7 +479,16 @@ async fn fetch(
         return Err(soop::malformed());
     }
     let meta = if preview.is_some() {
-        http::scoped(route.clone(), request(GROUPS)).await.ok()
+        match http::scoped(route.clone(), request(GROUPS)).await {
+            Err(e @ Error::Upstream { code: -606, .. }) if allow_recovery => {
+                let changed = crate::soop_auth::recover(generation, None).await?;
+                if changed || !credential::is_ok(ID) {
+                    return Err(e);
+                }
+                None
+            }
+            other => other.ok(),
+        }
     } else {
         None
     };
@@ -527,6 +605,23 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn soop_follow_refusal_requires_login_only_without_a_valid_session() {
+        let refused = || soop::upstream(-606, "请复验 SOOP 登录状态");
+        assert_eq!(follow_error(refused(), true).code(), "soop_follow_denied");
+        assert_eq!(follow_error(refused(), false).code(), "soop_login");
+        for signed_in in [true, false] {
+            for err in [
+                Error::Network(String::new()),
+                soop::malformed(),
+                soop::upstream(-618, ""),
+            ] {
+                let code = err.code();
+                assert_eq!(follow_error(err, signed_in).code(), code);
+            }
+        }
+    }
+
+    #[test]
     fn soop_pages_merge_across_groups_and_reject_foreign_or_repeated_next() {
         let page = |id: &str, n: &str| json!({"data":[{"user_id":id,"is_live":false,"group_no":n}],"total_cnt":2});
         let groups =
@@ -608,6 +703,18 @@ mod tests {
         assert!(result.complete && result.items.len() == 2);
         preview.resume.as_mut().unwrap().started -= Duration::from_secs(901);
         assert!(continuation(&preview, &token, 1, 4).is_none());
+
+        let _serial = PREVIEW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let created = preview.at;
+        *PREVIEW.lock().unwrap() = Some(preview);
+        renew_preview(0, 2);
+        assert!(PREVIEW.lock().unwrap().as_ref().unwrap().resume.is_some());
+        renew_preview(1, 2);
+        let renewed = PREVIEW.lock().unwrap().take().unwrap();
+        assert_eq!(renewed.generation, 2);
+        assert_eq!(renewed.page.batch, token);
+        assert_eq!(renewed.at, created);
+        assert!(renewed.resume.is_none());
     }
     #[test]
     fn soop_unauthorized_or_outdated_previews_cannot_commit() {
