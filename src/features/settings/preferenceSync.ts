@@ -81,6 +81,7 @@ export type ResolvedThemeValue = "light" | "dark";
 export type ThemeOrigin = { x: string; y: string };
 
 export type ThemeCoordinatorOptions = {
+  initialTheme?: ThemeModeValue;
   intents: PreferenceIntents;
   /** 读取当前 <html data-theme> 实际生效的明暗，用于回包后校正 DOM。 */
   getAppliedDomTheme?: () => ResolvedThemeValue | null;
@@ -119,8 +120,8 @@ const THEME_APPLY_DELAY_MS = 320;
  */
 export function createThemeCoordinator(options: ThemeCoordinatorOptions): ThemeCoordinator {
   let state: { theme: ThemeModeValue; appearance: ResolvedThemeValue } = {
-    theme: "light",
-    appearance: "light",
+    theme: options.initialTheme ?? "light",
+    appearance: options.resolveTheme(options.initialTheme ?? "light"),
   };
   let timer: unknown = null;
   let timerTarget: ThemeModeValue | null = null;

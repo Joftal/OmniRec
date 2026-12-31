@@ -276,6 +276,10 @@ pub fn run() {
             };
             // 主窗口在 setup 内动态创建，便于按需通过 OMNIREC_WEBVIEW_DIR 指定 WebView2 数据目录。
             // 先隐藏创建，应用完历史窗口尺寸/位置后再显示，避免启动瞬间闪烁跳变。
+            let theme = crate::settings::startup_theme(&app.state::<AppState>().db);
+            // 与 CSS 的 --c-canvas 一致。只设初始底色，不锁定原生系统主题。
+            let dark = tauri::window::Color(19, 18, 17, 255);
+            let light = tauri::window::Color(246, 247, 249, 255);
             let mut win_builder = tauri::WebviewWindowBuilder::new(
                 app,
                 "main",
@@ -287,6 +291,8 @@ pub fn run() {
                 crate::window_state::MIN_LOGICAL_WIDTH,
                 crate::window_state::MIN_LOGICAL_HEIGHT,
             )
+            .background_color(if theme == "dark" { dark } else { light })
+            .initialization_script(include_str!("startup-theme.js").replace("__MODE__", theme))
             .visible(false)
             .resizable(true);
 
@@ -319,6 +325,9 @@ pub fn run() {
                 exit_startup(&handle, 1, &format!("{context}: {err}"));
             });
 
+            if theme == "system" && matches!(window.theme(), Ok(tauri::Theme::Dark)) {
+                let _ = window.set_background_color(Some(dark));
+            }
             let window_tracker = Arc::new(crate::window_state::WindowStateTracker::default());
             app.manage(Arc::clone(&window_tracker));
             {
@@ -380,6 +389,7 @@ pub fn run() {
             #[cfg(debug_assertions)]
             commands::demo_stream,
             commands::rooms_list,
+            commands::room_aux_counts,
             commands::removed_rooms,
             commands::room_restore,
             commands::monitor_status,

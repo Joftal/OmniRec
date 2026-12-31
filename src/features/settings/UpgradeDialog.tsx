@@ -4,13 +4,13 @@ import { AlertTriangle, ArrowRight, CheckCircle2, Download, ArrowUpRight, Loader
 import { Dialog, DialogContent } from "../../components/arc/dialog/dialog";
 import { Button, Segmented, StatusBadge, Switch, cx } from "../../components/ui/Controls";
 import {
-  activeTasks, appCachedUpdate, appDiscardUpdate, appCancelUpdate, appDownloadUpdate, appInstallUpdate, appUpdateReady, describeError,
+  activeTasks, appDiscardUpdate, appCancelUpdate, appDownloadUpdate, appInstallUpdate, appUpdateReady, describeError,
   isTauri, onUpdateDownloadProgress, openUrl,
   type ActiveTask, type ReleaseEntry, type UpdateCheckResult, type UpdateDownloadProgress, type UpdateRoute,
 } from "../../lib/ipc";
 import { useNotify } from "../../lib/notify";
 import { version } from "../../../package.json";
-import { checkUpdates, deferUpdate, preference, showUpdates, updateBusy, useUpdates } from "./updateStore";
+import { checkUpdates, deferUpdate, preference, showUpdates, startUpdateChecks, updateBusy, useUpdates } from "./updateStore";
 
 export function UpdateCenter({ isMac, dirty, onTasks }: {
   isMac: boolean; dirty: () => boolean; onTasks: () => void;
@@ -38,32 +38,13 @@ export function UpdateCenter({ isMac, dirty, onTasks }: {
       }
     };
     let readyTimer = window.setTimeout(() => void ready(), 250);
-    const run = async () => {
-      const res = await checkUpdates(false);
-      if (live && res?.hasUpdate) {
-        notify.info(tr.current("settings.aboutUpdateAvailable", { version: res.latestVersion, current: version }));
-      }
-    };
-    const startup = async () => {
-      const saved = preference("resume");
-      const store = useUpdates.getState();
-      if (saved && !store.result && !store.checking && !store.busy) {
-        const cached = await appCachedUpdate().catch(() => null);
-        if (!live) return;
-        if (cached && !useUpdates.getState().result && !useUpdates.getState().checking) {
-          useUpdates.setState({ result: cached });
-          return;
-        }
-      }
-      await run();
-    };
-    const delay = window.setTimeout(() => void startup().catch(() => undefined), 9000);
-    const timer = window.setInterval(() => void run().catch(() => undefined), 60000);
+    const stopChecks = startUpdateChecks((latestVersion) => {
+      notify.info(tr.current("settings.aboutUpdateAvailable", { version: latestVersion, current: version }));
+    });
     return () => {
       live = false;
       window.clearTimeout(readyTimer);
-      window.clearTimeout(delay);
-      window.clearInterval(timer);
+      stopChecks();
     };
   }, [notify]);
   return <UpgradeDialog open={open} onOpenChange={showUpdates} currentVersion={result?.currentVersion ?? version}
@@ -339,8 +320,8 @@ export default function UpgradeDialog({
                 </div>
                 <div className="h-1.5 overflow-hidden rounded-full bg-raised"><div className="h-full rounded-full bg-accent transition-all" style={{ width: percent + "%" }}/></div>
               </div> : <div className="flex items-center justify-between border-t border-line pt-2 text-caption">
-                {t("settings.upgradeDaily")}
-                <Switch label={t("settings.upgradeDaily")} checked={automatic} onChange={(next) => {
+                {t("settings.upgradeAutomatic")}
+                <Switch label={t("settings.upgradeAutomatic")} checked={automatic} onChange={(next) => {
                   preference("automatic", next ? "on" : "off"); useUpdates.setState({ automatic: next });
                 }}/>
               </div>}

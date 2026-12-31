@@ -227,6 +227,19 @@ pub fn burn_options(settings: &Settings) -> BurnOptions {
     .sanitized()
 }
 
+fn theme_mode(value: Option<&str>) -> &'static str {
+    match value {
+        Some("dark") => "dark",
+        Some("system") => "system",
+        _ => "light",
+    }
+}
+
+/// 建窗时只读主题单键，和完整设置使用同一白名单。
+pub(crate) fn startup_theme(db: &Db) -> &'static str {
+    theme_mode(db.get_setting(KEY_THEME).ok().flatten().as_deref())
+}
+
 /// 仅读取关窗动作单键，不触发 media_root 的磁盘 canonicalize（供 GUI 主线程关窗回调调用）。
 pub fn close_action(db: &Db) -> String {
     db.get_setting(KEY_CLOSE_ACTION)
@@ -320,11 +333,7 @@ fn settings_from_stored(stored: &std::collections::HashMap<String, String>) -> S
     {
         settings.language = value;
     }
-    if let Some(value) =
-        read(KEY_THEME).filter(|v| matches!(v.as_str(), "light" | "dark" | "system"))
-    {
-        settings.theme = value;
-    }
+    settings.theme = theme_mode(stored.get(KEY_THEME).map(String::as_str)).into();
     if let Some(value) = read(KEY_RETENTION_DAYS).and_then(|v| v.parse::<u32>().ok()) {
         settings.retention_days = value.min(MAX_RETENTION_DAYS);
     }
@@ -1886,6 +1895,21 @@ mod tests {
             res.is_ok(),
             "带只读属性的 Windows 标准文件夹应允许保存：{res:?}"
         );
+    }
+
+    #[test]
+    fn startup_theme_matches_settings_and_never_passes_through_unknown_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("theme.db")).unwrap();
+        assert_eq!(startup_theme(&db), "light");
+        for value in ["dark", "system", "light", "invalid"] {
+            db.set_setting(KEY_THEME, value).unwrap();
+            assert_eq!(startup_theme(&db), load(&db).theme);
+            assert_eq!(
+                startup_theme(&db),
+                if value == "invalid" { "light" } else { value }
+            );
+        }
     }
 
     #[test]

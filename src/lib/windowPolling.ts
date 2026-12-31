@@ -1,7 +1,7 @@
 type Subscribe = (handler: (visible: boolean) => void) => Promise<() => void>;
-type PollLoader = () => void | Promise<unknown>;
+type PollLoader = () => Promise<unknown>;
 
-export function pollWhileVisible(load: PollLoader, interval: number, subscribe: Subscribe) {
+export function pollWhileVisible(load: PollLoader, interval: number, subscribe: Subscribe, immediate = false) {
   let visible = true;
   let closed = false;
   let timer: number | undefined;
@@ -63,7 +63,7 @@ export function pollWhileVisible(load: PollLoader, interval: number, subscribe: 
   void subscribe((next) => { visible = next; changed(); }).then((stop) => {
     if (closed) stop(); else unsubscribe = stop;
   }).catch(() => undefined);
-  update(false);
+  update(immediate);
   return () => {
     closed = true;
     update(false);

@@ -418,12 +418,6 @@ impl AppState {
             }
         });
 
-        let server = StreamServer::start().await.map_err(|err| {
-            tracing::error!(error = %err, "启动回环播放服务失败");
-            AppError::Internal(err.to_string())
-        })?;
-        tracing::info!(port = server.port(), "回环播放服务已就绪");
-
         let broker = Arc::new(StreamBroker::new());
         let danmaku = DanmakuHub::new(app.clone());
         let recorder = Arc::new(Recorder::new(
@@ -451,6 +445,14 @@ impl AppState {
         if delayed_start.is_none() {
             crate::retention::enforce_with_thumbnails(&db, Some(&cache_root.join("thumbs")));
         }
+        let server = StreamServer::start_with_cache(&cache_root)
+            .await
+            .map_err(|err| {
+                tracing::error!(error = %err, "启动回环播放服务失败");
+                AppError::Internal(err.to_string())
+            })?;
+        tracing::info!(port = server.port(), "回环播放服务已就绪");
+
         let view = ViewManager::new(cache_root.join("view"), server.clone(), danmaku.clone());
         view.clean_cache().await;
         crate::settings::apply(&settings, &recorder);

@@ -1,10 +1,10 @@
-import { useEffect, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useSyncExternalStore } from "react";
 import { invoke } from "./invoke";
 import { subscribeProxy } from "./proxy";
 
 /**
  * 远端图片统一入口：
- * - 代理关闭且快照已知：返回原远端地址，保留 WebView 原加载行为；
+ * - 头像和封面始终申请本机静态小图。仅原图（如弹幕表情）在确认代理关闭时直连；
  * - 代理开启或配置读取异常：批量向本机回环图片通道申请短期地址，失败返回空串（调用方显示占位）；
  * - 启动状态未知：先等 proxy 快照，绝不提前返回原地址抢跑。
  * 可信本地缩略图由调用方直接显示，不要经过本函数。
@@ -18,6 +18,7 @@ const INVOKE_TIMEOUT_MS = 8000;
 const BATCH_SIZE = 200;
 const MAX_SIGNED_ENTRIES = 1024;
 const MAX_RESIGN_PER_GENERATION = 2;
+const PREVIEW_RETRY_MS = 60_000;
 
 type EntryLike = {
   platform?: string;
@@ -44,7 +45,11 @@ type Snapshot = {
   generation: number;
 };
 
+export type PreviewKind = "avatar" | "cover" | "detail";
+type ImageKind = "original" | PreviewKind;
+
 type SignedEntry = {
+  kind: ImageKind;
   url: string;
   expiresAt: number;
   platform: string;
@@ -53,6 +58,7 @@ type SignedEntry = {
 };
 
 type PendingItem = {
+  kind: ImageKind;
   platform: string;
   url: string;
   generation: number;
@@ -61,7 +67,6 @@ type PendingItem = {
 
 const UNKNOWN: Snapshot = { known: false, proxied: true, signature: "", generation: 0 };
 let snapshot: Snapshot = UNKNOWN;
-let storeVersion = 0;
 const signed = new Map<string, SignedEntry>();
 /** 回环签发地址 → 缓存键，用于捕获图片加载失败（410 过期/版本失效）后重签。 */
 const urlIndex = new Map<string, string>();
@@ -71,31 +76,38 @@ const pending: PendingItem[] = [];
 let flushScheduled = false;
 let subscribed = false;
 let snapshotWaiters: Array<() => void> = [];
-const listeners = new Set<() => void>();
+const listeners = new Map<string, Set<() => void>>();
+const renewals = new WeakMap<SignedEntry, { timer: ReturnType<typeof setTimeout>; count: number }>();
 let errorCaptureInstalled = false;
 
-function signedKey(platform: string, target: string, generation: number): string {
-  return `${generation}\n${platform}\n${target}`;
+function signedKey(platform: string, target: string, generation: number, kind: ImageKind): string {
+  return `${generation}\n${kind}\n${platform}\n${target}`;
 }
 
-function emit(): void {
-  storeVersion += 1;
-  for (const listener of listeners) listener();
+// 订阅身份不含选路代次。换代时统一通知，单图成功或失败只唤醒使用它的组件。
+function subscriptionKey(platform: string, target: string, kind: ImageKind) {
+  return `${kind}\n${platform}\n${target}`;
 }
 
-function subscribeStore(listener: () => void): () => void {
-  listeners.add(listener);
+function emitImage(entry: SignedEntry): void {
+  const group = listeners.get(subscriptionKey(entry.platform, entry.target, entry.kind));
+  if (group) for (const listener of group) listener();
+}
+
+function subscribeStore(key: string, listener: () => void): () => void {
+  const group = listeners.get(key) ?? new Set<() => void>();
+  group.add(listener);
+  listeners.set(key, group);
   ensureSubscribed();
   return () => {
-    listeners.delete(listener);
+    group.delete(listener);
+    if (!group.size) listeners.delete(key);
   };
 }
 
-function getVersion(): number {
-  return storeVersion;
-}
-
 function clearSigned(): void {
+  clearTimeout(releaseFrames);
+  frames.clear();
   signed.clear();
   urlIndex.clear();
   resignCounts.clear();
@@ -165,7 +177,7 @@ function applyRuntime(runtime: RuntimeLike): void {
   clearSigned();
   inflight.clear();
   for (const notify of snapshotWaiters.splice(0)) notify();
-  emit();
+  for (const group of listeners.values()) for (const listener of group) listener();
 }
 
 function ensureSubscribed(): void {
@@ -217,17 +229,23 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
 
 function storeSigned(key: string, entry: SignedEntry): void {
   const previous = signed.get(key);
-  if (previous) urlIndex.delete(previous.url);
+  if (previous) {
+    urlIndex.delete(previous.url);
+    frames.delete(previous);
+  }
   signed.delete(key);
   signed.set(key, entry);
-  urlIndex.set(entry.url, key);
+  if (entry.url) urlIndex.set(entry.url, key);
   // 只保留有限条签发地址，超限按写入顺序淘汰最旧项并同步清理索引。
   while (signed.size > MAX_SIGNED_ENTRIES) {
     const oldest = signed.keys().next().value;
     if (oldest === undefined) break;
     const dropped = signed.get(oldest);
     signed.delete(oldest);
-    if (dropped && urlIndex.get(dropped.url) === oldest) urlIndex.delete(dropped.url);
+    if (dropped) {
+      frames.delete(dropped);
+      if (urlIndex.get(dropped.url) === oldest) urlIndex.delete(dropped.url);
+    }
     resignCounts.delete(oldest);
   }
   while (resignCounts.size > MAX_SIGNED_ENTRIES) {
@@ -237,12 +255,12 @@ function storeSigned(key: string, entry: SignedEntry): void {
   }
 }
 
-function enqueueSigned(platform: string, target: string, generation: number): Promise<string> {
-  const key = signedKey(platform, target, generation);
+function enqueueSigned(platform: string, target: string, generation: number, kind: ImageKind): Promise<string> {
+  const key = signedKey(platform, target, generation, kind);
   const running = inflight.get(key);
   if (running) return running;
   const promise = new Promise<string>((resolve) => {
-    pending.push({ platform, url: target, generation, resolve });
+    pending.push({ platform, url: target, generation, kind, resolve });
   }).finally(() => {
     if (inflight.get(key) === promise) inflight.delete(key);
   });
@@ -259,17 +277,20 @@ async function flushPending(): Promise<void> {
   const batch = pending.splice(0, pending.length);
   if (!batch.length) return;
   const generation = snapshot.generation;
-  const current = snapshot.known && snapshot.proxied;
-  const active: PendingItem[] = [];
+  const groups = new Map<ImageKind, PendingItem[]>();
   for (const item of batch) {
-    if (current && item.generation === generation) {
-      active.push(item);
-    } else {
+    if (!snapshot.known || item.generation !== generation || (item.kind === "original" && !snapshot.proxied)) {
       item.resolve("");
+      continue;
     }
+    const group = groups.get(item.kind) ?? [];
+    group.push(item);
+    groups.set(item.kind, group);
   }
-  for (let offset = 0; offset < active.length; offset += BATCH_SIZE) {
-    void requestChunk(active.slice(offset, offset + BATCH_SIZE), generation);
+  for (const active of groups.values()) {
+    for (let offset = 0; offset < active.length; offset += BATCH_SIZE) {
+      void requestChunk(active.slice(offset, offset + BATCH_SIZE), generation);
+    }
   }
 }
 
@@ -277,33 +298,35 @@ async function requestChunk(chunk: PendingItem[], generation: number): Promise<v
   let results: Array<string | null> | null = null;
   try {
     const items = chunk.map((item) => [item.platform, item.url]);
-    results = await withTimeout(invoke<Array<string | null>>("proxy_images", { items }), INVOKE_TIMEOUT_MS);
+    results = await withTimeout(invoke<Array<string | null>>("proxy_images", { items, kind: chunk[0].kind }), INVOKE_TIMEOUT_MS);
   } catch {
     results = null;
   }
   const now = Date.now();
-  const current = snapshot.known && snapshot.proxied && snapshot.generation === generation;
-  let changed = false;
-  if (current && Array.isArray(results)) {
-    results.forEach((value, index) => {
-      const item = chunk[index];
+  const current = snapshot.known && snapshot.generation === generation;
+  const changed: SignedEntry[] = [];
+  if (current) {
+    chunk.forEach((item, index) => {
+      const value = Array.isArray(results) ? results[index] : null;
       // 只接受后端签发的本机 HTTP 地址；外部数据里的回环地址不会进入这里。
-      if (!item || typeof value !== "string" || !value.startsWith("http://127.0.0.1:")) return;
-      const key = signedKey(item.platform, item.url, generation);
-      storeSigned(key, {
-        url: value,
-        expiresAt: now + SIGNED_TTL_MS,
+      const valid = typeof value === "string" && value.startsWith("http://127.0.0.1:");
+      if (!valid && item.kind === "original") return;
+      const key = signedKey(item.platform, item.url, generation, item.kind);
+      const entry: SignedEntry = {
+        kind: item.kind,
+        url: valid ? value : "",
+        expiresAt: now + (valid ? SIGNED_TTL_MS : PREVIEW_RETRY_MS),
         platform: item.platform,
         target: item.url,
         generation,
-      });
-      changed = true;
+      };
+      storeSigned(key, entry);
+      changed.push(entry);
     });
   }
-  // 同一批渲染请求合并为一次通知。
-  if (changed) emit();
+  for (const entry of changed) emitImage(entry);
   for (const item of chunk) {
-    const entry = signed.get(signedKey(item.platform, item.url, generation));
+    const entry = signed.get(signedKey(item.platform, item.url, generation, item.kind));
     item.resolve(entry && entry.expiresAt > Date.now() ? entry.url : "");
   }
 }
@@ -311,7 +334,7 @@ async function requestChunk(chunk: PendingItem[], generation: number): Promise<v
 /**
  * 申请平台远端图片的展示地址。失败返回空串；只有快照确定代理关闭时才返回原远端地址。
  */
-export async function platformImage(platform: string, url: string): Promise<string> {
+export async function platformImage(platform: string, url: string, kind: ImageKind = "original"): Promise<string> {
   const name = typeof platform === "string" ? platform.trim() : "";
   const target = typeof url === "string" ? url.trim() : "";
   if (!name || !target) return "";
@@ -320,11 +343,11 @@ export async function platformImage(platform: string, url: string): Promise<stri
     const known = await waitForKnownSnapshot(attempt === 0 ? FIRST_SNAPSHOT_TIMEOUT_MS : 0);
     if (!known) return "";
     const snap = snapshot;
-    if (!snap.proxied) return target;
-    const key = signedKey(name, target, snap.generation);
+    if (kind === "original" && !snap.proxied) return target;
+    const key = signedKey(name, target, snap.generation, kind);
     const cached = signed.get(key);
     if (cached && cached.expiresAt > Date.now()) return cached.url;
-    const result = await enqueueSigned(name, target, snap.generation);
+    const result = await enqueueSigned(name, target, snap.generation, kind);
     // 签发期间快照换代：旧结果作废，按新代次重新签发。
     if (snap.generation !== snapshot.generation) continue;
     return result;
@@ -346,84 +369,127 @@ function installErrorCapture(): void {
       const key = src ? urlIndex.get(src) : undefined;
       const entry = key ? signed.get(key) : undefined;
       if (!key || !entry) return;
-      // 回环地址失效（410）时只在同一代次内有限次重签；耗尽后清空展示占位，绝不回填原地址。
+      // 静态资源失败通常是源站缺图。留空并短暂退避，避免每次滚动都立即回源。
+      if (entry.kind !== "original") {
+        frames.delete(entry);
+        urlIndex.delete(src);
+        signed.set(key, { ...entry, url: "", expiresAt: Date.now() + PREVIEW_RETRY_MS });
+        emitImage(entry);
+        return;
+      }
+      // 原图回环地址在同一代次内有限次重签。耗尽后保留空项，防止订阅组件立刻再次申请。
       const attempts = resignCounts.get(key) ?? 0;
       signed.delete(key);
       urlIndex.delete(src);
-      if (entry.generation !== snapshot.generation || !snapshot.proxied || attempts >= MAX_RESIGN_PER_GENERATION) {
-        emit();
+      if (entry.generation !== snapshot.generation || !snapshot.proxied) return;
+      if (attempts >= MAX_RESIGN_PER_GENERATION) {
+        signed.set(key, { ...entry, url: "", expiresAt: Infinity });
+        emitImage(entry);
         return;
       }
       resignCounts.set(key, attempts + 1);
-      emit();
+      emitImage(entry);
       void platformImage(entry.platform, entry.target);
     },
     true,
   );
 }
 
-function generationToken(): string {
-  if (!snapshot.known) return "unknown";
-  return `${snapshot.generation}:${snapshot.proxied ? "1" : "0"}`;
+// 返回稳定对象，批量签发其他资源时，未变化的组件不会重新渲染。
+function selectImage(platform: string, target: string, kind: ImageKind): Snapshot | SignedEntry {
+  if (!platform || !target || !snapshot.known) return snapshot;
+  const entry = signed.get(signedKey(platform, target, snapshot.generation, kind));
+  return entry && entry.expiresAt > Date.now() ? entry : snapshot;
 }
 
-function selectImage(platform: string, target: string): string {
-  if (!platform || !target || !snapshot.known) return "";
-  if (!snapshot.proxied) return target;
-  const entry = signed.get(signedKey(platform, target, snapshot.generation));
-  return entry && entry.expiresAt > Date.now() ? entry.url : "";
+// 只复制默认首屏已成功解码的静态图。即使滚动卸载了这些行，返回时也能画出它们。
+// 键是签发项本身，换线路、加载失败或重签后都无法复用旧图。不持有 React DOM。
+const frames = new Map<SignedEntry, HTMLCanvasElement>();
+let framesUntil = 0;
+let releaseFrames: ReturnType<typeof setTimeout> | undefined;
+
+export function rememberMonitorImage(img: HTMLImageElement) {
+  if (!img.complete || !img.naturalWidth || !img.naturalHeight) return;
+  const key = urlIndex.get(img.currentSrc);
+  const entry = key && signed.get(key);
+  if (!entry || (entry.kind !== "avatar" && entry.kind !== "cover") ||
+      frames.has(entry) || entry.expiresAt <= Date.now()) return;
+  const canvas = document.createElement("canvas");
+  canvas.width = img.naturalWidth;
+  canvas.height = img.naturalHeight;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  ctx.drawImage(img, 0, 0);
+  frames.set(entry, canvas);
+  if (frames.size > 48) {
+    const oldest = frames.keys().next().value;
+    if (oldest) frames.delete(oldest);
+  }
 }
 
-/**
- * 组件用图片地址：未知/等待/失败返回空串占位；代理关闭返回原远端；代理开启返回本机签发地址，
- * 并在到期前或加载失败后重签。外部传入的空值直接返回空串。
- */
-export function usePlatformImage(platform: string, url: string | null | undefined): string {
-  const name = typeof platform === "string" ? platform.trim() : "";
-  const target = typeof url === "string" ? url.trim() : "";
-  useSyncExternalStore(subscribeStore, getVersion, getVersion);
-  const token = generationToken();
-  const value = selectImage(name, target);
+// 停留在监控页时最多 24 行 × 2 张。离页后与只读预览一起过期。
+export function retainMonitorFrames() {
+  clearTimeout(releaseFrames);
+  if (Date.now() >= framesUntil) frames.clear();
+  framesUntil = Infinity;
+  return () => {
+    framesUntil = Date.now() + 30_000;
+    releaseFrames = setTimeout(() => frames.clear(), 30_000);
+  };
+}
+
+export function monitorFrame(platform: string, url: string, kind: PreviewKind) {
+  if (!frames.size || Date.now() >= framesUntil) return;
+  const entry = selectImage(platform.trim(), url.trim(), kind);
+  return "url" in entry ? frames.get(entry) : undefined;
+}
+
+export function useMonitorFrame(platform: string, url: string, kind: PreviewKind) {
+  const read = () => monitorFrame(platform, url, kind);
+  const subscribe = useCallback((listener: () => void) =>
+    subscribeStore(subscriptionKey(platform.trim(), url.trim(), kind), listener), [platform, url, kind]);
+  return useSyncExternalStore(subscribe, read, read);
+}
+
+/** 仅当前实际挂载的图片续签。多处显示同一资源时，续签也走同一条单飞请求。 */
+export function usePlatformImage(platform: string, url: string | null | undefined, kind: ImageKind = "original"): string {
+  const name = platform?.trim() ?? "";
+  const target = url?.trim() ?? "";
+  const read = () => selectImage(name, target, kind);
+  const subscribe = useCallback((listener: () => void) =>
+    subscribeStore(subscriptionKey(name, target, kind), listener), [name, target, kind]);
+  const selected = useSyncExternalStore(subscribe, read, read);
   useEffect(() => {
-    if (!name || !target) return;
-    ensureSubscribed();
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-
-    const schedule = (generation: number, delayMs: number) => {
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(() => {
-        timer = undefined;
-        if (cancelled) return;
-        const snap = snapshot;
-        if (!snap.known || !snap.proxied || snap.generation !== generation) return;
-        const key = signedKey(name, target, generation);
-        const entry = signed.get(key);
-        if (entry) urlIndex.delete(entry.url);
-        signed.delete(key);
-        void load();
-      }, Math.max(1000, delayMs));
-    };
-
-    const load = async () => {
-      if (cancelled) return;
-      const before = snapshot;
-      const signedUrl = await platformImage(name, target);
-      if (cancelled) return;
-      const after = snapshot;
-      if (!after.known || !after.proxied || after.generation !== before.generation) return;
-      const entry = signed.get(signedKey(name, target, after.generation));
-      if (signedUrl && entry) {
-        const delay = entry.expiresAt - Date.now() - REFRESH_LEAD_MS;
-        schedule(after.generation, delay > 0 ? delay : SIGNED_TTL_MS / 2);
+    if (!name || !target || !snapshot.known || (kind === "original" && !snapshot.proxied)) return;
+    if (!("expiresAt" in selected)) {
+      void platformImage(name, target, kind);
+      return;
+    }
+    if (!Number.isFinite(selected.expiresAt)) return;
+    let renewal = renewals.get(selected);
+    if (!renewal) {
+      const delay = selected.expiresAt - Date.now() - (selected.url ? REFRESH_LEAD_MS : 0);
+      const timer = setTimeout(() => {
+        const key = signedKey(name, target, selected.generation, kind);
+        if (snapshot.generation !== selected.generation) return;
+        // 极长列表滚动时此项可能已经被容量限制淘汰。仍有可见订阅时允许补签。
+        const cached = signed.get(key);
+        if (cached && cached !== selected) return;
+        // 保留仍有效的旧签名，直到同代次新签名返回，避免续签时闪回占位。
+        void enqueueSigned(name, target, selected.generation, kind);
+      }, Math.max(1000, delay));
+      renewal = { timer, count: 0 };
+      renewals.set(selected, renewal);
+    }
+    const shared = renewal;
+    shared.count++;
+    return () => {
+      if (--shared.count === 0) {
+        clearTimeout(shared.timer);
+        renewals.delete(selected);
       }
     };
-
-    void load();
-    return () => {
-      cancelled = true;
-      if (timer) clearTimeout(timer);
-    };
-  }, [name, target, token]);
-  return value;
+  }, [name, target, kind, selected]);
+  if (name && snapshot.known && kind === "original" && !snapshot.proxied) return target;
+  return "url" in selected ? selected.url : "";
 }

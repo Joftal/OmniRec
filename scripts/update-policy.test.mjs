@@ -7,8 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { createServer } from "vite";
 
-async function reminderStore(t) {
-  const storage = new Map();
+async function reminderStore(t, storage = new Map()) {
   globalThis.localStorage = { getItem: k => storage.get(k) ?? null, setItem: (k,v) => storage.set(k,v) };
   const server = await createServer({
     configFile: false, appType: "custom",
@@ -17,6 +16,7 @@ async function reminderStore(t) {
     plugins: [{name:"fake-update-ipc",load(id) {
       if(id.endsWith("/lib/ipc.ts")) return `
         export const isTauri=()=>true;
+        export const appCachedUpdate=async()=>({source:"cache",latestVersion:"0.2.0",hasUpdate:true,installerAsset:{name:"saved"}});
         export const appCheckUpdate=async()=>({source:"github",latestVersion:"0.3.0",hasUpdate:true});
       `;
     }}],
@@ -25,20 +25,102 @@ async function reminderStore(t) {
   return server.ssrLoadModule("/src/features/settings/updateStore.ts");
 }
 
+test("each launch checks once even after a recent check or retry", async t => {
+  const now = Date.now();
+  const storage = new Map([["omnirec.update.checked", String(now - 60_000)]]);
+  const first = await reminderStore(t, storage);
+  assert.ok(await first.checkUpdates(false));
+  assert.equal(await first.checkUpdates(false), undefined);
+  const second = await reminderStore(t, storage);
+  assert.ok(await second.checkUpdates(false));
+  storage.delete("omnirec.update.checked");
+  storage.set("omnirec.update.retry", String(now + 15 * 60_000));
+  const retrying = await reminderStore(t, storage);
+  assert.ok(await retrying.checkUpdates(false));
+});
+
+test("startup timer checks after 9 seconds and every 24 hours until stopped", async t => {
+  const {startUpdateChecks, useUpdates} = await reminderStore(t);
+  const day = 24 * 60 * 60_000;
+  t.mock.timers.enable({apis: ["Date", "setTimeout", "setInterval"], now: Date.now()});
+  const checks = [];
+  const stop = startUpdateChecks(version => checks.push(version));
+  const tick = async ms => {
+    t.mock.timers.tick(ms);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  await tick(8_999);
+  assert.equal(useUpdates.getState().result, null);
+  await tick(1);
+  assert.deepEqual(checks, ["0.3.0"]);
+  for (let cycle = 1; cycle <= 3; cycle++) {
+    await tick(day - 1);
+    assert.equal(checks.length, cycle);
+    await tick(1);
+    assert.equal(checks.length, cycle + 1);
+  }
+  stop();
+  await tick(day);
+  assert.equal(checks.length, 4);
+});
+
+test("startup checks as soon as the resumed download finishes", async t => {
+  const {startUpdateChecks, useUpdates, preference} = await reminderStore(t);
+  t.mock.timers.enable({apis: ["setTimeout", "setInterval"]});
+  preference("resume", "0.2.0");
+  const checks = [];
+  const stop = startUpdateChecks(version => checks.push(version));
+  t.mock.timers.tick(9_000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(useUpdates.getState().result.source, "cache");
+  useUpdates.setState({busy: true});
+  t.mock.timers.tick(60_000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(checks, []);
+  useUpdates.setState({busy: false});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(checks, ["0.3.0"]);
+  stop();
+});
+
+test("with automatic checks disabled startup restores only local progress", async t => {
+  const {startUpdateChecks, useUpdates, preference} = await reminderStore(t,
+    new Map([["omnirec.update.automatic", "off"]]));
+  t.mock.timers.enable({apis: ["setTimeout", "setInterval"]});
+  preference("resume", "0.2.0");
+  const stop = startUpdateChecks(() => assert.fail("unexpected update notification"));
+  t.mock.timers.tick(9_000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(useUpdates.getState().result.source, "cache");
+  stop();
+});
+
+test("a paused download does not delay the startup check", async t => {
+  const {startUpdateChecks, useUpdates, preference} = await reminderStore(t);
+  t.mock.timers.enable({apis: ["setTimeout", "setInterval"]});
+  preference("resume", "pause:0.2.0");
+  const stop = startUpdateChecks(() => {});
+  t.mock.timers.tick(9_000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(useUpdates.getState().result.source, "github");
+  assert.equal(preference("resume"), "pause:0.2.0");
+  stop();
+});
+
 test("automatic checks honor opt-out and deferral does not falsify version information", async t => {
-  const {useUpdates,checkUpdates,deferUpdate,preference} = await reminderStore(t);
+  const storage = new Map([["omnirec.update.automatic", "off"]]);
+  const {useUpdates,checkUpdates,deferUpdate,preference} = await reminderStore(t, storage);
   preference("resume","pause:0.3.0");
-  useUpdates.setState({automatic:false});
   await checkUpdates(false);
   assert.equal(useUpdates.getState().result,null);
   assert.equal((await checkUpdates(true)).hasUpdate,true);
-  useUpdates.setState({automatic:true});
+  preference("automatic", "on");
   for(const skip of [false,true]) {
     deferUpdate("0.3.0",skip);
-    preference("checked","0");
-    assert.equal(await checkUpdates(false),undefined);
-    assert.equal(useUpdates.getState().result.hasUpdate,true);
-    assert.equal((await checkUpdates(true)).latestVersion,"0.3.0");
+    const restarted = await reminderStore(t, storage);
+    assert.equal(await restarted.checkUpdates(false),undefined);
+    assert.equal(restarted.useUpdates.getState().result.hasUpdate,true);
+    assert.equal((await restarted.checkUpdates(true)).latestVersion,"0.3.0");
   }
 });
 
@@ -67,8 +149,9 @@ test("a daily check just before the reminder deadline does not postpone it anoth
   const due = now + day;
   assert.equal(Number(preference("later")), due);
   now = due - 10 * minute;
+  const previous = useUpdates.getState().result;
   assert.equal(await checkUpdates(false), undefined);
-  assert.equal(Number(preference("checked")), now);
+  assert.notEqual(useUpdates.getState().result, previous);
   now = due - 1;
   assert.equal((await checkUpdates(true)).latestVersion, "0.3.0");
   now = due;
@@ -120,7 +203,7 @@ test("pending installers allow checks, failed checks retry early and manual chec
     server: {middlewareMode: true, hmr: false, ws: false, watch: null},
     optimizeDeps: {noDiscovery: true},
     plugins: [{name: "stub-updater", load(id) {
-      if (id.endsWith("/lib/ipc.ts")) return "export const isTauri=()=>true; export const appCheckUpdate=async()=>globalThis.testUpdateRequest()";
+      if (id.endsWith("/lib/ipc.ts")) return "export const isTauri=()=>true; export const appCachedUpdate=async()=>null; export const appCheckUpdate=async()=>globalThis.testUpdateRequest()";
     }}],
   });
   t.after(async () => {
@@ -149,7 +232,6 @@ test("pending installers allow checks, failed checks retry early and manual chec
     if (failure instanceof Error) await assert.rejects(checkUpdates(true),/IPC/);
     else await checkUpdates(true);
     const before = calls;
-    assert.equal(preference("checked"), "");
     now += delay * minute - 1;
     await checkUpdates(false);
     assert.equal(calls,before);
@@ -157,7 +239,8 @@ test("pending installers allow checks, failed checks retry early and manual chec
     now += 1;
     assert.equal(await checkUpdates(false), latest);
     assert.equal(calls,before+1);
-    assert.equal(preference("retry"), "");
+    await checkUpdates(false);
+    assert.equal(calls,before+1);
   }
   for (const flags of [[true,false,false],[false,true,false],[false,false,true]]) {
     useUpdates.setState({busy:updateBusy(...flags)});

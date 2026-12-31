@@ -70,9 +70,10 @@ test("doc 289 offline and historical views keep their saved title even if a stal
 test("doc 289 both pages display and search the confirmed title only", () => {
   for (const file of ["monitor/MonitorPage", "watch/WatchPage"]) {
     const source = read(`../src/features/${file}.tsx`);
-    assert.match(source, /confirmedRoomTitle\(view\)(,\s*view\.room\.hostName|\.toLowerCase\(\)\.includes\(needle\))/);
+    const search = file.startsWith("monitor/") ? read("../src/features/monitor/roomListIndex.ts") : source;
+    assert.match(search, /confirmedRoomTitle\(view\)(,\s*room\.hostName|\.toLowerCase\(\)\.includes\(needle\))/);
     assert.match(source, /displayRoomTitle\(view, t\("monitor\.titleMissing"\)/);
-    assert.match(source, /roomSync\.patch\(view\)/);
+    assert.match(source, /roomSync\.enqueue\(view, set(?:Views|Rooms)\)/);
     assert.match(source, /roomSync\.refresh\(roomsList\)/);
   }
   assert.equal(zh.monitor.titleMissing, "本场标题暂缺");
@@ -86,14 +87,15 @@ test("doc 289 a same-text confirmation beats a late snapshot without refreshing 
     const other = liveView("other");
     const confirmed = { ...missing, titleMissing: false, titleState: "excluded" };
     const firstLoad = sync.refresh(async () => [missing, other]);
-    assert.equal(sync.patch(confirmed), null);
+    assert.equal(sync.enqueue(confirmed, () => {}), false);
     await firstLoad;
     assert.equal(confirmedRoomTitle(sync.current[0]), "昨日重播");
     assert.equal(sync.current[0].titleState, "excluded");
     const unchanged = sync.current;
-    assert.equal(sync.patch({ ...confirmed }), unchanged);
+    assert.equal(sync.enqueue({ ...confirmed }, () => {}), true);
+    assert.equal(sync.current, unchanged);
     const reload = sync.refresh(async () => [confirmed, { ...other }]);
-    sync.patch(missing);
+    sync.enqueue(missing, () => {});
     await reload;
     assert.equal(confirmedRoomTitle(sync.current[0]), "");
     assert.equal(sync.current[1], other);
@@ -108,7 +110,7 @@ test("doc 289 concurrent snapshots cannot undo a newer removal or lock out a lat
   const delayed = Promise.withResolvers();
   const older = sync.refresh(() => delayed.promise);
   const newer = sync.refresh(async () => []);
-  sync.patch(view);
+  sync.enqueue(view, () => {});
   await newer;
   delayed.resolve([view]);
   await older;

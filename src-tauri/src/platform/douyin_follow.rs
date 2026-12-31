@@ -587,10 +587,6 @@ pub(crate) fn live_follow_to_room_info(
         .clone()
         .or_else(|| existing.and_then(|room| room.avatar_url.clone()))
         .or_else(|| fallback_avatar.and_then(non_empty));
-    let cover_url = live
-        .cover_url
-        .clone()
-        .or_else(|| existing.and_then(|room| room.cover_url.clone()));
     let area_name = live
         .area_name
         .clone()
@@ -625,7 +621,8 @@ pub(crate) fn live_follow_to_room_info(
         host_name,
         room_name,
         avatar_url,
-        cover_url,
+        // 缺图由写库时根据上一轮房态及内部房间号决定能否复用。
+        cover_url: live.cover_url.clone(),
         area_name,
         is_live: true,
         started_at,

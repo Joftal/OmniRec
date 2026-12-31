@@ -4,6 +4,7 @@ import type { ImportRoomInput } from "../../lib/bindings/ImportRoomInput";
 import type { LiveStatus } from "../../lib/bindings/LiveStatus";
 
 export type FollowRoomRef = {
+  platform?: string;
   id?: string;
   roomKey: string;
   platformUid: string | null;
@@ -22,28 +23,30 @@ function text(value: string | null | undefined): string {
 }
 
 /**
- * 判断一条抖音关注是否对应监控列表里已经存在的房间。
- * 兼容手动添加的离线房间（可能只带 web_rid、内部 room_id 或 platform_uid 之一）。
+ * 一批只建立一次索引。仅匹配抖音房间，UID 和房号分开，多个别名命中时沿用列表中最先匹配的房间。
  */
-export function matchDouyinRoom(
-  rooms: readonly FollowRoomRef[],
-  chosen: DouyinImportChosen,
-): FollowRoomRef | null {
-  const meta = chosen.meta;
-  const status = chosen.status;
-  const uids = new Set([text(chosen.user.uid), text(meta?.uid)].filter(Boolean));
-  const webRids = new Set([text(meta?.webRid), text(status?.roomId)].filter(Boolean));
-  const internalIds = new Set([text(meta?.internalRoomId), text(status?.shortId)].filter(Boolean));
-  const promoted = text(meta?.promotedRoomId);
-  for (const room of rooms) {
-    if (promoted && room.id && room.id === promoted) return room;
-    if (room.platformUid && uids.has(room.platformUid.trim())) return room;
-    const key = room.roomKey.trim();
-    if (key && (webRids.has(key) || internalIds.has(key))) return room;
-    const internal = room.internalRoomId?.trim() ?? "";
-    if (internal && (internalIds.has(internal) || webRids.has(internal))) return room;
+function indexDouyinRooms(rooms: readonly FollowRoomRef[]) {
+  const ids = new Map<string, number>();
+  const uids = new Map<string, number>();
+  const roomNumbers = new Map<string, number>();
+  // 反向填充，重复标识最后保留最小下标。
+  for (let i = rooms.length - 1; i >= 0; i--) {
+    const room = rooms[i];
+    if (room.platform != null && room.platform !== "douyin") continue;
+    if (room.id) ids.set(room.id, i);
+    if (room.platformUid) uids.set(room.platformUid.trim(), i);
+    roomNumbers.set(room.roomKey.trim(), i);
+    if (room.internalRoomId) roomNumbers.set(room.internalRoomId.trim(), i);
   }
-  return null;
+  const find = (index: Map<string, number>, key?: string | null) =>
+    index.get(text(key)) ?? rooms.length;
+  uids.delete("");
+  roomNumbers.delete("");
+  return ({ user, meta, status }: DouyinImportChosen) => rooms[Math.min(
+    find(ids, meta?.promotedRoomId), find(uids, user.uid), find(uids, meta?.uid),
+    find(roomNumbers, meta?.webRid), find(roomNumbers, status?.roomId),
+    find(roomNumbers, meta?.internalRoomId), find(roomNumbers, status?.shortId),
+  )];
 }
 
 /**
@@ -58,10 +61,11 @@ export function planDouyinImport(
 ): { roomInputs: ImportRoomInput[]; pending: DouyinFollow[] } {
   const roomInputs: ImportRoomInput[] = [];
   const pending: DouyinFollow[] = [];
+  const match = indexDouyinRooms(rooms);
   for (const item of chosen) {
     const meta = item.meta;
     if (!meta) continue;
-    const matched = matchDouyinRoom(rooms, item);
+    const matched = match(item);
     const webRid = text(meta.webRid) || text(item.status?.roomId);
     const liveReady = Boolean(meta.isLive && webRid);
     if (!matched && !liveReady) {

@@ -32,7 +32,8 @@ import {
 } from "../../lib/ipc";
 import { canTriggerFollowImport, mergeDouyinFollow } from "./douyinFollowMerge";
 import { planDouyinImport } from "./importFollowPlan";
-import { usePlatformImage } from "../../lib/platformImage";
+import VirtualRows, { byUid } from "../../components/ui/VirtualRows";
+import PlatformPreview from "../../components/ui/PlatformPreview";
 
 type Props = {
   open: boolean;
@@ -241,24 +242,17 @@ export function followFilterCountText(
 }
 
 function FollowAvatar({ platform, user }: { platform: string; user: FollowingUser }) {
-  const [failed, setFailed] = useState(false);
-  const src = usePlatformImage(platform, user.avatarUrl);
-  const initial = (user.uname || "?").slice(0, 1).toUpperCase();
-  if (!src || failed) {
-    return (
-      <span className="grid h-8 w-8 shrink-0 place-items-center rounded-full border border-line bg-raised text-caption font-medium text-muted">
-        {initial}
-      </span>
-    );
-  }
   return (
-    <img
-      src={src}
-      alt=""
-      loading="lazy"
-      referrerPolicy="no-referrer"
-      onError={() => setFailed(true)}
-      className="h-8 w-8 shrink-0 rounded-full border border-line object-cover"
+    <PlatformPreview
+      platform={platform}
+      url={user.avatarUrl}
+      kind="avatar"
+      className="h-8 w-8 rounded-full border border-line bg-raised"
+      fallback={
+        <span className="grid h-full w-full place-items-center text-caption font-medium text-muted">
+          {(user.uname || "?").slice(0, 1).toUpperCase()}
+        </span>
+      }
     />
   );
 }
@@ -736,9 +730,11 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
     }
   }
 
+  const activeRooms = open ? rooms : null;
   const existing = useMemo(() => {
     const keys = new Set<string>();
-    for (const view of rooms) {
+    if (!activeRooms) return keys;
+    for (const view of activeRooms) {
       if (view.room.platform !== source) continue;
       keys.add(view.room.roomKey);
       if (view.room.platformUid) keys.add(view.room.platformUid);
@@ -751,21 +747,22 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
       }
     }
     return keys;
-  }, [rooms, source, douyinMeta]);
+  }, [activeRooms, source, douyinMeta]);
 
   // 先手动添加、后导入关注的抖音 / 虎牙 / 斗鱼房间：已经建房但 batch_follow 还是 0。
   // 允许再次勾选，导入时后端只补批量标记，不会重复建房。
   const batchUpgradableKeys = useMemo(() => {
     const keys = new Set<string>();
+    if (!activeRooms) return keys;
     if (source !== "douyin" && source !== "huya" && source !== "douyu") return keys;
-    for (const view of rooms) {
+    for (const view of activeRooms) {
       if (view.room.platform !== source || view.room.batchFollow) continue;
       keys.add(view.room.roomKey);
       if (view.room.platformUid) keys.add(view.room.platformUid);
       if (view.room.internalRoomId) keys.add(view.room.internalRoomId);
     }
     return keys;
-  }, [rooms, source]);
+  }, [activeRooms, source]);
 
   const isExisting = (user: FollowingUser, status?: LiveStatus) =>
     existing.has(user.uid) ||
@@ -800,6 +797,7 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
   }, [users, statuses, source, existing, batchUpgradableKeys, douyinMeta]);
 
   const filtered = useMemo(() => {
+    if (!open) return [];
     const text = query.trim().toLowerCase();
     return users.filter((user) => {
       const status = statuses.get(user.uid);
@@ -823,7 +821,7 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
           return true;
       }
     });
-  }, [users, statuses, query, filter, existing, batchUpgradableKeys, source, group, soopPage, soopUnknown]);
+  }, [open, users, statuses, query, filter, existing, batchUpgradableKeys, source, group, soopPage, soopUnknown, douyinMeta]);
 
   const counts = useMemo(() => {
     let live = 0;
@@ -831,6 +829,7 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
     let added = 0;
     let fresh = 0;
     let pool = 0;
+    if (!open) return { all: 0, live, room, existing: added, new: fresh, pool };
     for (const user of users) {
       const status = statuses.get(user.uid);
       if (status?.isLive) live += 1;
@@ -841,9 +840,13 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
       if (meta?.inPool && !meta.promotedRoomId) pool += 1;
     }
     return { all: users.length, live, room, existing: added, new: fresh, pool };
-  }, [users, statuses, existing, douyinMeta, batchUpgradableKeys, source, soopUnknown]);
+  }, [open, users, statuses, existing, douyinMeta, batchUpgradableKeys, source, soopUnknown]);
 
-  const visibleSelectable = filtered.filter((user) => canImport(user, statuses.get(user.uid)));
+  // 全选检查全部筛选结果，与当前挂载的可见行分开。
+  const visibleSelectable = useMemo(
+    () => filtered.filter((user) => canImport(user, statuses.get(user.uid))),
+    [filtered, statuses, source, existing, batchUpgradableKeys, douyinMeta],
+  );
   const allVisibleSelected =
     visibleSelectable.length > 0 && visibleSelectable.every((user) => selected.has(user.uid));
   const someVisibleSelected = visibleSelectable.some((user) => selected.has(user.uid));
@@ -1278,88 +1281,94 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
                     : t("monitor.importFollow.emptyFilter")}
               </div>
             ) : (
-              filtered.map((user) => {
-                const status = statuses.get(user.uid);
-                const meta = douyinMeta.get(user.uid);
-                const pooled = !!meta?.inPool && !meta.promotedRoomId;
-                const added = isExisting(user, status);
-                const batchJoin = isBatchUpgradable(user, status);
-                const selectable = canImport(user, status);
-                const checked = selected.has(user.uid);
-                const statusPending = source === "soop" ? soopUnknown.has(user.uid) : source === "bilibili" && pendingUids.has(user.uid);
-                const pendingConfirm = !!status?.roomId && pendingImport.has(status.roomId);
-                return (
-                  <div
-                    key={user.uid}
-                    className={cx(
-                      "flex min-w-0 items-center gap-3 rounded-card px-2 py-2 transition-colors",
-                      selectable ? "hover:bg-raised/60" : "opacity-60",
-                    )}
-                  >
-                    <Checkbox
-                      checked={checked}
-                      disabled={!selectable || importing}
-                      onCheckedChange={() => toggle(user)}
-                      aria-label={user.uname}
-                    />
-                    <FollowAvatar platform={source} user={user} />
-                    <div className="min-w-0 flex-1 overflow-hidden">
-                      <div className="flex min-w-0 items-center gap-2">
-                        <span className="min-w-0 truncate text-body font-medium text-ink" title={user.uname}>
-                          {user.uname}
-                        </span>
-                        {source === "soop" && <span className="truncate text-caption text-faint">{user.uid}</span>}
-                        {status?.isLive && !pendingConfirm ? (
-                          <Chip tone="live">
-                            {t("monitor.importFollow.live")}
-                          </Chip>
-                        ) : null}
-                        {statusPending ? (
-                          <Chip tone="warn">{t("monitor.importFollow.statusPendingChip")}</Chip>
-                        ) : null}
-                        {pendingConfirm ? (
-                          <Chip tone="warn">{t("monitor.importFollow.pendingConfirmChip")}</Chip>
-                        ) : null}
-                        {pooled ? (
-                          <Chip tone="accent">{t("monitor.importFollow.poolChip")}</Chip>
-                        ) : added ? (
-                          <Chip tone="accent">{t("monitor.importFollow.existing")}</Chip>
-                        ) : null}
-                        {batchJoin ? (
-                          <Chip tone="accent">{t("monitor.importFollow.batchJoinChip")}</Chip>
-                        ) : null}
+              <VirtualRows
+                items={filtered}
+                getKey={byUid}
+                estimate={54}
+                filterKey={JSON.stringify([source, group, filter, query])}
+                renderRow={user => {
+                  const status = statuses.get(user.uid);
+                  const meta = douyinMeta.get(user.uid);
+                  const pooled = !!meta?.inPool && !meta.promotedRoomId;
+                  const added = isExisting(user, status);
+                  const batchJoin = isBatchUpgradable(user, status);
+                  const selectable = canImport(user, status);
+                  const checked = selected.has(user.uid);
+                  const statusPending = source === "soop" ? soopUnknown.has(user.uid) : source === "bilibili" && pendingUids.has(user.uid);
+                  const pendingConfirm = !!status?.roomId && pendingImport.has(status.roomId);
+                  return (
+                    <div
+                      key={user.uid}
+                      className={cx(
+                        "flex min-w-0 items-center gap-3 rounded-card px-2 py-2 transition-colors",
+                        selectable ? "hover:bg-raised/60" : "opacity-60",
+                      )}
+                    >
+                      <Checkbox
+                        checked={checked}
+                        disabled={!selectable || importing}
+                        onCheckedChange={() => toggle(user)}
+                        aria-label={user.uname}
+                      />
+                      <FollowAvatar platform={source} user={user} />
+                      <div className="min-w-0 flex-1 overflow-hidden">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span className="min-w-0 truncate text-body font-medium text-ink" title={user.uname}>
+                            {user.uname}
+                          </span>
+                          {source === "soop" && <span className="truncate text-caption text-faint">{user.uid}</span>}
+                          {status?.isLive && !pendingConfirm ? (
+                            <Chip tone="live">
+                              {t("monitor.importFollow.live")}
+                            </Chip>
+                          ) : null}
+                          {statusPending ? (
+                            <Chip tone="warn">{t("monitor.importFollow.statusPendingChip")}</Chip>
+                          ) : null}
+                          {pendingConfirm ? (
+                            <Chip tone="warn">{t("monitor.importFollow.pendingConfirmChip")}</Chip>
+                          ) : null}
+                          {pooled ? (
+                            <Chip tone="accent">{t("monitor.importFollow.poolChip")}</Chip>
+                          ) : added ? (
+                            <Chip tone="accent">{t("monitor.importFollow.existing")}</Chip>
+                          ) : null}
+                          {batchJoin ? (
+                            <Chip tone="accent">{t("monitor.importFollow.batchJoinChip")}</Chip>
+                          ) : null}
+                        </div>
+                        <div className="mt-0.5 truncate text-caption text-faint" title={status?.title}>
+                          {statusPending
+                            ? t(source === "soop" ? "soop.statusPendingHint" : "monitor.importFollow.statusPendingHint")
+                            : pooled
+                              ? t("monitor.importFollow.poolHint")
+                              : status?.roomId
+                                ? status.title || t("monitor.importFollow.unnamed")
+                                : t("monitor.importFollow.noRoom")}
+                        </div>
                       </div>
-                      <div className="mt-0.5 truncate text-caption text-faint" title={status?.title}>
-                        {statusPending
-                          ? t(source === "soop" ? "soop.statusPendingHint" : "monitor.importFollow.statusPendingHint")
-                          : pooled
-                            ? t("monitor.importFollow.poolHint")
-                            : status?.roomId
-                              ? status.title || t("monitor.importFollow.unnamed")
-                              : t("monitor.importFollow.noRoom")}
+                      <div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
+                        {status?.areaName ? (
+                          <span className="hidden max-w-[84px] truncate text-caption text-faint sm:block">
+                            {status.areaName}
+                          </span>
+                        ) : null}
+                        <span className="tnum min-w-[52px] whitespace-nowrap text-right text-caption text-faint">
+                          {statusPending
+                            ? "—"
+                            : pooled
+                              ? t("monitor.importFollow.offline")
+                              : status?.isLive && (status.online ?? 0) > 0
+                                ? t("monitor.importFollow.online", { n: status.online })
+                                : status?.isLive ? "—" : status?.roomId
+                                  ? t("monitor.importFollow.offline")
+                                  : "—"}
+                        </span>
                       </div>
                     </div>
-                    <div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
-                      {status?.areaName ? (
-                        <span className="hidden max-w-[84px] truncate text-caption text-faint sm:block">
-                          {status.areaName}
-                        </span>
-                      ) : null}
-                      <span className="tnum min-w-[52px] whitespace-nowrap text-right text-caption text-faint">
-                        {statusPending
-                          ? "—"
-                          : pooled
-                            ? t("monitor.importFollow.offline")
-                            : status?.isLive && (status.online ?? 0) > 0
-                              ? t("monitor.importFollow.online", { n: status.online })
-                              : status?.isLive ? "—" : status?.roomId
-                                ? t("monitor.importFollow.offline")
-                                : "—"}
-                      </span>
-                    </div>
-                  </div>
-                );
-              })
+                  );
+                }}
+              />
             )}
           </div>
 

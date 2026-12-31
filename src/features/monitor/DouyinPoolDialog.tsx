@@ -5,7 +5,8 @@ import { Checkbox } from "../../components/arc/checkbox/checkbox";
 import { Button, Switch, cx } from "../../components/ui/Controls";
 import InlineAlert from "../../components/ui/InlineAlert";
 import { useNotify } from "../../lib/notify";
-import { usePlatformImage } from "../../lib/platformImage";
+import VirtualRows, { byUid } from "../../components/ui/VirtualRows";
+import PlatformPreview from "../../components/ui/PlatformPreview";
 import {
   describeError,
   douyinPoolRemove,
@@ -23,24 +24,17 @@ type Props = {
 };
 
 function PoolAvatar({ item }: { item: DouyinFollow }) {
-  const src = usePlatformImage("douyin", item.avatarUrl);
-  const [failed, setFailed] = useState<string | null>(null);
-  const initial = (item.uname || "?").slice(0, 1).toUpperCase();
-  if (!src || failed === src) {
-    return (
-      <span className="grid h-8 w-8 shrink-0 place-items-center rounded-full border border-line bg-raised text-caption font-medium text-muted">
-        {initial}
-      </span>
-    );
-  }
   return (
-    <img
-      src={src}
-      alt=""
-      loading="lazy"
-      referrerPolicy="no-referrer"
-      onError={() => setFailed(src)}
-      className="h-8 w-8 shrink-0 rounded-full border border-line object-cover"
+    <PlatformPreview
+      platform="douyin"
+      url={item.avatarUrl}
+      kind="avatar"
+      className="h-8 w-8 rounded-full border border-line bg-raised"
+      fallback={
+        <span className="grid h-full w-full place-items-center text-caption font-medium text-muted">
+          {(item.uname || "?").slice(0, 1).toUpperCase()}
+        </span>
+      }
     />
   );
 }
@@ -61,8 +55,7 @@ export default function DouyinPoolDialog({ open, onOpenChange, items, onChanged 
 
   // 每次打开都从最新快照复位；外部刷新（开播转正、重新导入）时同步行与选择。
   useEffect(() => {
-    if (!open) return;
-    setRows(items);
+    setRows(open ? items : []);
     setSelected(new Set());
     setActionError("");
     // 仅在打开瞬间复位，后续 items 变化由下面的同步 effect 处理。
@@ -73,14 +66,15 @@ export default function DouyinPoolDialog({ open, onOpenChange, items, onChanged 
     if (!open) return;
     setRows(items);
     setSelected((current) => {
+      if (!current.size) return current;
       const valid = new Set(items.map((item) => item.uid));
       const next = new Set([...current].filter((uid) => valid.has(uid)));
       return next.size === current.size ? current : next;
     });
   }, [items, open]);
 
-  const allSelected = rows.length > 0 && rows.every((item) => selected.has(item.uid));
-  const someSelected = rows.some((item) => selected.has(item.uid));
+  const allSelected = rows.length > 0 && selected.size === rows.length;
+  const someSelected = selected.size > 0;
 
   const unnamed = t("monitor.pool.unnamed");
   const displayName = useMemo(
@@ -218,7 +212,7 @@ export default function DouyinPoolDialog({ open, onOpenChange, items, onChanged 
               </div>
 
               <div className="min-h-0 flex-1 overflow-auto py-1">
-                {rows.map((item) => {
+                <VirtualRows items={rows} getKey={byUid} estimate={54} renderRow={item => {
                   const name = displayName(item);
                   const checked = selected.has(item.uid);
                   return (
@@ -268,7 +262,7 @@ export default function DouyinPoolDialog({ open, onOpenChange, items, onChanged 
                       </div>
                     </div>
                   );
-                })}
+                }} />
               </div>
             </>
           )}

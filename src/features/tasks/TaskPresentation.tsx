@@ -1,5 +1,4 @@
 import type { TFunction } from "i18next";
-import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Chip, cx } from "../../components/ui/Controls";
 import type { RecordingInfo } from "../../lib/bindings/RecordingInfo";
@@ -14,7 +13,7 @@ import {
   parseRestoreInfo,
 } from "../monitor/restoreState";
 import { usableQualityName } from "../monitor/streamChoiceText";
-import { usePlatformImage } from "../../lib/platformImage";
+import PlatformPreview from "../../components/ui/PlatformPreview";
 import { lineText, qualityPendingText, qualityText } from "../../lib/platformText";
 import { mediaSpecLabel } from "../recording/mediaSpec";
 import { recordingSpecLines, stripQualityMediaSuffix, type MediaSpecInput } from "../recording/mediaSpecCore";
@@ -304,25 +303,19 @@ export function clipOrdinal(t: TFunction, task: TaskView): string | null {
 }
 
 export function Avatar({ room }: { room: RunRoom | null }) {
-  const src = usePlatformImage(room?.platform ?? "", room?.avatarUrl);
-  const [failed, setFailed] = useState<string | null>(null);
   const name = room?.hostName?.trim() || room?.title?.trim() || "?";
-  const initial = Array.from(name)[0] ?? "?";
-  if (src && failed !== src) {
-    return (
-      <img
-        referrerPolicy="no-referrer"
-        src={src}
-        alt=""
-        className="h-9 w-9 shrink-0 rounded-full border border-line object-cover"
-        onError={() => setFailed(src)}
-      />
-    );
-  }
   return (
-    <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-line bg-raised text-strong font-semibold text-muted">
-      {initial}
-    </span>
+    <PlatformPreview
+      platform={room?.platform ?? ""}
+      url={room?.avatarUrl}
+      kind="avatar"
+      className="h-9 w-9 rounded-full border border-line bg-raised"
+      fallback={
+        <span className="flex h-full w-full items-center justify-center text-strong font-semibold text-muted">
+          {Array.from(name)[0] ?? "?"}
+        </span>
+      }
+    />
   );
 }
 

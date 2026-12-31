@@ -98,6 +98,7 @@ type EmitFn = Arc<dyn Fn(&AppNotice) + Send + Sync>;
 
 struct Hub {
     emit: Option<EmitFn>,
+    image_tunnel_warned: bool,
     store: Option<Arc<dyn PreferenceStore>>,
     prefs_ready: bool,
     notify_error: bool,
@@ -114,6 +115,7 @@ impl Hub {
     fn detached() -> Self {
         Self {
             emit: None,
+            image_tunnel_warned: false,
             store: None,
             prefs_ready: false,
             notify_error: true,
@@ -151,6 +153,15 @@ impl Hub {
                 false
             }
         }
+    }
+
+    fn take_image_warning(&mut self) -> Option<EmitFn> {
+        if self.image_tunnel_warned || !self.prefs_ready || !self.notify_error {
+            return None;
+        }
+        let emit = self.emit.clone()?;
+        self.image_tunnel_warned = true;
+        Some(emit)
     }
 
     fn room_allowed(&self, room_id: &str) -> bool {
@@ -691,6 +702,17 @@ pub fn resolved(platform: &str, purpose: Purpose) {
     notify_timer();
 }
 
+/// 本机 DNS 与隧道不匹配。仅提示一次，不计作代理故障或影响其他用途的选路。
+pub(crate) fn image_tunnel_missing() {
+    let emit = lock_hub().take_image_warning();
+    if let Some(emit) = emit {
+        emit(&AppNotice {
+            kind: "image_tunnel_missing".into(),
+            ..Default::default()
+        });
+    }
+}
+
 /// 完整图片服务经验证双路不可用：只有该入口可登记 image 用途汇总。
 pub fn image_service_blocked(platform: &str) {
     lock_hub().image_service_blocked_at(now_ms(), platform);
@@ -731,6 +753,18 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn image_tunnel_hint_is_once_per_run_and_independent_of_proxy_incidents() {
+        let prefs = MockStore::new(false);
+        let mut hub = Hub::with_parts(Some(prefs.clone()), Some(Arc::new(|_| {})));
+        assert!(hub.take_image_warning().is_none());
+        prefs.set_notify_error(true);
+        hub.refresh_prefs();
+        assert!(hub.take_image_warning().is_some());
+        assert!(hub.take_image_warning().is_none());
+        assert!(hub.incident.is_none() && hub.members.is_empty());
+    }
 
     struct MockStore {
         notify_error: Mutex<bool>,

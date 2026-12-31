@@ -1356,7 +1356,7 @@
     "upgradeThirdParty": "自动切换和 GH-Proxy 会允许第三方 gh-proxy.com 处理公开更新请求。",
     "upgradePreparing": "正在检查安装包…",
     "upgradeVerifying": "正在校验…",
-    "upgradeDaily": "每天自动检查更新",
+    "upgradeAutomatic": "每次启动时自动检查更新，之后每 24 小时检查一次",
     "upgradeLaterInstall": "稍后安装",
     "upgradeInstall": "安装并重启应用",
     "upgradeCancelRemind": "取消提醒",
@@ -2401,6 +2401,10 @@
       "body": "{{host}} 的 {{platform}} 登录已过期，请前往设置 → 账号重新登录或更新凭据",
       "bodyQr": "{{host}} 的 {{platform}} 登录已过期，请前往设置 → 账号重新扫码或更新 Cookie",
       "bodyCookie": "{{host}} 的 {{platform}} 登录已过期，请前往设置 → 账号更新 Cookie"
+    },
+    "imageTunnel": {
+      "title": "部分头像或封面无法加载",
+      "body": "未找到 Fake-IP 隧道。请开启 TUN 模式，或为对应平台启用代理。"
     },
     "proxyUnavailable": {
       "title": "{{platforms}}暂时无法连接",

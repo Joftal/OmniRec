@@ -135,7 +135,7 @@ export function FilterChip({
   active: boolean;
   onClick: () => void;
   children: ReactNode;
-  count?: number;
+  count?: number | "—";
   title?: string;
 }) {
   return (
@@ -163,7 +163,7 @@ export function FilterChip({
         <path d="M2.2 3.4h11.6l-4.6 5.2v4.1l-2.4 1.2V8.6L2.2 3.4Z" strokeLinejoin="round" />
       </svg>
       <span>{children}</span>
-      {typeof count === "number" ? (
+      {count !== undefined ? (
         <span className="tnum text-caption opacity-60">{count}</span>
       ) : null}
     </button>

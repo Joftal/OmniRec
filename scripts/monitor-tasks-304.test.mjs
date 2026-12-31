@@ -317,7 +317,7 @@ test("304 roomViewPatch never swallows first resolution confirmation or mixed fl
         resolveSnapshot = resolve;
       }),
   );
-  sync.patch(firstDims);
+  sync.enqueue(firstDims, () => {});
   resolveSnapshot([initial]);
   const finalList = await refreshPromise;
   assert.equal(finalList[0].recording.videoWidth, 1920);
@@ -527,7 +527,8 @@ test("304 MonitorPage and TasksPage reuse shared report/spec components and keep
   assert.match(monitor, /resolveRoomMediaSpec\(view\)/);
   const rowsInMonitor = monitor.slice(monitor.indexOf("const renderRowCached"), monitor.indexOf("const renderPanel"));
   assert.match(rowsInMonitor, /recordingGapStatus\(t, reportsById\[rowReportId\]\)/);
-  assert.match(rowsInMonitor, /JSON\.stringify\(\{\s*view,\s*gap,/);
+  assert.match(rowsInMonitor, /hit\?\.view === view && hit\.sig === sig/);
+  assert.match(rowsInMonitor, /JSON\.stringify\(\{\s*gap,/);
   assert.doesNotMatch(rowsInMonitor, /RecordingReportNotice|formatRecordingReport/);
   assert.match(monitor, /<RecordingReportNotice report=\{panelReport\} variant="light" detail/);
   assert.match(monitor, /reportLines=\{panelReportLines\}/);

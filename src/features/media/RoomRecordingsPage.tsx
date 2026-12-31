@@ -1,3 +1,4 @@
+import { applyThumbnails } from "./thumbnailBatch";
 import { formatPlaybackError } from "../watch/playbackErrorText";
 import { sanitizeDisplayText } from "../../lib/describeError";
 import { autoMergeSpaceText } from "../tasks/autoMergePlan";
@@ -42,7 +43,7 @@ import PageEmpty from "../../components/ui/PageEmpty";
 import EmptyArt from "../../components/ui/EmptyArt";
 import { useNotify } from "../../lib/notify";
 import { useDanmakuPrefs } from "../../lib/danmakuPrefs";
-import { usePlatformImage } from "../../lib/platformImage";
+import PlatformPreview from "../../components/ui/PlatformPreview";
 import { burnOptionsFromSettings } from "../../lib/burnOptions";
 import BurnDialog, { burnBlockKey } from "./BurnDialog";
 import ChatArchive from "./ChatArchive";
@@ -606,8 +607,6 @@ export default function RoomRecordingsPage({
   autoPlaySameGroup?: boolean;
   onAutoPlaySameGroupChange?: (next: boolean) => void | Promise<void>;
 }) {
-  const [failedAvatar, setFailedAvatar] = useState<string | null>(null);
-  const avatarSrc = usePlatformImage(room.platform, room.avatarUrl);
   const { t, i18n } = useTranslation();
   // 回放页的临时覆盖只属于本页；离开就恢复全局默认。
   useEffect(() => () => useDanmakuPrefs.getState().resetOverride(), []);
@@ -751,7 +750,7 @@ export default function RoomRecordingsPage({
   playPositionRef.current = playPosition;
 
   // 缩略图事件可能比列表先到，先记在 ref 里，下次合并进 items。
-  const thumbsRef = useRef<Record<string, string>>({});
+  const thumbsRef = useRef(new Map<string, string>());
   // 筛选/排序连续变化时只认最后一次请求，避免慢响应覆盖新结果。
   const loadSeq = useRef(0);
   const playingRef = useRef(playing);
@@ -1103,7 +1102,7 @@ export default function RoomRecordingsPage({
         if (seq !== loadSeq.current) return false;
         let withThumbs = page.items.map((item) => ({
           ...item,
-          thumbnailUrl: item.thumbnailUrl ?? thumbsRef.current[item.id] ?? null,
+          thumbnailUrl: item.thumbnailUrl ?? thumbsRef.current.get(item.id) ?? null,
         }));
         if (keepDepth && !keyword && !range && !onlyDanmaku && expandedGroupIdsRef.current.size > 0) {
           const groupIds = Array.from(expandedGroupIdsRef.current);
@@ -1117,7 +1116,7 @@ export default function RoomRecordingsPage({
               if (!byId.has(clip.id)) {
                 byId.set(clip.id, {
                   ...clip,
-                  thumbnailUrl: clip.thumbnailUrl ?? thumbsRef.current[clip.id] ?? null,
+                  thumbnailUrl: clip.thumbnailUrl ?? thumbsRef.current.get(clip.id) ?? null,
                 });
               }
             }
@@ -1193,7 +1192,7 @@ export default function RoomRecordingsPage({
         expandedGroupIdsRef.current.add(group.id);
         const withThumbs = clips.map((clip) => ({
           ...clip,
-          thumbnailUrl: clip.thumbnailUrl ?? thumbsRef.current[clip.id] ?? null,
+          thumbnailUrl: clip.thumbnailUrl ?? thumbsRef.current.get(clip.id) ?? null,
         }));
         setItems((prev) => {
           const byId = new Map(prev.map((item) => [item.id, item]));
@@ -1248,17 +1247,26 @@ export default function RoomRecordingsPage({
     };
   }, [hostId, loadFiles]);
 
-  // 生成好的九宫格封面按 id 替换，不整页重载。
+  // 同一批缩略图只遍历一次已加载条目。限制事件先于列表返回时的临时缓存。
   useEffect(() => {
     if (!isTauri()) return;
     let disposed = false;
     let dispose: (() => void) | undefined;
-    void onMediaThumb((thumb) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const pending = new Map<string, string>();
+    const flush = () => {
+      timer = undefined;
+      const batch = new Map(pending);
+      pending.clear();
+      setItems(prev => applyThumbnails(prev, batch));
+    };
+    void onMediaThumb(({ sessionId, url }) => {
       if (disposed) return;
-      thumbsRef.current[thumb.sessionId] = thumb.url;
-      setItems((prev) =>
-        prev.map((item) => (item.id === thumb.sessionId ? { ...item, thumbnailUrl: thumb.url } : item)),
-      );
+      const cache = thumbsRef.current;
+      cache.set(sessionId, url);
+      if (cache.size > 512) cache.delete(cache.keys().next().value!);
+      pending.set(sessionId, url);
+      timer ??= setTimeout(flush, 50);
     })
       .then((off) => {
         if (disposed) off();
@@ -1267,6 +1275,7 @@ export default function RoomRecordingsPage({
       .catch(() => undefined);
     return () => {
       disposed = true;
+      clearTimeout(timer);
       dispose?.();
     };
   }, []);
@@ -2739,23 +2748,20 @@ export default function RoomRecordingsPage({
           </button>
         }
         prefix={
-          room.avatarUrl && avatarSrc && avatarSrc !== failedAvatar ? (
-            <img
-              referrerPolicy="no-referrer"
-              src={avatarSrc}
-              onError={() => setFailedAvatar(avatarSrc)}
-              alt=""
-              draggable={false}
-              className="h-9 w-9 rounded-panel border border-line object-cover"
-            />
-          ) : (
-            <span
-              className="grid h-9 w-9 place-items-center rounded-panel border border-line text-strong font-semibold text-white/90"
-              style={{ background: PLATFORM_TINT[room.platform] ?? "#3a3f47" }}
-            >
-              {(room.hostName || room.roomKey).slice(0, 1).toUpperCase()}
-            </span>
-          )
+          <PlatformPreview
+            platform={room.platform}
+            url={room.avatarUrl}
+            kind="avatar"
+            className="h-9 w-9 rounded-panel border border-line"
+            fallback={
+              <span
+                className="grid h-full w-full place-items-center text-strong font-semibold text-white/90"
+                style={{ background: PLATFORM_TINT[room.platform] ?? "#3a3f47" }}
+              >
+                {(room.hostName || room.roomKey).slice(0, 1).toUpperCase()}
+              </span>
+            }
+          />
         }
         title={room.hostName || room.roomKey}
         subtitle={
@@ -2885,6 +2891,8 @@ export default function RoomRecordingsPage({
                     ) : cover ? (
                       <img
                         src={cover}
+                        loading="lazy"
+                        decoding="async"
                         alt=""
                         draggable={false}
                         className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"

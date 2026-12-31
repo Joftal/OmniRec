@@ -1,10 +1,12 @@
 //! 平台远端图片的回环资源通道：准入、签发、逐跳校验、限量缓存与同资源合并回源。
 //!
 //! 安全边界：只接受登记平台的 HTTPS 图片域名（按域名边界与 443 端口逐跳复核）；
-//! 回环入口只认签发过的资源 ID，不接受 URL 参数；直连先校验全部解析地址为公网地址
-//! 并固定到已校验地址；失败统一换算成占位图，不把上游地址、令牌写进响应或日志。
+//! 回环入口只认签发过的资源 ID，不接受 URL 参数；直连仅使用已校验的公网地址，
+//! 或经本机 TUN 确认并绑定的 Fake-IP。响应及日志不含上游地址或令牌。
 
-use std::collections::HashMap;
+mod fake_ip;
+
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -16,6 +18,7 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use sha2::{Digest, Sha256};
 use url::Url;
 
+use super::preview::{self, AvatarCache, ImageKind};
 use crate::platform::PlatformError;
 use crate::proxy::{Purpose, Route, Target};
 
@@ -38,7 +41,7 @@ const CACHE_ENTRIES: usize = 96;
 const CACHE_BYTES: usize = 16 * 1024 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_CONCURRENT_FETCHES: usize = 8;
-const IMAGE_ACCEPT: &str = "image/avif,image/webp,image/png,image/jpeg,image/gif,*/*;q=0.5";
+const IMAGE_ACCEPT: &str = "image/webp,image/png,image/jpeg,image/gif,*/*;q=0.5";
 const PLACEHOLDER_PNG_B64: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
 
@@ -335,7 +338,7 @@ async fn read_hop_response(
     })
 }
 
-/// 直连解析器：只返回已校验的公网地址，连接固定到这些地址，TLS 仍按原主机名校验。
+/// 只返回本跳已校验的地址，不二次解析。TLS 仍按原主机名校验。
 struct PinnedResolver {
     host: String,
     addrs: Vec<SocketAddr>,
@@ -708,20 +711,27 @@ async fn attempt_via_pinned_direct(
     if addrs.is_empty() {
         return HopAttempt::Done(Err(FetchError::Network));
     }
-    // 任一解析结果为私网/特殊地址即整体拒绝，避免轮询或重绑定绕过。
-    if addrs.iter().any(|addr| !is_public_ip(addr.ip())) {
-        return HopAttempt::Done(Err(FetchError::Blocked));
-    }
-    let resolver = Arc::new(PinnedResolver { host, addrs });
-    let client = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .user_agent(crate::platform::http::USER_AGENT)
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
         .gzip(true)
         .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .dns_resolver(resolver)
-        .build();
+        .redirect(reqwest::redirect::Policy::none());
+    if !addrs.iter().all(|addr| is_public_ip(addr.ip())) {
+        let Some(destination) = fake_ip::destination(&addrs) else {
+            return HopAttempt::Done(Err(FetchError::Blocked));
+        };
+        let Some(tunnel) = fake_ip::tunnel(destination) else {
+            if crate::proxy::manager().current(route) {
+                crate::proxy::notice::image_tunnel_missing();
+            }
+            return HopAttempt::Done(Err(FetchError::Blocked));
+        };
+        builder = tunnel.bind(builder);
+    }
+    let resolver = Arc::new(PinnedResolver { host, addrs });
+    let client = builder.dns_resolver(resolver).build();
     let Ok(client) = client else {
         return HopAttempt::Done(Err(FetchError::Network));
     };
@@ -885,6 +895,7 @@ async fn fetch_follow(
     revision: u64,
     max_bytes: usize,
     max_hops: usize,
+    kind: ImageKind,
 ) -> Result<(&'static str, Bytes), FetchError> {
     let mut hops = 0usize;
     loop {
@@ -903,6 +914,23 @@ async fn fetch_follow(
             }
             200..=299 => {
                 let mime = check_image_payload(hop.content_type.as_deref(), &hop.body)
+                    .or_else(|| {
+                        // SOOP 的 .jpg 头像可能实际是 GIF 或 PNG。只允许头像重编码路径
+                        // 接收这种错标，原图和表情仍须严格匹配声明。
+                        if platform != "soop"
+                            || kind != ImageKind::Avatar
+                            || !hop
+                                .content_type
+                                .as_deref()?
+                                .split(';')
+                                .next()?
+                                .trim()
+                                .eq_ignore_ascii_case("image/jpeg")
+                        {
+                            return None;
+                        }
+                        sniff_image_type(&hop.body)
+                    })
                     .ok_or(FetchError::BadResponse)?;
                 return Ok((mime, hop.body));
             }
@@ -923,7 +951,15 @@ pub async fn fetch_platform_image(
     let revision = transport.revision(platform);
     let (mime, body) = tokio::time::timeout(
         FETCH_TIMEOUT,
-        fetch_follow(&transport, platform, url, revision, max_bytes, max_hops),
+        fetch_follow(
+            &transport,
+            platform,
+            url,
+            revision,
+            max_bytes,
+            max_hops,
+            ImageKind::Original,
+        ),
     )
     .await
     .map_err(|_| FetchError::Timeout)??;
@@ -938,10 +974,39 @@ pub fn image_scope(platform: &str, raw_url: &str) -> Option<String> {
 }
 
 struct ImageResource {
+    kind: ImageKind,
     platform: String,
     url: Url,
     route_revision: u64,
     expires_at: Instant,
+}
+
+#[derive(Default)]
+struct Resources {
+    entries: HashMap<String, ImageResource>,
+    order: VecDeque<String>,
+}
+
+impl Resources {
+    // 所有地址共用同一 TTL，锁内生成时间保证队首最早过期。提前失效的 ID
+    // 在到达队首时跳过，连同这些空位在内也只保留有界的签发历史。
+    fn issue(&mut self, id: String, resource: ImageResource, now: Instant) {
+        while let Some(oldest) = self.order.front() {
+            if self.entries.len() < MAX_RESOURCES
+                && self.order.len() < MAX_RESOURCES * 2
+                && self
+                    .entries
+                    .get(oldest)
+                    .is_some_and(|entry| entry.expires_at > now)
+            {
+                break;
+            }
+            self.entries.remove(oldest);
+            self.order.pop_front();
+        }
+        self.order.push_back(id.clone());
+        self.entries.insert(id, resource);
+    }
 }
 
 struct CacheEntry {
@@ -975,10 +1040,12 @@ pub enum ServeOutcome {
 pub struct ImageHub {
     transport: Arc<dyn ImageTransport>,
     ttl: Duration,
-    resources: Mutex<HashMap<String, ImageResource>>,
+    resources: Mutex<Resources>,
     cache: Mutex<CacheState>,
     inflight: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     permits: Arc<tokio::sync::Semaphore>,
+    decoders: Arc<tokio::sync::Semaphore>,
+    avatars: Option<Arc<AvatarCache>>,
 }
 
 impl ImageHub {
@@ -986,42 +1053,48 @@ impl ImageHub {
         Self::with_ttl(transport, IMAGE_TTL)
     }
 
+    pub fn with_cache(mut self, root: &std::path::Path) -> Self {
+        self.avatars = Some(Arc::new(AvatarCache::new(root)));
+        self
+    }
+
     fn with_ttl(transport: Arc<dyn ImageTransport>, ttl: Duration) -> Self {
         Self {
             transport,
             ttl,
-            resources: Mutex::new(HashMap::new()),
+            resources: Mutex::default(),
             cache: Mutex::new(CacheState::default()),
             inflight: Mutex::new(HashMap::new()),
             permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_FETCHES)),
+            decoders: Arc::new(tokio::sync::Semaphore::new(2)),
+            avatars: None,
         }
     }
 
     /// 校验并签发一个短期回环资源；只把不透明资源 ID 暴露给调用窗口。
-    pub fn issue(&self, port: u16, token: &str, platform: &str, raw_url: &str) -> Option<String> {
+    pub fn issue(
+        &self,
+        port: u16,
+        token: &str,
+        platform: &str,
+        raw_url: &str,
+        kind: ImageKind,
+    ) -> Option<String> {
         let url = normalize_image_url(platform, raw_url)?;
         let revision = self.transport.revision(platform);
-        let now = Instant::now();
         let id = uuid::Uuid::new_v4().simple().to_string();
         let mut resources = self.resources.lock().unwrap_or_else(|e| e.into_inner());
-        resources.retain(|_, res| res.expires_at > now);
-        if resources.len() >= MAX_RESOURCES {
-            if let Some(oldest) = resources
-                .iter()
-                .min_by_key(|(_, res)| res.expires_at)
-                .map(|(key, _)| key.clone())
-            {
-                resources.remove(&oldest);
-            }
-        }
-        resources.insert(
+        let now = Instant::now();
+        resources.issue(
             id.clone(),
             ImageResource {
+                kind,
                 platform: platform.to_string(),
                 url,
                 route_revision: revision,
                 expires_at: now + self.ttl,
             },
+            now,
         );
         Some(format!("http://127.0.0.1:{port}/i/{token}/{id}"))
     }
@@ -1030,19 +1103,22 @@ impl ImageHub {
         self.resources
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .entries
             .remove(id);
     }
 
     pub async fn serve(&self, id: &str) -> ServeOutcome {
-        let Some((platform, url, route_revision, expires_at)) = self
+        let Some((platform, url, kind, route_revision, expires_at)) = self
             .resources
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .entries
             .get(id)
             .map(|res| {
                 (
                     res.platform.clone(),
                     res.url.clone(),
+                    res.kind,
                     res.route_revision,
                     res.expires_at,
                 )
@@ -1058,12 +1134,17 @@ impl ImageHub {
             self.remove_resource(id);
             return ServeOutcome::Gone;
         }
-        match self.load(&platform, &url).await {
+        let result = self.load(&platform, &url, kind).await;
+        if self.transport.revision(&platform) != route_revision {
+            return ServeOutcome::Gone;
+        }
+        match result {
             Some((mime, body)) => ServeOutcome::Image {
                 mime,
                 body,
                 placeholder: false,
             },
+            None if kind != ImageKind::Original => ServeOutcome::NotFound,
             None => ServeOutcome::Image {
                 mime: PLACEHOLDER_MIME,
                 body: placeholder_png(),
@@ -1133,14 +1214,19 @@ impl ImageHub {
         }
     }
 
-    async fn load(&self, platform: &str, url: &Url) -> Option<(&'static str, Bytes)> {
+    async fn load(
+        &self,
+        platform: &str,
+        url: &Url,
+        kind: ImageKind,
+    ) -> Option<(&'static str, Bytes)> {
         let scope = self.transport.scope(platform, url)?;
         if scope.revision != self.transport.revision(platform) {
             return None;
         }
         // 路由版本显式进入缓存键，不依赖传输层把版本拼进 key。
         let key = format!(
-            "{platform}\n{}\n{}\n{}",
+            "{platform}\n{kind:?}\n{}\n{}\n{}",
             url.as_str(),
             scope.revision,
             scope.key
@@ -1162,6 +1248,21 @@ impl ImageHub {
         if let Some(hit) = self.cache_get(&key) {
             return Some(hit);
         }
+        // 磁盘命中不排在慢网络请求后面。解码、目录整理均离开异步运行线程。
+        let avatars = self.avatars.clone().filter(|_| kind == ImageKind::Avatar);
+        if let Some(cache) = avatars.clone() {
+            let id = key.clone();
+            let permit = self.decoders.clone().acquire_owned().await.ok()?;
+            if let Ok(Some(body)) = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                cache.read(&id)
+            })
+            .await
+            {
+                self.cache_put(key, "image/webp", body.clone());
+                return Some(("image/webp", body));
+            }
+        }
         let _permit = self.permits.clone().acquire_owned().await.ok()?;
         let (mime, body) = tokio::time::timeout(
             FETCH_TIMEOUT,
@@ -1172,14 +1273,31 @@ impl ImageHub {
                 scope.revision,
                 MAX_IMAGE_BYTES,
                 MAX_REDIRECTS,
+                kind,
             ),
         )
         .await
         .ok()?
         .ok()?;
+        let (mime, body) = if kind == ImageKind::Original {
+            (mime, body)
+        } else {
+            let permit = self.decoders.clone().acquire_owned().await.ok()?;
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                preview::render(&body, kind)
+            })
+            .await
+            .ok()??
+        };
         // 回源期间线路/版本已变化时不写入缓存，交由下一次请求按新版本重签。
-        if self.transport.revision(platform) != scope.revision {
+        if self.transport.scope(platform, url).as_ref() != Some(&scope) {
             return None;
+        }
+        if let Some(cache) = avatars {
+            let id = key.clone();
+            let bytes = body.clone();
+            let _ = tokio::task::spawn_blocking(move || cache.write(&id, &bytes)).await;
         }
         self.cache_put(key, mime, body.clone());
         Some((mime, body))
@@ -1281,7 +1399,9 @@ mod tests {
     }
 
     fn issue_id(hub: &ImageHub, platform: &str, url: &str) -> String {
-        let signed = hub.issue(8080, "tok", platform, url).expect("应可签发");
+        let signed = hub
+            .issue(8080, "tok", platform, url, ImageKind::Original)
+            .expect("应可签发");
         assert!(signed.starts_with("http://127.0.0.1:8080/i/tok/"));
         signed.rsplit('/').next().unwrap().to_string()
     }
@@ -1295,6 +1415,133 @@ mod tests {
                 placeholder,
             } => (placeholder, mime, body),
             _ => panic!("应返回图片或占位"),
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_platform_avatars_coalesce_cold_requests_and_reuse_hot_and_disk_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([1, 2, 3, 255]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let transport = FakeTransport::new(move |_, _| Ok(hop(200, "image/png", png.get_ref())));
+        let samples = [
+            ("bilibili", "i0.hdslb.com"),
+            ("douyu", "rpic.douyucdn.cn"),
+            ("huya", "huyaimg.msstatic.com"),
+            ("douyin", "p3-pc.douyinpic.com"),
+            ("soop", "profile.img.sooplive.com"),
+        ];
+        let mut urls = Vec::new();
+        for (platform, host) in samples {
+            for index in 0..10 {
+                let raw = format!("https://{host}/avatar/{index}.png");
+                urls.push((platform, normalize_image_url(platform, &raw).unwrap()));
+            }
+        }
+        for _ in 0..2 {
+            let hub = ImageHub::new(transport.clone()).with_cache(root.path());
+            for _ in 0..2 {
+                let requests = urls
+                    .iter()
+                    .cycle()
+                    .take(500)
+                    .map(|(platform, url)| hub.load(platform, url, ImageKind::Avatar));
+                let results = futures_util::future::join_all(requests).await;
+                assert!(results
+                    .iter()
+                    .all(|result| matches!(result, Some(("image/webp", _)))));
+                assert_eq!(transport.fetched(), urls.len());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn soop_mislabeled_avatar_is_reencoded_once_and_only_static_cache_persists() {
+        let root = tempfile::tempdir().unwrap();
+        let mut bytes = Vec::new();
+        {
+            let mut gif = image::codecs::gif::GifEncoder::new(&mut bytes);
+            for color in [[255, 0, 0, 255], [0, 255, 0, 255]] {
+                gif.encode_frame(image::Frame::new(image::RgbaImage::from_pixel(
+                    6,
+                    6,
+                    image::Rgba(color),
+                )))
+                .unwrap();
+            }
+        }
+        let transport = FakeTransport::new(move |_, _| Ok(hop(200, "image/jpeg", &bytes)));
+        let hub = ImageHub::new(transport.clone()).with_cache(root.path());
+        let url =
+            normalize_image_url("soop", "https://profile.img.sooplive.com/avatar.jpg").unwrap();
+        let (one, two) = tokio::join!(
+            hub.load("soop", &url, ImageKind::Avatar),
+            hub.load("soop", &url, ImageKind::Avatar)
+        );
+        assert_eq!(one, two);
+        let (mime, data) = one.unwrap();
+        assert_eq!(mime, "image/webp");
+        assert_eq!(transport.fetched(), 1);
+        let restarted = ImageHub::new(transport.clone()).with_cache(root.path());
+        assert_eq!(
+            restarted
+                .load("soop", &url, ImageKind::Avatar)
+                .await
+                .unwrap()
+                .1,
+            data
+        );
+        assert_eq!(transport.fetched(), 1);
+        let changed = url.join("/changed.jpg").unwrap();
+        assert!(restarted
+            .load("soop", &changed, ImageKind::Avatar)
+            .await
+            .is_some());
+        transport.bump();
+        assert!(restarted
+            .load("soop", &url, ImageKind::Avatar)
+            .await
+            .is_some());
+        assert_eq!(transport.fetched(), 3);
+        assert!(restarted
+            .load("soop", &url, ImageKind::Cover)
+            .await
+            .is_none());
+        assert!(restarted
+            .load("soop", &url, ImageKind::Original)
+            .await
+            .is_none());
+        let other = normalize_image_url("bilibili", "https://i0.hdslb.com/avatar.jpg").unwrap();
+        assert!(restarted
+            .load("bilibili", &other, ImageKind::Avatar)
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn static_preview_errors_are_not_transparent_successes() {
+        for (mime, body) in [
+            ("text/html", PNG),
+            ("image/jpeg", b"<svg></svg>".as_slice()),
+            ("image/jpeg", PNG),
+        ] {
+            let transport = FakeTransport::new(move |_, _| Ok(hop(200, mime, body)));
+            let hub = ImageHub::new(transport);
+            let url = hub
+                .issue(
+                    80,
+                    "test",
+                    "soop",
+                    "https://profile.img.sooplive.com/a.jpg",
+                    ImageKind::Avatar,
+                )
+                .unwrap();
+            assert!(matches!(
+                hub.serve(url.rsplit('/').next().unwrap()).await,
+                ServeOutcome::NotFound
+            ));
         }
     }
 
@@ -1461,12 +1708,39 @@ mod tests {
         assert_eq!((decoded.width(), decoded.height()), (1, 1));
     }
 
+    #[test]
+    fn issue_many_bounds_history_and_evicts_oldest_active_resource() {
+        let hub = ImageHub::new(FakeTransport::new(|_, _| unreachable!()));
+        let issue = || issue_id(&hub, "bilibili", "https://i0.hdslb.com/a.png");
+        let first = issue();
+        let invalidated = issue();
+        let second = issue();
+        hub.remove_resource(&invalidated);
+        for _ in 2..MAX_RESOURCES {
+            issue();
+        }
+        assert!(hub.resources.lock().unwrap().entries.contains_key(&first));
+        let newest = issue();
+        let resources = hub.resources.lock().unwrap();
+        assert_eq!(resources.entries.len(), MAX_RESOURCES);
+        assert!(!resources.entries.contains_key(&first));
+        assert!(resources.entries.contains_key(&second));
+        assert!(resources.entries.contains_key(&newest));
+        assert!(resources.order.len() <= MAX_RESOURCES * 2);
+    }
+
     #[tokio::test]
     async fn hub_serves_caches_and_rejects_unknown_resources() {
         let transport = FakeTransport::new(|_, _| Ok(hop(200, "image/png", PNG)));
         let hub = ImageHub::new(transport.clone());
         assert!(hub
-            .issue(8080, "tok", "bilibili", "https://evil.com/a.png")
+            .issue(
+                8080,
+                "tok",
+                "bilibili",
+                "https://evil.com/a.png",
+                ImageKind::Original
+            )
             .is_none());
         let id = issue_id(&hub, "bilibili", "https://i0.hdslb.com/a.png");
         let id2 = issue_id(&hub, "bilibili", "https://i0.hdslb.com/a.png");

@@ -167,6 +167,14 @@ pub async fn rooms_list(state: State<'_, AppState>) -> Result<Vec<RoomView>, App
     .map_err(|err| AppError::Internal(err.to_string()))?
 }
 
+#[tauri::command]
+pub async fn room_aux_counts(state: State<'_, AppState>) -> Result<(i64, i64), AppError> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || db.room_aux_counts())
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
+}
+
 /// 已移除的直播间：房间信息 + 剩余录像汇总，供监控页底部入口找回。
 #[tauri::command]
 pub async fn removed_rooms(state: State<'_, AppState>) -> Result<Vec<RemovedRoom>, AppError> {
@@ -704,6 +712,17 @@ fn map_douyin_error(err: crate::platform::PlatformError) -> AppError {
     }
 }
 
+fn mark_douyin_membership(db: &crate::db::Db, items: &mut [DouyinFollow]) -> Result<(), AppError> {
+    let by_uid = db.douyin_follow_membership(items)?;
+    for item in items {
+        if let Some(promoted) = by_uid.get(&item.uid) {
+            item.in_pool = true;
+            item.promoted_room_id = promoted.clone();
+        }
+    }
+    Ok(())
+}
+
 /// 抖音关注列表的一页；顺带标记哪些关注已经在关注池里。
 #[tauri::command]
 pub async fn douyin_follow_page(
@@ -714,15 +733,7 @@ pub async fn douyin_follow_page(
     let mut page = crate::platform::douyin_follow::fetch_follow_page(cursor.as_deref())
         .await
         .map_err(map_douyin_error)?;
-    let pool = state.db.list_douyin_follows()?;
-    let by_uid: std::collections::HashMap<&str, &DouyinFollow> =
-        pool.iter().map(|item| (item.uid.as_str(), item)).collect();
-    for item in &mut page.items {
-        if let Some(saved) = by_uid.get(item.uid.as_str()) {
-            item.in_pool = true;
-            item.promoted_room_id = saved.promoted_room_id.clone();
-        }
-    }
+    mark_douyin_membership(&state.db, &mut page.items)?;
     Ok(page)
 }
 
@@ -739,22 +750,17 @@ pub async fn douyin_live_follows(
         .into_iter()
         .map(crate::platform::douyin_follow::live_follow_to_douyin_follow)
         .collect();
-    let pool = state.db.list_douyin_follows()?;
-    let by_uid: std::collections::HashMap<&str, &DouyinFollow> =
-        pool.iter().map(|item| (item.uid.as_str(), item)).collect();
-    for item in &mut items {
-        if let Some(saved) = by_uid.get(item.uid.as_str()) {
-            item.in_pool = true;
-            item.promoted_room_id = saved.promoted_room_id.clone();
-        }
-    }
+    mark_douyin_membership(&state.db, &mut items)?;
     Ok(items)
 }
 
 /// 待首播关注池列表：只返回尚未转成正式房间的抖音关注。
 #[tauri::command]
-pub fn douyin_pool_list(state: State<'_, AppState>) -> Result<Vec<DouyinFollow>, AppError> {
-    state.db.pending_douyin_follows()
+pub async fn douyin_pool_list(state: State<'_, AppState>) -> Result<Vec<DouyinFollow>, AppError> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || db.pending_douyin_follows())
+        .await
+        .map_err(|err| AppError::Internal(err.to_string()))?
 }
 
 /// 修改待首播关注项的监控与自动录制开关。
@@ -789,19 +795,14 @@ pub fn douyin_pool_add(
 ) -> Result<DouyinPoolAddResult, AppError> {
     let monitor = monitor.unwrap_or(true);
     let auto_record = monitor && auto_record.unwrap_or(false);
-    let existing: std::collections::HashSet<String> = state
-        .db
-        .list_douyin_follows()?
-        .into_iter()
-        .map(|item| item.uid)
-        .collect();
+    let existing = state.db.douyin_follow_membership(&items)?;
     let mut added = 0u32;
     let mut updated = 0u32;
     for item in items {
         if item.uid.trim().is_empty() {
             continue;
         }
-        if existing.contains(&item.uid) {
+        if existing.contains_key(&item.uid) {
             updated += 1;
         } else {
             added += 1;

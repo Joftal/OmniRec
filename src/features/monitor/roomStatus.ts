@@ -91,3 +91,11 @@ export function recordingStatus(t: TFunction, { room, recording, recordingTransi
     detail: [t("monitor.lastResult"), result, cause].filter(Boolean).join(" · "),
   };
 }
+
+/** 只用已确认的房态选择封面。停播后数据库仍可能有上一场的 coverUrl。 */
+export function roomPreview({ room, recording, error }: RoomView) {
+  if (room.isLive) return room.coverUrl?.trim() ? "cover" : "unknown";
+  // error 也可能来自房态检测失败，不能把无法确认的状态画成已离线。
+  if (recording || error || room.lastCheckedAt == null) return "unknown";
+  return "offline";
+}

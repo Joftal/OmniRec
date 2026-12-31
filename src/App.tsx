@@ -7,6 +7,7 @@ import { ToastStack } from "./components/arc/toast-stack/toast-stack";
 import { UndoToast } from "./components/arc/undo-toast/undo-toast";
 import ResizeHandles from "./components/ResizeHandles";
 import MonitorPage from "./features/monitor/MonitorPage";
+import { MonitorPreviewCache } from "./features/monitor/roomListIndex";
 import type { PageKey, SettingsSaveResult, SettingsSyncBridge } from "./features/settings/SettingsView";
 import type { AccountFocusTarget } from "./features/settings/AccountSection";
 import type { WatchSeed } from "./features/watch/WatchPage";
@@ -215,7 +216,9 @@ export default function App() {
   // 观看页全屏时收起顶栏，把整块窗口让给画面。
   const [immersive, setImmersive] = useState(false);
   const persistSeq = useRef(0);
-  const [theme, setTheme] = useState<ThemeMode>("light");
+  const [theme, setTheme] = useState<ThemeMode>(() =>
+    resolveThemeModePreference(typeof document !== "undefined" ? document.documentElement.dataset.startupTheme : null),
+  );
   // 同场连播在设置页与录像播放器共用同一份持久设置；播放器切换只写该字段。
   const [autoPlaySameGroup, setAutoPlaySameGroup] = useState(false);
   const autoPlaySameGroupRef = useRef(false);
@@ -225,11 +228,12 @@ export default function App() {
   if (!preferenceIntentsRef.current) preferenceIntentsRef.current = createPreferenceIntents();
   const preferenceIntents = preferenceIntentsRef.current;
   // 实际生效的明暗（theme=system 时取系统值），顶栏的 ThemeSwitch 只看这个。
-  const [appearance, setAppearance] = useState<Theme>("light");
+  const [appearance, setAppearance] = useState<Theme>(() => resolveTheme(theme));
   // 统一管理顶栏 320ms 延迟应用、撤销即时应用与回包校正，保证逻辑主题、实际明暗和 DOM 一致。
   const themeCoordinatorRef = useRef<ReturnType<typeof createThemeCoordinator> | null>(null);
   if (!themeCoordinatorRef.current) {
     themeCoordinatorRef.current = createThemeCoordinator({
+      initialTheme: theme,
       intents: preferenceIntents,
       setThemeState: (nextTheme, nextAppearance) => {
         setTheme(nextTheme);
@@ -258,6 +262,7 @@ export default function App() {
   const [roomFiles, setRoomFiles] = useState<RoomRecord | null>(null);
   const [taskSeed, setTaskSeed] = useState<{ roomId: string; nonce: number } | null>(null);
   const [monitorSeed, setMonitorSeed] = useState<{ roomId: string; nonce: number } | null>(null);
+  const [monitorPreview] = useState(() => new MonitorPreviewCache());
   // 通知开关按事件分三类：录制、异常、登录失效。
   const notifyRef = useRef<Settings | null>(null);
   // 退出被任务拦下：null = 没有提示；[] = 任务已清空，可以安全退出。
@@ -668,7 +673,6 @@ export default function App() {
   // 成功后通知等待中的代理摘要；保存/撤销的新偏好会立即使迟到读取失效，卸载时取消定时器。
   useEffect(() => {
     if (!isTauri()) return;
-    let fallbackThemeApplied = false;
     const loader = createProxyPreferenceLoader<Settings>({
       load: (current) => settingsConfirmation.readIfCurrent(settingsGet, current),
       onLoaded: (settings) => {
@@ -687,14 +691,7 @@ export default function App() {
       },
       onReady: () => proxyKickRef.current?.(),
       onError: (err) => {
-        if (
-          !proxyPrefsReadyRef.current &&
-          !fallbackThemeApplied &&
-          preferenceIntents.version("theme") === 0
-        ) {
-          fallbackThemeApplied = true;
-          applyTheme("light");
-        }
+        // 保留建窗时的主题，等待偏好重试成功或用户主动切换。
         console.warn("notice preferences unavailable", err);
       },
     });
@@ -859,12 +856,15 @@ export default function App() {
           (key, params) => (params ? tRef.current(key, params) : tRef.current(key)),
           (value) => qualityText(value),
         );
-        sendSystem(title, body);
+        // 图片网络提示只在应用内显示，不为单张图片发送系统通知。
+        if (notice.kind !== "image_tunnel_missing") sendSystem(title, body);
         notify.toast({
           type: toastType,
           title,
           description: body,
-          ...(notice.kind === "soop_access" && actionLabel && notice.roomId
+          ...(notice.kind === "image_tunnel_missing" && actionLabel
+            ? { action: { label: actionLabel, onClick: () => openProxyRef.current() } }
+            : notice.kind === "soop_access" && actionLabel && notice.roomId
             ? { action: { label: actionLabel, onClick: () => openNoticeRoom.current(notice.roomId) } }
             : {}),
         });
@@ -1075,6 +1075,7 @@ export default function App() {
             </Suspense>
           ) : (
             <MonitorPage
+              previewCache={monitorPreview}
               seed={monitorSeed}
               onSeedApplied={() => setMonitorSeed(null)}
               onOpenWatch={(ids, kind) => {

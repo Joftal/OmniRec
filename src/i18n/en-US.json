@@ -1356,7 +1356,7 @@
     "upgradeThirdParty": "Auto and GH-Proxy allow gh-proxy.com to handle public update requests.",
     "upgradePreparing": "Checking package…",
     "upgradeVerifying": "Verifying…",
-    "upgradeDaily": "Check daily for updates",
+    "upgradeAutomatic": "Check for updates on startup and every 24 hours",
     "upgradeLaterInstall": "Install later",
     "upgradeInstall": "Install and restart",
     "upgradeCancelRemind": "Cancel reminder",
@@ -2401,6 +2401,10 @@
       "body": "The {{platform}} login for {{host}} expired. Open Settings → Account to sign in again or update your credential",
       "bodyQr": "The {{platform}} login for {{host}} expired. Open Settings → Account to scan again or update the cookie",
       "bodyCookie": "The {{platform}} login for {{host}} expired. Open Settings → Account to update the cookie"
+    },
+    "imageTunnel": {
+      "title": "Some images couldn’t load",
+      "body": "For Fake-IP, enable TUN mode or use a proxy."
     },
     "proxyUnavailable": {
       "title": "{{platforms}} temporarily unavailable",

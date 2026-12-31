@@ -754,23 +754,44 @@ test("mergeDouyinFollow keeps live-feed metadata when following pages are offlin
 test("Douyin import keeps start time and source together, without carrying an old title into a new live", () => {
   const feed = {
     uid: "live-1", uname: "主播", isLive: true, webRid: "101", internalRoomId: "1011",
-    startedAt: 1700000060, startedAtSource: "start_time", title: "决赛",
+    startedAt: 1700000060, startedAtSource: "start_time", title: "决赛", coverUrl: "old.jpg",
   };
-  const list = { ...feed, startedAt: 1700000000, startedAtSource: "create_time", title: "" };
+  const list = { ...feed, startedAt: 1700000000, startedAtSource: "create_time", title: "", coverUrl: null };
   const merged = mergeDouyinFollow(feed, list);
   assert.equal(merged.startedAt, feed.startedAt);
   assert.equal(merged.startedAtSource, "start_time");
   assert.equal(merged.title, "决赛");
-  const later = mergeDouyinFollow(feed, { ...feed, startedAt: 1700000360, title: "" });
+  assert.equal(merged.coverUrl, "old.jpg");
+  const later = mergeDouyinFollow(feed, { ...feed, startedAt: 1700000360, title: "", coverUrl: null });
+  assert.equal(later.coverUrl, null);
   assert.equal(later.title, "");
   const changed = mergeDouyinFollow(feed, { ...list, internalRoomId: "1012" });
   assert.equal(changed.title, "");
+  assert.equal(changed.coverUrl, null);
+  assert.equal(mergeDouyinFollow({ ...feed, isLive: false }, list).coverUrl, null);
   assert.equal(changed.startedAtSource, "create_time");
   for (const meta of [merged, changed]) {
     const { roomInputs } = planDouyinImport([], [{ user: { uid: "live-1", uname: "主播" }, meta }]);
     assert.equal(roomInputs[0].startedAt, meta.startedAt);
     assert.equal(roomInputs[0].startedAtSource, meta.startedAtSource);
   }
+});
+
+test("Douyin import indexes a mixed room list once and ignores matching IDs on other platforms", () => {
+  let reads = 0;
+  const rooms = Array.from({length: 5000}, (_, i) => ({
+    platform: i % 5 ? "soop" : "douyin", id: String(i),
+    get roomKey() { reads++; return "web-" + i; },
+    platformUid: "uid-" + i, internalRoomId: String(10000 + i),
+  }));
+  const chosen = Array.from({length: 1000}, (_, i) => ({
+    user: { uid: "uid-" + i, uname: "test" }, meta: { uid: "uid-" + i, isLive: false },
+  }));
+  const plan = planDouyinImport(rooms, chosen);
+  assert.equal(plan.pending.length, 800);
+  assert.equal(plan.roomInputs.length, 200);
+  assert.equal(plan.roomInputs.at(-1).roomId, "web-995");
+  assert.ok(reads <= rooms.length + chosen.length);
 });
 
 test("SOOP accepts a partial preview but blocks empty, failed, refreshing and duplicate submissions", () => {
@@ -1905,14 +1926,14 @@ test("F-66 CloseDialog stays mounted for exit animation and App polling depends 
   assert.doesNotMatch(app, /\{closeTasks \? \(\s*<CloseDialog/);
 });
 
-test("F-66 MonitorPage propagates preload errors on double 404 and clears stale selectedId after load", () => {
+test("F-66 failed previews use a local fallback and MonitorPage clears stale selectedId after load", () => {
   const monitor = readFileSync(new URL("../src/features/monitor/MonitorPage.tsx", import.meta.url), "utf8");
-  const stable = monitor.slice(monitor.indexOf("function StableImage("), monitor.indexOf("function Avatar("));
-  assert.match(stable, /let cancelled = false;/);
-  assert.match(stable, /image\.onerror = \(\) => \{\s*if \(!cancelled\) onError\?\.\(\);\s*\};/);
-  assert.doesNotMatch(stable, /image\.onerror = \(\) => undefined/);
-  assert.match(stable, /return \(\) => \{\s*cancelled = true;\s*\};/);
-  assert.match(monitor, /const failedUrls|failedUrls/);
+  const preview = readFileSync(new URL("../src/components/ui/PlatformPreview.tsx", import.meta.url), "utf8");
+  assert.match(preview, /onError=\{\(\) => setFailed\(src\)\}/);
+  assert.match(preview, /if \(!src\) return <>\{fallback\}/);
+  assert.match(preview, /if \(failed === src\) return <>\{fallback\}/);
+  assert.match(preview, /observer\?\.unobserve\(element\)/);
+  assert.doesNotMatch(monitor, /new Image\(/);
 
   assert.match(monitor, /const hasSelectedRoom = selectedId !== null && views\.some\(\(view\) => view\.room\.id === selectedId\);/);
   assert.match(
@@ -2107,38 +2128,22 @@ test("F-57 F-66 new copy is localized in both locales and business callers pass 
 test("remote images use platformImage routing and never fall back to original URLs", () => {
   const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
   const monitor = read("../src/features/monitor/MonitorPage.tsx");
-  const stable = monitor.slice(monitor.indexOf("function StableImage("), monitor.indexOf("function AvatarFallback("));
-  assert.match(stable, /usePlatformImage\(platform, url\)/);
-  assert.match(stable, /image\.src = resolved;/);
-  assert.doesNotMatch(stable, /image\.src = url;/);
-  assert.doesNotMatch(stable, /src=\{url\}/);
-  assert.match(stable, /shown\.platform === platform && shown\.url === url && shown\.src === resolved/);
-  assert.match(monitor, /const failedUrls = useState|failedUrls/);
-
+  const preview = read("../src/components/ui/PlatformPreview.tsx");
+  assert.match(preview, /usePlatformImage\(platform, url, kind\)/);
+  assert.match(preview, /src=\{src\}/);
+  assert.doesNotMatch(preview, /src=\{url\}/);
+  assert.match(monitor, /url=\{room\.coverUrl\}/);
+  assert.match(monitor, /if \(mode === "offline"\)[\s\S]*offline-thumb/);
+  assert.match(monitor, /if \(mode !== "cover"\) return placeholder/);
+  assert.doesNotMatch(monitor.slice(monitor.indexOf("function Thumb("), monitor.indexOf("function SortHead(")), /avatarUrl/);
   const follows = read("../src/features/monitor/ImportFollowsDialog.tsx");
-  assert.match(follows, /usePlatformImage\(platform, user\.avatarUrl\)/);
   assert.match(follows, /<FollowAvatar platform=\{source\} user=\{user\} \/>/);
-  assert.doesNotMatch(follows, /src=\{user\.avatarUrl\}/);
-
-  const pool = read("../src/features/monitor/DouyinPoolDialog.tsx");
-  assert.match(pool, /usePlatformImage\("douyin", item\.avatarUrl\)/);
-  assert.doesNotMatch(pool, /src=\{item\.avatarUrl\}/);
-
-  const tasks = read("../src/features/tasks/TaskPresentation.tsx");
-  assert.match(tasks, /usePlatformImage\(room\?\.platform \?\? "", room\?\.avatarUrl\)/);
-  assert.doesNotMatch(tasks, /src=\{room\.avatarUrl\}/);
-
-  const roomMedia = read("../src/features/media/RoomRecordingsPage.tsx");
-  assert.match(roomMedia, /usePlatformImage\(room\.platform, room\.avatarUrl\)/);
-  assert.doesNotMatch(roomMedia, /src=\{room\.avatarUrl\}/);
-  // 本地缩略图直接显示，不经过远端图片入口。
-  assert.match(roomMedia, /src=\{cover\}/);
-
-  const watch = read("../src/features/watch/WatchPage.tsx");
-  assert.match(watch, /usePlatformImage\(platform, url\)/);
-  assert.doesNotMatch(watch, /src=\{view\.room\.avatarUrl\}/);
-  assert.doesNotMatch(watch, /src=\{room\.avatarUrl\}/);
-  assert.doesNotMatch(watch, /src=\{room\?\.avatarUrl\}/);
+  for (const path of ["monitor/ImportFollowsDialog", "monitor/DouyinPoolDialog", "tasks/TaskPresentation", "media/RoomRecordingsPage", "watch/WatchPage"]) {
+    const source = read("../src/features/" + path + ".tsx");
+    assert.match(source, /<PlatformPreview[^>]*kind="avatar"/);
+    assert.doesNotMatch(source, /src=\{[^}]*avatarUrl/);
+  }
+  assert.match(read("../src/features/media/RoomRecordingsPage.tsx"), /src=\{cover\}/);
 
   const canvas = read("../src/features/watch/DanmakuCanvas.tsx");
   assert.match(canvas, /platformImage\("bilibili", emote\.url\)/);
@@ -2897,7 +2902,12 @@ test("监控页、录制文件与观看页边角胶囊统一复用共享样式�
   const thumbBlock = monitor.slice(thumbStart, thumbEnd);
 
   assert.doesNotMatch(thumbBlock, /bg-gradient-to-[bt]|media-caption|lastAt|recent\(|compactNumber|"REC"|"LIVE"|MEDIA_CORNER_BADGE/);
-  assert.equal((monitor.match(/<Thumb room=\{room\} \/>/g) ?? []).length, 2);
+  assert.equal((monitor.match(/<Thumb\b/g) ?? []).length, 2);
+  assert.match(monitor, /<Thumb view=\{view\} cacheOnly=\{!!preview\} \/>/);
+  assert.match(monitor, /<Avatar room=\{room\} size=\{26\} cacheOnly=\{!!preview\} \/>/);
+  assert.match(monitor, /<Thumb view=\{view\} detail \/>/);
+  const preview = readFileSync(new URL("../src/components/ui/PlatformPreview.tsx", import.meta.url), "utf8");
+  assert.match(preview, /!props.cacheOnly && visible && props.url \? <VisiblePreview/);
   assert.match(monitor, /picked:\s*picked\.has\(room\.id\),\s*picking:\s*picked\.size > 0,/);
   assert.match(monitor, /monitor-row group\/row/);
   assert.match(
