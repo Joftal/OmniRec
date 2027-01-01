@@ -162,31 +162,10 @@ pub fn upstream(code: i64, message: &str) -> Error {
         message: message.into(),
     }
 }
-fn retry_after(raw: Option<&str>, now: std::time::SystemTime) -> u64 {
-    let Some(raw) = raw.map(str::trim) else {
-        return 30;
-    };
-    let secs = if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
-        raw.parse::<u64>().ok()
-    } else {
-        httpdate::parse_http_date(raw)
-            .ok()
-            .and_then(|at| at.duration_since(now).ok())
-            .map(|d| d.as_secs() + u64::from(d.subsec_nanos() > 0))
-    };
-    secs.unwrap_or(30).clamp(1, 86400)
-}
 pub async fn read(response: reqwest::Response) -> Result<Value, Error> {
     let code = response.status().as_u16();
     if code == 429 {
-        let wait = retry_after(
-            response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|h| h.to_str().ok()),
-            std::time::SystemTime::now(),
-        );
-        return Err(Error::SoopRateLimited { retry_after: wait });
+        return Err(Error::upstream_limit("SOOP", &response));
     }
     if code != 200 {
         return Err(upstream(
@@ -310,6 +289,10 @@ async fn station(id: &str, purpose: Purpose) -> Result<RoomInfo, Error> {
     if !valid_id(id) {
         return Err(malformed());
     }
+    #[cfg(test)]
+    if tests::LIVE_QUERIES.try_with(|_| ()).is_ok() {
+        return info(id, id, &json!({"broad_no": 123, "user_id": id}), None);
+    }
     let url = format!("https://chapi.sooplive.com/api/{id}/station");
     let r = http::execute(
         ID,
@@ -332,6 +315,15 @@ async fn channel_raw(
     quality: Option<&str>,
     password: &str,
 ) -> Result<Value, Error> {
+    #[cfg(test)]
+    if let Ok(password_room) = tests::LIVE_QUERIES.try_with(tests::LiveQueries::enter) {
+        assert!(quality.is_none());
+        if password_room {
+            return Ok(json!({"RESULT":1,"BJID":id,"BNO":no,"BPWD":1}));
+        }
+        tokio::task::yield_now().await;
+        return Err(Error::NotLive);
+    }
     let mut fields = vec![
         ("from_api", "0"),
         ("mode", "landing"),
@@ -610,6 +602,14 @@ pub(crate) async fn replay_plan(id: &str, qn: u32) -> Result<StreamPlan, Error> 
 // Recorders waiting for a shared login resume through plan(), while failed
 // lookups use replay_plan(). Both compete for the same network slots.
 static PLAN_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+static ROOM_AUTH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn plan_slot() -> tokio::sync::SemaphorePermit<'static> {
+    PLAN_SLOTS
+        .acquire()
+        .await
+        .expect("SOOP plan gate never closes")
+}
 
 async fn resolve_plan(
     id: &str,
@@ -621,27 +621,24 @@ async fn resolve_plan(
     let identity = soop_auth::identity();
     let operation = crate::account::current_login_operation(ID);
     let started = std::time::Instant::now();
-    let room = {
-        let _slot = PLAN_SLOTS
-            .acquire()
-            .await
-            .expect("SOOP plan gate never closes");
-        if version != credential::generation(ID)
-            || identity != soop_auth::identity()
-            || operation != crate::account::current_login_operation(ID)
-        {
-            return Err(upstream(-606, "SOOP 登录状态已变化，请重新取流"));
-        }
-        station(id, Purpose::Stream).await?
-    };
+    let slot = plan_slot().await;
+    if version != credential::generation(ID)
+        || identity != soop_auth::identity()
+        || operation != crate::account::current_login_operation(ID)
+    {
+        return Err(upstream(-606, "SOOP 登录状态已变化，请重新取流"));
+    }
+    let room = station(id, Purpose::Stream).await?;
     if !room.is_live {
         return Err(Error::NotLive);
     }
     let id = room.stable_id.as_deref().ok_or_else(malformed)?;
     let no = text(&room.extra["roomId"]);
     let recording = super::recording_selection();
+    // Keep the same slot through the live query and grant, but never hold it
+    // while waiting for account recovery below.
     let result = resolve_live(
-        &room, id, &no, qn, explicit, version, identity, recording, started,
+        slot, &room, id, &no, qn, explicit, version, identity, recording, started,
     )
     .await;
     // Only the authenticated player endpoint can request a session check.
@@ -681,6 +678,7 @@ async fn resolve_plan(
 
 #[allow(clippy::too_many_arguments)]
 async fn resolve_live(
+    slot: tokio::sync::SemaphorePermit<'_>,
     room: &RoomInfo,
     id: &str,
     no: &str,
@@ -718,18 +716,14 @@ async fn resolve_live(
         return Err(upstream(-609, "SOOP 房间已不需要密码，请刷新"));
     }
     // Do not race two password attempts when viewing and recording start together.
-    static ROOM_AUTH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let authorization = if pw {
-        Some(ROOM_AUTH.lock().await)
+    let (authorization, _slot) = if pw {
+        // Password waiters must not block public rooms or the holder of ROOM_AUTH.
+        drop(slot);
+        let guard = ROOM_AUTH.lock().await;
+        (Some(guard), plan_slot().await)
     } else {
-        None
+        (None, slot)
     };
-    // Do not occupy a stream slot while waiting for the single password-room
-    // lock. Public rooms must continue to make progress during that wait.
-    let _slot = PLAN_SLOTS
-        .acquire()
-        .await
-        .expect("SOOP plan gate never closes");
     if version != credential::generation(ID) || identity != soop_auth::identity() {
         return Err(malformed());
     }
@@ -914,11 +908,94 @@ impl PlatformAdapter for Soop {
 }
 
 #[cfg(test)]
+mod media_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    // Stub only the two HTTP calls in this task. All entry points still use
+    // the production semaphore and password lock.
+    tokio::task_local! {
+        pub(super) static LIVE_QUERIES: LiveQueries;
+    }
+
+    #[derive(Default)]
+    pub(super) struct LiveQueries {
+        entered: Cell<usize>,
+        password: bool,
+    }
+
+    impl LiveQueries {
+        pub(super) fn enter(&self) -> bool {
+            self.entered.set(self.entered.get() + 1);
+            self.password
+        }
+    }
+
+    #[tokio::test]
+    async fn soop_slow_live_queries_share_slots_across_all_plan_paths() {
+        let _guard = soop_auth::MEDIA_TEST_LOCK.lock().await;
+        LIVE_QUERIES
+            .scope(LiveQueries::default(), async {
+                let mut requests = Vec::new();
+                for i in 0..100 {
+                    let mut request = Box::pin(async move {
+                        let id = format!("room_{i}");
+                        match i % 3 {
+                            0 => plan(&id, 0, None).await,
+                            1 => replay_plan(&id, 0).await,
+                            _ => plan_after_recovery(&id, 0, Some("")).await,
+                        }
+                    });
+                    assert!(futures_util::poll!(&mut request).is_pending());
+                    requests.push(request);
+                }
+                assert_eq!(LIVE_QUERIES.with(|q| q.entered.get()), 16);
+                assert_eq!(PLAN_SLOTS.available_permits(), 0);
+                // Cancel an active query and one waiter, then drain the rest.
+                drop(requests.remove(0));
+                requests.pop();
+                let results = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    futures_util::future::join_all(requests),
+                )
+                .await
+                .unwrap();
+                assert!(results.iter().all(|r| matches!(r, Err(Error::NotLive))));
+                assert_eq!(LIVE_QUERIES.with(|q| q.entered.get()), 99);
+                assert_eq!(PLAN_SLOTS.available_permits(), 16);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn soop_password_wait_releases_slots_and_reacquires_before_authorization() {
+        let _guard = soop_auth::MEDIA_TEST_LOCK.lock().await;
+        let locked = ROOM_AUTH.lock().await;
+        let mut waiting = Box::pin(LIVE_QUERIES.scope(
+            LiveQueries {
+                password: true,
+                ..Default::default()
+            },
+            plan_after_recovery("locked_room", 0, Some("")),
+        ));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        // Other rooms can take the entire budget during the password wait.
+        let all = PLAN_SLOTS.try_acquire_many(16).unwrap();
+        drop(locked);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        assert!(ROOM_AUTH.try_lock().is_err());
+        drop(waiting);
+        drop(all);
+        assert!(ROOM_AUTH.try_lock().is_ok());
+        assert_eq!(PLAN_SLOTS.available_permits(), 16);
+    }
 
     #[tokio::test]
     async fn soop_resumed_and_replayed_plans_share_slots_and_release_on_cancel_or_error() {
+        let _guard = soop_auth::MEDIA_TEST_LOCK.lock().await;
         // Invalid IDs fail immediately at station() without making HTTP requests.
         let held = PLAN_SLOTS.try_acquire_many(16).unwrap();
         let mut waiting = Vec::new();
@@ -1013,7 +1090,7 @@ mod tests {
             }
             let response = reqwest::Response::from(builder.body("no JSON").unwrap());
             assert!(
-                matches!(read(response).await, Err(Error::SoopRateLimited{retry_after}) if retry_after==wait)
+                matches!(read(response).await, Err(Error::UpstreamRateLimited{retry_after, ..}) if retry_after==wait)
             );
         }
     }
@@ -1030,8 +1107,9 @@ mod tests {
             (Some("0"), 1),
             (Some("999999"), 86400),
         ] {
-            let err = Error::SoopRateLimited {
-                retry_after: retry_after(raw, now),
+            let err = Error::UpstreamRateLimited {
+                platform: "SOOP",
+                retry_after: crate::platform::parse_retry_after(raw, now),
             };
             assert!(err.is_rate_limited() && err.prevents_alternate());
             assert_eq!(err.retry_after(), Some(expected));
@@ -1306,9 +1384,16 @@ mod tests {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(360);
+        let started = std::time::Instant::now();
         let p = http::scoped(route.clone(), plan(&id, target, None))
             .await
-            .unwrap_or_else(|e| panic!("media plan failed {}", e.code()));
+            .unwrap_or_else(|e| {
+                panic!(
+                    "media plan failed {} elapsed={:?}",
+                    e.code(),
+                    started.elapsed()
+                )
+            });
         assert!(!p.qualities.is_empty());
         let c = &p.groups[0].candidates[0];
         use crate::proxy::media::{
@@ -1329,12 +1414,27 @@ mod tests {
                 role == ShareRole::Viewer,
             )
         };
+        let started = std::time::Instant::now();
         let lease = prepare_shared(&route, c, context(ShareRole::Recorder), |_, _| {})
             .await
-            .unwrap_or_else(|_| panic!("media lease failed"));
+            .unwrap_or_else(|err| {
+                panic!(
+                    "media lease failed {} elapsed={:?}",
+                    err.code(),
+                    started.elapsed()
+                )
+            });
+        let started = std::time::Instant::now();
         let viewer = prepare_shared(&route, c, context(ShareRole::Viewer), |_, _| {})
             .await
-            .unwrap_or_else(|_| panic!("viewer lease failed"));
+            .unwrap_or_else(|err| {
+                panic!(
+                    "viewer lease failed {} elapsed={:?}",
+                    err.code(),
+                    started.elapsed()
+                )
+            });
+        assert!(lease.is_soop_hls() && viewer.is_soop_hls());
         // Unknown codecs have no safe sharing key. Such plans must still be playable.
         if matches!(c.codec, Some(Codec::H264 | Codec::H265 | Codec::Av1)) {
             assert!(viewer.is_shared() && lease.is_shared());
@@ -1343,193 +1443,112 @@ mod tests {
         assert!(lease.url.starts_with("http://127.0.0.1:") && lease.headers.is_empty());
         let local = reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(18))
             .build()
             .unwrap();
-        // The public probe is memory only. Drop the viewer and check that the other lease
-        // can still read and decode the live window without a persistent FFmpeg cache.
-        let mut view_url = viewer.url.clone();
-        let mut viewed = false;
-        for _ in 0..3 {
-            let body = local
-                .get(&view_url)
-                .send()
-                .await
-                .ok()
-                .and_then(|r| r.error_for_status().ok())
-                .expect("view response")
-                .bytes()
-                .await
-                .unwrap_or_else(|_| panic!("view body"));
-            if !body.starts_with(b"#EXTM3U") {
-                viewed = body.len() > 188 * 5;
-                break;
-            }
-            view_url = std::str::from_utf8(&body)
-                .expect("playlist")
-                .lines()
-                .find(|line| line.starts_with("http://127.0.0.1:"))
-                .expect("local view segment")
-                .to_owned();
-        }
-        assert!(viewed);
+        media_tests::read(&local, &viewer, "viewer", 1).await;
         drop(viewer);
         assert!(!lease.is_shared());
-        let mut url = lease.url.clone();
-        let mut fragments = Vec::new();
-        for _ in 0..3 {
-            let data = local
-                .get(&url)
-                .send()
-                .await
-                .ok()
-                .and_then(|r| r.error_for_status().ok())
-                .expect("local media response")
-                .bytes()
-                .await
-                .unwrap_or_else(|_| panic!("local media body"));
-            if data.starts_with(b"#EXTM3U") {
-                let playlist = std::str::from_utf8(&data).unwrap();
-                assert!(!playlist.contains("aid="));
-                let urls: Vec<_> = playlist
-                    .lines()
-                    .filter(|line| !line.is_empty() && !line.starts_with('#'))
-                    .collect();
-                if playlist.contains("#EXTINF:") {
-                    fragments = urls.iter().skip(1).take(4).map(|s| s.to_string()).collect();
-                }
-                let next = urls.first().expect("media uri");
-                assert!(next.starts_with("http://127.0.0.1:"));
-                url = next.to_string();
-            } else {
-                assert!(
-                    data.len() > 188 * 5 && (data[0] == 0x47 || data.get(4..8) == Some(b"ftyp"))
-                );
-                println!(
-                    "quality tiers {}, media bytes {}",
-                    p.qualities.len(),
-                    data.len()
-                );
-                if !fragments.is_empty() && data[0] == 0x47 {
-                    let mut parts = vec![data];
-                    for segment in fragments {
-                        assert!(segment.starts_with("http://127.0.0.1:"));
-                        let response = local
-                            .get(segment)
-                            .send()
-                            .await
-                            .ok()
-                            .and_then(|r| r.error_for_status().ok())
-                            .expect("segment");
-                        parts.push(
-                            response
-                                .bytes()
-                                .await
-                                .unwrap_or_else(|_| panic!("media body")),
-                        );
-                    }
-                    // Compare the same packets through independent demux and the FFmpeg recording path.
-                    let probe = |b: Vec<u8>| {
-                        use std::{
-                            io::Write,
-                            process::{Command, Stdio},
-                        };
-                        let mut child = Command::new("ffprobe")
-                            .args([
-                                "-v",
-                                "error",
-                                "-fflags",
-                                "+discardcorrupt",
-                                "-i",
-                                "pipe:0",
-                                "-show_packets",
-                                "-show_data_hash",
-                                "sha256",
-                                "-show_entries",
-                                "packet=codec_type,pts,data_hash:stream=codec_type,width,height,codec_name",
-                                "-of",
-                                "json",
-                            ])
-                            .stdin(Stdio::piped())
-                            .stdout(Stdio::piped())
-                            .stderr(Stdio::null())
-                            .spawn()
-                            .unwrap();
-                        let mut input = child.stdin.take().unwrap();
-                        let writer = std::thread::spawn(move || input.write_all(&b));
-                        let result = child.wait_with_output().unwrap();
-                        writer.join().unwrap().unwrap();
-                        assert!(result.status.success());
-                        let report = serde_json::from_slice::<Value>(&result.stdout).unwrap();
-                        let video = report["streams"]
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .find(|s| s["codec_type"] == "video")
-                            .unwrap();
-                        assert_eq!(
-                            video["height"].as_u64(),
-                            c.height.map(u64::from),
-                            "advertised and actual tiers differ"
-                        );
-                        assert!(report["streams"]
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .any(|s| s["codec_type"] == "audio"));
-                        report["packets"].as_array().unwrap().clone()
-                    };
-                    let separate = parts
-                        .iter()
-                        .flat_map(|b| probe(b.to_vec()))
-                        .collect::<Vec<_>>();
-                    let joined = probe(parts.concat());
-                    // Strict decode entirely via pipes. No URLs or samples go to disk.
-                    {
-                        use std::{
-                            io::Write,
-                            process::{Command, Stdio},
-                        };
-                        let mut decode = Command::new("ffmpeg")
-                            .args([
-                                "-nostdin", "-v", "error", "-xerror", "-i", "pipe:0", "-map",
-                                "0:v", "-map", "0:a", "-f", "null", "-",
-                            ])
-                            .stdin(Stdio::piped())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .spawn()
-                            .unwrap();
-                        decode
-                            .stdin
-                            .take()
-                            .unwrap()
-                            .write_all(&parts.concat())
-                            .unwrap();
-                        assert!(decode.wait().unwrap().success());
-                        println!("requested {target}, decoded height {}", c.height.unwrap());
-                    }
-                    for kind in ["video", "audio"] {
-                        let track = |p: &[Value]| {
-                            p.iter()
-                                .filter(|v| v["codec_type"] == kind)
-                                .map(|v| (v["pts"].clone(), v["data_hash"].clone()))
-                                .collect::<Vec<_>>()
-                        };
-                        let a = track(&separate);
-                        let b = track(&joined);
-                        println!(
-                            "{} segments, {kind} packets {} / {}",
-                            parts.len(),
-                            b.len(),
-                            a.len()
-                        );
-                        assert!(!a.is_empty() && a == b, "packet payload or timing mismatch");
-                    }
-                }
-                return;
-            }
+        let parts = media_tests::read(&local, &lease, "recorder", 5).await;
+        drop(lease);
+        // Compare the same packets through independent demux and the FFmpeg recording path.
+        let probe = |b: Vec<u8>| {
+            use std::{
+                io::Write,
+                process::{Command, Stdio},
+            };
+            let mut child = Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-fflags",
+                    "+discardcorrupt",
+                    "-i",
+                    "pipe:0",
+                    "-show_packets",
+                    "-show_data_hash",
+                    "sha256",
+                    "-show_entries",
+                    "packet=codec_type,pts,data_hash:stream=codec_type,width,height,codec_name",
+                    "-of",
+                    "json",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut input = child.stdin.take().unwrap();
+            let writer = std::thread::spawn(move || input.write_all(&b));
+            let result = child.wait_with_output().unwrap();
+            writer.join().unwrap().unwrap();
+            assert!(result.status.success());
+            let report = serde_json::from_slice::<Value>(&result.stdout).unwrap();
+            let video = report["streams"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["codec_type"] == "video")
+                .unwrap();
+            assert_eq!(
+                video["height"].as_u64(),
+                c.height.map(u64::from),
+                "advertised and actual tiers differ"
+            );
+            assert!(report["streams"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["codec_type"] == "audio"));
+            report["packets"].as_array().unwrap().clone()
+        };
+        let separate = parts
+            .iter()
+            .flat_map(|b| probe(b.to_vec()))
+            .collect::<Vec<_>>();
+        let joined = probe(parts.concat());
+        // Strict decode entirely via pipes. No URLs or samples go to disk.
+        {
+            use std::{
+                io::Write,
+                process::{Command, Stdio},
+            };
+            let mut decode = Command::new("ffmpeg")
+                .args([
+                    "-nostdin", "-v", "error", "-xerror", "-i", "pipe:0", "-map", "0:v", "-map",
+                    "0:a", "-f", "null", "-",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            decode
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(&parts.concat())
+                .unwrap();
+            assert!(decode.wait().unwrap().success());
+            println!("requested {target}, decoded height {}", c.height.unwrap());
         }
-        panic!("no playable media")
+        for kind in ["video", "audio"] {
+            let track = |p: &[Value]| {
+                p.iter()
+                    .filter(|v| v["codec_type"] == kind)
+                    .map(|v| (v["pts"].clone(), v["data_hash"].clone()))
+                    .collect::<Vec<_>>()
+            };
+            let a = track(&separate);
+            let b = track(&joined);
+            println!(
+                "{} segments, {kind} packets {} / {}",
+                parts.len(),
+                b.len(),
+                a.len()
+            );
+            assert!(!a.is_empty() && a == b, "packet payload or timing mismatch");
+        }
     }
 }

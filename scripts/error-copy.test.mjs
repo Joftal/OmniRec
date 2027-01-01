@@ -56,6 +56,7 @@ before(async () => {
         if (id.endsWith("/TaskDetailDrawer.tsx")) {
           return code.replace("return createPortal(", "return (").replace(/,\s*document\.body,\s*\);/, ");");
         }
+        if (id.endsWith("/AccountSection.tsx")) return code + "\nexport { needsAttention };";
         if (id.endsWith("/MonitorPage.tsx")) return code + "\nexport { MonitorDiagnostics, MonitorDiagnosticRows };";
       },
     }],
@@ -582,6 +583,8 @@ test("观看页和通知保留不同的超时、断流和限流处理建议", ()
   for (const [t, dict] of [[tZh, zh], [tEn, en]]) {
     for (const [code, detail, key] of [
       ["ffmpeg_failed", "FFmpeg failed: 起播超时（12 秒内没有输出分片）", "liveTimeout"],
+      ["media_network", "媒体传输中断", "liveNetwork"],
+      ["media_transfer_timeout", "媒体传输超时", "liveTimeout"],
       ["media_timeout", "媒体线路准备超时，请稍后重试", "liveTimeout"],
       ["stream_interrupted", "直播流已中断", "liveNetwork"],
     ]) {
@@ -592,10 +595,15 @@ test("观看页和通知保留不同的超时、断流和限流处理建议", ()
       assert.ok(body.includes(display.summary) && body.includes(display.hint));
       if (dict === en) assert.doesNotMatch(body, CJK_RE);
     }
+    assert.equal(describeError({ code: "media_network", message: "" }, { t }), dict.error.networkRetry);
+    assert.equal(describeError({ code: "media_transfer_timeout", message: "" }, { t }), dict.error.networkTimeout);
     assert.equal(formatViewFailure("network", "operation timed out", t).summary, dict.error.networkTimeout);
     assert.equal(formatViewFailure("network", "", t).summary, dict.error.networkRetry);
     assert.equal(formatViewFailure("ffmpeg_missing", "", t).summary, dict.error.ffmpegMissing);
     assert.equal(formatViewFailure(null, "  ", t), null);
+    const busy = t === tZh ? "本机媒体中转繁忙" : "The local media relay is busy.";
+    assert.deepEqual(formatViewFailure("media_busy", busy, t), { summary: busy, hint: null });
+    assert.equal(describeError({ code: "media_busy", message: busy }, { t }), busy);
     const limited = t === tZh ? "平台请求过快，请 30 秒后重试" : "Too many requests. Retry in 30 seconds.";
     assert.deepEqual(formatViewFailure("platform_throttled", limited, t), { summary: limited, hint: null });
   }
@@ -1494,6 +1502,11 @@ test("最近检查与调度同步，手动刷新及切换房间时不显示旧�
     const rows = (lastCheckedAt, status) => render(h(I18nextProvider, { i18n }, h(MonitorDiagnosticRows, {
       roomId: "a", roomLabel: "a", lastCheckedAt, status, error: null, onCopy() {},
     })));
+    const queued = { ...schedule, queuePosition: 994, nextCheckInSecs: 166 };
+    const position = i18n.t("monitor.queueEstimate", { position: 994, n: 166 });
+    assert.ok(rows(null, queued).includes(position));
+    assert.ok(!rows(null, { ...queued, inflight: true }).includes(position));
+    assert.ok(rows(null, { ...queued, inflight: true }).includes(i18n.t("monitor.checking")));
     assert.ok(rows(now - 600, schedule).includes(rel.format(-5, "second")));
     assert.ok(rows(now - 2, schedule).includes(rel.format(-2, "second")));
     assert.equal(rows(now - 600, { ...schedule, roomId: "b" }), rows(now - 600, null));
@@ -1657,4 +1670,32 @@ test("stream_not_ready 按精确错误码在双语下本地化且不覆盖其他
   const enText = formatViewFailure("stream_not_ready", raw, tEn).summary;
   assert.doesNotMatch(enText, CJK_RE);
   assert.doesNotMatch(enText, /288016|斗鱼|Douyu|http/i);
+});
+
+test("暂挂账号进入需处理列表，恢复后退出，保留原有过期和 SOOP 规则", async () => {
+  const { needsAttention } = await server.ssrLoadModule("/src/features/settings/AccountSection.tsx");
+  for (const platform of ["douyu", "huya"]) {
+    const account = { platform, status: "ok", refreshStatus: { outcome: "suspended" } };
+    assert.equal(needsAttention(account), true);
+    assert.equal(needsAttention({ ...account, refreshStatus: { outcome: "refreshed" } }), false);
+    assert.equal(needsAttention({ ...account, status: "expired" }), true);
+  }
+  assert.equal(needsAttention({ platform: "soop", status: "ok", refreshStatus: { outcome: "failed" } }), true);
+  assert.equal(needsAttention(undefined), false);
+});
+
+test("follow recovery keeps selections for the same account and distinguishes unknown verification from expiry", async () => {
+  const { sameFollowIdentity } = await server.ssrLoadModule("/src/features/monitor/ImportFollowsDialog.tsx");
+  for (const platform of ["bilibili", "douyu", "douyin", "huya"]) {
+    assert.equal(sameFollowIdentity(platform + ":42:suspended", platform + ":42:ok"), true);
+    assert.equal(sameFollowIdentity(platform + ":42:suspended", platform + ":7:ok"), false);
+    assert.equal(sameFollowIdentity(platform + ":42:expired", platform + ":42:ok"), true);
+    assert.equal(sameFollowIdentity(platform + ":42:ok", platform + ":7:ok"), false);
+    assert.equal(sameFollowIdentity(platform + ":none", platform + ":42:ok"), false);
+  }
+  for (const code of ["account_changed", "account_login_required", "account_cookie_required", "account_check_unavailable"]) {
+    const message = describeError({ code, message: "fallback" });
+    assert.doesNotMatch(message, /已过期|已失效|expired|fallback/i);
+    assert.match(message, /账号|确认|account|verify/i);
+  }
 });

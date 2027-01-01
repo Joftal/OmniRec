@@ -278,7 +278,11 @@ pub struct MonitorStatus {
     pub room_id: String,
     #[ts(type = "number")]
     pub next_check_in_secs: i64,
-    /// SOOP 最近一次有效采样确定的正常排期。重试、退避和在途等待不续期。
+    /// 等待单房检查时在本平台的排队位置，从 1 开始。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub queue_position: Option<usize>,
+    /// 最近一次成功采样确定的正常排期。重试、退避和在途等待不续期。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub planned_interval_secs: Option<i64>,
@@ -1826,7 +1830,7 @@ fn default_unknown_route() -> String {
 #[ts(export, export_to = "../../../src/lib/bindings/")]
 pub struct PlatformHealth {
     pub platform: String,
-    /// ok | expired | none | unknown
+    /// ok | suspended | expired | none | unknown
     pub auth: String,
     #[ts(type = "number")]
     pub rooms: i64,

@@ -28,6 +28,8 @@ const ASS_SCAN_TIMEOUT: Duration = Duration::from_secs(15);
 const PROBE_CACHE_TTL: Duration = Duration::from_secs(10);
 #[cfg(test)]
 static ASS_FILTER_CALLS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) static RECORDING_PROBES: AtomicUsize = AtomicUsize::new(0);
 /// 跨模块测试串行化对全局 CONFIGURED 的读写，避免并发测试互相关掉路径。
 #[cfg(test)]
 pub(crate) static CONFIG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -473,6 +475,66 @@ pub fn binary() -> String {
     }
 }
 
+struct RecordingProbe {
+    generation: u64,
+    at: Instant,
+    path: PathBuf,
+    modified: std::time::SystemTime,
+}
+
+/// 同时开录或续录只做一次版本探测。仅录制路径使用这个缓存，设置页仍能主动复验。
+/// 调用方应在进入启动提交区之前等待，避免文件系统和 -version 阻塞其他账号操作。
+pub(crate) async fn recording_binary() -> PathBuf {
+    static CACHE: tokio::sync::Mutex<Option<RecordingProbe>> = tokio::sync::Mutex::const_new(None);
+    let mut cache = CACHE.lock().await;
+    loop {
+        let generation = CONFIG_GENERATION.load(Ordering::SeqCst);
+        if let Some(hit) = cache.as_ref() {
+            if hit.generation == generation
+                && hit.at.elapsed() < PROBE_CACHE_TTL
+                && recording_modified(&hit.path).await == Some(hit.modified)
+                && CONFIG_GENERATION.load(Ordering::SeqCst) == generation
+            {
+                return hit.path.clone();
+            }
+        }
+        #[cfg(test)]
+        RECORDING_PROBES.fetch_add(1, Ordering::Relaxed);
+        let found = tokio::task::spawn_blocking(resolve).await.ok().flatten();
+        let modified = match &found {
+            Some(path) => recording_modified(path).await,
+            None => None,
+        };
+        // 探测期间可能已在设置中选择了其他程序。旧结果既不返回也不写入新代际。
+        if CONFIG_GENERATION.load(Ordering::SeqCst) != generation {
+            continue;
+        }
+        let path = found.unwrap_or_else(|| PathBuf::from(exe_name()));
+        *cache = modified.map(|modified| RecordingProbe {
+            generation,
+            at: Instant::now(),
+            path: path.clone(),
+            modified,
+        });
+        return path;
+    }
+}
+
+async fn recording_modified(path: &Path) -> Option<std::time::SystemTime> {
+    let meta = tokio::fs::metadata(path).await.ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return None;
+        }
+    }
+    meta.modified().ok()
+}
+
 /// 校验用户在设置里填的路径：允许选目录（自动补 ffmpeg 文件名），
 /// 但必须是绝对路径、真实存在的文件，而且真的能跑 `-version`。
 pub fn validate_selection(raw: &str) -> Result<PathBuf, String> {
@@ -771,6 +833,68 @@ mod tests {
         set_validated_configured_path(None);
         assert_eq!(configured_path(), None);
         assert_eq!(probes(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recording_probe_coalesces_and_rechecks_changes_during_a_scan() {
+        use std::os::unix::fs::PermissionsExt;
+        // 配置和探测计数是进程级的，不能影响其他测试中正在启动的 FFmpeg。
+        const CHILD: &str = "OMNIREC_TEST_RECORDING_PROBE";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .env(CHILD, "1")
+                .args([
+                    "--exact",
+                    "ffmpeg::tests::recording_probe_coalesces_and_rechecks_changes_during_a_scan",
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let write_tool = |name: &str, wait: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!(
+                "#!/bin/sh\ncd \"$(dirname \"$0\")\" || exit 1\necho \"$1\" >> calls\n{wait}\necho 'ffmpeg version 9.9'\n"
+            )).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let first = write_tool("first", "while [ ! -f resume ]; do sleep 0.02; done");
+        let second = write_tool("second", "");
+        set_validated_configured_path(Some(first));
+        let launches = (0..100)
+            .map(|_| tokio::spawn(recording_binary()))
+            .collect::<Vec<_>>();
+        let log = dir.path().join("calls");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !log.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // 慢探测不能持有账号写锁。恢复前切换路径，排队房间必须拿到最新配置。
+        {
+            let _guard = crate::account::credential_write_guard();
+            set_validated_configured_path(Some(second.clone()));
+            std::fs::write(dir.path().join("resume"), b"").unwrap();
+        }
+        for task in launches {
+            assert_eq!(task.await.unwrap(), second);
+        }
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "-version\n-version\n"
+        );
+        std::fs::remove_file(&second).unwrap();
+        assert_ne!(recording_binary().await, second);
+        let third = write_tool("third", "");
+        set_validated_configured_path(Some(third.clone()));
+        assert_eq!(recording_binary().await, third);
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 3);
     }
 
     #[test]

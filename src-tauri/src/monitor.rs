@@ -28,6 +28,7 @@ use crate::recorder::Recorder;
 use crate::settings;
 use crate::tray::{TrayAppearance, TrayStatus};
 
+mod douyin_probe;
 pub(crate) mod evidence;
 #[cfg(test)]
 mod scale_tests;
@@ -227,6 +228,18 @@ const MAX_SUPERSEDED_RECHECKS: u8 = 2;
 /// 每个房间的下次检测时间与失败计数。
 #[derive(Clone, Copy)]
 struct Schedule {
+    /// 抖音补查网络错误只限制再次单查，允许消费关注列表中明确的在播结果。
+    douyin_network_backoff: bool,
+    /// 关注列表成功但缺少本房，等单房确认。只保存账号，派发时重新取最新房间快照。
+    douyin_review: Option<u64>,
+    // 单房成功不代表批量接口已恢复。只有批查重新覆盖该房间才退出轮转。
+    batch_gap: Option<BatchGap>,
+    single_started: Option<Instant>,
+    queue: Option<QueueSlot>,
+    sample_period: Option<i64>,
+    last_single_ticks: u32,
+    /// 已登录但名单未覆盖，保留到期时间直至命中或完成单查。
+    soop_review: Option<soop_budget::Review>,
     soop_single_secs: i64,
     soop_base_secs: Option<i64>,
     /// 未加抖动的固定网格点。抖动只加在 next_at 上，网格本身严格按间隔推进，
@@ -270,6 +283,14 @@ struct Schedule {
 impl Default for Schedule {
     fn default() -> Self {
         Self {
+            douyin_network_backoff: false,
+            douyin_review: None,
+            batch_gap: None,
+            single_started: None,
+            queue: None,
+            sample_period: None,
+            last_single_ticks: 1,
+            soop_review: None,
             soop_single_secs: 0,
             soop_base_secs: None,
             grid_at: Instant::now(),
@@ -296,10 +317,13 @@ impl Default for Schedule {
 /// 批量拍里这一路要不要带上。
 ///
 /// 批量拍本身是整平台统一节奏，所以不能要求 `entry.next_at <= now`：成功排期
-/// 带 ±10% 抖动，抖到拍点之后会让房间白等一整拍。但失败/限流退避必须尊重，
-/// 否则单房兜底失败后仍会被下一拍重新塞进批量，退避形同虚设。
+/// 带 ±10% 抖动，抖到拍点之后会让房间白等一整拍。通常应尊重失败和限流退避。
+/// 抖音关注流无需按房间发请求，单房网络退避期间只允许接收明确在播的命中。
 fn batch_room_ready(entry: &Schedule, batch_due: bool, batch_inflight: bool, now: Instant) -> bool {
-    batch_due && !batch_inflight && !entry.inflight && (!entry.backoff || entry.next_at <= now)
+    batch_due
+        && !batch_inflight
+        && !entry.inflight
+        && (!entry.backoff || entry.next_at <= now || entry.douyin_network_backoff)
 }
 
 /// 平台内存关注快照的数据部分。
@@ -323,6 +347,7 @@ enum FollowSnapshotData {
 
 #[derive(Clone)]
 struct FollowSnapshot {
+    account: u64,
     fetched_at: Instant,
     data: FollowSnapshotData,
 }
@@ -342,6 +367,11 @@ struct ManualProbeState {
 /// 每个平台各自持有拍点、间隔、在途标记与限流冷却：斗鱼的关注列表接口
 /// 和 B 站的批量状态接口限流互不影响，不能共用一个拍点。
 struct BatchState {
+    active_probes: douyin_probe::Active,
+    /// 抖音房间接口限流不阻断关注列表请求。
+    douyin_probes: DouyinProbes,
+    follow_session: Option<(u64, bool)>,
+    soop_stations: soop_budget::Stations,
     soop_cursor: soop_budget::Cursor,
     soop_cost: Arc<Mutex<(usize, Duration)>>,
     /// 记录正常排期的起点。到下一拍的计划周期不能扣除请求及快照等待耗时。
@@ -364,8 +394,61 @@ struct BatchState {
 }
 
 impl BatchState {
+    fn sync_soop_mode(
+        &mut self,
+        owner: Option<u64>,
+        schedule: &mut HashMap<String, Schedule>,
+        stats: &MonitorStats,
+        now: Instant,
+    ) {
+        let session = (owner.unwrap_or_default(), owner.is_some());
+        if self
+            .follow_session
+            .replace(session)
+            .is_some_and(|old| old != session)
+        {
+            // 只撤销未发出的请求。旧账号队位、轮转游标不可复用，平台真实冷却仍生效。
+            self.soop_stations.cancel_waiting(schedule, stats);
+            self.soop_cursor = Default::default();
+            self.soop_cost = Default::default();
+            self.scheduled_from = None;
+            self.at = Some(now);
+        }
+    }
+
+    fn sync_follow_session(&mut self, session: (u64, bool), now: Instant) {
+        let previous = self.follow_session.replace(session);
+        let changed = previous.is_some_and(|old| old != session);
+        if !session.1 || changed {
+            *self
+                .follow_snapshot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        if changed && session.1 {
+            // 恢复后立即具备批查资格，平台冷却与尚未完成的单房请求仍由各自门槛控制。
+            self.at = Some(now);
+        }
+        if previous.is_some_and(|old| old.0 != session.0) {
+            self.missing
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            self.unfollow_misses
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            *self.manual_probe.lock().unwrap_or_else(|e| e.into_inner()) =
+                ManualProbeState::default();
+        }
+    }
+
     fn new() -> Self {
         Self {
+            active_probes: Default::default(),
+            douyin_probes: Default::default(),
+            follow_session: None,
+            soop_stations: Default::default(),
             soop_cursor: Default::default(),
             soop_cost: Default::default(),
             scheduled_from: None,
@@ -402,6 +485,8 @@ struct CheckReply {
 /// 一次平台批量派发的回传句柄：记录实际执行路径，并只对每个房间发送一次结果。
 #[derive(Clone)]
 struct BatchReporter {
+    douyin_probes: DouyinProbes,
+    douyin_live_only: Arc<HashSet<String>>,
     soop_requests: Option<Arc<soop_budget::Round>>,
     tx: mpsc::UnboundedSender<CheckReply>,
     completed: Arc<Mutex<HashSet<String>>>,
@@ -439,12 +524,13 @@ impl BatchReporter {
     }
 }
 
-/// 批量房间下一次该走哪条路：正常平台拍点 / 只补受影响房间的短补查 / 暂不派发。
+/// 批量房的派发选择：正常批查、短补查、队列单查或暂不派发。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BatchRoomPlan {
     Skip,
     Batch,
     ShortRecheck,
+    QueuedSingle,
 }
 
 /// 被取代后仍按健康/首检处理的房间：没有失败/限流退避，也没有生效中的网络暂停或停用占位。
@@ -514,7 +600,7 @@ fn plan_batch_room(
     now: Instant,
 ) -> BatchRoomPlan {
     // 正常拍点保持整平台节奏，不因单房 next_at 抖动或短补查字段而改变。
-    if batch_room_ready(entry, batch_due, batch_inflight, now) {
+    if !batch_cooldown && batch_room_ready(entry, batch_due, batch_inflight, now) {
         return BatchRoomPlan::Batch;
     }
     // 平台批量仍受冷却或在途时不得借短补查绕过；只补仍然健康/首检的受影响房间。
@@ -522,6 +608,31 @@ fn plan_batch_room(
         return BatchRoomPlan::ShortRecheck;
     }
     BatchRoomPlan::Skip
+}
+
+/// 正常拍点优先接收新在播命中。若关注接口本身持续慢过间隔，允许已等满一轮
+/// 的队首单查和其余房间的批查同时派发，避免没有两批之间的空档而一直等不到复查。
+fn plan_follow_room(
+    entry: &Schedule,
+    due: bool,
+    inflight: bool,
+    cooldown: bool,
+    probe_cooling: bool,
+    now: Instant,
+) -> BatchRoomPlan {
+    let waited_full_round = (entry.douyin_review.is_some() || entry.soop_review.is_some())
+        && now.saturating_duration_since(entry.next_at)
+            >= Duration::from_secs(entry.interval_secs.max(1) as u64);
+    if !inflight
+        && !entry.inflight
+        && !cooldown
+        && !probe_cooling
+        && entry.queue.is_some_and(|s| s.admitted)
+        && (!due || waited_full_round)
+    {
+        return BatchRoomPlan::QueuedSingle;
+    }
+    plan_batch_room(entry, due, inflight, cooldown, now)
 }
 
 /// 当前有效间隔与退避设置；由主循环/设置变化传入，用于排期与重排。
@@ -663,6 +774,7 @@ fn prepare_batch_dispatch(
                     CheckRoute::Batch,
                 );
                 entry.inflight = true;
+                entry.single_started = None;
                 entry.inflight_token = token;
                 entry.discard_inflight = false;
                 entry.superseded_recheck = false;
@@ -741,6 +853,7 @@ fn reserve_single_dispatch(
     entry.inflight = true;
     entry.discard_inflight = false;
     entry.check_generation = identity.generation;
+    entry.single_started = Some(dispatch_at);
     entry.superseded_recheck = false;
     if !short_recheck {
         // 正常单房拍点重新获得短补查预算；短补查本身继续沿用当前连续次数上限。
@@ -811,6 +924,8 @@ fn mark_paused_schedule(schedule: &mut HashMap<String, Schedule>) {
     for entry in schedule.values_mut() {
         entry.last_checked_at = None;
         entry.last_outcome = None;
+        entry.douyin_review = None;
+        entry.soop_review = None;
         entry.backoff = false;
         entry.network_pause = None;
         entry.superseded_recheck = false;
@@ -829,6 +944,8 @@ fn release_discarded_inflight(entry: &mut Schedule) {
     entry.inflight_token = 0;
     entry.discard_inflight = false;
     entry.paused = true;
+    entry.douyin_review = None;
+    entry.soop_review = None;
     entry.backoff = false;
     entry.network_pause = None;
     entry.last_checked_at = None;
@@ -884,7 +1001,11 @@ fn resume_schedule(schedule: &mut HashMap<String, Schedule>, base: i64, now: Ins
         let overdue = now.saturating_duration_since(entry.next_at);
         // 只有暂停遗留或明显过期超过一个完整 base 周期（休眠唤醒）才重排；
         // 正常到期的退避房间（overdue 0..1s）必须保留原时刻，让 tick 准点重试。
-        if entry.paused || overdue > base_dur {
+        // 等待补查超过一轮也可能只是房间多。队列已有并发限制，保留原到期
+        // 时间，避免把排在后面的房间当作休眠遗留反复打散。
+        if entry.paused
+            || (overdue > base_dur && entry.queue.is_none() && entry.soop_review.is_none())
+        {
             let first = now + Duration::from_secs(spread(id, base) as u64);
             entry.grid_at = first;
             entry.next_at = first;
@@ -959,6 +1080,16 @@ pub(crate) enum Outcome {
     Superseded,
     /// 平台限流 / 网络抖动：计入退避。
     Throttled,
+    /// 抖音关注房单查的普通网络错误，保留独立批查能力。
+    DouyinNetwork,
+    /// 原单查已由更新的关注在播结果结算，同时清除补查排期。
+    DouyinHit,
+    /// 成功的关注列表缺项，需要排队复查。入队本身不构成一次房态观测。
+    DouyinReview(u64),
+    /// SOOP 完整名单缺项或本轮选中的恢复检查。仅登记队位，不提交房态。
+    SoopReview(soop_budget::Review),
+    /// 仅等待在播命中或单查冷却结束，没有新的单房结果。
+    ProbeDeferred,
     /// broker 冷却中：按给定秒数重排，不计失败。
     Retry(i64),
     /// 平台批量冷却中：与 `not_before` 共用同一单调截止时刻，避免 drain 延迟造成拍点漂移。
@@ -967,6 +1098,10 @@ pub(crate) enum Outcome {
     ThrottledUntil(Instant),
     /// 本次未取得可提交的有效房态（请求失败/复核未完成/未读页），保留上次状态，不计成功也不计失败。
     Unknown,
+    /// 批量鉴权被拒或关注列表未读到本房，保存所属账号，供下拍按房间错峰补查。
+    BatchUnavailable(u64),
+    /// 抖音关注在播流临时失败。本次即允许排队补查，不等待下一次失败。
+    BatchFallback(u64),
     /// 代理配置错误/双路不可用：按房间错峰暂缓，该平台房态用途恢复后再提前复查。
     Paused(Instant, Purpose, u64),
     /// 房间本身的问题（不存在、解析失败等）：按失败退避，不每拍硬打平台。
@@ -1109,6 +1244,181 @@ pub fn room_ref(room: &omnirec_ipc::RoomRecord) -> RoomRef {
     }
 }
 
+/// 同平台的匿名关注房、批量缺项和批查失败共享单查预算。
+const FOLLOW_SINGLE_LIMIT: usize = 6;
+
+#[derive(Clone)]
+struct DouyinProbes {
+    until: Arc<Mutex<Option<Instant>>>,
+    // 排期会因暂停、删除或切换账号而失效，名额由实际请求持有至结束。
+    slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for DouyinProbes {
+    fn default() -> Self {
+        Self {
+            until: Default::default(),
+            slots: Arc::new(tokio::sync::Semaphore::new(FOLLOW_SINGLE_LIMIT)),
+        }
+    }
+}
+
+impl DouyinProbes {
+    fn cooling(&self, now: Instant) -> Option<Instant> {
+        self.until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .filter(|until| *until > now)
+    }
+
+    fn observe(&self, error: &PlatformError, now: Instant) {
+        // Throttled 是 broker 的本地单房冷却，不能连带暂停其他房间。
+        let wait = match error {
+            PlatformError::UpstreamRateLimited { retry_after, .. } => *retry_after,
+            PlatformError::Upstream { .. } if error.is_rate_limited() => 30,
+            PlatformError::Upstream {
+                code: 10011..=10013,
+                ..
+            } => 120,
+            _ => return,
+        };
+        let until = now + Duration::from_secs(wait);
+        let mut current = self.until.lock().unwrap_or_else(|e| e.into_inner());
+        *current = Some(current.map_or(until, |old| old.max(until)));
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct QueueSlot {
+    admitted: bool,
+    position: Option<usize>,
+    period: i64,
+    wait_secs: i64,
+}
+
+#[derive(Clone, Copy)]
+struct BatchGap {
+    account: u64,
+    fallback_at: Option<Instant>,
+}
+
+impl Schedule {
+    fn douyin_live_only(&self, now: Instant) -> bool {
+        self.douyin_network_backoff && self.backoff && self.next_at > now
+    }
+
+    fn fallback_since(&self, account: u64) -> Option<Instant> {
+        self.batch_gap.filter(|r| r.account == account)?.fallback_at
+    }
+}
+
+#[derive(Default)]
+struct FallbackPlan<'a> {
+    slots: HashMap<&'a str, QueueSlot>,
+    probe_after: HashMap<&'static str, Instant>,
+}
+
+fn fallback_queue<'a>(
+    rooms: &'a [omnirec_ipc::RoomRecord],
+    schedule: &HashMap<String, Schedule>,
+    sessions: [(u64, bool); 4],
+    now: Instant,
+) -> FallbackPlan<'a> {
+    let mut plan = FallbackPlan::default();
+    let mut groups: [Vec<_>; 4] = Default::default();
+    for room in rooms.iter().filter(|room| !room.monitor_paused) {
+        let index = match room.platform.as_str() {
+            "douyu" if room.batch_follow => 0,
+            "douyin" if room.batch_follow => 1,
+            "huya" if room.batch_follow => 2,
+            "bilibili" if is_batchable(room) => 3,
+            _ => continue,
+        };
+        let Some(entry) = schedule.get(&room.id) else {
+            continue;
+        };
+        let (account, logged_in) = sessions[index];
+        let rejected_at = entry.fallback_since(account);
+        let review = room.platform == "douyin"
+            && (entry.douyin_review == Some(account) || superseded_recheck_candidate(entry));
+        if !logged_in || rejected_at.is_some() || review {
+            groups[index].push((room.id.as_str(), entry, rejected_at));
+        }
+    }
+    for (platform, group) in ["douyu", "douyin", "huya", "bilibili"]
+        .into_iter()
+        .zip(groups)
+    {
+        if group.is_empty() {
+            continue;
+        }
+        // 慢批次可能耗尽整个轮询间隔。连续鉴权失败或分页覆盖不完整时给补查至少 5 秒，
+        // 避免批次刚结束就再次占满所有房间。正常批查与明确的冷却期限保持原节奏。
+        if let Some(last) = group.iter().filter_map(|(_, _, last)| *last).max() {
+            plan.probe_after
+                .insert(platform, last + Duration::from_secs(5));
+        }
+        let mut free = FOLLOW_SINGLE_LIMIT;
+        let mut due = Vec::new();
+        // 仅用成功单查的占位拍数估计一轮耗时，排队、限流、重试不能延长旧结果。
+        let ticks: usize = group
+            .iter()
+            .map(|(_, entry, _)| entry.last_single_ticks as usize)
+            .sum();
+        let period = ticks.div_ceil(FOLLOW_SINGLE_LIMIT) as i64;
+        for (id, entry, _) in &group {
+            if entry.inflight {
+                free = free.saturating_sub(1);
+            } else if entry.next_at <= now {
+                due.push((entry.next_at, *id));
+            }
+            plan.slots.insert(
+                *id,
+                QueueSlot {
+                    admitted: false,
+                    position: None,
+                    period,
+                    wait_secs: 0,
+                },
+            );
+        }
+        due.sort_unstable();
+        for (index, (_, id)) in due.iter().enumerate() {
+            let slot = plan.slots.get_mut(id).unwrap();
+            if index < free {
+                slot.admitted = true;
+            } else {
+                let position = index - free + 1;
+                slot.position = Some(position);
+                slot.wait_secs =
+                    (position * ticks).div_ceil(group.len() * FOLLOW_SINGLE_LIMIT) as i64;
+            }
+        }
+    }
+    plan
+}
+
+#[cfg(test)]
+fn test_sessions(ready: [bool; 3]) -> [(u64, bool); 4] {
+    let mut ready = ready.into_iter().chain([true]);
+    ["douyu", "douyin", "huya", "bilibili"]
+        .map(|p| (crate::account::recovery::identity(p), ready.next().unwrap()))
+}
+
+#[cfg(test)]
+fn anonymous_due<'a>(
+    rooms: &'a [omnirec_ipc::RoomRecord],
+    schedule: &HashMap<String, Schedule>,
+    ready: [bool; 3],
+    now: Instant,
+) -> HashSet<&'a str> {
+    fallback_queue(rooms, schedule, test_sessions(ready), now)
+        .slots
+        .into_iter()
+        .filter_map(|(id, slot)| slot.admitted.then_some(id))
+        .collect()
+}
+
 /// 这个房间能不能进 B 站批量状态接口：必须真的是 B 站，且已经解析出 UID。
 ///
 /// 缺 UID 的房间继续走单房间接口，不能因为「平台是 bilibili」就硬塞进批量，
@@ -1227,6 +1537,10 @@ fn defer_manual_probe_on_error(manual_probe: &Mutex<ManualProbeState>, manual_pr
     state.next_at = Some(Instant::now() + manual_probe_backoff(1));
 }
 
+fn soop_batch_ready() -> bool {
+    crate::credential::is_ok("soop") || crate::soop_auth::verifying()
+}
+
 /// 启用关注批量后，只有 `batch_follow = true` 的房间进平台批量拍。
 /// 所有手动房（`batch_follow == false` 以及尚缺 `platform_uid` 的虎牙房）
 /// 返回 `None`，全部回归各自独立的 `schedule` 错峰单房排期：
@@ -1237,6 +1551,7 @@ fn batchable_platform(
     douyu_ready: bool,
     douyin_ready: bool,
     huya_ready: bool,
+    soop_ready: bool,
 ) -> Option<&'static str> {
     if is_batchable(room) {
         return Some("bilibili");
@@ -1256,9 +1571,7 @@ fn batchable_platform(
     {
         return Some("douyin");
     }
-    if room.platform == "soop"
-        && (crate::credential::is_ok("soop") || crate::soop_auth::verifying())
-    {
+    if room.platform == "soop" && soop_ready {
         return Some("soop");
     }
     if huya_ready && is_huya_required_batch_room(room) {
@@ -1288,31 +1601,41 @@ fn huya_batch_ready(logged_in: bool) -> bool {
 
 /// 批量房间展示下一次检查时以平台真实批次拍点为基准；限流冷却和房间退避
 /// 只能把时间下限推后，不得沿用单房网格 next_at。
+#[cfg(test)]
 fn effective_next_check_at(
     entry: &Schedule,
     batch_platform: Option<&'static str>,
     batches: &HashMap<&'static str, BatchState>,
 ) -> Instant {
-    let Some(platform) = batch_platform else {
-        return entry.next_at;
-    };
-    let Some(state) = batches.get(platform) else {
-        return entry.next_at;
-    };
-    let Some(batch_at) = state.at else {
-        return entry.next_at;
-    };
-    let mut effective = batch_at;
-    let cooldown_until = *state
+    let batch = batch_platform.and_then(|platform| batches.get(platform));
+    next_check_at(
+        entry,
+        batch.and_then(|b| b.at),
+        batch.and_then(batch_cooldown_until),
+    )
+}
+
+fn batch_cooldown_until(state: &BatchState) -> Option<Instant> {
+    *state
         .not_before
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn next_check_at(
+    entry: &Schedule,
+    batch_at: Option<Instant>,
+    cooldown_until: Option<Instant>,
+) -> Instant {
+    let Some(mut effective) = batch_at else {
+        return entry.next_at;
+    };
     if let Some(until) = cooldown_until {
         if until > effective {
             effective = until;
         }
     }
-    if entry.backoff && entry.next_at > effective {
+    if entry.backoff && !entry.douyin_network_backoff && entry.next_at > effective {
         effective = entry.next_at;
     }
     // 被本地更新取代的健康/首检房间有真正的短补查出口，倒计时必须与调度一致，
@@ -1515,6 +1838,9 @@ fn soop_planned_interval(
     }
     // A single-room jitter belongs to the countdown only. It must not be
     // displayed as load shedding or increase the freshness window.
+    if let Some(period) = entry.sample_period {
+        return Some(period.max(entry.interval_secs));
+    }
     if batch.is_none() && entry.soop_single_secs > 0 {
         return Some(entry.soop_single_secs.max(entry.interval_secs));
     }
@@ -1557,6 +1883,14 @@ fn snapshot_statuses_indexed(
     let douyu_ready = douyu_batch_ready(crate::credential::is_ok("douyu"));
     let douyin_ready = douyin_batch_ready(crate::credential::is_ok("douyin"));
     let huya_ready = huya_batch_ready(crate::credential::is_ok("huya"));
+    let soop_ready = soop_batch_ready();
+    let douyin_until = batches
+        .get("douyin")
+        .and_then(|b| b.douyin_probes.cooling(now));
+    let cooldowns: HashMap<_, _> = batches
+        .iter()
+        .filter_map(|(&platform, state)| Some((platform, batch_cooldown_until(state)?)))
+        .collect();
     let mut guard = statuses.lock().expect("监控状态锁被污染");
     guard.retain(|id, _| schedule.contains_key(id));
     for (id, entry) in schedule {
@@ -1569,13 +1903,36 @@ fn snapshot_statuses_indexed(
             .as_ref()
             .and_then(|(_, rooms, _)| rooms.get(*positions.get(id)?))
             .filter(|room| !room.monitor_paused);
-        let batch_platform =
-            room.and_then(|room| batchable_platform(room, douyu_ready, douyin_ready, huya_ready));
-        let next_at = effective_next_check_at(entry, batch_platform, batches);
+        let batch_platform = room.and_then(|room| {
+            batchable_platform(room, douyu_ready, douyin_ready, huya_ready, soop_ready)
+        });
+        let batch = batch_platform.and_then(|platform| batches.get(platform));
+        let cooldown = room.and_then(|r| cooldowns.get(r.platform.as_str()).copied());
+        let mut next_at = next_check_at(entry, batch.and_then(|b| b.at), cooldown);
+        let mut queue_position = None;
+        if let (Some(slot), Some(room)) = (entry.queue, room) {
+            let cooldown = cooldown.filter(|until| *until > now);
+            let probe_until = douyin_until.filter(|_| room.platform == "douyin");
+            let single_at = entry
+                .next_at
+                .max(probe_until.unwrap_or(now))
+                .max(now + Duration::from_secs(slot.wait_secs as u64));
+            next_at = if batch_platform.is_some() && entry.soop_review.is_none() {
+                next_at.min(single_at)
+            } else {
+                single_at
+            };
+            if let Some(until) = cooldown {
+                next_at = next_at.max(until);
+            } else if !entry.inflight && probe_until.is_none() {
+                queue_position = slot.position;
+            }
+        }
         // 只计算正常排期。冷却会推迟倒计时，但不能延长旧房态的有效期。
         let planned_interval_secs = if room.is_some_and(|r| r.platform == "soop") {
-            let batch = batch_platform.and_then(|p| batches.get(p));
             soop_planned_interval(entry, batch, guard.get(id), now)
+        } else if entry.last_outcome == Some("ok") && entry.queue.is_some() {
+            entry.sample_period
         } else {
             None
         };
@@ -1584,6 +1941,7 @@ fn snapshot_statuses_indexed(
             status.next_check_in_secs = remaining;
             status.soop_base_secs = entry.soop_base_secs;
             status.planned_interval_secs = planned_interval_secs;
+            status.queue_position = queue_position;
             status.inflight = entry.inflight;
             status.backoff = entry.backoff;
             status.throttle_streak = entry.throttle_streak;
@@ -1601,6 +1959,7 @@ fn snapshot_statuses_indexed(
                 room_id: id.clone(),
                 next_check_in_secs: remaining,
                 planned_interval_secs,
+                queue_position,
                 inflight: entry.inflight,
                 backoff: entry.backoff,
                 throttle_streak: entry.throttle_streak,
@@ -1715,6 +2074,83 @@ fn apply_at(
     entry.discard_inflight = false;
     entry.paused = false;
     entry.interval_secs = base.as_secs() as i64;
+    let single = entry
+        .single_started
+        .take()
+        .filter(|_| outcome != Outcome::DouyinHit);
+    if matches!(outcome, Outcome::ProbeDeferred) {
+        return;
+    }
+    if let Outcome::SoopReview(review) = outcome {
+        if entry
+            .soop_review
+            .is_none_or(|old| old.owner != review.owner)
+        {
+            entry.next_at = now;
+            entry.grid_at = now;
+        }
+        entry.soop_review = Some(review);
+        return;
+    }
+    let soop_review = entry.soop_review.take();
+    if let Outcome::DouyinReview(account) = outcome {
+        // 成功列表的缺项不会推进平台拍点，也不沿用整批失败的 5 秒补查窗口。
+        // 切回成功列表时保留同账号已到期的队位，不能让队尾反复从头等。
+        let queued =
+            entry.douyin_review == Some(account) || entry.fallback_since(account).is_some();
+        entry.next_at = if queued { entry.next_at.min(now) } else { now };
+        entry.grid_at = entry.next_at;
+        entry.douyin_review = Some(account);
+        entry.batch_gap = None;
+        entry.sample_period = None;
+        return;
+    }
+    let review = entry.douyin_review.take();
+    if let Outcome::BatchUnavailable(account) | Outcome::BatchFallback(account) = outcome {
+        let previous = entry.batch_gap.filter(|gap| gap.account == account);
+        let immediate = matches!(outcome, Outcome::BatchFallback(_));
+        entry.batch_gap = Some(BatchGap {
+            account,
+            fallback_at: (immediate || previous.is_some()).then_some(now),
+        });
+        if entry.douyin_live_only(now) {
+            return;
+        }
+        if immediate
+            && review != Some(account)
+            && previous.is_none_or(|gap| gap.fallback_at.is_none())
+        {
+            // 首次进入队列时直接到期。后续失败不得重置队位或提前结束单查退避。
+            entry.grid_at = now;
+            entry.next_at = now;
+        }
+        // 重试批次不得把等待中的单查推回队尾，也不能覆盖仍然新鲜的单查结果。
+        if previous.is_some() {
+            return;
+        }
+    } else if matches!(outcome, Outcome::Ok | Outcome::DouyinHit) {
+        if let Some(started) = single {
+            if entry.queue.is_some() {
+                entry.last_single_ticks = now
+                    .saturating_duration_since(started)
+                    .as_secs()
+                    .clamp(1, 10) as u32;
+            }
+            // 一次性复查不延长本次房态的有效期。
+            if review.is_some() {
+                entry.queue = None;
+            }
+            entry.sample_period = soop_review
+                .map(|r| r.period)
+                .or_else(|| entry.queue.map(|s| s.period))
+                .map(|period| period.max(entry.interval_secs));
+        } else {
+            entry.batch_gap = None;
+            entry.queue = None;
+            entry.sample_period = None;
+            entry.last_single_ticks = 1;
+        }
+    }
     if matches!(outcome, Outcome::Superseded) {
         // 本地更新取代了旧快照：保留上一次有效结果与时间，不写成 unknown，
         // 也不清掉既有失败/退避约束。健康/首检房间由统一短补查出口调度，
@@ -1724,23 +2160,27 @@ fn apply_at(
     }
     entry.superseded_recheck = false;
     entry.superseded_recheck_attempts = 0;
+    entry.douyin_network_backoff = matches!(outcome, Outcome::DouyinNetwork);
     entry.last_checked_at = Some(unix);
     entry.last_outcome = Some(match outcome {
-        Outcome::Ok => "ok",
-        Outcome::Discarded => "unknown",
+        Outcome::Ok | Outcome::DouyinHit => "ok",
+        Outcome::Discarded
+        | Outcome::ProbeDeferred
+        | Outcome::SoopReview(_)
+        | Outcome::DouyinReview(_) => "unknown",
         Outcome::Superseded => "unknown",
         Outcome::Throttled | Outcome::ThrottledUntil(_) => "throttled",
         Outcome::Retry(_) | Outcome::RetryAt(_) => "retry",
         Outcome::Paused(..) => "paused",
-        Outcome::Unknown => "unknown",
-        Outcome::Failed => "failed",
+        Outcome::Unknown | Outcome::BatchUnavailable(_) | Outcome::BatchFallback(_) => "unknown",
+        Outcome::Failed | Outcome::DouyinNetwork => "failed",
     });
     entry.network_pause = match outcome {
         Outcome::Paused(_, purpose, revision) => Some((purpose, revision)),
         _ => None,
     };
     match outcome {
-        Outcome::Ok | Outcome::Discarded => {
+        Outcome::Ok | Outcome::DouyinHit | Outcome::Discarded => {
             entry.throttle_streak = 0;
             entry.error_count = 0;
             entry.backoff = false;
@@ -1750,7 +2190,7 @@ fn apply_at(
             entry.next_at = add_jitter(grid, id, base.mul_f64(JITTER_PCT as f64 / 100.0))
                 .max(now + Duration::from_secs(1));
         }
-        Outcome::Unknown => {
+        Outcome::Unknown | Outcome::BatchUnavailable(_) => {
             // 本次未取得可提交房态：保留上次有效房态与错误计数，按正常网格重排。
             let grid = grid_next(entry.grid_at, now, base);
             entry.grid_at = grid;
@@ -1789,7 +2229,7 @@ fn apply_at(
             entry.grid_at = until;
             entry.backoff = true;
         }
-        Outcome::Failed => {
+        Outcome::Failed | Outcome::DouyinNetwork => {
             entry.error_count = entry.error_count.saturating_add(1);
             // 房间本身出错也退避：不存在的房间不该按检测间隔一直打平台接口，
             // 那只会把同样一条错误刷进日志、刷到前端（F6）。
@@ -1803,7 +2243,11 @@ fn apply_at(
             entry.grid_at = entry.next_at;
             entry.backoff = backoff_on;
         }
-        Outcome::Superseded => {}
+        Outcome::Superseded
+        | Outcome::BatchFallback(_)
+        | Outcome::ProbeDeferred
+        | Outcome::SoopReview(_)
+        | Outcome::DouyinReview(_) => {}
     }
 }
 
@@ -2050,24 +2494,20 @@ fn tick(
         backoff_on,
     };
     resume_schedule(schedule, base, now);
-    let douyu_ready = douyu_batch_ready(crate::credential::is_ok("douyu"));
-    let douyin_ready = douyin_batch_ready(crate::credential::is_ok("douyin"));
-    let huya_ready = huya_batch_ready(crate::credential::is_ok("huya"));
-    // 未登录（登出后）立即清掉对应平台的关注快照，避免残留旧关注数据。
-    for (platform, ready) in [
-        ("douyu", douyu_ready),
-        ("douyin", douyin_ready),
-        ("huya", huya_ready),
-    ] {
-        if !ready {
-            if let Some(state) = batches.get(platform) {
-                *state
-                    .follow_snapshot
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-            }
-        }
-    }
+    // 在同一个写入边界读取登录可用性和账号身份，整拍共用，避免新旧状态交叉。
+    let sessions = {
+        let _guard = crate::account::credential_write_guard();
+        ["douyu", "douyin", "huya", "bilibili"].map(|platform| {
+            (
+                crate::account::recovery::identity(platform),
+                platform == "bilibili" || crate::credential::is_ok(platform),
+            )
+        })
+    };
+    let [douyu_ready, douyin_ready, huya_ready, _] = sessions.map(|(_, ready)| ready);
+    let soop_owner = soop_budget::owner();
+    let soop_ready = soop_owner.is_some();
+    let fallback = fallback_queue(rooms, schedule, sessions, now);
     // 本拍活跃（未暂停）的手动房：只作为关注批量接口的免费探测对象，
     // 不进入 batch_rooms、不标记 inflight，仍按自己的错峰单房排期运行。
     let mut manual_rooms_by_platform: HashMap<&'static str, Vec<&omnirec_ipc::RoomRecord>> =
@@ -2108,12 +2548,19 @@ fn tick(
     // 批量节奏独立于单房间排期：每个平台首次按哈希散开，之后严格每间隔一次。
     // 间隔被用户改过（30s → 5m 或反过来）时不能继续按旧节奏：否则调大后
     // 仍会按旧间隔打接口，调小后房间要等旧的长间隔才被查。
-    let mut batch_due: HashMap<&'static str, bool> = HashMap::new();
+    let mut batch_due = HashMap::new();
+    let mut batch_inflight = HashMap::new();
     let mut batch_cooldown: HashMap<&'static str, bool> = HashMap::new();
     for platform in ["bilibili", "douyu", "douyin", "huya", "soop"] {
         let state = batches.get_mut(platform).expect("批量状态表缺少平台");
         if matches!(platform, "douyin" | "douyu" | "huya") {
-            let logged_in = crate::credential::is_ok(platform);
+            let session = match platform {
+                "douyu" => sessions[0],
+                "douyin" => sessions[1],
+                _ => sessions[2],
+            };
+            let logged_in = session.1;
+            state.sync_follow_session(session, now);
             let manual = manual_rooms_by_platform
                 .get(platform)
                 .map(Vec::as_slice)
@@ -2142,9 +2589,16 @@ fn tick(
             state.at =
                 Some(now + Duration::from_secs(spread(&format!("batch:{platform}"), base) as u64));
         }
-        let at = *state.at.get_or_insert_with(|| {
+        if platform == "soop" {
+            state.sync_soop_mode(soop_owner, schedule, stats, now);
+        }
+        let at = state.at.get_or_insert_with(|| {
             now + Duration::from_secs(spread(&format!("batch:{platform}"), base) as u64)
         });
+        if let Some(after) = fallback.probe_after.get(platform) {
+            *at = (*at).max(*after);
+        }
+        let at = *at;
         // 上一批被平台明确限流：冷却没结束前不发下一批，也不把拍点往后推，
         // 冷却一结束就能立刻补上，而不是再白等一个完整间隔。
         let cooldown = *state
@@ -2172,10 +2626,13 @@ fn tick(
                 cooldown_active = new_active;
             }
         }
-        batch_due.insert(platform, due);
+        // 一拍只读一次。上一批恰好在遍历几千个房间时结束，也要等下拍整批派发。
+        let inflight = state.inflight.load(Ordering::Acquire);
+        batch_inflight.insert(platform, inflight);
+        batch_due.insert(platform, due && !inflight);
         batch_cooldown.insert(platform, cooldown_active);
     }
-    let anonymous_soop = if crate::credential::is_ok("soop") || crate::soop_auth::verifying() {
+    let anonymous_soop = if soop_ready {
         0
     } else {
         rooms
@@ -2184,7 +2641,16 @@ fn tick(
             .count()
     };
     let anonymous_period = soop_budget::period(base, anonymous_soop, Duration::ZERO);
+    let soop_queue = batches
+        .get_mut("soop")
+        .expect("SOOP 批量状态")
+        .soop_stations
+        .queue(rooms, schedule, now, anonymous_period, soop_owner);
     let mut batch_rooms: HashMap<&'static str, Vec<BatchCandidate>> = HashMap::new();
+    let mut douyin_live_only = HashSet::new();
+    let mut overlaps = Vec::new();
+    let douyin_due = douyin_ready && batch_due["douyin"];
+    let probe_cooling = batches["douyin"].douyin_probes.cooling(now).is_some();
 
     for (room_index, room) in rooms.iter().enumerate() {
         // 手动暂停监控的房间完全不参与轮询；已有录制继续，直到用户停止或平台断流。
@@ -2195,9 +2661,13 @@ fn tick(
             }
             continue;
         }
-        let anonymous = room.platform == "soop" && anonymous_soop > 0;
+        let soop_anonymous = room.platform == "soop" && !soop_ready;
         let soop_base_secs = (room.platform == "soop").then_some(base);
-        let base = if anonymous { anonymous_period } else { base };
+        let base = if soop_anonymous {
+            anonymous_period
+        } else {
+            base
+        };
         let room_monitor_epoch = room_epoch(&room.id);
         let room_monitor_generation = room_check_generation(&room.id);
         let entry = if let Some(entry) = schedule.get_mut(&room.id) {
@@ -2215,8 +2685,26 @@ fn tick(
                 }
             })
         };
+        if entry
+            .douyin_review
+            .is_some_and(|account| !room.batch_follow || sessions[1] != (account, true))
+        {
+            entry.douyin_review = None;
+        }
+        if entry
+            .soop_review
+            .is_some_and(|r| Some(r.owner) != soop_owner)
+        {
+            entry.soop_review = None;
+        }
+        entry.queue = if room.platform == "soop" {
+            soop_queue.get(room.id.as_str())
+        } else {
+            fallback.slots.get(room.id.as_str())
+        }
+        .copied();
         entry.soop_base_secs = soop_base_secs;
-        entry.soop_single_secs = if anonymous { base } else { 0 };
+        entry.soop_single_secs = if soop_anonymous { base } else { 0 };
         resume_network_room(entry, &room.id, base, now, |purpose| {
             crate::proxy::manager().wait_revision(&room.platform, purpose)
         });
@@ -2244,16 +2732,22 @@ fn tick(
         // 可批量房间走平台批量状态：每个批量拍检查全部可批量房间，
         // 而不是「谁刚好在拍点上到期才带谁」。后一种做法会让拍点前几秒
         // 到期的房间白等一个完整间隔，实测 30 秒会拖成 60 秒。
-        if let Some(platform) = batchable_platform(room, douyu_ready, douyin_ready, huya_ready) {
+        if let Some(platform) =
+            batchable_platform(room, douyu_ready, douyin_ready, huya_ready, soop_ready)
+        {
             // 上一批还在路上时整批跳过；不要在每一拍把拍点往后推，
             // 否则长批次结束后的下一批会被硬生生拖过一个完整间隔。
             let due = batch_due.get(platform).copied().unwrap_or(false);
-            let inflight = batches
-                .get(platform)
-                .is_some_and(|state| state.inflight.load(Ordering::Acquire));
+            let inflight = batch_inflight[platform];
             let cooldown = batch_cooldown.get(platform).copied().unwrap_or(false);
-            match plan_batch_room(entry, due, inflight, cooldown, now) {
+            let single_cooling = platform == "douyin" && probe_cooling;
+            match plan_follow_room(entry, due, inflight, cooldown, single_cooling, now) {
                 BatchRoomPlan::Batch => {
+                    if platform == "douyin"
+                        && (entry.douyin_live_only(now) || entry.douyin_review.is_some())
+                    {
+                        douyin_live_only.insert(room.id.clone());
+                    }
                     // 收集时同时绑定房间快照、身份代次与缓存版本，派发前再验，
                     // 防止收集后被改配置/改房态的旧行拿新令牌或写回已清理状态。
                     let snapshot_revision = rooms_cache_meta.room_revisions[room_index];
@@ -2269,12 +2763,58 @@ fn tick(
                     batch_rooms.entry(platform).or_default().push(candidate);
                     continue;
                 }
-                // 受影响且仍健康的批量房落到下方统一单房短补查入口，身份由条目推导。
-                BatchRoomPlan::ShortRecheck => {}
-                BatchRoomPlan::Skip => continue,
+                // 两种补查都使用下方统一的单房派发、身份校验和回包处理。
+                BatchRoomPlan::ShortRecheck | BatchRoomPlan::QueuedSingle => {}
+                BatchRoomPlan::Skip => {
+                    if platform == "douyin" && douyin_due {
+                        if let Some(overlap) =
+                            batches["douyin"]
+                                .active_probes
+                                .overlap(room, entry, sessions[1].0)
+                        {
+                            overlaps.push(overlap);
+                        }
+                    }
+                    continue;
+                }
             }
         }
 
+        let anonymous = room.batch_follow
+            && match room.platform.as_str() {
+                "douyu" => !douyu_ready,
+                "douyin" => !douyin_ready,
+                "huya" => !huya_ready,
+                _ => false,
+            };
+        // 关注房因本地更新引起的短补查也使用房间接口。手动房不经过这个入口。
+        let douyin_single = room.platform == "douyin" && room.batch_follow;
+        if douyin_single && probe_cooling {
+            continue;
+        }
+        if (anonymous || room.platform == "soop" || entry.queue.is_some())
+            && (!entry.queue.is_some_and(|s| s.admitted)
+                || batch_cooldown
+                    .get(room.platform.as_str())
+                    .copied()
+                    .unwrap_or(false))
+        {
+            continue;
+        }
+        // 即使旧房间已不在列表，也不能提前复用它的请求名额。拿不到时留在原位，不新建等待任务。
+        let probe_slot = if douyin_single {
+            let Ok(slot) = batches["douyin"]
+                .douyin_probes
+                .slots
+                .clone()
+                .try_acquire_owned()
+            else {
+                continue;
+            };
+            Some(slot)
+        } else {
+            None
+        };
         let cached_revision = rooms_cache_meta.room_revisions[room_index];
         // 从缓存读入到真正派发之间的校验：配置代次/身份已变直接作废，
         // 本地房态写入导致缓存版本前进时也不拿旧快照发请求；短补查身份
@@ -2302,7 +2842,24 @@ fn tick(
         let tx = tx.clone();
         let stats_task = stats.clone();
         let id = room.id.clone();
-        let soop_deadline = (room.platform == "soop").then(|| batches["soop"].not_before.clone());
+        let soop_ticket = (room.platform == "soop").then(|| {
+            let state = batches.get_mut("soop").expect("SOOP 批量状态");
+            let ticket = state.soop_stations.reserve(&room.id, token);
+            let cursor = entry.soop_review.map(|_| state.soop_cursor.clone());
+            (ticket, state.not_before.clone(), cursor)
+        });
+        let douyin_probe = probe_slot.map(|slot| {
+            let state = batches.get_mut("douyin").expect("抖音批量状态");
+            let account = sessions[1].0;
+            let dispatch = douyin_probe::Dispatch::new(state, &room.id, entry, account, slot);
+            // 已等待整轮的复查可与名单同拍发车，必须在 spawn 前登记。
+            if douyin_due {
+                if let Some(overlap) = state.active_probes.overlap(room, entry, account) {
+                    overlaps.push(overlap);
+                }
+            }
+            dispatch
+        });
         let dispatch_epoch = room_monitor_epoch;
         let dispatch_generation = room_monitor_generation;
         // 手动房（含尚缺 platform_uid 的虎牙房）到达自己的错峰拍点时，
@@ -2337,12 +2894,14 @@ fn tick(
                         SnapshotState::Invalid => return Outcome::Discarded,
                     }
                     let matched = {
+                        let _account = crate::account::credential_write_guard();
                         let guard = snapshot
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                         try_match_follow_snapshot(&db, &room, &guard, base, Instant::now())
+                            .map(|info| (info, crate::account::recovery::identity(&room.platform)))
                     };
-                    if let Some(info) = matched {
+                    if let Some((info, account)) = matched {
                         if room_check_generation(&room.id) != dispatch_generation {
                             return Outcome::Discarded;
                         }
@@ -2371,22 +2930,55 @@ fn tick(
                             // 复用内存关注快照，不参与首次标题核对。
                             (
                                 Some(dispatch_epoch),
-                                ObservationSource::Snapshot,
+                                ObservationSource::Snapshot(account),
                                 dispatch_generation,
                             ),
                         )
                         .await;
                     }
                 }
-                if let Some(deadline) = &soop_deadline {
-                    if let Some(until) = soop_station_wait(deadline).await {
+                if let Some((ticket, deadline, cursor)) = soop_ticket {
+                    if !ticket.start(soop_owner).await {
+                        return Outcome::ProbeDeferred;
+                    }
+                    if let Some(until) = soop_budget::cooling(&deadline) {
                         return Outcome::RetryAt(until);
                     }
                     if !soop_budget::still_enabled(&db) {
                         return Outcome::Discarded;
                     }
+                    let check = batch_dispatch_snapshot_outcome(
+                        &db,
+                        &room,
+                        dispatch_epoch,
+                        dispatch_generation,
+                    );
+                    if check != Outcome::Ok {
+                        return check;
+                    }
+                    if let Some(cursor) = cursor {
+                        if !stats_task.note_route(&room.id, token, CheckRoute::Fallback) {
+                            return Outcome::Discarded;
+                        }
+                        soop_budget::advance(&cursor, &room.id);
+                    }
+                    let source = soop_owner
+                        .map_or(ObservationSource::Scheduled, ObservationSource::FollowProbe);
+                    let outcome = check_room_with_source(
+                        &app, &db, &broker, &recorder, &room, source, identity,
+                    )
+                    .await;
+                    if let Outcome::ThrottledUntil(until) = outcome {
+                        soop_budget::extend(&deadline, until);
+                    }
+                    return outcome;
                 }
-                let outcome = run_check(
+                if let Some(dispatch) = douyin_probe {
+                    return dispatch
+                        .run(&app, &db, &broker, &recorder, &room, &stats_task)
+                        .await;
+                }
+                run_check(
                     &app,
                     &db,
                     &broker,
@@ -2395,11 +2987,7 @@ fn tick(
                     dispatch_epoch,
                     dispatch_generation,
                 )
-                .await;
-                if let (Some(deadline), Outcome::ThrottledUntil(until)) = (soop_deadline, outcome) {
-                    soop_budget::extend(&deadline, until);
-                }
-                outcome
+                .await
             });
             let outcome = match check.await {
                 Ok(outcome) => outcome,
@@ -2417,9 +3005,6 @@ fn tick(
             continue;
         }
         let state = batches.get_mut(platform).expect("批量状态表缺少平台");
-        if state.inflight.load(Ordering::Acquire) {
-            continue;
-        }
         let candidates = batch_rooms.remove(platform).unwrap_or_default();
         let had_candidates = !candidates.is_empty();
         // 批量派发：本批每个会回传结果的房间都记录同一个派发起点与实际路径 batch。
@@ -2438,7 +3023,12 @@ fn tick(
             retry_policy,
             now,
         );
-        if had_candidates && rooms.is_empty() {
+        let overlapping = if platform == "douyin" {
+            std::mem::take(&mut overlaps)
+        } else {
+            Vec::new()
+        };
+        if had_candidates && rooms.is_empty() && overlapping.is_empty() {
             // 收集后的候选全部被配置/身份变化或本地更新作废：不推进平台拍点，
             // 下一拍按最新缓存和新代次重新判断，避免旧状态回写或整周期漏检。
             continue;
@@ -2448,7 +3038,7 @@ fn tick(
         state.scheduled_from = Some(now);
         state.at = Some((now + Duration::from_secs(base as u64)).max(now + Duration::from_secs(1)));
         let douyin_pending_only = platform == "douyin" && douyin_ready && has_pending_douyin;
-        let has_required_work = !rooms.is_empty() || douyin_pending_only;
+        let has_required_work = !rooms.is_empty() || douyin_pending_only || !overlapping.is_empty();
         let probe_platform = matches!(platform, "douyin" | "douyu" | "huya");
         let manual_rooms = manual_rooms_by_platform
             .remove(platform)
@@ -2470,7 +3060,7 @@ fn tick(
                 continue;
             }
             manual_probe_only = true;
-        } else if rooms.is_empty() && !douyin_pending_only {
+        } else if !has_required_work {
             continue;
         }
         // 只有真正发车的异步批次才需要持有房间资料。
@@ -2501,11 +3091,18 @@ fn tick(
         let soop_requests = (platform == "soop").then(|| {
             Arc::new(soop_budget::Round::new(
                 base,
+                soop_owner.expect("SOOP 只有登录后才派发关注列表"),
                 state.soop_cursor.clone(),
                 state.not_before.clone(),
             ))
         });
         let reporter = BatchReporter {
+            douyin_probes: state.douyin_probes.clone(),
+            douyin_live_only: if platform == "douyin" {
+                Arc::new(std::mem::take(&mut douyin_live_only))
+            } else {
+                Default::default()
+            },
             soop_requests: soop_requests.clone(),
             tx: tx.clone(),
             completed: completed.clone(),
@@ -2519,8 +3116,7 @@ fn tick(
         let follow_snapshot = state.follow_snapshot.clone();
         let manual_probe = state.manual_probe.clone();
         let batch_pause = state.pause.clone();
-        let soop_cost = state.soop_cost.clone();
-        let completed_cost = soop_cost.clone();
+        let completed_cost = state.soop_cost.clone();
         inflight.store(true, Ordering::Release);
         tokio::spawn(async move {
             batch_pause.set(None);
@@ -2545,7 +3141,7 @@ fn tick(
                     follow_snapshot,
                     manual_probe,
                     batch_pause,
-                    soop_cost,
+                    overlapping,
                 ),
             ));
             if let Err(err) = guard.await {
@@ -2563,20 +3159,19 @@ fn tick(
                 }
             }
             if let Some(requests) = soop_requests {
-                let (pages, single_checks) = requests.counts();
+                let (pages, queued_checks) = requests.counts();
                 let room_results = completed_ids(&completed).len();
                 let elapsed = dispatch_at.elapsed();
-                if pages + single_checks > 0 {
-                    *completed_cost.lock().unwrap_or_else(|e| e.into_inner()) =
-                        (pages + single_checks, elapsed);
+                if let Some(cost) = requests.list_cost(elapsed) {
+                    *completed_cost.lock().unwrap_or_else(|e| e.into_inner()) = cost;
                 }
                 tracing::debug!(
                     platform,
                     pages,
-                    single_checks,
+                    queued_checks,
                     room_results,
                     elapsed_ms = elapsed.as_millis() as u64,
-                    "SOOP 本轮列表请求、单房补查和房间结果"
+                    "SOOP 本轮列表请求、补查入队和回包数量"
                 );
             }
             // 放在最后：批量结果都回传、panic 兜底也补完，下一拍才能再发。
@@ -2593,6 +3188,12 @@ fn completed_ids(completed: &Mutex<HashSet<String>>) -> std::sync::MutexGuard<'_
     completed
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 只包围同步提交。不得在关注请求、房间锁等待或自动开录期间持有凭据锁。
+fn douyin_commit<T>(account: u64, write: impl FnOnce() -> T) -> Option<T> {
+    let _account = crate::account::credential_write_guard();
+    (account == crate::account::recovery::identity("douyin")).then(write)
 }
 
 /// 抖音统一在播关注周期：一次在播流请求服务待首播转正 + 全部本拍抖音房间。
@@ -2613,6 +3214,7 @@ async fn run_douyin_follow_cycle(
     follow_snapshot: Arc<Mutex<Option<FollowSnapshot>>>,
     manual_probe: Arc<Mutex<ManualProbeState>>,
     batch_pause: BatchPause,
+    overlapping: Vec<douyin_probe::Overlap>,
 ) {
     use crate::platform::douyin_follow;
 
@@ -2627,7 +3229,8 @@ async fn run_douyin_follow_cycle(
             generation: room_check_generation(&room.id),
         })
         .collect();
-    match douyin_follow::fetch_live_follows().await {
+    let account = crate::account::recovery::identity("douyin");
+    match crate::account::recovery::follow("douyin", douyin_follow::fetch_live_follows).await {
         Ok(lives) => {
             let mut by_web_rid: HashMap<String, douyin_follow::DouyinLiveFollow> = HashMap::new();
             let mut by_uid: HashMap<String, douyin_follow::DouyinLiveFollow> = HashMap::new();
@@ -2650,18 +3253,41 @@ async fn run_douyin_follow_cycle(
                         .or_insert_with(|| live.clone());
                 }
             }
+            // 先唤醒与本拍重叠的单查。只交付明确的在播结果，沿用原令牌和房间代次。
+            for pending in overlapping {
+                if let Some(live) = match_douyin_live_follow(
+                    &pending.room,
+                    &by_web_rid,
+                    &by_uid,
+                    &by_internal_room_id,
+                ) {
+                    pending.publish(account, request_started, live);
+                }
+            }
             // 成功拉到在播关注流后立即写入内存快照：手动房到达自己的错峰
             // 单房拍点时可零请求命中并自动晋升为批量状态。
-            *follow_snapshot
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(FollowSnapshot {
+            let snapshot = FollowSnapshot {
+                account,
                 fetched_at: Instant::now(),
                 data: FollowSnapshotData::Douyin {
                     by_web_rid: by_web_rid.clone(),
                     by_uid: by_uid.clone(),
                     by_internal: by_internal_room_id.clone(),
                 },
-            });
+            };
+            let discard_batch = || {
+                for room in &rooms {
+                    reporter.send(&room.id, Outcome::Discarded);
+                }
+            };
+            if douyin_commit(account, || {
+                *follow_snapshot.lock().unwrap_or_else(|e| e.into_inner()) = Some(snapshot);
+            })
+            .is_none()
+            {
+                discard_batch();
+                return;
+            }
 
             // 免费搭便车探测到的手动房：命中即立即晋升，并统计命中数维护探测退避。
             let mut probe_hits = 0usize;
@@ -2670,10 +3296,13 @@ async fn run_douyin_follow_cycle(
                     match_douyin_live_follow(room, &by_web_rid, &by_uid, &by_internal_room_id)
                 {
                     let _commit = recorder.room_commit(&room.id).await;
-                    if !matches!(
-                        batch_dispatch_snapshot_outcome(&db, room, sent.epoch, sent.generation),
-                        Outcome::Ok
-                    ) {
+                    let _account = crate::account::credential_write_guard();
+                    if account != crate::account::recovery::identity("douyin")
+                        || !matches!(
+                            batch_dispatch_snapshot_outcome(&db, room, sent.epoch, sent.generation),
+                            Outcome::Ok
+                        )
+                    {
                         continue;
                     }
                     probe_hits += 1;
@@ -2704,12 +3333,19 @@ async fn run_douyin_follow_cycle(
                     }
                 }
             }
-            update_manual_probe_after_batch(
-                &manual_probe,
-                manual_probe_only,
-                probe_rooms.len(),
-                probe_hits,
-            );
+            if douyin_commit(account, || {
+                update_manual_probe_after_batch(
+                    &manual_probe,
+                    manual_probe_only,
+                    probe_rooms.len(),
+                    probe_hits,
+                )
+            })
+            .is_none()
+            {
+                discard_batch();
+                return;
+            }
             let batch_by_key: HashMap<_, _> = rooms
                 .iter()
                 .map(|room| (room.room_key.as_str(), room))
@@ -2727,6 +3363,11 @@ async fn run_douyin_follow_cycle(
                         // 不先改房间再重读，否则会把请求期间用户改过的规则当成旧请求的依据。
                         if let Some(room) = batch_by_key.get(live.web_rid.as_str()) {
                             let _commit = recorder.room_commit(&room.id).await;
+                            let _account = crate::account::credential_write_guard();
+                            if account != crate::account::recovery::identity("douyin") {
+                                discard_batch();
+                                return;
+                            }
                             let batch_identity = identities.get(&room.id).copied();
                             let snapshot_ok = batch_identity.is_some_and(|identity| {
                                 matches!(
@@ -2755,7 +3396,13 @@ async fn run_douyin_follow_cycle(
                             }
                             continue;
                         }
-                        match douyin_follow::promote_live(&db, &app, live, &follow) {
+                        let Some(promotion) = douyin_commit(account, || {
+                            douyin_follow::promote_live(&db, &app, live, &follow)
+                        }) else {
+                            discard_batch();
+                            return;
+                        };
+                        match promotion {
                             Ok(Some((room_id, info))) => {
                                 promoted += 1;
                                 match db.get_room(&room_id) {
@@ -2771,8 +3418,10 @@ async fn run_douyin_follow_cycle(
                                                 &promoted_room,
                                                 Arc::new(info),
                                                 (
-                                                    ObservationSource::ScheduledBatch(
+                                                    ObservationSource::FollowBatch(
                                                         request_started,
+                                                        room_epoch(&promoted_room.id),
+                                                        account,
                                                     ),
                                                     generation,
                                                 ),
@@ -2822,8 +3471,15 @@ async fn run_douyin_follow_cycle(
                             reporter.send(&room.id, Outcome::Discarded);
                             continue;
                         };
-                        clear_batch_missing(&missing_streaks, &room.id);
-                        clear_batch_missing(&unfollow_misses, &room.id);
+                        if douyin_commit(account, || {
+                            clear_batch_missing(&missing_streaks, &room.id);
+                            clear_batch_missing(&unfollow_misses, &room.id);
+                        })
+                        .is_none()
+                        {
+                            discard_batch();
+                            return;
+                        }
                         // 不在校验前预写 mark_douyin_batch_room（会改 updated_at 导致
                         // 旧快照被 apply_room_info 拒绝）；把身份变化与本次房态一起
                         // 通过 update_room_info 路径写入。
@@ -2841,31 +3497,46 @@ async fn run_douyin_follow_cycle(
                             room,
                             info,
                             (
-                                ObservationSource::FollowBatch(request_started, identity.epoch),
+                                ObservationSource::FollowBatch(
+                                    request_started,
+                                    identity.epoch,
+                                    account,
+                                ),
                                 identity.generation,
                             ),
                         )
                         .await;
                         reporter.send(&room.id, outcome);
                     }
+                    // 已排队的复查保留原队位，不重复抽查、合成离线或累积取关证据。
+                    // 单查退避中的房间也只消费明确在播的命中。
+                    None if reporter.douyin_live_only.contains(&room.id) => {
+                        reporter.send(&room.id, Outcome::ProbeDeferred);
+                    }
                     None => missed_rooms.push(room.clone()),
                 }
             }
 
-            let to_probe = select_douyin_offline_probes(
-                &missed_rooms,
-                |id| recorder.is_recording(id),
-                &missing_streaks,
-                DOUYIN_OFFLINE_PROBE_MAX_PER_TICK,
-            );
-            let mut missing_rooms: Vec<omnirec_ipc::RoomRecord> = Vec::new();
-            let mut unfollow_candidates: HashSet<String> = HashSet::new();
+            let offline_budget = if reporter.douyin_probes.cooling(Instant::now()).is_some() {
+                0
+            } else {
+                DOUYIN_OFFLINE_PROBE_MAX_PER_TICK
+            };
+            let Some(to_probe) = douyin_commit(account, || {
+                select_douyin_offline_probes(
+                    &missed_rooms,
+                    |id| recorder.is_recording(id),
+                    &missing_streaks,
+                    offline_budget,
+                )
+            }) else {
+                discard_batch();
+                return;
+            };
+            // 只回传入队意图。单房请求由调度器独立派发，不持有整批在途标志。
             for room in missed_rooms {
                 if to_probe.contains(&room.id) {
-                    if room.batch_follow {
-                        unfollow_candidates.insert(room.id.clone());
-                    }
-                    missing_rooms.push(room);
+                    reporter.send(&room.id, Outcome::DouyinReview(account));
                 } else {
                     let Some(identity) = identities.get(&room.id).copied() else {
                         reporter.send(&room.id, Outcome::Discarded);
@@ -2880,7 +3551,11 @@ async fn run_douyin_follow_cycle(
                         &room,
                         info,
                         (
-                            ObservationSource::ScheduledBatch(request_started),
+                            ObservationSource::FollowBatch(
+                                request_started,
+                                identity.epoch,
+                                account,
+                            ),
                             identity.generation,
                         ),
                     )
@@ -2889,95 +3564,13 @@ async fn run_douyin_follow_cycle(
                 }
             }
 
-            // 步骤 C：单房回退 + 场景 6 取关自动降级。
-            let missing_count = missing_rooms.len();
-            let mut fallback_rooms: Vec<(omnirec_ipc::RoomRecord, CheckIdentity)> =
-                Vec::with_capacity(missing_rooms.len());
-            for room in missing_rooms {
-                let Some(identity) = identities.get(&room.id).copied() else {
-                    reporter.send(&room.id, Outcome::Discarded);
-                    continue;
-                };
-                match batch_dispatch_snapshot_outcome(
-                    &db,
-                    &room,
-                    identity.epoch,
-                    identity.generation,
-                ) {
-                    Outcome::Ok => {}
-                    outcome => {
-                        // 请求期间暂停/改配置/移除重加或本地刷新：旧快照不得单房回退或写状态。
-                        reporter.send(&room.id, outcome);
-                        continue;
-                    }
-                }
-                fallback_rooms.push((room, identity));
-            }
-            let app_ref = &app;
-            let db_ref = &db;
-            let broker_ref = &broker;
-            let recorder_ref = &recorder;
-            for chunk in fallback_rooms.chunks(6) {
-                let results =
-                    futures_util::future::join_all(chunk.iter().map(|(room, identity)| {
-                        let reporter = reporter.clone();
-                        let room = room.clone();
-                        let identity = *identity;
-                        async move {
-                            match batch_dispatch_snapshot_outcome(
-                                db_ref,
-                                &room,
-                                identity.epoch,
-                                identity.generation,
-                            ) {
-                                Outcome::Ok => {}
-                                outcome => {
-                                    reporter.send(&room.id, outcome);
-                                    return (room, outcome, None, identity, false);
-                                }
-                            }
-                            reporter.note_route(&room.id, CheckRoute::Fallback);
-                            let (outcome, confirmed_live) = check_room_with_live(
-                                app_ref,
-                                db_ref,
-                                broker_ref,
-                                recorder_ref,
-                                &room,
-                                identity.epoch,
-                                identity.generation,
-                            )
-                            .await;
-                            (room, outcome, confirmed_live, identity, true)
-                        }
-                    }))
-                    .await;
-                for (room, outcome, confirmed_live, identity, started) in results {
-                    if unfollow_candidates.contains(&room.id)
-                        && started
-                        && room_epoch(&room.id) == identity.epoch
-                        && identity.generation == room_check_generation(&room.id)
-                        && !matches!(outcome, Outcome::Discarded | Outcome::Superseded)
-                    {
-                        match confirmed_live {
-                            Some(true) => {
-                                note_douyin_unfollow_miss(&db, &room, &unfollow_misses);
-                            }
-                            Some(false) => {
-                                clear_batch_missing(&unfollow_misses, &room.id);
-                            }
-                            None => {}
-                        }
-                    }
-                    reporter.send(&room.id, outcome);
-                }
-            }
             tracing::debug!(
                 target: "omnirec_lib::monitor",
                 platform = "douyin",
                 rooms = total,
                 lives = lives.len(),
                 promoted,
-                missing = missing_count,
+                queued_reviews = to_probe.len(),
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "抖音关注在播流检查完成"
             );
@@ -3000,25 +3593,28 @@ async fn run_douyin_follow_cycle(
                 reporter.send(&room.id, Outcome::RetryAt(until));
             }
         }
-        Err(err) if err.is_auth_expired() => {
+        Err(err)
+            if matches!(err, PlatformError::AccountChanged)
+                || (err.is_auth_expired() && !err.is_risk_blocked()) =>
+        {
             defer_manual_probe_on_error(&manual_probe, manual_probe_only);
+            // Account recovery already ran. A confirmed expiry will move these
+            // rooms to the staggered anonymous schedule on the next tick.
             tracing::warn!(
-                error = %err,
                 platform = "douyin",
                 rooms = rooms.len(),
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                "抖音关注在播流登录态失效，降级单房间检查"
+                "关注接口鉴权未通过或账号已变更，保留房态并错峰重排"
             );
-            fallback_single_checks(
-                &app,
-                &db,
-                &broker,
-                &recorder,
-                &rooms,
-                &identities,
-                &reporter,
-            )
-            .await;
+            for room in &rooms {
+                reporter.send(
+                    &room.id,
+                    if matches!(err, PlatformError::AccountChanged) {
+                        Outcome::Discarded
+                    } else {
+                        Outcome::BatchUnavailable(account)
+                    },
+                );
+            }
         }
         Err(err) if err.is_risk_blocked() => {
             let wait = 120u64;
@@ -3061,18 +3657,11 @@ async fn run_douyin_follow_cycle(
                 platform = "douyin",
                 rooms = rooms.len(),
                 elapsed_ms = started.elapsed().as_millis() as u64,
-                "抖音关注在播流失败，全量降级单房间检查"
+                "抖音关注在播流失败，保留房态并在批次之间排队补查"
             );
-            fallback_single_checks(
-                &app,
-                &db,
-                &broker,
-                &recorder,
-                &rooms,
-                &identities,
-                &reporter,
-            )
-            .await;
+            for room in &rooms {
+                reporter.send(&room.id, Outcome::BatchFallback(account));
+            }
         }
     }
 }
@@ -3123,6 +3712,29 @@ fn match_douyin_live_follow<'a>(
     None
 }
 
+/// 只有成功列表实际缺项后的复查能提供取关证据，批量请求失败或匿名单查均不能。
+fn commit_douyin_review(
+    db: &Db,
+    room: &omnirec_ipc::RoomRecord,
+    identity: CheckIdentity,
+    account: u64,
+    live: Option<bool>,
+    misses: &Mutex<HashMap<String, u32>>,
+) {
+    douyin_commit(account, || {
+        if room_epoch(&room.id) != identity.epoch
+            || room_check_generation(&room.id) != identity.generation
+        {
+            return;
+        }
+        match live {
+            Some(true) => note_douyin_unfollow_miss(db, room, misses),
+            Some(false) => clear_batch_missing(misses, &room.id),
+            None => {}
+        }
+    });
+}
+
 /// 抖音关注在播流缺失、但单房确认仍在播：累加取关证据，达到阈值后降级为单房监控。
 fn note_douyin_unfollow_miss(
     db: &Db,
@@ -3166,13 +3778,12 @@ fn note_douyin_unfollow_miss(
 struct BatchFetchResult {
     soop_sources: std::collections::BTreeMap<String, String>,
     statuses: Vec<omnirec_ipc::LiveStatus>,
+    rejected_uids: HashSet<String>,
     unresolved_uids: HashSet<String>,
     unresolved_room_ids: HashSet<String>,
     incomplete_coverage: bool,
     cooldown: Option<u64>,
     unreviewed: usize,
-    /// 虎牙在播项复核阶段的实际发起时刻；其他平台直接用批量请求发起时刻。
-    review_started: Option<Instant>,
 }
 
 impl BatchFetchResult {
@@ -3222,7 +3833,9 @@ fn room_is_unresolved(
 enum BatchMissAction {
     /// 平台部分冷却尚未结束，等到冷却截止再查。
     RetryAt,
-    /// 查询失败/复核未完成/落在未读页：保留上次有效房态，不计缺项、不降级单查。
+    /// 翻页中断或达到上限：重复未覆盖才进入有界轮转，不计取关、不改 batch_follow。
+    Unread,
+    /// 查询失败/复核未完成：保留上次有效房态，不计缺项、不降级单查。
     Hold,
     /// 完整覆盖下确实缺项：沿用原缺项计数与单房回退。
     SingleCheck,
@@ -3242,7 +3855,7 @@ fn batch_miss_action(
         return BatchMissAction::Hold;
     }
     if matches!(platform, "douyu" | "huya") && coverage_incomplete && room_batch_follow {
-        return BatchMissAction::Hold;
+        return BatchMissAction::Unread;
     }
     BatchMissAction::SingleCheck
 }
@@ -3271,7 +3884,7 @@ async fn run_batch_check(
     follow_snapshot: Arc<Mutex<Option<FollowSnapshot>>>,
     manual_probe: Arc<Mutex<ManualProbeState>>,
     batch_pause: BatchPause,
-    soop_cost: Arc<Mutex<(usize, Duration)>>,
+    overlapping: Vec<douyin_probe::Overlap>,
 ) {
     if platform == "douyin" {
         run_douyin_follow_cycle(
@@ -3290,6 +3903,7 @@ async fn run_batch_check(
             follow_snapshot,
             manual_probe,
             batch_pause,
+            overlapping,
         )
         .await;
         return;
@@ -3350,34 +3964,17 @@ async fn run_batch_check(
         .collect();
     // 本轮批量请求的真实发起时刻（不是返回/落库时刻），供标题核对和旧回包区分。
     let request_started = Instant::now();
+    let session = crate::account::recovery::Session::capture(platform);
+    let account = reporter
+        .soop_requests
+        .as_ref()
+        .map_or(session.identity, |r| r.owner);
     let fetched: Result<BatchFetchResult, crate::platform::PlatformError> = if platform == "soop" {
         crate::platform::soop_follow::batch(reporter.soop_requests.as_deref())
             .await
-            .map(|(page, pages)| {
+            .map(|(page, _)| {
                 let statuses = page.items;
                 let incomplete_coverage = !page.complete;
-                let covered: HashMap<_, _> = statuses.iter().map(|r| (r.uid.as_str(), r)).collect();
-                let missing = rooms
-                    .iter()
-                    .filter(|r| {
-                        !covered.get(r.room_key.trim()).is_some_and(|s| {
-                            !r.is_live
-                                || !s.is_live
-                                || r.internal_room_id.is_none()
-                                || s.short_id == r.internal_room_id
-                        })
-                    })
-                    .count();
-                let expected = if incomplete_coverage {
-                    reporter
-                        .soop_requests
-                        .as_ref()
-                        .map_or(missing, |r| missing.min(r.recovery_limit()))
-                } else {
-                    missing
-                };
-                *soop_cost.lock().unwrap_or_else(|e| e.into_inner()) =
-                    (pages + expected, started.elapsed());
                 BatchFetchResult {
                     soop_sources: page.start_sources,
                     statuses,
@@ -3386,37 +3983,84 @@ async fn run_batch_check(
                 }
             })
     } else if platform == "douyu" {
-        crate::platform::douyu_follow::fetch_live_statuses(&keys, &probe_uids)
-            .await
-            .map(|batch| BatchFetchResult {
-                statuses: batch.statuses,
-                incomplete_coverage: batch.coverage.incomplete,
-                ..Default::default()
-            })
+        crate::account::recovery::follow("douyu", || {
+            crate::platform::douyu_follow::fetch_live_statuses(&keys, &probe_uids)
+        })
+        .await
+        .map(|batch| BatchFetchResult {
+            statuses: batch.statuses,
+            incomplete_coverage: batch.coverage.incomplete,
+            ..Default::default()
+        })
     } else if platform == "huya" {
-        match crate::platform::huya_follow::fetch_live_statuses(
-            &huya_required,
-            &probe_uids,
-            &probe_room_keys,
-        )
+        match crate::account::recovery::follow("huya", || {
+            crate::platform::huya_follow::fetch_live_statuses(
+                &huya_required,
+                &probe_uids,
+                &probe_room_keys,
+            )
+        })
         .await
         {
             // 关注列表把重播也算在播：只复核在播项；未复核项单独标记，
             // 不进入可提交状态，也不能拿来开停录。
             Ok(batch) => {
-                let review_started = Instant::now();
-                let outcome = crate::platform::huya_follow::confirm_live(batch.statuses).await;
-                let mut result = BatchFetchResult {
-                    statuses: outcome.reviewed,
-                    incomplete_coverage: batch.coverage.incomplete,
-                    unreviewed: outcome.unreviewed.len(),
-                    review_started: Some(review_started),
-                    ..Default::default()
-                };
-                for item in &outcome.unreviewed {
-                    result.mark_unresolved_status(item);
-                }
-                Ok(result)
+                let targets = huya_review_targets(&rooms, &batch.statuses);
+                crate::platform::huya_follow::confirm_live_progress(
+                    &broker,
+                    session,
+                    batch.statuses,
+                    async |status: omnirec_ipc::LiveStatus, at: Option<Instant>| {
+                        let Some(indices) = targets.get(&status.uid) else {
+                            return status;
+                        };
+                        for &index in indices {
+                            let room = &rooms[index];
+                            let Some(identity) = identities.get(&room.id) else {
+                                continue;
+                            };
+                            if session.check_identity(platform).is_err() {
+                                return status;
+                            }
+                            clear_batch_missing(&missing_streaks, &room.id);
+                            let info = Arc::new(batch_room_info(&status, room, platform));
+                            let source = ObservationSource::FollowBatch(
+                                at.unwrap_or(request_started),
+                                identity.epoch,
+                                account,
+                            );
+                            let outcome = check_room_info_deferred(
+                                &app,
+                                &db,
+                                &broker,
+                                &recorder,
+                                room,
+                                info,
+                                (source, identity.generation),
+                            )
+                            .await;
+                            reporter.send(&room.id, outcome);
+                        }
+                        status
+                    },
+                )
+                .await
+                .map(|outcome| {
+                    let mut result = BatchFetchResult {
+                        statuses: outcome.reviewed,
+                        incomplete_coverage: batch.coverage.incomplete,
+                        unreviewed: outcome.unreviewed.len(),
+                        cooldown: broker.huya_review.deadline().map(|at| {
+                            let remaining = at.saturating_duration_since(Instant::now());
+                            remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0)
+                        }),
+                        ..Default::default()
+                    };
+                    for item in &outcome.unreviewed {
+                        result.mark_unresolved_status(item);
+                    }
+                    result
+                })
             }
             Err(err) => Err(err),
         }
@@ -3426,6 +4070,7 @@ async fn run_batch_check(
             .map(|batch| {
                 let mut result = BatchFetchResult {
                     statuses: batch.statuses,
+                    rejected_uids: batch.rejected.into_iter().collect(),
                     cooldown: batch.cooldown,
                     ..Default::default()
                 };
@@ -3440,19 +4085,24 @@ async fn run_batch_check(
                 result
             })
     };
-    match fetched {
+    let current = || {
+        if platform == "soop" && account != crate::soop_auth::identity() {
+            return Err(PlatformError::AccountChanged);
+        }
+        session.check_identity(platform)
+    };
+    match fetched.and_then(|batch| current().map(|_| batch)) {
         Ok(batch) => {
             let BatchFetchResult {
                 soop_sources,
                 statuses,
+                rejected_uids,
                 unresolved_uids,
                 unresolved_room_ids,
                 incomplete_coverage,
                 cooldown,
                 unreviewed: confirm_failed,
-                review_started,
             } = batch;
-            let batch_round_started = review_started.unwrap_or(request_started);
             let partial_until = cooldown.map(|wait| Instant::now() + Duration::from_secs(wait));
             if let Some(until) = partial_until {
                 *not_before.lock().unwrap_or_else(|e| e.into_inner()) = Some(until);
@@ -3497,7 +4147,9 @@ async fn run_batch_check(
             let mut probe_hits = 0usize;
             if matches!(platform, "douyu" | "huya") {
                 let snapshot = FollowSnapshot {
-                    fetched_at: Instant::now(),
+                    account,
+                    // 翻页和虎牙在播复核可能跨过整个监控间隔，不能在收尾时给早期结果续期。
+                    fetched_at: request_started,
                     data: FollowSnapshotData::FollowList {
                         by_uid: by_key.clone(),
                         by_room_id: huya_by_room_id.clone(),
@@ -3530,24 +4182,42 @@ async fn run_batch_check(
                                 ) {
                                     continue;
                                 }
+                                let _account = crate::account::credential_write_guard();
+                                if session.check_identity(platform).is_err() {
+                                    break;
+                                }
                                 maybe_promote_follow_room(&db, platform, room, status);
                                 probe_hits += 1;
                             }
                         }
                     }
                 }
-                *follow_snapshot
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(snapshot);
+                let _account = crate::account::credential_write_guard();
+                if session.check_identity(platform).is_ok() && crate::credential::is_ok(platform) {
+                    *follow_snapshot.lock().unwrap_or_else(|e| e.into_inner()) = Some(snapshot);
+                }
             }
             for room in rooms {
+                if current().is_err() {
+                    reporter.send(&room.id, Outcome::Discarded);
+                    continue;
+                }
                 let Some(identity) = identities.get(&room.id).copied() else {
                     reporter.send(&room.id, Outcome::Discarded);
                     continue;
                 };
                 let sent = identity.epoch;
                 let matched = if platform == "huya" {
-                    match_huya_follow_status(&room, &by_key, &huya_by_room_id, &huya_by_short_id)
+                    // 复核成功项已即时结算，聚合结果只供手动探测和快照使用。
+                    if reporter
+                        .completed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains(&room.id)
+                    {
+                        continue;
+                    }
+                    None
                 } else if matches!(platform, "douyu" | "soop") {
                     by_key.get(room.room_key.trim())
                 } else {
@@ -3600,7 +4270,7 @@ async fn run_batch_check(
                             &room,
                             info,
                             (
-                                ObservationSource::FollowBatch(batch_round_started, sent),
+                                ObservationSource::FollowBatch(request_started, sent, account),
                                 identity.generation,
                             ),
                         )
@@ -3630,6 +4300,10 @@ async fn run_batch_check(
                                     Outcome::RetryAt(partial_until.expect("checked is_some")),
                                 );
                             }
+                            BatchMissAction::Unread => {
+                                unresolved += 1;
+                                reporter.send(&room.id, Outcome::BatchUnavailable(account));
+                            }
                             BatchMissAction::Hold => {
                                 unresolved += 1;
                                 tracing::debug!(
@@ -3639,7 +4313,22 @@ async fn run_batch_check(
                                     platform,
                                     "批量状态未完成，保留上次有效房态"
                                 );
-                                reporter.send(&room.id, Outcome::Unknown);
+                                let rejected = room
+                                    .platform_uid
+                                    .as_deref()
+                                    .is_some_and(|uid| rejected_uids.contains(uid.trim()));
+                                reporter.send(
+                                    &room.id,
+                                    if rejected {
+                                        Outcome::BatchUnavailable(account)
+                                    } else {
+                                        Outcome::Unknown
+                                    },
+                                );
+                            }
+                            BatchMissAction::SingleCheck if platform == "soop" => {
+                                // 不在名单任务里排队、查库或等待开录，实际发车时重新核对快照。
+                                missing_rooms.push(room);
                             }
                             BatchMissAction::SingleCheck => {
                                 match batch_dispatch_snapshot_outcome(
@@ -3789,18 +4478,8 @@ async fn run_batch_check(
                 reporter.send(&room.id, outcome);
             }
         }
-        Err(err) if err.is_auth_expired() => {
-            // 登录态失效不是风控：批量接口不能再用当前 Cookie，但单房匿名
-            // 接口通常还能查。先降级让这一拍的状态继续更新，账号维护循环
-            // 会复验/轮换 Cookie，恢复后批量自动重新生效。
+        Err(err) if platform == "soop" && err.is_auth_expired() => {
             defer_manual_probe_on_error(&manual_probe, manual_probe_only);
-            tracing::warn!(
-                error = %err,
-                platform,
-                rooms = rooms.len(),
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                "批量状态登录态失效，降级单房间检查"
-            );
             let rooms = recovery_rooms(rooms, &reporter);
             fallback_single_checks(
                 &app,
@@ -3812,6 +4491,29 @@ async fn run_batch_check(
                 &reporter,
             )
             .await;
+        }
+        Err(err)
+            if matches!(err, PlatformError::AccountChanged)
+                || (err.is_auth_expired() && !err.is_risk_blocked()) =>
+        {
+            defer_manual_probe_on_error(&manual_probe, manual_probe_only);
+            // Account recovery already ran. A confirmed expiry will move these
+            // rooms to the staggered anonymous schedule on the next tick.
+            tracing::warn!(
+                platform = platform,
+                rooms = rooms.len(),
+                "关注接口鉴权未通过或账号已变更，保留房态并错峰重排"
+            );
+            for room in &rooms {
+                reporter.send(
+                    &room.id,
+                    if matches!(err, PlatformError::AccountChanged) {
+                        Outcome::Discarded
+                    } else {
+                        Outcome::BatchUnavailable(account)
+                    },
+                );
+            }
         }
         Err(err) if err.is_risk_blocked() => {
             // 明确的风控拦截：逐房降级只会把 N 个请求变成新的风控证据，
@@ -3873,16 +4575,7 @@ async fn run_batch_check(
     }
 }
 
-async fn soop_station_wait(deadline: &soop_budget::Deadline) -> Option<Instant> {
-    if let Some(until) = soop_budget::cooling(deadline) {
-        return Some(until);
-    }
-    soop_budget::pace().await;
-    soop_budget::cooling(deadline)
-}
-
-// Failed/incomplete lists rotate. A complete list with known non-favorites
-// keeps its normal cost-based schedule.
+// 列表失败或不完整时只选取本轮预算内的补查，完整名单则由调度器公平轮转。
 fn recovery_rooms(
     mut rooms: Vec<omnirec_ipc::RoomRecord>,
     reporter: &BatchReporter,
@@ -3911,6 +4604,10 @@ async fn fallback_single_checks(
     identities: &HashMap<String, CheckIdentity>,
     reporter: &BatchReporter,
 ) {
+    if let Some(round) = &reporter.soop_requests {
+        round.enqueue(rooms, reporter);
+        return;
+    }
     for chunk in rooms.chunks(6) {
         futures_util::future::join_all(chunk.iter().map(|room| {
             let reporter = reporter.clone();
@@ -3920,16 +4617,6 @@ async fn fallback_single_checks(
                     reporter.send(&room.id, Outcome::Discarded);
                     return;
                 };
-                if let Some(round) = &reporter.soop_requests {
-                    if let Some(until) = soop_station_wait(&round.deadline).await {
-                        reporter.send(&room.id, Outcome::RetryAt(until));
-                        return;
-                    }
-                    if !soop_budget::still_enabled(db) {
-                        reporter.send(&room.id, Outcome::Discarded);
-                        return;
-                    }
-                }
                 match batch_dispatch_snapshot_outcome(
                     db,
                     &room,
@@ -3945,10 +4632,6 @@ async fn fallback_single_checks(
                 }
                 // 真正发起单房回退前更新路径；不把样本重复派发，只更新同一令牌路径。
                 reporter.note_route(&room.id, CheckRoute::Fallback);
-                if let Some(requests) = &reporter.soop_requests {
-                    requests.single();
-                    requests.advance(&room.id);
-                }
                 let outcome = run_check(
                     app,
                     db,
@@ -3959,11 +4642,6 @@ async fn fallback_single_checks(
                     identity.generation,
                 )
                 .await;
-                if let (Some(round), Outcome::ThrottledUntil(until)) =
-                    (&reporter.soop_requests, outcome)
-                {
-                    soop_budget::extend(&round.deadline, until);
-                }
                 reporter.send(&room.id, outcome);
             }
         }))
@@ -3972,11 +4650,41 @@ async fn fallback_single_checks(
 }
 
 /// 虎牙关注列表命中查找：优先按 `platform_uid`，手动房尚缺 UID 时按 `room_key` 匹配数字房号或别名。
-fn match_huya_follow_status<'a>(
+/// 先用整份列表消解旧 UID、数字房号和别名冲突。完成顺序不能改变匹配结果。
+fn huya_review_targets(
+    rooms: &[omnirec_ipc::RoomRecord],
+    statuses: &[omnirec_ipc::LiveStatus],
+) -> HashMap<String, Vec<usize>> {
+    let mut by_uid = HashMap::new();
+    let mut by_room = HashMap::new();
+    let mut by_short = HashMap::new();
+    for status in statuses {
+        by_uid
+            .entry(status.uid.trim().to_string())
+            .or_insert(status);
+        for (id, index) in [
+            (&status.room_id, &mut by_room),
+            (&status.short_id, &mut by_short),
+        ] {
+            if let Some(id) = id.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
+                index.entry(id.to_ascii_lowercase()).or_insert(status);
+            }
+        }
+    }
+    let mut targets = HashMap::<String, Vec<usize>>::new();
+    for (idx, room) in rooms.iter().enumerate() {
+        if let Some(status) = match_huya_follow_status(room, &by_uid, &by_room, &by_short) {
+            targets.entry(status.uid.clone()).or_default().push(idx);
+        }
+    }
+    targets
+}
+
+fn match_huya_follow_status<'a, T: std::borrow::Borrow<omnirec_ipc::LiveStatus>>(
     room: &omnirec_ipc::RoomRecord,
-    by_uid: &'a HashMap<String, omnirec_ipc::LiveStatus>,
-    by_room_id: &'a HashMap<String, omnirec_ipc::LiveStatus>,
-    by_short_id: &'a HashMap<String, omnirec_ipc::LiveStatus>,
+    by_uid: &'a HashMap<String, T>,
+    by_room_id: &'a HashMap<String, T>,
+    by_short_id: &'a HashMap<String, T>,
 ) -> Option<&'a omnirec_ipc::LiveStatus> {
     let key = room.room_key.trim();
     if let Some(uid) = room
@@ -3985,14 +4693,15 @@ fn match_huya_follow_status<'a>(
         .map(str::trim)
         .filter(|uid| !uid.is_empty())
     {
-        if let Some(status) = by_uid.get(uid) {
+        if let Some(entry) = by_uid.get(uid) {
+            let status = entry.borrow();
             // 旧 UID 指向另一间时，优先使用本轮明确属于当前数字房号的结果。
             if !key.is_empty()
                 && key.bytes().all(|b| b.is_ascii_digit())
                 && status.room_id.as_deref().map(str::trim) != Some(key)
             {
                 if let Some(exact) = by_room_id.get(key) {
-                    return Some(exact);
+                    return Some(exact.borrow());
                 }
             }
             return Some(status);
@@ -4001,10 +4710,10 @@ fn match_huya_follow_status<'a>(
     let key = key.to_ascii_lowercase();
     if !key.is_empty() {
         if let Some(status) = by_room_id.get(&key) {
-            return Some(status);
+            return Some(status.borrow());
         }
         if let Some(status) = by_short_id.get(&key) {
-            return Some(status);
+            return Some(status.borrow());
         }
     }
     None
@@ -4077,7 +4786,9 @@ fn try_match_follow_snapshot(
     now: Instant,
 ) -> Option<RoomInfo> {
     let snapshot = snapshot.as_ref()?;
-    if !snapshot_is_fresh(snapshot.fetched_at, now, base_secs) {
+    if snapshot.account != crate::account::recovery::identity(&room.platform)
+        || !snapshot_is_fresh(snapshot.fetched_at, now, base_secs)
+    {
         return None;
     }
     match (&snapshot.data, room.platform.as_str()) {
@@ -4382,16 +5093,16 @@ fn batch_room_info(
 enum ObservationSource {
     /// 正常定时监控的单房请求（含关注批量失败/缺失后的单房回退）。
     Scheduled,
-    /// 正常定时监控的批量/复核结果，携带本轮实际请求发起时刻，不依赖响应完成时间。
-    ScheduledBatch(Instant),
+    /// 由抖音在播列表缺项触发的单房复核。
+    FollowProbe(u64),
     /// 由已登记房间发起的批量检查同时绑定请求发起时的房间代次。
-    FollowBatch(Instant, u64),
+    FollowBatch(Instant, u64, u64),
     /// 用户手动刷新，不消耗定时核对次数。
     ManualRefresh,
     /// 新增、恢复、命令查询等主动入口，不消耗定时核对次数。
     Command,
     /// 复用关注列表/内存缓存快照，可能早于开录，不参与核对。
-    Snapshot,
+    Snapshot(u64),
 }
 
 /// 可下发给录制器的一次有效观测轮次：真实请求发起时刻 + 是否正常定时监控。
@@ -4402,20 +5113,36 @@ struct ObservationRound {
 }
 
 impl ObservationSource {
+    fn account(self) -> Option<u64> {
+        match self {
+            Self::FollowBatch(_, _, account)
+            | Self::FollowProbe(account)
+            | Self::Snapshot(account) => Some(account),
+            _ => None,
+        }
+    }
+
+    fn current(self, platform: &str) -> bool {
+        self.account().is_none_or(|account| {
+            if platform == "soop" {
+                account == crate::soop_auth::identity()
+            } else {
+                account == crate::account::recovery::identity(platform)
+            }
+        })
+    }
+
     fn review_round(self, info: &RoomInfo) -> Option<ObservationRound> {
         match self {
-            Self::Scheduled => {
-                crate::broker::room_observation_start(info).map(|started| ObservationRound {
+            Self::Scheduled | Self::FollowProbe(_) => crate::broker::room_observation_start(info)
+                .map(|started| ObservationRound {
                     started,
                     scheduled: true,
-                })
-            }
-            Self::ScheduledBatch(started) | Self::FollowBatch(started, _) => {
-                Some(ObservationRound {
-                    started,
-                    scheduled: true,
-                })
-            }
+                }),
+            Self::FollowBatch(started, ..) => Some(ObservationRound {
+                started,
+                scheduled: true,
+            }),
             Self::ManualRefresh | Self::Command => {
                 crate::broker::room_observation_start(info).map(|started| ObservationRound {
                     started,
@@ -4423,7 +5150,7 @@ impl ObservationSource {
                 })
             }
             // 复用快照可能是旧请求/缓存数据，即使内容看起来新鲜也不能计次或触发清理。
-            Self::Snapshot => None,
+            Self::Snapshot(_) => None,
         }
     }
 }
@@ -4595,7 +5322,11 @@ async fn check_room_with_source(
 ) -> Outcome {
     let epoch = dispatch.epoch;
     let dispatch_generation = dispatch.generation;
-    match fetch_room_info_fresh(broker, room).await {
+    let result = fetch_room_info_fresh(broker, room).await;
+    if !source.current(&room.platform) {
+        return Outcome::Discarded;
+    }
+    match result {
         Ok(info) => {
             check_room_info(
                 app,
@@ -4639,17 +5370,26 @@ async fn check_room_with_source(
 
 /// 单房间检查，额外返回平台确认的实时开播状态（成功/明确离线为 Some，请求失败为 None）。
 /// `dispatch_epoch` 必须来自派发时快照，不能在请求前后重新读取当前身份。
+#[allow(clippy::too_many_arguments)]
 async fn check_room_with_live(
     app: &AppHandle,
     db: &Db,
     broker: &StreamBroker,
     recorder: &Arc<Recorder>,
     room: &omnirec_ipc::RoomRecord,
-    dispatch_epoch: u64,
-    dispatch_generation: u64,
+    identity: CheckIdentity,
+    account: u64,
+    response: Result<Arc<RoomInfo>, PlatformError>,
 ) -> (Outcome, Option<bool>) {
-    let epoch = dispatch_epoch;
-    match fetch_room_info_fresh(broker, room).await {
+    let CheckIdentity {
+        epoch,
+        generation: dispatch_generation,
+    } = identity;
+    let source = ObservationSource::FollowProbe(account);
+    if !source.current(&room.platform) {
+        return (Outcome::Discarded, None);
+    }
+    match response {
         Ok(info) => {
             let is_live = info.is_live;
             let outcome = check_room_info(
@@ -4659,11 +5399,7 @@ async fn check_room_with_live(
                 recorder,
                 room,
                 info,
-                (
-                    Some(epoch),
-                    ObservationSource::Scheduled,
-                    dispatch_generation,
-                ),
+                (Some(epoch), source, dispatch_generation),
             )
             .await;
             (outcome, Some(is_live))
@@ -4677,11 +5413,7 @@ async fn check_room_with_live(
                 recorder,
                 room,
                 info,
-                (
-                    Some(epoch),
-                    ObservationSource::Scheduled,
-                    dispatch_generation,
-                ),
+                (Some(epoch), source, dispatch_generation),
             )
             .await;
             (outcome, Some(false))
@@ -4727,7 +5459,7 @@ async fn check_room_info(
         return Outcome::Discarded;
     }
     if let Some(action) = action {
-        run_room_action(app, broker, recorder, room, action).await;
+        run_room_action(app, broker, recorder, room, action, context.1).await;
     }
     outcome
 }
@@ -4765,10 +5497,19 @@ async fn check_room_info_deferred(
         let recorder = recorder.clone();
         let room = room.clone();
         tokio::spawn(async move {
+            // 批查确认在播后仅推迟这一路开录，先让调度器收齐整批房态。
+            // 到期仍走同一套代次、账号、场次、标题及取流冷却检查。
+            if let RoomAction::Start(fresh, ..) = &action {
+                if let Some(until) = Recorder::douyin_probe_deadline(&broker, fresh) {
+                    if !recorder.wait_for_probe_start(&fresh.id, until).await {
+                        return;
+                    }
+                }
+            }
             if dispatch_generation != room_check_generation(&room.id) {
                 return;
             }
-            run_room_action(&app, &broker, &recorder, &room, action).await;
+            run_room_action(&app, &broker, &recorder, &room, action, source).await;
         });
     }
     outcome
@@ -5227,10 +5968,14 @@ async fn apply_room_info(
     let review_round = source.review_round(&info);
     let commit = recorder.room_commit(&room.id).await;
     let epoch = room_epoch(&room.id);
-    let douyin_hit =
-        room.platform == "douyin" && matches!(source, ObservationSource::FollowBatch(..));
+    let account_commit = (room.platform == "douyin" && source.account().is_some())
+        .then(crate::account::credential_write_guard);
+    let douyin_hit = info.is_live
+        && room.platform == "douyin"
+        && matches!(source, ObservationSource::FollowBatch(..));
     if dispatch_generation != room_check_generation(&room.id)
-        || matches!(source, ObservationSource::FollowBatch(_, sent) if sent != epoch)
+        || !source.current(&room.platform)
+        || matches!(source, ObservationSource::FollowBatch(_, sent, _) if sent != epoch)
     {
         return (Outcome::Discarded, None);
     }
@@ -5326,6 +6071,7 @@ async fn apply_room_info(
     }
     // 这一拍查通了且落库成功：之前那条检测错误已经过时，清掉并合并进本轮广播，
     // 否则监控页会一直挂着「房间不存在」之类的旧提示（F1）。
+    drop(account_commit);
     if recorder.clear_detect_error(&room.id) {
         force_broadcast = true;
     }
@@ -5489,7 +6235,8 @@ async fn apply_room_info(
                 return (Outcome::Ok, None);
             }
             // 异步复核期间可能出现新在播/移除：提交前复查身份与令牌，副作用只结算一次。
-            if db.room_removed(&room.id).unwrap_or(true)
+            if !source.current(&room.platform)
+                || db.room_removed(&room.id).unwrap_or(true)
                 || room_epoch(&room.id) != epoch
                 || observed.as_ref().map(|r| &r.session_id)
                     != recorder.active(&room.id).as_ref().map(|r| &r.session_id)
@@ -5513,7 +6260,11 @@ async fn run_room_action(
     recorder: &Arc<Recorder>,
     room: &omnirec_ipc::RoomRecord,
     action: RoomAction,
+    source: ObservationSource,
 ) {
+    if !source.current(&room.platform) {
+        return;
+    }
     match action {
         RoomAction::Start(fresh_room, epoch, scene) => {
             // 排队期间房间被移除/删除重加：旧任务不得接管新房间。
@@ -5541,7 +6292,8 @@ async fn run_room_action(
             })
             .await
             .unwrap_or((false, "磁盘空间不足".to_string(), false));
-            if room_epoch(&room.id) != epoch
+            if !source.current(&room.platform)
+                || room_epoch(&room.id) != epoch
                 || evidence::scene_generation(&room.id) != scene
                 || evidence::has_pending_scene(&room.id)
                 || evidence::has_pending_offline(&room.id)
@@ -5702,7 +6454,7 @@ fn record_room_error_locked(
     // 代理配置错误/双路不可用：不按房间失败计数，不触发开录，错峰暂缓等待恢复唤醒。
     let paused = proxy_scope_pause(&err);
     // broker 冷却期内这次请求根本没出门，按它给的秒数重排即可。
-    if let PlatformError::SoopRateLimited { retry_after } = &err {
+    if let PlatformError::UpstreamRateLimited { retry_after, .. } = &err {
         return RoomErrorRecord {
             outcome: Outcome::ThrottledUntil(Instant::now() + Duration::from_secs(*retry_after)),
             hint: None,
@@ -5736,6 +6488,11 @@ fn record_room_error_locked(
     } else if err.is_proxy_blocked() {
         // 受限目标/暂态阻断：短退避错峰，不升级成整平台补查。
         Outcome::Retry(5 + spread(&room.id, 30))
+    } else if room.platform == "douyin"
+        && room.batch_follow
+        && matches!(err, PlatformError::Network(_))
+    {
+        Outcome::DouyinNetwork
     } else if err.is_throttle() {
         Outcome::Throttled
     } else {
@@ -5827,6 +6584,341 @@ mod tests {
     }
 
     #[test]
+    fn fallback_queue_snapshot_accounts_for_work_cooldown_and_success_only() {
+        let now = Instant::now();
+        let mut rooms = Vec::new();
+        let mut schedule = HashMap::new();
+        let sessions = test_sessions([true; 3]);
+        for i in 0..60 {
+            let mut r = batch_room();
+            r.id = format!("queue-{i:02}");
+            let entry = Schedule {
+                epoch: room_epoch(&r.id),
+                check_generation: room_check_generation(&r.id),
+                next_at: now,
+                grid_at: now,
+                last_single_ticks: 2,
+                sample_period: Some(20),
+                last_outcome: Some("ok"),
+                batch_gap: Some(BatchGap {
+                    account: sessions[3].0,
+                    fallback_at: Some(now),
+                }),
+                ..Default::default()
+            };
+            schedule.insert(r.id.clone(), entry);
+            rooms.push(r);
+        }
+        let plan = fallback_queue(&rooms, &schedule, sessions, now);
+        assert_eq!(plan.probe_after["bilibili"], now + secs(5));
+        assert_eq!(plan.slots.values().filter(|s| s.admitted).count(), 6);
+        for (id, entry) in &mut schedule {
+            entry.queue = Some(plan.slots[id.as_str()]);
+        }
+        let mut state = BatchState::new();
+        state.at = Some(now + secs(30));
+        let batches = HashMap::from([("bilibili", state)]);
+        let cache = Some((now, rooms, false));
+        let statuses = MonitorStatusMap::default();
+        snapshot_statuses(&schedule, &statuses, &batches, &cache);
+        let tail = || statuses.lock().unwrap()["queue-59"].clone();
+        assert_eq!(tail().queue_position, Some(54));
+        assert_eq!(tail().next_check_in_secs, 18);
+        assert_eq!(tail().planned_interval_secs, Some(20));
+        *batches["bilibili"].not_before.lock().unwrap() = Some(now + secs(120));
+        snapshot_statuses(&schedule, &statuses, &batches, &cache);
+        assert_eq!(tail().queue_position, None);
+        assert!(tail().next_check_in_secs > 110);
+        assert_eq!(tail().planned_interval_secs, Some(20));
+        schedule.get_mut("queue-59").unwrap().last_outcome = Some("failed");
+        snapshot_statuses(&schedule, &statuses, &batches, &cache);
+        assert_eq!(tail().planned_interval_secs, None);
+    }
+
+    #[test]
+    fn simultaneous_unread_pages_only_queue_repeated_gaps_until_batch_recovery() {
+        let start = Instant::now();
+        let policy = RetryPolicy {
+            base: secs(30),
+            cap: secs(600),
+            backoff_on: true,
+        };
+        let mut rooms = Vec::new();
+        let mut schedule = HashMap::new();
+        let sessions = test_sessions([true; 3]);
+        for platform in ["douyu", "huya"] {
+            for i in 0..1000 {
+                let mut room = batch_room();
+                room.platform = platform.into();
+                room.id = format!("{platform}-{i}");
+                room.batch_follow = true;
+                let entry = Schedule {
+                    next_at: start,
+                    grid_at: start,
+                    ..Default::default()
+                };
+                schedule.insert(room.id.clone(), entry);
+                rooms.push(room);
+            }
+        }
+        // 首拍整页不可用，第二拍只有前半页恢复，第三拍完整返回。
+        for wave in 0..3 {
+            let now = start + secs(30 * wave);
+            for (index, room) in rooms.iter().enumerate() {
+                let entry = schedule.get_mut(&room.id).unwrap();
+                let outcome = if index % 1000 < wave as usize * 500 {
+                    Outcome::Ok
+                } else {
+                    assert_eq!(
+                        batch_miss_action(&room.platform, false, true, false, room.batch_follow),
+                        BatchMissAction::Unread
+                    );
+                    Outcome::BatchUnavailable(crate::account::recovery::identity(&room.platform))
+                };
+                apply_at(&room.id, entry, outcome, policy, now, 10 + 30 * wave as i64);
+            }
+            let plan = fallback_queue(&rooms, &schedule, sessions, now + secs(4));
+            if wave != 1 {
+                assert!(plan.slots.is_empty() && plan.probe_after.is_empty());
+                continue;
+            }
+            assert_eq!(plan.slots.len(), 1000);
+            for platform in ["douyu", "huya"] {
+                assert_eq!(plan.probe_after[platform], now + secs(5));
+                let mut admitted = 0;
+                for (i, room) in rooms.iter().filter(|r| r.platform == platform).enumerate() {
+                    let slot = plan.slots.get(room.id.as_str());
+                    assert_eq!(slot.is_some(), i >= 500);
+                    admitted += usize::from(slot.is_some_and(|s| s.admitted));
+                }
+                assert_eq!(admitted, FOLLOW_SINGLE_LIMIT);
+            }
+        }
+    }
+
+    #[test]
+    fn simultaneous_batch_rejections_rotate_all_rooms_and_recover() {
+        let start = Instant::now();
+        let policy = RetryPolicy {
+            base: secs(30),
+            cap: secs(600),
+            backoff_on: true,
+        };
+        let mut rooms = Vec::new();
+        let mut schedule = HashMap::new();
+        for platform in ["douyu", "huya", "douyin", "bilibili"] {
+            let account = crate::account::recovery::identity(platform);
+            for i in 0..1000 {
+                let mut room = batch_room();
+                room.platform = platform.into();
+                room.id = format!("{platform}-{i}");
+                room.batch_follow = platform != "bilibili";
+                let mut entry = Schedule {
+                    next_at: start,
+                    grid_at: start,
+                    ..Default::default()
+                };
+                apply_at(
+                    &room.id,
+                    &mut entry,
+                    Outcome::BatchUnavailable(account),
+                    policy,
+                    start,
+                    10,
+                );
+                assert!(entry.fallback_since(account).is_none());
+                apply_at(
+                    &room.id,
+                    &mut entry,
+                    Outcome::BatchUnavailable(account),
+                    policy,
+                    start + secs(30),
+                    40,
+                );
+                assert!(entry.fallback_since(account).is_some());
+                assert!(entry.fallback_since(account + 1).is_none());
+                schedule.insert(room.id.clone(), entry);
+                rooms.push(room);
+            }
+        }
+        let mut seen = HashSet::new();
+        for i in 0..=180 {
+            let now = start + secs(40 + i);
+            if i % 30 == 0 {
+                for r in &rooms {
+                    let s = schedule.get_mut(&r.id).unwrap();
+                    let before = (s.next_at, s.last_checked_at);
+                    apply_at(
+                        &r.id,
+                        s,
+                        Outcome::BatchUnavailable(crate::account::recovery::identity(&r.platform)),
+                        policy,
+                        now,
+                        50 + i as i64,
+                    );
+                    assert_eq!((s.next_at, s.last_checked_at), before);
+                }
+                continue;
+            }
+            let plan = fallback_queue(&rooms, &schedule, test_sessions([true; 3]), now).slots;
+            assert_eq!(plan.len(), 4000);
+            let mut selected = 0;
+            for (id, slot) in plan {
+                assert_eq!(slot.period, 167);
+                if !slot.admitted {
+                    continue;
+                }
+                selected += 1;
+                seen.insert(id);
+                let entry = schedule.get_mut(id).unwrap();
+                entry.single_started = Some(now);
+                entry.queue = Some(slot);
+                apply_at(id, entry, Outcome::Ok, policy, now + secs(1), 51 + i as i64);
+                assert_eq!(entry.sample_period, Some(167));
+            }
+            assert!(selected <= 24);
+        }
+        assert_eq!(seen.len(), 4000);
+        for (id, entry) in &mut schedule {
+            entry.single_started = None;
+            apply_at(id, entry, Outcome::Ok, policy, start + secs(230), 240);
+            assert!(entry.sample_period.is_none());
+        }
+        assert!(fallback_queue(
+            &rooms,
+            &schedule,
+            test_sessions([true; 3]),
+            start + secs(260)
+        )
+        .slots
+        .is_empty());
+    }
+
+    #[test]
+    fn simultaneous_expiry_anonymous_fallback_is_bounded_and_fair_until_relogin() {
+        let mut rooms = Vec::new();
+        let now = Instant::now();
+        let mut schedule = HashMap::new();
+        for platform in ["douyu", "douyin", "huya"] {
+            for i in 0..1000 {
+                let mut room = batch_room();
+                room.platform = platform.into();
+                room.id = format!("{platform}-{i}");
+                room.batch_follow = true;
+                schedule.insert(
+                    room.id.clone(),
+                    Schedule {
+                        next_at: now,
+                        ..Default::default()
+                    },
+                );
+                rooms.push(room);
+            }
+        }
+        let mut seen = HashSet::new();
+        for tick in 0..167 {
+            let at = now + Duration::from_secs(tick);
+            let selected = anonymous_due(&rooms, &schedule, [false; 3], at);
+            assert!(selected.len() <= FOLLOW_SINGLE_LIMIT * 3);
+            for platform in ["douyu", "douyin", "huya"] {
+                let mut due: Vec<_> = rooms
+                    .iter()
+                    .filter(|r| r.platform == platform)
+                    .map(|r| (schedule[&r.id].next_at, r.id.as_str()))
+                    .collect();
+                due.sort_unstable();
+                assert!(due
+                    .iter()
+                    .take(FOLLOW_SINGLE_LIMIT)
+                    .all(|(_, id)| selected.contains(id)));
+            }
+            for id in &selected {
+                seen.insert(*id);
+                schedule.get_mut(*id).unwrap().inflight = true;
+            }
+            // Tick 167 has four remaining first checks and two due repeats per platform.
+            assert_eq!(seen.len(), ((tick as usize + 1) * 18).min(3000));
+            assert!(anonymous_due(&rooms, &schedule, [false; 3], at).is_empty());
+            for id in selected {
+                let entry = schedule.get_mut(id).unwrap();
+                entry.inflight = false;
+                entry.next_at = at + Duration::from_secs(30);
+            }
+        }
+        assert_eq!(seen.len(), 3000);
+        assert!(
+            anonymous_due(&rooms, &schedule, [true; 3], now + Duration::from_secs(180)).is_empty()
+        );
+        for room in &rooms {
+            assert_eq!(
+                batchable_platform(room, true, true, true, false),
+                Some(room.platform.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn simultaneous_relogin_preserves_platform_cooldown_and_inflight_rooms() {
+        let now = Instant::now();
+        for platform in ["douyu", "douyin", "huya"] {
+            let mut state = BatchState::new();
+            state.at = Some(now + secs(300));
+            state.sync_follow_session((1, true), now);
+            state.sync_follow_session((1, false), now);
+            let mut rooms = Vec::new();
+            let mut schedule = HashMap::new();
+            for n in 0..1000 {
+                let mut room = batch_room();
+                room.id = format!("{platform}-{n}");
+                room.platform = platform.to_string();
+                room.batch_follow = true;
+                schedule.insert(
+                    room.id.clone(),
+                    Schedule {
+                        next_at: now,
+                        ..Default::default()
+                    },
+                );
+                rooms.push(room);
+            }
+            let first = anonymous_due(&rooms, &schedule, [false; 3], now);
+            assert_eq!(first.len(), 6);
+            for id in first {
+                schedule.get_mut(id).unwrap().inflight = true;
+            }
+            assert!(anonymous_due(&rooms, &schedule, [false; 3], now + secs(1)).is_empty());
+            *state.not_before.lock().unwrap() = Some(now + secs(20));
+            state.sync_follow_session((1, true), now + secs(1));
+            let at = state.at.unwrap();
+            assert_eq!(at, now + secs(1));
+            let cooldown = *state.not_before.lock().unwrap();
+            assert_eq!(
+                platform_batch_due(now + secs(1), at, cooldown),
+                (false, true, false)
+            );
+            assert!(anonymous_due(&rooms, &schedule, [true; 3], now + secs(20)).is_empty());
+            let (due, cooling, _) = platform_batch_due(now + secs(20), at, cooldown);
+            let batch_count = |schedule: &HashMap<String, Schedule>| {
+                schedule
+                    .values()
+                    .filter(|entry| {
+                        plan_batch_room(entry, due, false, cooling, now + secs(20))
+                            == BatchRoomPlan::Batch
+                    })
+                    .count()
+            };
+            assert_eq!(batch_count(&schedule), 994);
+            for entry in schedule.values_mut() {
+                entry.inflight = false;
+            }
+            assert_eq!(batch_count(&schedule), 1000);
+            state.missing.lock().unwrap().insert("old".into(), 2);
+            state.sync_follow_session((2, true), now + secs(21));
+            assert!(state.missing.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn batchable_requires_bilibili_and_a_real_uid() {
         let mut room = batch_room();
         assert!(is_batchable(&room));
@@ -5842,23 +6934,23 @@ mod tests {
         room.room_key = "9999".into();
         assert!(!is_batchable(&room), "斗鱼不能复用 B 站的 UID 批量");
         assert_eq!(
-            batchable_platform(&room, false, false, false),
+            batchable_platform(&room, false, false, false, false),
             None,
             "未启用斗鱼关注列表批量时走单房检查"
         );
         assert_eq!(
-            batchable_platform(&room, true, false, false),
+            batchable_platform(&room, true, false, false, false),
             None,
             "手动斗鱼房即使已登录也走独立错峰单房排期，不受关注批量冷却连坐"
         );
         room.batch_follow = true;
         assert_eq!(
-            batchable_platform(&room, false, false, false),
+            batchable_platform(&room, false, false, false, false),
             None,
             "未登录时不能进斗鱼批量"
         );
         assert_eq!(
-            batchable_platform(&room, true, false, false),
+            batchable_platform(&room, true, false, false, false),
             Some("douyu"),
             "登录后关注导入的斗鱼房按房间号进批量"
         );
@@ -5874,36 +6966,36 @@ mod tests {
         room.batch_follow = false;
 
         assert_eq!(
-            batchable_platform(&room, false, false, false),
+            batchable_platform(&room, false, false, false, false),
             None,
             "未登录且未启用统一在播流时走单房检查"
         );
         assert_eq!(
-            batchable_platform(&room, false, true, false),
+            batchable_platform(&room, false, true, false, false),
             None,
             "手动抖音房即使已登录也始终走独立错峰单房排期，靠关注快照自动晋升"
         );
 
         room.batch_follow = true;
         assert_eq!(
-            batchable_platform(&room, false, false, false),
+            batchable_platform(&room, false, false, false, false),
             None,
             "未登录/未启用在播流时不能进抖音批量"
         );
         assert_eq!(
-            batchable_platform(&room, false, true, false),
+            batchable_platform(&room, false, true, false, false),
             Some("douyin"),
             "无需 internal_room_id 即可进统一在播流批量"
         );
         room.internal_room_id = Some("7708331906513767187".into());
         assert_eq!(
-            batchable_platform(&room, false, true, false),
+            batchable_platform(&room, false, true, false, false),
             Some("douyin")
         );
 
         room.room_key = "   ".into();
         assert_eq!(
-            batchable_platform(&room, false, true, false),
+            batchable_platform(&room, false, true, false, false),
             None,
             "空 room_key 不能进批量"
         );
@@ -5920,43 +7012,43 @@ mod tests {
         room.batch_follow = true;
 
         assert_eq!(
-            batchable_platform(&room, false, false, false),
+            batchable_platform(&room, false, false, false, false),
             None,
             "未启用虎牙关注列表批量时必须单房检查"
         );
         assert_eq!(
-            batchable_platform(&room, false, false, true),
+            batchable_platform(&room, false, false, true, false),
             Some("huya"),
             "启用后关注导入房按 lUid 进批量"
         );
         room.batch_follow = false;
         assert_eq!(
-            batchable_platform(&room, false, false, true),
+            batchable_platform(&room, false, false, true, false),
             None,
             "手动虎牙房即使已登录且带 UID 也走独立错峰单房排期，不受关注批量冷却连坐"
         );
         room.platform_uid = None;
         assert_eq!(
-            batchable_platform(&room, false, false, true),
+            batchable_platform(&room, false, false, true, false),
             None,
             "无 platform_uid 的手动虎牙房不满足批量身份，走独立单房排期"
         );
         room.batch_follow = true;
         assert_eq!(
-            batchable_platform(&room, false, false, true),
+            batchable_platform(&room, false, false, true, false),
             None,
             "batch_follow 但尚缺 platform_uid 的虎牙房也不能进批量"
         );
         room.platform_uid = Some("   ".into());
         assert_eq!(
-            batchable_platform(&room, false, false, true),
+            batchable_platform(&room, false, false, true, false),
             None,
             "空白 platform_uid 不能进虎牙批量"
         );
         room.room_key = "   ".into();
         room.platform_uid = Some("1346609715".into());
         assert_eq!(
-            batchable_platform(&room, false, false, true),
+            batchable_platform(&room, false, false, true, false),
             Some("huya"),
             "虎牙批量按 platform_uid 判定，不依赖 room_key"
         );
@@ -6078,6 +7170,38 @@ mod tests {
         let state = untouched.lock().unwrap();
         assert_eq!(state.misses, 1);
         assert!(state.next_at.is_none());
+    }
+
+    #[test]
+    fn huya_progress_resolves_exact_room_before_any_out_of_order_result() {
+        let mut room = batch_room();
+        room.platform = "huya".into();
+        room.room_key = "660000".into();
+        room.platform_uid = Some("old".into());
+        let mut alias = room.clone();
+        alias.room_key = "Lpl".into();
+        alias.platform_uid = None;
+        let status = omnirec_ipc::LiveStatus {
+            uid: "new".into(),
+            room_id: Some("660000".into()),
+            short_id: Some("lpl".into()),
+            uname: String::new(),
+            title: String::new(),
+            avatar_url: None,
+            cover_url: None,
+            area_name: None,
+            is_live: true,
+            video_loop: false,
+            started_at: None,
+            online: None,
+        };
+        let mut old = status.clone();
+        old.uid = "old".into();
+        old.room_id = Some("770000".into());
+        old.short_id = None;
+        let targets = huya_review_targets(&[room, alias], &[old, status]);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets["new"], [0, 1]);
     }
 
     #[test]
@@ -6316,6 +7440,7 @@ mod tests {
         let huya_status = make_status("1346609715", "660000");
         let fetched_at = Instant::now();
         let douyin_snapshot = FollowSnapshot {
+            account: 0,
             fetched_at,
             data: FollowSnapshotData::Douyin {
                 by_web_rid: HashMap::from([("938611933111".to_string(), live.clone())]),
@@ -6324,6 +7449,7 @@ mod tests {
             },
         };
         let douyu_snapshot = FollowSnapshot {
+            account: 0,
             fetched_at,
             data: FollowSnapshotData::FollowList {
                 by_uid: HashMap::from([("9999".to_string(), douyu_status.clone())]),
@@ -6332,6 +7458,7 @@ mod tests {
             },
         };
         let huya_snapshot = FollowSnapshot {
+            account: 0,
             fetched_at,
             data: FollowSnapshotData::FollowList {
                 by_uid: HashMap::from([("1346609715".to_string(), huya_status.clone())]),
@@ -6355,6 +7482,15 @@ mod tests {
         let dy_room = db.get_room("dy-m").unwrap().unwrap();
         let dyu_room = db.get_room("dyu-m").unwrap().unwrap();
         let hy_room = db.get_room("hy-m").unwrap().unwrap();
+        let other_account = FollowSnapshot {
+            account: u64::MAX,
+            ..huya_snapshot.clone()
+        };
+        assert!(
+            try_match_follow_snapshot(&db, &hy_room, &Some(other_account), 30, fetched_at)
+                .is_none()
+        );
+        assert!(!db.get_room("hy-m").unwrap().unwrap().batch_follow);
         assert!(try_match_follow_snapshot(
             &db,
             &dy_room,
@@ -6521,7 +7657,7 @@ mod tests {
         assert_eq!(ObservationSource::Scheduled.review_round(&info), None);
         assert_eq!(ObservationSource::ManualRefresh.review_round(&info), None);
         assert_eq!(ObservationSource::Command.review_round(&info), None);
-        assert_eq!(ObservationSource::Snapshot.review_round(&info), None);
+        assert_eq!(ObservationSource::Snapshot(0).review_round(&info), None);
 
         crate::broker::attach_observation_start_for_test(&mut info, started);
         let shared = info.clone();
@@ -6547,18 +7683,18 @@ mod tests {
             assert!(!round.scheduled, "只有正常定时监控计次");
         }
         // 复用关注快照即使内容/时间看似新鲜也不下发，避免旧结果触发清理。
-        assert_eq!(ObservationSource::Snapshot.review_round(&info), None);
+        assert_eq!(ObservationSource::Snapshot(0).review_round(&info), None);
 
         let batch_started = started + Duration::from_millis(25);
         assert_eq!(
-            ObservationSource::ScheduledBatch(batch_started).review_round(&info),
+            ObservationSource::FollowBatch(batch_started, 0, 0).review_round(&info),
             Some(ObservationRound {
                 started: batch_started,
                 scheduled: true,
             })
         );
         // 同一轮批量内所有平台共享同一发起时刻，供录制器按轮去重。
-        let batch_round = ObservationSource::ScheduledBatch(batch_started);
+        let batch_round = ObservationSource::FollowBatch(batch_started, 0, 0);
         assert_eq!(
             batch_round.review_round(&info).map(|r| r.started),
             batch_round.review_round(&shared).map(|r| r.started)
@@ -6591,12 +7727,12 @@ mod tests {
         );
         assert_eq!(
             batch_miss_action("douyu", false, true, false, true),
-            BatchMissAction::Hold,
+            BatchMissAction::Unread,
             "斗鱼有未读页时未返回的关注房不能计取关/缺失"
         );
         assert_eq!(
             batch_miss_action("huya", false, true, false, true),
-            BatchMissAction::Hold,
+            BatchMissAction::Unread,
             "虎牙有未读页时未返回的关注房不能计取关/缺失"
         );
         assert_eq!(
@@ -7013,6 +8149,34 @@ mod tests {
     }
 
     #[test]
+    fn douyin_switch_discards_pending_promotion_missing_counts_and_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("omnirec.db")).unwrap();
+        let live = live_follow_for("U-OLD", "W-OLD", "R-OLD");
+        let pending = crate::platform::douyin_follow::live_follow_to_douyin_follow(live.clone());
+        db.upsert_douyin_follow(&pending, true, true).unwrap();
+        let stale = crate::account::recovery::identity("douyin").wrapping_add(1);
+        let misses = Mutex::new(HashMap::new());
+        let room = batch_room();
+        for _ in 0..1000 {
+            assert!(douyin_commit(stale, || {
+                note_douyin_unfollow_miss(&db, &room, &misses);
+                crate::platform::douyin_follow::promote_live_in_db(&db, &live, &pending)
+            })
+            .is_none());
+        }
+        assert!(misses.lock().unwrap().is_empty());
+        assert_eq!(db.pending_douyin_follows().unwrap().len(), 1);
+        for source in [
+            ObservationSource::FollowProbe(stale),
+            ObservationSource::FollowBatch(Instant::now(), 0, stale),
+            ObservationSource::Snapshot(stale),
+        ] {
+            assert!(!source.current("douyin"));
+        }
+    }
+
+    #[test]
     fn douyin_pending_promotion_merge_keeps_room_id_and_accepts_first_round() {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("omnirec.db")).unwrap();
@@ -7258,18 +8422,18 @@ mod tests {
         room.room_key = "9999".into();
         room.batch_follow = false;
         assert_eq!(
-            batchable_platform(&room, false, false, false),
+            batchable_platform(&room, false, false, false, false),
             None,
             "未启用斗鱼关注列表批量时走单房检查"
         );
         assert_eq!(
-            batchable_platform(&room, true, false, false),
+            batchable_platform(&room, true, false, false, false),
             None,
             "手动斗鱼房即使已登录也走独立错峰单房排期"
         );
         room.batch_follow = true;
         assert_eq!(
-            batchable_platform(&room, true, false, false),
+            batchable_platform(&room, true, false, false, false),
             Some("douyu"),
             "登录后关注导入的斗鱼房间进批量"
         );
@@ -7870,16 +9034,19 @@ mod tests {
         assert_eq!(add_jitter(now, "rm-b6", secs(0)), now);
     }
 
-    #[tokio::test]
-    async fn soop_round_settles_skipped_rooms_once_and_resumes_after_last_dispatch() {
+    #[test]
+    fn soop_round_settles_skipped_rooms_once_and_resumes_after_last_dispatch() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let round = Arc::new(soop_budget::Round::new(
             5,
+            1,
             Default::default(),
             Default::default(),
         ));
         round.page();
         let reporter = BatchReporter {
+            douyin_probes: Default::default(),
+            douyin_live_only: Default::default(),
             tx,
             soop_requests: Some(round.clone()),
             completed: Default::default(),
@@ -7902,10 +9069,10 @@ mod tests {
             assert!(seen.insert(reply.id));
         }
         assert_eq!(seen.len(), 41);
-        round.advance(&selected[0].id);
+        soop_budget::advance(&round.cursor, &selected[0].id);
         let until = Instant::now() + Duration::from_secs(3);
         soop_budget::extend(&round.deadline, until);
-        assert_eq!(soop_station_wait(&round.deadline).await, Some(until));
+        assert_eq!(soop_budget::cooling(&round.deadline), Some(until));
         assert_eq!(round.counts(), (1, 0));
         assert_eq!(
             recovery_rooms(rows.clone(), &reporter)[0].id,
@@ -9545,6 +10712,8 @@ mod tests {
         let token = stats.dispatch_tracked("bilibili", room_id, 0, now, CheckRoute::Batch);
         assert_eq!(stats.room_route("bilibili", room_id, 0), "batch");
         let reporter = BatchReporter {
+            douyin_probes: Default::default(),
+            douyin_live_only: Default::default(),
             soop_requests: None,
             tx,
             completed: Arc::new(Mutex::new(HashSet::new())),
@@ -10996,7 +12165,7 @@ mod tests {
         assert!(refresh_rooms_cache(&db, &mut cache, &mut meta, start));
         let room = cached_room(&cache, id).unwrap();
         assert_eq!(
-            batchable_platform(&room, true, true, true),
+            batchable_platform(&room, true, true, true, false),
             None,
             "缺 UID 的 B 站房必须走非批量单房入口"
         );
@@ -11318,6 +12487,7 @@ mod tests {
         )
         .unwrap();
         let snapshot = FollowSnapshot {
+            account: 0,
             fetched_at: Instant::now(),
             data: FollowSnapshotData::Douyin {
                 by_web_rid: HashMap::from([("W-NEWER".into(), live.clone())]),
@@ -11516,7 +12686,7 @@ mod tests {
         assert!(refresh_rooms_cache(&db, &mut cache, &mut meta, now));
         let room = cached_room(&cache, id).unwrap();
         assert_eq!(
-            batchable_platform(&room, true, true, true),
+            batchable_platform(&room, true, true, true, false),
             None,
             "缺 UID 的 B 站房走单房入口"
         );
@@ -12131,7 +13301,7 @@ mod tests {
         assert!(refresh_rooms_cache(&db, &mut cache, &mut meta, now));
         let room = cached_room(&cache, id).unwrap();
         assert_eq!(
-            batchable_platform(&room, true, true, true),
+            batchable_platform(&room, true, true, true, false),
             Some("bilibili")
         );
         let epoch = room_epoch(id);

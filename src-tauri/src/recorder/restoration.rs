@@ -5,8 +5,8 @@ use std::cmp::Ordering as CmpOrdering;
 mod policy;
 pub(super) use policy::PromotionHistory;
 use policy::{
-    head_of_queue, merge_room_work, PromotionKey, PromotionPause, QueuedWork, RestoreReason,
-    RestoreStage, SceneIdentity, MAX_TRIAL_FAILURES, QUICK_FALLBACK_WINDOW,
+    merge_room_work, PromotionKey, PromotionPause, QueuedWork, RestoreReason, RestoreStage,
+    SceneIdentity, MAX_TRIAL_FAILURES, QUICK_FALLBACK_WINDOW,
 };
 
 static NEXT_RESTORATION_INSTANCE: std::sync::atomic::AtomicU64 =
@@ -54,7 +54,7 @@ impl ConnectionKey {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PendingCredential {
     key: ConnectionKey,
-    since: Instant,
+    ready_at: Instant,
 }
 
 /// 同一次短时退档观察对应的重连身份：同一任务、接管编号与重连编号必须同时匹配。
@@ -113,7 +113,7 @@ pub(super) struct Restoration {
     credential_once_checked: bool,
     credential_fingerprint: Option<u64>,
     credential_pending: Option<PendingCredential>,
-    credential_inflight: Option<ConnectionKey>,
+    credential_inflight: Option<(ConnectionKey, u64)>,
     /// 当前连接的主动接管观察记录。
     promotion_pending: Option<u64>,
     promotion_paused: bool,
@@ -1205,11 +1205,77 @@ pub(super) fn inherit_scene_limits(rec: &Recorder, active: &mut Active) {
     }
 }
 
-fn credential_ready_at(active: &Active, key: &ConnectionKey) -> Option<Instant> {
+// 在持有录制表锁、接管首段或续录时调用。恢复事件若先于 Active 登记，
+// 由新连接补登记一次；否则事件扫描会看到该连接。由 watcher 统一按队列派发。
+pub(super) fn catch_up_credential(a: &mut Active, planned: u64) {
+    let current = crate::credential::generation(&a.platform);
+    if planned != current && crate::credential::is_ok(&a.platform) {
+        enqueue_credential(a, credential_fingerprint(&a.platform), Instant::now());
+    }
+}
+
+fn enqueue_credential(a: &mut Active, fingerprint: u64, now: Instant) -> (bool, bool) {
+    let key = ConnectionKey::of(a);
+    let mut changed = a.restore.sync_connection(key.clone());
+    changed |= a.restore.sync_target(a.target_qn);
+    let broadcast = changed && publish_restore_status(&a.restore, &mut a.recording);
+    // 同一连接在途时只合并同代事件。新代次会令旧试切失效，即使 Cookie 内容相同也要补查。
+    let inflight = a
+        .restore
+        .credential_inflight
+        .as_ref()
+        .filter(|(k, _)| *k == key);
+    if a.stop_reason.is_some()
+        || inflight
+            .is_some_and(|(_, version)| *version == crate::credential::generation(&a.platform))
+        || (inflight.is_none() && credential_checked_for(&a.restore, fingerprint))
+        || a.restore
+            .credential_pending
+            .as_ref()
+            .is_some_and(|pending| pending.key == key)
+        || a.restore.attempts >= MAX_TRIAL_FAILURES
+        || (a.restore.attempts > 0 && a.restore.next_check.is_some_and(|due| due > now))
+    {
+        return (false, broadcast);
+    }
+    a.restore.credential_once_checked = false;
+    a.restore.credential_fingerprint = None;
+    a.restore.credential_pending = Some(PendingCredential { key, ready_at: now });
+    (true, broadcast)
+}
+
+fn dequeue_credential(
+    active: &mut Active,
+    key: &ConnectionKey,
+    now: Instant,
+    cooldown: Option<u64>,
+) -> bool {
+    let Some(pending) = active
+        .restore
+        .credential_pending
+        .as_mut()
+        .filter(|p| p.key == *key && p.ready_at <= now)
+    else {
+        return false;
+    };
+    if let Some(seconds) = cooldown {
+        // Keep the one-shot request, but let the other rooms go first.
+        pending.ready_at = now + Duration::from_secs(seconds.max(1));
+        return false;
+    }
+    active.restore.credential_pending = None;
+    true
+}
+
+fn credential_ready_at(active: &Active, key: &ConnectionKey, now: Instant) -> Option<Instant> {
     if active.stop_reason.is_some()
         || active.restore.promotion_paused
         || active.restore.stage == Some(RestoreStage::Paused)
-        || active.restore.credential_inflight.as_ref() == Some(key)
+        || active
+            .restore
+            .credential_inflight
+            .as_ref()
+            .is_some_and(|(k, _)| k == key)
     {
         return None;
     }
@@ -1217,21 +1283,31 @@ fn credential_ready_at(active: &Active, key: &ConnectionKey) -> Option<Instant> 
         .restore
         .credential_pending
         .as_ref()
-        .filter(|pending| pending.key == *key)
-        .map(|pending| pending.since)
+        .filter(|pending| pending.key == *key && pending.ready_at <= now)
+        .map(|pending| pending.ready_at)
 }
 
-fn periodic_ready_at(active: &Active, key: &ConnectionKey, now: Instant) -> Option<Instant> {
-    if active.stop_reason.is_some()
-        || active.wait.is_some()
+fn media_busy(active: &Active) -> bool {
+    active.wait.is_some()
         || !active.process_media
         || active.upgrading
         || active.pending_settings.is_some()
         || active.pending_respawn.is_some()
         || active.child.is_none()
         || !active.confirmed_media
+}
+
+fn periodic_ready_at(active: &Active, key: &ConnectionKey, now: Instant) -> Option<Instant> {
+    if active.stop_reason.is_some()
+        || active.restore.credential_inflight.is_some()
+        || media_busy(active)
         || !active.retry.is_stable()
         || active.restore.paused
+        || active
+            .restore
+            .credential_pending
+            .as_ref()
+            .is_some_and(|p| p.key == *key && p.ready_at > now)
         || active.restore.promotion_paused
         || active.restore.stage == Some(RestoreStage::Paused)
         || active.restore.deferred.as_ref() == Some(key)
@@ -1273,32 +1349,117 @@ impl Drop for CredentialInflightGuard<'_> {
     fn drop(&mut self) {
         if let Ok(mut inner) = self.rec.inner.lock() {
             if let Some(active) = inner.get_mut(self.room_id) {
-                if active.restore.credential_inflight.as_ref() == Some(&self.key) {
+                if active
+                    .restore
+                    .credential_inflight
+                    .as_ref()
+                    .is_some_and(|(k, _)| k == &self.key)
+                {
                     active.restore.credential_inflight = None;
+                    self.rec.restore_queue.lock().expect("恢复队列被污染").sync(
+                        self.room_id,
+                        active,
+                        &self.key,
+                        Instant::now(),
+                    );
                 }
             }
         }
     }
 }
 
+/// 仅索引到期时间，待办的所有权和连接身份仍在 Active 中。始终先锁 inner 再锁队列。
+#[derive(Default)]
+pub(super) struct RestoreQueue {
+    ordered: std::collections::BTreeSet<QueuedWork>,
+    by_room: HashMap<String, Instant>,
+}
+
+impl RestoreQueue {
+    fn update(&mut self, id: &str, at: Option<Instant>) {
+        if self.by_room.get(id).copied() == at {
+            return;
+        }
+        if let Some(old) = self.by_room.remove(id) {
+            self.ordered.remove(&QueuedWork {
+                at: old,
+                room_id: id.into(),
+            });
+        }
+        if let Some(at) = at {
+            self.by_room.insert(id.into(), at);
+            self.ordered.insert(QueuedWork {
+                at,
+                room_id: id.into(),
+            });
+        }
+    }
+
+    fn pop_due(&mut self, now: Instant) -> Option<QueuedWork> {
+        if self.ordered.first()?.at > now {
+            return None;
+        }
+        let head = self.ordered.pop_first()?;
+        self.by_room.remove(&head.room_id);
+        Some(head)
+    }
+
+    fn sync(&mut self, id: &str, a: &Active, key: &ConnectionKey, now: Instant) {
+        let at = merge_room_work(
+            credential_ready_at(a, key, now),
+            periodic_ready_at(a, key, now),
+        );
+        self.update(id, at);
+    }
+}
+
 impl Recorder {
-    fn restore_queue_head(&self, now: Instant) -> Option<QueuedWork> {
+    fn next_restore(&self, now: Instant) -> Option<(String, ConnectionKey, Trigger)> {
         let inner = self.inner.lock().expect("录制状态被污染");
-        let items: Vec<QueuedWork> = inner
-            .iter()
-            .filter_map(|(room_id, active)| {
-                let key = ConnectionKey::of(active);
-                let at = merge_room_work(
-                    credential_ready_at(active, &key),
-                    periodic_ready_at(active, &key, now),
-                )?;
-                Some(QueuedWork {
-                    room_id: room_id.clone(),
-                    at,
-                })
-            })
-            .collect();
-        head_of_queue(&items).cloned()
+        let mut queue = self.restore_queue.lock().expect("恢复队列被污染");
+        while let Some(head) = queue.pop_due(now) {
+            let Some(active) = inner.get(&head.room_id) else {
+                continue;
+            };
+            let key = ConnectionKey::of(active);
+            let trigger = if credential_ready_at(active, &key, now).is_some() {
+                Trigger::Credential
+            } else if periodic_ready_at(active, &key, now).is_some() {
+                Trigger::Periodic
+            } else {
+                continue;
+            };
+            return Some((head.room_id, key, trigger));
+        }
+        None
+    }
+
+    // 任一 watcher 都能唤醒最早的待办。先占名额再 spawn，避免同一拍派发过多任务。
+    fn dispatch_restore(self: &Arc<Self>, app: &AppHandle, broker: &Arc<StreamBroker>) {
+        if self.is_shutting_down()
+            || self
+                .restore_queue
+                .lock()
+                .expect("恢复队列被污染")
+                .ordered
+                .is_empty()
+        {
+            return;
+        }
+        let Ok(slot) = self.restore_slot.clone().try_acquire_owned() else {
+            return;
+        };
+        let Some((id, key, trigger)) = self.next_restore(Instant::now()) else {
+            return;
+        };
+        let rec = self.clone();
+        let app = app.clone();
+        let broker = broker.clone();
+        tauri::async_runtime::spawn(async move {
+            let _slot = slot;
+            rec.attempt_restore(&app, &broker, &id, trigger, Some(key))
+                .await;
+        });
     }
 
     /// watcher 只为已降档的任务检查到期时间，并派发遇忙保留的凭据待办。
@@ -1348,57 +1509,51 @@ impl Recorder {
             if changed {
                 broadcast = true;
             }
-            if paused {
-                None
-            } else {
-                let cred_pending = a
-                    .restore
-                    .credential_pending
-                    .as_ref()
-                    .is_some_and(|p| p.key == key && a.stop_reason.is_none());
-                let periodic_interest = a.recording.quality_state.as_deref() == Some("lower")
-                    && a.stop_reason.is_none()
-                    && a.wait.is_none()
-                    && a.process_media
-                    && a.pending_settings.is_none();
-                if !cred_pending && !periodic_interest {
-                    None
-                } else {
-                    let mut periodic_allowed = periodic_interest;
-                    if periodic_interest {
-                        if a.restore.last_tick.is_some_and(|t| {
-                            now.saturating_duration_since(t) < Duration::from_secs(10)
-                        }) {
-                            periodic_allowed = false;
-                        } else {
-                            if a.restore.last_tick.is_some_and(|t| {
-                                now.saturating_duration_since(t) > Duration::from_secs(60)
-                            }) {
-                                a.restore.next_check =
-                                    Some(now + restore_delay(room_id, a.restore.pause_epoch));
-                            }
-                            a.restore.last_tick = Some(now);
-                        }
-                    }
-                    if cred_pending || periodic_allowed {
-                        Some(key)
-                    } else {
-                        None
-                    }
+            let periodic = !paused
+                && a.recording.quality_state.as_deref() == Some("lower")
+                && a.stop_reason.is_none()
+                && a.wait.is_none()
+                && a.process_media
+                && a.pending_settings.is_none()
+                && a.restore.credential_pending.is_none()
+                && a.restore
+                    .last_tick
+                    .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(10));
+            if periodic {
+                if a.restore
+                    .last_tick
+                    .is_some_and(|t| now.saturating_duration_since(t) > Duration::from_secs(60))
+                {
+                    a.restore.next_check =
+                        Some(now + restore_delay(room_id, a.restore.pause_epoch));
                 }
+                a.restore.last_tick = Some(now);
+                Some(key)
+            } else {
+                let mut queue = self.restore_queue.lock().expect("恢复队列被污染");
+                if media_busy(a) {
+                    queue.update(room_id, None);
+                } else {
+                    queue.sync(room_id, a, &key, now);
+                }
+                None
             }
         };
         if broadcast {
             self.broadcast_room(app, room_id);
         }
-        let Some(key) = prepared else {
-            return;
-        };
+        if let Some(key) = prepared {
+            self.update_periodic(room_id, key, now);
+        }
+        self.dispatch_restore(app, broker);
+    }
+
+    fn update_periodic(&self, room_id: &str, key: ConnectionKey, now: Instant) {
         let Ok(Some(room)) = self.db.get_room(room_id) else {
             return;
         };
         let (settings, qn, prefs, _, _) = self.effective_start_settings(&room);
-        let work = {
+        {
             let mut inner = self.inner.lock().expect("录制状态被污染");
             let Some(a) = inner
                 .get_mut(room_id)
@@ -1426,113 +1581,63 @@ impl Recorder {
             if a.restore.set_periodic_paused(pause) {
                 a.restore.next_check = Some(now + restore_delay(room_id, a.restore.pause_epoch));
             }
-            let cred_at = credential_ready_at(a, &key);
-            let periodic_at = if !pause {
-                periodic_ready_at(a, &key, now)
-            } else {
-                None
-            };
-            let Some(at) = merge_room_work(cred_at, periodic_at) else {
-                return;
-            };
-            let trigger = if cred_at.is_some() {
-                Trigger::Credential
-            } else {
-                Trigger::Periodic
-            };
-            (key, at, trigger)
-        };
-        let (key, at, trigger) = work;
-        let head = self.restore_queue_head(now);
-        if head
-            .as_ref()
-            .is_none_or(|head| head.room_id != room_id || head.at != at)
-        {
-            return;
+            self.restore_queue
+                .lock()
+                .expect("恢复队列被污染")
+                .sync(room_id, a, &key, now);
         }
-        let rec = Arc::clone(self);
-        let app = app.clone();
-        let broker = Arc::clone(broker);
-        let id = room_id.to_owned();
-        tauri::async_runtime::spawn(async move {
-            rec.attempt_restore(&app, &broker, &id, trigger, Some(key))
-                .await;
-        });
     }
 
-    pub async fn recheck_quality(
+    /// 一次遍历登记本平台的恢复请求，不逐房查询数据库或创建异步任务。
+    /// watcher 按已有队列轮转，凭据事件仅立即唤醒队首。
+    pub fn recheck_all_quality(
         self: &Arc<Self>,
         app: &AppHandle,
-        broker: &StreamBroker,
-        id: &str,
-    ) -> bool {
-        if self.is_shutting_down()
-            || self.room_removed(id)
-            || broker.recording_backoff(id).is_some()
+        broker: Arc<StreamBroker>,
+        platform: &str,
+        reason: &'static str,
+    ) {
+        if self.is_shutting_down() {
+            return;
+        }
+        let (queued, broadcast) =
+            self.enqueue_platform(platform, credential_fingerprint(platform), Instant::now());
+        for id in broadcast {
+            self.broadcast_room(app, &id);
+        }
+        if queued == 0 {
+            return;
+        }
+        tracing::info!(platform, reason, queued, "凭据恢复，排队检查录制画质");
+        self.dispatch_restore(app, &broker);
+    }
+
+    fn enqueue_platform(
+        &self,
+        platform: &str,
+        fingerprint: u64,
+        now: Instant,
+    ) -> (usize, Vec<String>) {
+        let mut broadcast = Vec::new();
+        let mut queued = 0;
         {
-            return false;
-        }
-        let now = Instant::now();
-        let mut broadcast = false;
-        let prepared = {
             let mut inner = self.inner.lock().expect("录制状态被污染");
-            let Some(a) = inner.get_mut(id) else {
-                return false;
-            };
-            let key = ConnectionKey::of(a);
-            let mut changed = a.restore.sync_connection(key.clone());
-            changed |= a.restore.sync_target(a.target_qn);
-            if changed {
-                changed = publish_restore_status(&a.restore, &mut a.recording);
-            }
-            if changed {
-                broadcast = true;
-            }
-            let fingerprint = credential_fingerprint(&a.platform);
-            if a.stop_reason.is_some()
-                || a.restore.credential_inflight.as_ref() == Some(&key)
-                || credential_checked_for(&a.restore, fingerprint)
-            {
-                None
-            } else {
-                if a.restore.credential_once_checked {
-                    // 新登录或权限真正恢复（凭据摘要变化）才重新获得资格。
-                    a.restore.credential_once_checked = false;
-                    a.restore.credential_fingerprint = None;
+            let mut queue = self.restore_queue.lock().expect("恢复队列被污染");
+            for (id, active) in inner.iter_mut() {
+                if active.platform != platform || active.stop_reason.is_some() {
+                    continue;
                 }
-                if a.restore
-                    .credential_pending
-                    .as_ref()
-                    .is_some_and(|pending| pending.key == key)
-                {
-                    // 同一次登录/凭据保存的重复回调只复用原来那一次待办。
-                    Some(key)
-                } else if a.restore.attempts >= MAX_TRIAL_FAILURES
-                    || (a.restore.attempts > 0 && a.restore.next_check.is_some_and(|due| due > now))
-                {
-                    // 已发生临时试录失败或达到上限，凭据事件不能提前绕过等待。
-                    None
-                } else {
-                    a.restore.credential_pending = Some(PendingCredential {
-                        key: key.clone(),
-                        since: now,
-                    });
-                    Some(key)
+                let (added, changed) = enqueue_credential(active, fingerprint, now);
+                if changed {
+                    broadcast.push(id.clone());
+                }
+                queue.sync(id, active, &ConnectionKey::of(active), now);
+                if added {
+                    queued += 1;
                 }
             }
-        };
-        if broadcast {
-            self.broadcast_room(app, id);
         }
-        let Some(key) = prepared else {
-            return false;
-        };
-        let head = self.restore_queue_head(now);
-        if head.as_ref().is_none_or(|head| head.room_id != id) {
-            return false;
-        }
-        self.attempt_restore(app, broker, id, Trigger::Credential, Some(key))
-            .await
+        (queued, broadcast)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1556,15 +1661,16 @@ impl Recorder {
             let broadcast = publish_restore_status(&a.restore, &mut a.recording);
             return AttemptPrep::Skip { broadcast };
         }
+        if media_busy(a) {
+            // 媒体未确认、重连、配置交接期间保留同一连接的凭据待办。
+            let broadcast = publish_restore_status(&a.restore, &mut a.recording);
+            return AttemptPrep::Skip { broadcast };
+        }
+        if trigger == Trigger::Credential && !dequeue_credential(a, &key, now, None) {
+            return AttemptPrep::Skip { broadcast: false };
+        }
         let invalid = a.restore.is_deferred_for(&key)
             || a.stop_reason.is_some()
-            || a.child.is_none()
-            || a.wait.is_some()
-            || !a.process_media
-            || a.upgrading
-            || a.pending_settings.is_some()
-            || a.pending_respawn.is_some()
-            || !a.confirmed_media
             || a.prefs != prefs
             || a.line != room.record_line
             || a.live_started_at
@@ -1649,7 +1755,8 @@ impl Recorder {
                 a.restore.credential_once_checked = true;
                 a.restore.credential_fingerprint = Some(credential_fingerprint(&a.platform));
             }
-            a.restore.credential_inflight = Some(key.clone());
+            a.restore.credential_inflight =
+                Some((key.clone(), crate::credential::generation(&a.platform)));
         }
         a.restore.set_stage(Some(RestoreStage::Checking), None);
         let broadcast = publish_restore_status(&a.restore, &mut a.recording);
@@ -1668,88 +1775,89 @@ impl Recorder {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn settle_active(
+        a: &mut Active,
+        id: &str,
+        key: &ConnectionKey,
+        outcome: Handoff,
+        request: &RecoveryRequest,
+        snapshot: &AttemptSnapshot,
+        now: Instant,
+    ) -> (bool, bool) {
+        let mut broadcast = false;
+        let mut switched_applied = false;
+        let current_key = ConnectionKey::of(a);
+        let same_session = a.recording.session_id == key.session_id;
+        let connection_ok = if outcome == Handoff::Switched {
+            // 新交接会登记正式下一段会话并写入新连接；以新 Active 上已登记的
+            // 待观察交接或同会话作为本次提交归属，不能误判为已取消。
+            same_session || a.restore.promotion_pending.is_some()
+        } else {
+            current_key == *key
+        };
+        let config_ok = a.target_qn == snapshot.target_qn
+            && a.prefs == snapshot.prefs
+            && a.platform == snapshot.platform
+            && a.live_started_at == snapshot.live_started_at
+            && a.live_started_source == snapshot.live_started_source
+            && a.pending_settings.is_none()
+            && a.pending_respawn.is_none();
+        if connection_ok && a.stop_reason.is_none() && (outcome == Handoff::Switched || config_ok) {
+            // 本次凭据请求已在准入时取走。结算不能删除稍后登记的待办。
+            if outcome == Handoff::Switched {
+                a.restore.sync_connection(current_key);
+            }
+            finish_outcome(
+                &mut a.restore,
+                outcome,
+                key.clone(),
+                id,
+                now,
+                request.degraded,
+            );
+            if a.restore.credential_pending.is_some() {
+                a.restore.credential_once_checked = false;
+                a.restore.credential_fingerprint = None;
+            }
+            if outcome == Handoff::Deferred {
+                a.recording.quality_state = Some("deferred".into());
+                broadcast = true;
+            }
+            let status_changed = publish_restore_status(&a.restore, &mut a.recording);
+            broadcast |= status_changed || outcome != Handoff::RetryLater;
+            if outcome == Handoff::Switched {
+                switched_applied = true;
+            }
+        } else if current_key == *key && a.restore.cancel_checking() {
+            broadcast |= publish_restore_status(&a.restore, &mut a.recording);
+        }
+
+        (broadcast, switched_applied)
+    }
+
     fn settle_attempt_outcome(
         &self,
         app: &AppHandle,
         id: &str,
         key: &ConnectionKey,
         outcome: Handoff,
-        trigger: Trigger,
         request: &RecoveryRequest,
         snapshot: &AttemptSnapshot,
-        now: Instant,
     ) -> bool {
-        let mut broadcast = false;
-        let mut switched_applied = false;
-        let eligible_global = !self.is_shutting_down() && !self.room_removed(id);
-        {
-            let mut inner = self.inner.lock().expect("录制状态被污染");
-            if let Some(a) = inner.get_mut(id) {
-                let current_key = ConnectionKey::of(a);
-                let same_session = a.recording.session_id == key.session_id;
-                let connection_ok = if outcome == Handoff::Switched {
-                    // 新交接会登记正式下一段会话并写入新连接；以新 Active 上已登记的
-                    // 待观察交接或同会话作为本次提交归属，不能误判为已取消。
-                    same_session || a.restore.promotion_pending.is_some()
-                } else {
-                    current_key == *key
-                };
-                let config_ok = a.target_qn == snapshot.target_qn
-                    && a.prefs == snapshot.prefs
-                    && a.platform == snapshot.platform
-                    && a.live_started_at == snapshot.live_started_at
-                    && a.live_started_source == snapshot.live_started_source
-                    && a.pending_settings.is_none()
-                    && a.pending_respawn.is_none();
-                if eligible_global
-                    && connection_ok
-                    && a.stop_reason.is_none()
-                    && (outcome == Handoff::Switched || config_ok)
-                {
-                    if matches!(
-                        outcome,
-                        Handoff::Switched
-                            | Handoff::Deferred
-                            | Handoff::Temporary
-                            | Handoff::Lagging
-                    ) || trigger == Trigger::Credential
-                    {
-                        a.restore.credential_pending = None;
-                    }
-                    if outcome == Handoff::Switched {
-                        a.restore.sync_connection(current_key);
-                    }
-                    finish_outcome(
-                        &mut a.restore,
-                        outcome,
-                        key.clone(),
-                        id,
-                        now,
-                        request.degraded,
-                    );
-                    if outcome == Handoff::Deferred {
-                        a.recording.quality_state = Some("deferred".into());
-                        broadcast = true;
-                    }
-                    let status_changed = publish_restore_status(&a.restore, &mut a.recording);
-                    broadcast |= status_changed || outcome != Handoff::RetryLater;
-                    if outcome == Handoff::Switched {
-                        switched_applied = true;
-                    }
-                } else {
-                    a.restore.credential_pending = None;
-                    if a.restore.cancel_checking() {
-                        let status_changed = publish_restore_status(&a.restore, &mut a.recording);
-                        broadcast |= status_changed;
-                    }
-                }
-            }
+        if self.is_shutting_down() || self.room_removed(id) {
+            return false;
         }
+        let (broadcast, switched) = {
+            let mut inner = self.inner.lock().expect("录制状态被污染");
+            let Some(active) = inner.get_mut(id) else {
+                return false;
+            };
+            Self::settle_active(active, id, key, outcome, request, snapshot, Instant::now())
+        };
         if broadcast {
             self.broadcast_room(app, id);
         }
-        switched_applied
+        switched
     }
 
     async fn attempt_restore(
@@ -1763,52 +1871,25 @@ impl Recorder {
         if self.is_shutting_down() || self.room_removed(id) {
             return false;
         }
-        let Ok(_slot) = self.restore_slot.try_acquire() else {
-            // 名额忙时保留凭据待办，周期检查也保留原到期点，等名额释放后按队列轮转。
-            return false;
-        };
         if self.db.quality_writer_pending() {
             return false;
         }
         let now = Instant::now();
-        if trigger == Trigger::Credential {
-            let mut sync_published = false;
-            let dequeued = {
-                let mut inner = self.inner.lock().expect("录制状态被污染");
-                let Some(a) = inner.get_mut(id) else {
-                    return false;
-                };
+        let cooldown = broker
+            .recording_backoff(id)
+            .and_then(|err| err.retry_after());
+        let scene_pending =
+            crate::monitor::evidence::has_pending_scene(id) || self.scene_start_tracked(id);
+        if trigger == Trigger::Credential && (cooldown.is_some() || scene_pending) {
+            let mut inner = self.inner.lock().expect("录制状态被污染");
+            if let Some(a) = inner.get_mut(id) {
                 let key = ConnectionKey::of(a);
-                let mut changed = a.restore.sync_connection(key.clone());
-                changed |= a.restore.sync_target(a.target_qn);
-                if changed {
-                    sync_published = publish_restore_status(&a.restore, &mut a.recording);
+                if expected.as_ref() == Some(&key) {
+                    dequeue_credential(a, &key, now, cooldown.or(Some(1)));
                 }
-                if expected.as_ref().is_some_and(|expected| expected != &key) {
-                    false
-                } else if a
-                    .restore
-                    .credential_pending
-                    .as_ref()
-                    .is_some_and(|pending| pending.key == key)
-                {
-                    a.restore.credential_pending = None;
-                    true
-                } else {
-                    false
-                }
-            };
-            if sync_published {
-                self.broadcast_room(app, id);
-            }
-            if !dequeued {
-                return false;
             }
         }
-        if self.is_shutting_down()
-            || self.room_removed(id)
-            || broker.recording_backoff(id).is_some()
-        {
+        if self.is_shutting_down() || self.room_removed(id) || cooldown.is_some() || scene_pending {
             return false;
         }
         let Ok(Some(room)) = self.db.get_room(id) else {
@@ -1817,9 +1898,6 @@ impl Recorder {
         let (settings, _qn, prefs, _, _) = self.effective_start_settings(&room);
         let periodic = trigger == Trigger::Periodic;
         if periodic && (room.monitor_paused || settings.monitor_interval_sec == 0) {
-            return false;
-        }
-        if crate::monitor::evidence::has_pending_scene(id) || self.scene_start_tracked(id) {
             return false;
         }
         let prep = self.prepare_restore_attempt(id, &room, prefs, trigger, expected.as_ref(), now);
@@ -1856,16 +1934,7 @@ impl Recorder {
         )
         .await
         else {
-            self.settle_attempt_outcome(
-                app,
-                id,
-                &key,
-                Handoff::RetryLater,
-                trigger,
-                &request,
-                &snapshot,
-                Instant::now(),
-            );
+            self.settle_attempt_outcome(app, id, &key, Handoff::RetryLater, &request, &snapshot);
             return false;
         };
         if !candidate_allowed_with(
@@ -1875,31 +1944,13 @@ impl Recorder {
             &request,
             candidate_qn(&acquired.candidate),
         ) {
-            self.settle_attempt_outcome(
-                app,
-                id,
-                &key,
-                Handoff::RetryLater,
-                trigger,
-                &request,
-                &snapshot,
-                Instant::now(),
-            );
+            self.settle_attempt_outcome(app, id, &key, Handoff::RetryLater, &request, &snapshot);
             return false;
         }
         let outcome = self
             .try_quality_handoff(app, broker, id, &key.session_id, key.process_seq, *acquired)
             .await;
-        self.settle_attempt_outcome(
-            app,
-            id,
-            &key,
-            outcome,
-            trigger,
-            &request,
-            &snapshot,
-            Instant::now(),
-        )
+        self.settle_attempt_outcome(app, id, &key, outcome, &request, &snapshot)
     }
 }
 
@@ -2827,6 +2878,353 @@ mod tests {
         assert!(!credential_checked_for(&restore, 7));
     }
 
+    #[tokio::test]
+    async fn media_cooldown_preserves_one_credential_check_and_releases_queue_head() {
+        let now = Instant::now();
+        let mut a = quick_active("cooling", "s", 400, 10_000);
+        let key = ConnectionKey::of(&a);
+        assert!(enqueue_credential(&mut a, 10, now).0);
+        assert!(!dequeue_credential(&mut a, &key, now, Some(60)));
+        assert!(credential_ready_at(&a, &key, now).is_none());
+        assert!(!enqueue_credential(&mut a, 11, now).0);
+        assert!(!dequeue_credential(
+            &mut a,
+            &key,
+            now + Duration::from_secs(59),
+            None
+        ));
+        let due = now + Duration::from_secs(60);
+        assert_eq!(credential_ready_at(&a, &key, due), Some(due));
+        assert!(dequeue_credential(&mut a, &key, due, None));
+        assert!(!dequeue_credential(&mut a, &key, due, None));
+        super::super::tests::stop_test_active(&mut a).await;
+    }
+
+    #[tokio::test]
+    async fn recovered_credential_enqueues_each_active_connection_once() {
+        let now = Instant::now();
+        let mut a = quick_active("renew", "s", 400, 10_000);
+        for platform in ["bilibili", "huya", "douyu", "douyin"] {
+            a.platform = platform.to_owned();
+            a.restore.credential_pending = None;
+            assert!(enqueue_credential(&mut a, 10, now).0);
+            for _ in 0..1000 {
+                assert!(!enqueue_credential(&mut a, 10, now + Duration::from_secs(1)).0);
+            }
+            let pending = a.restore.credential_pending.take().unwrap();
+            assert_eq!(pending.ready_at, now);
+            assert_eq!(pending.key, ConnectionKey::of(&a));
+        }
+        a.stop_reason = Some("manual".into());
+        assert!(!enqueue_credential(&mut a, 11, now).0);
+        super::super::tests::stop_test_active(&mut a).await;
+    }
+
+    #[tokio::test]
+    async fn simultaneous_recovery_during_trial_before_active_install() {
+        use super::super::tests::{dummy_child, test_active_with_child, test_recorder};
+        let rec = test_recorder("late-install");
+        let platform = "unit-late-install";
+        crate::credential::set(platform, "fixture=old");
+        let old = crate::credential::generation(platform);
+        crate::credential::set_status(platform, "expired");
+        let mut a = test_active_with_child("late", "s", Path::new("late.flv"), None, "");
+        a.platform = platform.into();
+        catch_up_credential(&mut a, old);
+        assert!(a.restore.credential_pending.is_none());
+        crate::credential::set(platform, "fixture=new");
+        let current = crate::credential::generation(platform);
+        assert_eq!(
+            rec.enqueue_platform(platform, credential_fingerprint(platform), Instant::now())
+                .0,
+            0
+        );
+        catch_up_credential(&mut a, current);
+        assert!(a.restore.credential_pending.is_none());
+        let mut child = Some(dummy_child());
+        {
+            let mut inner = rec.inner.lock().unwrap();
+            let mut queue = rec.restore_queue.lock().unwrap();
+            for n in 0..1000 {
+                let id = format!("late-{n}");
+                let mut active = test_active_with_child(&id, &id, Path::new("late.flv"), None, "");
+                active.platform = platform.into();
+                active.target_qn = crate::settings::RECORD_QN_HIGHEST;
+                active.qn = 400;
+                active.process_media = true;
+                active.confirmed_media = true;
+                on_media(&mut active, Instant::now());
+                assert!(active.restore.next_check.is_none());
+                catch_up_credential(&mut active, old);
+                assert!(active.restore.credential_pending.is_some());
+                // 只模拟 watcher 同步，不再广播第二次账号事件。一条连接只能占一个位置。
+                active.child = child.take();
+                assert!(!media_busy(&active));
+                for _ in 0..2 {
+                    queue.sync(&id, &active, &ConnectionKey::of(&active), Instant::now());
+                }
+                child = active.child.take();
+                inner.insert(id, active);
+            }
+        }
+        child.unwrap().kill().await.unwrap();
+        for _ in 0..1000 {
+            assert!(matches!(
+                rec.next_restore(Instant::now()),
+                Some((_, _, Trigger::Credential))
+            ));
+        }
+        assert!(rec.next_restore(Instant::now()).is_none());
+        a.stop_reason = Some("manual".into());
+        catch_up_credential(&mut a, old);
+        assert!(a.restore.credential_pending.is_none());
+        crate::credential::remove(platform);
+    }
+
+    #[tokio::test]
+    async fn simultaneous_recovery_during_handoff_preserves_new_generation_and_connection() {
+        use super::super::tests::{
+            dummy_child, stop_test_active, stop_test_room, test_active_with_child, test_recorder,
+        };
+        let rec = test_recorder("new-generation");
+        let id = "restore-inflight";
+        let platform = "unit-credential-handoff";
+        let mut room = stop_test_room(&rec, id);
+        room.platform = platform.into();
+        let mut active =
+            test_active_with_child(id, "old", Path::new("queue.flv"), Some(dummy_child()), "");
+        active.platform = platform.into();
+        active.process_media = true;
+        active.line = None;
+        active.target_qn = crate::settings::RECORD_QN_HIGHEST;
+        active.prefs.qn = active.target_qn;
+        active.qn = 400;
+        active.quality_ranks = quick_ranks();
+        room.started_at = active.live_started_at;
+        let prefs = active.prefs;
+        rec.inner.lock().unwrap().insert(id.into(), active);
+        let enqueue = || {
+            rec.enqueue_platform(platform, credential_fingerprint(platform), Instant::now())
+                .0
+        };
+        let start = || {
+            let now = Instant::now();
+            let (_, key, trigger) = rec.next_restore(now).expect("待办已登记");
+            let AttemptPrep::Ready {
+                key,
+                request,
+                snapshot,
+                ..
+            } = rec.prepare_restore_attempt(id, &room, prefs, trigger, Some(&key), now)
+            else {
+                panic!("最新凭据应准入一次")
+            };
+            assert!(!request.degraded);
+            (key, request, snapshot)
+        };
+        crate::credential::set(platform, "fixture=first");
+        assert_eq!(enqueue(), 1);
+        let (key, request, snapshot) = start();
+        let guard = CredentialInflightGuard {
+            rec: &rec,
+            room_id: id,
+            key: key.clone(),
+        };
+        assert_eq!(enqueue(), 0);
+        crate::credential::set(platform, "fixture=second");
+        assert_eq!(enqueue(), 1);
+        crate::credential::set(platform, "fixture=latest");
+        for _ in 0..1000 {
+            assert_eq!(enqueue(), 0);
+        }
+        assert!(rec.next_restore(Instant::now()).is_none());
+        {
+            let mut inner = rec.inner.lock().unwrap();
+            let a = inner.get_mut(id).unwrap();
+            Recorder::settle_active(
+                a,
+                id,
+                &key,
+                Handoff::RetryLater,
+                &request,
+                &snapshot,
+                Instant::now(),
+            );
+            assert!(a.restore.credential_pending.is_some());
+        }
+        drop(guard);
+        let (old, request, snapshot) = start();
+        assert!(rec.next_restore(Instant::now()).is_none());
+        let guard = CredentialInflightGuard {
+            rec: &rec,
+            room_id: id,
+            key: old.clone(),
+        };
+        let previous = crate::credential::generation(platform);
+        crate::credential::set(platform, "fixture=reconnected");
+        {
+            let mut inner = rec.inner.lock().unwrap();
+            let a = inner.get_mut(id).unwrap();
+            assert_eq!(a.restore.credential_inflight.as_ref().unwrap().1, previous);
+            a.process_seq += 1;
+            catch_up_credential(a, previous);
+            let registered = a.restore.credential_pending.clone().unwrap();
+            Recorder::settle_active(
+                a,
+                id,
+                &old,
+                Handoff::RetryLater,
+                &request,
+                &snapshot,
+                Instant::now(),
+            );
+            assert_eq!(a.restore.credential_pending.as_ref(), Some(&registered));
+            rec.restore_queue
+                .lock()
+                .unwrap()
+                .sync(id, a, &ConnectionKey::of(a), Instant::now());
+        }
+        drop(guard);
+        let (new_key, _, _) = start();
+        assert_ne!(old, new_key);
+        assert!(rec.next_restore(Instant::now()).is_none());
+        let mut a = rec.inner.lock().unwrap().remove(id).unwrap();
+        stop_test_active(&mut a).await;
+        crate::credential::remove(platform);
+    }
+
+    #[tokio::test]
+    async fn simultaneous_recovery_4000_independent_connections() {
+        use super::super::tests::{
+            dummy_child, stop_test_room, test_active_with_child, test_recorder,
+        };
+        let rec = test_recorder("many-restores");
+        let mut room = stop_test_room(&rec, "restore-base");
+        let now = Instant::now();
+        let platforms = ["bilibili", "huya", "douyu", "douyin"];
+        // 真实 Active 与连接键，准入时轮换一个占位子进程，避免启动 4000 个编码器。
+        {
+            let mut inner = rec.inner.lock().unwrap();
+            for platform in platforms {
+                for n in 0..1000 {
+                    let id = format!("{n:04}-{platform}");
+                    let mut a = test_active_with_child(&id, &id, Path::new("queue.flv"), None, "");
+                    a.platform = platform.into();
+                    a.process_media = true;
+                    a.line = None;
+                    a.target_qn = crate::settings::RECORD_QN_HIGHEST;
+                    a.prefs.qn = a.target_qn;
+                    a.qn = 400;
+                    a.quality_ranks = quick_ranks();
+                    inner.insert(id, a);
+                }
+            }
+        }
+        std::thread::scope(|scope| {
+            for platform in platforms {
+                let recorder = &rec;
+                scope.spawn(move || {
+                    assert_eq!(recorder.enqueue_platform(platform, 7, now).0, 1000);
+                    assert_eq!(recorder.enqueue_platform(platform, 7, now).0, 0);
+                });
+            }
+        });
+        assert_eq!(rec.restore_queue.lock().unwrap().ordered.len(), 4000);
+        let mut child = Some(dummy_child());
+        let mut admitted = HashSet::new();
+        for _ in 0..4000 {
+            let _permit = rec.restore_slot.try_acquire().unwrap();
+            assert!(rec.restore_slot.try_acquire().is_err());
+            let (id, key, trigger) = rec.next_restore(now).unwrap();
+            assert_eq!(trigger, Trigger::Credential);
+            assert!(admitted.insert(id.clone()));
+            let prefs = {
+                let mut inner = rec.inner.lock().unwrap();
+                let active = inner.get_mut(&id).unwrap();
+                room.id.clone_from(&id);
+                room.platform.clone_from(&active.platform);
+                room.started_at = active.live_started_at;
+                active.child = child.take();
+                active.prefs
+            };
+            assert!(
+                matches!(
+                    rec.prepare_restore_attempt(&id, &room, prefs, trigger, Some(&key), now),
+                    AttemptPrep::Ready { .. }
+                ),
+                "{id}"
+            );
+            let mut inner = rec.inner.lock().unwrap();
+            let active = inner.get_mut(&id).unwrap();
+            assert!(active.restore.credential_pending.is_none());
+            assert_eq!(
+                active.restore.credential_inflight.as_ref().map(|(k, _)| k),
+                Some(&key)
+            );
+            child = active.child.take();
+        }
+        assert!(rec.next_restore(now).is_none());
+        assert!(rec.restore_queue.lock().unwrap().by_room.is_empty());
+        for platform in platforms {
+            assert_eq!(
+                admitted.iter().filter(|id| id.ends_with(platform)).count(),
+                1000
+            );
+        }
+        child.unwrap().kill().await.unwrap();
+        println!(
+            "restore: unique={}, pending=0, concurrent trial limit=1",
+            admitted.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_busy_retry_and_stale_connections_do_not_block_next_room() {
+        use super::super::tests::{stop_test_active, stop_test_room, test_recorder};
+        let rec = test_recorder("busy-restore");
+        let now = Instant::now();
+        let mut room = stop_test_room(&rec, "busy");
+        room.record_line = Some("A".into());
+        room.started_at = Some(100);
+        for id in ["busy", "cancel", "change", "next"] {
+            let a = quick_active(id, id, 400, 10_000);
+            rec.inner.lock().unwrap().insert(id.into(), a);
+        }
+        assert_eq!(rec.enqueue_platform("bilibili", 5, now).0, 4);
+        let (id, key, trigger) = rec.next_restore(now).unwrap();
+        assert_eq!(id, "busy");
+        let prefs = {
+            let mut inner = rec.inner.lock().unwrap();
+            inner.get_mut("cancel").unwrap().stop_reason = Some("manual".into());
+            inner.get_mut("change").unwrap().process_seq += 1;
+            let a = inner.get_mut(&id).unwrap();
+            a.confirmed_media = false;
+            a.prefs
+        };
+        assert!(matches!(
+            rec.prepare_restore_attempt(&id, &room, prefs, trigger, Some(&key), now),
+            AttemptPrep::Skip { .. }
+        ));
+        assert_eq!(rec.next_restore(now).unwrap().0, "next");
+        assert!(rec.next_restore(now).is_none());
+        {
+            let mut inner = rec.inner.lock().unwrap();
+            let a = inner.get_mut(&id).unwrap();
+            assert!(a.restore.credential_pending.is_some());
+            a.confirmed_media = true;
+            rec.restore_queue.lock().unwrap().sync(&id, a, &key, now);
+        }
+        assert_eq!(rec.next_restore(now).unwrap().0, id);
+        assert!(matches!(
+            rec.prepare_restore_attempt(&id, &room, prefs, trigger, Some(&key), now),
+            AttemptPrep::Ready { .. }
+        ));
+        let active = std::mem::take(&mut *rec.inner.lock().unwrap());
+        for (_, mut a) in active {
+            stop_test_active(&mut a).await;
+        }
+    }
+
     #[test]
     fn one_trial_per_app_and_slot_released_on_drop() {
         let rec = super::super::tests::test_recorder("restore");
@@ -3287,7 +3685,7 @@ mod tests {
         let key = ConnectionKey::of(&active);
         active.restore.credential_pending = Some(PendingCredential {
             key: key.clone(),
-            since: now,
+            ready_at: now,
         });
         active
             .restore
@@ -3298,7 +3696,7 @@ mod tests {
             active.recording.restore_reason.as_deref(),
             Some("quick_fallback")
         );
-        assert_eq!(credential_ready_at(&active, &key), None);
+        assert_eq!(credential_ready_at(&active, &key, now), None);
         active.restore.next_check = Some(now);
         assert_eq!(periodic_ready_at(&active, &key, now), None);
         // 暂停只影响主动升档：健康录像、目标与当前线路保持正常。

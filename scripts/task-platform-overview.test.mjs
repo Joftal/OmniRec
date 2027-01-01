@@ -1321,6 +1321,13 @@ test("overview summary separates stale, unknown accounts, paused/empty mixes, un
   assert.equal(overviewMonitorState(unknownAccount.summary), "ok");
   assert.equal(unknownAccount.rows[0].login, "unknown");
 
+  const suspended = modelFor(makeHealth({ auth: "suspended", level: "warn", monitorOutcome: "ok" }));
+  assert.equal(suspended.rows[0].login, "suspended");
+  assert.equal(suspended.summary.authSuspended, 1);
+  assert.equal(suspended.summary.authOk + suspended.summary.authExpired + suspended.summary.authUnknown, 0);
+  assert.deepEqual(overviewAuthRatio(suspended.summary), { ok: 0, known: 1 });
+  assert.equal(overviewMonitorState(suspended.summary), "ok");
+
   const expiredHealthyMonitor = modelFor(makeHealth({ auth: "expired", level: "error", monitorOutcome: "ok" }));
   assert.equal(expiredHealthyMonitor.summary.authExpired, 1);
   assert.equal(expiredHealthyMonitor.summary.monitorAbnormal, 0);
@@ -2199,9 +2206,26 @@ test("footer account ratio uses the known-account denominator like the top KPI",
     "1/1",
   );
   assert.equal(
-    interpolate(zh.taskPlatforms.footerAuthTitle, { ok: 1, expired: 0, none: 0, unknown: 1 }),
-    "账号状态：已登录 1 · 过期 0 · 未登录 0 · 未知 1",
+    interpolate(zh.taskPlatforms.footerAuthTitle, { ok: 1, suspended: 2, expired: 0, none: 0, unknown: 1 }),
+    "账号状态：已登录 1 · 等待续期 2 · 过期 0 · 未登录 0 · 未知 1",
   );
+});
+
+test("pending renewals identify each platform in the overview headline", () => {
+  const model = buildOverviewModel(
+    makeCenter({
+      platforms: ["douyu", "huya"].map((platform) =>
+        makeHealth({ platform, auth: "suspended", level: "warn", monitorOutcome: "ok" }),
+      ),
+    }),
+    {},
+  );
+  const items = overviewHeadlineItems(model.rows, model.summary);
+  assert.deepEqual(items.map((item) => formatHeadline(item, zh)), ["斗鱼等待续期", "虎牙等待续期"]);
+  assert.deepEqual(items.map((item) => formatHeadline(item, en)), [
+    "Douyu renewal pending",
+    "Huya renewal pending",
+  ]);
 });
 
 test("limited long room and related lists render in accessible batches", () => {

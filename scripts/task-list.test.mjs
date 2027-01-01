@@ -1569,6 +1569,7 @@ test("platform metric summary uses signed-in and confirmed-live rules without tr
     connected: 4,
     authOk: 1,
     authExpired: 1,
+    authSuspended: 0,
     authNone: 1,
     authUnknown: 1,
     authKnown: 3,
@@ -1586,6 +1587,12 @@ test("platform metric summary uses signed-in and confirmed-live rules without tr
   assert.equal(unknownMetrics.authUnknown, 2);
   assert.equal(unknownMetrics.authKnown, 0);
   assert.deepEqual(accountMetricDisplay(unknownMetrics), { value: "—", tone: "neutral" });
+  const pending = platformMetricSummary(makeCenter({
+    platforms: [{ ...makeCenter().platforms[0], auth: "suspended" }],
+  }));
+  assert.equal(pending.authSuspended, 1);
+  assert.equal(pending.authExpired, 0);
+  assert.deepEqual(accountMetricDisplay(pending), { value: "0 / 1", tone: "warn" });
   const signedInOnly = makeCenter({
     platforms: [{ ...makeCenter().platforms[0], auth: "ok" }],
   });

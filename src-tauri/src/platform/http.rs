@@ -758,6 +758,8 @@ async fn execute_request(
                 via_proxy = route.endpoint.is_some() && !route.direct,
                 "请求平台接口"
             );
+            #[cfg(test)]
+            let started = std::time::Instant::now();
             let result = client.execute(current_req).await;
             let mut response = match result {
                 Ok(response) => response,
@@ -768,6 +770,22 @@ async fn execute_request(
                     let fault =
                         classify_failure(&manager, &route, &current_target, &err, deadline).await;
                     let stage = error_stage(&err);
+                    #[cfg(test)]
+                    if platform == "soop" {
+                        let api = match current_url.path() {
+                            "/afreeca/player_live_api.php" => "player",
+                            "/broad_stream_assign.html" => "assign",
+                            path if path.ends_with("/station") => "station",
+                            _ => "other",
+                        };
+                        println!(
+                            "soop api stage={stage} api={api} elapsed={:?} timeout={} dns={} status={:?}",
+                            started.elapsed(),
+                            err.is_timeout(),
+                            err.is_dns(),
+                            err.status().map(|s| s.as_u16())
+                        );
+                    }
                     let unsent = provably_unsent(&err);
                     *unsent_request = unsent && redirects_used == 0 && !failover_used;
                     let detail = format!(
@@ -1058,6 +1076,19 @@ async fn send_inner(
         {
             return Err(PlatformError::Throttled {
                 retry_after: retry_after.unwrap_or(30),
+            });
+        }
+        if matches!(status.as_u16(), 401 | 403)
+            && matches!(purpose, Purpose::Follow | Purpose::Room | Purpose::Stream)
+            && matches!(platform, "bilibili" | "douyu" | "huya" | "douyin")
+            && (auto_cookie || purpose == Purpose::Follow)
+        {
+            if platform == "huya" && purpose != Purpose::Follow {
+                return Err(PlatformError::PageAccessDenied(status.as_u16()));
+            }
+            return Err(PlatformError::Upstream {
+                code: i64::from(status.as_u16()),
+                message: format!("平台接口拒绝访问（HTTP {}）", status.as_u16()),
             });
         }
         return Err(PlatformError::Network(format!(

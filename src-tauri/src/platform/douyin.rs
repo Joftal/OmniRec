@@ -8,6 +8,7 @@
 //! 实测与坑见 docs/25 §2。这里只做「房间信息 + 流候选」，不开连接、不写文件。
 
 use std::collections::{BTreeMap, HashMap};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use omnirec_ipc::QualityInfo;
@@ -30,7 +31,7 @@ const ENTER: &str = "https://live.douyin.com/webcast/room/web/enter/";
 const AID: &str = "6383";
 
 /// 匿名 ttwid 缓存有效期：定期刷新避免长驻进程一直复用失效或被风控的 ttwid。
-const ANON_TTWID_TTL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+const ANON_TTWID_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 
 const TTWID_REGISTER_URL: &str = "https://ttwid.bytedance.com/ttwid/union/register/";
 
@@ -107,20 +108,88 @@ fn ttwid_cache_key(purpose: Purpose) -> Result<TtwidCacheKey, PlatformError> {
     })
 }
 
-/// 匿名访问时页面经常直接返回验证码中间页，不会下发 ttwid。
-/// 这里走字节的 union register 主动注册一个，按路由出口隔离并带 TTL 复用。
+enum TtwidEntry {
+    Ready(String, Instant),
+    Limited(Instant),
+}
+
+type TtwidCache = tokio::sync::Mutex<HashMap<TtwidCacheKey, TtwidEntry>>;
+
+/// 同一出口的等待者复用注册结果，包括源站明确给出的冷却期限。
 pub(crate) async fn anon_ttwid_for(purpose: Purpose) -> Result<Option<String>, PlatformError> {
-    static TTWID: std::sync::OnceLock<
-        tokio::sync::Mutex<HashMap<TtwidCacheKey, (String, std::time::Instant)>>,
-    > = std::sync::OnceLock::new();
-    let cache = TTWID.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()));
-    let key = ttwid_cache_key(purpose)?;
+    static TTWID: std::sync::OnceLock<TtwidCache> = std::sync::OnceLock::new();
+    cached_ttwid(
+        TTWID.get_or_init(Default::default),
+        ttwid_cache_key(purpose)?,
+        register_ttwid(purpose),
+    )
+    .await
+}
+
+async fn cached_ttwid(
+    cache: &TtwidCache,
+    key: TtwidCacheKey,
+    register: impl std::future::Future<Output = Result<reqwest::Response, PlatformError>>,
+) -> Result<Option<String>, PlatformError> {
     let mut guard = cache.lock().await;
-    if let Some((value, fetched_at)) = guard.get(&key) {
-        if fetched_at.elapsed() < ANON_TTWID_TTL {
-            return Ok(Some(value.clone()));
+    let now = Instant::now();
+    guard.retain(|_, entry| match entry {
+        TtwidEntry::Ready(_, until) | TtwidEntry::Limited(until) => *until > now,
+    });
+    match guard.get(&key) {
+        Some(TtwidEntry::Ready(value, _)) => return Ok(Some(value.clone())),
+        Some(TtwidEntry::Limited(until)) => {
+            let left = *until - now;
+            return Err(PlatformError::UpstreamRateLimited {
+                platform: "抖音",
+                retry_after: left.as_secs() + u64::from(left.subsec_nanos() > 0),
+            });
+        }
+        None => {}
+    }
+    let response = register.await?;
+    // 保持原有 16 项上限，优先淘汰即将过期的标识，保留其他出口的冷却。
+    if guard.len() >= 16 {
+        if let Some(old) = guard
+            .iter()
+            .min_by_key(|(_, entry)| match entry {
+                TtwidEntry::Ready(_, until) => (false, *until),
+                TtwidEntry::Limited(until) => (true, *until),
+            })
+            .map(|(key, _)| key.clone())
+        {
+            guard.remove(&old);
         }
     }
+    // 注册端点不校验登录态。只识别明确限流，不能把 401/403 误报为账号失效。
+    if matches!(response.status().as_u16(), 412 | 429) {
+        let err = PlatformError::upstream_limit("抖音", &response);
+        let until = Instant::now() + Duration::from_secs(err.retry_after().unwrap_or(30));
+        guard.insert(key, TtwidEntry::Limited(until));
+        return Err(err);
+    }
+    let ttwid = response
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find_map(|text| text.split(';').next()?.strip_prefix("ttwid="))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let _ = http::read_body_capped(response, TTWID_REGISTER_URL).await?;
+    let Some(ttwid) = ttwid else {
+        return Ok(None);
+    };
+    tracing::debug!(ttwid_len = ttwid.len(), "抖音匿名 ttwid 注册完成");
+    guard.insert(
+        key,
+        TtwidEntry::Ready(ttwid.clone(), Instant::now() + ANON_TTWID_TTL),
+    );
+    Ok(Some(ttwid))
+}
+
+async fn register_ttwid(purpose: Purpose) -> Result<reqwest::Response, PlatformError> {
     let body = json!({
         "region": "cn",
         "aid": 1768,
@@ -135,28 +204,7 @@ pub(crate) async fn anon_ttwid_for(purpose: Purpose) -> Result<Option<String>, P
         .header("User-Agent", abogus::SIGN_UA)
         .header("Content-Type", "application/json")
         .json(&body);
-    let response = http::execute("douyin", purpose, request, true, 10).await?;
-    let ttwid = response
-        .headers()
-        .get_all(reqwest::header::SET_COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .find_map(|text| text.split(';').next()?.strip_prefix("ttwid="))
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
-    // 读完响应体并保留读体阶段错误，中途断流不能伪装成「没有 ttwid」或登录失效。
-    let _ = http::read_body_capped(response, TTWID_REGISTER_URL).await?;
-    let Some(ttwid) = ttwid else {
-        return Ok(None);
-    };
-    tracing::debug!(ttwid_len = ttwid.len(), "抖音匿名 ttwid 注册完成");
-    guard.retain(|_, (_, fetched_at)| fetched_at.elapsed() < ANON_TTWID_TTL);
-    if guard.len() >= 16 {
-        guard.clear();
-    }
-    guard.insert(key, (ttwid.clone(), std::time::Instant::now()));
-    Ok(Some(ttwid))
+    http::execute("douyin", purpose, request, true, 10).await
 }
 
 /// 弹幕兼容入口：默认用途 Danmaku；房间/取流内部使用 [`anon_ttwid_for`] 传递外层用途。
@@ -268,7 +316,7 @@ impl DouyinAdapter {
             }
         }
         let response = http::execute("douyin", purpose, request, true, 10).await?;
-        check_short_link_status(response.status().as_u16())?;
+        check_short_link_status(&response)?;
         let final_url = response.url().clone();
         let rid = redirected_web_rid(&final_url);
         rid.ok_or_else(|| PlatformError::RoomNotFound(format!("抖音房间 {}", room.input)))
@@ -292,7 +340,7 @@ impl DouyinAdapter {
         }
         let page = http::execute("douyin", purpose, page_request, true, 10).await?;
 
-        check_access_status(page.status().as_u16())?;
+        check_access_status(&page)?;
         let mut cookie_parts: Vec<String> = Vec::new();
         for value in page.headers().get_all(reqwest::header::SET_COOKIE) {
             if let Ok(text) = value.to_str() {
@@ -346,13 +394,14 @@ impl DouyinAdapter {
         }
 
         let response = http::execute("douyin", purpose, request, true, 10).await?;
-        check_access_status(response.status().as_u16())?;
+        check_access_status(&response)?;
         if !response.status().is_success() {
             return Err(PlatformError::Network(format!(
                 "{ENTER} → HTTP {}",
                 response.status()
             )));
         }
+        let log_id = response.headers().get("x-tt-logid").cloned();
         let body = http::read_text_capped(response, ENTER).await?;
         // 签名不对时抖音不回 4xx，而是 200 + 空 body，只能自己兜底。
         if body.trim().is_empty() {
@@ -361,7 +410,10 @@ impl DouyinAdapter {
                 message: format!("抖音房间 {rid} 返回空响应"),
             });
         }
-        serde_json::from_str(&body).map_err(|err| PlatformError::Parse(format!("{ENTER} → {err}")))
+        let mut entered: EnterResponse = serde_json::from_str(&body)
+            .map_err(|err| PlatformError::Parse(format!("{ENTER} → {err}")))?;
+        entered.log_id = log_id;
+        Ok(entered)
     }
 }
 
@@ -419,7 +471,8 @@ impl PlatformAdapter for DouyinAdapter {
 
     async fn stream_plan(&self, room: &RoomRef, qn: u32) -> Result<StreamPlan, PlatformError> {
         let rid = self.real_room_key(room, Purpose::Stream).await?;
-        let entered = self.enter(&rid, Purpose::Stream).await?;
+        let mut entered = self.enter(&rid, Purpose::Stream).await?;
+        let log_id = entered.log_id.take();
         let (payload, _, _) = unwrap_enter(entered, &rid)?;
 
         let stream = payload.stream_url.as_ref().ok_or(PlatformError::NotLive)?;
@@ -428,10 +481,15 @@ impl PlatformAdapter for DouyinAdapter {
         }
 
         let qualities = collect_qualities(stream);
-        let groups =
+        let mut groups =
             groups_for_quality_with(&qualities, qn, crate::platform::recording_selection());
         if groups.is_empty() {
             return Err(empty_groups_error(&payload));
+        }
+        if let Some(log_id) = log_id.as_ref().and_then(|id| id.to_str().ok()) {
+            for candidate in groups.iter_mut().flat_map(|g| &mut g.candidates) {
+                mark_flv_trace(candidate, log_id);
+            }
         }
         Ok(StreamPlan {
             groups,
@@ -443,6 +501,8 @@ impl PlatformAdapter for DouyinAdapter {
 /// enter 接口的响应骨架。字段全部给默认值，抖音会随版本增删字段。
 #[derive(Debug, Deserialize, Default)]
 struct EnterResponse {
+    #[serde(skip)]
+    log_id: Option<reqwest::header::HeaderValue>,
     #[serde(default)]
     status_code: i64,
     #[serde(default)]
@@ -786,19 +846,24 @@ fn encode_query(value: &str) -> String {
     out
 }
 
-fn check_access_status(code: u16) -> Result<(), PlatformError> {
-    if matches!(code, 412 | 429) {
+fn check_access_status(response: &reqwest::Response) -> Result<(), PlatformError> {
+    let code = response.status().as_u16();
+    if matches!(code, 401 | 403) {
         return Err(PlatformError::Upstream {
             code: i64::from(code),
-            message: "抖音请求被限流".into(),
+            message: format!("抖音接口拒绝访问（HTTP {code}）"),
         });
+    }
+    if matches!(code, 412 | 429) {
+        return Err(PlatformError::upstream_limit("抖音", response));
     }
     Ok(())
 }
 
 /// 短链跳转上游 5xx 是临时故障，必须报上游错误而不是误判「房间不存在」。
-fn check_short_link_status(code: u16) -> Result<(), PlatformError> {
-    check_access_status(code)?;
+fn check_short_link_status(response: &reqwest::Response) -> Result<(), PlatformError> {
+    check_access_status(response)?;
+    let code = response.status().as_u16();
     if code >= 500 {
         return Err(PlatformError::Upstream {
             code: i64::from(code),
@@ -1606,6 +1671,48 @@ fn candidate(quality: &Quality, url: &str, format: StreamFormat, weight: f64) ->
     }
 }
 
+/// 仅标记与本次 enter 响应头完全对应的追踪号，保留业务前缀供共享键比较。
+/// 原始 URL 原样用于回源，响应头和追踪号不写入附加属性。
+pub(crate) fn mark_flv_trace(candidate: &mut StreamCandidate, log_id: &str) {
+    if candidate.format != StreamFormat::Flv
+        || log_id.len() != 34
+        || !log_id.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return;
+    }
+    let Some(url) = candidate.url.as_deref().and_then(|s| Url::parse(s).ok()) else {
+        return;
+    };
+    if !url
+        .domain()
+        .is_some_and(|host| host.ends_with(".douyincdn.com"))
+        || !url.path().ends_with(".flv")
+    {
+        return;
+    }
+    let mut traces = url.query_pairs().filter(|(key, _)| key == "t_id");
+    let Some((_, trace)) = traces.next() else {
+        return;
+    };
+    let Some((prefix, tail)) = trace.split_once('-') else {
+        return;
+    };
+    let Some((request, suffix)) = tail.split_once('-') else {
+        return;
+    };
+    if traces.next().is_none()
+        && prefix.len() == 3
+        && prefix.bytes().all(|b| b.is_ascii_digit())
+        && request == log_id
+        && suffix.len() == 6
+        && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        candidate
+            .attrs
+            .insert("douyinTracePrefix".into(), prefix.into());
+    }
+}
+
 /// 从 CDN 域名里取线路标记：pull-flv-c13.douyincdn.com → c13
 fn cdn_tag(url: &str) -> String {
     let host = Url::parse(url)
@@ -1627,12 +1734,101 @@ fn cdn_tag(url: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    fn response_status(code: u16) -> reqwest::Response {
+        axum::http::Response::builder()
+            .status(code)
+            .header("Retry-After", "83")
+            .body("")
+            .unwrap()
+            .into()
+    }
     #[test]
     fn access_limits_are_reported_to_scheduler() {
-        assert!(check_access_status(200).is_ok());
+        assert!(check_access_status(&response_status(200)).is_ok());
         for code in [412, 429] {
-            assert!(check_access_status(code).unwrap_err().is_rate_limited());
+            let err = check_access_status(&response_status(code)).unwrap_err();
+            assert!(err.is_rate_limited());
+            assert_eq!(err.retry_after(), Some(83));
         }
+    }
+
+    fn registration_key(purpose: Purpose) -> TtwidCacheKey {
+        TtwidCacheKey {
+            platform: "douyin".into(),
+            purpose,
+            endpoint: None,
+            direct: true,
+            revision: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn anonymous_registration_shares_limits_and_recovery_with_ten_thousand_waiters() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache = TtwidCache::default();
+        let key = registration_key(Purpose::Room);
+        let calls = AtomicUsize::new(0);
+        for status in [429, 412, 200] {
+            let register = || async {
+                calls.fetch_add(1, Ordering::Relaxed);
+                tokio::task::yield_now().await;
+                Ok(axum::http::Response::builder()
+                    .status(status)
+                    .header("Retry-After", "83")
+                    .header("Set-Cookie", "ttwid=fixture; Path=/")
+                    .body("")
+                    .unwrap()
+                    .into())
+            };
+            let wave = (0..10000).map(|_| cached_ttwid(&cache, key.clone(), register()));
+            for reply in futures_util::future::join_all(wave).await {
+                if status == 200 {
+                    assert_eq!(reply.unwrap().as_deref(), Some("fixture"));
+                } else {
+                    let err = reply.unwrap_err();
+                    assert!(matches!(err, PlatformError::UpstreamRateLimited { .. }));
+                    assert!((1..=83).contains(&err.retry_after().unwrap()));
+                }
+            }
+            assert_eq!(calls.swap(0, Ordering::Relaxed), 1);
+            if status != 200 {
+                let mut entries = cache.lock().await;
+                let TtwidEntry::Limited(until) = entries.get_mut(&key).unwrap() else {
+                    panic!("限流响应不得写入匿名标识");
+                };
+                *until = Instant::now();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn anonymous_registration_only_cools_the_affected_scope_on_explicit_limits() {
+        let cache = TtwidCache::default();
+        let room = registration_key(Purpose::Room);
+        for status in [401, 403, 500] {
+            let result =
+                cached_ttwid(&cache, room.clone(), async { Ok(response_status(status)) }).await;
+            assert!(result.unwrap().is_none());
+            assert!(cache.lock().await.is_empty());
+        }
+        let err = cached_ttwid(&cache, room.clone(), async { Ok(response_status(429)) })
+            .await
+            .unwrap_err();
+        assert_eq!(err.retry_after(), Some(83));
+        assert!(!err.is_auth_expired());
+        let other = registration_key(Purpose::Stream);
+        assert!(
+            cached_ttwid(&cache, other, async { Ok(response_status(200)) })
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let limited = cached_ttwid(&cache, room, async {
+            panic!("冷却中不应重新注册")
+        })
+        .await
+        .unwrap_err();
+        assert!(limited.is_rate_limited());
     }
     #[test]
     fn redirected_room_requires_douyin_host_and_accepts_trailing_slash() {
@@ -1760,17 +1956,25 @@ mod tests {
     #[test]
     fn short_link_upstream_failures_are_not_reported_as_room_not_found() {
         for code in [500, 502, 503] {
-            let err = check_short_link_status(code).expect_err("5xx 应返回上游错误");
+            let err =
+                check_short_link_status(&response_status(code)).expect_err("5xx 应返回上游错误");
             assert!(
                 matches!(err, PlatformError::Upstream { code: err_code, .. } if err_code == i64::from(code)),
                 "HTTP {code} 不能误报 RoomNotFound: {err}"
             );
             assert!(!matches!(err, PlatformError::RoomNotFound(_)));
         }
-        assert!(check_short_link_status(200).is_ok());
-        assert!(check_short_link_status(404).is_ok(), "404 交给落点解析判断");
-        assert!(check_access_status(412).unwrap_err().is_rate_limited());
-        assert!(check_short_link_status(429).unwrap_err().is_rate_limited());
+        assert!(check_short_link_status(&response_status(200)).is_ok());
+        assert!(
+            check_short_link_status(&response_status(404)).is_ok(),
+            "404 交给落点解析判断"
+        );
+        assert!(check_access_status(&response_status(412))
+            .unwrap_err()
+            .is_rate_limited());
+        assert!(check_short_link_status(&response_status(429))
+            .unwrap_err()
+            .is_rate_limited());
     }
 
     #[test]
@@ -2650,7 +2854,7 @@ mod tests {
                 for group in &groups {
                     for candidate in &group.candidates {
                         println!(
-                            "  line {} / {} weight={} qn={} {}x{} bitrate={} url={}",
+                            "  line {} / {} weight={} qn={} {}x{} bitrate={} format={}",
                             group.name,
                             candidate.name,
                             candidate.weight,
@@ -2658,7 +2862,7 @@ mod tests {
                             candidate.width.unwrap_or(0),
                             candidate.height.unwrap_or(0),
                             candidate.bitrate_kbps.unwrap_or(0),
-                            candidate.url.as_deref().unwrap_or("")
+                            candidate.format.as_str()
                         );
                     }
                 }

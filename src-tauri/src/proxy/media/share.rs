@@ -24,7 +24,9 @@ use super::hls::ResourceKind;
 use super::session::{failure_message, http_status_for, UpstreamFailure};
 use super::Backend;
 use crate::platform::{Codec, StreamCandidate, StreamFormat, StreamGroup};
-use crate::proxy::{Fault, Route, Target};
+#[cfg(test)]
+use crate::proxy::Fault;
+use crate::proxy::{Route, Target};
 
 /// 单个 FLV Tag 的最大允许体积，防止损坏/恶意流导致内存失控。
 pub(crate) const MAX_TAG_BYTES: usize = 8 * 1024 * 1024;
@@ -146,6 +148,8 @@ pub(crate) struct SourceIdentity {
     port: u16,
     path: String,
     query: Vec<(String, String)>,
+    // 保留追踪号的业务前缀，并区分有无 k/t 签名对。
+    douyin_trace: Option<(String, bool)>,
 }
 
 impl SourceIdentity {
@@ -186,7 +190,49 @@ impl SourceIdentity {
             port,
             path: url.path().to_string(),
             query,
+            douyin_trace: None,
         })
+    }
+
+    // 只归一化适配器已用本次响应头核对过的 t_id。缺失、重复、非标准值仍严格比较。
+    fn normalize_douyin_flv(&mut self, candidate: &StreamCandidate) {
+        let Some(prefix) = candidate.attrs.get("douyinTracePrefix") else {
+            return;
+        };
+        let unique = |name: &str| {
+            let mut pairs = self.query.iter().filter(|(k, _)| k == name);
+            let (_, value) = pairs.next()?;
+            pairs.next().is_none().then_some(value.as_str())
+        };
+        if !unique("t_id").is_some_and(|tid| tid.split_once('-').is_some_and(|(p, _)| p == prefix))
+        {
+            return;
+        }
+        let has_id = unique("unique_id").is_some_and(|v| !v.is_empty());
+        // c6、h6 使用 k/t 这一对签名和到期时间。仅这两个来源、成对且有 unique_id 时识别，
+        // 其余线路和单独出现的 k、t 均按业务字段保留。
+        let signed_pair = matches!(
+            self.host.as_str(),
+            "pull-flv-c6.douyincdn.com" | "pull-flv-h6.douyincdn.com"
+        ) && has_id
+            && unique("k")
+                .is_some_and(|v| v.len() == 16 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+            && unique("t").is_some_and(|v| v.len() == 10 && v.bytes().all(|b| b.is_ascii_digit()));
+        // x0-t5 在 arch_hrchy=h1 下会随机返回两个实验标记，已逐包核实音视频相同。
+        // 只在共享键内统一已知值，缺失、重复及未知组合仍严格比较，回源 URL 不变。
+        if self.host == "pull-x0-t5.douyincdn.com"
+            && has_id
+            && unique("arch_hrchy") == Some("h1")
+            && unique("exp_hrchy") == Some("h2")
+        {
+            if let Some((_, value)) = self.query.iter_mut().find(|(k, _)| k == "exp_hrchy") {
+                *value = "h1".into();
+            }
+        }
+        self.douyin_trace = Some((prefix.clone(), signed_pair));
+        self.query.retain(|(key, _)| {
+            key != "t_id" && !(signed_pair && matches!(key.as_str(), "k" | "t"))
+        });
     }
 }
 
@@ -318,7 +364,10 @@ impl ShareKey {
             return None;
         }
         let raw_url = candidate.url.as_deref()?;
-        let source = SourceIdentity::from_url(&platform, raw_url)?;
+        let mut source = SourceIdentity::from_url(&platform, raw_url)?;
+        if platform == "douyin" && format == ShareFormat::Flv {
+            source.normalize_douyin_flv(candidate);
+        }
         let actual_qn = normalize_share_actual_qn(
             &platform,
             format,
@@ -327,6 +376,18 @@ impl ShareKey {
             &source,
             raw_actual_qn,
         );
+        // 斗鱼原画的 multirates.bit 在同一路直播的两次取流间也会浮动。
+        // 仅共享键忽略该估值，实际档位、线路、源地址、授权及场次仍须完全匹配。
+        let bitrate_kbps = if platform == "douyu"
+            && format == ShareFormat::Flv
+            && codec == CodecKey::H264
+            && actual_qn == crate::platform::douyu::qn_for_rate(0)
+            && candidate.attrs.get("rate").is_some_and(|rate| rate == "0")
+        {
+            None
+        } else {
+            candidate.bitrate_kbps
+        };
         let video_type = candidate
             .attrs
             .get("videoType")
@@ -347,7 +408,7 @@ impl ShareKey {
             line_id,
             codec,
             video_type,
-            bitrate_kbps: candidate.bitrate_kbps,
+            bitrate_kbps,
             source,
             credential_generation: ctx.credential_generation,
             soop_scope,
@@ -1684,10 +1745,12 @@ pub(crate) fn spawn_flv_upstream_pump(mut ctx: FlvUpstreamContext) {
                         }
                     }
                     Ok(None) => break 'pump None,
-                    Err(_) => {
-                        let code = ctx
-                            .upstream_core
-                            .report_fault(&ctx.target, Fault::TemporaryTarget);
+                    Err(err) => {
+                        let code = ctx.upstream_core.report_transfer(
+                            &ctx.target,
+                            super::session::TransferStage::Body,
+                            err.is_timeout(),
+                        );
                         break 'pump Some(code);
                     }
                 }
@@ -1734,9 +1797,19 @@ impl CachedHlsBlob {
     }
 }
 
+// 失败只通知本次下载的等待者，不作负缓存。仅传递状态和重试时间，不转发源站响应头。
+#[derive(Clone)]
+pub(super) enum HlsFetchError {
+    Status(u16, Option<reqwest::header::HeaderValue>),
+    Transfer(super::session::UpstreamFailure),
+}
+type HlsResult = Result<Option<CachedHlsBlob>, HlsFetchError>;
+
 pub(crate) struct InflightHls {
+    recorder_joined: Notify,
+    queued: AtomicBool,
     notify: Notify,
-    result: Mutex<Option<Option<CachedHlsBlob>>>,
+    result: Mutex<Option<HlsResult>>,
 }
 
 struct HlsCacheMap {
@@ -1807,10 +1880,22 @@ impl HlsCacheMap {
                 global.fetch_sub(removed.body.len(), Ordering::Relaxed);
             }
         }
-        if global.load(Ordering::Relaxed).saturating_add(len) > HLS_GLOBAL_MAX_BYTES {
-            return;
+        // 组锁只保护本组，多个房间同时写入时须一次性检查并占用全局额度。
+        let mut used = global.load(Ordering::Relaxed);
+        loop {
+            if used.saturating_add(len) > HLS_GLOBAL_MAX_BYTES {
+                return;
+            }
+            match global.compare_exchange_weak(
+                used,
+                used + len,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(current) => used = current,
+            }
         }
-        global.fetch_add(len, Ordering::Relaxed);
         self.bytes = self.bytes.saturating_add(len);
         self.order.push_back(key.clone());
         self.entries.insert(key, blob);
@@ -1942,6 +2027,8 @@ impl HlsShareGroup {
             return HlsFetchSlot::Wait(existing);
         }
         let slot = Arc::new(InflightHls {
+            recorder_joined: Notify::new(),
+            queued: AtomicBool::new(true),
             notify: Notify::new(),
             result: Mutex::new(None),
         });
@@ -1963,9 +2050,19 @@ pub(crate) enum HlsFetchSlot<'a> {
 }
 
 impl InflightHls {
-    pub(crate) async fn wait(&self) -> Option<CachedHlsBlob> {
+    pub(super) async fn wait(&self, core: &super::session::Core) -> HlsResult {
+        // 只补偿首个请求排队的剩余时间，下载和慢源站响应仍计入试录时限。
+        let mut wait = if core.is_recording() && self.queued.load(Ordering::Acquire) {
+            self.recorder_joined.notify_one();
+            core.track_wait()
+        } else {
+            None
+        };
         loop {
             let notified = self.notify.notified();
+            if wait.is_some() && !self.queued.load(Ordering::Acquire) {
+                wait.take();
+            }
             if let Ok(guard) = self.result.lock() {
                 if let Some(result) = guard.as_ref() {
                     return result.clone();
@@ -1985,7 +2082,34 @@ pub(crate) struct HlsFetchGuard<'a> {
 }
 
 impl HlsFetchGuard<'_> {
-    pub(crate) fn complete(mut self, blob: Option<CachedHlsBlob>) {
+    pub(super) fn network_started(&self) {
+        self.slot.queued.store(false, Ordering::Release);
+        self.slot.notify.notify_waiters();
+    }
+
+    pub(super) fn recorder_joined(&self) -> &Notify {
+        &self.slot.recorder_joined
+    }
+    pub(crate) fn complete(self, blob: Option<CachedHlsBlob>) {
+        self.finish(Ok(blob))
+    }
+
+    pub(super) fn rejected(self, response: &reqwest::Response) {
+        let delay = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .cloned();
+        self.finish(Err(HlsFetchError::Status(
+            response.status().as_u16(),
+            delay,
+        )))
+    }
+
+    pub(super) fn failed(self, failure: &super::session::UpstreamFailure) {
+        self.finish(Err(HlsFetchError::Transfer(failure.clone())))
+    }
+
+    fn finish(mut self, result: HlsResult) {
         self.finished = true;
         if let Ok(mut inner) = self.group.inner.lock() {
             let inner = &mut *inner;
@@ -1993,13 +2117,22 @@ impl HlsFetchGuard<'_> {
                 ResourceKind::Playlist => (&mut inner.playlists, &mut inner.inflight_playlists),
                 ResourceKind::Raw => (&mut inner.segments, &mut inner.inflight_segments),
             };
-            if let Some(entry) = blob.clone() {
-                cache.insert(self.key.clone(), entry, &self.group.global_bytes);
+            // 最后一个租约释放时会清空所有在途槽位。迟到的下载不能再占用全局
+            // 缓存，也不能移除同键新一轮下载的槽位。
+            if inflight
+                .get(&self.key)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.slot))
+            {
+                inflight.remove(&self.key);
+                if inner.subscribers > 0 {
+                    if let Ok(Some(entry)) = &result {
+                        cache.insert(self.key.clone(), entry.clone(), &self.group.global_bytes);
+                    }
+                }
             }
-            inflight.remove(&self.key);
         }
         if let Ok(mut res) = self.slot.result.lock() {
-            *res = Some(blob);
+            *res = Some(result);
         }
         self.slot.notify.notify_waiters();
     }
@@ -2015,10 +2148,15 @@ impl Drop for HlsFetchGuard<'_> {
                 ResourceKind::Playlist => &mut inner.inflight_playlists,
                 ResourceKind::Raw => &mut inner.inflight_segments,
             };
-            inflight.remove(&self.key);
+            if inflight
+                .get(&self.key)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.slot))
+            {
+                inflight.remove(&self.key);
+            }
         }
         if let Ok(mut res) = self.slot.result.lock() {
-            *res = Some(None);
+            *res = Some(Ok(None));
         }
         self.slot.notify.notify_waiters();
     }
@@ -2121,7 +2259,9 @@ impl SharedStreamHub {
 
     fn remove_hls_if_same(&self, key: &ShareKey, id: u64) {
         if let Ok(mut map) = self.hls_groups.lock() {
-            if map.get(key).is_some_and(|g| g.id == id) {
+            if map.get(key).is_some_and(|g| {
+                g.id == id && g.inner.lock().is_ok_and(|inner| inner.subscribers == 0)
+            }) {
                 map.remove(key);
             }
         }
@@ -2129,20 +2269,12 @@ impl SharedStreamHub {
 
     /// 获取或创建严格同源的 HLS 共享组租约。
     pub(crate) fn acquire_hls_group(self: &Arc<Self>, key: ShareKey) -> HlsGroupLease {
-        let group = {
-            let mut map = self.hls_groups.lock().expect("hls groups poisoned");
-            map.get(&key).cloned().unwrap_or_else(|| {
-                let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-                let created = HlsShareGroup::new(
-                    id,
-                    key.clone(),
-                    Arc::downgrade(self),
-                    self.hls_global_bytes.clone(),
-                );
-                map.insert(key, created.clone());
-                created
-            })
-        };
+        // 和移除路径统一按表、组的顺序加锁，查找与增加租约之间不能被摘除。
+        let mut map = self.hls_groups.lock().expect("hls groups poisoned");
+        let group = map.entry(key.clone()).or_insert_with(|| {
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            HlsShareGroup::new(id, key, Arc::downgrade(self), self.hls_global_bytes.clone())
+        });
         group.acquire_lease()
     }
 
@@ -2283,7 +2415,7 @@ pub(crate) fn share_error(code: &'static str) -> UpstreamFailure {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::process::Stdio;
@@ -2908,7 +3040,7 @@ mod tests {
             .expect("local http client")
     }
 
-    async fn generate_test_flv_bytes(seconds: u32) -> Vec<u8> {
+    pub(in crate::proxy::media) async fn generate_test_flv_bytes(seconds: u32) -> Vec<u8> {
         let output = tokio::process::Command::new(crate::ffmpeg::binary())
             .args([
                 "-hide_banner",
@@ -4455,6 +4587,69 @@ mod tests {
             headers: Vec::new(),
         };
         (key, route, target)
+    }
+
+    #[test]
+    fn hls_concurrent_groups_reserve_only_the_remaining_capacity() {
+        let baseline = HLS_GLOBAL_MAX_BYTES - 4;
+        let global = AtomicUsize::new(baseline);
+        let start = std::sync::Barrier::new(8);
+        let sample = CachedHlsBlob {
+            body: Arc::from(&b"part"[..]),
+            final_url: Url::parse("https://cdn.example/a.ts").unwrap(),
+            cached_at: Instant::now(),
+            content_type: None,
+        };
+        let mut groups = std::thread::scope(|scope| {
+            let attempt = || {
+                let mut cache = HlsCacheMap::new(HLS_GROUP_MAX_BYTES, HLS_SEGMENT_TTL);
+                start.wait();
+                cache.insert("part".into(), sample.clone(), &global);
+                cache
+            };
+            let handles: Vec<_> = (0..8).map(|_| scope.spawn(attempt)).collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(global.load(Ordering::Relaxed), HLS_GLOBAL_MAX_BYTES);
+        assert_eq!(groups.iter().filter(|g| g.bytes > 0).count(), 1);
+        for cache in &mut groups {
+            cache.clear(&global);
+        }
+        assert_eq!(global.load(Ordering::Relaxed), baseline);
+    }
+
+    #[test]
+    fn hls_late_completion_cannot_charge_cache_after_last_consumer_or_remove_new_group() {
+        let hub = SharedStreamHub::new();
+        let (mut key, _, _) = flv_test_fixture("late", "https://cdn.example/a.m3u8");
+        key.format = ShareFormat::Hls;
+        let lease = hub.acquire_hls_group(key.clone());
+        let old = lease.group().clone();
+        let HlsFetchSlot::Fetch(fetch) = old.begin_fetch(ResourceKind::Raw, "segment") else {
+            panic!("expected initial fetch")
+        };
+        drop(lease);
+        assert_eq!(hub.hls_group_count(), 0);
+        let current = hub.acquire_hls_group(key.clone());
+        assert_ne!(old.id, current.group().id);
+        fetch.complete(Some(CachedHlsBlob {
+            body: Arc::from(&b"late"[..]),
+            final_url: Url::parse("https://cdn.example/a.ts").unwrap(),
+            cached_at: Instant::now(),
+            content_type: None,
+        }));
+        assert_eq!(hub.hls_global_bytes(), 0);
+        assert!(current.group().get_cached_segment("segment").is_none());
+        // 最后一个旧租约刚交还时，下一对已取得同一组，迟到的移除不能把它摘掉。
+        hub.remove_hls_if_same(&key, current.group().id);
+        let peer = hub.acquire_hls_group(key);
+        assert_eq!(current.group().id, peer.group().id);
+        assert!(current.group().is_shared());
+        drop((current, peer));
+        assert_eq!(hub.hls_group_count(), 0);
     }
 
     #[tokio::test]

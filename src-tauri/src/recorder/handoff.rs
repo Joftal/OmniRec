@@ -705,6 +705,7 @@ impl Recorder {
                 media_baseline_bytes: scan.bytes,
                 promotion_baseline_ms: media_duration_ms.max(0),
             };
+            let planned_generation = trial.credential_generation;
             let mut entry = (*trial).into_active(room_id, timeline, options);
             entry.recording.task_id = task_id;
             entry.recording.task_elapsed_base_ms = task_elapsed_base_ms;
@@ -725,6 +726,7 @@ impl Recorder {
             }
             restoration::on_media(&mut entry, Instant::now());
             restoration::promotion_started(self, &mut entry);
+            restoration::catch_up_credential(&mut entry, planned_generation);
             let mut previous = previous;
             previous.stop_reason = Some("quality_upgrade".into());
             previous.request_stop();
@@ -1408,6 +1410,7 @@ mod tests {
         let trial_child = dummy_child();
         let new_pid = trial_child.id();
         let trial = SegmentTrial {
+            credential_generation: 0,
             quality_ranks: Vec::new(),
             path: new_path.clone(),
             session_id: "s-new".into(),

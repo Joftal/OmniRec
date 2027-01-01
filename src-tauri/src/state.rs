@@ -173,6 +173,7 @@ async fn resume_work(
         crate::commands::auto_merge::schedule(&recovery_app, None);
     });
 
+    crate::account::recovery::init(app, db);
     // 自动续期与复验是两条独立的循环：
     // - 续期每 12 小时问一次 cookie/info，需要时才轮换 Cookie；
     // - 复验每 30 分钟打一次 nav，只负责发现失效。

@@ -1431,6 +1431,7 @@ impl ViewManager {
     ) -> Result<ViewSlotInfo, AppError> {
         let handle = self.handle(slot)?;
         tracing::info!(slot, room_id = %handle.room.id, "手动重试观看");
+        broker.prepare_view_retry(&room_ref(&handle.room));
         let needs_spawn = {
             let mut state = handle.lock();
             if let Some(support) = &support {
@@ -3962,6 +3963,14 @@ fn media_failure(code: &'static str) -> RoundFailure {
             "Media target TLS certificate verification failed.",
         ),
         "media_busy" => crate::i18n::text("本机媒体中转繁忙", "The local media relay is busy."),
+        "media_network" => crate::i18n::text(
+            "媒体传输中断，请检查网络后重试",
+            "Media transfer interrupted. Check your network and try again.",
+        ),
+        "media_transfer_timeout" => crate::i18n::text(
+            "媒体传输超时，请稍后重试",
+            "Media transfer timed out. Try again shortly.",
+        ),
         "media_timeout" => crate::i18n::text(
             "媒体线路准备超时，请稍后重试",
             "Preparing the media route timed out. Try again shortly.",
@@ -3989,7 +3998,12 @@ fn is_latest_media_rejection(code: &str) -> bool {
         || code == "platform_throttled"
         || matches!(
             code,
-            "media_incompatible" | "media_upstream" | "media_tls" | "media_busy"
+            "media_incompatible"
+                | "media_upstream"
+                | "media_tls"
+                | "media_busy"
+                | "media_network"
+                | "media_transfer_timeout"
         )
 }
 
@@ -4865,6 +4879,333 @@ mod tests {
             WaitMode::Network
         ));
         assert_eq!(state.error_code.as_deref(), Some("proxy_unavailable"));
+    }
+
+    async fn decode_live_frame(mut response: reqwest::Response) {
+        use std::process::Stdio;
+        use tokio::io::AsyncWriteExt;
+        let mut child = tokio::process::Command::new(ffmpeg::resolve().expect("FFmpeg"))
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "flv",
+                "-i",
+                "pipe:0",
+                "-map",
+                "0:v:0",
+                "-frames:v",
+                "1",
+                "-f",
+                "framemd5",
+                "pipe:1",
+            ])
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut total = 0;
+        while total < 4 * 1024 * 1024 {
+            let Ok(Some(chunk)) = response.chunk().await else {
+                break;
+            };
+            if stdin.write_all(&chunk).await.is_err() {
+                break;
+            }
+            total += chunk.len();
+        }
+        drop(stdin);
+        drop(response);
+        let output = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .any(|line| line.starts_with("0,")),
+            "未解码到视频帧"
+        );
+    }
+
+    /// 两端都走受控入口，禁止回退到原始 URL。只向管道送入内存数据。
+    #[tokio::test]
+    #[ignore = "需要公开在播的 FLV 房间、联网及 FFmpeg"]
+    async fn public_flv_pair_decodes_without_direct_fallback() {
+        use crate::proxy::media::{prepare_shared, share::ShareRole};
+        let platform = std::env::var("OMNIREC_PAIR_PLATFORM").unwrap();
+        assert!(matches!(
+            platform.as_str(),
+            "douyu" | "douyin" | "bilibili" | "huya"
+        ));
+        assert!(!crate::credential::has(&platform));
+        let key = std::env::var("OMNIREC_PAIR_ROOM").unwrap();
+        let room = crate::platform::adapter_for(&platform)
+            .unwrap()
+            .resolve(&format!("{platform}:{key}"))
+            .expect("无法解析公开房间");
+        let broker = StreamBroker::new();
+        let routed = broker
+            .media_plan(&room, 0, false)
+            .await
+            .unwrap_or_else(|e| panic!("plan failed {}", e.code()));
+        let (candidate, group) = selection::pick(
+            &platform,
+            &routed.qualities,
+            &routed.groups,
+            0,
+            None,
+            0,
+            &ViewCodecSupport::default(),
+        )
+        .expect("no candidate");
+        println!(
+            "pair candidate format={} known_codec={} qn={}",
+            candidate.format.as_str(),
+            candidate.codec.is_some(),
+            candidate
+                .attrs
+                .get("qn")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(0)
+        );
+        assert_eq!(candidate.format, StreamFormat::Flv);
+        let source = candidate
+            .url
+            .as_deref()
+            .and_then(|raw| url::Url::parse(raw).ok())
+            .unwrap();
+        if platform == "douyin" {
+            if let Some(label) = source
+                .domain()
+                .and_then(|host| host.strip_suffix(".douyincdn.com"))
+            {
+                println!("pair douyin_cdn={label}");
+            }
+        }
+        println!(
+            "pair https={} douyin_pull={}",
+            source.scheme() == "https",
+            source
+                .domain()
+                .is_some_and(|d| d.ends_with(".douyinliving.com"))
+        );
+        let prepare = |role| {
+            prepare_shared(
+                &routed.route,
+                &candidate,
+                broker.share_context(
+                    "pair-test",
+                    &room,
+                    None,
+                    &group,
+                    &candidate,
+                    &routed,
+                    role,
+                    role == ShareRole::Viewer,
+                ),
+                |_, _| {},
+            )
+        };
+        let viewer = prepare(ShareRole::Viewer)
+            .await
+            .unwrap_or_else(|e| panic!("viewer failed {}", e.code()));
+        let recorder = if platform == "douyin" {
+            // 真实录制独立取流。复用观看候选无法覆盖两次 enter 的追踪号与签名变化。
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let plan =
+                crate::platform::for_recording(broker.media_plan_scene(&room, 0, true, false))
+                    .await
+                    .unwrap_or_else(|e| panic!("record plan failed {}", e.code()));
+            assert!(!Arc::ptr_eq(&routed.plan, &plan.plan));
+            let (rec, line) = selection::pick(
+                &platform,
+                &plan.qualities,
+                &plan.groups,
+                0,
+                None,
+                0,
+                &ViewCodecSupport::default(),
+            )
+            .expect("no recording candidate");
+            println!(
+                "pair same_line={} same_bitrate={} verified_traces={}",
+                line.name == group.name,
+                candidate.bitrate_kbps == rec.bitrate_kbps,
+                [&candidate, &rec]
+                    .iter()
+                    .all(|c| c.attrs.contains_key("douyinTracePrefix"))
+            );
+            let ctx = broker.share_context(
+                "pair-test",
+                &room,
+                None,
+                &line,
+                &rec,
+                &plan,
+                ShareRole::Recorder,
+                false,
+            );
+            // 只记录相等性，便于区分独立计划发生变化和同源晚加入失败。
+            use crate::proxy::media::share::ShareKey;
+            let view_ctx = broker.share_context(
+                "pair-test", &room, None, &group, &candidate, &routed, ShareRole::Viewer, true,
+            );
+            if let (Some(v), Some(r)) = (
+                ShareKey::build(&view_ctx, &routed.route, &candidate),
+                ShareKey::build(&ctx, &plan.route, &rec),
+            ) {
+                let other = url::Url::parse(rec.url.as_deref().unwrap()).unwrap();
+                let field = |url: &url::Url, name: &str| {
+                    url.query_pairs()
+                        .filter(|(k, _)| k == name)
+                        .map(|(_, value)| value.into_owned())
+                        .collect::<Vec<_>>()
+                };
+                let changed = ["unique_id", "exp_hrchy", "arch_hrchy", "_neptune_token", "_report_type", "only_audio"]
+                    .into_iter()
+                    .filter(|name| field(&source, name) != field(&other, name))
+                    .collect::<Vec<_>>();
+                println!(
+                    "pair key={} source={} path={} origin={} headers={} scene={} codec={} qn={} auth={} changed={changed:?}",
+                    v == r, v.source == r.source, source.path() == other.path(),
+                    source.origin() == other.origin(), v.headers == r.headers, v.scene == r.scene,
+                    v.codec == r.codec, v.actual_qn == r.actual_qn, v.credential_generation == r.credential_generation,
+                );
+            }
+            prepare_shared(&plan.route, &rec, ctx, |_, _| {}).await
+        } else {
+            prepare(ShareRole::Recorder).await
+        }
+        .unwrap_or_else(|e| panic!("recorder failed {}", e.code()));
+        assert!(viewer.is_shared() && recorder.is_shared(), "not shared");
+        assert!(viewer.share_upstream_id().is_some());
+        assert_eq!(viewer.share_upstream_id(), recorder.share_upstream_id());
+        assert!(
+            viewer.url != recorder.url
+                && [&viewer, &recorder]
+                    .iter()
+                    .all(|i| i.url.starts_with("http://127.0.0.1:") && i.headers.is_empty())
+        );
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(18))
+            .build()
+            .unwrap();
+        let open = |url: String| {
+            let request = client.get(url);
+            async move {
+                let response = request
+                    .send()
+                    .await
+                    .unwrap_or_else(|_| panic!("open failed"));
+                assert_eq!(response.status().as_u16(), 200);
+                response
+            }
+        };
+        let (view, record) = tokio::join!(open(viewer.url.clone()), open(recorder.url.clone()));
+        decode_live_frame(view).await;
+        drop(viewer);
+        decode_live_frame(record).await;
+        assert!(recorder.failure().is_none() && !recorder.is_shared());
+        println!("pair shared=true decoded=2 survivor=true");
+    }
+
+    /// 用公开在播房间验证手动重连。只解码一个视频帧，不保存媒体文件，
+    /// 上游地址、本机转发令牌和请求头均不写入测试输出或 FFmpeg 参数。
+    #[tokio::test]
+    #[ignore = "需要在播的斗鱼房间、联网及 FFmpeg"]
+    async fn douyu_public_view_retry_decodes_a_new_first_frame() {
+        let broker = StreamBroker::new();
+        let key = std::env::var("OMNIREC_DOUYU_ROOM").unwrap_or_else(|_| "9999".into());
+        let room = crate::platform::adapter_for("douyu")
+            .unwrap()
+            .resolve(&format!("douyu:{key}"))
+            .expect("无法解析斗鱼房间");
+        assert!(!crate::credential::has("douyu"));
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::limited(5))
+            .timeout(Duration::from_secs(12))
+            .build()
+            .unwrap();
+        let mut previous = None;
+        for round in 0..3 {
+            if round > 0 {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                broker.prepare_view_retry(&room);
+            }
+            let routed = broker
+                .media_plan(&room, 0, false)
+                .await
+                .unwrap_or_else(|err| panic!("第 {round} 轮取流失败: {}", err.code()));
+            if let Some(ref old) = previous {
+                assert!(
+                    !Arc::ptr_eq(&routed.plan, old),
+                    "重连不得复用上一份播放计划"
+                );
+            }
+            previous = Some(routed.plan.clone());
+            let (candidate, group) = selection::pick(
+                "douyu",
+                &routed.qualities,
+                &routed.groups,
+                0,
+                None,
+                0,
+                &ViewCodecSupport::default(),
+            )
+            .expect("未选出观看线路");
+            assert_eq!(candidate.format, StreamFormat::Flv);
+            let context = broker.share_context(
+                "douyu-test",
+                &room,
+                None,
+                &group,
+                &candidate,
+                &routed,
+                crate::proxy::media::share::ShareRole::Viewer,
+                false,
+            );
+            let input = match crate::proxy::media::prepare_shared(
+                &routed.route,
+                &candidate,
+                context,
+                |_, _| {},
+            )
+            .await
+            {
+                // 与观看端 FFmpeg 模式相同，直连线路不支持共享时沿用普通媒体输入。
+                Err(AppError::Platform {
+                    code: "media_incompatible",
+                    ..
+                }) if routed.route.endpoint.is_none() => {
+                    crate::proxy::media::prepare(&routed.route, &candidate).await
+                }
+                other => other,
+            }
+            .unwrap_or_else(|err| panic!("第 {round} 轮准备失败: {}", err.code()));
+            let mut request = client.get(&input.url);
+            for (name, value) in &input.headers {
+                request = request.header(name, value);
+            }
+            let response = request
+                .send()
+                .await
+                .unwrap_or_else(|_| panic!("播放请求失败"));
+            assert!(
+                response.status().is_success(),
+                "第 {round} 轮媒体 HTTP {}",
+                response.status().as_u16()
+            );
+            decode_live_frame(response).await;
+            println!("round={round} new_plan=true decoded=true");
+        }
     }
 
     #[test]
@@ -6348,6 +6689,8 @@ mod tests {
             "proxy_unavailable",
             "proxy_stale",
             "proxy_unknown",
+            "media_network",
+            "media_transfer_timeout",
             "media_tls",
             "media_busy",
         ] {

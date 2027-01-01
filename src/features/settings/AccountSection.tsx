@@ -48,7 +48,9 @@ import { useProxyRuntime } from "../../lib/proxy";
 export type AccountFocusTarget = { platform: string; nonce: number };
 
 function needsAttention(cred: CredentialInfo | undefined) {
-  return cred?.status === "expired" || (cred?.platform === "soop" && cred.refreshStatus.outcome === "failed");
+  return cred?.status === "expired" ||
+    cred?.refreshStatus.outcome === "suspended" ||
+    (cred?.platform === "soop" && cred.refreshStatus.outcome === "failed");
 }
 
 type FilterKey = "all" | "connected" | "expired" | "disconnected";
@@ -1080,6 +1082,7 @@ export default function AccountSection({
               const expired = item.status === "expired";
               const isChecking = Boolean(checkingPlatforms[spec.id]);
               const isLoggingOut = loggingOut.has(spec.id);
+              const suspended = item.refreshStatus.outcome === "suspended";
               const checkingSoop = spec.id === "soop" && item.refreshStatus.outcome === "checking";
               const statusWarn = isRefreshWarning(item.refreshStatus);
               const hasRefreshWarn = statusWarn && Boolean(item.refreshStatus.message);
@@ -1100,7 +1103,7 @@ export default function AccountSection({
                     : t("account.refreshNever")
                   : null;
 
-              const metaWarn = expired || statusWarn;
+              const metaWarn = expired || suspended || statusWarn;
               const showLastRotated =
                 item.refreshable &&
                 !expired &&
@@ -1129,8 +1132,8 @@ export default function AccountSection({
                         {item.accountName || t("account.connected")}
                       </span>
                     </div>
-                    <StatusBadge tone={expired ? "warn" : "ok"} size="sm">
-                      {checkingSoop ? t("soop.checking") : expired ? t("account.expired") : t("account.connected")}
+                    <StatusBadge tone={expired || suspended ? "warn" : "ok"} size="sm">
+                      {suspended ? t("account.suspended") : checkingSoop ? t("soop.checking") : expired ? t("account.expired") : t("account.connected")}
                     </StatusBadge>
                   </div>
 
@@ -1140,9 +1143,9 @@ export default function AccountSection({
                         "truncate text-caption leading-4",
                         metaWarn ? "text-warn" : "text-faint",
                       )}
-                      title={checkSummary ? `${checkSummary}\n${autoRefreshDesc}` : autoRefreshDesc}
+                      title={suspended ? t("account.suspendedHint") : checkSummary ? `${checkSummary}\n${autoRefreshDesc}` : autoRefreshDesc}
                     >
-                      {checkingSoop ? t("soop.checking") : checkSummary ?? autoRefreshDesc}
+                      {suspended ? t("account.suspendedHint") : checkingSoop ? t("soop.checking") : checkSummary ?? autoRefreshDesc}
                     </p>
 
                     {hasRefreshWarn ? (() => {

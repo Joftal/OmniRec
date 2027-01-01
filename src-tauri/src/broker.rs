@@ -548,6 +548,7 @@ impl Inner {
 
 #[derive(Default)]
 pub struct StreamBroker {
+    pub(crate) huya_review: crate::platform::huya_follow::ReviewGate,
     inner: Mutex<Inner>,
     /// 每个 broker 实例自增的房态证据编号；不使用进程级可变全局表。
     next_observation: std::sync::atomic::AtomicU64,
@@ -617,6 +618,18 @@ impl StreamBroker {
     /// 是否遇到更长冷却。
     pub(crate) fn request_backoff(&self, room: &RoomRef, route: &Route) -> Option<PlatformError> {
         self.check_backoff(&room_gate(room), route, false)
+    }
+
+    /// 批量房态可以先于单房网络退避恢复。只读出房态请求的原始截止时刻，
+    /// 不清理失败记录，也不把取流失败或源站限流转成自动重试。
+    pub(crate) fn room_network_deadline(&self, room: &RoomRef) -> Option<Instant> {
+        let inner = self.inner.lock().expect("broker 状态被污染");
+        let failure = inner.failures.get(&room_gate(room))?;
+        (failure.kind == FailureKind::Network
+            && failure.route.as_ref()?.purpose == Purpose::Room
+            && failure.until > Instant::now()
+            && failure.credential_generation == Some(crate::credential::generation(&room.platform)))
+        .then_some(failure.until)
     }
 
     /// 首次提前重试前的本地资格检查：不触网，只核对当前凭据/出口/目标限制，
@@ -862,6 +875,8 @@ impl StreamBroker {
         let soop_operation =
             (room.platform == "soop").then(|| crate::account::current_login_operation("soop"));
         let mut soop_replay = false;
+        let mut replay_source: Option<crate::account::recovery::Session> = None;
+        let mut replay_permit = None;
         for _ in 0..MAX_RESOLVE_ATTEMPTS {
             if let Some(op) = soop_operation {
                 crate::soop_auth::wait_for_session(Some(&room.room_key)).await;
@@ -942,6 +957,10 @@ impl StreamBroker {
                 drop(guard);
                 continue;
             }
+            if let Some(source) = replay_source {
+                source.check_replay(&room.platform)?;
+            }
+            let session = crate::account::recovery::Session::capture(&room.platform);
             let adapter = adapter_for(&room.platform)?;
             let started = Instant::now();
             let (result, next_route) = crate::platform::http::pinned(route.clone(), async {
@@ -982,6 +1001,29 @@ impl StreamBroker {
                 return Err(PlatformError::Network("取流场次已变更".into()));
             }
 
+            // Keep the permit across any route re-selection until this resolution finishes.
+            if replay_permit.is_none()
+                && session.logged_in
+                && result
+                    .as_ref()
+                    .is_err_and(|e| crate::account::recovery::signal(&room.platform, e, false))
+            {
+                // Never hold a room gate or a pinned media route across account work.
+                drop(guard);
+                replay_permit = crate::account::recovery::recover(&room.platform, session).await;
+                if replay_permit.is_some() {
+                    replay_source = Some(session);
+                    continue;
+                }
+                let err = result.unwrap_err();
+                if session == crate::account::recovery::Session::capture(&room.platform) {
+                    let mut inner = self.inner.lock().expect("broker 状态被污染");
+                    if inner.epoch_for(&room.platform) == epoch {
+                        self.note_failure_on(&mut inner, &gate_key, &err, Some(&route));
+                    }
+                }
+                return Err(err);
+            }
             match result {
                 Ok(plan) => {
                     tracing::debug!(
@@ -1233,6 +1275,8 @@ impl StreamBroker {
         let gate_key = room_gate(room);
         let mut forced_route: Option<Route> = None;
         let mut line_switches = 0usize;
+        let mut replay_source: Option<crate::account::recovery::Session> = None;
+        let mut replay_permit = None;
 
         for _ in 0..MAX_RESOLVE_ATTEMPTS {
             let manager = crate::proxy::manager();
@@ -1311,12 +1355,22 @@ impl StreamBroker {
                 drop(guard);
                 continue;
             }
+            if let Some(source) = replay_source {
+                source.check_replay(&room.platform)?;
+            }
+            let session = crate::account::recovery::Session::capture(&room.platform);
             let adapter = adapter_for(&room.platform)?;
             let started = Instant::now();
             let (result, next_route) = crate::platform::http::pinned(route.clone(), async {
                 adapter.room_info(room).await
             })
             .await;
+            // 只采集上游明确限流。check_backoff 返回的本房本地冷却不能暂停其他房间。
+            if room.platform == "huya" {
+                if let Err(error) = &result {
+                    self.huya_review.observe(error);
+                }
+            }
             let elapsed_ms = started.elapsed().as_millis() as u64;
             let epoched = self
                 .inner
@@ -1326,6 +1380,29 @@ impl StreamBroker {
                 == epoch;
             let cred_current = cred_gen == crate::credential::generation(&room.platform);
 
+            // Keep the permit across any route re-selection until this resolution finishes.
+            if replay_permit.is_none()
+                && session.logged_in
+                && result
+                    .as_ref()
+                    .is_err_and(|e| crate::account::recovery::signal(&room.platform, e, false))
+            {
+                // Never hold a room gate or a pinned media route across account work.
+                drop(guard);
+                replay_permit = crate::account::recovery::recover(&room.platform, session).await;
+                if replay_permit.is_some() {
+                    replay_source = Some(session);
+                    continue;
+                }
+                let err = result.unwrap_err();
+                if session == crate::account::recovery::Session::capture(&room.platform) {
+                    let mut inner = self.inner.lock().expect("broker 状态被污染");
+                    if inner.epoch_for(&room.platform) == epoch {
+                        self.note_failure_on(&mut inner, &gate_key, &err, Some(&route));
+                    }
+                }
+                return Err(err);
+            }
             match result {
                 Ok(info) => {
                     tracing::debug!(
@@ -1446,6 +1523,19 @@ impl StreamBroker {
         Err(PlatformError::Network(
             "路由持续变化，房间信息未完成".into(),
         ))
+    }
+
+    /// 斗鱼观看地址再次使用时可能立即断开。手动重连只丢本房的观看计划，
+    /// 保留录制计划、房态、画质证据和所有失败退避。
+    pub(crate) fn prepare_view_retry(&self, room: &RoomRef) {
+        if room.platform == "douyu" {
+            let mut inner = self.inner.lock().expect("broker 状态被污染");
+            inner.groups.retain(|key, _| {
+                key.base.recording
+                    || key.base.platform != room.platform
+                    || key.base.room_key != room.room_key
+            });
+        }
     }
 
     /// 只看播侧重连时用：只丢播放地址与房间信息，保留失败计数。
@@ -1735,7 +1825,7 @@ impl StreamBroker {
             .retry_after()
             .map(Duration::from_secs)
             .map(|ra| {
-                if matches!(err, PlatformError::SoopRateLimited { .. }) {
+                if matches!(err, PlatformError::UpstreamRateLimited { .. }) {
                     ra
                 } else {
                     ra.clamp(base, Duration::from_secs(600))
@@ -2621,6 +2711,50 @@ mod tests {
     }
 
     #[test]
+    fn douyin_probe_deadline_exposes_only_active_room_network_failures() {
+        let broker = StreamBroker::new();
+        let reference = room("douyin", "probe-before-live");
+        let key = room_gate(&reference);
+        let probe = Route::new("douyin", Purpose::Room, None, true, 1, None);
+        let stream = Route::new("douyin", Purpose::Stream, None, true, 1, None);
+        let network = PlatformError::Network("timeout".into());
+        let fail = |route: &Route, error: &PlatformError| {
+            let mut inner = broker.inner.lock().unwrap();
+            inner.failures.clear();
+            broker.note_failure_on(&mut inner, &key, error, Some(route));
+            inner.failures[&key].until
+        };
+        assert!(broker.room_network_deadline(&reference).is_none());
+        let deadline = fail(&probe, &network);
+        assert_eq!(broker.room_network_deadline(&reference), Some(deadline));
+        assert!(broker.check_backoff(&key, &stream, false).is_some());
+        assert!(broker
+            .room_network_deadline(&room("douyin", "other"))
+            .is_none());
+        broker
+            .inner
+            .lock()
+            .unwrap()
+            .failures
+            .get_mut(&key)
+            .unwrap()
+            .until = Instant::now();
+        assert!(broker.room_network_deadline(&reference).is_none());
+        assert!(broker.check_backoff(&key, &stream, false).is_none());
+        fail(&stream, &network);
+        assert!(broker.room_network_deadline(&reference).is_none());
+        fail(
+            &probe,
+            &PlatformError::UpstreamRateLimited {
+                platform: "抖音",
+                retry_after: 90,
+            },
+        );
+        assert!(broker.room_network_deadline(&reference).is_none());
+        assert!(broker.check_backoff(&key, &stream, true).is_some());
+    }
+
+    #[test]
     fn invalidate_clears_network_cooldown_but_keeps_platform_rate_limit() {
         let broker = StreamBroker::new();
         let network_room = room("douyu", "9999");
@@ -2677,6 +2811,57 @@ mod tests {
         let inner = broker.inner.lock().expect("broker 状态被污染");
         assert!(!inner.infos.contains_key(&room_gate(&room)));
         assert!(!inner.failures.is_empty());
+    }
+
+    #[test]
+    fn manual_douyu_retry_only_evicts_that_view_plan_and_keeps_cooldown() {
+        let broker = StreamBroker::new();
+        let target = room("douyu", "9999");
+        let other = room("douyu", "8888");
+        let huya = room("huya", "9999");
+        {
+            let mut inner = broker.inner.lock().unwrap();
+            for (room, recording) in [
+                (&target, false),
+                (&target, true),
+                (&other, false),
+                (&huya, false),
+            ] {
+                let route = Route::new(&room.platform, Purpose::Stream, None, true, 1, None);
+                let mut key = PlanKey::for_scene(room, 10_000, &route, 0);
+                key.base.recording = recording;
+                inner.groups.insert(
+                    key,
+                    Cached {
+                        at: Instant::now(),
+                        value: Arc::new(RoutedPlan::for_test(
+                            StreamPlan {
+                                groups: vec![],
+                                qualities: vec![],
+                            },
+                            route,
+                        )),
+                        route: None,
+                        credential_generation: None,
+                    },
+                );
+            }
+            broker.note_failure(
+                &mut inner,
+                &room_gate(&target),
+                &PlatformError::Throttled { retry_after: 45 },
+            );
+        }
+        broker.prepare_view_retry(&huya);
+        assert_eq!(broker.inner.lock().unwrap().groups.len(), 4);
+        broker.prepare_view_retry(&target);
+        let inner = broker.inner.lock().unwrap();
+        assert_eq!(inner.groups.len(), 3);
+        assert!(!inner
+            .groups
+            .keys()
+            .any(|k| k.base.platform == "douyu" && k.base.room_key == "9999" && !k.base.recording));
+        assert!(inner.failures.contains_key(&room_gate(&target)));
     }
 
     #[test]
@@ -2829,7 +3014,10 @@ mod tests {
             broker.note_failure(
                 &mut broker.inner.lock().unwrap(),
                 &key,
-                &PlatformError::SoopRateLimited { retry_after },
+                &PlatformError::UpstreamRateLimited {
+                    platform: "SOOP",
+                    retry_after,
+                },
             );
             let err = broker.backoff_error(&key).unwrap();
             assert!(matches!(err, PlatformError::Throttled { .. }));

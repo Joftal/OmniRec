@@ -1,4 +1,4 @@
-//! 图片专用。198.18.0.0/15 仍是非公网地址，只有系统确实将目标交给本机
+//! 供已校验域名的 HTTPS 图片与平台媒体使用。只有系统确实将目标交给本机
 //! Fake-IP 隧道时才绑定该出口。不要把此规则放入通用公网地址判断。
 
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
@@ -8,7 +8,7 @@ fn in_pool(ip: Ipv4Addr) -> bool {
 }
 
 /// 一个域名对应一个 IPv4 映射。混入其他地址时不猜测哪条结果可信。
-pub(super) fn destination(addrs: &[SocketAddr]) -> Option<Ipv4Addr> {
+pub(crate) fn destination(addrs: &[SocketAddr]) -> Option<Ipv4Addr> {
     let first = *addrs.first()?;
     let SocketAddr::V4(addr) = first else {
         return None;
@@ -17,21 +17,22 @@ pub(super) fn destination(addrs: &[SocketAddr]) -> Option<Ipv4Addr> {
         .then_some(*addr.ip())
 }
 
-pub(super) struct Tunnel {
+#[derive(PartialEq, Eq)]
+pub(crate) struct Tunnel {
     source: Ipv4Addr,
     #[cfg(target_os = "macos")]
     interface: String,
 }
 
 impl Tunnel {
-    pub(super) fn bind(self, client: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    pub(crate) fn bind(&self, client: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
         #[cfg(target_os = "macos")]
         let client = client.interface(&self.interface);
         client.local_address(std::net::IpAddr::V4(self.source))
     }
 }
 
-pub(super) fn tunnel(destination: Ipv4Addr) -> Option<Tunnel> {
+pub(crate) fn tunnel(destination: Ipv4Addr) -> Option<Tunnel> {
     // UDP connect 只查询内核会选用的本地地址，不发送数据或探测包。
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
     socket.connect((destination, 443)).ok()?;

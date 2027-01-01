@@ -43,13 +43,19 @@ enum CheckClass {
 impl CheckClass {
     fn from_outcome(outcome: Outcome) -> Option<Self> {
         match outcome {
-            Outcome::Paused(..) | Outcome::Superseded => None,
-            Outcome::Ok => Some(Self::Ok),
+            Outcome::Paused(..)
+            | Outcome::Superseded
+            | Outcome::ProbeDeferred
+            | Outcome::SoopReview(_)
+            | Outcome::DouyinReview(_) => None,
+            Outcome::Ok | Outcome::DouyinHit => Some(Self::Ok),
             Outcome::Discarded => Some(Self::Unknown),
             Outcome::Throttled | Outcome::ThrottledUntil(_) => Some(Self::Throttled),
-            Outcome::Failed => Some(Self::Failed),
+            Outcome::Failed | Outcome::DouyinNetwork => Some(Self::Failed),
             Outcome::Retry(_) | Outcome::RetryAt(_) => Some(Self::Retry),
-            Outcome::Unknown => Some(Self::Unknown),
+            Outcome::Unknown | Outcome::BatchUnavailable(_) | Outcome::BatchFallback(_) => {
+                Some(Self::Unknown)
+            }
         }
     }
 }

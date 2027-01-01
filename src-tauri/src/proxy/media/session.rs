@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use reqwest::header::{HeaderName, HeaderValue};
 use tokio::sync::{watch, Semaphore};
@@ -53,6 +53,14 @@ impl UpstreamFailure {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) enum TransferStage {
+    Resolve,
+    Connect,
+    Headers,
+    Body,
+}
+
 /// 结构化阻断码的统一文案（不含地址、令牌或响应原文）。
 pub(crate) fn failure_message(code: &str) -> &'static str {
     match code {
@@ -62,6 +70,8 @@ pub(crate) fn failure_message(code: &str) -> &'static str {
         "proxy_retry" => "媒体传输暂时失败，需要重新取流",
         "proxy_stale" => "取流线路已失效，需要重新取流",
         "media_incompatible" => "媒体线路不兼容或目标不在允许范围",
+        "media_network" => "媒体传输中断，请检查网络后重试",
+        "media_transfer_timeout" => "媒体传输超时，请稍后重试",
         "media_tls" => "媒体目标 TLS 证书校验失败",
         "media_upstream" => "媒体源返回错误",
         "media_busy" => "本机媒体中转繁忙",
@@ -297,6 +307,8 @@ pub(crate) struct Core {
     pub(crate) tunnel_grants: Mutex<HashMap<String, usize>>,
     pub(crate) prefetched: Mutex<Option<Prefetched>>,
     pub(crate) sem: Arc<Semaphore>,
+    pub(crate) recording: std::sync::atomic::AtomicBool,
+    pub(super) startup_queue: Mutex<StartupQueue>,
     pub(crate) shutdown_tx: watch::Sender<bool>,
     pub(crate) tasks: Mutex<Vec<JoinHandle<()>>>,
     pub(crate) active: Mutex<Option<Box<dyn Send>>>,
@@ -375,7 +387,32 @@ impl Core {
         *self.shutdown_tx.borrow()
     }
 
+    // 短时满载只影响本次请求，不能覆盖真实的出口故障，也不能污染后续成功的请求。
+    fn note_busy(&self) {
+        if let Ok(mut failure) = self.failure.lock() {
+            failure.get_or_insert("media_busy");
+        }
+    }
+
+    pub(super) fn clear_busy(&self) {
+        if let Ok(mut failure) = self.failure.lock() {
+            if *failure == Some("media_busy") {
+                *failure = None;
+            }
+        }
+    }
+
     pub(crate) fn set_failure(&self, code: &'static str) {
+        if code == "media_busy" {
+            return self.note_busy();
+        }
+        if matches!(
+            code,
+            "media_network" | "media_transfer_timeout" | "media_upstream"
+        ) && RETRYABLE_FETCH.try_with(|_| ()).is_ok()
+        {
+            return;
+        }
         if let Ok(mut guard) = self.failure.lock() {
             *guard = Some(code);
         }
@@ -512,10 +549,44 @@ impl Core {
     /// 把目标故障交给路由管理器归因，并把结果映射为本会话的阻断码。
     /// 返回 Ok 表示管理器允许尝试另一条线路，但本会话不会在流内换线，只报告需要重新取流。
     pub(crate) fn report_fault(&self, target: &Target, fault: Fault) -> &'static str {
-        let code = match self.backend.failed(&self.media_route, target, fault) {
+        self.record_fault(target, fault, None)
+    }
+
+    pub(super) fn report_transfer(
+        &self,
+        target: &Target,
+        stage: TransferStage,
+        timeout: bool,
+    ) -> &'static str {
+        self.record_fault(target, Fault::TemporaryTarget, Some((stage, timeout)))
+    }
+
+    fn record_fault(
+        &self,
+        target: &Target,
+        fault: Fault,
+        transfer: Option<(TransferStage, bool)>,
+    ) -> &'static str {
+        let mut code = match self.backend.failed(&self.media_route, target, fault) {
             Ok(()) => "proxy_retry",
             Err(verdict) => verdict.code,
         };
+        // 仅普通直连没有代理健康状态。临时直连和显式代理保留管理器的判定。
+        if let Some((stage, timeout)) = transfer {
+            if self.media_route.direct
+                && self.media_route.endpoint.is_none()
+                && code == "proxy_unknown"
+            {
+                code = if timeout {
+                    "media_transfer_timeout"
+                } else {
+                    "media_network"
+                };
+                tracing::warn!(platform = %self.media_route.platform, ?stage, code, "直连媒体传输失败");
+                #[cfg(test)]
+                println!("media stage={stage:?} code={code}");
+            }
+        }
         self.set_failure(code);
         code
     }
@@ -617,21 +688,119 @@ pub(crate) fn find_head_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
 }
 
-/// 同时占用实例额度与会话额度，任一不足立即返回本地负载错误。
-pub(crate) fn try_acquire_permits(
-    session: &Arc<Semaphore>,
-) -> Option<(
-    tokio::sync::OwnedSemaphorePermit,
-    tokio::sync::OwnedSemaphorePermit,
-)> {
-    let global_permit = instance_semaphore().try_acquire_owned().ok()?;
-    match session.clone().try_acquire_owned().ok() {
-        Some(local) => Some((global_permit, local)),
-        None => {
-            drop(global_permit);
-            None
+// 仅在 SOOP 尚未交付字节的拉取中延迟提交可恢复的错误。同一会话的其他
+// 并发请求仍独立报告故障，不用一次重试成功去清空另一个请求的终态。
+tokio::task_local! { pub(super) static RETRYABLE_FETCH: (); }
+
+const QUEUE_TIMEOUT: Duration = Duration::from_secs(8);
+
+// 只补偿开录时真实等待的墙钟时间。并发拉多片时重叠部分只算一次。
+#[derive(Default)]
+pub(super) struct StartupQueue {
+    waiting: usize,
+    since: Option<Instant>,
+    waited: Duration,
+}
+
+impl StartupQueue {
+    pub(super) fn elapsed(&self) -> Duration {
+        (self.waited + self.since.map_or(Duration::ZERO, |t| t.elapsed())).min(QUEUE_TIMEOUT)
+    }
+}
+
+pub(super) struct WaitGuard<'a>(&'a Mutex<StartupQueue>);
+impl Drop for WaitGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut q) = self.0.lock() {
+            q.waiting -= 1;
+            if q.waiting == 0 {
+                q.waited = q.elapsed();
+                q.since = None;
+            }
         }
     }
+}
+
+impl Core {
+    pub(super) fn is_recording(&self) -> bool {
+        self.recording.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(super) fn track_wait(&self) -> Option<WaitGuard<'_>> {
+        if !self.is_recording() {
+            return None;
+        }
+        let mut q = self.startup_queue.lock().ok()?;
+        if q.waited >= QUEUE_TIMEOUT {
+            return None;
+        }
+        q.waiting += 1;
+        q.since.get_or_insert_with(Instant::now);
+        Some(WaitGuard(&self.startup_queue))
+    }
+}
+
+// 先排本会话，再排观看额度，最后进入全局 FIFO。观看不能占满最后 16 个名额。
+// 直接传输和超大分片的许可随响应流释放；关闭会话会取消尚在排队的请求。
+const VIEWER_CONCURRENCY: usize = INSTANCE_CONCURRENCY - 16;
+pub(super) type Permits = (
+    tokio::sync::OwnedSemaphorePermit,
+    Option<tokio::sync::OwnedSemaphorePermit>,
+    tokio::sync::OwnedSemaphorePermit,
+);
+
+#[cfg(test)]
+pub(super) async fn acquire_permits(core: &Core) -> Option<Permits> {
+    acquire_network(core, None).await
+}
+
+pub(super) async fn acquire_network(
+    core: &Core,
+    recorder_joined: Option<&tokio::sync::Notify>,
+) -> Option<Permits> {
+    static VIEWERS: std::sync::OnceLock<Arc<Semaphore>> = std::sync::OnceLock::new();
+    let acquire = async {
+        let local = core.sem.clone().acquire_owned().await.ok()?;
+        let viewer = if core.is_recording() {
+            None
+        } else {
+            let sem = VIEWERS.get_or_init(|| Arc::new(Semaphore::new(VIEWER_CONCURRENCY)));
+            let slot = sem.clone().acquire_owned();
+            if let Some(joined) = recorder_joined {
+                // 观看先排队时，后来合流的录制也能使用预留额度。
+                tokio::select! {
+                    _ = joined.notified() => None,
+                    permit = slot => Some(permit.ok()?),
+                }
+            } else {
+                Some(slot.await.ok()?)
+            }
+        };
+        let global = instance_semaphore().acquire_owned().await.ok()?;
+        Some((local, viewer, global))
+    };
+    if core.is_shutdown() {
+        return None;
+    }
+    tokio::pin!(acquire);
+    if let std::task::Poll::Ready(result) = futures_util::poll!(&mut acquire) {
+        return result;
+    }
+    let _wait = core.track_wait();
+    tokio::select! {
+        biased;
+        _ = wait_shutdown(core.subscribe_shutdown()) => None,
+        result = tokio::time::timeout(QUEUE_TIMEOUT, acquire) => result.ok().flatten(),
+    }
+}
+
+#[cfg(test)]
+pub(super) fn try_acquire_permits(session: &Arc<Semaphore>) -> Option<Permits> {
+    Some((
+        session.clone().try_acquire_owned().ok()?,
+        None,
+        instance_semaphore().try_acquire_owned().ok()?,
+    ))
 }
 
 /// 服务端任务通过弱引用访问会话；只有 MediaInput 持有 Session 的强引用。
@@ -650,7 +819,7 @@ pub(crate) async fn wait_shutdown(mut rx: watch::Receiver<bool>) {
 }
 
 #[cfg(test)]
-mod resource_tests {
+pub(super) mod resource_tests {
     use super::*;
 
     fn url(raw: &str) -> Url {
@@ -833,7 +1002,7 @@ mod resource_tests {
         }
     }
 
-    fn test_core(platform: &str, candidate_url: &str) -> Core {
+    pub(in crate::proxy::media) fn test_core(platform: &str, candidate_url: &str) -> Core {
         let candidate = url(candidate_url);
         let (shutdown_tx, _) = watch::channel(false);
         Core {
@@ -858,7 +1027,10 @@ mod resource_tests {
             backend: Arc::new(AllowBackend),
             egress_kind: "direct",
             egress: Egress::Direct {
-                client: reqwest::Client::builder().no_proxy().build().unwrap(),
+                client: Arc::new(super::super::egress::DirectClients::new(
+                    Default::default(),
+                    true,
+                )),
             },
             diagnostic: None,
             resources: Mutex::new(Resources::default()),
@@ -868,6 +1040,8 @@ mod resource_tests {
             adapter_port: None,
             tunnel_grants: Mutex::new(HashMap::new()),
             prefetched: Mutex::new(None),
+            recording: Default::default(),
+            startup_queue: Default::default(),
             sem: Arc::new(Semaphore::new(1)),
             shutdown_tx,
             tasks: Mutex::new(Vec::new()),

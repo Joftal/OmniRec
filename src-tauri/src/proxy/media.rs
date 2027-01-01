@@ -241,6 +241,28 @@ pub struct MediaInput {
 }
 
 impl MediaInput {
+    /// 仅录制命令在启动前标记本租约。观看也可能通过 FFmpeg，不能用 CORS 推断。
+    pub(crate) fn for_recording(&self) {
+        if let InputInner::Controlled(session) = &self.inner {
+            session
+                .core
+                .recording
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    pub(crate) fn recording_queue_delay(&self) -> std::time::Duration {
+        match &self.inner {
+            InputInner::Controlled(s) => s
+                .core
+                .startup_queue
+                .lock()
+                .map(|q| q.elapsed())
+                .unwrap_or_default(),
+            InputInner::OrdinaryDirect { .. } => std::time::Duration::ZERO,
+        }
+    }
+
     /// 与 Cookie 轮换无关，只有受限 SOOP 输入绑定账号代次。
     pub(crate) fn soop_identity(&self) -> Option<u64> {
         match &self.inner {
@@ -664,6 +686,8 @@ pub(crate) async fn prepare_shared_with(
                         adapter_port: None,
                         tunnel_grants: Mutex::new(std::collections::HashMap::new()),
                         prefetched: Mutex::new(None),
+                        recording: Default::default(),
+                        startup_queue: Default::default(),
                         sem: Arc::new(Semaphore::new(SESSION_CONCURRENCY)),
                         shutdown_tx: up_shutdown_tx,
                         tasks: Mutex::new(Vec::new()),
@@ -768,6 +792,8 @@ pub(crate) async fn prepare_shared_with(
                             adapter_port: None,
                             tunnel_grants: Mutex::new(std::collections::HashMap::new()),
                             prefetched: Mutex::new(None),
+                            recording: Default::default(),
+                            startup_queue: Default::default(),
                             sem: Arc::new(Semaphore::new(SESSION_CONCURRENCY)),
                             shutdown_tx,
                             tasks: Mutex::new(Vec::new()),
@@ -931,6 +957,8 @@ async fn spawn_shared_flv_consumer(
         adapter_port: None,
         tunnel_grants: Mutex::new(std::collections::HashMap::new()),
         prefetched: Mutex::new(None),
+        recording: Default::default(),
+        startup_queue: Default::default(),
         sem: Arc::new(Semaphore::new(SESSION_CONCURRENCY)),
         shutdown_tx,
         tasks: Mutex::new(Vec::new()),
@@ -1138,6 +1166,8 @@ async fn prepare_with_diagnostic_and_hls(
         adapter_port,
         tunnel_grants: Mutex::new(std::collections::HashMap::new()),
         prefetched: Mutex::new(None),
+        recording: Default::default(),
+        startup_queue: Default::default(),
         sem: Arc::new(Semaphore::new(SESSION_CONCURRENCY)),
         shutdown_tx,
         tasks: Mutex::new(Vec::new()),

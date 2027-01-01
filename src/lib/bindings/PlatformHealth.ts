@@ -6,7 +6,7 @@ import type { PlatformRoomState } from "./PlatformRoomState";
  */
 export type PlatformHealth = { platform: string,
 /**
- * ok | expired | none | unknown
+ * ok | suspended | expired | none | unknown
  */
 auth: string, rooms: number, live: number, recording: number, paused: number, batchRooms: number, checking: boolean, backoff: boolean, lastCheckedAt: number | null, nextCheckInSecs: number | null,
 /**

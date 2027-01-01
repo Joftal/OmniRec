@@ -4,6 +4,7 @@
 //! 路由只依据显式传入的平台、用途与目标，不从 URL 猜测业务平台。
 
 pub mod config;
+pub(crate) mod fake_ip;
 mod health;
 pub mod media;
 pub mod notice;

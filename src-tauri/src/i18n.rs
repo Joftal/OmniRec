@@ -196,6 +196,8 @@ pub fn localize_burn_message(_kind: &str, message: &mut Option<String>) {
 /// 固定短句。
 fn exact(msg: &str) -> Option<&'static str> {
     Some(match msg {
+        "媒体传输中断，请检查网络后重试" => "Media transfer interrupted. Check your network and try again.",
+        "媒体传输超时，请稍后重试" => "Media transfer timed out. Try again shortly.",
         "B 站登录已失效，请重新扫码登录" => {
             "Bilibili login has expired. Scan the QR code again."
         }

@@ -99,7 +99,14 @@ test("观看/录制 FFmpeg：统一 MediaInput 参数并显式区分普通直连
     for (const needle of ["media_plan(", "proxy::media::prepare_with_rejection(", "proxy::media::clean_env("]) assert.ok(code.includes(needle), `${name} 缺少统一媒体入口：${needle}`);
     assert.match(src, args, `${name} 需传入 input_args`);
     assert.match(src, /\.arg\s*\(\s*"-i"\s*\)/, `${name} FFmpeg 输入参数缺失`);
-    assert.equal((src.match(/background_async\s*\(\s*ffmpeg::binary\s*\(\s*\)\s*\)/g) ?? []).length, 1, `${name} 只能保留一个统一 FFmpeg 启动点`);
+    assert.equal((code.match(/background_async\(/g) ?? []).length, 1, `${name} 只能保留一个统一 FFmpeg 启动点`);
+    if (name === "recorder.rs") {
+      assert.ok(code.includes("background_async(binary)"));
+      assert.ok(code.includes("letbinary=ffmpeg::recording_binary().await;"));
+      assert.doesNotMatch(code, /ffmpeg::(?:resolve|binary)\(/, "录制启动不得重新同步探测 FFmpeg");
+    } else {
+      assert.ok(code.includes("background_async(ffmpeg::binary())"));
+    }
   }
   assert.doesNotMatch(recorder, /media_input\s*:\s*None\b/, "会话/续录不得缺省 MediaInput");
   assert.ok((recorder.match(/media_input\s*:\s*Some\s*\(/g) ?? []).length >= 3, "会话与续录必须持有 MediaInput 租约");
@@ -132,7 +139,7 @@ test("观看/录制 FFmpeg：统一 MediaInput 参数并显式区分普通直连
     localExceptions.add(path);
   }
   const unified = new Set(["src-tauri/src/view.rs", "src-tauri/src/recorder.rs"]);
-  const ffmpegSpawn = /background_async\s*\([^)]*ffmpeg|Command::new\s*\([^)]*ffmpeg|ffmpeg::binary\s*\(\s*\)/;
+  const ffmpegSpawn = /background_async\s*\([^)]*ffmpeg|Command::new\s*\([^)]*ffmpeg|ffmpeg::(?:recording_)?binary\s*\(\s*\)/;
   const stray = [...rust].filter(([path, src]) => !localExceptions.has(path) && !unified.has(path) && ffmpegSpawn.test(src)).map(([path]) => path);
   assert.deepEqual(stray, [], `发现未走统一媒体路径的 FFmpeg 启动：${stray.join(", ")}`);
 });
