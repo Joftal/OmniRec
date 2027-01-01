@@ -326,6 +326,7 @@ export default function PlatformOverview({
   const footerAuthTitle = tr("footerAuthTitle", {
     ok: summary.authOk,
     expired: summary.authExpired,
+    suspended: summary.authSuspended,
     none: summary.authNone,
     unknown: summary.authUnknown,
   });
@@ -834,7 +835,7 @@ export default function PlatformOverview({
                     <span
                       className={cx(
                         "text-caption",
-                        summary.authExpired > 0 ? "text-warn" : "text-muted",
+                        summary.authExpired > 0 || summary.authSuspended > 0 ? "text-warn" : "text-muted",
                       )}
                       title={footerAuthTitle}
                     >

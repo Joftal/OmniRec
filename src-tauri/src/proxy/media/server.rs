@@ -2,6 +2,9 @@
 //!
 //! 本机地址仅供 FFmpeg 读取已改写/已登记的媒体资源，不接受任意 URL 回源，也不实现 CONNECT 或 TLS 终止。
 
+mod soop_flush;
+mod soop_record;
+
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,9 +30,10 @@ use super::hls::{
 };
 use super::policy::MAX_REDIRECTS;
 use super::session::{
-    try_acquire_permits, wait_shutdown, Core, Prefetched, Resource, UpstreamFailure, WeakCore,
+    acquire_network, wait_shutdown, Core, Permits, Prefetched, Resource, TransferStage,
+    UpstreamFailure, WeakCore,
 };
-use crate::proxy::{Fault, Target};
+use crate::proxy::Target;
 
 /// 本机请求头上限 16 KiB。
 const MAX_LOCAL_HEADER_BYTES: usize = 16 * 1024;
@@ -46,8 +50,16 @@ pub(crate) async fn run_http_server(listener: TcpListener, core: WeakCore) {
         return;
     };
     let rx = initial.subscribe_shutdown();
+    let soop = initial.media_route.platform == "soop";
     drop(initial);
     let app = router(core);
+    if soop {
+        let service = app.into_make_service_with_connect_info::<soop_flush::Flush>();
+        let _ = axum::serve(soop_flush::SoopListener(listener), service)
+            .with_graceful_shutdown(wait_shutdown(rx))
+            .await;
+        return;
+    }
     let _ = axum::serve(listener, app)
         .with_graceful_shutdown(wait_shutdown(rx))
         .await;
@@ -70,7 +82,10 @@ fn plain(status: StatusCode, message: &'static str) -> AxumResponse {
 
 fn failure_response(failure: UpstreamFailure) -> AxumResponse {
     let status = StatusCode::from_u16(failure.http_status).unwrap_or(StatusCode::BAD_GATEWAY);
-    plain(status, failure.message)
+    let mut response = plain(status, failure.message);
+    // 仅进程内读取消费，避免将本机繁忙、代理拒绝等当作可重试的源站 5xx。
+    response.extensions_mut().insert(failure);
+    response
 }
 
 fn local_failure(
@@ -216,6 +231,12 @@ async fn handle_request(State(weak): State<WeakCore>, req: Request) -> AxumRespo
     if !core.policy.identity_current() {
         return local_failure(&core, "soop_login", 403, "SOOP 观看权限需要重新确认");
     }
+    if matches!(
+        response.status(),
+        StatusCode::OK | StatusCode::PARTIAL_CONTENT
+    ) {
+        core.clear_busy();
+    }
     response
 }
 
@@ -328,18 +349,6 @@ async fn handle_authorized_request(core: Arc<Core>, req: Request) -> AxumRespons
         ResourceKind::Playlist => sanitize_hls_query(req.uri().query().unwrap_or("")),
         ResourceKind::Raw => None,
     };
-    let Some(permits) = try_acquire_permits(&core.sem) else {
-        return with_cors(
-            local_failure(
-                &core,
-                "media_busy",
-                super::session::http_status_for("media_busy"),
-                super::session::failure_message("media_busy"),
-            ),
-            core.allow_browser_cors,
-            &request_origin,
-        );
-    };
     if !is_head && range.is_none() {
         let taken = match core.prefetched.lock() {
             Ok(mut guard) => {
@@ -352,6 +361,16 @@ async fn handle_authorized_request(core: Arc<Core>, req: Request) -> AxumRespons
             Err(_) => None,
         };
         if let Some(prefetched) = taken {
+            let permits = match network_permits(&core, None).await {
+                Ok(permits) => permits,
+                Err(err) => {
+                    return with_cors(
+                        failure_response(err),
+                        core.allow_browser_cors,
+                        &request_origin,
+                    )
+                }
+            };
             if let Some(response) = serve_prefetched(&core, prefetched, permits).await {
                 return with_cors(response, core.allow_browser_cors, &request_origin);
             }
@@ -369,10 +388,23 @@ async fn handle_authorized_request(core: Arc<Core>, req: Request) -> AxumRespons
             }
         }
     }
-    let response = serve_upstream(
-        &core, resource, root_raw, is_head, range, hls_query, permits,
-    )
-    .await;
+    let ordered = (root_resource
+        && !is_head
+        && resource.kind == ResourceKind::Playlist
+        && core.media_route.platform == "soop"
+        && core.is_recording()
+        && range.as_deref().is_none_or(|r| r == "bytes=0-")
+        && hls_query.is_none())
+    .then(|| resource.clone());
+    let response = serve_upstream(&core, resource, root_raw, is_head, range, hls_query).await;
+    if let Some(root) = ordered.filter(|_| response.status().is_success()) {
+        if let Some(flush) = req
+            .extensions()
+            .get::<axum::extract::ConnectInfo<soop_flush::Flush>>()
+        {
+            return soop_record::ordered(core, root, response, flush.0.clone()).await;
+        }
+    }
     with_cors(response, core.allow_browser_cors, &request_origin)
 }
 
@@ -562,10 +594,7 @@ struct StreamState {
     first: Option<Vec<u8>>,
     done: bool,
     diag: Option<StreamDiag>,
-    _permits: (
-        tokio::sync::OwnedSemaphorePermit,
-        tokio::sync::OwnedSemaphorePermit,
-    ),
+    _permits: Permits,
 }
 
 impl StreamState {
@@ -629,9 +658,11 @@ fn stream_body(state: StreamState) -> Body {
                     st.finish_diag("eof", None);
                     return None;
                 }
-                Err(_) => {
+                Err(err) => {
                     // 读体中断按目标临时故障归因；不在这里换线，交由进程退出后的重建流程。
-                    let code = st.core.report_fault(&st.target, Fault::TemporaryTarget);
+                    let code =
+                        st.core
+                            .report_transfer(&st.target, TransferStage::Body, err.is_timeout());
                     st.done = true;
                     st.finish_diag("read_error", Some(code));
                     return Some((
@@ -719,10 +750,7 @@ async fn read_raw_prefix(
 async fn serve_prefetched(
     core: &Arc<Core>,
     prefetched: Prefetched,
-    permits: (
-        tokio::sync::OwnedSemaphorePermit,
-        tokio::sync::OwnedSemaphorePermit,
-    ),
+    permits: Permits,
 ) -> Option<AxumResponse> {
     let diag = RequestDiag::new(core, true, false);
     let response = prefetched.response;
@@ -879,6 +907,58 @@ fn serve_cached_segment(
     out
 }
 
+async fn wait_hls(
+    core: &Core,
+    inflight: &super::share::InflightHls,
+) -> Result<Option<super::share::CachedHlsBlob>, UpstreamFailure> {
+    use super::share::HlsFetchError;
+    let result = tokio::select! {
+        _ = wait_shutdown(core.subscribe_shutdown()) => return Err(UpstreamFailure::new("media_network", "媒体会话已关闭", 503)),
+        result = inflight.wait(core) => result,
+    };
+    result.map_err(|err| match err {
+        HlsFetchError::Status(status, delay) => {
+            if let Some(diag) = &core.diagnostic {
+                let mut headers = HeaderMap::new();
+                if let Some(delay) = delay {
+                    headers.insert(reqwest::header::RETRY_AFTER, delay);
+                }
+                diag.note_status(status, &headers);
+            }
+            UpstreamFailure::new("media_upstream", "媒体源返回错误状态", status)
+        }
+        HlsFetchError::Transfer(failure) => {
+            core.set_failure(failure.code);
+            failure
+        }
+    })
+}
+
+async fn network_permits(
+    core: &Core,
+    joined: Option<&tokio::sync::Notify>,
+) -> Result<Permits, UpstreamFailure> {
+    let permits = acquire_network(core, joined).await.ok_or_else(|| {
+        if !core.is_shutdown() {
+            core.set_failure("media_busy");
+        }
+        UpstreamFailure::new(
+            "media_busy",
+            super::session::failure_message("media_busy"),
+            503,
+        )
+    })?;
+    if !core.policy.identity_current() {
+        core.set_failure("soop_login");
+        return Err(UpstreamFailure::new(
+            "soop_login",
+            "SOOP 观看权限需要重新确认",
+            403,
+        ));
+    }
+    Ok(permits)
+}
+
 async fn serve_upstream(
     core: &Arc<Core>,
     resource: Resource,
@@ -886,10 +966,6 @@ async fn serve_upstream(
     is_head: bool,
     range: Option<String>,
     hls_query: Option<String>,
-    permits: (
-        tokio::sync::OwnedSemaphorePermit,
-        tokio::sync::OwnedSemaphorePermit,
-    ),
 ) -> AxumResponse {
     let is_range = range.is_some();
     let diag = RequestDiag::new(core, root_raw && !is_head, is_range);
@@ -910,16 +986,27 @@ async fn serve_upstream(
                 let cache_key = cache_url.as_str().to_string();
                 match group.begin_fetch(ResourceKind::Playlist, &cache_key) {
                     super::share::HlsFetchSlot::Hit(blob) => {
-                        drop(permits);
                         return serve_cached_playlist(core, &blob).await;
                     }
                     super::share::HlsFetchSlot::Wait(inflight) => {
-                        if let Some(blob) = inflight.wait().await {
-                            drop(permits);
-                            return serve_cached_playlist(core, &blob).await;
+                        match wait_hls(core, &inflight).await {
+                            Err(err) => return failure_response(err),
+                            Ok(None) => (),
+                            Ok(Some(blob)) => {
+                                return serve_cached_playlist(core, &blob).await;
+                            }
                         }
                     }
                     super::share::HlsFetchSlot::Fetch(guard) => {
+                        let _permits =
+                            match network_permits(core, Some(guard.recorder_joined())).await {
+                                Ok(permits) => permits,
+                                Err(err) => {
+                                    guard.failed(&err);
+                                    return failure_response(err);
+                                }
+                            };
+                        guard.network_started();
                         let (mut response, final_url, target, _) = match fetch_follow(
                             core,
                             &resource.url,
@@ -932,19 +1019,23 @@ async fn serve_upstream(
                         {
                             Ok(fetched) => fetched,
                             Err(failure) => {
-                                guard.complete(None);
+                                guard.failed(&failure);
                                 return failure_response(failure);
                             }
                         };
                         if !response.status().is_success() {
-                            guard.complete(None);
+                            guard.rejected(&response);
                             return plain(
                                 upstream_status(response.status()),
                                 "media playlist unavailable",
                             );
                         }
                         if is_encoded(&response) {
-                            guard.complete(None);
+                            guard.failed(&UpstreamFailure::new(
+                                "media_incompatible",
+                                "媒体清单编码不受支持",
+                                403,
+                            ));
                             return local_failure(
                                 core,
                                 "media_incompatible",
@@ -962,7 +1053,7 @@ async fn serve_upstream(
                         {
                             Ok(body) => body,
                             Err(failure) => {
-                                guard.complete(None);
+                                guard.failed(&failure);
                                 return failure_response(failure);
                             }
                         };
@@ -973,40 +1064,50 @@ async fn serve_upstream(
                             cached_at: Instant::now(),
                         };
                         if let Err(err) = controlled_manifest(core, &blob.body, &blob.final_url) {
-                            guard.complete(None);
-                            return manifest_failure(core, err);
+                            let failure = manifest_error(core, err);
+                            guard.failed(&failure);
+                            return failure_response(failure);
                         }
                         guard.complete(Some(blob.clone()));
-                        drop(permits);
                         return serve_cached_playlist(core, &blob).await;
                     }
                 }
-            } else if is_range {
+            } else if is_range && range.as_deref() != Some("bytes=0-") {
                 if let Some(blob) = group.get_cached_segment(resource.url.as_str()) {
-                    drop(permits);
                     return serve_cached_segment(core, &blob, range.as_deref());
                 }
             } else {
                 let cache_key = resource.url.as_str().to_string();
                 match group.begin_fetch(ResourceKind::Raw, &cache_key) {
                     super::share::HlsFetchSlot::Hit(blob) => {
-                        drop(permits);
-                        return serve_cached_segment(core, &blob, None);
+                        return serve_cached_segment(core, &blob, range.as_deref());
                     }
                     super::share::HlsFetchSlot::Wait(inflight) => {
-                        if let Some(blob) = inflight.wait().await {
-                            drop(permits);
-                            return serve_cached_segment(core, &blob, None);
+                        match wait_hls(core, &inflight).await {
+                            Err(err) => return failure_response(err),
+                            Ok(None) => (),
+                            Ok(Some(blob)) => {
+                                return serve_cached_segment(core, &blob, range.as_deref());
+                            }
                         }
                     }
                     super::share::HlsFetchSlot::Fetch(guard) => {
+                        let permits =
+                            match network_permits(core, Some(guard.recorder_joined())).await {
+                                Ok(permits) => permits,
+                                Err(err) => {
+                                    guard.failed(&err);
+                                    return failure_response(err);
+                                }
+                            };
+                        guard.network_started();
                         let (mut response, final_url, target, _) =
                             match fetch_follow(core, &resource.url, Method::GET, None, None, false)
                                 .await
                             {
                                 Ok(fetched) => fetched,
                                 Err(failure) => {
-                                    guard.complete(None);
+                                    guard.failed(&failure);
                                     diag.finish(
                                         failure.http_status,
                                         "fetch_error",
@@ -1016,7 +1117,7 @@ async fn serve_upstream(
                                 }
                             };
                         if !response.status().is_success() {
-                            guard.complete(None);
+                            guard.rejected(&response);
                             if root_raw && (400..=599).contains(&response.status().as_u16()) {
                                 core.note_upstream_http_error();
                             }
@@ -1027,7 +1128,11 @@ async fn serve_upstream(
                             return out;
                         }
                         if is_encoded(&response) || content_type_is_playlist(&response) {
-                            guard.complete(None);
+                            guard.failed(&UpstreamFailure::new(
+                                "media_incompatible",
+                                "媒体响应格式不受支持",
+                                403,
+                            ));
                             diag.finish(403, "rejected", Some("media_incompatible"));
                             return local_failure(
                                 core,
@@ -1040,13 +1145,22 @@ async fn serve_upstream(
                         let mut buf = match read_raw_prefix(core, &target, &mut response).await {
                             Ok(prefix) => prefix,
                             Err(failure) => {
-                                guard.complete(None);
+                                guard.failed(&failure);
                                 diag.finish(failure.http_status, "read_error", Some(failure.code));
                                 return failure_response(failure);
                             }
                         };
+                        if core.media_route.platform == "soop" && buf.is_empty() {
+                            let err = empty_segment();
+                            guard.failed(&err);
+                            return failure_response(err);
+                        }
                         if looks_like_playlist(&buf) {
-                            guard.complete(None);
+                            guard.failed(&UpstreamFailure::new(
+                                "media_incompatible",
+                                "媒体响应格式不受支持",
+                                403,
+                            ));
                             diag.finish(403, "rejected", Some("media_incompatible"));
                             return local_failure(
                                 core,
@@ -1056,8 +1170,10 @@ async fn serve_upstream(
                             );
                         }
                         let declared = declared_content_length(&response);
-                        let mut too_large = declared
-                            .is_some_and(|len| len > super::share::HLS_MAX_SEGMENT_BYTES as u64);
+                        let mut too_large = response.status() == ReqStatus::PARTIAL_CONTENT
+                            || declared.is_some_and(|len| {
+                                len > super::share::HLS_MAX_SEGMENT_BYTES as u64
+                            });
                         if !too_large {
                             loop {
                                 match read_chunk(core, &target, &mut response).await {
@@ -1073,7 +1189,7 @@ async fn serve_upstream(
                                     }
                                     Ok(None) => break,
                                     Err(failure) => {
-                                        guard.complete(None);
+                                        guard.failed(&failure);
                                         diag.finish(
                                             failure.http_status,
                                             "read_error",
@@ -1086,6 +1202,18 @@ async fn serve_upstream(
                         }
                         if too_large {
                             guard.complete(None);
+                            if let Err(failure) = mark_soop_prefix(
+                                core,
+                                &target,
+                                &mut response,
+                                &mut buf,
+                                root_raw,
+                                range.as_deref(),
+                            )
+                            .await
+                            {
+                                return failure_response(failure);
+                            }
                             let status = upstream_status(response.status());
                             let mut out = AxumResponse::new(Body::empty());
                             *out.status_mut() = status;
@@ -1115,13 +1243,16 @@ async fn serve_upstream(
                             cached_at: Instant::now(),
                         };
                         guard.complete(Some(blob.clone()));
-                        drop(permits);
-                        return serve_cached_segment(core, &blob, None);
+                        return serve_cached_segment(core, &blob, range.as_deref());
                     }
                 }
             }
         }
     }
+    let permits = match network_permits(core, None).await {
+        Ok(permits) => permits,
+        Err(err) => return failure_response(err),
+    };
     let method = if is_head { Method::HEAD } else { Method::GET };
     let query = if resource.kind == ResourceKind::Playlist {
         hls_query.as_deref()
@@ -1215,7 +1346,6 @@ async fn serve_upstream(
     *out.status_mut() = status;
     copy_response_headers(response.headers(), out.headers_mut());
     if is_head {
-        drop(permits);
         return out;
     }
     // 首次探测后的每次拉取（完整 GET、Range GET 含 `bytes=0-`）都按正文窥探开头：
@@ -1237,21 +1367,21 @@ async fn serve_upstream(
             "媒体资源返回了未改写的 HLS 清单",
         );
     }
+    if core.media_route.platform == "soop" && !root_raw && prefix.is_empty() {
+        return failure_response(empty_segment());
+    }
     let mut prefix = prefix;
-    if core.media_route.platform == "soop"
-        && !core.allow_browser_cors
-        && !root_raw
-        && range.as_deref().is_none_or(|r| r == "bytes=0-")
-        && prefix.first() == Some(&0x47)
+    if let Err(failure) = mark_soop_prefix(
+        core,
+        &target,
+        &mut response,
+        &mut prefix,
+        root_raw,
+        range.as_deref(),
+    )
+    .await
     {
-        while prefix.len() < super::soop_ts::PREFIX {
-            match read_chunk(core, &target, &mut response).await {
-                Ok(Some(chunk)) => prefix.extend_from_slice(&chunk),
-                Ok(None) => break,
-                Err(failure) => return failure_response(failure),
-            }
-        }
-        super::soop_ts::mark_boundary(&mut prefix);
+        return failure_response(failure);
     }
     let first = if prefix.is_empty() {
         None
@@ -1270,6 +1400,37 @@ async fn serve_upstream(
     };
     *out.body_mut() = stream_body(state);
     out
+}
+
+// 不能缓存空正文。否则重试会一直命中同一个空分片，序号连续但音视频有缺口。
+fn empty_segment() -> UpstreamFailure {
+    UpstreamFailure::new("media_upstream", "SOOP 媒体分片为空", 502)
+}
+
+async fn mark_soop_prefix(
+    core: &Core,
+    target: &Target,
+    response: &mut Response,
+    prefix: &mut Vec<u8>,
+    root_raw: bool,
+    range: Option<&str>,
+) -> Result<(), UpstreamFailure> {
+    if core.media_route.platform == "soop"
+        && !core.allow_browser_cors
+        && !root_raw
+        && range.is_none_or(|r| r == "bytes=0-")
+        && prefix.first() == Some(&0x47)
+    {
+        while prefix.len() < super::soop_ts::PREFIX {
+            match read_chunk(core, target, response).await {
+                Ok(Some(chunk)) => prefix.extend_from_slice(&chunk),
+                Ok(None) => break,
+                Err(failure) => return Err(failure),
+            }
+        }
+        super::soop_ts::mark_boundary(prefix);
+    }
+    Ok(())
 }
 
 pub(super) fn controlled_manifest(
@@ -1315,6 +1476,18 @@ async fn fetch_follow(
     if let Some(query) = hls_query {
         append_query(&mut current, query);
     }
+    let mut upgrade_deadline = None;
+    if core.media_route.direct && current.scheme() == "http" {
+        let started = tokio::time::Instant::now();
+        if let Some(https) = core.policy.direct_https_upgrade(&current).await {
+            current = https;
+            // 原始 HTTP FLV 在普通直连还有 FFmpeg 兼容路径。给同域 HTTPS 尝试和
+            // 首跳 CDN 共用一个时限，在外层 8 秒准备超时前交还控制权。
+            if allow_flv_redirect && core.media_route.endpoint.is_none() {
+                upgrade_deadline = Some(started + Duration::from_secs(5));
+            }
+        }
+    }
     let mut method = method;
     let mut visited: HashSet<String> = HashSet::new();
     visited.insert(current.as_str().to_string());
@@ -1330,16 +1503,25 @@ async fn fetch_follow(
                 headers.insert(RANGE, value);
             }
         }
-        let response = send_request(
+        let sending = send_request(
             core,
             &target,
             RequestSpec {
+                special_redirect,
                 method: method.clone(),
                 url: current.clone(),
                 headers,
             },
-        )
-        .await?;
+        );
+        let response = if let Some(deadline) = upgrade_deadline {
+            let result = tokio::time::timeout_at(deadline, sending).await;
+            match result {
+                Err(_) => return Err(unsupported_https_upgrade()),
+                Ok(result) => check_https_upgrade(result)?,
+            }
+        } else {
+            sending.await?
+        };
         // 收到源站的 HTTP 响应（含错误状态）说明该目标的传输路径可达。
         core.backend.success(&core.media_route, &target);
         let status = response.status();
@@ -1347,6 +1529,13 @@ async fn fetch_follow(
             diag.note_status(status.as_u16(), response.headers());
         }
         let is_redirect = matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308);
+        #[cfg(test)]
+        if !status.is_success() {
+            println!(
+                "media stage=response status={} hops={hops}",
+                status.as_u16()
+            );
+        }
         let location = response.headers().get(reqwest::header::LOCATION).cloned();
         if !is_redirect {
             return Ok((response, current, target, special_redirect));
@@ -1422,16 +1611,35 @@ async fn fetch_follow(
     }
 }
 
+fn unsupported_https_upgrade() -> UpstreamFailure {
+    UpstreamFailure::new("media_incompatible", "该直播线路暂不支持同域 HTTPS", 502)
+}
+
+// 仅协议尝试不可达或 HTTPS 未提供该资源时回退。证书错误、鉴权拒绝、限流等照常上报。
+fn check_https_upgrade(
+    result: Result<Response, UpstreamFailure>,
+) -> Result<Response, UpstreamFailure> {
+    match result {
+        Err(err) if matches!(err.code, "media_network" | "media_transfer_timeout") => {
+            Err(unsupported_https_upgrade())
+        }
+        Ok(response) if matches!(response.status().as_u16(), 404 | 405 | 421 | 501) => {
+            Err(unsupported_https_upgrade())
+        }
+        other => other,
+    }
+}
+
 async fn read_chunk(
     core: &Core,
     target: &Target,
     response: &mut Response,
 ) -> Result<Option<Vec<u8>>, UpstreamFailure> {
     match tokio::time::timeout(MANIFEST_READ_TIMEOUT, response.chunk()).await {
-        Ok(Ok(Some(bytes))) => Ok(Some(bytes.to_vec())),
-        Ok(Ok(None)) => Ok(None),
-        Ok(Err(_)) | Err(_) => {
-            let code = core.report_fault(target, Fault::TemporaryTarget);
+        Ok(Ok(chunk)) => Ok(chunk.map(|bytes| bytes.to_vec())),
+        failure => {
+            let timeout = !matches!(failure, Ok(Err(err)) if !err.is_timeout());
+            let code = core.report_transfer(target, TransferStage::Body, timeout);
             Err(UpstreamFailure::new(
                 code,
                 super::session::failure_message(code),
@@ -1495,27 +1703,32 @@ pub(crate) async fn probe_playlist(core: &Arc<Core>, url: &Url) -> Result<(), Up
                 return Ok(());
             }
             super::share::HlsFetchSlot::Wait(inflight) => {
-                if let Some(blob) = inflight.wait().await {
+                if let Some(blob) = wait_hls(core, &inflight).await? {
                     controlled_manifest(core, &blob.body, &blob.final_url)
                         .map_err(|err| manifest_error(core, err))?;
                     return Ok(());
                 }
             }
             super::share::HlsFetchSlot::Fetch(guard) => {
+                guard.network_started();
                 let (mut response, final_url, target, _) =
                     match fetch_follow(core, url, Method::GET, None, None, false).await {
                         Ok(fetched) => fetched,
                         Err(err) => {
-                            guard.complete(None);
+                            guard.failed(&err);
                             return Err(err);
                         }
                     };
                 if !response.status().is_success() {
-                    guard.complete(None);
+                    guard.rejected(&response);
                     return Err(upstream_error(response.status()));
                 }
                 if is_encoded(&response) {
-                    guard.complete(None);
+                    guard.failed(&UpstreamFailure::new(
+                        "media_incompatible",
+                        "媒体清单编码不受支持",
+                        403,
+                    ));
                     core.set_failure("media_incompatible");
                     return Err(UpstreamFailure::new(
                         "media_incompatible",
@@ -1527,13 +1740,14 @@ pub(crate) async fn probe_playlist(core: &Arc<Core>, url: &Url) -> Result<(), Up
                 {
                     Ok(body) => body,
                     Err(err) => {
-                        guard.complete(None);
+                        guard.failed(&err);
                         return Err(err);
                     }
                 };
                 if let Err(err) = controlled_manifest(core, &body, &final_url) {
-                    guard.complete(None);
-                    return Err(manifest_error(core, err));
+                    let failure = manifest_error(core, err);
+                    guard.failed(&failure);
+                    return Err(failure);
                 }
                 guard.complete(Some(super::share::CachedHlsBlob {
                     body: body.into(),
@@ -1727,6 +1941,33 @@ mod tests {
 
     fn hv(raw: &str) -> HeaderValue {
         HeaderValue::from_str(raw).unwrap()
+    }
+
+    #[test]
+    fn optional_https_upgrade_preserves_rejections_and_tls_errors() {
+        for status in [200, 302, 401, 403, 404, 405, 412, 421, 429, 501, 503] {
+            let response = axum::http::Response::builder()
+                .status(status)
+                .body(Vec::<u8>::new())
+                .unwrap();
+            let result = check_https_upgrade(Ok(response.into()));
+            if matches!(status, 404 | 405 | 421 | 501) {
+                assert_eq!(result.unwrap_err().code, "media_incompatible");
+            } else {
+                assert_eq!(result.unwrap().status().as_u16(), status);
+            }
+        }
+        for code in [
+            "media_network",
+            "media_transfer_timeout",
+            "media_tls",
+            "proxy_stale",
+            "proxy_restricted",
+        ] {
+            let err = check_https_upgrade(Err(UpstreamFailure::new(code, "", 502))).unwrap_err();
+            let retry = matches!(code, "media_network" | "media_transfer_timeout");
+            assert_eq!(err.code, if retry { "media_incompatible" } else { code });
+        }
     }
 
     #[test]

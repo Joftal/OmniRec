@@ -54,7 +54,7 @@ static QR_CONFIRMED: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 /// 内存里的复验时间。复用 DB 的 checked_at 会和 20 分钟轮换互相覆盖。
 static REVALIDATED_AT: AtomicI64 = AtomicI64::new(0);
 /// 新扫码或保存虎牙 Cookie 后立即唤醒保活循环，避免在未登录 30 分钟睡眠里干等。
-static MAINTENANCE_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+pub(crate) static MAINTENANCE_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// 扫码会话代际：手动粘贴 Cookie、退登或重新开码时递增，阻止延迟确认覆盖新凭据或复活已删账号。
 static QR_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -937,19 +937,29 @@ async fn check_login_with_cookies(
     let url = format!("{CHECK_LOGIN}&callback=cb");
     // checkLogin 是只读核验：显式使用调用方 Cookie 快照，可安全换线一次。
     let (jar, body, status) = get_huya(&url, cookie, true).await?;
-    let check = if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+    Ok((classify_check(status, &body), jar))
+}
+
+fn classify_check(status: StatusCode, body: &str) -> Check {
+    if status == StatusCode::UNAUTHORIZED {
         Check::LoggedOut
     } else if !status.is_success() {
         Check::Transient
     } else {
-        match serde_json::from_str::<Value>(strip_jsonp(&body)) {
+        match serde_json::from_str::<Value>(strip_jsonp(body)) {
             Ok(value) => {
-                if !value_bool(&value, "isLogined") {
+                if !matches!(
+                    value_str(&value, "isLogined").to_ascii_lowercase().as_str(),
+                    "0" | "1" | "false" | "true"
+                ) && !value.get("isLogined").is_some_and(Value::is_boolean)
+                {
+                    Check::Transient
+                } else if !value_bool(&value, "isLogined") {
                     Check::LoggedOut
                 } else {
                     let uid = value_str(&value, "uid");
                     if uid.is_empty() || uid == "0" {
-                        Check::LoggedOut
+                        Check::Transient
                     } else {
                         let name = {
                             let nick = value_str(&value, "userNick");
@@ -975,8 +985,7 @@ async fn check_login_with_cookies(
                 Check::Transient
             }
         }
-    };
-    Ok((check, jar))
+    }
 }
 
 async fn check_login(cookie: &str) -> Result<Check, AppError> {
@@ -1233,7 +1242,12 @@ fn silent_refresh_outcome(outcome: &RefreshOutcome) -> SilentRefreshOutcome {
 }
 
 /// 返回 Err 仅表示被代理阻断且未写任何失败状态；恢复后由维护循环合并补查一次。
-async fn refresh_once(db: &Db, app: &AppHandle, force: bool) -> Result<RefreshOutcome, AppError> {
+async fn refresh_once(
+    db: &Db,
+    app: &AppHandle,
+    force: bool,
+    rejected: Option<u64>,
+) -> Result<RefreshOutcome, AppError> {
     let Some(row) = db
         .credentials()
         .ok()
@@ -1248,14 +1262,21 @@ async fn refresh_once(db: &Db, app: &AppHandle, force: bool) -> Result<RefreshOu
         return Ok(RefreshOutcome::NotRefreshable);
     }
     let before = crate::account::load_refresh_status(db, "huya");
+    if rejected.is_some_and(|expected| expected != crate::credential::generation("huya")) {
+        return Ok(RefreshOutcome::Discarded);
+    }
     if !refresh_due(
         force,
-        row.status == "expired",
+        rejected.is_some() || row.status == "expired" || crate::credential::is_suspended("huya"),
         &before,
         row.updated_at,
         now_ts(),
     ) {
-        return Ok(RefreshOutcome::Fresh);
+        return Ok(if rejected.is_some() {
+            RefreshOutcome::Discarded
+        } else {
+            RefreshOutcome::Fresh
+        });
     }
 
     let _guard = REFRESH_LOCK.lock().await;
@@ -1275,14 +1296,21 @@ async fn refresh_once(db: &Db, app: &AppHandle, force: bool) -> Result<RefreshOu
         return Ok(RefreshOutcome::NotRefreshable);
     }
     let before = crate::account::load_refresh_status(db, "huya");
+    if rejected.is_some_and(|expected| expected != crate::credential::generation("huya")) {
+        return Ok(RefreshOutcome::Discarded);
+    }
     if !refresh_due(
         force,
-        row.status == "expired",
+        rejected.is_some() || row.status == "expired" || crate::credential::is_suspended("huya"),
         &before,
         row.updated_at,
         now_ts(),
     ) {
-        return Ok(RefreshOutcome::Fresh);
+        return Ok(if rejected.is_some() {
+            RefreshOutcome::Discarded
+        } else {
+            RefreshOutcome::Fresh
+        });
     }
     let sdid = if secret.device_id.trim().is_empty() {
         sdid_of(&row.cookie)
@@ -1386,6 +1414,7 @@ async fn refresh_once(db: &Db, app: &AppHandle, force: bool) -> Result<RefreshOu
         merged = jar_cookie(&jar);
     }
 
+    let needed_login = account.is_none();
     if account.is_none() && (cookie_value(&merged, "udb_cred").is_some() || exchange_ok) {
         match cred_login(&merged, &sdid).await {
             Ok((extra, _)) => {
@@ -1475,7 +1504,7 @@ async fn refresh_once(db: &Db, app: &AppHandle, force: bool) -> Result<RefreshOu
     };
 
     let changed = merged != row.cookie;
-    let was_expired = row.status == "expired";
+    let was_expired = row.status == "expired" || crate::credential::is_suspended("huya");
     let profile_changed = row.account_name != account.name || row.avatar != account.avatar;
     let should_persist = changed || rotated || was_expired || profile_changed;
     if should_persist {
@@ -1546,7 +1575,7 @@ async fn refresh_once(db: &Db, app: &AppHandle, force: bool) -> Result<RefreshOu
         udb_cred_len = udb_cred.len(),
         "虎牙 Cookie 自动续期完成"
     );
-    if was_expired {
+    if was_expired || needed_login || rejected.is_some() {
         if let Some(state) = app.try_state::<crate::state::AppState>() {
             state
                 .recorder
@@ -1584,7 +1613,7 @@ async fn record_transient(
 
 /// 设置页「立即检查」：强制走一遍续期链路；手动 Cookie（无 udb_cred）执行一次真实登录态复验。
 pub async fn refresh_now(db: &Db, app: &AppHandle) -> Result<RefreshStatus, AppError> {
-    let outcome = refresh_once(db, app, true).await?;
+    let outcome = refresh_once(db, app, true, None).await?;
     match outcome {
         RefreshOutcome::NoCredential => Err(user("尚未登录虎牙")),
         RefreshOutcome::NotRefreshable => {
@@ -1625,13 +1654,21 @@ pub async fn refresh_now(db: &Db, app: &AppHandle) -> Result<RefreshStatus, AppE
 /// 失败按 6 小时/24 小时退避；新扫码或保存 Cookie 时立即唤醒，不再干等 30 分钟。
 pub async fn maintenance_loop(db: std::sync::Arc<Db>, app: AppHandle) {
     // 留出前端挂载 app://notice 监听器的短暂缓冲窗口，避免启动首轮过期通知丢失。
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    let mut wait = Duration::from_secs(5);
+    let mut retries = crate::account::SuspensionRetry::default();
     loop {
         // 先复验再续期：复验内置 6 小时节流与 10 分钟瞬态重试，失效且有长期 udb_cred 时
         // 会立刻触发强制恢复；复验若因代理阻断会等待恢复并合并补查一次。后续 refresh_once
         // 按 last_refreshed_at 判断 20 分钟窗口。
-        revalidate(&db, &app).await;
-        let outcome = match refresh_once(&db, &app, false).await {
+        let retry = retries.wait("huya", wait, &MAINTENANCE_WAKE).await;
+        if retry.is_none() {
+            revalidate(&db, &app).await;
+            if crate::credential::is_suspended("huya") {
+                continue;
+            }
+        }
+        // 仅本代暂挂任务提前换票。refresh_once 在换票锁内外复核代次，换号或已恢复即丢弃。
+        let outcome = match refresh_once(&db, &app, retry.is_some(), retry).await {
             Ok(outcome) => outcome,
             Err(err) if crate::account::error_is_proxy_blocked(&err) => {
                 tracing::warn!(
@@ -1640,6 +1677,7 @@ pub async fn maintenance_loop(db: std::sync::Arc<Db>, app: AppHandle) {
                     "虎牙续期因代理不可用暂停，等待恢复后合并补查"
                 );
                 crate::account::wait_for_account_route("huya", CHECK_LOGIN).await;
+                wait = Duration::ZERO;
                 continue;
             }
             Err(err) => {
@@ -1652,19 +1690,13 @@ pub async fn maintenance_loop(db: std::sync::Arc<Db>, app: AppHandle) {
                 RefreshOutcome::Transient
             }
         };
-        let wait = if outcome == RefreshOutcome::NoCredential
+        wait = if outcome == RefreshOutcome::NoCredential
             || outcome == RefreshOutcome::NotRefreshable
         {
             Duration::from_secs(30 * 60)
         } else {
             Duration::from_secs(EXCHANGE_EVERY as u64)
         };
-        tokio::select! {
-            _ = tokio::time::sleep(wait) => {}
-            _ = MAINTENANCE_WAKE.notified() => {
-                tracing::info!(platform = "huya", "虎牙保活循环被唤醒，立即重新检查");
-            }
-        }
     }
 }
 
@@ -1701,12 +1733,17 @@ async fn revalidate(db: &Db, app: &AppHandle) {
     }
 }
 
-/// 返回 Err 仅表示代理阻断且未写入失败状态，恢复后由外层合并补查。
-async fn revalidate_inner(db: &Db, app: &AppHandle, force: bool) -> Result<(), AppError> {
+/// 无法判断登录状态时向调用方报告错误，代理阻断由维护循环另行等待。
+pub(crate) async fn revalidate_inner(
+    db: &Db,
+    app: &AppHandle,
+    force: bool,
+) -> Result<(), AppError> {
+    let generation = crate::credential::generation("huya");
     let Some(row) = db
-        .credentials()
-        .ok()
-        .and_then(|rows| rows.into_iter().find(|row| row.platform == "huya"))
+        .credentials()?
+        .into_iter()
+        .find(|row| row.platform == "huya")
     else {
         return Ok(());
     };
@@ -1726,18 +1763,24 @@ async fn revalidate_inner(db: &Db, app: &AppHandle, force: bool) -> Result<(), A
                 drop(guard);
                 return Ok(());
             }
-            let recovered = row.status == "expired";
+            let recovered = row.status == "expired" || crate::credential::is_suspended("huya");
             if recovered {
-                let _ = db.update_credential_profile(
+                if !db.update_credential_profile(
                     "huya",
                     "ok",
                     &account.name,
                     account.avatar.as_deref(),
                     now_ts(),
-                );
+                )? {
+                    return Ok(());
+                }
                 crate::credential::set_status("huya", "ok");
             }
             let mut status = crate::account::load_refresh_status(db, "huya");
+            // A successful probe cannot reset an exchange failure's retry deadline.
+            if !recovered && status.outcome == "failed" && has_refresh_token(db) {
+                return Ok(());
+            }
             status.checked_at = now_ts();
             if force || status.outcome == "never" || status.outcome == "failed" {
                 let has_cred = db
@@ -1790,7 +1833,16 @@ async fn revalidate_inner(db: &Db, app: &AppHandle, force: bool) -> Result<(), A
                     }
                     // 仍有长期 udb_cred 时先静默续期，不先标 expired、不发失效通知；
                     // 只有续期明确返回 Invalid 时 refresh_once 才会标记过期并告警一次。
-                    let outcome = match refresh_once(db, app, true).await {
+                    let refresh = refresh_once(db, app, false, Some(generation)).await;
+                    if refresh.as_ref().map_or(true, |outcome| {
+                        matches!(
+                            silent_refresh_outcome(outcome),
+                            SilentRefreshOutcome::KeepForRetry
+                        )
+                    }) {
+                        crate::account::suspend_rejected(db, app, &row, generation);
+                    }
+                    let outcome = match refresh {
                         Ok(outcome) => outcome,
                         Err(err) if crate::account::error_is_proxy_blocked(&err) => {
                             // 尚未完成续期/核实：恢复旧复验窗口，恢复后合并补查，不误标过期。
@@ -1817,7 +1869,7 @@ async fn revalidate_inner(db: &Db, app: &AppHandle, force: bool) -> Result<(), A
                         }
                         SilentRefreshOutcome::KeepForRetry => tracing::debug!(
                             platform = "huya",
-                            "虎牙静默续期暂时失败，保留当前状态等待下一轮重试"
+                            "虎牙静默续期暂时失败，等待下一轮重试"
                         ),
                     }
                 }
@@ -1844,6 +1896,9 @@ async fn revalidate_inner(db: &Db, app: &AppHandle, force: bool) -> Result<(), A
             // 瞬态网络失败不锁死整整 6 小时：回退到 10 分钟后重试。
             let retry_clock = now.saturating_sub(REVALIDATE_EVERY.saturating_sub(600));
             REVALIDATED_AT.store(retry_clock, Ordering::Relaxed);
+            if force {
+                return Err(crate::account::check_unavailable());
+            }
         }
         Err(err) if crate::account::error_is_proxy_blocked(&err) => {
             REVALIDATED_AT.store(last, Ordering::Relaxed);
@@ -1863,6 +1918,7 @@ async fn revalidate_inner(db: &Db, app: &AppHandle, force: bool) -> Result<(), A
             );
             let retry_clock = now.saturating_sub(REVALIDATE_EVERY.saturating_sub(600));
             REVALIDATED_AT.store(retry_clock, Ordering::Relaxed);
+            return Err(err);
         }
     }
     Ok(())
@@ -2002,6 +2058,33 @@ mod tests {
         assert!(absorb_cookies(&headers, &mut jar));
         assert_eq!(jar.get("udb_uid").map(String::as_str), Some("42"));
         assert!(!jar.contains_key("udb_cred"));
+    }
+
+    #[test]
+    fn login_check_separates_upstream_failures_from_logout() {
+        assert!(matches!(
+            classify_check(StatusCode::FORBIDDEN, ""),
+            Check::Transient
+        ));
+        for response in [
+            "{}",
+            "<html>",
+            r#"cb({"isLogined":true})"#,
+            r#"{"isLogined":"unknown"}"#,
+        ] {
+            assert!(matches!(
+                classify_check(StatusCode::OK, response),
+                Check::Transient
+            ));
+        }
+        assert!(matches!(
+            classify_check(StatusCode::OK, r#"cb({"isLogined":false})"#),
+            Check::LoggedOut
+        ));
+        assert!(matches!(
+            classify_check(StatusCode::OK, r#"cb({"isLogined":"1","uid":"1"})"#),
+            Check::LoggedIn(_)
+        ));
     }
 
     #[test]

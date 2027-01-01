@@ -160,6 +160,11 @@ pub struct StreamPlan {
 
 #[derive(Debug, thiserror::Error)]
 pub enum PlatformError {
+    #[error("账号已变更，请重试")]
+    AccountChanged,
+    /// 来自带登录态的平台网页，区别于媒体 CDN 的同码拒绝。
+    #[error("平台接口拒绝访问（HTTP {0}）")]
+    PageAccessDenied(u16),
     #[error("不支持的平台或输入：{0}")]
     Unsupported(String),
     #[error("房间不存在：{0}")]
@@ -180,18 +185,51 @@ pub enum PlatformError {
     /// 它不是平台返回的错误，调用方不该把它计入失败次数。
     #[error("平台请求过快，请 {retry_after} 秒后重试")]
     Throttled { retry_after: u64 },
-    /// SOOP 源站 429，与 broker 缓存的本地冷却分开记账。
-    #[error("SOOP 请求过快，请 {retry_after} 秒后重试")]
-    SoopRateLimited { retry_after: u64 },
+    /// 源站明确限流，与 broker 返回的本地冷却分开记账。
+    #[error("{platform} 请求过快，请 {retry_after} 秒后重试")]
+    UpstreamRateLimited {
+        platform: &'static str,
+        retry_after: u64,
+    },
     /// 代理路由拒绝/受限；具体原因码由 proxy 管理器给出。
     #[error("代理路由受限：{0}")]
     Proxy(#[from] crate::proxy::Blocked),
 }
 
+fn parse_retry_after(raw: Option<&str>, now: std::time::SystemTime) -> u64 {
+    let Some(raw) = raw.map(str::trim) else {
+        return 30;
+    };
+    let secs = if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+        raw.parse::<u64>().ok()
+    } else {
+        httpdate::parse_http_date(raw)
+            .ok()
+            .and_then(|at| at.duration_since(now).ok())
+            .map(|d| d.as_secs() + u64::from(d.subsec_nanos() > 0))
+    };
+    secs.unwrap_or(30).clamp(1, 86400)
+}
+
 impl PlatformError {
+    pub(super) fn upstream_limit(platform: &'static str, response: &reqwest::Response) -> Self {
+        let retry_after = parse_retry_after(
+            response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|h| h.to_str().ok()),
+            std::time::SystemTime::now(),
+        );
+        Self::UpstreamRateLimited {
+            platform,
+            retry_after,
+        }
+    }
+
     /// 应用级错误码，供前端与日志使用。
     pub fn code(&self) -> &'static str {
         match self {
+            PlatformError::AccountChanged => "account_changed",
             PlatformError::Unsupported(_) => "platform_unsupported",
             PlatformError::RoomNotFound(_) => "room_not_found",
             PlatformError::NotLive => "room_not_live",
@@ -210,10 +248,12 @@ impl PlatformError {
             PlatformError::Upstream { code: -616, .. } => "soop_region",
             PlatformError::Upstream { code: -618, .. } => "soop_service",
             PlatformError::Upstream { code: -619, .. } => "soop_follow_denied",
-            PlatformError::Upstream { .. } => "platform_upstream",
+            PlatformError::PageAccessDenied(_) | PlatformError::Upstream { .. } => {
+                "platform_upstream"
+            }
             PlatformError::Network(_) => "network",
             PlatformError::Parse(_) => "parse",
-            PlatformError::Throttled { .. } | PlatformError::SoopRateLimited { .. } => {
+            PlatformError::Throttled { .. } | PlatformError::UpstreamRateLimited { .. } => {
                 "platform_throttled"
             }
             PlatformError::Proxy(blocked) => match blocked.code.as_str() {
@@ -245,11 +285,11 @@ impl PlatformError {
         matches!(self, PlatformError::Proxy(_))
     }
 
-    /// 本地冷却剩余秒数或 SOOP 上游限流要求的等待秒数。
+    /// 本地冷却剩余秒数或上游限流要求的等待秒数。
     pub fn retry_after(&self) -> Option<u64> {
         match self {
             PlatformError::Throttled { retry_after }
-            | PlatformError::SoopRateLimited { retry_after } => Some(*retry_after),
+            | PlatformError::UpstreamRateLimited { retry_after, .. } => Some(*retry_after),
             _ => None,
         }
     }
@@ -264,7 +304,7 @@ impl PlatformError {
             PlatformError::Upstream { code, .. } => {
                 matches!(*code, -352 | -412 | -429 | 412 | 429)
             }
-            PlatformError::Throttled { .. } | PlatformError::SoopRateLimited { .. } => true,
+            PlatformError::Throttled { .. } | PlatformError::UpstreamRateLimited { .. } => true,
             _ => false,
         }
     }
@@ -276,7 +316,7 @@ impl PlatformError {
     /// 普通网络故障不该让整个平台停 30 秒。
     pub fn is_rate_limited(&self) -> bool {
         match self {
-            PlatformError::Throttled { .. } | PlatformError::SoopRateLimited { .. } => true,
+            PlatformError::Throttled { .. } | PlatformError::UpstreamRateLimited { .. } => true,
             PlatformError::Upstream { code, .. } => {
                 matches!(*code, -352 | -412 | -429 | 412 | 429)
             }
@@ -292,6 +332,7 @@ impl PlatformError {
     /// 让监控继续更新，同时等账号维护循环复验/轮换 Cookie。
     pub fn is_auth_expired(&self) -> bool {
         match self {
+            PlatformError::PageAccessDenied(_) => true,
             PlatformError::Upstream { code, message } => {
                 // 905 是虎牙 WUP 的登录态无效/票据失效（实测无效 udb_uid 或过期 Cookie）；
                 // 20003/401/403 是抖音直播关注在播接口的未登录/登录态失效。

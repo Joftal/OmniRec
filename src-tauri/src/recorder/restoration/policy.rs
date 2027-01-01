@@ -306,10 +306,10 @@ impl PromotionHistory {
 }
 
 /// 一个房间在公平队列中的唯一待办（周期到期或凭据待办合并为一项）。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct QueuedWork {
-    pub(super) room_id: String,
     pub(super) at: Instant,
+    pub(super) room_id: String,
 }
 
 /// 同一房间只保留一项：取周期到期与凭据到达中更早的时刻作为出队优先级。
@@ -323,13 +323,6 @@ pub(super) fn merge_room_work(
         (None, Some(b)) => Some(b),
         (None, None) => None,
     }
-}
-
-/// 多房间待办按到达/到期顺序轮转，同一时刻按房间标识稳定排序，避免饥饿。
-pub(super) fn head_of_queue(items: &[QueuedWork]) -> Option<&QueuedWork> {
-    items
-        .iter()
-        .min_by(|a, b| a.at.cmp(&b.at).then_with(|| a.room_id.cmp(&b.room_id)))
 }
 
 #[cfg(test)]
@@ -573,15 +566,17 @@ mod tests {
                 at: now + Duration::from_secs(10),
             },
         ];
-        assert_eq!(head_of_queue(&items).unwrap().room_id, "r1");
-        let mut rest: Vec<_> = items
-            .into_iter()
-            .filter(|item| item.room_id != "r1")
-            .collect();
-        assert_eq!(head_of_queue(&rest).unwrap().room_id, "r2");
-        rest.retain(|item| item.room_id != "r2");
-        assert_eq!(head_of_queue(&rest).unwrap().room_id, "r3");
-        assert!(head_of_queue(&[]).is_none());
+        let mut queue = super::super::RestoreQueue::default();
+        for item in items {
+            queue.update(&item.room_id, Some(item.at));
+            queue.update(&item.room_id, Some(item.at));
+        }
+        assert!(queue.pop_due(now).is_none());
+        let due = now + Duration::from_secs(12);
+        for id in ["r1", "r2", "r3"] {
+            assert_eq!(queue.pop_due(due).unwrap().room_id, id);
+        }
+        assert!(queue.pop_due(due).is_none());
 
         assert_eq!(
             merge_room_work(

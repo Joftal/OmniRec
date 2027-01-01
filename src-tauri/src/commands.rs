@@ -586,7 +586,39 @@ fn check_platform_login(platform: &str, logged_in: bool) -> Result<(), AppError>
 
 /// 关注导入前台统一校验登录态，避免过期 Cookie 仍发出匿名请求撞上平台风控码。
 fn require_platform_login(platform: &str) -> Result<(), AppError> {
+    if !crate::credential::has(platform) {
+        return Err(AppError::Platform {
+            code: if platform == "douyin" {
+                "account_cookie_required"
+            } else {
+                "account_login_required"
+            },
+            message: "请先在设置中登录该平台".into(),
+        });
+    }
+    if crate::credential::is_suspended(platform) {
+        return Err(crate::account::check_unavailable());
+    }
     check_platform_login(platform, crate::credential::is_ok(platform))
+}
+
+fn follow_error(
+    platform: &str,
+    err: crate::platform::PlatformError,
+    map: fn(crate::platform::PlatformError) -> AppError,
+) -> AppError {
+    if err.is_risk_blocked()
+        || err.is_rate_limited()
+        || (err.is_auth_expired() && !crate::account::recovery::signal(platform, &err, true))
+    {
+        return err.into();
+    }
+    if (err.is_auth_expired() && crate::credential::is_ok(platform))
+        || crate::credential::is_suspended(platform)
+    {
+        return crate::account::check_unavailable();
+    }
+    map(err)
 }
 
 /// 当前登录的 B 站账号 UID；关注列表只能用自己的账号拉。
@@ -626,10 +658,14 @@ pub async fn bilibili_followings(
     // 关注列表的分页状态由前端持有，这里只负责转成稳定 ID。
     // 先查登录态再看数据库 UID：过期态不能继续匿名请求撞上 22115。
     require_platform_login("bilibili")?;
+    let session = crate::account::recovery::Session::capture("bilibili");
     let uid = bilibili_uid(&state)?;
-    crate::platform::bilibili::fetch_followings(&uid, page.unwrap_or(1))
-        .await
-        .map_err(map_bilibili_error)
+    crate::account::recovery::follow("bilibili", || async {
+        session.check_identity("bilibili")?;
+        crate::platform::bilibili::fetch_followings(&uid, page.unwrap_or(1)).await
+    })
+    .await
+    .map_err(|err| follow_error("bilibili", err, map_bilibili_error))
 }
 
 /// B 站批量状态的完整结果：成功项、失败 UID、因冷却未请求 UID 与冷却秒数。
@@ -655,7 +691,7 @@ pub async fn bilibili_follow_statuses(
             unrequested_uids: batch.unrequested_uids,
             cooldown: batch.cooldown,
         })
-        .map_err(map_bilibili_error)
+        .map_err(|err| follow_error("bilibili", err, map_bilibili_error))
 }
 
 /// 斗鱼接口的 -1 或其它登录态失效错误统一翻译成重新登录提示；其余错误保持原样。
@@ -673,9 +709,11 @@ fn map_douyu_error(err: crate::platform::PlatformError) -> AppError {
 #[tauri::command]
 pub async fn douyu_follow_page(page: Option<u32>) -> Result<DouyuFollowingPage, AppError> {
     require_platform_login("douyu")?;
-    crate::platform::douyu_follow::fetch_follow_page(page.unwrap_or(1))
-        .await
-        .map_err(map_douyu_error)
+    crate::account::recovery::follow("douyu", || {
+        crate::platform::douyu_follow::fetch_follow_page(page.unwrap_or(1))
+    })
+    .await
+    .map_err(|err| follow_error("douyu", err, map_douyu_error))
 }
 
 /// 虎牙 WUP 关注列表的 905 或登录态相关错误统一翻译成友好的用户提示；其余错误保持原样。
@@ -698,9 +736,11 @@ fn map_huya_error(err: crate::platform::PlatformError) -> AppError {
 #[tauri::command]
 pub async fn huya_follow_page(page: Option<u32>) -> Result<HuyaFollowingPage, AppError> {
     require_platform_login("huya")?;
-    crate::platform::huya_follow::fetch_follow_page(page.unwrap_or(1))
-        .await
-        .map_err(map_huya_error)
+    crate::account::recovery::follow("huya", || {
+        crate::platform::huya_follow::fetch_follow_page(page.unwrap_or(1))
+    })
+    .await
+    .map_err(|err| follow_error("huya", err, map_huya_error))
 }
 
 /// 抖音接口登录态失效（8/20003/401/403 等）统一翻译成重新粘贴 Cookie 提示。
@@ -730,9 +770,11 @@ pub async fn douyin_follow_page(
     cursor: Option<String>,
 ) -> Result<DouyinFollowingPage, AppError> {
     require_platform_login("douyin")?;
-    let mut page = crate::platform::douyin_follow::fetch_follow_page(cursor.as_deref())
-        .await
-        .map_err(map_douyin_error)?;
+    let mut page = crate::account::recovery::follow("douyin", || {
+        crate::platform::douyin_follow::fetch_follow_page(cursor.as_deref())
+    })
+    .await
+    .map_err(|err| follow_error("douyin", err, map_douyin_error))?;
     mark_douyin_membership(&state.db, &mut page.items)?;
     Ok(page)
 }
@@ -743,9 +785,12 @@ pub async fn douyin_live_follows(
     state: State<'_, AppState>,
 ) -> Result<Vec<DouyinFollow>, AppError> {
     require_platform_login("douyin")?;
-    let lives = crate::platform::douyin_follow::fetch_live_follows()
-        .await
-        .map_err(map_douyin_error)?;
+    let lives = crate::account::recovery::follow(
+        "douyin",
+        crate::platform::douyin_follow::fetch_live_follows,
+    )
+    .await
+    .map_err(|err| follow_error("douyin", err, map_douyin_error))?;
     let mut items: Vec<DouyinFollow> = lives
         .into_iter()
         .map(crate::platform::douyin_follow::live_follow_to_douyin_follow)
@@ -1063,8 +1108,14 @@ pub async fn rooms_import(
     let mut items = items;
     let mut pending_follow = Vec::new();
     let huya_targets = collect_huya_live_confirm_targets(&items);
-    if !huya_targets.is_empty() {
-        let outcome = crate::platform::huya_follow::confirm_live(huya_targets).await;
+    let huya_session = items
+        .iter()
+        .any(|i| i.platform.as_deref() == Some("huya"))
+        .then(|| crate::account::recovery::Session::capture("huya"));
+    if let Some(session) = huya_session.filter(|_| !huya_targets.is_empty()) {
+        let outcome =
+            crate::platform::huya_follow::confirm_live(&state.broker, session, huya_targets)
+                .await?;
         extend_pending_follow(
             &mut pending_follow,
             apply_huya_import_confirmations(&mut items, &outcome),
@@ -1075,13 +1126,17 @@ pub async fn rooms_import(
     let settings = crate::settings::load(&state.db);
     let timestamp = now_ts();
     let import_started = Instant::now();
-    let outcome = if items.iter().any(|i| i.platform.as_deref() == Some("soop")) {
-        let _guard = crate::account::credential_write_guard();
-        let soop_pending =
-            crate::platform::soop_follow::validate(&mut items, soop_batch.as_deref())?;
-        extend_pending_follow(&mut pending_follow, soop_pending);
-        import_rooms_batch(&state.db, items, monitor, auto_record, &settings, timestamp)?
-    } else {
+    let outcome = {
+        let soop = items.iter().any(|i| i.platform.as_deref() == Some("soop"));
+        let _guard = (soop || huya_session.is_some()).then(crate::account::credential_write_guard);
+        if let Some(session) = huya_session {
+            session.check_identity("huya")?;
+        }
+        if soop {
+            let soop_pending =
+                crate::platform::soop_follow::validate(&mut items, soop_batch.as_deref())?;
+            extend_pending_follow(&mut pending_follow, soop_pending);
+        }
         import_rooms_batch(&state.db, items, monitor, auto_record, &settings, timestamp)?
     };
     let _ = app.emit(EVENT_ROOMS_CHANGED, ());
@@ -8729,6 +8784,7 @@ pub async fn credential_save(
 ) -> Result<CredentialInfo, AppError> {
     tracing::debug!(target: "omnirec_lib::commands", platform = %platform, "保存平台登录凭据");
     let info = crate::account::save_cookie(&state.db, &platform, &cookie).await?;
+    crate::account::emit_account_refresh(&app);
     state.broker.clear_platform_groups(&platform);
     state
         .recorder
@@ -8744,9 +8800,7 @@ pub async fn credential_delete(
 ) -> Result<(), AppError> {
     tracing::info!(target: "omnirec_lib::commands", platform = %platform, "删除平台登录凭据");
     crate::account::delete(&state.db, &platform)?;
-    if platform == "soop" {
-        crate::account::emit_account_refresh(&app);
-    }
+    crate::account::emit_account_refresh(&app);
     state.broker.clear_platform_groups(&platform);
     Ok(())
 }
@@ -8769,6 +8823,7 @@ pub async fn bilibili_qr_poll(
 ) -> Result<QrPoll, AppError> {
     let poll = crate::account::bilibili_qr_poll(&state.db, &qrcode_key).await?;
     if poll.state == "confirmed" {
+        crate::account::emit_account_refresh(&app);
         state.broker.clear_platform_groups("bilibili");
         state
             .recorder

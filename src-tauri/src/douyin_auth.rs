@@ -38,7 +38,6 @@ static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Debug, Default, Deserialize)]
 struct ProfileEnvelope {
-    #[serde(default)]
     status_code: i64,
     #[serde(default)]
     status_msg: Option<String>,
@@ -190,15 +189,19 @@ async fn probe(cookie: &str) -> Result<Probe, AppError> {
                 return Err(err);
             }
         };
-    let envelope: ProfileEnvelope = match serde_json::from_slice(&bytes) {
+    Ok(classify_profile(&bytes))
+}
+
+fn classify_profile(bytes: &[u8]) -> Probe {
+    let envelope: ProfileEnvelope = match serde_json::from_slice(bytes) {
         Ok(envelope) => envelope,
         Err(err) => {
             tracing::warn!(platform = "douyin", error = %err, "解析抖音复验响应失败");
-            return Ok(Probe::Transient);
+            return Probe::Transient;
         }
     };
-    if envelope.status_code == 8 {
-        return Ok(Probe::Invalid);
+    if matches!(envelope.status_code, 8 | 20003) {
+        return Probe::Invalid;
     }
     if envelope.status_code != 0 {
         tracing::warn!(
@@ -207,14 +210,14 @@ async fn probe(cookie: &str) -> Result<Probe, AppError> {
             message = envelope.status_msg.as_deref().unwrap_or(""),
             "抖音登录态复验返回业务错误"
         );
-        return Ok(Probe::Transient);
+        return Probe::Transient;
     }
     let Some(user) = envelope.user else {
-        return Ok(Probe::Invalid);
+        return Probe::Transient;
     };
     match account_from_user(&user) {
-        Ok(account) => Ok(Probe::Ok(account)),
-        Err(_) => Ok(Probe::Invalid),
+        Ok(account) => Probe::Ok(account),
+        Err(_) => Probe::Transient,
     }
 }
 
@@ -580,12 +583,16 @@ pub async fn revalidate(db: &Db, app: &AppHandle) {
     }
 }
 
-/// 返回 Err 仅表示代理阻断且未写失败状态，恢复后由外层合并补查。
-async fn revalidate_inner(db: &Db, app: &AppHandle, force: bool) -> Result<(), AppError> {
+/// 不能核实当前会话时将错误交给调用方，代理阻断由维护循环另行等待。
+pub(crate) async fn revalidate_inner(
+    db: &Db,
+    app: &AppHandle,
+    force: bool,
+) -> Result<(), AppError> {
     let Some(row) = db
-        .credentials()
-        .ok()
-        .and_then(|rows| rows.into_iter().find(|row| row.platform == "douyin"))
+        .credentials()?
+        .into_iter()
+        .find(|row| row.platform == "douyin")
     else {
         return Ok(());
     };
@@ -613,7 +620,7 @@ async fn revalidate_inner(db: &Db, app: &AppHandle, force: bool) -> Result<(), A
                 error = %crate::account::safe_error_text(&err),
                 "抖音登录态复验请求中断，保留原状态"
             );
-            return Ok(());
+            return Err(err);
         }
     };
     match probe {
@@ -626,26 +633,30 @@ async fn revalidate_inner(db: &Db, app: &AppHandle, force: bool) -> Result<(), A
                     return Ok(());
                 }
                 if row.status == "expired" {
-                    let _ = db.update_credential_profile(
+                    if !db.update_credential_profile(
                         "douyin",
                         "ok",
                         &account.name,
                         account.avatar.as_deref(),
                         now_ts(),
-                    );
+                    )? {
+                        return Ok(());
+                    }
                     credential::set_status("douyin", "ok");
                     crate::account::clear_platform_stream_cache(app, "douyin");
                     crate::account::emit_account_refresh(app);
                     tracing::info!("抖音登录态复验通过");
                     recovered = true;
                 } else if row.account_name != account.name || row.avatar != account.avatar {
-                    let _ = db.update_credential_profile(
+                    if !db.update_credential_profile(
                         "douyin",
                         "ok",
                         &account.name,
                         account.avatar.as_deref(),
                         now_ts(),
-                    );
+                    )? {
+                        return Ok(());
+                    }
                     crate::account::emit_account_refresh(app);
                 }
             }
@@ -678,6 +689,7 @@ async fn revalidate_inner(db: &Db, app: &AppHandle, force: bool) -> Result<(), A
             };
             write_status(db, &status);
         }
+        Probe::Transient if force => return Err(crate::account::check_unavailable()),
         Probe::Transient => {}
     }
     Ok(())
@@ -764,6 +776,29 @@ mod tests {
         println!("status={}", response.status());
         let jar = absorb_rotation(response.headers());
         println!("rotated={:?}", jar.keys().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn only_explicit_login_rejection_expires_profile() {
+        for body in [
+            r#"{}"#,
+            r#"{"status_code":0}"#,
+            r#"{"status_code":0,"user":{}}"#,
+            r#"{"status_code":10011}"#,
+            "<html>",
+        ] {
+            assert!(matches!(
+                classify_profile(body.as_bytes()),
+                Probe::Transient
+            ));
+        }
+        for body in [r#"{"status_code":8}"#, r#"{"status_code":20003}"#] {
+            assert!(matches!(classify_profile(body.as_bytes()), Probe::Invalid));
+        }
+        assert!(matches!(
+            classify_profile(br#"{"status_code":0,"user":{"uid":"1"}}"#),
+            Probe::Ok(_)
+        ));
     }
 
     #[test]

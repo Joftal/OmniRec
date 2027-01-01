@@ -238,6 +238,12 @@ export default function PlatformOverviewDrawer({
         monitor: monitorText,
       }),
     });
+  } else if (row.login === "suspended") {
+    notices.push({
+      tone: "warning",
+      title: tr(loginInfo.key),
+      body: t("account.suspendedHint"),
+    });
   } else if (row.login === "unknown") {
     notices.push({
       tone: "warning",
@@ -398,6 +404,7 @@ export default function PlatformOverviewDrawer({
     !safeHealthMessage &&
     row.outcomePartial &&
     row.login !== "expired" &&
+    row.login !== "suspended" &&
     row.login !== "unknown" &&
     isOutcomeProblemMonitor(row.monitor)
       ? tr("outcomePartial", { outcome: baseIssueText })
@@ -510,7 +517,7 @@ export default function PlatformOverviewDrawer({
                 "min-w-0 text-caption font-medium",
                 row.login === "expired"
                   ? "text-rec"
-                  : row.login === "unknown"
+                  : row.login === "unknown" || row.login === "suspended"
                     ? "text-warn"
                     : TONE_TEXT[monitorInfo.tone],
               )}

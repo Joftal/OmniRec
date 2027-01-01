@@ -1,9 +1,10 @@
 //! 媒体目标策略：平台 CDN 域名、端口、协议、敏感头范围与公网地址校验。
 
 use std::collections::BTreeMap;
-use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+use crate::proxy::fake_ip::{self, Tunnel};
 
 use reqwest::header::{HeaderName, HeaderValue};
 use url::{Host, Url};
@@ -68,6 +69,7 @@ pub(crate) struct Policy {
     pub(super) soop_broadcast: Option<String>,
     candidate_path: String,
     candidate_https_443: bool,
+    douyin_flv_upgrade: bool,
     allow_loopback: bool,
 }
 
@@ -123,6 +125,12 @@ impl Policy {
         }
         Ok(Self {
             platform: platform.to_ascii_lowercase(),
+            douyin_flv_upgrade: !allow_loopback
+                && platform.eq_ignore_ascii_case("douyin")
+                && candidate.scheme() == "http"
+                && port == 80
+                && candidate.path().ends_with(".flv")
+                && douyin_flv_cdn(&candidate_host).is_some(),
             candidate_host,
             soop_identity: None,
             soop_broadcast: None,
@@ -148,7 +156,7 @@ impl Policy {
             .is_none_or(|id| id == crate::soop_auth::identity())
     }
 
-    /// 校验完整 URL；只检查字面地址与域名范围，直连的真实解析结果另由 [`resolve_public`] 校验。
+    /// 校验完整 URL；只检查字面地址与域名范围，直连的真实解析结果另由 [`VerifiedResolver`] 校验。
     /// 始终执行普通域名策略，不接受仅根 FLV 302 跳转才可用的 CDN 特例。
     pub(crate) fn validate_url(&self, url: &Url) -> Result<(), DenyReason> {
         if !self.identity_current() {
@@ -206,15 +214,23 @@ impl Policy {
 
     /// 原始 FLV 候选是否属于允许单跳 302 的精确来源（平台、主机、HTTPS 443、.flv 路径）。
     fn raw_flv_redirect_source(&self) -> Option<SpecialRedirect> {
-        if !self.candidate_https_443 || !self.candidate_path.ends_with(".flv") {
+        // HTTP 候选只有在实际请求已升级为同域 HTTPS 时才可用，validate_redirect
+        // 仍须逐项核对实际来源。代理的 CONNECT 另要求候选本身就是 HTTPS。
+        if !(self.candidate_https_443 || self.douyin_flv_upgrade)
+            || !self.candidate_path.ends_with(".flv")
+        {
             return None;
         }
         match (self.platform.as_str(), self.candidate_host.as_str()) {
             ("douyu", "huos1a.douyucdn2.cn" | "huosa.douyucdn2.cn")
             | ("huya", "tx.flv.huya.com")
             | ("douyin", "pull-x4-t5.douyincdn.com") => Some(SpecialRedirect::Bytefcdn),
-            ("douyu", "hwa.douyucdn2.cn" | "hw1a.douyucdn2.cn") => Some(SpecialRedirect::LiveHwc),
+            (
+                "douyu",
+                "hwa.douyucdn2.cn" | "hw1a.douyucdn2.cn" | "hw3.douyucdn2.cn" | "hw3a.douyucdn2.cn",
+            ) => Some(SpecialRedirect::LiveHwc),
             ("huya", "al.flv.huya.com") => Some(SpecialRedirect::Tbcache),
+            ("douyin", host) => douyin_flv_cdn(host)?.redirect(),
             _ => None,
         }
     }
@@ -233,20 +249,15 @@ impl Policy {
             return None;
         };
         let domain = normalize_domain(raw);
-        if !valid_public_domain(&domain) {
+        if !valid_public_domain(&domain) || !expected.matches_host(&domain) {
             return None;
         }
         match expected {
-            SpecialRedirect::Bytefcdn => {
-                bytefcdn_public_host(&domain)?;
-                (url.path() == self.candidate_path).then_some(expected)
-            }
-            SpecialRedirect::Tbcache | SpecialRedirect::LiveHwc => {
-                if expected == SpecialRedirect::LiveHwc {
-                    livehwc_redirect_host(&domain)?;
-                } else {
-                    tbcache_redirect_host(&domain)?;
-                }
+            SpecialRedirect::Bytefcdn => (url.path() == self.candidate_path).then_some(expected),
+            SpecialRedirect::Tbcache
+            | SpecialRedirect::LiveHwc
+            | SpecialRedirect::Ctcdn
+            | SpecialRedirect::Smtcdns => {
                 let expected_path = format!("/{}{}", self.candidate_host, self.candidate_path);
                 (url.path() == expected_path).then_some(expected)
             }
@@ -287,7 +298,8 @@ impl Policy {
     /// CONNECT 适配器对已获准隧道的独立形状校验：普通主机仍由 `validate_url` 判定；
     /// 特例主机只按精确后缀/标签/端口形态放行，不因隧道授权而泛化整个共享后缀。
     pub(crate) fn allows_redirect_tunnel(&self, url: &Url) -> bool {
-        if url.scheme() != "https"
+        if !self.candidate_https_443
+            || url.scheme() != "https"
             || !url.username().is_empty()
             || url.password().is_some()
             || url.port_or_known_default() != Some(443)
@@ -301,12 +313,8 @@ impl Policy {
         if !valid_public_domain(&domain) {
             return false;
         }
-        match self.raw_flv_redirect_source() {
-            Some(SpecialRedirect::Bytefcdn) => bytefcdn_public_host(&domain).is_some(),
-            Some(SpecialRedirect::LiveHwc) => livehwc_redirect_host(&domain).is_some(),
-            Some(SpecialRedirect::Tbcache) => tbcache_redirect_host(&domain).is_some(),
-            None => false,
-        }
+        self.raw_flv_redirect_source()
+            .is_some_and(|rule| rule.matches_host(&domain))
     }
 
     /// B 站 bilivideo 源的真实播放线路可能跳转到 `v.smtcdns.net` 的单个 32 位十六进制
@@ -320,13 +328,7 @@ impl Policy {
         if !from_bilivideo {
             return false;
         }
-        let Some(label) = domain.strip_suffix(".v.smtcdns.net") else {
-            return false;
-        };
-        label.len() == 32
-            && label
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        SpecialRedirect::Smtcdns.matches_host(domain)
     }
 }
 
@@ -335,9 +337,65 @@ enum SpecialRedirect {
     Bytefcdn,
     LiveHwc,
     Tbcache,
+    Ctcdn,
+    Smtcdns,
 }
 
-// 斗鱼 hwa/hw1a 根 FLV 的首跳。只允许实测的单级 32 位十六进制标签。
+impl SpecialRedirect {
+    fn matches_host(self, domain: &str) -> bool {
+        match self {
+            Self::Bytefcdn => bytefcdn_public_host(domain).is_some(),
+            Self::LiveHwc => livehwc_redirect_host(domain).is_some(),
+            Self::Tbcache => tbcache_redirect_host(domain).is_some(),
+            Self::Ctcdn => domain.strip_suffix(".ctcdn.com.cn").is_some_and(|label| {
+                matches!(label.len(), 13 | 14) && label.bytes().all(|b| b.is_ascii_lowercase())
+            }),
+            Self::Smtcdns => domain.strip_suffix(".v.smtcdns.net").is_some_and(|label| {
+                label.len() == 32
+                    && label
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            }),
+        }
+    }
+}
+
+enum DouyinFlvCdn {
+    SameHost,
+    FirstHop(SpecialRedirect),
+}
+
+impl DouyinFlvCdn {
+    fn redirect(self) -> Option<SpecialRedirect> {
+        match self {
+            Self::SameHost => None,
+            Self::FirstHop(rule) => Some(rule),
+        }
+    }
+}
+
+// 只登记公开 FLV 实测来源。允许同域 HTTPS 不代表可以跳至任意第三方 CDN。
+fn douyin_flv_cdn(domain: &str) -> Option<DouyinFlvCdn> {
+    use DouyinFlvCdn::{FirstHop, SameHost};
+    Some(match domain.strip_suffix(".douyincdn.com")? {
+        "pull-flv-c1"
+        | "pull-flv-c6"
+        | "pull-flv-e1"
+        | "pull-flv-h6"
+        | "pull-flv-l26"
+        | "pull-flv-c26"
+        | "pull-flv-t26"
+        | "pull-flv-gravity-l11" => SameHost,
+        "pull-flv-l11" | "pull-flv-c11" | "pull-flv-d11" | "pull-flv-q11" => {
+            FirstHop(SpecialRedirect::Smtcdns)
+        }
+        "pull-flv-l95" => FirstHop(SpecialRedirect::Ctcdn),
+        "pull-cold-f5" | "pull-hs-f5.flive" | "pull-x0-t5" => FirstHop(SpecialRedirect::Bytefcdn),
+        _ => return None,
+    })
+}
+
+// 斗鱼指定华为线路根 FLV 的首跳。只允许实测的单级 32 位十六进制标签。
 fn livehwc_redirect_host(domain: &str) -> Option<()> {
     let label = domain.strip_suffix(".livehwc4.com")?;
     (label.len() == 32
@@ -605,100 +663,225 @@ pub(crate) fn ip_is_public(ip: IpAddr, allow_loopback: bool) -> bool {
     }
 }
 
-/// 直连前解析并确认目标地址；返回的地址集就是后续实际连接使用的固定地址。
-pub(crate) async fn resolve_public(
-    host: &str,
-    port: u16,
-    allow_loopback: bool,
-) -> Result<Vec<SocketAddr>, ResolveError> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        if ip_is_public(ip, allow_loopback) {
-            return Ok(vec![SocketAddr::new(ip, port)]);
-        }
-        return Err(ResolveError::Denied);
-    }
-    let addrs: Vec<SocketAddr> = match tokio::net::lookup_host((host, port)).await {
-        Ok(iter) => iter.collect(),
-        Err(_) => return Err(ResolveError::Temporary),
-    };
+async fn lookup(host: &str, port: u16) -> Result<Vec<SocketAddr>, ResolveError> {
+    let addrs: Vec<_> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|_| ResolveError::Temporary)?
+        .collect();
     if addrs.is_empty() {
         return Err(ResolveError::Temporary);
-    }
-    if addrs
-        .iter()
-        .any(|addr| !ip_is_public(addr.ip(), allow_loopback))
-    {
-        return Err(ResolveError::Denied);
     }
     Ok(addrs)
 }
 
-#[derive(Debug)]
-pub(crate) enum ResolveError {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(super) enum ResolveError {
+    #[error("target address denied by media policy")]
     Denied,
+    #[error("temporary name resolution failure")]
     Temporary,
+    #[error("verified media network binding changed")]
+    BindingChanged,
 }
 
-/// 直连 reqwest 解析器：解析后校验每条地址并原样返回，使连接固定到已验证地址。
+/// 只能通过逐跳校验取得，不能用任意适配器候选直接构建允许 Fake-IP 的解析器。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct MediaHost<'a>(&'a str);
+
+impl<'a> MediaHost<'a> {
+    pub(super) fn name(self) -> &'a str {
+        self.0
+    }
+}
+
+impl Policy {
+    // 抖音在同一房间会轮换编号，部分线路仍下发 HTTP。只认适配器给出的同一主机和
+    // 精确的 pull-flv-fN / pull-hls-fN，不能把整个共享后缀或 302 目标当作可信来源。
+    fn douyin_pull_host(&self, domain: &str) -> bool {
+        if self.platform != "douyin" || domain != self.candidate_host {
+            return false;
+        }
+        domain
+            .strip_suffix(".douyinliving.com")
+            .and_then(|label| {
+                label
+                    .strip_prefix("pull-flv-f")
+                    .or_else(|| label.strip_prefix("pull-hls-f"))
+            })
+            .is_some_and(|n| matches!(n.len(), 1..=2) && n.bytes().all(|b| b.is_ascii_digit()))
+    }
+
+    fn https_alternative(&self, url: &Url) -> Option<Url> {
+        if url.scheme() != "http"
+            || url.port().is_some()
+            || self.allow_loopback
+            || self.candidate_https_443
+            || self.candidate_path != url.path()
+            || !(self.douyin_pull_host(url.domain()?)
+                || self.douyin_flv_upgrade && url.domain()? == self.candidate_host)
+            || self.validate_url(url).is_err()
+        {
+            return None;
+        }
+        let mut https = url.clone();
+        https.set_scheme("https").ok()?;
+        Some(https)
+    }
+
+    /// 只在直连、原始 HTTP 候选确实由 Fake-IP 隧道接管时尝试同域 HTTPS。
+    /// 公网、明文目标和代理的原有策略不变。实际发送时仍需逐跳授权、重新解析及校验证书。
+    pub(super) async fn direct_https_upgrade(&self, url: &Url) -> Option<Url> {
+        let https = self.https_alternative(url)?;
+        #[cfg(test)]
+        println!("media stage=https_candidate");
+        let addrs = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            lookup(https.domain()?, 443),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        fake_ip::destination(&addrs).and_then(fake_ip::tunnel)?;
+        Some(https)
+    }
+
+    /// 普通直连仍可使用未登记的候选和 HTTP，但只允许其解析到公网地址。
+    pub(super) fn tunnel_host<'a>(
+        &self,
+        url: &'a Url,
+        special_redirect: bool,
+    ) -> Option<MediaHost<'a>> {
+        let host = url.domain()?;
+        if self.allow_loopback
+            || !self.identity_current()
+            || url.scheme() != "https"
+            || url.port().is_some()
+            || !valid_public_domain(host)
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return None;
+        }
+        let domain = host.trim_end_matches('.');
+        let trusted = if special_redirect {
+            // 仅 fetch_follow 已核准的原始 FLV 首个 302，不能用作普通分片。
+            self.special_redirect_target(url).is_some()
+        } else if self.platform == "soop" {
+            domain.ends_with(".sooplive.com")
+        } else {
+            platform_media_suffixes(&self.platform)
+                .iter()
+                .any(|suffix| host_in_suffix(domain, suffix))
+                || self.douyin_pull_host(domain)
+                || self.allows_bilibili_smtcdns_target(domain, "https", 443)
+                || (domain == self.candidate_host
+                    && url.path() == self.candidate_path
+                    && self.raw_flv_redirect_source().is_some())
+        };
+        trusted.then_some(MediaHost(host))
+    }
+}
+
+fn media_binding<T>(
+    addrs: &[SocketAddr],
+    detect: impl FnOnce(Ipv4Addr) -> Option<T>,
+) -> Result<Option<T>, ResolveError> {
+    if addrs.is_empty() {
+        return Err(ResolveError::Temporary);
+    }
+    if addrs.iter().all(|addr| ip_is_public(addr.ip(), false)) {
+        return Ok(None);
+    }
+    fake_ip::destination(addrs)
+        .and_then(detect)
+        .map(Some)
+        .ok_or(ResolveError::Denied)
+}
+
+/// 初次解析同时决定客户端的本地绑定。第一次建连消费同一组结果，后续建连重新解析，
+/// 仅在与原客户端出口一致时使用新地址。复用存活连接时不重复查询 DNS 或枚举网卡。
+pub(super) struct MediaResolver {
+    host: String,
+    first: Mutex<Option<Vec<SocketAddr>>>,
+    pub(super) tunnel: Option<Tunnel>,
+}
+
+impl MediaResolver {
+    pub(super) async fn new(host: MediaHost<'_>) -> Result<Self, ResolveError> {
+        let host = host.name();
+        let addrs = lookup(host, 443).await?;
+        let tunnel = media_binding(&addrs, fake_ip::tunnel)?;
+        Ok(Self {
+            host: host.to_owned(),
+            first: Mutex::new(Some(addrs)),
+            tunnel,
+        })
+    }
+
+    async fn addresses(&self, host: &str) -> Result<Vec<SocketAddr>, ResolveError> {
+        if host != self.host {
+            return Err(ResolveError::Denied);
+        }
+        if let Some(addrs) = self.first.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            return Ok(addrs);
+        }
+        let addrs = lookup(host, 443).await?;
+        self.check_binding(media_binding(&addrs, fake_ip::tunnel)?)?;
+        Ok(addrs)
+    }
+
+    fn check_binding(&self, current: Option<Tunnel>) -> Result<(), ResolveError> {
+        if current == self.tunnel {
+            Ok(())
+        } else {
+            // 新出口也已通过校验，但不能让旧客户端拿着原网卡绑定去连接。
+            Err(ResolveError::BindingChanged)
+        }
+    }
+}
+
 #[derive(Clone)]
-pub(crate) struct VerifiedResolver {
-    allow_loopback: bool,
+pub(super) enum VerifiedResolver {
+    Public { allow_loopback: bool },
+    Media(Arc<MediaResolver>),
 }
 
 impl VerifiedResolver {
-    pub(crate) fn new(allow_loopback: bool) -> Self {
-        Self { allow_loopback }
+    async fn addresses(&self, host: &str) -> Result<Vec<SocketAddr>, ResolveError> {
+        match self {
+            Self::Media(resolver) => resolver.addresses(host).await,
+            Self::Public { allow_loopback } => {
+                let addrs = lookup(host, 0).await?;
+                if !addrs.iter().all(|a| ip_is_public(a.ip(), *allow_loopback)) {
+                    return Err(ResolveError::Denied);
+                }
+                Ok(addrs)
+            }
+        }
     }
 }
-
-/// 标记解析被策略拒绝，便于从 reqwest 错误链里识别为不可信目标而不是临时故障。
-#[derive(Debug)]
-pub(crate) struct TargetDenied;
-
-impl fmt::Display for TargetDenied {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("target address denied by media policy")
-    }
-}
-
-impl std::error::Error for TargetDenied {}
 
 impl reqwest::dns::Resolve for VerifiedResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_ascii_lowercase();
-        let allow_loopback = self.allow_loopback;
+        let resolver = self.clone();
         Box::pin(async move {
-            let addrs = resolve_public(&host, 0, allow_loopback).await.map_err(
-                |err| -> Box<dyn std::error::Error + Send + Sync> {
-                    match err {
-                        ResolveError::Denied => Box::new(TargetDenied),
-                        ResolveError::Temporary => Box::new(std::io::Error::new(
-                            std::io::ErrorKind::NotFound,
-                            "temporary name resolution failure",
-                        )),
-                    }
-                },
-            )?;
+            let addrs = resolver.addresses(&host).await?;
             Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
         })
     }
 }
 
-/// 错误链中是否包含策略拒绝标记。
-pub(crate) fn error_chain_has_denied(err: &(dyn std::error::Error + 'static)) -> bool {
+/// 只识别解析器自身的类型标记，不从外部错误文案推测是否可以重新绑定。
+pub(super) fn resolve_error(err: &(dyn std::error::Error + 'static)) -> Option<ResolveError> {
     let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(item) = cur {
-        if item.downcast_ref::<TargetDenied>().is_some() {
-            return true;
+        if let Some(reason) = item.downcast_ref::<ResolveError>() {
+            return Some(*reason);
         }
         cur = item.source();
     }
-    false
-}
-
-/// 直连解析器的共享入口（同一会话复用）。
-pub(crate) fn verified_resolver(allow_loopback: bool) -> Arc<VerifiedResolver> {
-    Arc::new(VerifiedResolver::new(allow_loopback))
+    None
 }
 
 #[cfg(test)]
@@ -707,6 +890,208 @@ mod tests {
 
     fn url(raw: &str) -> Url {
         Url::parse(raw).expect("url")
+    }
+
+    #[test]
+    fn soop_direct_requires_a_trusted_https_host_before_resolution() {
+        let root = url("https://edge.sooplive.com/live/index.m3u8");
+        let policy = Policy::new("soop", &root, false).unwrap();
+        for valid in [
+            "https://edge.sooplive.com/live/index.m3u8",
+            "https://part.cdn.sooplive.com:443/chunk.ts",
+        ] {
+            let next = url(valid);
+            assert!(policy.validate_url(&next).is_ok());
+            assert_eq!(
+                policy.tunnel_host(&next, false).map(MediaHost::name),
+                next.domain()
+            );
+        }
+        for invalid in [
+            "http://cdn.sooplive.com/live",
+            "https://cdn.sooplive.com:8443/live",
+            "https://name@cdn.sooplive.com/live",
+            "https://cdn.sooplive.com.example.org/live",
+            "https://notsooplive.com/live",
+            "https://198.18.0.2/live",
+            "https://127.0.0.1/live",
+            "https://[::1]/live",
+        ] {
+            let next = url(invalid);
+            assert!(policy.validate_redirect(&root, &next, 302, false).is_err());
+            assert_eq!(policy.tunnel_host(&next, false), None);
+        }
+    }
+
+    #[test]
+    fn tunnel_hosts_are_platform_scoped_and_redirect_grants_are_not_reusable() {
+        for (platform, host) in [
+            ("bilibili", "edge.bilivideo.com"),
+            ("douyu", "tc-tct.douyucdn.cn"),
+            ("huya", "tx.flv.huya.com"),
+            ("douyin", "pull-x4-t5.douyincdn.com"),
+            ("soop", "edge.sooplive.com"),
+        ] {
+            let root = url(&format!("https://{host}/a.flv"));
+            let policy = Policy::new(platform, &root, false).unwrap();
+            for path in ["a.flv", "index.m3u8", "init.mp4", "1.ts", "2.m4s"] {
+                assert!(policy
+                    .tunnel_host(&root.join(path).unwrap(), false)
+                    .is_some());
+            }
+            for bad in [
+                format!("http://{host}/a.flv"),
+                format!("https://{host}:80/a.flv"),
+                format!("https://{host}.other.net/a.flv"),
+                format!("https://x@{host}/a.flv"),
+                "https://198.18.0.2/a.flv".into(),
+                "https://other.net/a.flv".into(),
+            ] {
+                assert!(policy.tunnel_host(&url(&bad), false).is_none());
+            }
+            if platform != "soop" {
+                let other = url("https://cdn.example.com/a.flv");
+                let p = Policy::new(platform, &other, false).unwrap();
+                assert!(p.validate_url(&other).is_ok() && p.tunnel_host(&other, false).is_none());
+            }
+        }
+        for (platform, origin, target) in [
+            ("douyu", "huos1a.douyucdn2.cn", "1-2-3-4.bytefcdnrd.com"),
+            (
+                "douyu",
+                "hwa.douyucdn2.cn",
+                "0123456789abcdef0123456789abcdef.livehwc4.com/hwa.douyucdn2.cn",
+            ),
+            (
+                "huya",
+                "al.flv.huya.com",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.mobgslb.tbcache.com/al.flv.huya.com",
+            ),
+            (
+                "douyin",
+                "pull-x4-t5.douyincdn.com",
+                "1-2-3-4.bytefcdnrd.com",
+            ),
+        ] {
+            let root = url(&format!("https://{origin}/a.flv"));
+            let next = url(&format!("https://{target}/a.flv"));
+            let policy = Policy::new(platform, &root, false).unwrap();
+            assert!(policy.tunnel_host(&root, false).is_some());
+            assert_eq!(policy.validate_redirect(&root, &next, 302, true), Ok(true));
+            assert!(policy.tunnel_host(&next, true).is_some());
+            assert!(policy.tunnel_host(&next, false).is_none());
+            assert!(policy
+                .tunnel_host(&next.join("b.flv").unwrap(), true)
+                .is_none());
+            assert!(policy.validate_redirect(&root, &next, 301, true).is_err());
+            assert!(policy.validate_redirect(&root, &next, 302, false).is_err());
+        }
+        let policy =
+            Policy::new("bilibili", &url("https://edge.bilivideo.com/a.flv"), false).unwrap();
+        assert!(policy
+            .tunnel_host(
+                &url("https://0123456789abcdef0123456789abcdef.v.smtcdns.net/a.flv"),
+                false
+            )
+            .is_some());
+        assert!(policy
+            .tunnel_host(&url("https://x.v.smtcdns.net/a.flv"), false)
+            .is_none());
+    }
+
+    #[test]
+    fn douyin_https_alternative_is_scoped_to_the_exact_http_candidate() {
+        for label in ["pull-flv-f1", "pull-flv-f26", "pull-hls-f6"] {
+            let raw = url(&format!("http://{label}.douyinliving.com/live/a.flv?q=1"));
+            let policy = Policy::new("douyin", &raw, false).unwrap();
+            let secure = policy.https_alternative(&raw).unwrap();
+            assert_eq!(secure.scheme(), "https");
+            assert_eq!(secure.query(), raw.query());
+            assert_eq!(secure.domain(), raw.domain());
+            assert!(policy.tunnel_host(&raw, false).is_none());
+            assert!(policy.tunnel_host(&secure, false).is_some());
+            assert!(policy.https_alternative(&secure).is_none());
+            assert!(policy
+                .https_alternative(&raw.join("b.flv").unwrap())
+                .is_none());
+            assert!(Policy::new("douyu", &raw, false)
+                .unwrap()
+                .https_alternative(&raw)
+                .is_none());
+        }
+        for bad in [
+            "pull-flv-f1.douyinliving.com.example.org",
+            "pull-flv-f1.douyinliving.com:443",
+            "pull-flv-f.douyinliving.com",
+            "pull-flv-f1-other.douyinliving.com",
+            "other.douyinliving.com",
+        ] {
+            let raw = url(&format!("http://{bad}/a.flv"));
+            assert!(Policy::new("douyin", &raw, false)
+                .unwrap()
+                .https_alternative(&raw)
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn media_fake_ip_requires_an_unambiguous_mapping_and_a_real_tunnel() {
+        let fake = "198.18.0.2:443".parse().unwrap();
+        let public = "1.1.1.1:443".parse().unwrap();
+        let unexpected = |_| -> Option<u8> { panic!("unexpected tunnel lookup") };
+        assert_eq!(media_binding(&[public], unexpected), Ok(None));
+        assert_eq!(media_binding(&[], unexpected), Err(ResolveError::Temporary));
+        assert_eq!(
+            media_binding(&[fake], |_| None::<u8>),
+            Err(ResolveError::Denied)
+        );
+        assert_eq!(
+            media_binding(&[fake, fake], |ip| {
+                assert_eq!(IpAddr::V4(ip), fake.ip());
+                Some(1)
+            }),
+            Ok(Some(1))
+        );
+        for addrs in [
+            vec![fake, public],
+            vec![public, fake],
+            vec![fake, "198.18.0.3:443".parse().unwrap()],
+            vec!["198.18.0.2:80".parse().unwrap()],
+            vec!["192.168.0.1:443".parse().unwrap()],
+            vec!["[::ffff:198.18.0.2]:443".parse().unwrap()],
+            vec![public, "169.254.0.1:443".parse().unwrap()],
+        ] {
+            assert_eq!(media_binding(&addrs, unexpected), Err(ResolveError::Denied));
+        }
+        assert!(!ip_is_public(fake.ip(), false));
+    }
+
+    #[tokio::test]
+    async fn soop_pinned_addresses_are_scoped_to_the_original_host_and_consumed_once() {
+        let host = "edge.sooplive.com";
+        let addrs = vec![
+            "1.1.1.1:443".parse().unwrap(),
+            "8.8.8.8:443".parse().unwrap(),
+        ];
+        let resolver = Arc::new(MediaResolver {
+            host: host.to_owned(),
+            first: Mutex::new(Some(addrs.clone())),
+            tunnel: None,
+        });
+        let client_dns = VerifiedResolver::Media(resolver.clone());
+        assert_eq!(
+            client_dns.addresses("other.sooplive.com").await,
+            Err(ResolveError::Denied)
+        );
+        assert_eq!(client_dns.addresses(host).await.unwrap(), addrs);
+        assert!(resolver.first.lock().unwrap().is_none());
+        let public = VerifiedResolver::Public {
+            allow_loopback: false,
+        };
+        assert_eq!(
+            public.addresses("198.18.0.2").await,
+            Err(ResolveError::Denied)
+        );
     }
 
     #[test]
@@ -948,13 +1333,24 @@ mod tests {
     }
 
     #[test]
-    fn douyu_hwa_and_hw1a_allow_only_matching_first_flv_redirect() {
+    fn douyu_hw_lines_allow_only_matching_first_flv_redirect() {
         let host = format!("{}.livehwc4.com", "0abc".repeat(8));
-        for cdn_host in ["hwa.douyucdn2.cn", "hw1a.douyucdn2.cn"] {
+        for cdn_host in [
+            "hwa.douyucdn2.cn",
+            "hw1a.douyucdn2.cn",
+            "hw3.douyucdn2.cn",
+            "hw3a.douyucdn2.cn",
+        ] {
             let from = url(&format!("https://{cdn_host}/live/a.flv"));
             let policy = Policy::new("douyu", &from, false).unwrap();
             let path = format!("/{cdn_host}/live/a.flv");
             let to = url(&format!("https://{host}{path}"));
+            assert!(policy.tunnel_host(&from, false).is_some());
+            assert!(policy
+                .tunnel_host(&from.join("b.flv").unwrap(), false)
+                .is_none());
+            assert!(policy.tunnel_host(&to, false).is_none());
+            assert!(policy.tunnel_host(&to, true).is_some());
             assert_eq!(policy.validate_redirect(&from, &to, 302, true), Ok(true));
             assert!(policy.allows_redirect_tunnel(&url(&format!("https://{host}/"))));
             assert!(policy.validate_url(&to).is_err());
@@ -980,12 +1376,146 @@ mod tests {
                     .is_err());
             }
         }
-        let other = url("https://huos3.douyucdn2.cn/live/a.flv");
-        let other_to = url(&format!("https://{host}/huos3.douyucdn2.cn/live/a.flv"));
-        assert!(Policy::new("douyu", &other, false)
-            .unwrap()
-            .validate_redirect(&other, &other_to, 302, true)
-            .is_err());
+        for raw in [
+            "https://huos3.douyucdn2.cn/live/a.flv",
+            "https://hw30.douyucdn2.cn/live/a.flv",
+            "https://x.hw3a.douyucdn2.cn/live/a.flv",
+            "https://hw3a.douyucdn2.cn/live/a.m3u8",
+            "http://hw3.douyucdn2.cn/live/a.flv",
+        ] {
+            let other = url(raw);
+            let policy = Policy::new("douyu", &other, false).unwrap();
+            let to = url(&format!(
+                "https://{host}/{}{}",
+                other.domain().unwrap(),
+                other.path()
+            ));
+            assert!(policy.tunnel_host(&other, false).is_none());
+            assert!(policy.validate_redirect(&other, &to, 302, true).is_err());
+        }
+    }
+
+    #[test]
+    fn douyin_cdn_upgrade_and_redirect_are_scoped_to_the_actual_https_first_hop() {
+        let smt = format!("{}.v.smtcdns.net", "0123abcd".repeat(4));
+        let ct = "abcdefghijklm.ctcdn.com.cn";
+        let ct_long = "abcdefghijklmn.ctcdn.com.cn";
+        let byte = "119-167-228-118.bytefcdnrd.com";
+        for (host, target, prefixed) in [
+            ("pull-flv-l11.douyincdn.com", smt.as_str(), true),
+            ("pull-flv-c11.douyincdn.com", &smt, true),
+            ("pull-flv-d11.douyincdn.com", &smt, true),
+            ("pull-flv-q11.douyincdn.com", &smt, true),
+            ("pull-x0-t5.douyincdn.com", byte, false),
+            ("pull-flv-l95.douyincdn.com", ct, true),
+            ("pull-flv-l95.douyincdn.com", ct_long, true),
+            ("pull-cold-f5.douyincdn.com", byte, false),
+            ("pull-hs-f5.flive.douyincdn.com", byte, false),
+        ] {
+            let raw = url(&format!("http://{host}/stage/a.flv?key=1%2B2&sign=b"));
+            let policy = Policy::new("douyin", &raw, false).unwrap();
+            let secure = policy.https_alternative(&raw).unwrap();
+            assert_eq!(secure.scheme(), "https");
+            assert_eq!(secure.domain(), raw.domain());
+            assert_eq!(secure.path(), raw.path());
+            assert_eq!(secure.query(), raw.query());
+            let prefix = if prefixed {
+                format!("/{host}")
+            } else {
+                String::new()
+            };
+            let to = url(&format!("https://{target}{prefix}/stage/a.flv"));
+            let connect = to.join("/").unwrap();
+            assert!(policy.validate_redirect(&raw, &to, 302, true).is_err());
+            assert!(!policy.allows_redirect_tunnel(&connect));
+            for from in [&secure, &raw] {
+                let p = Policy::new("douyin", from, false).unwrap();
+                assert_eq!(p.validate_redirect(&secure, &to, 302, true), Ok(true));
+                assert!(p.validate_url(&to).is_err());
+                assert_eq!(p.allows_redirect_tunnel(&connect), from.scheme() == "https");
+                assert!(p.tunnel_host(&secure, false).is_some());
+                assert!(p.tunnel_host(&to, true).is_some());
+                assert!(p.tunnel_host(&to, false).is_none());
+                assert!(p.validate_redirect(&secure, &to, 301, true).is_err());
+                assert!(p.validate_redirect(&secure, &to, 302, false).is_err());
+                assert!(p.validate_redirect(&to, &to, 302, true).is_err());
+                assert!(p
+                    .validate_redirect(&secure.join("b.flv").unwrap(), &to, 302, true)
+                    .is_err());
+                for bad in [
+                    format!("http://{target}{prefix}/stage/a.flv"),
+                    format!("https://{target}:8443{prefix}/stage/a.flv"),
+                    format!("https://x.{target}{prefix}/stage/a.flv"),
+                    format!("https://{target}.example.org{prefix}/stage/a.flv"),
+                    format!("https://{target}{prefix}/stage/b.flv"),
+                    format!("https://{target}/other{prefix}/stage/a.flv"),
+                    format!("https://127.0.0.1{prefix}/stage/a.flv"),
+                    format!("https://10-0-0-1.bytefcdnrd.com{prefix}/stage/a.flv"),
+                    format!("https://short.ctcdn.com.cn{prefix}/stage/a.flv"),
+                    format!("https://abcdefghijklmno.ctcdn.com.cn{prefix}/stage/a.flv"),
+                    format!("https://abcdefghijk12.ctcdn.com.cn{prefix}/stage/a.flv"),
+                    format!(
+                        "https://{}.v.smtcdns.net{prefix}/stage/a.flv",
+                        "x".repeat(32)
+                    ),
+                    format!(
+                        "https://{}{prefix}/stage/a.flv",
+                        if target == ct || target == ct_long {
+                            &smt
+                        } else {
+                            ct
+                        }
+                    ),
+                ] {
+                    let bad = url(&bad);
+                    assert!(p.validate_redirect(&secure, &bad, 302, true).is_err());
+                    assert!(p.tunnel_host(&bad, true).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn douyin_http_upgrade_requires_a_verified_pull_origin_and_flv_root() {
+        for label in [
+            "pull-flv-l26",
+            "pull-flv-c26",
+            "pull-flv-t26",
+            "pull-flv-gravity-l11",
+            "pull-flv-c6",
+            "pull-flv-c1",
+            "pull-flv-e1",
+            "pull-flv-h6",
+        ] {
+            let raw = url(&format!("http://{label}.douyincdn.com/stage/a.flv"));
+            let p = Policy::new("douyin", &raw, false).unwrap();
+            assert!(p.https_alternative(&raw).is_some());
+            assert!(p.raw_flv_redirect_source().is_none());
+            assert!(p.https_alternative(&raw.join("b.flv").unwrap()).is_none());
+            assert!(Policy::new("huya", &raw, false)
+                .unwrap()
+                .https_alternative(&raw)
+                .is_none());
+        }
+        for raw in [
+            "http://pull-flv-q1.douyincdn.com/a.flv",
+            "http://pull-flv-q11-admin.douyincdn.com/a.flv",
+            "http://pull-x0-t5-hls.douyincdn.com/a.flv",
+            "http://pull-flv-h60.douyincdn.com/a.flv",
+            "http://pull-flv-e11.douyincdn.com/a.flv",
+            "http://pull-flv-l110.douyincdn.com/a.flv",
+            "http://x.pull-flv-l11.douyincdn.com/a.flv",
+            "http://pull-flv-l11.douyincdn.com.example.org/a.flv",
+            "http://pull-flv-l11.douyincdn.com:443/a.flv",
+            "http://pull-flv-l11.douyincdn.com/a.m3u8",
+            "http://pull-cold-f5.douyincdn.com/a.ts",
+        ] {
+            let raw = url(raw);
+            assert!(Policy::new("douyin", &raw, false)
+                .unwrap()
+                .https_alternative(&raw)
+                .is_none());
+        }
     }
 
     #[test]

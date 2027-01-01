@@ -4,8 +4,10 @@
 //! 已登记目标，再复用 `crate::proxy::tunnel` 建立上游连接（代理外层 TLS、CONNECT 状态与错误分类
 //! 统一由路由模块负责），随后透明转发字节；目标 TLS 与证书/主机名校验由实际下载端 reqwest 端到端完成。
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::OnceCell;
 
 use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::{Client, Method, Response};
@@ -13,9 +15,9 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use url::{Host, Url};
 
-use super::policy::{error_chain_has_denied, verified_resolver};
+use super::policy::{resolve_error, MediaHost, MediaResolver, ResolveError, VerifiedResolver};
 use super::session::{
-    failure_message, http_status_for, read_head, wait_shutdown, Core, TunnelFailure,
+    failure_message, http_status_for, read_head, wait_shutdown, Core, TransferStage, TunnelFailure,
     UpstreamFailure,
 };
 use crate::error::AppError;
@@ -38,9 +40,128 @@ pub(crate) struct ProxyEndpoint {
     pub(crate) raw: String,
 }
 
+/// 每个媒体会话按主机保留有限数量的连接池。并行首批分片共享一次初始化。
+pub(crate) struct DirectClients {
+    allow_loopback: bool,
+    extra: TlsExtra,
+    hosts: Mutex<VecDeque<(String, Arc<OnceCell<Client>>)>>,
+}
+
+impl DirectClients {
+    pub(super) fn new(extra: TlsExtra, allow_loopback: bool) -> Self {
+        Self {
+            extra,
+            allow_loopback,
+            hosts: Mutex::default(),
+        }
+    }
+
+    fn slot(&self, host: &str) -> Arc<OnceCell<Client>> {
+        const MAX_HOSTS: usize = 8;
+        let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, slot)) = hosts.iter().find(|(name, _)| name == host) {
+            return slot.clone();
+        }
+        if hosts.len() == MAX_HOSTS {
+            hosts.pop_front();
+        }
+        let slot = Arc::new(OnceCell::new());
+        hosts.push_back((host.to_owned(), slot.clone()));
+        slot
+    }
+
+    async fn build(&self, host: Option<MediaHost<'_>>) -> Result<Client, ResolveError> {
+        let Some(host) = host else {
+            return public_client(&self.extra, self.allow_loopback)
+                .map_err(|_| ResolveError::Temporary);
+        };
+        let resolver = MediaResolver::new(host).await?;
+        let mut builder = base_builder(&self.extra).no_proxy().https_only(true);
+        if let Some(tunnel) = &resolver.tunnel {
+            builder = tunnel.bind(builder);
+            #[cfg(test)]
+            println!("media bound to verified Fake-IP tunnel");
+        }
+        builder
+            .dns_resolver(Arc::new(VerifiedResolver::Media(Arc::new(resolver))))
+            .build()
+            .map_err(|_| ResolveError::Temporary)
+    }
+
+    async fn send<'a, F>(
+        &self,
+        core: &Core,
+        target: &Target,
+        spec: &'a RequestSpec,
+        build: impl Fn(Option<MediaHost<'a>>) -> F,
+    ) -> Result<Response, UpstreamFailure>
+    where
+        F: std::future::Future<Output = Result<Client, ResolveError>> + Send,
+    {
+        let denied = || {
+            core.set_failure("media_incompatible");
+            failure_from_code("media_incompatible")
+        };
+        let host = core.policy.tunnel_host(&spec.url, spec.special_redirect);
+        // 空键只供普通公网解析器使用，不能复用已绑定隧道的连接。
+        let key = host.map(MediaHost::name).unwrap_or_default();
+        let mut retried = false;
+        loop {
+            let slot = self.slot(key);
+            let client = match tokio::time::timeout(
+                Duration::from_secs(5),
+                slot.get_or_try_init(|| build(host)),
+            )
+            .await
+            {
+                Ok(Ok(client)) => client,
+                Ok(Err(ResolveError::Denied)) => return Err(denied()),
+                result => {
+                    return Err(failure_from_code(core.report_transfer(
+                        target,
+                        TransferStage::Resolve,
+                        result.is_err(),
+                    )))
+                }
+            };
+            // 首次解析或重建连接池时可能发生账号切换。
+            if !core.policy.identity_current() {
+                core.set_failure("soop_login");
+                return Err(UpstreamFailure::new(
+                    "soop_login",
+                    "SOOP 观看权限需要重新确认",
+                    403,
+                ));
+            }
+            let err = match client
+                .request(spec.method.clone(), spec.url.clone())
+                .headers(spec.headers.clone())
+                .send()
+                .await
+            {
+                Ok(response) => return Ok(response),
+                Err(err) => err,
+            };
+            if resolve_error(&err) != Some(ResolveError::BindingChanged) {
+                return Err(classify_send_error(core, target, "", &err, false, false));
+            }
+            // 仅 DNS 建连前发现已验证的本机出口改变时重建。迟到的失败不能淘汰新池。
+            self.hosts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|(_, current)| !Arc::ptr_eq(current, &slot));
+            if retried {
+                core.set_failure("proxy_stale");
+                return Err(failure_from_code("proxy_stale"));
+            }
+            retried = true;
+        }
+    }
+}
+
 pub(crate) enum Egress {
     Direct {
-        client: Client,
+        client: Arc<DirectClients>,
     },
     Proxy {
         endpoint: Arc<ProxyEndpoint>,
@@ -117,6 +238,13 @@ pub(crate) fn authority_of(url: &Url) -> String {
     format!("{host}:{port}")
 }
 
+fn public_client(extra: &TlsExtra, allow_loopback: bool) -> Result<Client, reqwest::Error> {
+    base_builder(extra)
+        .no_proxy()
+        .dns_resolver(Arc::new(VerifiedResolver::Public { allow_loopback }))
+        .build()
+}
+
 /// 按传入路由构造固定出口；代理 HTTPS 目标时启动 127.0.0.1:0 的本机适配器并绑定短期令牌。
 pub(crate) async fn build_egress(
     route: &Route,
@@ -124,11 +252,7 @@ pub(crate) async fn build_egress(
     allow_loopback: bool,
 ) -> Result<(Egress, Option<TcpListener>, String), AppError> {
     if route.direct {
-        let client = base_builder(extra)
-            .no_proxy()
-            .dns_resolver(verified_resolver(allow_loopback))
-            .build()
-            .map_err(|_| config_error("无法初始化直连媒体客户端"))?;
+        let client = Arc::new(DirectClients::new(extra.clone(), allow_loopback));
         return Ok((Egress::Direct { client }, None, String::new()));
     }
     let raw = route
@@ -190,6 +314,7 @@ pub(crate) async fn build_egress(
 }
 
 pub(crate) struct RequestSpec {
+    pub(crate) special_redirect: bool,
     pub(crate) method: Method,
     pub(crate) url: Url,
     pub(crate) headers: HeaderMap,
@@ -255,8 +380,19 @@ pub(crate) async fn send_request_with_timeout(
     timeout: Duration,
 ) -> Result<Response, UpstreamFailure> {
     let authority = authority_of(&spec.url);
-    let (client, via_proxy, via_proxy_http) = match &core.egress {
-        Egress::Direct { client } => (client.clone(), false, false),
+    let (client, via_proxy_http) = match &core.egress {
+        Egress::Direct { client: clients } => {
+            let send = clients.send(core, target, &spec, |host| clients.build(host));
+            return tokio::time::timeout(timeout, send)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(failure_from_code(core.report_transfer(
+                        target,
+                        TransferStage::Headers,
+                        true,
+                    )))
+                });
+        }
         Egress::LocalOnly => {
             return Err(UpstreamFailure::new(
                 "media_incompatible",
@@ -270,11 +406,11 @@ pub(crate) async fn send_request_with_timeout(
             ..
         } => {
             if spec.url.scheme() == "http" {
-                (client_http.clone(), true, true)
+                (client_http.clone(), true)
             } else {
                 // HTTPS 目标经本机适配器：先登记本次隧道授权，请求结束（成功、失败或取消）后归还。
                 core.grant_tunnel(&authority);
-                (client_https.clone(), true, false)
+                (client_https.clone(), false)
             }
         }
     };
@@ -283,19 +419,23 @@ pub(crate) async fn send_request_with_timeout(
         req = req.headers(spec.headers);
     }
     let outcome = tokio::time::timeout(timeout, req.send()).await;
-    if via_proxy && !via_proxy_http {
+    if !via_proxy_http {
         core.release_tunnel_grant(&authority);
     }
     match outcome {
         Err(_) => {
-            if via_proxy && !via_proxy_http {
+            if !via_proxy_http {
                 if let Some(code) = core.take_tunnel_failure(&authority) {
                     return Err(failure_from_code(code));
                 }
             }
             // 响应头等待超时只说明本次请求/目标暂时无响应；明文 HTTP 经代理时无法据此证明
             // 共享代理端点不可用（真正建连失败会由 reqwest 连接错误单独归类），不得扩大影响。
-            Err(reported(core, target, Fault::TemporaryTarget))
+            Err(failure_from_code(core.report_transfer(
+                target,
+                TransferStage::Headers,
+                true,
+            )))
         }
         Ok(Ok(response)) => {
             // 已确认本次为明文 HTTP 经上游代理且收到 407：上游要求代理认证，暂停修复；
@@ -312,7 +452,7 @@ pub(crate) async fn send_request_with_timeout(
             target,
             &authority,
             &err,
-            via_proxy,
+            true,
             via_proxy_http,
         )),
     }
@@ -341,7 +481,7 @@ fn classify_send_error(
     via_proxy: bool,
     via_proxy_http: bool,
 ) -> UpstreamFailure {
-    if error_chain_has_denied(err) {
+    if resolve_error(err) == Some(ResolveError::Denied) {
         core.set_failure("media_incompatible");
         return failure_from_code("media_incompatible");
     }
@@ -368,7 +508,14 @@ fn classify_send_error(
         core.set_failure("media_tls");
         return failure_from_code("media_tls");
     }
-    reported(core, target, Fault::TemporaryTarget)
+    let stage = if resolve_error(err) == Some(ResolveError::Temporary) || err.is_dns() {
+        TransferStage::Resolve
+    } else if err.is_connect() {
+        TransferStage::Connect
+    } else {
+        TransferStage::Headers
+    };
+    failure_from_code(core.report_transfer(target, stage, err.is_timeout()))
 }
 
 // ===== 本机已授权 CONNECT 适配器（只服务本会话的 HTTPS 目标） =====
@@ -593,6 +740,118 @@ pub(crate) fn prune_tunnel_failures(list: &mut Vec<TunnelFailure>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn all_five_direct_media_routes_use_the_tunnel_aware_client() {
+        use crate::proxy::Purpose;
+        for platform in ["soop", "huya", "douyin", "bilibili", "douyu"] {
+            for endpoint in [None, Some("http://127.0.0.1:23456".to_string())] {
+                let route = Route::new(platform, Purpose::Media, endpoint, true, 0, None);
+                let (egress, adapter, _) = build_egress(&route, &TlsExtra::default(), false)
+                    .await
+                    .unwrap();
+                assert!(adapter.is_none());
+                assert!(
+                    matches!(egress, Egress::Direct {client} if !client.allow_loopback && client.hosts.lock().unwrap().is_empty())
+                );
+            }
+        }
+        let proxy = Route::new(
+            "soop",
+            Purpose::Media,
+            Some("http://127.0.0.1:23456".into()),
+            false,
+            0,
+            None,
+        );
+        let (egress, adapter, _) = build_egress(&proxy, &TlsExtra::default(), false)
+            .await
+            .unwrap();
+        assert!(matches!(egress, Egress::Proxy { .. }));
+        assert!(adapter.is_some());
+    }
+
+    #[tokio::test]
+    async fn soop_rebinds_only_after_a_verified_change_and_retries_at_most_once() {
+        use super::super::session::resource_tests::test_core;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct TestDns(ResolveError);
+        impl reqwest::dns::Resolve for TestDns {
+            fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+                let error = self.0;
+                Box::pin(async move { Err(error.into()) })
+            }
+        }
+        let url = "https://edge.sooplive.com/live/chunk.ts";
+        let spec = RequestSpec {
+            special_redirect: false,
+            url: Url::parse(url).unwrap(),
+            method: Method::GET,
+            headers: HeaderMap::new(),
+        };
+        let target = Target::from_url(&spec.url).unwrap();
+        use ResolveError::{BindingChanged, Denied};
+        for (first, next, expected, code) in [
+            (Denied, BindingChanged, 1, "media_incompatible"),
+            (BindingChanged, Denied, 2, "media_incompatible"),
+            (BindingChanged, BindingChanged, 2, "proxy_stale"),
+        ] {
+            let core = test_core("soop", url);
+            let clients = DirectClients::new(TlsExtra::default(), false);
+            let other = clients.slot("playlist.sooplive.com");
+            let builds = AtomicUsize::new(0);
+            let result = clients
+                .send(&core, &target, &spec, |host| {
+                    assert_eq!(host.unwrap().name(), "edge.sooplive.com");
+                    let error = if builds.fetch_add(1, Ordering::Relaxed) == 0 {
+                        first
+                    } else {
+                        next
+                    };
+                    async move {
+                        Ok(Client::builder()
+                            .no_proxy()
+                            .dns_resolver(Arc::new(TestDns(error)))
+                            .build()
+                            .unwrap())
+                    }
+                })
+                .await;
+            assert_eq!(result.unwrap_err().code, code);
+            assert_eq!(builds.load(Ordering::Relaxed), expected);
+            assert!(Arc::ptr_eq(&other, &clients.slot("playlist.sooplive.com")));
+        }
+    }
+
+    #[tokio::test]
+    async fn soop_concurrent_fragments_reuse_one_host_pool_with_bounded_lifetime() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let clients = DirectClients::new(TlsExtra::default(), false);
+        let initialized = AtomicUsize::new(0);
+        let tasks = (0..1000).map(|_| async {
+            let slot = clients.slot("edge.sooplive.com");
+            slot.get_or_init(|| async {
+                initialized.fetch_add(1, Ordering::Relaxed);
+                tokio::task::yield_now().await;
+                Client::builder().no_proxy().build().unwrap()
+            })
+            .await;
+        });
+        futures_util::future::join_all(tasks).await;
+        assert_eq!(initialized.load(Ordering::Relaxed), 1);
+        let slot = clients.slot("edge.sooplive.com");
+        let first = Arc::downgrade(&slot);
+        drop(slot);
+        for i in 0..100 {
+            let fresh = clients.slot(&format!("cdn-{i}.sooplive.com"));
+            assert!(fresh.get().is_none());
+        }
+        assert_eq!(clients.hosts.lock().unwrap().len(), 8);
+        assert!(first.upgrade().is_none());
+        let last = Arc::downgrade(&clients.slot("cdn-99.sooplive.com"));
+        drop(clients);
+        assert!(last.upgrade().is_none());
+    }
 
     #[test]
     fn authority_keeps_hostname_and_handles_ipv6() {

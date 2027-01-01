@@ -79,7 +79,7 @@ impl PlatformAdapter for HuyaAdapter {
             )));
         }
 
-        Ok(parse_room_info_body(&body, &room.room_key))
+        parse_room_info_body(&body, &room.room_key)
     }
 
     async fn stream_plan(&self, room: &RoomRef, qn: u32) -> Result<StreamPlan, PlatformError> {
@@ -93,7 +93,7 @@ impl PlatformAdapter for HuyaAdapter {
             )));
         }
         // 重播房间的 isOn 也是 true，但它不是直播；不拦住会把回放当成直播录制。
-        if !parse_is_on(&body) || parse_is_replay(&body) {
+        if !checked_live_state(&body)? {
             return Err(PlatformError::NotLive);
         }
 
@@ -388,7 +388,7 @@ fn is_room_not_found(body: &str) -> bool {
         return true;
     }
     if body.contains("该主播涉嫌违规")
-        || parse_is_on(body)
+        || parse_is_on(body) == Some(true)
         || parse_is_replay(body)
         || page_room_title_attr(body) != Some(Some("的直播间"))
     {
@@ -458,7 +458,7 @@ fn is_empty_str(obj: &Value, key: &str) -> bool {
 }
 
 /// 从房间页正文解析 RoomInfo；未开播（含封禁、重播）时不能带上一场的旧开播时间与在线人数。
-fn parse_room_info_body(body: &str, room_key: &str) -> RoomInfo {
+fn parse_room_info_body(body: &str, room_key: &str) -> Result<RoomInfo, PlatformError> {
     let banned = body.contains("该主播涉嫌违规");
     let nick = field(body, "nick")
         .map(unescape)
@@ -467,12 +467,11 @@ fn parse_room_info_body(body: &str, room_key: &str) -> RoomInfo {
     let parsed_title = parse_huya_title(body);
     let room_name = parsed_title.text;
 
-    let is_on = parse_is_on(body);
     let replay = parse_is_replay(body);
     // 封禁房间返回「未开播」而不是错误，避免监控每轮都重试（docs/07 §5.5）。
     // 重播房间的 `isOn` 仍是 true，但 `is_replay=1`；按未开播处理，
     // 否则会把一段回放当成直播去录制，且回放源不提供 4K。
-    let is_live = is_on && !banned && !replay;
+    let is_live = checked_live_state(body)?;
     let started_at = is_live
         .then(|| number_field::<i64>(body, "startTime").filter(|value| *value > 0))
         .flatten();
@@ -490,7 +489,7 @@ fn parse_room_info_body(body: &str, room_key: &str) -> RoomInfo {
     crate::scene::mark_title_from_response(&mut extra, !banned && parsed_title.from_response);
     crate::scene::mark_title_explicit_empty(&mut extra, !banned && parsed_title.explicit_empty);
 
-    RoomInfo {
+    Ok(RoomInfo {
         host_name: nick,
         room_name: if banned {
             "该主播涉嫌违规，正在整改中".to_string()
@@ -507,7 +506,7 @@ fn parse_room_info_body(body: &str, room_key: &str) -> RoomInfo {
         // 是同一个直播间，添加/导入时必须归一到同一行。
         stable_id: stable_room_id(body),
         extra,
-    }
+    })
 }
 
 /// 选中的画质档：bitrate 直接进 ratio 参数，qn 用于前端显示实际画质。
@@ -1601,29 +1600,37 @@ fn stable_room_id(body: &str) -> Option<String> {
         .map(|value| value.to_string())
 }
 
-fn parse_is_on(body: &str) -> bool {
-    let needle = "\"isOn\":";
-    let Some(start) = body.find(needle) else {
-        return false;
-    };
-    let rest = body[start + needle.len()..].trim_start();
-    rest.starts_with("true") || rest.starts_with("\"true\"")
+fn parse_is_on(body: &str) -> Option<bool> {
+    let (_, rest) = body.split_once(r#""isOn""#)?;
+    let rest = rest.trim_start().strip_prefix(':')?.trim_start();
+    let end = rest.find([',', '}'])?;
+    match rest[..end].trim() {
+        "true" | r#""true""# => Some(true),
+        "false" | r#""false""# => Some(false),
+        _ => None,
+    }
+}
+
+/// HTTP 200 也可能是验证页或残缺 HTML。房态和取流都只接受明确证据。
+fn checked_live_state(body: &str) -> Result<bool, PlatformError> {
+    if body.contains("该主播涉嫌违规") || parse_is_replay(body) {
+        return Ok(false);
+    }
+    parse_is_on(body).ok_or_else(|| PlatformError::Parse("虎牙页面缺少有效的开播状态".into()))
 }
 
 /// 虎牙回放房间仍然返回 isOn=true，但会同时给 is_replay=1（页面文案「重播中」）。
 /// 只看 isOn 会把回放当直播，录制到一段 VOD；回放源也不提供 4K。
 fn parse_is_replay(body: &str) -> bool {
-    let needle = "\"is_replay\":";
-    let mut rest = body;
-    // 页面里可能先出现一个 false 的开关，再出现房间级的 true；逐个看，任意一个为真即重播。
-    while let Some(start) = rest.find(needle) {
-        let tail = rest[start + needle.len()..].trim_start();
-        if tail.starts_with('1') || tail.starts_with("\"1\"") {
-            return true;
-        }
-        rest = tail;
-    }
-    body.contains("\"live_status_text\":\"重播中\"")
+    let needle = r#""is_replay""#;
+    // 页面可能有多个标志，只接受完整的 1，避免截断或 10 等非法值触发下播。
+    body.split(needle).skip(1).any(|tail| {
+        let Some(tail) = tail.trim_start().strip_prefix(':') else {
+            return false;
+        };
+        tail.find([',', '}'])
+            .is_some_and(|end| matches!(tail[..end].trim(), "1" | r#""1""#))
+    }) || body.contains("\"live_status_text\":\"重播中\"")
 }
 
 /// 页面里的字符串是 JSON 转义过的，中文会写成 \uXXXX，emoji 为 UTF-16 代理对 \uD8xx\uDCxx。
@@ -3253,7 +3260,7 @@ mod tests {
             旧文本
         </h2>
         {"nick":"主播","introduction":"JSON 介绍","roomName":"旧预告","isOn":true,"startTime":1793092036,"totalCount":12345}"#;
-        let live = parse_room_info_body(body, "660000");
+        let live = parse_room_info_body(body, "660000").unwrap();
         assert_eq!(live.room_name, "A&B \"决赛\" 你好");
         assert_eq!(live.extra["titleSource"], "J_roomTitle");
         assert!(crate::scene::title_from_response(&live));
@@ -3264,13 +3271,13 @@ mod tests {
         assert!(!crate::scene::explicit_empty_title(&live));
 
         let single_quoted = r#"<h2 title='It&#39;s &lt;live&gt;' id='J_roomTitle'></h2>{"nick":"主播","isOn":true}"#;
-        let info = parse_room_info_body(single_quoted, "660000");
+        let info = parse_room_info_body(single_quoted, "660000").unwrap();
         assert_eq!(info.room_name, "It's <live>");
         assert_eq!(info.extra["titleSource"], "J_roomTitle");
 
         let entity_blank =
             r#"<h2 id="J_roomTitle" title="&nbsp;"></h2>{"nick":"主播","isOn":true}"#;
-        let blank = parse_room_info_body(entity_blank, "660000");
+        let blank = parse_room_info_body(entity_blank, "660000").unwrap();
         assert!(crate::scene::usable_title(&blank).is_none());
         assert!(
             !crate::scene::explicit_empty_title(&blank),
@@ -3284,7 +3291,7 @@ mod tests {
         let intro = parse_room_info_body(
             r#"{"nick":"主播","introduction":"本场介绍标题","roomName":"旧预告","isOn":true,"startTime":1793092036,"totalCount":12345}"#,
             "660000",
-        );
+        ).unwrap();
         assert_eq!(intro.room_name, "本场介绍标题");
         assert_eq!(intro.extra["titleSource"], "introduction");
         assert!(crate::scene::title_from_response(&intro));
@@ -3298,7 +3305,7 @@ mod tests {
         let missing_room_name = parse_room_info_body(
             r#"{"nick":"主播","introduction":"A\u0026amp;B","isOn":true,"startTime":1793092036,"totalCount":12345}"#,
             "660000",
-        );
+        ).unwrap();
         assert_eq!(missing_room_name.room_name, "A&B");
         assert_eq!(missing_room_name.extra["titleSource"], "introduction");
         assert_eq!(
@@ -3310,7 +3317,7 @@ mod tests {
         let room_name = parse_room_info_body(
             r#"{"nick":"主播","roomName":"本场 roomName","isOn":true,"startTime":1793092036,"totalCount":12345}"#,
             "660000",
-        );
+        ).unwrap();
         assert_eq!(room_name.room_name, "本场 roomName");
         assert_eq!(room_name.extra["titleSource"], "roomName");
         assert_eq!(
@@ -3325,7 +3332,7 @@ mod tests {
             let page = format!(
                 r#"<h2 id="J_roomTitle" title="{blank}"></h2>{{"nick":"主播","introduction":"本场介绍","roomName":"旧预告","isOn":true,"startTime":1793092036,"totalCount":12345}}"#
             );
-            let info = parse_room_info_body(&page, "660000");
+            let info = parse_room_info_body(&page, "660000").unwrap();
             assert_eq!(info.extra["titleSource"], "J_roomTitle");
             assert!(
                 crate::scene::explicit_empty_title(&info),
@@ -3336,7 +3343,7 @@ mod tests {
             let intro = format!(
                 r#"{{"nick":"主播","introduction":"{blank}","roomName":"旧预告","isOn":true,"startTime":1793092036,"totalCount":12345}}"#
             );
-            let info = parse_room_info_body(&intro, "660000");
+            let info = parse_room_info_body(&intro, "660000").unwrap();
             assert_eq!(info.extra["titleSource"], "introduction");
             assert!(
                 crate::scene::explicit_empty_title(&info),
@@ -3350,7 +3357,7 @@ mod tests {
             let room = format!(
                 r#"{{"nick":"主播","roomName":"{blank}","isOn":true,"startTime":1793092036,"totalCount":12345}}"#
             );
-            let info = parse_room_info_body(&room, "660000");
+            let info = parse_room_info_body(&room, "660000").unwrap();
             assert_eq!(info.extra["titleSource"], "roomName");
             assert!(crate::scene::explicit_empty_title(&info));
             assert!(crate::scene::usable_title(&info).is_none());
@@ -3360,7 +3367,7 @@ mod tests {
         let missing_attr = parse_room_info_body(
             r#"<h2 id="J_roomTitle"></h2>{"nick":"主播","introduction":"本场介绍","roomName":"旧预告","isOn":true}"#,
             "660000",
-        );
+        ).unwrap();
         assert_eq!(missing_attr.extra["titleSource"], "J_roomTitle");
         assert!(!crate::scene::explicit_empty_title(&missing_attr));
         assert!(crate::scene::usable_title(&missing_attr).is_none());
@@ -3371,7 +3378,7 @@ mod tests {
             r#"{"nick":"主播","roomName":123,"introduction":123,"isOn":true}"#,
             r#"{"nick":"主播","introduction":null,"roomName":null,"isOn":true}"#,
         ] {
-            let info = parse_room_info_body(raw, "660000");
+            let info = parse_room_info_body(raw, "660000").unwrap();
             assert_eq!(info.extra["titleSource"], "missing");
             assert!(
                 !crate::scene::explicit_empty_title(&info),
@@ -3386,7 +3393,7 @@ mod tests {
             r#"{"nick":"主播","roomName":"undefined","isOn":true}"#,
             r#"{"nick":"主播","roomName":"-","isOn":true}"#,
         ] {
-            let info = parse_room_info_body(raw, "660000");
+            let info = parse_room_info_body(raw, "660000").unwrap();
             assert!(
                 !crate::scene::explicit_empty_title(&info),
                 "占位词不是明确空: {raw}"
@@ -3397,7 +3404,8 @@ mod tests {
         let empty_intro_blocks_preview = parse_room_info_body(
             r#"{"nick":"主播","introduction":"","roomName":"-","isOn":true}"#,
             "660000",
-        );
+        )
+        .unwrap();
         assert_eq!(
             empty_intro_blocks_preview.extra["titleSource"],
             "introduction"
@@ -3408,20 +3416,53 @@ mod tests {
         assert!(crate::scene::usable_title(&empty_intro_blocks_preview).is_none());
 
         let offline =
-            parse_room_info_body(r#"{"nick":"主播","roomName":"","isOn":false}"#, "660000");
+            parse_room_info_body(r#"{"nick":"主播","roomName":"","isOn":false}"#, "660000")
+                .unwrap();
         assert!(!crate::scene::explicit_empty_title(&offline));
+    }
+
+    #[test]
+    fn invalid_success_pages_never_become_offline_or_not_live() {
+        for page in [
+            "",
+            "<html>请完成验证</html>",
+            r#"{"isOn":null}"#,
+            r#"{"isOn":false"#,
+            r#"{"isOn":trueish}"#,
+            r#"{"isOn":"unknown"}"#,
+            r#"{"is_replay":1"#,
+            r#"{"is_replay":10}"#,
+        ] {
+            assert!(matches!(
+                parse_room_info_body(page, "660000"),
+                Err(PlatformError::Parse(_))
+            ));
+            assert!(matches!(
+                checked_live_state(page),
+                Err(PlatformError::Parse(_))
+            ));
+        }
+        for page in [
+            r#"{"isOn" : "false"}"#,
+            "该主播涉嫌违规",
+            r#"{"is_replay":1}"#,
+            r#"{"isOn":true,"is_replay" : "1"}"#,
+        ] {
+            assert!(!parse_room_info_body(page, "660000").unwrap().is_live);
+        }
+        assert!(checked_live_state(r#"{"isOn" : true}"#).unwrap());
     }
 
     #[test]
     fn offline_and_replay_rooms_drop_stale_start_time_and_online() {
         let offline = r#"{"nick":"主播","roomName":"标题","isOn":false,"startTime":1793092036,"totalCount":12345,"profileRoom":660000}"#;
-        let info = parse_room_info_body(offline, "660000");
+        let info = parse_room_info_body(offline, "660000").unwrap();
         assert!(!info.is_live);
         assert_eq!(info.started_at, None, "离线房间不能带上一场的旧开播时间");
         assert_eq!(info.online, Some(0), "离线房间在线人数应归零");
 
         let replay = r#"<h2 id="J_roomTitle" title="本场回放"></h2>{"nick":"主播","roomName":"重播","isOn":true,"is_replay":"1","startTime":1793092036,"totalCount":12345,"profileRoom":660000}"#;
-        let info = parse_room_info_body(replay, "660000");
+        let info = parse_room_info_body(replay, "660000").unwrap();
         assert!(!info.is_live);
         assert_eq!(info.started_at, None, "重播房间不能带上一场的旧开播时间");
         assert_eq!(info.online, Some(0), "重播房间在线人数应归零");
@@ -3429,7 +3470,7 @@ mod tests {
         assert!(!crate::scene::explicit_empty_title(&info));
 
         let banned = r#"该主播涉嫌违规 <h2 id="J_roomTitle" title="本场标题"></h2>{"nick":"主播","roomName":"标题","isOn":true,"startTime":1793092036,"totalCount":12345}"#;
-        let info = parse_room_info_body(banned, "660000");
+        let info = parse_room_info_body(banned, "660000").unwrap();
         assert!(!info.is_live);
         assert_eq!(info.room_name, "该主播涉嫌违规，正在整改中");
         assert_eq!(info.started_at, None);
@@ -3438,7 +3479,7 @@ mod tests {
         assert!(!crate::scene::explicit_empty_title(&info));
 
         let live = r#"{"nick":"主播","roomName":"标题","isOn":true,"startTime":1793092036,"totalCount":12345,"profileRoom":660000}"#;
-        let info = parse_room_info_body(live, "660000");
+        let info = parse_room_info_body(live, "660000").unwrap();
         assert!(info.is_live);
         assert_eq!(info.started_at, Some(1793092036));
         assert_eq!(info.online, Some(12345));
@@ -3446,9 +3487,9 @@ mod tests {
 
     #[test]
     fn parses_is_on_and_unescapes() {
-        assert!(parse_is_on(r#"{"isOn":true,"x":1}"#));
-        assert!(parse_is_on(r#"{"isOn":"true"}"#));
-        assert!(!parse_is_on(r#"{"isOn":false}"#));
+        assert_eq!(parse_is_on(r#"{"isOn":true,"x":1}"#), Some(true));
+        assert_eq!(parse_is_on(r#"{"isOn":"true"}"#), Some(true));
+        assert_eq!(parse_is_on(r#"{"isOn":false}"#), Some(false));
         assert_eq!(unescape(r#"\u4e2d\u6587"#), "中文");
         assert_eq!(unescape(r#"\uD83D\uDE00\u4e2d"#), "😀中");
         assert_eq!(

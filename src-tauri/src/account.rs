@@ -6,7 +6,7 @@
 //! 3. 两条路径都取、合并并校验 SESSDATA/bili_jct/DedeUserID，再打一次 nav 确认身份，最后落库；
 //! 4. 扫码返回的 refresh_token 以 ac_time_value 并入 Cookie，之后由 refresh_loop 自动续期。
 //!
-//! 斗鱼有独立的扫码/续期模块；抖音、虎牙走粘贴 Cookie（抖音会校验并定期复验）。
+//! 斗鱼、虎牙支持扫码和手动 Cookie，抖音支持手动 Cookie。各平台独立维护登录状态。
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -18,6 +18,7 @@ use serde::Deserialize;
 use sha2::Sha256;
 use tauri::{Emitter, Manager};
 
+pub(crate) mod recovery;
 use crate::credential;
 use crate::db::{now_ts, CredentialRefreshRow, CredentialRow, Db};
 use crate::error::AppError;
@@ -149,9 +150,98 @@ pub(crate) async fn wait_for_account_route(platform: &str, url: &str) {
     }
 }
 
-/// 在持有 `credential_write_guard()` 时把凭据从 ok 翻成 expired。
+fn suspend_current(db: &Db, row: &CredentialRow, generation: u64) -> bool {
+    let _guard = credential_write_guard();
+    let platform = &row.platform;
+    if credential::generation(platform) != generation
+        || !credential::is_ok(platform)
+        || credential::get(platform).as_deref() != Some(&row.cookie)
+    {
+        return false;
+    }
+    // 存储异常也不能继续注入已被拒绝的短票。保留内存暂挂并由维护循环续期。
+    if !matches!(db.suspend_credential(platform), Ok(true)) {
+        tracing::warn!(platform, "未能保存暂挂状态，本次运行仍将等待续期");
+    }
+    credential::set_status(platform, "suspended");
+    true
+}
+
+/// 每个平台的维护循环只持有一个计时器。暂挂不受日常换票失败的 6 小时退避限制。
+#[derive(Default)]
+pub(crate) struct SuspensionRetry {
+    generation: Option<u64>,
+    attempts: usize,
+}
+
+impl SuspensionRetry {
+    fn delay(&mut self, generation: u64) -> Duration {
+        if self.generation != Some(generation) {
+            self.generation = Some(generation);
+            self.attempts = 0;
+        }
+        Duration::from_secs([60, 300, 900, 1800][self.attempts.min(3)])
+    }
+
+    pub(crate) async fn wait(
+        &mut self,
+        platform: &str,
+        normal: Duration,
+        wake: &tokio::sync::Notify,
+    ) -> Option<u64> {
+        loop {
+            let generation = credential::generation(platform);
+            let suspended = credential::is_suspended(platform);
+            // 代理恢复后的合并补查沿用零等待。切换账号后旧代次不再强制换票。
+            if suspended && normal.is_zero() && self.generation == Some(generation) {
+                return Some(generation);
+            }
+            let delay = if suspended {
+                self.delay(generation)
+            } else {
+                normal
+            };
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {},
+                _ = wake.notified() => {
+                    // 进入暂挂时只切换计时器，不能因唤醒又立即换票。
+                    if credential::is_suspended(platform) { continue; }
+                    return None;
+                }
+            }
+            if !credential::is_suspended(platform) {
+                return None;
+            }
+            if suspended && credential::generation(platform) == generation {
+                self.attempts = self.attempts.saturating_add(1);
+                return Some(generation);
+            }
+        }
+    }
+}
+
+/// 短票已被明确拒绝，但长期凭据仍有机会续期。监控暂时走匿名通道，不发过期通知。
+pub(crate) fn suspend_rejected(
+    db: &Db,
+    app: &tauri::AppHandle,
+    row: &CredentialRow,
+    generation: u64,
+) {
+    if suspend_current(db, row, generation) {
+        match row.platform.as_str() {
+            "douyu" => crate::douyu_auth::MAINTENANCE_WAKE.notify_one(),
+            "huya" => crate::huya_auth::MAINTENANCE_WAKE.notify_one(),
+            _ => {}
+        }
+        clear_platform_stream_cache(app, &row.platform);
+        emit_account_refresh(app);
+        tracing::info!(platform = %row.platform, "登录暂不可用，切换匿名监控等待续期");
+    }
+}
+
+/// 在持有 `credential_write_guard()` 时把可用或暂挂的凭据翻成 expired。
 ///
-/// 并发检测到过期时只有第一处能看到实时状态仍为 ok，其余调用直接跳过，
+/// 并发检测到过期时只有第一处能看到实时状态尚未过期，其余调用直接跳过，
 /// 调用方只在本函数返回 true 时发一次失效通知。
 pub(crate) fn mark_expired_once_locked(db: &Db, platform: &str, row: &CredentialRow) -> bool {
     if row.status == "expired" {
@@ -161,7 +251,7 @@ pub(crate) fn mark_expired_once_locked(db: &Db, platform: &str, row: &Credential
         tracing::info!(platform, "标记过期前发现 Cookie 已更新，跳过");
         return false;
     }
-    if !credential::is_ok(platform) {
+    if !credential::is_ok(platform) && !credential::is_suspended(platform) {
         tracing::debug!(platform, "标记过期前实时状态已非正常，跳过");
         return false;
     }
@@ -173,7 +263,7 @@ pub(crate) fn mark_expired_once_locked(db: &Db, platform: &str, row: &Credential
         tracing::warn!(platform, "标记过期时账号已被删除");
         return false;
     };
-    if live.cookie != row.cookie || live.status != "ok" {
+    if live.cookie != row.cookie || !matches!(live.status.as_str(), "ok" | "suspended") {
         tracing::info!(platform, "标记过期前账号状态或 Cookie 已变化，跳过");
         return false;
     }
@@ -337,6 +427,12 @@ pub(crate) fn info_for_row(db: &Db, row: &CredentialRow) -> CredentialInfo {
         _ => false,
     };
     let mut info = info_with_refresh(row, refreshable, load_refresh_status(db, &row.platform));
+    if row.status == "suspended" || (credential::is_suspended(&row.platform) && row.status == "ok")
+    {
+        // IPC 的登录状态保留 ok，等待续期通过独立的 refresh_status 展示。
+        info.status = "ok".into();
+        info.refresh_status.outcome = "suspended".into();
+    }
     if row.platform == "soop" && crate::soop_auth::verifying() {
         // The on-disk expiry lock protects a pending password submission across crashes.
         info.status = "ok".into();
@@ -1221,6 +1317,8 @@ async fn refresh_bilibili_with_tokens(
     };
     clear_platform_stream_cache(app, "bilibili");
 
+    recheck_recordings(app, "bilibili", "bilibili_refreshed");
+
     // 确认接口必须用「新 bili_jct + 旧 refresh_token」，顺序错了会 400。
     let confirm_url = format!("{PASSPORT}/x/passport-login/web/confirm/refresh");
     let confirm_form = [("csrf", new_jct), ("refresh_token", old_token.clone())];
@@ -1330,6 +1428,30 @@ pub async fn refresh_loop(db: std::sync::Arc<Db>, app: tauri::AppHandle) {
                 tracing::info!(platform = "bilibili", "续期循环被唤醒，立即重新检查");
             }
         }
+    }
+}
+
+pub(crate) fn check_unavailable() -> AppError {
+    AppError::Platform {
+        code: "account_check_unavailable",
+        message: "暂时无法确认登录状态，请稍后重试".into(),
+    }
+}
+
+async fn recover_bilibili(db: &Db, app: &tauri::AppHandle) -> Result<(), AppError> {
+    if credential::get("bilibili").is_some_and(|c| credential::has_refresh_token(&c)) {
+        refresh_bilibili_cookie(db, app).await?;
+    } else if let Some(err) = revalidate_pass(db, app).await {
+        return Err(err);
+    }
+    Ok(())
+}
+
+pub(crate) fn recheck_recordings(app: &tauri::AppHandle, platform: &str, reason: &'static str) {
+    if let Some(state) = app.try_state::<crate::state::AppState>() {
+        state
+            .recorder
+            .recheck_all_quality(app, state.broker.clone(), platform, reason);
     }
 }
 
@@ -1462,6 +1584,7 @@ pub(crate) fn store_account_locked(
         tracing::warn!(platform, account = %account.name, error = %err, "保存平台凭据失败");
         err
     })?;
+    recovery::replaced_locked(platform);
     credential::set(platform, cookie);
     // 新登录/新 Cookie 的续期状态从零开始，不能沿用上一份凭据的检查结果。
     if let Err(err) = db.clear_credential_refresh(platform) {
@@ -1540,6 +1663,7 @@ pub fn delete(db: &Db, platform: &str) -> Result<(), AppError> {
         tracing::warn!(platform, error = %err, "删除平台凭据失败");
         err
     })?;
+    recovery::replaced_locked(platform);
     credential::remove(platform);
     if platform == "douyu" {
         crate::douyu_auth::invalidate_qr();
@@ -1574,6 +1698,7 @@ pub async fn revalidate(db: &Db, app: &tauri::AppHandle) {
     loop {
         match revalidate_pass(db, app).await {
             None => break,
+            Some(err) if !error_is_proxy_blocked(&err) => break,
             Some(err) => {
                 tracing::warn!(
                     platform = "bilibili",
@@ -1586,13 +1711,13 @@ pub async fn revalidate(db: &Db, app: &tauri::AppHandle) {
     }
 }
 
-/// 返回 Some 仅表示被代理阻断、尚未完成任何验证；恢复后由外层合并补查一次。
+/// 复验未完成时向手动调用方传递错误，不能把上次状态当成本次成功。
 async fn revalidate_pass(db: &Db, app: &tauri::AppHandle) -> Option<AppError> {
     let rows = match db.credentials() {
         Ok(rows) => rows,
         Err(err) => {
             tracing::warn!(error = %err, "读取平台凭据失败，跳过登录态复验");
-            return None;
+            return Some(err);
         }
     };
     let mut checked = 0usize;
@@ -1637,6 +1762,10 @@ async fn revalidate_pass(db: &Db, app: &tauri::AppHandle) -> Option<AppError> {
                         );
                         clear_platform_stream_cache(app, "bilibili");
                         emit_account_refresh(app);
+                        if row.status == "expired" {
+                            drop(_guard);
+                            recheck_recordings(app, "bilibili", "bilibili_revalidated");
+                        }
                     }
                     Ok(false) => {
                         tracing::warn!(platform = "bilibili", "复验通过但账号已被删除，跳过写回")
@@ -1680,7 +1809,7 @@ async fn revalidate_pass(db: &Db, app: &tauri::AppHandle) -> Option<AppError> {
                 // 网络抖动、平台临时错误不代表 Cookie 失效：保留上次状态，等下一轮。
                 if !matches!(err, AppError::User(_)) {
                     tracing::warn!(platform = "bilibili", "登录态复验暂时不可用，保留原状态");
-                    continue;
+                    return Some(err);
                 }
                 let _guard = credential_write_guard();
                 let cookie_unchanged =
@@ -1713,6 +1842,60 @@ async fn revalidate_pass(db: &Db, app: &tauri::AppHandle) -> Option<AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suspended_retry_backoff_is_bounded_and_new_ticket_restarts_at_one_minute() {
+        let mut retry = SuspensionRetry::default();
+        for expected in [60, 300, 900, 1800, 1800] {
+            assert_eq!(retry.delay(7).as_secs(), expected);
+            retry.attempts += 1;
+        }
+        assert_eq!(retry.delay(8).as_secs(), 60);
+        assert_eq!(retry.attempts, 0);
+    }
+
+    #[tokio::test]
+    async fn suspended_timer_rechecks_generation_and_wakes_on_recovery() {
+        let platform = "unit-suspended-timer";
+        let wake = tokio::sync::Notify::new();
+        let mut retry = SuspensionRetry::default();
+        credential::set(platform, "fixture=old");
+        credential::set_status(platform, "suspended");
+        let generation = credential::generation(platform);
+        let short = Duration::from_millis(20);
+        wake.notify_one();
+        // 通知不应重复换票，同时短暂等待不会提前耗掉第一轮重试。
+        assert!(tokio::time::timeout(
+            short,
+            retry.wait(platform, Duration::from_secs(1800), &wake)
+        )
+        .await
+        .is_err());
+        assert_eq!(retry.attempts, 0);
+        assert_eq!(
+            retry.wait(platform, Duration::ZERO, &wake).await,
+            Some(generation)
+        );
+        credential::set(platform, "fixture=other");
+        credential::set_status(platform, "suspended");
+        assert!(
+            tokio::time::timeout(short, retry.wait(platform, Duration::ZERO, &wake))
+                .await
+                .is_err()
+        );
+        let wait = retry.wait(platform, Duration::from_secs(3600), &wake);
+        tokio::pin!(wait);
+        assert!(tokio::time::timeout(short, &mut wait).await.is_err());
+        credential::set_status(platform, "ok");
+        wake.notify_one();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), wait)
+                .await
+                .unwrap(),
+            None
+        );
+        credential::remove(platform);
+    }
 
     #[test]
     fn only_the_current_qr_confirmation_reaches_the_account_write() {
@@ -2095,6 +2278,18 @@ mod tests {
         };
         db.save_credential(&row).unwrap();
         credential::set(platform, &row.cookie);
+
+        let generation = credential::generation(platform);
+        assert!(suspend_current(&db, &row, generation));
+        assert!(!suspend_current(&db, &row, generation));
+        assert!(!credential::is_ok(platform));
+        assert_eq!(info_for_row(&db, &row).refresh_status.outcome, "suspended");
+        assert_eq!(db.credentials().unwrap()[0].status, "suspended");
+        db.save_credential(&row).unwrap();
+        credential::set(platform, &row.cookie);
+        assert!(credential::is_ok(platform));
+        assert!(!suspend_current(&db, &row, generation));
+        assert!(suspend_current(&db, &row, credential::generation(platform)));
 
         let notifications = AtomicUsize::new(0);
         let barrier = Barrier::new(4);

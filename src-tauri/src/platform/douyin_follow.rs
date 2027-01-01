@@ -89,7 +89,7 @@ async fn get_json(url: &str, cookie: &str) -> Result<Value, PlatformError> {
         if matches!(code, 401 | 403) {
             return Err(PlatformError::Upstream {
                 code: code as i64,
-                message: "抖音登录态已失效，请重新登录".into(),
+                message: "抖音接口拒绝访问".into(),
             });
         }
         if matches!(code, 412 | 429) {
@@ -131,7 +131,7 @@ async fn identity(cookie: &str) -> Result<Identity, PlatformError> {
         let message = root
             .get("status_msg")
             .and_then(Value::as_str)
-            .unwrap_or("抖音登录态已失效，请重新登录");
+            .unwrap_or("抖音个人信息查询失败");
         return Err(PlatformError::Upstream {
             code,
             message: message.to_string(),
@@ -503,14 +503,11 @@ pub(crate) async fn fetch_live_follows() -> Result<Vec<DouyinLiveFollow>, Platfo
         if matches!(code, 401 | 403) {
             return Err(PlatformError::Upstream {
                 code: code as i64,
-                message: "抖音登录态已失效，请重新登录".into(),
+                message: "抖音接口拒绝访问".into(),
             });
         }
         if matches!(code, 412 | 429) {
-            return Err(PlatformError::Upstream {
-                code: code as i64,
-                message: format!("抖音关注在播列表请求被限流（HTTP {code}）"),
-            });
+            return Err(PlatformError::upstream_limit("抖音", &response));
         }
         return Err(PlatformError::Network(format!(
             "{} → HTTP {code}",

@@ -253,10 +253,12 @@ export function platformMetricSummary(center: TaskCenter) {
   let legacyPaused = 0;
   let authOk = 0;
   let authExpired = 0;
+  let authSuspended = 0;
   let authNone = 0;
   let authUnknown = 0;
   for (const platform of center.platforms) {
     if (platform.auth === "ok") authOk += 1;
+    else if (platform.auth === "suspended") authSuspended += 1;
     else if (platform.auth === "expired") authExpired += 1;
     else if (platform.auth === "none") authNone += 1;
     else authUnknown += 1;
@@ -275,6 +277,7 @@ export function platformMetricSummary(center: TaskCenter) {
     connected,
     authOk,
     authExpired,
+    authSuspended,
     authNone,
     authUnknown,
     authKnown: connected - authUnknown,
@@ -287,7 +290,7 @@ export function platformMetricSummary(center: TaskCenter) {
 export function accountMetricDisplay(
   metrics: Pick<
     ReturnType<typeof platformMetricSummary>,
-    "authOk" | "authExpired" | "authKnown"
+    "authOk" | "authExpired" | "authSuspended" | "authKnown"
   >,
 ): { value: string; tone: "neutral" | "ok" | "warn" } {
   const known = Math.max(0, metrics.authKnown);
@@ -295,7 +298,7 @@ export function accountMetricDisplay(
   return {
     value: `${metrics.authOk} / ${known}`,
     tone:
-      metrics.authExpired > 0
+      metrics.authExpired > 0 || metrics.authSuspended > 0
         ? "warn"
         : metrics.authOk === known
           ? "ok"

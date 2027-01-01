@@ -555,6 +555,7 @@ impl WatchStep {
 
 /// 不兼容续录的新文件试启动：旧 Active 保持不动，确认新媒体写入后才交接。
 struct SegmentTrial {
+    credential_generation: u64,
     quality_ranks: Vec<omnirec_ipc::QualityInfo>,
     path: PathBuf,
     session_id: String,
@@ -618,6 +619,7 @@ impl SegmentTrial {
         options: SegmentActiveOptions,
     ) -> Active {
         let SegmentTrial {
+            credential_generation: _,
             quality_ranks,
             path,
             session_id,
@@ -753,17 +755,50 @@ type StderrTail = Arc<Mutex<VecDeque<String>>>;
 type SpawnedRecording = (Child, timeline::Progress, StderrTail);
 type SpawnedAttempt = (PathBuf, Child, timeline::Progress, StderrTail);
 
-/// 启动一个录制/试启动子进程：统一走 MediaInput 参数、清理代理环境并接管 -progress 管道。
-fn spawn_recording_child(
+/// 首次开录的最终提交。调用前已完成 FFmpeg 探测，凭据复查和实际拉起之间不再等待探测。
+pub(crate) fn launch_recording(
+    binary: &Path,
+    platform: &str,
+    generation: u64,
     path: &Path,
-    url: &str,
-    headers: &[(String, String)],
-    media_input: Option<&crate::proxy::media::MediaInput>,
-    start_number: u32,
+    input: &crate::proxy::media::MediaInput,
     segment_secs: u32,
+    check: impl FnOnce() -> Result<(), AppError>,
+) -> Result<Option<SpawnedAttempt>, AppError> {
+    let _credentials = crate::account::credential_write_guard();
+    if generation != crate::credential::generation(platform) {
+        return Ok(None);
+    }
+    check()?;
+    let reserved =
+        crate::filename::reserve_unique_path(path).map_err(|err| AppError::from_io(err, path))?;
+    let command = recording_command(
+        binary,
+        &reserved,
+        &input.url,
+        &input.headers,
+        Some(input),
+        0,
+        segment_secs,
+    );
+    match spawn_recording_child(command, false) {
+        Ok((child, progress, tail)) => Ok(Some((reserved, child, progress, tail))),
+        Err(err) => {
+            let _ = std::fs::remove_file(&reserved);
+            Err(if err.kind() == std::io::ErrorKind::NotFound {
+                AppError::FfmpegMissing
+            } else {
+                AppError::Ffmpeg(format!("启动 ffmpeg 失败：{err}"))
+            })
+        }
+    }
+}
+
+/// 启动录制/试录子进程并接管 -progress 管道。
+fn spawn_recording_child(
+    mut command: tokio::process::Command,
     track_boundary_progress: bool,
 ) -> std::io::Result<SpawnedRecording> {
-    let mut command = build_command(path, url, headers, media_input, start_number, segment_secs);
     let mut child = command.spawn()?;
     crate::process::track_child(&child);
     let progress = if track_boundary_progress {
@@ -855,6 +890,9 @@ fn static_proxy_code(code: &str) -> &'static str {
         "proxy_stale" => "proxy_stale",
         "media_incompatible" => "media_incompatible",
         "media_upstream" => "media_upstream",
+        "media_busy" => "media_busy",
+        "media_network" => "media_network",
+        "media_transfer_timeout" => "media_transfer_timeout",
         _ => "proxy_unknown",
     }
 }
@@ -1001,6 +1039,17 @@ struct MediaObservation {
     formal_media: bool,
     /// 本次有效写入确认了上次意外中断的实际接回。
     report_recovery: Option<crate::db::recording_report::RecordingRecovery>,
+}
+
+pub(crate) fn recording_trial_expired(
+    elapsed: Duration,
+    media: &crate::proxy::media::MediaInput,
+    deadline: tokio::time::Instant,
+) -> bool {
+    // 排队期间没有机会下载/探测。只补偿实际重叠等待（最多 8 秒），
+    // 保留每次 8 秒的有效试录时间，且绝不越过整轮候选截止时间。
+    tokio::time::Instant::now() >= deadline
+        || elapsed.saturating_sub(media.recording_queue_delay()) >= Duration::from_secs(8)
 }
 
 /// 有效媒体 = FFmpeg 报告非零媒体进度 且 本次进程启动后分片确实增长。
@@ -1334,6 +1383,13 @@ fn observe_active_media(
             || active.pending_media.is_some();
         if awaiting_respawn {
             obs.respawn_commit = commit_pending_respawn(active);
+            if let Some(summary) = active
+                .backup_summary
+                .as_ref()
+                .filter(|s| s.process_seq == active.process_seq)
+            {
+                restoration::catch_up_credential(active, summary.credential_generation);
+            }
             obs.formal_media = true;
         }
         obs.report_recovery = continuity_report::take_media_recovery(active);
@@ -1653,6 +1709,16 @@ enum AcquireOutcome {
         message: String,
     },
     Failed(AppError),
+}
+
+/// 以实际返回方案为准。恢复已在 broker 内重放成功时，不重复发起整轮开录取流。
+pub(crate) fn launch_generation(
+    started: u64,
+    routed: Option<&crate::broker::RoutedPlan>,
+    current: u64,
+) -> Option<u64> {
+    let generation = routed.map_or(started, |plan| plan.credential_generation());
+    (generation == current).then_some(generation)
 }
 
 fn blocked_outcome(blocked: &crate::proxy::Blocked) -> AcquireOutcome {
@@ -2174,7 +2240,9 @@ impl Active {
         }
         // 代理阻断/临时代理换线走各自流程，不能记成线路不稳。
         if let Some(code) = self.media_input.as_ref().and_then(|input| input.failure()) {
-            if wait_kind_for_code(code).is_some() || proxy_code_class(code) == CodeClass::Transient
+            if code == "media_busy"
+                || wait_kind_for_code(code).is_some()
+                || proxy_code_class(code) == CodeClass::Transient
             {
                 return false;
             }
@@ -2832,7 +2900,8 @@ pub(crate) struct TaskCenterRecordingSnapshot {
 
 pub struct Recorder {
     promotion_history: Mutex<restoration::PromotionHistory>,
-    restore_slot: tokio::sync::Semaphore,
+    restore_slot: Arc<tokio::sync::Semaphore>,
+    restore_queue: Mutex<restoration::RestoreQueue>,
     db: Arc<Db>,
     /// 媒体库根目录：设置页可以改，开录时现取，避免改完要重启。
     media_root: std::sync::RwLock<PathBuf>,
@@ -2965,7 +3034,8 @@ impl Recorder {
             hard_failures: Mutex::new(HashMap::new()),
             start_failures: Mutex::new(HashMap::new()),
             promotion_history: Mutex::default(),
-            restore_slot: tokio::sync::Semaphore::new(1),
+            restore_slot: Arc::new(tokio::sync::Semaphore::new(1)),
+            restore_queue: Mutex::default(),
             upgrade_locks: Mutex::new(HashMap::new()),
             danmaku,
             thumbs: std::sync::RwLock::new(None),
@@ -3202,6 +3272,33 @@ impl Recorder {
     /// 是否有 watcher / 画质升档 / 收尾仍在持有 watcher_work 锁。
     pub(crate) fn has_watcher_work(&self) -> bool {
         self.watcher_work.try_write().is_err()
+    }
+
+    /// 仅抖音关注房需要衔接成功的在播批查与尚未到期的单房网络退避。
+    pub(crate) fn douyin_probe_deadline(
+        broker: &StreamBroker,
+        room: &RoomRecord,
+    ) -> Option<Instant> {
+        if room.platform != "douyin" || !room.batch_follow {
+            return None;
+        }
+        broker.room_network_deadline(&crate::monitor::room_ref(room))
+    }
+
+    /// 等待不占用开录锁。取消、手停、下播或关停后不能用旧在播结果开录。
+    pub(crate) async fn wait_for_probe_start(&self, room_id: &str, until: Instant) -> bool {
+        let epoch = self.start_epoch(room_id);
+        tokio::time::sleep_until(until.into()).await;
+        !self.is_shutting_down()
+            && !self.is_start_cancelled(room_id, epoch)
+            && !self.auto_suppressed(room_id)
+            && !self.is_recording(room_id)
+            && !self.is_finalizing(room_id)
+            && self.db.monitor_room(room_id).is_ok_and(|room| {
+                room.is_some_and(|r| {
+                    r.is_live && r.auto_record && !r.monitor_paused && r.removed_at.is_none()
+                })
+            })
     }
 
     /// 自动开录当前取消代次；自动请求在发起时记录，代次变化后旧请求永久失效。
@@ -4097,14 +4194,6 @@ impl Recorder {
         inner.get(room_id).is_some_and(active_duplicate_only)
     }
 
-    fn is_huya_active(&self, room_id: &str) -> bool {
-        self.inner
-            .lock()
-            .expect("录制状态被污染")
-            .get(room_id)
-            .is_some_and(|active| active.platform == "huya")
-    }
-
     /// 用户停止/退出/移除是否已到达：优先于正常退出复核次数保护收尾。
     fn user_signal_pending(&self, room_id: &str) -> bool {
         self.is_shutting_down()
@@ -4775,7 +4864,7 @@ impl Recorder {
                 }
                 attempts += 1;
             }
-            let mut credential_generation = crate::credential::generation(&room.platform);
+            let started_generation = crate::credential::generation(&room.platform);
             let outcome = if scene.is_some() {
                 acquire_scene_media_once(
                     broker,
@@ -4815,24 +4904,24 @@ impl Recorder {
             if self.auto_start_cancelled(&room.id, auto_epoch) {
                 return Err(AppError::User("自动录制已关闭".into()));
             }
-            if room.platform == "soop" {
-                // An in-flight account check may already have been joined and
-                // retried inside the broker. Keep only the renewed, current plan.
-                match &outcome {
-                    AcquireOutcome::Ready(media) => {
-                        credential_generation = media.routed.credential_generation()
-                    }
-                    AcquireOutcome::Failed(err)
-                        if err.code() == "soop_login" && crate::soop_auth::account_blocked() =>
-                    {
-                        return Err(crate::soop_auth::required());
-                    }
-                    _ => {}
+            let routed = match &outcome {
+                AcquireOutcome::Ready(media) => Some(&media.routed),
+                AcquireOutcome::Failed(err)
+                    if room.platform == "soop"
+                        && err.code() == "soop_login"
+                        && crate::soop_auth::account_blocked() =>
+                {
+                    return Err(crate::soop_auth::required());
                 }
-            }
-            if credential_generation != crate::credential::generation(&room.platform) {
+                _ => None,
+            };
+            let Some(credential_generation) = launch_generation(
+                started_generation,
+                routed,
+                crate::credential::generation(&room.platform),
+            ) else {
                 continue 'launch;
-            }
+            };
             let latest = self
                 .db
                 .get_room(&room.id)?
@@ -4931,6 +5020,7 @@ impl Recorder {
                     .await
                     .map_err(|err| AppError::from_io(err, parent))?;
             }
+            let binary = ffmpeg::recording_binary().await;
             // 提交与启动互斥：只覆盖复查与拉起这段窗口，试启动等待期间不持有写锁。
             let spawned: SpawnedAttempt = {
                 // 守卫必须在整个提交/拉起块内存活：阻止退出收尾持写锁与房间移除提交穿插。
@@ -4950,40 +5040,20 @@ impl Recorder {
                 if self.is_shutting_down() {
                     return Err(AppError::User("应用正在退出".into()));
                 }
-                let result: Option<SpawnedAttempt> = {
-                    let _credentials = crate::account::credential_write_guard();
-                    if credential_generation != crate::credential::generation(&room.platform) {
-                        None
-                    } else {
+                let result = launch_recording(
+                    &binary,
+                    &room.platform,
+                    credential_generation,
+                    &path,
+                    &acquired.media,
+                    split.segment_secs,
+                    || {
                         // stop() 写入 suppressed 不经过 commit 锁：拉起 ffmpeg 前最后复查一次（F-63.2）。
                         self.reject_suppressed_auto_start(&room.id, recheck)?;
-                        self.reject_rolling_limited_auto_start(&room.id, recheck)?;
-                        let reserved_path = crate::filename::reserve_unique_path(&path)
-                            .map_err(|err| AppError::from_io(err, &path))?;
-                        match spawn_recording_child(
-                            &reserved_path,
-                            &acquired.media.url,
-                            &acquired.media.headers,
-                            Some(&acquired.media),
-                            0,
-                            split.segment_secs,
-                            false,
-                        ) {
-                            Ok((child, progress, stderr_tail)) => {
-                                Some((reserved_path, child, progress, stderr_tail))
-                            }
-                            Err(err) => {
-                                let _ = std::fs::remove_file(&reserved_path);
-                                tracing::warn!(room_id = %room.id, %err, "启动录制 ffmpeg 失败");
-                                return Err(if err.kind() == std::io::ErrorKind::NotFound {
-                                    AppError::FfmpegMissing
-                                } else {
-                                    AppError::Ffmpeg(format!("启动 ffmpeg 失败：{err}"))
-                                });
-                            }
-                        }
-                    }
-                };
+                        self.reject_rolling_limited_auto_start(&room.id, recheck)
+                    },
+                )
+                .inspect_err(|err| tracing::warn!(room_id = %room.id, %err, "提交录制启动失败"))?;
                 match result {
                     Some(spawned) => spawned,
                     None => continue 'launch,
@@ -5130,9 +5200,11 @@ impl Recorder {
                     confirmed_now = true;
                     break;
                 }
-                if tokio::time::Instant::now() >= acquired.candidates.deadline()
-                    || trial_started.elapsed() >= Duration::from_secs(8)
-                {
+                if recording_trial_expired(
+                    trial_started.elapsed(),
+                    &acquired.media,
+                    acquired.candidates.deadline(),
+                ) {
                     trial_early_exit = true;
                     let _ = child.start_kill();
                     exit_status = wait_exit(&mut child, Duration::from_secs(2)).await;
@@ -5582,6 +5654,16 @@ impl Recorder {
                         message: "媒体源暂时拒绝访问，请稍后重试".into(),
                     });
                 }
+                if code == Some("media_busy") {
+                    return Err(AppError::Platform {
+                        code: "media_busy",
+                        message: crate::i18n::text(
+                            "本机媒体中转繁忙",
+                            "The local media relay is busy.",
+                        )
+                        .into(),
+                    });
+                }
                 let candidate_code = code
                     .filter(|raw| crate::broker::is_candidate_start_failure(raw))
                     .or_else(|| empty_exit.then_some("media_start_failed"));
@@ -5712,6 +5794,7 @@ impl Recorder {
                 entry.title_review =
                     title_review::Review::begin(review_room, &session_id, recheck, &entry.title);
                 self.title_results.lock().unwrap().remove(&room.id);
+                restoration::catch_up_credential(&mut entry, credential_generation);
                 active.insert(room.id.clone(), entry);
             }
             if settings.auto_merge_quality
@@ -7078,6 +7161,7 @@ impl Recorder {
                 .await
                 .map_err(|err| AppError::from_io(err, parent))?;
         }
+        let binary = ffmpeg::recording_binary().await;
         let path = crate::filename::reserve_unique_path(&path)
             .map_err(|err| AppError::from_io(err, &path))?;
         let session_id = uuid::Uuid::new_v4().to_string();
@@ -7111,33 +7195,34 @@ impl Recorder {
             let _ = std::fs::remove_file(&path);
             return Err(AppError::User("续录已取消或达到重建上限".into()));
         }
-        let (mut child, progress, stderr_tail) = spawn_recording_child(
+        let command = recording_command(
+            &binary,
             &path,
             &acquired.media.url,
             &acquired.media.headers,
             Some(&acquired.media),
             0,
             split.segment_secs,
-            false,
-        )
-        .map_err(|err| {
-            let _ = std::fs::remove_file(&path);
-            if quality_trial {
-                if let Err(cleanup_err) = self.db.finish_quality_trial(&session_id) {
-                    tracing::warn!(
-                        room_id,
-                        session_id,
-                        %cleanup_err,
-                        "试录启动失败后清理预留登记失败"
-                    );
+        );
+        let (mut child, progress, stderr_tail) =
+            spawn_recording_child(command, false).map_err(|err| {
+                let _ = std::fs::remove_file(&path);
+                if quality_trial {
+                    if let Err(cleanup_err) = self.db.finish_quality_trial(&session_id) {
+                        tracing::warn!(
+                            room_id,
+                            session_id,
+                            %cleanup_err,
+                            "试录启动失败后清理预留登记失败"
+                        );
+                    }
                 }
-            }
-            if err.kind() == std::io::ErrorKind::NotFound {
-                AppError::FfmpegMissing
-            } else {
-                AppError::Ffmpeg(format!("启动 ffmpeg 失败：{err}"))
-            }
-        })?;
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    AppError::FfmpegMissing
+                } else {
+                    AppError::Ffmpeg(format!("启动 ffmpeg 失败：{err}"))
+                }
+            })?;
         if let Err(err) = write_pid_file(&path, child.id()) {
             let mut cleanup_child = child;
             let danmaku_path = path.with_extension("jsonl");
@@ -7240,6 +7325,7 @@ impl Recorder {
             }
         }
         Ok(SegmentTrial {
+            credential_generation: acquired.routed.credential_generation(),
             writer_pid: child.id(),
             quality_ranks: acquired.routed.qualities.clone(),
             path,
@@ -7373,6 +7459,7 @@ impl Recorder {
             self.discard_segment_trial(room_id, trial).await;
             return WatchStep::Continue;
         }
+        let trial_generation = trial.credential_generation;
         let session_id = trial.session_id.clone();
         let actual_qn = trial.actual_qn;
         let target_qn = trial.target_qn;
@@ -7437,6 +7524,7 @@ impl Recorder {
             let now = Instant::now();
             restoration::on_media(&mut entry, now);
             restoration::quick_formal_media(self, &mut entry, now);
+            restoration::catch_up_credential(&mut entry, trial_generation);
             let mut previous = inner.insert(room_id.to_string(), entry);
             if plain {
                 if let (Some(old), Some(new)) = (previous.as_mut(), inner.get_mut(room_id)) {
@@ -8241,9 +8329,18 @@ impl Recorder {
             .elapsed(room_id)
             .is_some_and(|elapsed| elapsed < EARLY_EXIT);
         let retries = self.eof_retries(room_id);
-        let huya = self.is_huya_active(room_id);
         let duplicate_only = self.duplicate_only(room_id);
-        let normal_eof = is_normal_eof(status.success(), early, duplicate_only);
+        let (huya, media_success) = {
+            let inner = self.inner.lock().expect("录制状态被污染");
+            let platform = inner
+                .get(room_id)
+                .map_or("", |active| active.platform.as_str());
+            (
+                platform == "huya",
+                media_exit_succeeded(platform, status.success(), failure),
+            )
+        };
+        let normal_eof = is_normal_eof(media_success, early, duplicate_only);
         if stop_reason.is_none() && normal_eof && retries >= MAX_EOF_RETRIES {
             // 命中正常退出复核保护前，先照顾用户停止/退出/移除；网络/代理阻断已在更早分支处理。
             if self.user_signal_pending(room_id) {
@@ -8276,7 +8373,7 @@ impl Recorder {
         let probe = if huya {
             stop_reason.is_none()
         } else {
-            should_probe_platform(stop_reason.as_deref(), status.success(), early, retries)
+            should_probe_platform(stop_reason.as_deref(), media_success, early, retries)
         };
         if probe {
             let Some(mut scene) = self.scene_check(app, broker, room_id).await else {
@@ -10057,6 +10154,7 @@ impl Recorder {
         session_id: &str,
         req: RespawnSpawn<'_>,
     ) -> ReplaceOutcome {
+        let binary = ffmpeg::recording_binary().await;
         // 与 start_inner 保持同样的加锁顺序（serial → child_launches → commit），
         // 避免和退出收尾的 child_launches 写锁形成环形等待。
         let gate = self.room_start_gate(room_id);
@@ -10098,21 +10196,23 @@ impl Recorder {
         // 只要本次请求边界查重就开启有界进度采样（含旧尾清单缺失的降级场景），
         // 供首次新增/首次越过重叠区的截止前采样使用，不能按轮询时刻倒推。
         let track_boundary_progress = req.check_boundary;
-        let (new_child, progress, stderr_tail) = match spawn_recording_child(
+        let command = recording_command(
+            &binary,
             req.path,
             req.url,
             req.headers,
             req.media_input,
             req.start_number,
             req.segment_secs,
-            track_boundary_progress,
-        ) {
-            Ok(spawned) => spawned,
-            Err(err) => {
-                tracing::warn!(%err, room_id, "续录启动失败");
-                return ReplaceOutcome::Failed;
-            }
-        };
+        );
+        let (new_child, progress, stderr_tail) =
+            match spawn_recording_child(command, track_boundary_progress) {
+                Ok(spawned) => spawned,
+                Err(err) => {
+                    tracing::warn!(%err, room_id, "续录启动失败");
+                    return ReplaceOutcome::Failed;
+                }
+            };
         let mut new_child = new_child;
         let child_pid = new_child.id();
         let pid_path = path.clone();
@@ -10187,46 +10287,6 @@ impl Recorder {
             rooms.insert(room_id.to_string());
         } else {
             rooms.remove(room_id);
-        }
-    }
-
-    /// 凭据保存 / 扫码确认后调用：只对同一平台正在录制的房间做一次重检。
-    ///
-    /// 保存 A 平台 Cookie 不能顺带探测 B 平台的活动录制：那会让一条无关的
-    /// 录像因为另一个平台的登录态变化而短暂换 ffmpeg。平台从房间行读取，
-    /// 因为 RecordingInfo 是前端快照，不携带平台字段。
-    pub fn recheck_all_quality(
-        self: &Arc<Self>,
-        app: &AppHandle,
-        broker: Arc<StreamBroker>,
-        platform: &str,
-        reason: &'static str,
-    ) {
-        for recording in self.active_all() {
-            let room_platform = self
-                .db
-                .get_room(&recording.room_id)
-                .ok()
-                .flatten()
-                .map(|room| room.platform);
-            if room_platform.as_deref() != Some(platform) {
-                continue;
-            }
-            let platform = platform.to_string();
-            let recorder = Arc::clone(self);
-            let app = app.clone();
-            let broker = Arc::clone(&broker);
-            tauri::async_runtime::spawn(async move {
-                tracing::info!(
-                    room_id = %recording.room_id,
-                    platform,
-                    reason,
-                    "凭据恢复，检查是否可升级画质"
-                );
-                recorder
-                    .recheck_quality(&app, &broker, &recording.room_id)
-                    .await;
-            });
         }
     }
 
@@ -13255,6 +13315,12 @@ fn should_probe_platform(
     stop_reason.is_none() && !early && (!status_success || retries < MAX_EOF_RETRIES)
 }
 
+/// SOOP 代理中断时 FFmpeg 写完收到的完整 TS 后仍可能返回 0。
+/// 保留平台复核与普通断流续录，不消耗正常 EOF 次数。
+fn media_exit_succeeded(platform: &str, success: bool, failure: Option<&str>) -> bool {
+    success && (platform != "soop" || failure.is_none())
+}
+
 /// 秒退或只有重播内容的进程即使返回成功，也不消耗正常 EOF 的复核名额。
 fn is_normal_eof(success: bool, early: bool, duplicate_only: bool) -> bool {
     success && !early && !duplicate_only
@@ -13583,13 +13649,8 @@ fn monitor_start_allowed(removed: bool, paused: bool) -> bool {
     !removed && !paused
 }
 
-/// 分段录制的命令行。
-///
-/// - segment muxer + mpegts：每 SEGMENT_SECONDS 秒落一片，进程被杀也只丢尾片
-/// - segment_format_options flush_packets=1：每次封装后刷新输出，降低进程被强制结束时留下半包的风险
-/// - reset_timestamps：每片时间戳从 0 开始，否则合并后音画会错位
-/// - start_number：续录时接着编号，避免覆盖已有分片
-fn build_command(
+#[cfg(test)]
+pub(crate) fn build_command(
     path: &Path,
     url: &str,
     headers: &[(String, String)],
@@ -13597,7 +13658,33 @@ fn build_command(
     start_number: u32,
     segment_secs: u32,
 ) -> tokio::process::Command {
-    let mut command = crate::process::background_async(ffmpeg::binary());
+    recording_command(
+        Path::new(&ffmpeg::binary()),
+        path,
+        url,
+        headers,
+        media_input,
+        start_number,
+        segment_secs,
+    )
+}
+
+/// 分段录制的命令行。
+///
+/// - segment muxer + mpegts：每 SEGMENT_SECONDS 秒落一片，进程被杀也只丢尾片
+/// - segment_format_options flush_packets=1：每次封装后刷新输出，降低进程被强制结束时留下半包的风险
+/// - reset_timestamps：每片时间戳从 0 开始，否则合并后音画会错位
+/// - start_number：续录时接着编号，避免覆盖已有分片
+fn recording_command(
+    binary: &Path,
+    path: &Path,
+    url: &str,
+    headers: &[(String, String)],
+    media_input: Option<&crate::proxy::media::MediaInput>,
+    start_number: u32,
+    segment_secs: u32,
+) -> tokio::process::Command {
+    let mut command = crate::process::background_async(binary);
     // 媒体子进程不得继承外部代理环境变量；选中平台的受控下载参数由 MediaInput 提供。
     crate::proxy::media::clean_env(&mut command);
     #[cfg(windows)]
@@ -13615,6 +13702,7 @@ fn build_command(
     // 没有它时源「连着但不给数据」会把 ffmpeg 永久挂住（S4）。
     command.arg("-rw_timeout").arg("30000000");
     if let Some(input) = media_input {
+        input.for_recording();
         // media::input_args 已带入受控输入自己的 headers，不能再重复追加 -headers。
         for arg in crate::proxy::media::input_args(input) {
             command.arg(arg);
@@ -18805,6 +18893,16 @@ mod tests {
         child: Child,
         title: &str,
     ) -> Active {
+        test_active_with_child(room_id, session_id, path, Some(child), title)
+    }
+
+    pub(super) fn test_active_with_child(
+        room_id: &str,
+        session_id: &str,
+        path: &Path,
+        child: Option<Child>,
+        title: &str,
+    ) -> Active {
         let now = Instant::now();
         Active {
             delivery: Default::default(),
@@ -18841,7 +18939,7 @@ mod tests {
                 deadline_ms: None,
                 media_duration_ms: None,
             },
-            child: Some(child),
+            child,
             #[cfg(windows)]
             stop: WindowsRecordingStop::default(),
             #[cfg(not(windows))]
@@ -20123,7 +20221,7 @@ mod tests {
         assert!(!rec.stop_observed_session("callback", "second", "disk_lost"));
     }
 
-    fn stop_test_room(rec: &Recorder, id: &str) -> RoomRecord {
+    pub(super) fn stop_test_room(rec: &Recorder, id: &str) -> RoomRecord {
         rec.db
             .exec_batch_for_test(&format!(
                 "INSERT INTO room(id,platform,room_key,canonical_url,title,host_name,is_live,auto_record,title_exclude,created_at,updated_at) VALUES('{id}','bilibili','123','https://example.org/123','昨日重播','host',1,1,'重播',1,1);"
@@ -24997,6 +25095,24 @@ mod tests {
         assert!(!retry.note_new_growth(34_000, b));
         assert!(retry.note_new_growth(64_000, b));
         assert_eq!(pick(&retry, 64_000, 5, 250, Some(a), 3), a);
+    }
+
+    #[test]
+    fn soop_failed_media_still_probes_after_zero_exit_and_exhausted_eof_budget() {
+        for code in [
+            "media_upstream",
+            "media_network",
+            "media_transfer_timeout",
+            "media_busy",
+        ] {
+            let success = media_exit_succeeded("soop", true, Some(code));
+            assert!(!is_normal_eof(success, false, false));
+            assert!(should_probe_platform(None, success, false, MAX_EOF_RETRIES));
+            assert!(!should_probe_platform(Some("stopped"), success, false, 0));
+        }
+        assert!(media_exit_succeeded("soop", true, None));
+        assert!(!media_exit_succeeded("soop", false, None));
+        assert!(media_exit_succeeded("huya", true, Some("media_upstream")));
     }
 
     #[test]

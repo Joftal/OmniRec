@@ -1176,6 +1176,13 @@ impl Recorder {
             // 到点由计时任务清除 retry_at 后再唤醒同一入口。
             return;
         }
+        let broker = app.state::<crate::state::AppState>().broker.clone();
+        if let Some(until) = Self::douyin_probe_deadline(&broker, &room) {
+            // 唤醒同一房间的工作任务，重新读取最新场次和规则，不消耗地址补试次数。
+            tokio::time::sleep_until(until.into()).await;
+            self.wake_scene_start(app, room_id);
+            return;
+        }
         let Some(mut record) = self.scene_starts.snapshot(room_id) else {
             return;
         };
@@ -1210,7 +1217,6 @@ impl Recorder {
                 self.report_scene_waiting(app, &room, WAITING_TITLE);
                 return;
             }
-            let broker = app.state::<crate::state::AppState>().broker.clone();
             let fetched = self.fetch_scene_title_once(&broker, &room).await;
             if self.is_shutting_down()
                 || crate::monitor::room_epoch(room_id) != epoch
@@ -1390,7 +1396,6 @@ impl Recorder {
             scene_started_at: record.scene_started_at,
             scene_started_source: record.scene_started_source,
         };
-        let broker = app.state::<crate::state::AppState>().broker.clone();
         let guard = AutoStartGuard {
             room_epoch: ctx.room_epoch,
             scene_generation: ctx.scene_generation,

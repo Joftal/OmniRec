@@ -56,6 +56,11 @@ function wait(ms: number) {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
+export function sameFollowIdentity(before: string, after: string): boolean {
+  const suffix = /:(ok|expired|suspended)$/;
+  return suffix.test(before) && suffix.test(after) && before.replace(suffix, "") === after.replace(suffix, "");
+}
+
 /** 当前平台账号身份；同一弹窗内按账号隔离上下文，换账号后旧响应全部作废。 */
 async function currentAccountKey(platform: Source): Promise<string> {
   try {
@@ -63,7 +68,9 @@ async function currentAccountKey(platform: Source): Promise<string> {
     const item = list.find((entry) => entry.platform === platform);
     if (platform === "soop" && item) return `soop:${item.uid}:${item.status}`;
     if (!item) return `${platform}:none`;
-    return `${platform}:${item.accountId || item.uid || item.accountName || "unknown"}`;
+    const id = item.uid || item.accountId;
+    const state = item.refreshStatus.outcome === "suspended" ? "suspended" : item.status;
+    return id ? `${platform}:${id}:${state}` : `${platform}:unknown`;
   } catch {
     return `${platform}:unknown`;
   }
@@ -463,7 +470,6 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
     }
 
     async function startBiliStatuses(): Promise<void> {
-      resumeRef.current = () => retryBiliStatuses(true);
       await retryBiliStatuses(true);
     }
 
@@ -578,9 +584,6 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
         resumeRef.current = () => startDouyin();
         return;
       }
-      resumeRef.current = async () => {
-        await loadDouyinPages(false);
-      };
       await loadDouyinPages(false);
     }
 
@@ -686,11 +689,23 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
     if (!open) return;
     let disposed = false;
     let unlisten: (() => void) | undefined;
+    let revision = 0;
     void onAccountRefresh(async () => {
-      if (disposed) return;
-      const key = await currentAccountKey(source);
       const op = opRef.current;
-      if (disposed || !op || !op.accountKey || op.accountKey === key || showLogin) return;
+      if (disposed || !op || !op.accountKey || showLogin) return;
+      const current = ++revision;
+      const key = await currentAccountKey(source);
+      if (disposed || current !== revision || op !== opRef.current || op.accountKey === key) return;
+      if (key === `${source}:unknown`) return;
+      if (source !== "soop" && sameFollowIdentity(op.accountKey, key)) {
+        const wasUnavailable = /:(expired|suspended)$/.test(op.accountKey);
+        op.accountKey = key;
+        // Keep earlier pages and selections, and only resume an interrupted read.
+        if (wasUnavailable && key.endsWith(":ok") && cooldownRef.current <= Date.now()) {
+          void runResume();
+        }
+        return;
+      }
       setSessionNonce((value) => value + 1);
     })
       .then((fn) => {
@@ -718,15 +733,18 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
 
   async function runResume() {
     if (resumingRef.current) return;
+    const op = opRef.current;
     const fn = resumeRef.current;
-    if (!fn) return;
+    if (!op || !fn) return;
     resumingRef.current = true;
     setResuming(true);
     try {
       await fn();
     } finally {
-      resumingRef.current = false;
-      setResuming(false);
+      if (opRef.current === op) {
+        resumingRef.current = false;
+        setResuming(false);
+      }
     }
   }
 
@@ -919,9 +937,16 @@ export default function ImportFollowsDialog({ open, onOpenChange, rooms, onImpor
         }
 
         if (plan.pending.length > 0) {
+          // 建房与入池是两次 IPC。建房期间若已切号，保留完成的导入，停止追加旧账号的待首播项。
+          const account = await currentAccountKey(source);
+          if (opRef.current !== op || !sameFollowIdentity(op.accountKey, account)) {
+            if (imported) await onImported?.();
+            if (opRef.current === op) notify.warning(t("error.accountChanged"));
+            return;
+          }
           pooled = await douyinPoolAdd(plan.pending, monitor, autoRecord);
-          for (const item of plan.pending) pooledUids.current.add(item.uid);
           if (opRef.current === op) {
+            for (const item of plan.pending) pooledUids.current.add(item.uid);
             setPoolResult(pooled);
             setDouyinMeta((current) => {
               const next = new Map(current);

@@ -2616,6 +2616,7 @@ fn build_platforms(
                     .iter()
                     .find(|credential| credential.platform == *platform)
                     .map(|credential| match credential.status.as_str() {
+                        "ok" if credential.refresh_status.outcome == "suspended" => "suspended",
                         "ok" => "ok",
                         "expired" => "expired",
                         _ => "unknown",
@@ -2627,7 +2628,10 @@ fn build_platforms(
                 && monitor_outcome.is_some_and(|outcome| outcome != "ok");
             let level = if auth == "expired" {
                 "error"
-            } else if auth == "unknown" || backoff || outcome_abnormal {
+            } else if matches!(auth.as_str(), "unknown" | "suspended")
+                || backoff
+                || outcome_abnormal
+            {
                 "warn"
             } else if list.is_empty() {
                 "idle"
@@ -4549,6 +4553,7 @@ mod tests {
             soop_base_secs: None,
             room_id: room_id.into(),
             next_check_in_secs,
+            queue_position: None,
             planned_interval_secs: None,
             inflight,
             backoff,
@@ -5288,6 +5293,26 @@ mod tests {
                 .auth,
             "ok"
         );
+        let mut credential = crate::account::list(&db)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.platform == "bilibili")
+            .unwrap();
+        credential.platform = "douyu".into();
+        credential.refresh_status.outcome = "suspended".into();
+        let pending = build_platforms(
+            &HashMap::new(),
+            &[],
+            &[],
+            &Default::default(),
+            &[credential],
+            false,
+            &["douyu".into()],
+            MonitorContext::load(&db),
+            now,
+        );
+        assert_eq!(pending[0].auth, "suspended");
+        assert_eq!(pending[0].level, "warn");
         assert_eq!(ok.summary.rooms, 1, "未注册平台不进入正式总量");
         assert!(ok.history.iter().any(|run| run.id == "session:s-old"));
         assert!(!ok

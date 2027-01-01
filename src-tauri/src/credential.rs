@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::{OnceLock, RwLock};
 
 static STORE: OnceLock<RwLock<BTreeMap<String, String>>> = OnceLock::new();
-/// 凭据状态（ok / expired）；单独存，避免为了读状态去解密 Cookie。
+/// 凭据状态（ok / suspended / expired）随数据库恢复，单独缓存，查询时无需解密 Cookie。
 static STATUS: OnceLock<RwLock<BTreeMap<String, String>>> = OnceLock::new();
 static GENERATIONS: OnceLock<RwLock<BTreeMap<String, u64>>> = OnceLock::new();
 
@@ -78,7 +78,16 @@ pub fn remove(platform: &str) {
     advance_generation(platform);
 }
 
-/// 同步凭据状态；调用方负责先把状态写进数据库。
+/// 只在明确拒绝短票、长期凭据尚可重试时暂停自动注入。保留登录资料供维护循环复验。
+pub(crate) fn is_suspended(platform: &str) -> bool {
+    status_store()
+        .read()
+        .expect("凭据状态表被污染")
+        .get(platform)
+        .is_some_and(|status| status == "suspended")
+}
+
+/// 同步凭据状态；持久状态由调用方先写进数据库。
 pub fn set_status(platform: &str, status: &str) {
     let previous = status_store()
         .write()

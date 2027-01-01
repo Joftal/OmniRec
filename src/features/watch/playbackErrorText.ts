@@ -94,7 +94,9 @@ export function formatViewFailure(
   switch (code) {
     case "unsupported_codec": return playback("unsupported");
     case "decode_failed": return playback("decode");
+    case "media_network":
     case "stream_interrupted": return playback("network");
+    case "media_transfer_timeout":
     case "media_timeout": return playback("timeout");
     case "media_start_failed":
     case "ffmpeg_failed": {

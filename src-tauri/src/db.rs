@@ -5417,6 +5417,17 @@ impl Db {
         Ok(changed > 0)
     }
 
+    /// 调用方在凭据写锁内确认代次。只暂停注入，保留原登录时间、资料和续期凭证。
+    pub(crate) fn suspend_credential(&self, platform: &str) -> Result<bool, AppError> {
+        self.lock()
+            .execute(
+                "UPDATE credential SET status = 'suspended' WHERE platform = ?1 AND status = 'ok'",
+                [platform],
+            )
+            .map(|n| n == 1)
+            .map_err(db_err)
+    }
+
     pub(crate) fn soop_vault_track(&self, reference: &str, profile: &str) -> Result<(), AppError> {
         self.lock()
             .execute(

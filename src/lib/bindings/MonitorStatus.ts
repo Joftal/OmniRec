@@ -5,6 +5,10 @@
  */
 export type MonitorStatus = { soopBaseSecs?: number, roomId: string, nextCheckInSecs: number,
 /**
- * SOOP 最近一次有效采样确定的正常排期。重试、退避和在途等待不续期。
+ * 等待单房检查时在本平台的排队位置，从 1 开始。
+ */
+queuePosition?: number,
+/**
+ * 最近一次成功采样确定的正常排期。重试、退避和在途等待不续期。
  */
 plannedIntervalSecs?: number, inflight: boolean, backoff: boolean, throttleStreak: number, errorCount: number, lastCheckedAt: number | null, lastOutcome: string | null, };

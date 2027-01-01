@@ -1737,6 +1737,7 @@ async fn plain_http_proxy_range_header_faults_stay_target_scoped() {
             core,
             &target,
             RequestSpec {
+                special_redirect: false,
                 method: reqwest::Method::GET,
                 url: Url::parse(url).unwrap(),
                 headers,
@@ -3712,3 +3713,265 @@ async fn proxy_flv_disconnect_retries_direct_and_new_requests_return_to_recovere
     drop(after_input);
     drop(direct_input);
 }
+
+#[tokio::test]
+async fn direct_transfer_errors_preserve_stage_and_never_override_proxy_verdicts() {
+    use super::session::{resource_tests::test_core, TransferStage};
+    let raw = "https://edge.bilivideo.com/a.flv";
+    let target = Target::from_url(&Url::parse(raw).unwrap()).unwrap();
+    let backend = MockBackend::make();
+    backend.with(|s| s.default_fail = Some("proxy_unknown"));
+    let mut core = test_core("bilibili", raw);
+    core.media_route = route_for("bilibili", None, true);
+    core.backend = backend.clone();
+    for stage in [
+        TransferStage::Resolve,
+        TransferStage::Connect,
+        TransferStage::Headers,
+        TransferStage::Body,
+    ] {
+        for (timeout, code) in [(false, "media_network"), (true, "media_transfer_timeout")] {
+            assert_eq!(core.report_transfer(&target, stage, timeout), code);
+            assert_eq!(core.failure_code(), Some(code));
+            assert!(!crate::broker::should_retry_prepare_candidate(
+                Some(code),
+                true
+            ));
+        }
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let local = Target::from_url(&url).unwrap();
+    let request = || RequestSpec {
+        special_redirect: false,
+        method: reqwest::Method::GET,
+        url: url.clone(),
+        headers: HeaderMap::new(),
+    };
+    let failure = send_request_with_timeout(&core, &local, request(), Duration::from_millis(200))
+        .await
+        .unwrap_err();
+    assert_eq!(failure.code, "media_transfer_timeout");
+    drop(listener);
+    // Windows 可能需要两秒以上才返回端口拒绝。使用生产时限，避免测试计时器抢先报超时。
+    let failure = super::egress::send_request(&core, &local, request())
+        .await
+        .unwrap_err();
+    assert_eq!(failure.code, "media_network");
+    assert_eq!(backend.failures().len(), 10);
+    for direct in [true, false] {
+        core.media_route = route_for("bilibili", Some("http://127.0.0.1:9"), direct);
+        for code in [
+            "proxy_unknown",
+            "proxy_unavailable",
+            "proxy_config",
+            "proxy_restricted",
+            "proxy_stale",
+        ] {
+            backend.with(|s| s.default_fail = Some(code));
+            assert_eq!(
+                core.report_transfer(&target, TransferStage::Body, true),
+                code
+            );
+        }
+    }
+}
+
+/// 真实直播不适合反复大批量断流。用隔离回环源同时启动 100 对独立端口，
+/// 第 2 轮在所有消费者开始读流后统一断开，第 3 轮用相同房间和地址重新建立。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "需要 FFmpeg、足够的文件描述符和独占的实例并发额度"]
+async fn five_platform_watch_record_surge_disconnect_and_recover() {
+    use super::share::{ShareContext, ShareRole, SharedStreamHub};
+    use futures_util::future::join_all;
+    use std::collections::HashSet;
+    const ROOMS: usize = 100;
+    const PLATFORMS: [&str; 5] = ["bilibili", "douyu", "huya", "douyin", "soop"];
+    let backend = MockBackend::make();
+    backend.with(|s| s.default_fail = Some("proxy_unknown"));
+    let hub = SharedStreamHub::new();
+    let client = local_client();
+    let flv = Arc::new(super::share::tests::generate_test_flv_bytes(5).await);
+    assert!(flv.len() > 65536);
+    let (gate, rx) = tokio::sync::watch::channel(0usize);
+    let round = Arc::new(AtomicUsize::new(1));
+    let epoch = round.clone();
+    let data = flv.clone();
+    let origin = TestOrigin::start(handler(move |req,mut stream| {
+        let mut rx=rx.clone();
+        let wave=epoch.load(Ordering::SeqCst);
+        let data=data.clone();
+        async move {
+            let path=req.path();
+            if path.ends_with(".flv") {
+                let head=format!("HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",data.len());
+                stream.write_all(head.as_bytes()).await.unwrap();
+                stream.write_all(&data[..32768]).await.unwrap();
+                if rx.wait_for(|n| *n>=wave).await.is_ok() && wave!=2 {
+                    stream.write_all(&data[32768..]).await.unwrap();
+                }
+                return;
+            }
+            let response=if path.ends_with(".m3u8") {
+                canned_response(200,"OK",&[("Content-Type","application/vnd.apple.mpegurl")],
+                    b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:2,\na.ts\n#EXTINF:2,\nb.ts\n")
+            } else if wave==2 && path.ends_with("/b.ts") {
+                canned_response(503,"Unavailable",&[],b"")
+            } else {
+                canned_response(200,"OK",&[("Content-Type","video/mp2t")],format!("{wave}{path}").as_bytes())
+            };
+            send_bytes(stream,&response).await;
+        }
+    })).await;
+    enum Reader {
+        Flv(reqwest::Response),
+        Hls(String),
+    }
+    let open = |i: usize, url: String| {
+        let round = &round;
+        let client = &client;
+        async move {
+            let mut r = client.get(url).send().await.expect("consumer");
+            assert_eq!(r.status().as_u16(), 200);
+            if i % 5 != 4 {
+                let mut prefix = Vec::new();
+                while prefix.len() < 4096 {
+                    prefix.extend_from_slice(&r.chunk().await.unwrap().unwrap());
+                }
+                assert!(prefix.starts_with(b"FLV"));
+                Reader::Flv(r)
+            } else {
+                let manifest = r.text().await.unwrap();
+                let urls: Vec<_> = manifest
+                    .lines()
+                    .filter(|l| l.starts_with("http://127.0.0.1:"))
+                    .collect();
+                assert_eq!(urls.len(), 2);
+                let (status, _, body) = local_get(client, urls[0], &[]).await;
+                assert_eq!(status, 200);
+                assert_eq!(
+                    body,
+                    format!("{}/{i}/a.ts", round.load(Ordering::SeqCst)).as_bytes()
+                );
+                Reader::Hls(urls[1].to_owned())
+            }
+        }
+    };
+    let mut previous = HashSet::new();
+    for wave in 1..=3 {
+        round.store(wave, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        let start_pair = async |i: usize| {
+            let platform = PLATFORMS[i % 5];
+            let route = route_for(platform, None, true);
+            let (name, format) = if platform == "soop" {
+                ("index.m3u8", StreamFormat::Hls)
+            } else {
+                ("live.flv", StreamFormat::Flv)
+            };
+            let mut cand = candidate(&origin.url(&format!("/{i}/{name}")), format, &[]);
+            cand.attrs.insert("qn".into(), "720".into());
+            cand.attrs.insert("broadNo".into(), format!("{}", i + 1));
+            let group = crate::platform::StreamGroup {
+                name: "test".into(),
+                priority: 0,
+                candidates: vec![],
+            };
+            let prepare = |role| {
+                let ctx = ShareContext::new(
+                    role,
+                    platform,
+                    &i.to_string(),
+                    1,
+                    1,
+                    None,
+                    &group,
+                    &cand,
+                    1,
+                    role == ShareRole::Viewer,
+                );
+                prepare_shared_with(
+                    &route,
+                    &cand,
+                    ctx,
+                    options(&backend),
+                    hub.clone(),
+                    |_, _| {},
+                )
+            };
+            let (a, b) = tokio::join!(prepare(ShareRole::Viewer), prepare(ShareRole::Recorder));
+            let (a, b) = (a.unwrap(), b.unwrap());
+            assert!(a.is_shared() && b.is_shared() && a.url != b.url);
+            assert_eq!(a.share_upstream_id(), b.share_upstream_id());
+            let (x, y) = tokio::join!(open(i, a.url.clone()), open(i, b.url.clone()));
+            ((a, x), (b, y))
+        };
+        let pairs = join_all((0..ROOMS).map(start_pair)).await;
+        let ids: HashSet<_> = pairs
+            .iter()
+            .map(|((input, _), _)| input.share_upstream_id().unwrap())
+            .collect();
+        assert_eq!(ids.len(), ROOMS);
+        assert!(ids.is_disjoint(&previous));
+        previous = ids;
+        assert_eq!((hub.flv_entry_count(), hub.hls_group_count()), (80, 20));
+        assert!(hub.hls_global_bytes() > 0);
+        let mut hits = HashMap::new();
+        for req in origin.requests() {
+            *hits.entry(req.path().to_owned()).or_insert(0usize) += 1;
+        }
+        for i in 0..ROOMS {
+            let path = if i % 5 == 4 { "a.ts" } else { "live.flv" };
+            assert_eq!(hits[&format!("/{i}/{path}")], wave);
+        }
+        println!(
+            "wave={wave} rooms=100 consumers=200 flv=80 hls=20 ready={:?}",
+            started.elapsed()
+        );
+        gate.send_replace(wave);
+        let finish = |i: usize, (input, reader): (MediaInput, Reader)| {
+            let client = &client;
+            async move {
+                match reader {
+                    Reader::Flv(r) => {
+                        let tail = r.bytes().await;
+                        if wave == 2 {
+                            assert!(tail.is_err());
+                            assert_eq!(input.failure(), Some("media_network"));
+                        } else {
+                            assert!(tail.unwrap().len() > 32768);
+                            assert!(input.failure().is_none());
+                            assert!(input.bytes_delivered() > 65536);
+                        }
+                    }
+                    Reader::Hls(url) => {
+                        let (status, _, body) = local_get(client, &url, &[]).await;
+                        if wave == 2 {
+                            assert_eq!(status, 503);
+                        } else {
+                            assert_eq!(status, 200);
+                            assert_eq!(body, format!("{wave}/{i}/b.ts").as_bytes());
+                        }
+                    }
+                }
+            }
+        };
+        join_all(pairs.into_iter().enumerate().map(|(i, (a, b))| async move {
+            tokio::join!(finish(i, a), finish(i, b));
+        }))
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while backend.active.load(Ordering::SeqCst) > 0
+                || hub.flv_entry_count() + hub.hls_group_count() + hub.hls_global_bytes() > 0
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("leaked media sessions");
+        println!("wave={wave} released=true elapsed={:?}", started.elapsed());
+    }
+    assert_eq!(backend.failures().len(), 80);
+}
+
+mod flow_tests;

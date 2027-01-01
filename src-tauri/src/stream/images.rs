@@ -4,8 +4,6 @@
 //! 回环入口只认签发过的资源 ID，不接受 URL 参数；直连仅使用已校验的公网地址，
 //! 或经本机 TUN 确认并绑定的 Fake-IP。响应及日志不含上游地址或令牌。
 
-mod fake_ip;
-
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -20,7 +18,7 @@ use url::Url;
 
 use super::preview::{self, AvatarCache, ImageKind};
 use crate::platform::PlatformError;
-use crate::proxy::{Purpose, Route, Target};
+use crate::proxy::{fake_ip, Purpose, Route, Target};
 
 /// 单张远端图解码后的字节上限。
 pub const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;

@@ -8,7 +8,7 @@ import { recordingWaitKind } from "../recording/recordingWaitKind.ts";
 import { recordingForRun } from "./runStatus.ts";
 
 export type Tone = "ok" | "warn" | "bad" | "muted" | "accent";
-export type LoginState = "ok" | "expired" | "none" | "unknown";
+export type LoginState = "ok" | "suspended" | "expired" | "none" | "unknown";
 export type MonitorOutcome =
   | "ok"
   | "throttled"
@@ -131,6 +131,7 @@ export function taskPlatformsKey(key: string): string {
 
 export const LOGIN_TEXT: Record<LoginState, { key: string; tone: Tone }> = {
   ok: { key: "taskPlatforms.loginOk", tone: "ok" },
+  suspended: { key: "taskPlatforms.loginSuspended", tone: "warn" },
   expired: { key: "taskPlatforms.loginExpired", tone: "bad" },
   none: { key: "taskPlatforms.loginNone", tone: "muted" },
   unknown: { key: "taskPlatforms.loginUnknown", tone: "warn" },
@@ -468,6 +469,7 @@ export function routeMix(
 
 export function loginState(health: PlatformHealth): LoginState {
   if (health.auth === "ok") return "ok";
+  if (health.auth === "suspended") return "suspended";
   if (health.auth === "expired") return "expired";
   if (health.auth === "none") return "none";
   return "unknown";
@@ -851,6 +853,7 @@ export function platformIssueInfo(
   monitor: MonitorState,
   recording: RecordingHint,
 ): IssueInfo {
+  if (login === "suspended") return LOGIN_TEXT.suspended;
   if (login === "expired") return { key: "taskPlatforms.shortAuthExpired", tone: "bad" };
   if (login === "unknown") return { key: "taskPlatforms.shortAuthUnknown", tone: "warn" };
   const outcomeShort = OUTCOME_ENTRY_SHORT[monitor];
@@ -1281,6 +1284,7 @@ export type PlatformSummary = {
   platformCount: number;
   authOk: number;
   authExpired: number;
+  authSuspended: number;
   authNone: number;
   authUnknown: number;
   rooms: number;
@@ -1321,6 +1325,7 @@ export type PlatformSummary = {
 export function summarizeRows(realRows: readonly RealRowModel[]): PlatformSummary {
   let authOk = 0;
   let authExpired = 0;
+  let authSuspended = 0;
   let authNone = 0;
   let authUnknown = 0;
   let rooms = 0;
@@ -1358,6 +1363,7 @@ export function summarizeRows(realRows: readonly RealRowModel[]): PlatformSummar
   for (const row of realRows) {
     const health = row.health;
     if (row.login === "ok") authOk += 1;
+    else if (row.login === "suspended") authSuspended += 1;
     else if (row.login === "expired") authExpired += 1;
     else if (row.login === "none") authNone += 1;
     else authUnknown += 1;
@@ -1400,6 +1406,7 @@ export function summarizeRows(realRows: readonly RealRowModel[]): PlatformSummar
     platformCount: realRows.length,
     authOk,
     authExpired,
+    authSuspended,
     authNone,
     authUnknown,
     rooms,
@@ -1480,6 +1487,7 @@ export function overviewMonitorState(summary: PlatformSummary): OverviewMonitorS
     summary.authOk === 0 &&
     summary.authNone > 0 &&
     summary.authExpired === 0 &&
+    summary.authSuspended === 0 &&
     summary.authUnknown === 0
   ) {
     return "anonymous";
@@ -1701,7 +1709,10 @@ export function overviewHeadlineItems(
 
   let hasIssues = false;
   for (const row of rows) {
-    if (row.login === "expired") {
+    if (row.login === "suspended") {
+      push("taskPlatforms.headlineLoginSuspended", "warn", row.id);
+      hasIssues = true;
+    } else if (row.login === "expired") {
       push("taskPlatforms.headlineLoginExpired", "bad", row.id);
       hasIssues = true;
     }
@@ -1762,6 +1773,7 @@ export function overviewHeadlineItems(
     summary.authOk === 0 &&
     summary.authNone > 0 &&
     summary.authExpired === 0 &&
+    summary.authSuspended === 0 &&
     summary.authUnknown === 0;
   const neutral: OverviewHeadlineItem[] = [];
   for (const row of rows) {

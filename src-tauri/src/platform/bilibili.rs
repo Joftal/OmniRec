@@ -1408,13 +1408,14 @@ pub struct StatusBatch {
     pub failed_uids: Vec<String>,
     pub unrequested_uids: Vec<String>,
     pub cooldown: Option<u64>,
+    // 仅供当前批次恢复，不能并入网络失败一起重发。
+    pub(crate) rejected: Vec<String>,
 }
 
 type StatusChunkResult = (Vec<String>, Result<Vec<LiveStatus>, PlatformError>);
 
 impl StatusBatch {
-    fn collect_wave(&mut self, results: Vec<StatusChunkResult>) -> Option<PlatformError> {
-        let mut failure = None;
+    fn collect_wave(&mut self, results: Vec<StatusChunkResult>) {
         for (chunk, result) in results {
             match result {
                 Ok(mut items) => self.statuses.append(&mut items),
@@ -1426,17 +1427,13 @@ impl StatusBatch {
                     self.cooldown = Some(self.cooldown.unwrap_or(0).max(wait));
                     // 触发冷却的这一片不能立刻补查，归入未完成范围等待冷却结束。
                     self.unrequested_uids.extend(chunk);
-                    failure = Some(err);
                 }
-                Err(err) => {
-                    self.failed_uids.extend(chunk);
-                    if failure.is_none() {
-                        failure = Some(err);
-                    }
+                Err(err) if crate::account::recovery::signal("bilibili", &err, true) => {
+                    self.rejected.extend(chunk);
                 }
+                Err(_) => self.failed_uids.extend(chunk),
             }
         }
-        failure
     }
 }
 
@@ -1461,18 +1458,70 @@ fn status_gate(uid: &str) -> std::sync::Arc<StatusGate> {
 }
 
 pub async fn fetch_live_statuses(uids: &[String]) -> Result<StatusBatch, PlatformError> {
-    let generation = crate::credential::generation("bilibili");
+    use crate::account::recovery;
+    let session = recovery::Session::capture("bilibili");
     let gate = {
         let cookie = crate::credential::get("bilibili").unwrap_or_default();
         status_gate(crate::credential::value(&cookie, "DedeUserID").unwrap_or_default())
     };
-    fetch_statuses_guarded(&gate, uids, std::time::Instant::now, |chunk| async move {
-        if generation != crate::credential::generation("bilibili") {
-            return Err(crate::proxy::Blocked::stale().into());
+    let batch = fetch_statuses_recovering(
+        &gate,
+        uids,
+        |chunk| async move {
+            session.check_identity("bilibili")?;
+            fetch_status_chunk(&chunk).await
+        },
+        || async {
+            let permit = recovery::recover("bilibili", session).await;
+            session.check_identity("bilibili")?;
+            Ok(permit)
+        },
+    )
+    .await?;
+    session.check_identity("bilibili")?;
+    Ok(batch)
+}
+
+// 先释放同账号批查锁，再等待共享复验。已成功的分片不重发，第二次拒绝不递归。
+async fn fetch_statuses_recovering<F, Fut, R, P>(
+    gate: &StatusGate,
+    uids: &[String],
+    mut fetch: F,
+    recover: impl FnOnce() -> R,
+) -> Result<StatusBatch, PlatformError>
+where
+    F: FnMut(Vec<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<LiveStatus>, PlatformError>>,
+    R: std::future::Future<Output = Result<Option<P>, PlatformError>>,
+{
+    let now = std::time::Instant::now;
+    let mut batch = fetch_statuses_guarded(gate, uids, now, &mut fetch).await?;
+    if batch.rejected.is_empty() {
+        return Ok(batch);
+    }
+    if batch.cooldown.is_none() {
+        if let Some(_permit) = recover().await? {
+            let rejected = std::mem::take(&mut batch.rejected);
+            let mut retry = fetch_statuses_guarded(gate, &rejected, now, fetch).await?;
+            batch.statuses.append(&mut retry.statuses);
+            batch.failed_uids.append(&mut retry.failed_uids);
+            batch.unrequested_uids.append(&mut retry.unrequested_uids);
+            batch.cooldown = retry.cooldown;
+            batch.rejected = retry.rejected;
         }
-        fetch_status_chunk(&chunk).await
-    })
-    .await
+    }
+    if !batch.rejected.is_empty()
+        && batch.failed_uids.is_empty()
+        && batch.statuses.is_empty()
+        && batch.cooldown.is_none()
+    {
+        return Err(PlatformError::Upstream {
+            code: -101,
+            message: "登录态失效".into(),
+        });
+    }
+    batch.failed_uids.extend(batch.rejected.iter().cloned());
+    Ok(batch)
 }
 
 async fn fetch_statuses_guarded<F, Fut>(
@@ -1527,12 +1576,15 @@ where
 
     // 每波最多并发六片，每片最多 200 个 UID；冷却后剩余波次整段记为未请求。
     let mut out = StatusBatch::default();
-    let mut failure = None;
     let mut cursor = 0usize;
     while cursor < unique.len() {
         if out.cooldown.is_some() {
             out.unrequested_uids
                 .extend(unique[cursor..].iter().cloned());
+            break;
+        }
+        if !out.rejected.is_empty() {
+            out.rejected.extend(unique[cursor..].iter().cloned());
             break;
         }
         let wave_end = (cursor + STATUS_CHUNK * 6).min(unique.len());
@@ -1546,16 +1598,7 @@ where
             async move { (chunk, fut.await) }
         }))
         .await;
-        failure = out.collect_wave(results).or(failure);
-    }
-    // 只有整批因登录态失效且没有任何可提交结果时才返回错误；普通网络失败保留
-    // 失败 UID 列表，由调用方按未完成范围处理，不主动降级成全量逐房补查。
-    if out.statuses.is_empty() && out.cooldown.is_none() {
-        if let Some(err) = failure {
-            if err.is_auth_expired() {
-                return Err(err);
-            }
-        }
+        out.collect_wave(results);
     }
     Ok(out)
 }
@@ -2739,6 +2782,139 @@ mod tests {
             serde_json::from_value(serde_json::json!({ "uid": uid.parse::<i64>().unwrap_or(0) }))
                 .unwrap(),
         )
+    }
+
+    fn rejected_chunk() -> PlatformError {
+        PlatformError::Upstream {
+            code: -101,
+            message: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_auth_wave_only_replays_rejected_and_unsent_chunks() {
+        let gate = StatusGate::default();
+        let uids: Vec<_> = (1..=2400).map(|id| id.to_string()).collect();
+        let ordered = normalize_uids(&uids);
+        let mut calls = Vec::new();
+        let checked = std::cell::Cell::new(false);
+        let result = fetch_statuses_recovering(
+            &gate,
+            &uids,
+            |chunk| {
+                let i = calls.len();
+                calls.push(chunk.clone());
+                assert_eq!(checked.get(), i >= 6);
+                async move {
+                    match i {
+                        1 => Err(PlatformError::Network("reset".into())),
+                        2 => Err(rejected_chunk()),
+                        _ => Ok(chunk.iter().map(|uid| status_for(uid)).collect()),
+                    }
+                }
+            },
+            || async {
+                assert!(gate.try_lock().is_ok(), "复验期间应释放批查锁");
+                assert!(!checked.replace(true));
+                Ok(Some(()))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.len(), 13);
+        assert_eq!(calls[6], ordered[400..600]);
+        assert_eq!(calls[7..].concat(), ordered[1200..]);
+        assert_eq!(result.failed_uids, ordered[200..400]);
+        assert_eq!(result.statuses.len(), 2200);
+        assert_eq!(
+            result
+                .statuses
+                .iter()
+                .map(|s| &s.uid)
+                .collect::<BTreeSet<_>>()
+                .len(),
+            2200
+        );
+        assert!(result.unrequested_uids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn mixed_network_and_auth_failures_only_mark_rejected_chunks() {
+        let uids: Vec<_> = (1..=400).map(|id| id.to_string()).collect();
+        let mut calls = 0;
+        let batch = fetch_statuses_recovering(
+            &StatusGate::default(),
+            &uids,
+            |_| {
+                calls += 1;
+                let first = calls == 1;
+                async move {
+                    Err(if first {
+                        PlatformError::Network("reset".into())
+                    } else {
+                        rejected_chunk()
+                    })
+                }
+            },
+            || std::future::ready(Ok(None::<()>)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(batch.failed_uids.len(), 400);
+        assert_eq!(batch.rejected.len(), 200);
+        assert_eq!(batch.rejected, batch.failed_uids[200..]);
+    }
+
+    #[tokio::test]
+    async fn auth_wave_honors_cooldown_account_change_and_single_retry() {
+        let uids: Vec<_> = (1..=1400).map(|id| id.to_string()).collect();
+        let mut calls = 0;
+        let batch = fetch_statuses_recovering(
+            &StatusGate::default(),
+            &uids,
+            |_| {
+                calls += 1;
+                let i = calls;
+                async move {
+                    Err(if i == 1 {
+                        PlatformError::Throttled { retry_after: 60 }
+                    } else {
+                        rejected_chunk()
+                    })
+                }
+            },
+            || std::future::ready(Ok(Some(()))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls, 6);
+        assert_eq!(batch.cooldown, Some(60));
+        assert_eq!(batch.failed_uids.len(), 1000);
+        assert_eq!(batch.unrequested_uids.len(), 400);
+        for changed in [true, false] {
+            let mut calls = 0;
+            let err = fetch_statuses_recovering(
+                &StatusGate::default(),
+                &uids,
+                |_| {
+                    calls += 1;
+                    async { Err(rejected_chunk()) }
+                },
+                || async {
+                    if changed {
+                        Err(PlatformError::AccountChanged)
+                    } else {
+                        Ok(Some(()))
+                    }
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(calls, if changed { 6 } else { 12 });
+            assert_eq!(err.is_auth_expired(), !changed);
+            assert_eq!(matches!(err, PlatformError::AccountChanged), changed);
+        }
     }
 
     #[tokio::test]

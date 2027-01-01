@@ -320,7 +320,9 @@ function MonitorDiagnosticRows({
   const nextCheck = status
     ? status.inflight
       ? t("monitor.checking")
-      : t("monitor.inSeconds", { n: Math.max(0, status.nextCheckInSecs) })
+      : status.queuePosition != null
+        ? t("monitor.queueEstimate", { position: status.queuePosition, n: Math.max(1, status.nextCheckInSecs) })
+        : t("monitor.inSeconds", { n: Math.max(0, status.nextCheckInSecs) })
     : "—";
   const outcome = status?.lastOutcome
     ? t("monitor.outcome." + status.lastOutcome, { defaultValue: status.lastOutcome })

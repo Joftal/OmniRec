@@ -14,11 +14,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
 use omnirec_ipc::{HuyaFollowingPage, LiveStatus};
+use std::time::Instant;
 
 use crate::proxy::Purpose;
 
-use super::huya::HuyaAdapter;
-use super::{http, PlatformAdapter, PlatformError, RoomInfo, RoomRef};
+use super::{http, PlatformError, RoomInfo, RoomRef};
 
 const WUP_HOST: &str = "https://cdnws.api.huya.com";
 const REFERER: &str = "https://www.huya.com/myFollow";
@@ -307,63 +307,140 @@ pub struct ConfirmLiveOutcome {
     pub unreviewed: Vec<LiveStatus>,
 }
 
-/// 复核批量结果里「在播」的虎牙房间。
-///
-/// 关注列表把重播也标成在播（660000 的 `is_replay=1` 在 WUP 里没有对应字段），
-/// 直接用批量结果会把回放当直播显示、甚至触发自动录制。这里只对在播项
-/// 逐房打开页面确认，离线项仍由一次关注列表覆盖；复核失败的项单独返回，
-/// 导入/监控都不能拿未复核的在播项开停录。
-pub async fn confirm_live(statuses: Vec<LiveStatus>) -> ConfirmLiveOutcome {
-    // 关注多时在播项可能几十上百个；限制 6 路并发，既不串行拖慢整批，
-    // 也不让一次批量复核瞬间打出上百个页面请求。
-    let outcomes: Vec<(LiveStatus, bool)> =
-        futures_util::stream::iter(statuses.into_iter().map(|mut status| async move {
-            if !status.is_live {
-                return (status, true);
+/// 关注导入和监控共用复核并发与冷却。普通单房网络错误只影响对应房间。
+const REVIEW_LIMIT: usize = 6;
+
+pub(crate) struct ReviewGate {
+    permits: tokio::sync::Semaphore,
+    until: std::sync::Mutex<Option<Instant>>,
+}
+
+impl Default for ReviewGate {
+    fn default() -> Self {
+        Self {
+            permits: tokio::sync::Semaphore::new(REVIEW_LIMIT),
+            until: Default::default(),
+        }
+    }
+}
+
+impl ReviewGate {
+    pub(crate) fn observe(&self, error: &PlatformError) {
+        let seconds = if error.is_rate_limited() {
+            error.retry_after().unwrap_or(30).max(5)
+        } else if error.is_risk_blocked() {
+            120
+        } else {
+            return;
+        };
+        let now = Instant::now();
+        let next = now
+            .checked_add(Duration::from_secs(seconds))
+            .unwrap_or(now + Duration::from_secs(120));
+        let mut until = self.until.lock().unwrap_or_else(|e| e.into_inner());
+        *until = Some(until.map_or(next, |old| old.max(next)));
+    }
+
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .filter(|at| *at > Instant::now())
+    }
+}
+
+/// 关注列表把重播也标为在播。导入等待完整结果，监控每确认一项即可推进对应房态。
+pub async fn confirm_live(
+    broker: &crate::broker::StreamBroker,
+    session: crate::account::recovery::Session,
+    statuses: Vec<LiveStatus>,
+) -> Result<ConfirmLiveOutcome, PlatformError> {
+    confirm_live_progress(broker, session, statuses, async |status, _| status).await
+}
+
+pub(crate) async fn confirm_live_progress<P: Future<Output = LiveStatus>>(
+    broker: &crate::broker::StreamBroker,
+    session: crate::account::recovery::Session,
+    statuses: Vec<LiveStatus>,
+    publish: impl FnMut(LiveStatus, Option<Instant>) -> P,
+) -> Result<ConfirmLiveOutcome, PlatformError> {
+    confirm_live_with(
+        &broker.huya_review,
+        statuses,
+        || session.check_identity("huya"),
+        |room| async move { broker.room_info_fresh(&room).await },
+        publish,
+    )
+    .await
+}
+
+async fn confirm_live_with<F, Fut, P: Future<Output = LiveStatus>>(
+    gate: &ReviewGate,
+    statuses: Vec<LiveStatus>,
+    current: impl Fn() -> Result<(), PlatformError>,
+    fetch: F,
+    mut publish: impl FnMut(LiveStatus, Option<Instant>) -> P,
+) -> Result<ConfirmLiveOutcome, PlatformError>
+where
+    F: Fn(RoomRef) -> Fut,
+    Fut: Future<Output = Result<std::sync::Arc<RoomInfo>, PlatformError>>,
+{
+    let mut outcomes = Vec::with_capacity(statuses.len());
+    let mut live = Vec::new();
+    for status in statuses {
+        if status.is_live {
+            live.push(status);
+        } else {
+            current()?;
+            outcomes.push((publish(status, None).await, true));
+        }
+    }
+    let fetch = &fetch;
+    let current = &current;
+    let mut pending = futures_util::stream::iter(live.into_iter().map(|mut status| async move {
+        current()?;
+        let Some(key) = status
+            .room_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+        else {
+            return Ok::<_, PlatformError>((status, None));
+        };
+        let _permit = gate.permits.acquire().await.expect("复核信号量不会关闭");
+        current()?;
+        if gate.deadline().is_some() {
+            return Ok((status, None));
+        }
+        let room = RoomRef {
+            platform: "huya".to_string(),
+            room_key: key.to_string(),
+            canonical_url: format!("https://www.huya.com/{key}"),
+            input: String::new(),
+        };
+        let started = Instant::now();
+        let result = fetch(room).await;
+        current()?;
+        match result {
+            Ok(info) if info.stable_id.as_deref().is_none_or(|actual| actual == key) => {
+                apply_confirmation(&mut status, &info);
+                Ok((status, Some(started)))
             }
-            let Some(key) = status
-                .room_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|key| !key.is_empty())
-            else {
-                // 在播但拿不到房号，无法复核；作为未复核项返回。
-                return (status, false);
-            };
-            let room = RoomRef {
-                platform: "huya".to_string(),
-                room_key: key.to_string(),
-                canonical_url: format!("https://www.huya.com/{key}"),
-                input: String::new(),
-            };
-            match HuyaAdapter::new().room_info(&room).await {
-                Ok(info) => {
-                    // 复核页若跳到了别的数字房号，不能把那一间的状态提交给原房间。
-                    if info
-                        .stable_id
-                        .as_deref()
-                        .is_some_and(|actual| actual != key)
-                    {
-                        return (status, false);
-                    }
-                    apply_confirmation(&mut status, &info);
-                    (status, true)
-                }
-                Err(err) => {
-                    tracing::debug!(
-                        target: "omnirec_lib::platform::huya_follow",
-                        room = key,
-                        error = %err,
-                        "虎牙单房状态复核失败，标记待确认"
-                    );
-                    (status, false)
-                }
-            }
-        }))
-        .buffered(6)
-        .collect()
-        .await;
-    split_confirm_outcomes(outcomes)
+            _ => Ok((status, None)),
+        }
+    }))
+    .buffer_unordered(REVIEW_LIMIT);
+    while let Some(outcome) = pending.next().await {
+        let (status, started) = outcome?;
+        if started.is_some() {
+            current()?;
+            outcomes.push((publish(status, started).await, true));
+        } else {
+            outcomes.push((status, false));
+        }
+    }
+    current()?;
+    Ok(split_confirm_outcomes(outcomes))
 }
 
 fn split_confirm_outcomes(outcomes: Vec<(LiveStatus, bool)>) -> ConfirmLiveOutcome {
@@ -1303,6 +1380,134 @@ mod tests {
             started_at: Some(1_793_000_000),
             online: Some(100),
         }
+    }
+
+    #[tokio::test]
+    async fn simultaneous_huya_review_limits_requests_and_discards_changed_account() {
+        use std::cell::Cell;
+        for change in [false, true] {
+            let statuses = (1..=1000)
+                .map(|n| mock_huya_status(&n.to_string(), &n.to_string(), None))
+                .collect();
+            let started = Cell::new(0);
+            let inflight = Cell::new(0);
+            let peak = Cell::new(0);
+            let changed = Cell::new(false);
+            let result = confirm_live_with(
+                &ReviewGate::default(),
+                statuses,
+                || {
+                    if changed.get() {
+                        Err(PlatformError::AccountChanged)
+                    } else {
+                        Ok(())
+                    }
+                },
+                |_| async {
+                    started.set(started.get() + 1);
+                    inflight.set(inflight.get() + 1);
+                    peak.set(peak.get().max(inflight.get()));
+                    tokio::task::yield_now().await;
+                    inflight.set(inflight.get() - 1);
+                    if change {
+                        changed.set(true);
+                    }
+                    Err(PlatformError::PageAccessDenied(401))
+                },
+                async |status, _| status,
+            )
+            .await;
+            assert_eq!(peak.get(), 6);
+            if change {
+                assert!(matches!(result, Err(PlatformError::AccountChanged)));
+                assert_eq!(started.get(), 6);
+            } else {
+                let result = result.unwrap();
+                assert_eq!(result.unreviewed.len(), 1000);
+                assert!(result.reviewed.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn simultaneous_huya_fast_rooms_publish_before_slow_review_and_share_cooldown() {
+        use std::cell::{Cell, RefCell};
+        let gate = ReviewGate::default();
+        let release = tokio::sync::Notify::new();
+        let published = RefCell::new(Vec::new());
+        let statuses = || {
+            (1..=1000)
+                .map(|n| {
+                    let mut s = mock_huya_status(&n.to_string(), &n.to_string(), None);
+                    s.is_live = n != 1000;
+                    s
+                })
+                .collect::<Vec<_>>()
+        };
+        let review = confirm_live_with(
+            &gate,
+            statuses(),
+            || Ok(()),
+            |room| {
+                let release = &release;
+                async move {
+                    if room.room_key == "1" {
+                        release.notified().await;
+                    }
+                    let mut info = confirmed_room_info("在播", "roomName", true, false);
+                    info.stable_id = Some(room.room_key);
+                    Ok(std::sync::Arc::new(info))
+                }
+            },
+            async |status: LiveStatus, at: Option<Instant>| {
+                assert_eq!(at.is_some(), status.is_live);
+                published.borrow_mut().push(status.uid.clone());
+                if published.borrow().len() == 999 {
+                    release.notify_one();
+                }
+                status
+            },
+        );
+        let result = tokio::time::timeout(Duration::from_secs(5), review)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.reviewed.len(), 1000);
+        assert_eq!(published.borrow()[0], "1000");
+        assert_eq!(published.borrow()[999], "1");
+        assert_eq!(
+            published.borrow().iter().collect::<HashSet<_>>().len(),
+            1000
+        );
+        gate.observe(&PlatformError::Network("timeout".into()));
+        assert!(gate.deadline().is_none());
+        let started = Cell::new(0);
+        let fetch = |_| async {
+            started.set(started.get() + 1);
+            tokio::task::yield_now().await;
+            let err = PlatformError::Throttled { retry_after: 30 };
+            gate.observe(&err);
+            Err(err)
+        };
+        let turn = || confirm_live_with(&gate, statuses(), || Ok(()), fetch, async |s, _| s);
+        let (a, b) = tokio::join!(turn(), turn());
+        for outcome in [a, b] {
+            let outcome = outcome.unwrap();
+            assert_eq!(outcome.unreviewed.len(), 999);
+            assert_eq!(outcome.reviewed.len(), 1);
+        }
+        assert_eq!(started.get(), REVIEW_LIMIT);
+        assert_eq!(gate.permits.available_permits(), REVIEW_LIMIT);
+        let limit = gate.deadline().unwrap();
+        gate.observe(&PlatformError::Upstream {
+            code: 10011,
+            message: "blocked".into(),
+        });
+        assert!(gate.deadline().unwrap() > limit);
+        *gate.until.lock().unwrap() = Some(Instant::now());
+        assert!(gate.deadline().is_none());
+        let _ = turn().await.unwrap();
+        assert_eq!(started.get(), REVIEW_LIMIT * 2);
     }
 
     fn mock_huya_page(page: u32, page_count: u32, items: Vec<LiveStatus>) -> HuyaFollowingPage {
