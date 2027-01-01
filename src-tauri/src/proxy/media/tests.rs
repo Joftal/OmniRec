@@ -3753,7 +3753,8 @@ async fn direct_transfer_errors_preserve_stage_and_never_override_proxy_verdicts
         .unwrap_err();
     assert_eq!(failure.code, "media_transfer_timeout");
     drop(listener);
-    let failure = send_request_with_timeout(&core, &local, request(), Duration::from_secs(2))
+    // Windows 可能需要两秒以上才返回端口拒绝。使用生产时限，避免测试计时器抢先报超时。
+    let failure = super::egress::send_request(&core, &local, request())
         .await
         .unwrap_err();
     assert_eq!(failure.code, "media_network");
